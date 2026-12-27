@@ -17,7 +17,7 @@ import { sectionExecutors } from "./sections/executors.ts";
 import { articleInput, blogInput, createArticle, createBlog, deleteArticle, deleteBlog, deletePage, deleteTarget, updateArticle, updateBlog } from "./editorial.ts";
 import { policyInput, setPolicy } from "./blog.ts";
 import { createMenu, deleteMenu, menuInput, updateMenu } from "./menus.ts";
-import { createRedirect, deleteRedirect, redirectInput, updateRedirect } from "./redirects.ts";
+import { bulkDeleteRedirects, createRedirect, deleteRedirect, redirectInput, updateRedirect } from "./redirects.ts";
 
 /** The catalog executors' write wrapper: one transaction, then the webhooks it queued are sent in the background. `requestId` is the governance request that runs it, for an action that must tell its own rows apart on a replay. */
 export type Write = <Result>(
@@ -64,6 +64,7 @@ export function contentExecutors(write: Write): Executors {
 
     "cm.redirect.create": write(201, (tx, org, p) => createRedirect(tx, org, redirectInput(body(p)))),
     "cm.redirect.update": write(200, (tx, org, p) => updateRedirect(tx, org, text(p, "id"), version(p), redirectInput(body(p)))),
+    "cm.redirect.bulk_delete": write(200, (tx, org, p, _request, actor) => bulkDeleteRedirects(tx, org, body(p).targets, actor)),
     "cm.redirect.delete": write(200, (tx, org, p) => deleteRedirect(tx, org, text(p, "id"), version(p))),
 
     "cm.metafield_definition.create": write(201, (tx, org, p) => createMetafieldDefinition(tx, org, metafieldDefinitionInput(body(p)))),

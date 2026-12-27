@@ -369,7 +369,7 @@ function mutation(action: Action) {
 function draftBatch(operation: "addTags" | "removeTags" | "delete") {
   return (_parent: unknown, args: Selection, ctx: AdminGraphqlCtx) =>
     bulkJob(ctx, "cm.draft_order.bulk", args, { operation }, async () => {
-      const query = selectionQuery(args, ["tag", "status", "id", "name"]);
+      const query = await selectionQuery(ctx, "DRAFT_ORDER", args, ["tag", "status", "id", "name"]);
       const keys = args.ids?.map(id => parseTypedGid(id, "DraftOrder"));
       const d = draftOrders;
       const where = keys ? or(

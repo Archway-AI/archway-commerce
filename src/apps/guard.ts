@@ -60,6 +60,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   SegmentBooleanFilter: CUSTOMERS, SegmentDateFilter: CUSTOMERS, SegmentStringFilter: CUSTOMERS,
   SegmentEventFilter: CUSTOMERS, SegmentEventFilterParameter: CUSTOMERS,
   SegmentFilter: CUSTOMERS, SegmentAssociationFilter: CUSTOMERS, SegmentEnumFilter: CUSTOMERS,
+  SavedSearch: OPEN, SearchFilter: OPEN,
   SegmentFloatFilter: CUSTOMERS, SegmentIntegerFilter: CUSTOMERS, Segment: CUSTOMERS, Locale: ["read_locales"],
   GiftCard: ["read_gift_cards"], GiftCardDeactivateUserError: OPEN,
   Page: CONTENT, Blog: CONTENT, Article: CONTENT, ArticleAuthor: CONTENT,
@@ -181,9 +182,12 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   metafieldDefinitionPin: OPEN, metafieldDefinitionUnpin: OPEN, metafieldsDelete: OPEN,
   locationAdd: ["write_locations"], locationEdit: ["write_locations"], locationActivate: ["write_locations"], locationDeactivate: ["write_locations"],
   shopPolicyUpdate: ["write_legal_policies"],
+  savedSearchCreate: OPEN, savedSearchUpdate: OPEN, savedSearchDelete: OPEN,
   segmentCreate: ["write_customers"], segmentDelete: ["write_customers"], segmentUpdate: ["write_customers"],
   collectionDelete: ["write_products"], giftCardUpdate: ["write_gift_cards"], giftCardDeactivate: ["write_gift_cards"],
   menuCreate: WRITE_NAVIGATION, menuUpdate: WRITE_NAVIGATION, menuDelete: WRITE_NAVIGATION,
+  urlRedirectBulkDeleteAll: WRITE_NAVIGATION, urlRedirectBulkDeleteByIds: WRITE_NAVIGATION,
+  urlRedirectBulkDeleteBySavedSearch: WRITE_NAVIGATION, urlRedirectBulkDeleteBySearch: WRITE_NAVIGATION,
   urlRedirectCreate: WRITE_NAVIGATION, urlRedirectUpdate: WRITE_NAVIGATION, urlRedirectDelete: WRITE_NAVIGATION,
   draftOrderBulkAddTags: ["write_draft_orders"], draftOrderBulkRemoveTags: ["write_draft_orders"], draftOrderBulkDelete: ["write_draft_orders"],
   draftOrderCreateFromOrder: ["write_draft_orders"],
@@ -351,6 +355,12 @@ export function fieldNeed(typeName: string, field: GraphQLField<unknown, unknown
       case "productTags": case "productTypes": case "productVendors": return PRODUCTS;
       case "articleTags": case "blogsCount": case "pagesCount": return CONTENT;
       case "urlRedirectsCount": return NAVIGATION;
+      case "productSavedSearches": case "collectionSavedSearches": return PRODUCTS;
+      case "orderSavedSearches": return ORDERS;
+      case "fileSavedSearches": return ["read_files"];
+      case "automaticDiscountSavedSearches": case "codeDiscountSavedSearches": case "discountRedeemCodeSavedSearches": return DISCOUNTS;
+      case "urlRedirectSavedSearches": return NAVIGATION;
+      case "draftOrderSavedSearches":
       case "draftOrdersCount": return DRAFT_ORDERS;
       case "productsCount": case "productVariantsCount": case "collectionsCount": return PRODUCTS;
       case "ordersCount": return ORDERS;

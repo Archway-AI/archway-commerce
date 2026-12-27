@@ -69,6 +69,7 @@ async function resolveMoves(ctx: AdminGraphqlCtx, moves: MoveInput[]) {
 export const completedJob = (id: string) => ({ id: adminGid("Job", id), done: true });
 
 const jobScopes = new Map<string, string>([
+  ["cm.redirect.bulk_delete", "read_online_store_navigation"],
   ["cm.draft_order.bulk", "read_draft_orders"],
   ["cm.discount.bulk", "read_discounts"],
   ["cm.discount.redeem_codes_delete", "read_discounts"],

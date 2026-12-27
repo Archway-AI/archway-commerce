@@ -21,6 +21,7 @@ import { locationDetails } from "./locations.ts";
 import { resolveNavigationNode } from "./navigation.ts";
 import { resolveMetafieldDefinitionNode } from "./metafield-definitions.ts";
 import { resolveGiftCardNode } from "./gift-cards.ts";
+import { resolveSavedSearchNode } from "./saved-searches.ts";
 import { resolveSegmentNode } from "./segments.ts";
 import { resolveMetaobjectNode, resolveMetaobjectDefinitionNode } from "./metaobjects.ts";
 import { resolveBulkOperationNode } from "./bulk-operations.ts";
@@ -1520,6 +1521,7 @@ export async function resolveNodeById(ctx: AdminGraphqlCtx, rawId: string, expec
     case "Menu": case "UrlRedirect": return resolveNavigationNode(ctx, rawId);
     case "MetafieldDefinition": return resolveMetafieldDefinitionNode(ctx, rawId);
     case "GiftCard": return resolveGiftCardNode(ctx, rawId);
+    case "SavedSearch": return resolveSavedSearchNode(ctx, rawId);
     case "Segment": return resolveSegmentNode(ctx, rawId);
     case "ShopPolicy": return resolveShopPolicyNode(ctx, rawId);
     case "Metaobject": return resolveMetaobjectNode(ctx, rawId);

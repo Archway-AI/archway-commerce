@@ -1,11 +1,12 @@
 // URL redirects: an old path and where it goes. Storefront `urlRedirects(query: "path:/old")` is the lookup a storefront runs on a 404.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, eq, gte, ilike, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, ilike, inArray, lt, ne, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Queryable, Tx } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import { allocateLegacyIds, requireVersion, summary } from "../admin/catalog.ts";
-import { uuid, WriteError } from "../admin/input.ts";
+import type { Actor } from "../governance/port.ts";
+import { expectedVersion, object, uuid, WriteError } from "../admin/input.ts";
 import { gid, inboundGid } from "../format.ts";
 import { str } from "./input.ts";
 import { parseRedirectCsv } from "./redirect-csv.ts";
@@ -357,6 +358,29 @@ export async function updateRedirect(tx: Tx, orgId: string, id: string, expected
   const [row] = await tx.update(t).set({ path: input.path, target: input.target, version: current.version + 1 }).where(and(eq(t.orgId, orgId), eq(t.id, id))).returning();
   await event("redirects/update", tx, orgId, row);
   return summary(row);
+}
+
+export const MAX_REDIRECT_BATCH = 250;
+
+export async function bulkDeleteRedirects(tx: Tx, orgId: string, raw: unknown, actor: Actor) {
+  if (actor.kind !== "person" && !actor.app?.userKeyId) throw new WriteError(403, "An active user is required.");
+  if (!Array.isArray(raw) || raw.length > MAX_REDIRECT_BATCH) throw new WriteError(400, "Invalid redirect batch.");
+  const targets = new Map<string, number>();
+  for (const item of raw) {
+    const target = object(item, "target");
+    const id = uuid(target.id, "id");
+    if (targets.has(id)) throw new WriteError(400, "Duplicate redirect target.");
+    targets.set(id, expectedVersion(target, undefined));
+  }
+  if (!targets.size) return { deletedCount: 0 };
+  const t = cm.urlRedirects;
+  const selected = and(eq(t.orgId, orgId), inArray(t.id, [...targets.keys()]));
+  const rows = await tx.select().from(t).where(selected).orderBy(t.id).for("update");
+  if (rows.length !== targets.size) throw new WriteError(409, "A selected redirect no longer exists.");
+  for (const row of rows) requireVersion(targets.get(row.id)!, row.version);
+  await tx.delete(t).where(selected);
+  for (const row of rows) await event("redirects/delete", tx, orgId, row);
+  return { deletedCount: rows.length };
 }
 
 export async function deleteRedirect(tx: Tx, orgId: string, id: string, expected: number) {

@@ -50,6 +50,7 @@ import { searchMerchandisingExecutors } from "../catalog/search-merchandising.ts
 import { checkoutSessionExecutors } from "../checkout/admin-sessions.ts";
 import { checkoutThemeExecutors } from "../shop/checkout-theme.ts";
 import { customPixelExecutors } from "../pixels/store.ts";
+import { manageSavedSearch } from "../content/saved-searches.ts";
 import { segmentExecutors } from "../customer/segments-routes.ts";
 import { customReportExecutors } from "../reports/custom-routes.ts";
 import { customerExecutors } from "../customer/executors.ts";
@@ -211,6 +212,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     // Settings > Customer events: custom pixels and the GTM pixel, owner-only.
     ...customPixelExecutors(write),
     ...segmentExecutors(write),
+    "cm.saved_search.manage": write(200, (tx, org, p) => manageSavedSearch(tx, org, p.body)),
     ...customReportExecutors(write),
     ...customerExecutors(write, deps.email),
     // Agent platforms: approving and revoking the apps that may sign UCP requests.

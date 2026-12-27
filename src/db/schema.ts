@@ -880,6 +880,25 @@ export const customers = base.table(
   ],
 );
 
+export const savedSearches = base.table(
+  "cm__saved_searches",
+  {
+    id: uuid("id").primaryKey().default(sql`uuidv7()`),
+    orgId: uuid("org_id").notNull().references(() => shops.orgId),
+    legacyId: bigint("legacy_id", { mode: "bigint" }).generatedByDefaultAsIdentity(),
+    name: text("name").notNull(),
+    resourceType: text("resource_type").notNull(),
+    query: text("query").notNull(),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+    version: integer("version").notNull().default(1),
+  },
+  (t) => [
+    unique().on(t.orgId, t.legacyId),
+    index("cm__saved_searches_resource").on(t.orgId, t.resourceType, t.legacyId),
+  ],
+);
+
 export const customerSegments = base.table(
   "cm__customer_segments",
   {

@@ -399,6 +399,7 @@ const EMPTY_TABLES: Readonly<Record<string, string>> = {
 // and on an entry whose table is now read.
 const NOT_ON_V1 = "measured: no admin v1 GET route or webhook body showed a canary from it. This crawl reads admin v1 only; whether Admin GraphQL, the Shopify REST routes or a buyer-facing route shows its rows is judged by their own tests (agent-read-leaks.test.ts, the schema guard), not here";
 const UNREAD_TABLES: Readonly<Record<string, string>> = {
+  saved_searches: "Admin GraphQL only. Resource-specific scope, shop isolation and protected order searches are tested in admin-graphql/saved-searches.test.ts.",
   // BULKCODE1: a discount's bulk creations are read through Admin GraphQL (discountRedeemCodeBulkCreation), whose scope guard needs read_discounts. Its codes are also listed by GET /discounts/:id/redeem-codes.
   discount_redeem_code_bulk_creations: NOT_ON_V1,
   back_in_stock_subscriptions: "a shopper's address is returned only by GET /inventory/waitlist?includeSubscribers=true, and only to a reader with customer_pii (src/inventory/waitlist.test.ts proves an agent without it gets counts alone); the plain demand summary holds counts",

@@ -1,8 +1,8 @@
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, count, eq, inArray, or, sql } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { UserError, WriteError } from "../admin/input.ts";
 import { flatten, menuInput, menuItemUrl, menusWithItems, menuTargets, type MenuItem } from "../content/menus.ts";
-import { redirectInput } from "../content/redirects.ts";
+import { MAX_REDIRECT_BATCH, redirectInput } from "../content/redirects.ts";
 import { menus, urlRedirects } from "../db/schema.ts";
 import { gid, iso } from "../format.ts";
 import { paramsDigest } from "../governance/canonical.ts";
@@ -12,7 +12,9 @@ import type { AdminGraphqlCtx } from "./context.ts";
 import { contentTranslations } from "./translations.ts";
 import { parseAdminGid, parseTypedGid } from "./gids.ts";
 import { findPriorGovRequest, mapWriteError, runGoverned } from "./mutations.ts";
-import { paginateInSql, type PageSort } from "./paging.ts";
+import { catalogSnapshot, completedJob } from "./catalog-lifecycle.ts";
+import { savedQuery } from "./saved-searches.ts";
+import { checkInputSize, paginateInSql, type PageSort } from "./paging.ts";
 import { anyTextMatches, dateMatches, idMatches, searchInSql, textMatches } from "./sql-search.ts";
 
 type MenuRow = typeof menus.$inferSelect;
@@ -199,7 +201,81 @@ function write(action: Action) {
   };
 }
 
+type RedirectSelection = { ids?: string[]; savedSearchId?: string; search?: string };
+type Mode = "ids" | "search" | "savedSearchId" | "all";
+
+async function redirectTargets(ctx: AdminGraphqlCtx, mode: Mode, args: RedirectSelection) {
+  const t = urlRedirects;
+  const scope = eq(t.orgId, ctx.orgId);
+  let filter = scope;
+  const field = mode === "all" ? null : [mode];
+  const keys = new Set<string>();
+  if (mode === "ids") {
+    if (!args.ids?.length) throw new UserError(400, "Select at least one redirect.", { field: "ids", code: "IDS_EMPTY" });
+    const ids: string[] = [];
+    const legacy: bigint[] = [];
+    for (const id of args.ids) {
+      const key = parseTypedGid(id, "UrlRedirect");
+      if (!key) throw new UserError(400, "Invalid redirect ID.", { field });
+      if (key.kind === "uuid") ids.push(key.id);
+      else legacy.push(key.legacyId);
+      keys.add(key.kind === "uuid" ? key.id : String(key.legacyId));
+    }
+    filter = and(scope, or(inArray(t.id, ids), inArray(t.legacyId, legacy)))!;
+  } else if (mode !== "all") {
+    const query = mode === "search" ? args.search : await savedQuery(ctx, args.savedSearchId!, "URL_REDIRECT");
+    if (query == null) throw new UserError(404, "Saved redirect search not found.", { field, code: "SAVED_SEARCH_NOT_FOUND" });
+    // Never pass a partial expression through the permissive read parser for deletion.
+    if (!/^(?:path|target):(?:"[^"\\*\r\n]+"|'[^'\\*\r\n]+'|[\p{L}\p{N}_./%-]+)$/u.test(query.trim())) {
+      throw new UserError(400, "Select one exact path or target.", {
+        field, code: mode === "search" ? "INVALID_SEARCH_ARGUMENT" : "INVALID_SAVED_SEARCH_QUERY",
+      });
+    }
+    filter = redirectFilter(ctx, { query })!;
+  }
+  const rows = await ctx.db.select({ id: t.id, legacyId: t.legacyId, expectedVersion: t.version })
+    .from(t).where(filter).orderBy(t.id).limit(MAX_REDIRECT_BATCH + 1);
+  if (rows.length > MAX_REDIRECT_BATCH) throw new UserError(400, `Select at most ${MAX_REDIRECT_BATCH} redirects.`, { field });
+  const targets = rows.map(({ id, legacyId, expectedVersion }) => {
+    keys.delete(id);
+    keys.delete(String(legacyId));
+    return { id, expectedVersion };
+  });
+  if (keys.size) throw new UserError(404, "Redirect not found.", { field });
+  return { body: { targets } };
+}
+
+const redirectErrorCodes = new Set(["IDS_EMPTY", "SAVED_SEARCH_NOT_FOUND", "INVALID_SAVED_SEARCH_QUERY", "INVALID_SEARCH_ARGUMENT"]);
+
+function bulkDelete(mode: Mode) {
+  return async (_parent: unknown, args: RedirectSelection, ctx: AdminGraphqlCtx) => {
+    const action = "cm.redirect.bulk_delete";
+    const field = mode === "all" ? null : [mode];
+    const failure = (errors: { message: string; field: string[] | null; code: string }[]) => ({
+      job: null, userErrors: errors.map(error => ({ ...error, code: redirectErrorCodes.has(error.code) ? error.code : null })),
+    });
+    if (args.ids) checkInputSize("ids", args.ids.length);
+    const actor = ctx.credential.actor;
+    if (actor.kind !== "person" && !actor.app?.userKeyId) {
+      throw new GraphQLError("An active user is required.", { extensions: { code: "ACCESS_DENIED" } });
+    }
+    try {
+      const params = await catalogSnapshot(ctx, action, { mode, ...args }, () => redirectTargets(ctx, mode, args));
+      const ran = await runGoverned(ctx, action, params, { field });
+      if (!ran.ok) return failure(ran.userErrors);
+      ctx.memo.clear();
+      return { job: completedJob(ran.request.id), userErrors: [] };
+    } catch (e) {
+      const errors = mapWriteError(e, field);
+      if (!errors) throw e;
+      return failure(errors);
+    }
+  };
+}
+
 export const navigationMutationResolvers = {
+  urlRedirectBulkDeleteByIds: bulkDelete("ids"), urlRedirectBulkDeleteBySavedSearch: bulkDelete("savedSearchId"),
+  urlRedirectBulkDeleteBySearch: bulkDelete("search"), urlRedirectBulkDeleteAll: bulkDelete("all"),
   menuCreate: write("cm.menu.create"), menuUpdate: write("cm.menu.update"), menuDelete: write("cm.menu.delete"),
   urlRedirectCreate: write("cm.redirect.create"), urlRedirectUpdate: write("cm.redirect.update"), urlRedirectDelete: write("cm.redirect.delete"),
 };

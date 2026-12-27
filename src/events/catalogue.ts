@@ -203,7 +203,7 @@ const coreCatalogue = {
   "menus/delete": e("A navigation menu was deleted.", ["cm.menu.delete"], resource("menu")),
   "redirects/create": e("A URL redirect was created.", ["cm.redirect.create", "cm.page.update", "cm.content.publish", "cm.content.unpublish", "cm.page.delete", "cm.blog.update", "cm.blog.publish", "cm.blog.unpublish", "cm.blog.delete", "cm.article.update", "cm.article.publish", "cm.article.unpublish", "cm.article.delete"], redirect),
   "redirects/update": e("A URL redirect changed.", ["cm.redirect.update"], redirect),
-  "redirects/delete": e("A URL redirect was deleted.", ["cm.redirect.delete"], redirect),
+  "redirects/delete": e("A URL redirect was deleted.", ["cm.redirect.delete", "cm.redirect.bulk_delete"], redirect),
   "metafield_definitions/create": e("A metafield definition was created.", ["cm.metafield_definition.create"], metafieldDefinition),
   "metafield_definitions/update": e("A metafield definition changed.", ["cm.metafield_definition.update", "cm.metafield_definition.pin", "cm.metafield_definition.unpin"], metafieldDefinition),
   "metafield_definitions/delete": e("A metafield definition was deleted.", ["cm.metafield_definition.delete"], metafieldDefinition),

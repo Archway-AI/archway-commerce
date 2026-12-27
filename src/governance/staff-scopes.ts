@@ -47,6 +47,7 @@ const PERSON_ACTIONS: Readonly<Record<string, readonly Scope[]>> = {
   "cm.gift_card.import": ["write_discounts"],
 };
 const PERSON_AREAS: Readonly<Record<string, readonly Scope[]>> = {
+  saved_search: ["write_settings"],
   app: ["write_apps"], platform_app: ["write_apps"], function: ["write_apps"], webhook: ["write_apps"],
   approval: ["write_settings"], brand: ["write_settings"], customer_account: ["write_settings"], email: ["write_settings"], media: ["write_settings"],
   import: ["write_settings"], key: ["write_settings"], local_delivery: ["write_settings"], metafield: ["write_settings"], metafield_definition: ["write_settings"],

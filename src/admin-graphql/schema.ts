@@ -41,6 +41,7 @@ import { locationMutationResolvers } from "./locations.ts";
 import { navigationMutationResolvers, navigationQueryResolvers } from "./navigation.ts";
 import { resolveMetafieldDefinition, metafieldDefinitionMutationResolvers, metafieldDefinitionQueryResolvers } from "./metafield-definitions.ts";
 import { giftCardMutationResolvers, giftCardQueryResolvers } from "./gift-cards.ts";
+import { expandSavedQuery, savedSearchMutationResolvers, savedSearchQueryResolvers } from "./saved-searches.ts";
 import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
 import { bulkOperationMutationResolvers, bulkOperationQueryResolvers } from "./bulk-operations.ts";
@@ -150,6 +151,7 @@ let schemaPromise: Promise<GraphQLSchema> | undefined;
 
 export const adminQueryResolvers = {
   ...queryResolvers,
+  ...savedSearchQueryResolvers,
   ...segmentQueryResolvers,
   ...giftCardQueryResolvers,
   ...identifierQueryResolvers,
@@ -206,6 +208,7 @@ export const adminMutationResolvers = {
   ...navigationMutationResolvers,
   ...metafieldDefinitionMutationResolvers,
   ...giftCardMutationResolvers,
+  ...savedSearchMutationResolvers,
   ...segmentMutationResolvers,
   ...mutationResolvers,
   ...appMutationResolvers,
@@ -250,6 +253,17 @@ export function adminGraphqlSchema(): Promise<GraphQLSchema> {
     const { url, src, originalSrc } = imageUrlResolvers<AdminGraphqlCtx>((ctx) => shopImageTransform(ctx.db, ctx.orgId));
     attach("Image", { url, src, originalSrc });
     attach("Metafield", { definition: resolveMetafieldDefinition });
+    // Expand saved selectors on both root and nested reads, inside the normal access guards.
+    // Mutation target selection takes a versioned snapshot separately before execution.
+    for (const type of Object.values(schema.getTypeMap())) {
+      if (!isObjectType(type) || type === schema.getMutationType()) continue;
+      for (const field of Object.values(type.getFields())) {
+        if (!field.args.some(arg => arg.name === "savedSearchId")) continue;
+        const resolve = field.resolve ?? adminFieldResolver;
+        field.resolve = async (source, args, ctx: AdminGraphqlCtx, info) => resolve(source,
+          args.savedSearchId == null ? args : await expandSavedQuery(ctx, field.name, args), ctx, info);
+      }
+    }
     installPersonalDataGuard(schema);
     // Last, so it wraps every resolver: an app's token is checked against the scopes it was granted (src/apps/guard.ts).
     installScopeGuard(schema, adminFieldResolver);

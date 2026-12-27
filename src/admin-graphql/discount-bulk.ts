@@ -15,9 +15,9 @@ type Method = "code" | "automatic" | "any";
 const errors = new Set([...DISCOUNT_CODES, "EXCEEDED_MAX", "TOO_MANY_ARGUMENTS", "MISSING_ARGUMENT"]);
 
 async function prepare(ctx: AdminGraphqlCtx, operation: DiscountBulkOperation, method: Method, args: Selection) {
-  const query = selectionQuery(args, ["code", "title", "tag", "method", "status"]);
+  const query = await selectionQuery(ctx, "PRICE_RULE", args, ["code", "title", "tag", "method", "status"]);
   const limit = discountBatchLimit(operation);
-  const field = args.ids ? "ids" : "search";
+  const field = args.ids ? "ids" : args.savedSearchId != null ? "savedSearchId" : "search";
   const keys = args.ids?.map((id, i) => {
     const gid = parseAdminGid(id);
     if (!gid || !isUuid(gid.id) || !["DiscountCodeNode", "DiscountAutomaticNode", "DiscountNode"].includes(gid.type)) {

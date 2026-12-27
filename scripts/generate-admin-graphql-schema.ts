@@ -49,6 +49,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   Menu: ["createdAt", "handle", "id", "isDefault", "items", "title", "translations"],
   ShopPolicy: ["id", "body", "createdAt", "title", "translations", "updatedAt", "url", "type"],
   QueryRoot: [
+    "automaticDiscountSavedSearches", "codeDiscountSavedSearches", "collectionSavedSearches", "discountRedeemCodeSavedSearches",
+    "draftOrderSavedSearches", "fileSavedSearches", "orderSavedSearches", "productSavedSearches", "urlRedirectSavedSearches",
     ...automaticFields.QueryRoot,
     ...purchaseFields.QueryRoot,
     ...publicationFields.QueryRoot,
@@ -105,6 +107,8 @@ export const FIELD_ALLOWLIST: Record<string, readonly string[]> = {
   TranslatableResource: ["resourceId", "translatableContent", "translations"],
   Translation: ["key", "locale", "market", "outdated", "updatedAt", "value"],
   Mutation: [
+    "urlRedirectBulkDeleteAll", "urlRedirectBulkDeleteByIds", "urlRedirectBulkDeleteBySavedSearch", "urlRedirectBulkDeleteBySearch",
+    "savedSearchCreate", "savedSearchUpdate", "savedSearchDelete",
     ...automaticFields.Mutation,
     ...publicationFields.Mutation,
     ...marketFields.Mutation,

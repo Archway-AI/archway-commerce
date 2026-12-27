@@ -225,12 +225,13 @@ function unsupported(message: string): never {
   throw new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
 }
 
-export function variantPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { savedSearchId?: string | null }) {
-  if (args.savedSearchId != null) unsupported("Saved searches are unavailable for variants.");
+export function variantPage(ctx: AdminGraphqlCtx, args: SearchPageArgs & { parentQuery?: string }) {
+  const filter = args.parentQuery == null ? variantFilter(ctx, args.query) : and(eq(variants.orgId, ctx.orgId),
+    sql`exists (select 1 from ${products} where ${parentProduct} and ${productFilter(ctx, args.parentQuery)})`);
   const column = variantSort[args.sortKey ?? ""];
   if (args.sortKey && args.sortKey !== "ID" && !column) unsupported(`Unsupported variant sort key: ${args.sortKey}.`);
   const sort: PageSort = { columns: column ? [column, variants.legacyId] : [variants.legacyId] };
-  return paginateInSql(ctx.db, variants, "ProductVariant", eq(variants.orgId, ctx.orgId), variantFilter(ctx, args.query), sort, args, (v) => v);
+  return paginateInSql(ctx.db, variants, "ProductVariant", eq(variants.orgId, ctx.orgId), filter, sort, args, (v) => v);
 }
 
 export type CountArgs = { query?: string | null; limit?: number | null; savedSearchId?: string | null };

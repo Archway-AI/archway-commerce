@@ -258,6 +258,17 @@ export function topicNeeds(topic: string): readonly string[] | null {
  */
 const PRODUCTS = ["write_products"];
 const CONTENT = ["write_content", "write_online_store_pages"];
+
+const SAVED_SEARCH_SCOPES: Record<string, readonly string[]> = {
+  PRODUCT: ["write_products"], COLLECTION: ["write_products"], ORDER: ["write_orders"],
+  DRAFT_ORDER: ["write_draft_orders"], PRICE_RULE: ["write_discounts"], DISCOUNT_REDEEM_CODE: ["write_discounts"],
+  URL_REDIRECT: ["write_online_store_navigation"], FILE: ["write_files"], INVENTORY_TRANSFER: ["write_inventory_transfers"],
+  PAGE: CONTENT, ARTICLE: CONTENT, BLOG: CONTENT,
+};
+
+export function savedSearchScopes(type: unknown): readonly string[] | null {
+  return typeof type === "string" && Object.hasOwn(SAVED_SEARCH_SCOPES, type) ? SAVED_SEARCH_SCOPES[type]! : null;
+}
 export const MERCHANT_ROUTING_SCOPES = ["write_merchant_managed_fulfillment_orders", "write_third_party_fulfillment_orders"] as const;
 export const FULFILLMENT_ORDER_WRITE_SCOPES = [
   "write_assigned_fulfillment_orders", "write_merchant_managed_fulfillment_orders", "write_third_party_fulfillment_orders",
@@ -308,7 +319,7 @@ const AREA_NEEDS: AreaNeeds = {
   pixel: null,
   // Named checkout links can carry a 100%-off code: a person's only. Follow-up: a Shopify-scope answer.
   checkout_link: null,
-  metafield: null, metafield_definition: null,
+  saved_search: null, metafield: null, metafield_definition: null,
   // Null (a person's only) for now. Each needs a Shopify-scope answer, which is a follow-up.
   // The return policy (RET2) is a shop setting Shopify's Admin API has no app scope for. Follow-up: a Shopify-scope answer.
   return_policy: null,
@@ -406,6 +417,7 @@ export function actionNeedsAll(action: string, params: Record<string, unknown> =
 
 /** What an app needs to run `action` with `params`; `null` when an app may never run it, or (a mixed metafieldsSet batch) when one scope cannot say it: see actionNeedsAll. */
 export function actionNeeds(action: string, params: Record<string, unknown> = {}): readonly string[] | null {
+  if (action === "cm.saved_search.manage") return savedSearchScopes((params.body as { resourceType?: unknown } | undefined)?.resourceType);
   if (action === "cm.order.cancel" && (params.body as { cancelSubscription?: unknown } | undefined)?.cancelSubscription === true) return null;
   if (action === "cm.metafield.set" || action === "cm.metafield.delete") {
     const groups = actionNeedsAll(action, params);

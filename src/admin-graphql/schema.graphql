@@ -7034,6 +7034,9 @@ type Mutation {
   returnCreate(returnInput: ReturnInput!): ReturnCreatePayload
   returnDeclineRequest(input: ReturnDeclineRequestInput!): ReturnDeclineRequestPayload
   returnRequest(input: ReturnRequestInput!): ReturnRequestPayload
+  savedSearchCreate(input: SavedSearchCreateInput!): SavedSearchCreatePayload
+  savedSearchDelete(input: SavedSearchDeleteInput!): SavedSearchDeletePayload
+  savedSearchUpdate(input: SavedSearchUpdateInput!): SavedSearchUpdatePayload
   segmentCreate(name: String!, query: String!): SegmentCreatePayload
   segmentDelete(id: ID!): SegmentDeletePayload
   segmentUpdate(id: ID!, name: String, query: String): SegmentUpdatePayload
@@ -7072,6 +7075,10 @@ type Mutation {
   tagsRemove(id: ID!, tags: [String!]!): TagsRemovePayload
   translationsRegister(resourceId: ID!, translations: [TranslationInput!]!): TranslationsRegisterPayload
   translationsRemove(resourceId: ID!, translationKeys: [String!]!, locales: [String!]!, marketIds: [ID!]): TranslationsRemovePayload
+  urlRedirectBulkDeleteAll: UrlRedirectBulkDeleteAllPayload
+  urlRedirectBulkDeleteByIds(ids: [ID!]!): UrlRedirectBulkDeleteByIdsPayload
+  urlRedirectBulkDeleteBySavedSearch(savedSearchId: ID!): UrlRedirectBulkDeleteBySavedSearchPayload
+  urlRedirectBulkDeleteBySearch(search: String!): UrlRedirectBulkDeleteBySearchPayload
   urlRedirectCreate(urlRedirect: UrlRedirectInput!): UrlRedirectCreatePayload
   urlRedirectDelete(id: ID!): UrlRedirectDeletePayload
   urlRedirectUpdate(id: ID!, urlRedirect: UrlRedirectInput!): UrlRedirectUpdatePayload
@@ -8477,6 +8484,7 @@ type QueryRoot {
   articleTags(sort: ArticleTagSort = ALPHABETICAL, limit: Int!): [String!]!
   articles(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: ArticleSortKeys = ID, query: String): ArticleConnection!
   assignedFulfillmentOrders(assignmentStatus: FulfillmentOrderAssignmentStatus, locationIds: [ID!], first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID): FulfillmentOrderConnection!
+  automaticDiscountSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   availableLocales: [Locale!]!
   blog(id: ID!): Blog
   blogs(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: BlogSortKeys = ID, query: String): BlogConnection!
@@ -8488,8 +8496,10 @@ type QueryRoot {
   channels(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): ChannelConnection!
   codeDiscountNode(id: ID!): DiscountCodeNode @deprecated
   codeDiscountNodeByCode(code: String!): DiscountCodeNode
+  codeDiscountSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   collection(id: ID!): Collection
   collectionByIdentifier(identifier: CollectionIdentifierInput!): Collection
+  collectionSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   collections(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: CollectionSortKeys = ID, query: String, savedSearchId: ID): CollectionConnection!
   collectionsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   currentAppInstallation: AppInstallation!
@@ -8507,11 +8517,14 @@ type QueryRoot {
   discountNodes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountSortKeys = ID, query: String, savedSearchId: ID): DiscountNodeConnection!
   discountNodesCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   discountRedeemCodeBulkCreation(id: ID!): DiscountRedeemCodeBulkCreation
+  discountRedeemCodeSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountCodeSortKeys = ID, query: String): SavedSearchConnection!
   discountTags(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DiscountTagSortKeys = ID, query: String): StringConnection!
   draftOrder(id: ID!): DraftOrder
   draftOrderAvailableDeliveryOptions(input: DraftOrderAvailableDeliveryOptionsInput!, search: String, localPickupFrom: Int, localPickupCount: Int, sessionToken: String): DraftOrderAvailableDeliveryOptions!
+  draftOrderSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   draftOrders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: DraftOrderSortKeys = ID, query: String, savedSearchId: ID): DraftOrderConnection!
   draftOrdersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
+  fileSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   fulfillment(id: ID!): Fulfillment
   fulfillmentOrder(id: ID!): FulfillmentOrder
   fulfillmentOrders(includeClosed: Boolean = false, first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: FulfillmentOrderSortKeys = ID, query: String): FulfillmentOrderConnection!
@@ -8553,6 +8566,7 @@ type QueryRoot {
   order(id: ID!): Order
   orderByIdentifier(identifier: OrderIdentifierInput!): Order
   orderEditSession(id: ID!): OrderEditSession
+  orderSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   orders(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: OrderSortKeys = PROCESSED_AT, query: String, savedSearchId: ID): OrderConnection!
   ordersCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   page(id: ID!): Page
@@ -8560,6 +8574,7 @@ type QueryRoot {
   pagesCount(limit: Int = 10000): Count
   product(id: ID!): Product
   productByHandle(handle: String!): Product @deprecated
+  productSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   productTags(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
   productTypes(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): StringConnection
   productVariant(id: ID!): ProductVariant
@@ -8603,6 +8618,7 @@ type QueryRoot {
   translatableResources(resourceType: TranslatableResourceType!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
   translatableResourcesByIds(resourceIds: [ID!]!, first: Int, after: String, last: Int, before: String, reverse: Boolean = false): TranslatableResourceConnection!
   urlRedirect(id: ID!): UrlRedirect
+  urlRedirectSavedSearches(first: Int, after: String, last: Int, before: String, reverse: Boolean = false): SavedSearchConnection!
   urlRedirects(first: Int, after: String, last: Int, before: String, reverse: Boolean = false, sortKey: UrlRedirectSortKeys = ID, query: String, savedSearchId: ID): UrlRedirectConnection!
   urlRedirectsCount(query: String, savedSearchId: ID, limit: Int = 10000): Count
   webhookSubscription(id: ID!): WebhookSubscription
@@ -9021,6 +9037,82 @@ type SEO {
 input SEOInput {
   title: String
   description: String
+}
+
+type SavedSearch implements Node {
+  createdAt: DateTime!
+  filters: [SearchFilter!]!
+  id: ID!
+  legacyResourceId: UnsignedInt64!
+  name: String!
+  query: String!
+  resourceType: SearchResultType!
+  searchTerms: String!
+}
+
+type SavedSearchConnection {
+  edges: [SavedSearchEdge!]!
+  nodes: [SavedSearch!]!
+  pageInfo: PageInfo!
+}
+
+input SavedSearchCreateInput {
+  resourceType: SearchResultType!
+  name: String!
+  query: String!
+}
+
+type SavedSearchCreatePayload {
+  savedSearch: SavedSearch
+  userErrors: [UserError!]!
+}
+
+input SavedSearchDeleteInput {
+  id: ID!
+}
+
+type SavedSearchDeletePayload {
+  deletedSavedSearchId: ID
+  shop: Shop!
+  userErrors: [UserError!]!
+}
+
+type SavedSearchEdge {
+  cursor: String!
+  node: SavedSearch!
+}
+
+input SavedSearchUpdateInput {
+  id: ID!
+  name: String
+  query: String
+}
+
+type SavedSearchUpdatePayload {
+  savedSearch: SavedSearch
+  userErrors: [UserError!]!
+}
+
+type SearchFilter {
+  key: String!
+  value: String!
+}
+
+enum SearchResultType {
+  CUSTOMER
+  DRAFT_ORDER
+  INVENTORY_TRANSFER
+  PRODUCT
+  COLLECTION
+  FILE
+  PAGE
+  BLOG
+  ARTICLE
+  URL_REDIRECT
+  PRICE_RULE
+  DISCOUNT_REDEEM_CODE
+  ORDER
+  BALANCE_TRANSACTION
 }
 
 type Segment implements Node {
@@ -10876,6 +10968,57 @@ type UrlRedirect implements Node {
   id: ID!
   path: String!
   target: String!
+}
+
+type UrlRedirectBulkDeleteAllPayload {
+  job: Job
+  userErrors: [UserError!]!
+}
+
+type UrlRedirectBulkDeleteByIdsPayload {
+  job: Job
+  userErrors: [UrlRedirectBulkDeleteByIdsUserError!]!
+}
+
+type UrlRedirectBulkDeleteByIdsUserError {
+  code: UrlRedirectBulkDeleteByIdsUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum UrlRedirectBulkDeleteByIdsUserErrorCode {
+  IDS_EMPTY
+}
+
+type UrlRedirectBulkDeleteBySavedSearchPayload {
+  job: Job
+  userErrors: [UrlRedirectBulkDeleteBySavedSearchUserError!]!
+}
+
+type UrlRedirectBulkDeleteBySavedSearchUserError {
+  code: UrlRedirectBulkDeleteBySavedSearchUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum UrlRedirectBulkDeleteBySavedSearchUserErrorCode {
+  SAVED_SEARCH_NOT_FOUND
+  INVALID_SAVED_SEARCH_QUERY
+}
+
+type UrlRedirectBulkDeleteBySearchPayload {
+  job: Job
+  userErrors: [UrlRedirectBulkDeleteBySearchUserError!]!
+}
+
+type UrlRedirectBulkDeleteBySearchUserError {
+  code: UrlRedirectBulkDeleteBySearchUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum UrlRedirectBulkDeleteBySearchUserErrorCode {
+  INVALID_SEARCH_ARGUMENT
 }
 
 type UrlRedirectConnection {
