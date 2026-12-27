@@ -109,6 +109,6 @@ export const tenderQueryResolvers = {
       }
     }, () => undefined);
     return paginateInSql(ctx.db, payments, kind, tenderScope(ctx), filter,
-      { columns: [payments.id] }, args, row => tender(ctx, row));
+      { columns: [payments.createdAt, payments.id] }, args, row => tender(ctx, row));
   },
 };
