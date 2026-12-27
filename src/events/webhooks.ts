@@ -1158,7 +1158,10 @@ function signableOnly(config: EventsConfig) {
     join base.cm__app_installations i on i.org_id = s.org_id and i.id = s.installation_id
     join base.cm__apps a on a.org_id = i.org_id and a.id = i.app_id
     where s.org_id = base.cm__webhook_deliveries.org_id and s.id = base.cm__webhook_deliveries.subscription_id and a.platform_app_id is not null)`;
-  return config.key ? sql` and not ${platform}` : sql` and ${platform}`;
+  // Guard with an uncorrelated InitPlan so Postgres does not pull the anti-join into a Hash Anti Join
+  // when cm__app_installations is empty (which drops index pathkeys and forces a scan + sort before LIMIT).
+  const hasPlatformApps = sql`exists (select 1 from base.cm__apps a where a.platform_app_id is not null)`;
+  return config.key ? sql` and (not ${hasPlatformApps} or not ${platform})` : sql` and (${hasPlatformApps} and ${platform})`;
 }
 
 const unsignedReason = (platform: boolean): string => platform
