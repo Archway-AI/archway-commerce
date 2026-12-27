@@ -1,4 +1,5 @@
 import type { CheckoutPaymentSelection } from "../checkout/payment-methods.ts";
+import type { FunctionUi } from "../functions/ui.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 // Drizzle models for the Archway Commerce tables in db/0001_core.sql (module `cm`, schema `base`).
 // The SQL migrations are authoritative; these models mirror them for typed queries, the way base-layer's
@@ -4987,6 +4988,8 @@ export const shopFunctions = base.table(
     id: uuid("id").notNull(),
     handle: text("handle").notNull(),
     title: text("title").notNull(),
+    description: text("description"),
+    ui: jsonb("ui").$type<FunctionUi>().notNull().default({ enableCreate: true, paths: { create: "/", details: "/" } }),
     apiType: text("api_type").$type<FunctionApiType>().notNull(),
     apiVersion: text("api_version").notNull(),
     target: text("target").$type<FunctionTarget>().notNull(),

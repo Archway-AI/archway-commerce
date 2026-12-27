@@ -75,6 +75,8 @@ function makeManifestV1() {
           {
             handle: "northwind-vip-discount",
             title: "Northwind VIP Discount",
+            description: "Save 10% on member orders.",
+            ui: { enableCreate: false, paths: { create: "/vip/new", details: "/vip/:id" } },
             target: "cart.lines.discounts.generate.run",
             discountClasses: ["PRODUCT", "ORDER"],
             wasm: "dist/vip.wasm",
@@ -113,6 +115,7 @@ function makeManifestV2() {
     extends: {
       commerce: {
         ...base.extends.commerce,
+        functions: base.extends.commerce.functions.map(fn => ({ ...fn, description: null, ui: { paths: { details: "/member/:id" } } })),
         oauth: {
           appUrl: "https://vip.northwind.example.com",
           redirectUrls: ["https://vip.northwind.example.com/auth/cb"],
@@ -350,6 +353,8 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(fns.functions.length, 1);
     assert.equal(fns.functions[0].handle, "northwind-vip-discount");
     assert.equal(fns.functions[0].enabled, false);
+    assert.equal(fns.functions[0].description, "Save 10% on member orders.");
+    assert.deepEqual(fns.functions[0].ui, { enableCreate: false, paths: { create: "/vip/new", details: "/vip/:id" } });
 
     const blocks = await s.ok("GET", "/checkout-blocks");
     assert.equal(blocks.blocks.length, 2);
@@ -423,6 +428,12 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(upgradeReplay.app.id, upgraded.app.id);
     assert.equal(upgradeReplay.app.source.pinnedSha, SHA_V2);
     assert.equal(upgradeReplay.accessToken, undefined);
+
+    const updatedFunction = await s.ok("GET", `/functions/${fns.functions[0].id}`);
+    assert.equal(updatedFunction.version, 2);
+    assert.equal(updatedFunction.description, null);
+    assert.deepEqual(updatedFunction.ui, { enableCreate: true, paths: { create: "/", details: "/member/:id" } });
+    assert.deepEqual(updatedFunction.configuration, { percentOff: 10 });
 
     const blocksAfterUpgrade = await s.ok("GET", "/checkout-blocks");
     assert.equal(blocksAfterUpgrade.blocks.length, 2);

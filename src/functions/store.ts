@@ -15,11 +15,13 @@ type FunctionRow = typeof shopFunctions.$inferSelect;
 type FunctionPublicRow = Omit<FunctionRow, "wasmBytes" | "deliveryInstallationId" | "paymentInstallationId" | "validationInstallationId">;
 type FunctionRunRow = typeof functionRuns.$inferSelect;
 
-const FUNCTION_PUBLIC_COLUMNS = {
+export const FUNCTION_PUBLIC_COLUMNS = {
   orgId: shopFunctions.orgId,
   id: shopFunctions.id,
   handle: shopFunctions.handle,
   title: shopFunctions.title,
+  description: shopFunctions.description,
+  ui: shopFunctions.ui,
   apiType: shopFunctions.apiType,
   apiVersion: shopFunctions.apiVersion,
   target: shopFunctions.target,
@@ -46,6 +48,8 @@ export const functionView = (row: FunctionPublicRow) => ({
   id: row.id,
   handle: row.handle,
   title: row.title,
+  description: row.description,
+  ui: row.ui,
   apiType: row.apiType,
   apiVersion: row.apiVersion,
   target: row.target,
@@ -171,7 +175,7 @@ export async function invalidateDeployments(
   for (const fn of modules) await queueFunctionUpdate(tx, orgId, fn, installationId);
 }
 
-function deploymentScope(target: FunctionRow["target"]) {
+export function deploymentScope(target: FunctionRow["target"]) {
   switch (target) {
     case CART_TRANSFORM_TARGET: return "write_cart_transforms";
     case DELIVERY_OPTIONS_TRANSFORM_TARGET: return "write_delivery_customizations";
@@ -235,6 +239,8 @@ export async function installFunction(tx: Tx, orgId: string, input: InstallFunct
       validationInstallationId,
       handle: input.handle,
       title: input.title,
+      description: input.description,
+      ui: input.ui,
       apiType: input.apiType,
       apiVersion: input.apiVersion,
       target: input.target,

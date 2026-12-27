@@ -8,6 +8,7 @@ import { OWNER_TYPES } from "../content/data.ts";
 import { parseType } from "../content/values.ts";
 import { EVENT_CATALOGUE } from "../events/catalogue.ts";
 import { isPublicAddress, isPublicHost } from "../events/egress.ts";
+import { functionMetadata, type FunctionUiInput } from "../functions/ui.ts";
 import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { isScopeHandle } from "./scopes.ts";
 
@@ -54,6 +55,8 @@ export type ConsoleSurfaceSpec = {
 export type CommerceFunctionSpec = {
   handle: string;
   title: string;
+  description?: string | null;
+  ui?: FunctionUiInput;
   target: CommerceFunctionTarget;
   discountClasses?: ("PRODUCT" | "ORDER" | "SHIPPING")[];
   wasm: string;
@@ -635,6 +638,11 @@ function validateCommerceExtension(
           seenHandles.add(f.handle);
         }
         if (!isNonEmptyStr(f.title, 100)) errors.push(`extends.commerce.functions[${i}].title is required`);
+        try {
+          functionMetadata(f);
+        } catch (e) {
+          errors.push(`extends.commerce.functions[${i}].${(e as Error).message}`);
+        }
         if (f.target === CART_TRANSFORM_TARGET) {
           errors.push(`extends.commerce.functions[${i}].target cart.transform.run requires a standalone deployment. Install the app with write_cart_transforms, deploy at POST /admin/v1/orgs/:orgId/functions with appId, then call cartTransformCreate.`);
         } else if (!COMMERCE_FUNCTION_TARGETS.some(target => target === f.target)) {

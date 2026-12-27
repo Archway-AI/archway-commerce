@@ -2,10 +2,11 @@
 // and validates Wasm module bytes, SHA-256 digest, GraphQL input query, discount classes, and
 // DiscountCombinesWithInput before a function is stored.
 import { createHash } from "node:crypto";
-import { uuid, WriteError } from "../admin/input.ts";
+import { UserError, uuid, WriteError } from "../admin/input.ts";
 import type { UserErrorEntry } from "../admin/input.ts";
 import type { FunctionApiType, FunctionDiscountClass, FunctionTarget } from "../db/schema.ts";
 import { validateFunctionModule } from "./host.ts";
+import { functionMetadata, type FunctionUi } from "./ui.ts";
 import { validateInputQuery } from "./input.ts";
 import { MAX_CONFIGURATION_BYTES, MAX_MODULE_BYTES } from "./limits.ts";
 import { CART_TRANSFORM_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET, FUNCTION_TARGETS, LINES_DISCOUNT_TARGET, isFunctionTarget } from "./targets.ts";
@@ -20,6 +21,8 @@ export type InstallFunctionInput = {
   appId?: string;
   handle: string;
   title: string;
+  description?: string | null;
+  ui?: FunctionUi;
   apiType: FunctionApiType;
   apiVersion: string;
   target: FunctionTarget;
@@ -51,6 +54,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "appId",
   "handle",
   "title",
+  "description",
+  "ui",
   "apiType",
   "apiVersion",
   "target",
@@ -114,6 +119,14 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     errors.push(err(["title"], "title must be at most 255 characters"));
   } else {
     title = raw.title;
+  }
+
+  let metadata;
+  try {
+    metadata = functionMetadata(raw);
+  } catch (error) {
+    if (!(error instanceof UserError)) throw error;
+    errors.push({ field: error.field, code: error.code, message: error.message });
   }
 
   let target: FunctionTarget = DEFAULT_TARGET;
@@ -312,6 +325,7 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
     ...(appId ? { appId } : {}),
     handle,
     title,
+    ...metadata,
     apiType,
     apiVersion,
     target,

@@ -415,6 +415,8 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
       const installRes = await adminCall("POST", "/functions", ownerKey, {
         handle: "rust-sample-discount",
         title: "Rust Sample Discount",
+        description: "Take 20% off selected products.",
+        ui: { enableCreate: false, paths: { details: "/settings/:id" } },
         inputQuery: SAMPLE_QUERY,
         wasmBase64: SAMPLE_BASE64,
         wasmSha256: SAMPLE_SHA256,
@@ -425,6 +427,8 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
       assert.equal(installRes.status, 201, JSON.stringify(installRes.json));
       const fn = installRes.json;
       assert.equal(fn.handle, "rust-sample-discount");
+      assert.equal(fn.description, "Take 20% off selected products.");
+      assert.deepEqual(fn.ui, { enableCreate: false, paths: { create: "/", details: "/settings/:id" } });
       assert.equal(fn.enabled, false);
       assert.equal(fn.version, 1);
       assert.equal(fn.wasmSha256, SAMPLE_SHA256);
@@ -449,6 +453,8 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
       const fetched = await adminCall("GET", `/functions/${fn.id}`, staffKey);
       assert.equal(fetched.status, 200);
       assert.equal(fetched.json.id, fn.id);
+      assert.equal(fetched.json.description, fn.description);
+      assert.deepEqual(fetched.json.ui, fn.ui);
       assert.equal("wasmBytes" in fetched.json, false);
 
       // Verify outbox row `functions/update` matches EVENT_CATALOGUE schema.

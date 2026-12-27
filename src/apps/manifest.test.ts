@@ -248,6 +248,15 @@ describe("archway.app.v1 manifest validator", () => {
     assert.ok(oauthRes.warnings.some((w) => w.includes("read_customers")));
   });
 
+  test("names the rejected Function and nested setting during manifest inspection", () => {
+    const manifest = baseZeroHostManifest();
+    const fn = manifest.extends.commerce.functions[0];
+    Object.assign(fn, { ui: { paths: { details: "/%2e./elsewhere" } } });
+    const result = validateAppManifest(manifest);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.errors.join(" "), /extends\.commerce\.functions\[0\]\.ui\.paths\.details/);
+  });
+
   test("rejects reserved slugs, unknown Commerce scopes, unknown webhook topics, bad hashes, and invalid metafield owners", () => {
     const reserved = validateAppManifest(baseZeroHostManifest({ slug: "commerce" }));
     assert.equal(reserved.ok, false);

@@ -18,7 +18,7 @@ import {
 } from "../db/schema.ts";
 import { createSubscription, deleteSubscription, type EventsConfig } from "../events/webhooks.ts";
 import { gid } from "../format.ts";
-import { assertCustomizationCapacity, functionEvent, lockFunctionActivation, ordinaryFunction, setFunctionEnabled } from "../functions/store.ts";
+import { assertCustomizationCapacity, FUNCTION_PUBLIC_COLUMNS, functionEvent, lockFunctionActivation, ordinaryFunction, setFunctionEnabled } from "../functions/store.ts";
 import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
@@ -214,6 +214,8 @@ async function reconcileAppFunctions(
         .update(shopFunctions)
         .set({
           title: fn.title,
+          description: fn.description ?? null,
+          ui: fn.ui,
           apiType: fn.apiType,
           apiVersion: fn.apiVersion,
           target: fn.target,
@@ -231,31 +233,7 @@ async function reconcileAppFunctions(
           version: owned.version + 1,
         })
         .where(and(eq(shopFunctions.orgId, orgId), eq(shopFunctions.id, owned.id)))
-        .returning({
-          orgId: shopFunctions.orgId,
-          id: shopFunctions.id,
-          handle: shopFunctions.handle,
-          title: shopFunctions.title,
-          apiType: shopFunctions.apiType,
-          apiVersion: shopFunctions.apiVersion,
-          target: shopFunctions.target,
-          exportName: shopFunctions.exportName,
-          inputQuery: shopFunctions.inputQuery,
-          wasmSha256: shopFunctions.wasmSha256,
-          wasmSizeBytes: shopFunctions.wasmSizeBytes,
-          discountClasses: shopFunctions.discountClasses,
-          combinesWithProduct: shopFunctions.combinesWithProduct,
-          combinesWithOrder: shopFunctions.combinesWithOrder,
-          combinesWithShipping: shopFunctions.combinesWithShipping,
-          configuration: shopFunctions.configuration,
-          enabled: shopFunctions.enabled,
-          startsAt: shopFunctions.startsAt,
-          endsAt: shopFunctions.endsAt,
-          createdAt: shopFunctions.createdAt,
-          updatedAt: shopFunctions.updatedAt,
-          version: shopFunctions.version,
-          appId: shopFunctions.appId,
-        });
+        .returning(FUNCTION_PUBLIC_COLUMNS);
       await queue(tx, orgId, "functions/update", functionEvent(updated));
       if (opts.enableFunctions && !updated.enabled) {
         await setFunctionEnabled(tx, orgId, updated.id, updated.version, true);
@@ -283,6 +261,8 @@ async function reconcileAppFunctions(
         appId,
         handle: fn.handle,
         title: fn.title,
+        description: fn.description ?? null,
+        ui: fn.ui,
         apiType: fn.apiType,
         apiVersion: fn.apiVersion,
         target: fn.target,
@@ -301,31 +281,7 @@ async function reconcileAppFunctions(
         enabled: false,
         version: 1,
       })
-      .returning({
-        orgId: shopFunctions.orgId,
-        id: shopFunctions.id,
-        handle: shopFunctions.handle,
-        title: shopFunctions.title,
-        apiType: shopFunctions.apiType,
-        apiVersion: shopFunctions.apiVersion,
-        target: shopFunctions.target,
-        exportName: shopFunctions.exportName,
-        inputQuery: shopFunctions.inputQuery,
-        wasmSha256: shopFunctions.wasmSha256,
-        wasmSizeBytes: shopFunctions.wasmSizeBytes,
-        discountClasses: shopFunctions.discountClasses,
-        combinesWithProduct: shopFunctions.combinesWithProduct,
-        combinesWithOrder: shopFunctions.combinesWithOrder,
-        combinesWithShipping: shopFunctions.combinesWithShipping,
-        configuration: shopFunctions.configuration,
-        enabled: shopFunctions.enabled,
-        startsAt: shopFunctions.startsAt,
-        endsAt: shopFunctions.endsAt,
-        createdAt: shopFunctions.createdAt,
-        updatedAt: shopFunctions.updatedAt,
-        version: shopFunctions.version,
-        appId: shopFunctions.appId,
-      });
+      .returning(FUNCTION_PUBLIC_COLUMNS);
     await queue(tx, orgId, "functions/update", functionEvent(inserted));
     if (opts.enableFunctions) {
       await setFunctionEnabled(tx, orgId, inserted.id, inserted.version, true);
