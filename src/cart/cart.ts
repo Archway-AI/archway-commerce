@@ -16,7 +16,7 @@ import type { PricingInputs } from "../pricing/load.ts";
 import { adjustedUnit, loadPlans, noPlans, planContext, planIdsOf } from "../subscriptions/plans.ts";
 import type { PlanContext, PlanInfo } from "../subscriptions/plans.ts";
 import { presentDiscount, presentInputs, presentLine, presentPlan } from "../markets/apply.ts";
-import { applyCartMarket, rateMemo, shopMarkets, unpackMarkets } from "../markets/store.ts";
+import { applyCartMarket, rateMemo, shopMarkets, unmatchedCountry, unpackMarkets } from "../markets/store.ts";
 import type { RateMemo } from "../markets/store.ts";
 import { mergeCartMetafields, parseCartMetafields, type CartMetafieldInput } from "./metafields.ts";
 import { priceCart } from "./pricing.ts";
@@ -65,7 +65,7 @@ export type CreateInput = {
 };
 
 export type CartChange =
-  | { kind: "create"; input: CreateInput }
+  | { kind: "create"; input: CreateInput; forCheckout?: boolean }
   | { kind: "add"; lines: AddLine[] }
   | { kind: "update"; lines: UpdateLine[] }
   | { kind: "remove"; lineIds: string[]; viewKeys?: string[] | null }
@@ -764,6 +764,11 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       cart.verifiedCustomerId = principal.customerId;
       cart.verifiedSessionId = principal.sessionId;
       cart.buyerEmail = principal.email;
+    }
+    // A buy link spends a use on redirect. Refuse an unsupported destination before the cart is saved.
+    if (change.kind === "create" && change.forCheckout &&
+        unmatchedCountry(markets, cart.deliveryAddress?.countryCode || cart.buyerCountry || shop.country)) {
+      return fail(userError(["input", "buyerIdentity", "countryCode"], "Choose a country served by this shop to check out."));
     }
     // Every write puts the cart in the market that serves its country now: a new cart, a changed country, or a market that was disabled since.
     await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);

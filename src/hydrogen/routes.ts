@@ -111,7 +111,7 @@ export function hydrogenRoutes(db: Db, deps: HydrogenDeps, limiter = makeLimiter
   const toCheckout = async (c: Context, orgId: string, input: CreateInput, event: string): Promise<Response | false> => {
     const ctx: Ctx = { orgId, db, country: null, language: null };
     try {
-      const made = await writeCart(ctx, { kind: "create", input });
+      const made = await writeCart(ctx, { kind: "create", input, forCheckout: true });
       // A line Archway cannot sell (unknown, unavailable) refuses the whole cart. A sold-out line stays in the answer at quantity 0 (as Shopify's does),
       // so a cart with no line above 0 has nothing to check out.
       if (!made.cart || !made.cart.entries.some((e) => e.line.quantity > 0)) return false;

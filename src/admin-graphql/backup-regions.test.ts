@@ -8,6 +8,7 @@ import { withTx } from "../db/client.ts";
 import { govRequests, outbox, shops } from "../db/schema.ts";
 import { cartIn, marketWorld, startCheckout } from "../markets/test-support.ts";
 import { ADMIN_TOKEN, orderWorld, type Json, type OrderWorld } from "../orders/test-support.ts";
+import { hydrogenRoutes } from "../hydrogen/routes.ts";
 import { createApp as server } from "../server.ts";
 
 const region = "id name createdAt ... on MarketRegionCountry { code currency { currencyCode } }";
@@ -197,4 +198,28 @@ test("a shop with only a draft market can still take home orders and refuses a d
   await w.ok("PATCH", `/markets/${market.uuid}`, { expectedVersion: market.version + 1, enabled: false });
   assert.equal((await call(w, read)).data.backupRegion.code, "IE");
   assert.deepEqual((await events(w)).map(r => (r.payload as Json).code), ["GB", "IE"]);
+});
+
+test("an unserved country never consumes a single-use buy link before an eligible buyer opens it", async t => {
+  const w = await orderWorld("regionlink");
+  t.after(() => w.done());
+  await w.ok("POST", "/markets", {
+    name: "Britain", regions: [{ countryCode: "GB" }], currencySettings: { baseCurrency: "CAD" },
+  }, 201);
+  const link = await w.ok("POST", "/checkout-links", {
+    title: "Regional", slug: "gb-only", maxUses: 1, lines: [{ variantLegacyId: w.shop.A.gid.split("/").at(-1), quantity: 1 }],
+  }, 201);
+  const buy = hydrogenRoutes(w.db, {
+    orgId: w.shop.orgId, publicUrl: "http://archway.test", storefrontUrl: "http://store.test", checkoutOrigin: "http://archway.test",
+  });
+  const uses = async () => (await w.ok("GET", `/checkout-links/${link.id}`, undefined)).usesCount;
+  for (const hint of ["", "?checkout[shipping_address][country]=US"]) {
+    const result = await buy.request(`/buy/${link.slug}${hint}`);
+    assert.equal(result.status, 302);
+    assert.equal(result.headers.get("location"), "http://store.test");
+    assert.equal(await uses(), 0);
+  }
+  const redeemed = await buy.request(`/buy/${link.slug}?checkout[shipping_address][country]=GB`);
+  assert.match(redeemed.headers.get("location")!, /checkouts\/cn/);
+  assert.equal(await uses(), 1);
 });

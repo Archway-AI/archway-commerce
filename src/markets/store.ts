@@ -91,8 +91,8 @@ export function rateMemo(shopCurrency: string, list: PackedRates): RateMemo {
 }
 
 /** The shop's currency (trimmed), its markets (unpackMarkets) and their rates (rateMemo), in one statement. No row when the shop does not exist. */
-export const shopMarkets = prepared<[orgId: string], { currency: string; markets: PackedMarkets; rates: PackedRates }>("shop_markets", sql`
-  select trim(s.currency) as currency, ${packedMarkets} as markets, ${packedRates(sql`s.currency`)} as rates from base.cm__shops s where s.org_id = $1`);
+export const shopMarkets = prepared<[orgId: string], { country: string; currency: string; markets: PackedMarkets; rates: PackedRates }>("shop_markets", sql`
+  select trim(s.country) as country, trim(s.currency) as currency, ${packedMarkets} as markets, ${packedRates(sql`s.currency`)} as rates from base.cm__shops s where s.org_id = $1`);
 
 /** Full lists use the primary market first. Cursor pages use the shop's (org_id, id) index. */
 export async function readMarkets(q: Queryable, orgId: string, page?: { limit: number; after: string | undefined }): Promise<Market[]> {

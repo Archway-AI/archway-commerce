@@ -23,8 +23,8 @@ export async function planBackupRegion(db: Queryable, orgId: string, code: unkno
   const active = (await readMarkets(db, orgId)).filter(m => m.enabled);
   const market = assignedMarket(active, code);
   if (!shop || (!market && (code !== shop.country.trim() || active.some(m => m.countries.length)))) throw unavailable();
-  if (version !== undefined && shop.version !== version) throw stale();
-  return { id: market?.id ?? null, expectedVersion: market?.version ?? 0, regionVersion: shop.version, countryCode: code };
+  // Preserve the submitted version in the request digest. Only fresh writes compare it under the shop lock.
+  return { id: market?.id ?? null, expectedVersion: market?.version ?? 0, regionVersion: version ?? shop.version, countryCode: code };
 }
 
 type BackupPlan = Awaited<ReturnType<typeof planBackupRegion>>;
