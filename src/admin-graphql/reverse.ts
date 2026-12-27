@@ -3,6 +3,7 @@ import { ordersCutoff } from "../apps/guard.ts";
 import { orders, returnDispositions, returnLines, returns, reverseDeliveries, reverseDeliveryLines } from "../db/schema.ts";
 import { iso } from "../format.ts";
 import { deliveriesOf, type Delivery } from "../returns/delivery.ts";
+import { deliveriesAtReceipt } from "../returns/history.ts";
 import { computeRestockingFee } from "../returns/policy.ts";
 import { dispositionComplete, dispositionsOf, type Disposition } from "../returns/reverse.ts";
 import type { OrderRow, ReturnLineRow, ReturnRow } from "../returns/store.ts";
@@ -37,8 +38,9 @@ export function returnLinesOf(ctx: ReturnContext, returnId: string) {
   });
 }
 
-function historyOf(ctx: AdminGraphqlCtx, returnId: string) {
-  return once(ctx, `reverse-dispositions:${returnId}`, () => dispositionsOf(ctx.db, ctx.orgId, returnId));
+function historyOf(ctx: ReturnContext, returnId: string) {
+  const ids = ctx.returnReceipt?.related?.find(row => row.id === returnId)?.inspectionIds;
+  return once(ctx, `reverse-dispositions:${returnId}`, () => dispositionsOf(ctx.db, ctx.orgId, returnId, ids));
 }
 
 function shipmentLines(ctx: ReturnContext, ret: ReturnRow) {
@@ -58,9 +60,10 @@ function shipmentLines(ctx: ReturnContext, ret: ReturnRow) {
 function returnDeliveries(ctx: ReturnContext, ret: ReturnRow) {
   return once(ctx, `reverse-deliveries:${ret.id}`, async () => {
     // Receipts predating the delivery table cannot contain a shipment.
+    const related = ctx.returnReceipt?.related?.find(row => row.id === ret.id);
     const deliveries = ctx.returnReceipt?.row.id === ret.id
       ? ctx.returnReceipt.deliveries ?? []
-      : await deliveriesOf(ctx.db, ctx.orgId, ret.id);
+      : related?.packages ? await deliveriesAtReceipt(ctx.db, ctx.orgId, related) : await deliveriesOf(ctx.db, ctx.orgId, ret.id);
     // A removal trims the tail of the return line. Intersect each package with
     // the quantity at the receipt, preserving the original packing record.
     const expected = new Map((await returnLinesOf(ctx, ret.id)).map(line => [line.id, line.quantity]));

@@ -123,7 +123,11 @@ describe("Admin return processing", () => {
       assert.deepEqual(resolved.userErrors, []);
       assert.deepEqual(await inspect(), resolved);
       assert.equal((await w.level(w.shop.A.id)).on_hand, before.on_hand + 1);
-      assert.equal((await read(current.id)).reverseFulfillmentOrders.nodes[0].status, "CLOSED");
+      const final = await read(current.id);
+      assert.equal(final.reverseFulfillmentOrders.nodes[0].status, "CLOSED");
+      assert.equal(final.status, "CLOSED");
+      assert.ok(final.closedAt);
+      assert.equal((await w.events("returns/close")).filter(e => e.admin_graphql_api_id === current.id).length, 1);
     }
   });
 

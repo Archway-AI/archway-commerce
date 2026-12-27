@@ -139,7 +139,7 @@ export function returnNode(ctx: ReturnContext, order: OrderRow, ret: ReturnRow) 
   return {
     __typename: "Return",
     reverseFulfillmentOrders: reverseOrders(ctx, order, ret),
-    ...returnRefundResolvers(ctx, order, ret.id, ctx.returnReceipt?.row.id === ret.id ? ctx.returnReceipt : undefined),
+    ...returnRefundResolvers(ctx, order, ret.id, ctx.returnReceipt?.row.orderId === order.id ? ctx.returnReceipt : undefined),
     id: adminGid("Return", ret.legacyId),
     name: returnName(order, ret),
     order: () => orderNode(ctx, order),

@@ -61,10 +61,11 @@ function presentDisposition(row: typeof returnDispositions.$inferSelect): Dispos
   return { id, returnLineItemId, deliveryLineId, quantity, dispositionType, locationId, createdAt: createdAt.toISOString() };
 }
 
-export async function dispositionsOf(db: Queryable, orgId: string, returnId: string) {
+export async function dispositionsOf(db: Queryable, orgId: string, returnId: string, ids?: string[]) {
+  if (ids && !ids.length) return [];
   const rows = await db.select({ disposition: returnDispositions }).from(returnDispositions)
     .innerJoin(returnLines, and(eq(returnLines.orgId, returnDispositions.orgId), eq(returnLines.id, returnDispositions.returnLineItemId)))
-    .where(and(eq(returnDispositions.orgId, orgId), eq(returnLines.returnId, returnId)))
+    .where(and(eq(returnDispositions.orgId, orgId), eq(returnLines.returnId, returnId), ids && inArray(returnDispositions.id, ids)))
     .orderBy(asc(returnDispositions.createdAt), asc(returnDispositions.requestId), asc(returnDispositions.position));
   // The log is append-only. Show only the still-undecided part of each
   // inspection, preserving its ID and the earlier receipt's original counts.
@@ -256,7 +257,7 @@ async function applyDispositions(
   const detail = await returnDetail(tx, orgId, id);
   if (restocks.size) await queueReturnEvent(tx, orgId, "returns/restock", detail);
   const dispositions = previous.filter(row => row.quantity > 0).concat(current);
-  if (added.some(row => row.resolvesDispositionId) && await closeIfFullyProcessed(tx, orgId, detail, dispositions)) {
+  if ((source === "reverse" || added.some(row => row.resolvesDispositionId)) && await closeIfFullyProcessed(tx, orgId, detail, dispositions)) {
     await queueReturnEvent(tx, orgId, "returns/close", detail, false);
   }
   return { return: presentReturn(detail), dispositions };

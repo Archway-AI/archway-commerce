@@ -173,6 +173,40 @@ describe("Removing missing goods through the Shopify Admin API client", () => {
     assert.deepEqual(await reduce(1, "remove-one"), original);
   });
 
+  test("the saved order excludes later inspections and label corrections on another return", async () => {
+    const { id, lines, start } = await open(false, 1);
+    const other = (await start("sibling-with-parcel")).return;
+    const [group] = other.reverseFulfillmentOrders.nodes;
+    const shipping = (await gql(pack, { id: group.id }, "parcel-before-change")).reverseDeliveryCreateWithShipping;
+    assert.deepEqual(shipping.userErrors, []);
+    const selection = mutation.replace("nodes { id totalQuantity status }", `nodes { id totalQuantity status
+      reverseFulfillmentOrders(first:5) { nodes {
+        lineItems(first:5) { nodes { dispositions { type quantity } } }
+        reverseDeliveries(first:5) { nodes {
+          deliverable { ... on ReverseDeliveryShippingDeliverable { tracking { number } } }
+        } }
+      } }
+    }`);
+    const remove = async () => (await gql(selection, { id, items: [{ returnLineItemId: lines[0].id, quantity: 1 }] },
+      "sibling-before-change")).removeFromReturn;
+    const original = await remove();
+    assert.deepEqual(original.userErrors, []);
+    const sibling = original.return.order.returns.nodes.find((row: Json) => row.id === other.id);
+    const [prior] = sibling.reverseFulfillmentOrders.nodes;
+    assert.deepEqual(prior.lineItems.nodes[0].dispositions, []);
+    assert.equal(prior.reverseDeliveries.nodes[0].deliverable.tracking.number, "10001");
+    const changed = await gql(`mutation($id:ID!) {
+      reverseDeliveryShippingUpdate(reverseDeliveryId:$id,trackingInput:{number:"90009"},notifyCustomer:false) { userErrors { message } }
+    }`, { id: shipping.reverseDelivery.id }, "sibling-label");
+    assert.deepEqual(changed.reverseDeliveryShippingUpdate.userErrors, []);
+    const inspected = await gql(`mutation($id:ID!) {
+      reverseFulfillmentOrderDispose(dispositionInputs:[{ reverseFulfillmentOrderLineItemId:$id,
+        quantity:1,dispositionType:NOT_RESTOCKED }]) { userErrors { message } }
+    }`, { id: group.lineItems.nodes[0].id }, "sibling-check");
+    assert.deepEqual(inspected.reverseFulfillmentOrderDispose.userErrors, []);
+    assert.deepEqual(await remove(), original);
+  });
+
   test("a delayed approval asks only for the missing balance and stops after final removal", async () => {
     const { order, reduce } = await open();
     await settleBackgroundEmails();

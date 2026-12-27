@@ -82,6 +82,7 @@ import { minorAsNumber } from "../money/money.ts";
 import { paymentLinkOf, reminderBalance } from "./notice-queue.ts";
 import type { DeliveredRender, Delivery, LocalFulfillmentHandle } from "../notifications/deliver-hook.ts";
 import { deliveryMethodOf } from "../fulfillment/orders.ts";
+import { RETURN_LABEL_STATUSES } from "../fulfillment/labels.ts";
 import { deliveryInstructions } from "../fulfillment/local-delivery.ts";
 
 import { DISPATCHED_TOPICS, EMAIL_TOPICS, TRIGGERED_TOPICS } from "./topics.ts";
@@ -330,7 +331,7 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date)
         .innerJoin(orders, and(eq(orders.orgId, shippingLabels.orgId), eq(orders.id, shippingLabels.orderId)))
         .innerJoin(returns, and(eq(returns.orgId, shippingLabels.orgId), eq(returns.id, shippingLabels.returnId), eq(returns.orderId, orders.id)))
         .where(and(eq(shippingLabels.orgId, orgId), eq(shippingLabels.id, text(payload.id)),
-          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased"), eq(returns.status, "open")));
+          eq(shippingLabels.direction, "return"), eq(shippingLabels.status, "purchased"), inArray(returns.status, RETURN_LABEL_STATUSES)));
       if (!record?.order.email || !record.label.labelUrl || !record.label.returnId || record.order.cancelledAt) throw new Skip("return label or recipient unavailable");
       await expectedItems(db, orgId, record.order.id, record.label.returnId);
       const { label, order } = record;
