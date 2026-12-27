@@ -948,10 +948,10 @@ const replacementRefusal = (mayReadPersonalData: boolean, onGraphql: boolean, or
   return mayReadPersonalData ? refundError(409, message, null, "CONFLICT") : refundError(403, message, null, "ACCESS_DENIED");
 };
 
-/** The route's check, from a read of the order: refuses a requester who may not read personal data (or any requester on Admin GraphQL) when the refund would make a replacement card. Call after `checkRefund`. */
-export async function refuseReplacementCard(q: Queryable, orgId: string, input: RefundInput, mayReadPersonalData: boolean, onGraphql = false): Promise<void> {
+/** The route's check, from a read of the order: refuses a requester who may not read personal data (or any requester on Admin GraphQL) when the refund would make a replacement card. Call before `checkRefund` so replacement-card refusals precede tender mismatches. */
+export async function refuseReplacementCard(q: Queryable, orgId: string, input: RefundInput, mayReadPersonalData: boolean, onGraphql = false, requestId?: string): Promise<void> {
   if (mayReadPersonalData && !onGraphql) return;
-  const { order, sales, amountMinorBig } = await checkRefund(q, orgId, input, false, undefined, { skipTenderCheck: true });
+  const { order, sales, amountMinorBig } = await checkRefund(q, orgId, input, false, requestId, { skipTenderCheck: true });
   const { unusable, remaining } = await splitGiftShare(q, order, amountMinorBig, sales, async (id) => {
     const [card] = await q.select().from(giftCards).where(and(eq(giftCards.orgId, orgId), eq(giftCards.id, id)));
     return card!;
@@ -982,7 +982,9 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     }
     const stored = locked && await readPlan(tx, locked, requestId);
     if (stored) return { plan: stored, resumed: true, paypal };
-    if (!mayReadPersonalData || onGraphql) await refuseReplacementCard(tx, orgId, input, mayReadPersonalData, onGraphql);
+    if ((!mayReadPersonalData || onGraphql) && input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
+      await refuseReplacementCard(tx, orgId, input, mayReadPersonalData, onGraphql, requestId);
+    }
     const { order, sales, math, amountMinor, amountMinorBig } = await checkRefund(tx, orgId, input, true, requestId);
     if (!input.returnId && !input.refundLineItems?.length) await flagRefundBeyondEdits(tx, order, amountMinorBig, `Refund ${requestId} by ${await requesterOf(tx, orgId, requestId)}`);
     let processedReturn;

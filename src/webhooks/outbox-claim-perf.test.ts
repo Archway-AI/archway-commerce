@@ -505,8 +505,9 @@ describe("4. shared claims on one hot shop never cap below the batch", () => {
     t = await testDatabase("claimhot");
     orgId = (await seedShop(t.db)).orgId;
     await t.pool.query("update base.cm__shops set staff_notification_addresses = '{staff@shop.example}' where org_id = $1", [orgId]);
+    const subId = randomUUIDv7();
     await t.pool.query(`insert into base.cm__webhook_subscriptions (org_id, id, legacy_id, topic, callback_url, created_at)
-      values ($1, $2, 1, 'fulfillment_orders/moved', 'https://hook.example/moved', $3::timestamptz - interval '1 hour')`, [orgId, randomUUIDv7(), now]);
+      values ($1, $2, 1, 'fulfillment_orders/moved', 'https://hook.example/moved', $3::timestamptz - interval '1 hour')`, [orgId, subId, now]);
     // 100 due rows for each queue, all for this one shop.
     await t.pool.query(`
       insert into base.cm__outbox (org_id, id, topic, payload, email_recipient, created_at, next_attempt_at)
@@ -518,7 +519,11 @@ describe("4. shared claims on one hot shop never cap below the batch", () => {
     assert.equal(await fanOut(t.db, now), DUE);
     await t.pool.query(`update base.cm__webhook_deliveries d set next_attempt_at = o.next_attempt_at, created_at = o.created_at
       from base.cm__outbox o where d.org_id = o.org_id and d.outbox_id = o.id`);
-    await t.pool.query("analyze base.cm__outbox; analyze base.cm__webhook_deliveries");
+    // Historical non-due deliveries keep cm__webhook_deliveries above a 2-page table so the planner picks the partial claim index as in production.
+    await t.pool.query(`insert into base.cm__webhook_deliveries (org_id, subscription_id, outbox_id, attempts, next_attempt_at, delivered_at)
+      select $1::uuid, $2::uuid, gen_random_uuid(), 1, $3::timestamptz - interval '1 hour', $3::timestamptz - interval '1 hour'
+      from generate_series(1, 2000)`, [orgId, subId, now]);
+    await t.pool.query("analyze base.cm__outbox; analyze base.cm__webhook_deliveries; analyze base.cm__webhook_subscriptions; analyze base.cm__app_installations; analyze base.cm__apps");
   });
   after(async () => { await t?.drop(); });
 
