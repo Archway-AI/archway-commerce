@@ -98,47 +98,71 @@ describe("Admin order cancellation", () => {
     assert.equal(w.stripe.refundCalls.length, 0);
   });
 
-  test("authorization settlement preserves the staff decision when the provider callback arrives first", async t => {
-    const { app, db, pool, shop, orgId, stripe, deps } = await setup(t);
-    await seedKey(db, orgId, ADMIN_TOKEN);
-    const runtime = runtimeFor(db, standaloneGovernance(db), { stripe, checkout: deps });
-    const admin = adminGraphqlRoutes(db, { runtime });
-    const { checkout, sessionId } = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 1 }]);
-    const session = sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: 2500, paymentStatus: "unpaid" });
-    stripe.authorize(session);
-    const intent = await stripe.retrievePaymentIntent(session.payment_intent!);
-    const created = stripeEvent("payment_intent.amount_capturable_updated", intent);
-    assert.equal((await deliver(app, orgId, created)).status, 200);
-    const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
-    assert.equal(order.financialStatus, "authorized");
-    const payload = { ...intent, status: "canceled", amount_capturable: 0 };
-    const event = stripeEvent("payment_intent.canceled", payload);
-    stripe.cancelPaymentIntent = async id => {
-      assert.equal(id, intent.id);
-      stripe.canceledIntents.push(id);
+  for (const scenario of ["callback first", "lost response", "lost response then confirmed"]) {
+    test(`authorization settlement keeps the original cancellation after ${scenario}`, async t => {
+      const { app, db, pool, shop, orgId, stripe, deps } = await setup(t);
+      await seedKey(db, orgId, ADMIN_TOKEN);
+      const runtime = runtimeFor(db, standaloneGovernance(db), { stripe, checkout: deps });
+      const admin = adminGraphqlRoutes(db, { runtime });
+      const { checkout, sessionId } = await beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 1 }]);
+      const session = sessionObject({ checkoutId: checkout.id, orgId, sessionId, amountTotal: 2500, paymentStatus: "unpaid" });
+      stripe.authorize(session);
+      const intent = await stripe.retrievePaymentIntent(session.payment_intent!);
+      const created = stripeEvent("payment_intent.amount_capturable_updated", intent);
+      assert.equal((await deliver(app, orgId, created)).status, 200);
+      const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
+      assert.equal(order.financialStatus, "authorized");
+      const payload = { ...intent, status: "canceled", amount_capturable: 0 };
+      const event = stripeEvent("payment_intent.canceled", payload);
+      stripe.cancelPaymentIntent = async id => {
+        assert.equal(id, intent.id);
+        stripe.canceledIntents.push(id);
+        if (scenario !== "callback first") throw new Error("response lost");
+        assert.equal((await deliver(app, orgId, event)).status, 200);
+        return payload;
+      };
+      const send = async (key: string, restock: boolean) => {
+        const response = await admin.request("/admin/api/2026-10/graphql.json", {
+          method: "POST", headers: {
+            "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": key,
+          },
+          body: JSON.stringify({ query: cancel, variables: {
+            id: "gid://shopify/Order/" + order.id, restock, notify: restock, note: restock ? "different request" : "hold for review",
+          } }),
+        });
+        const result = await response.json() as Json;
+        assert.equal(result.errors, undefined);
+        return result.data.result;
+      };
+      const key = randomUUID();
+      const first = await send(key, false);
+      if (scenario === "callback first") {
+        assert.deepEqual(first.orderCancelUserErrors, []);
+      } else {
+        assert.equal(first.job, null);
+        if (scenario === "lost response then confirmed") stripe.status = "canceled";
+        const conflict = await send(randomUUID(), true);
+        assert.equal(conflict.job, null);
+        assert.equal(conflict.orderCancelUserErrors.length, 1);
+        assert.equal((await deliver(app, orgId, event)).status, 200);
+        const replay = await send(key, false);
+        assert.deepEqual(replay.orderCancelUserErrors, []);
+        assert.equal(replay.job.done, true);
+        assert.deepEqual(await send(key, false), replay);
+      }
+      assert.deepEqual(stripe.canceledIntents, [intent.id]);
       assert.equal((await deliver(app, orgId, event)).status, 200);
-      return payload;
-    };
-    const response = await admin.request("/admin/api/2026-10/graphql.json", {
-      method: "POST", headers: {
-        "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": randomUUID(),
-      },
-      body: JSON.stringify({ query: cancel, variables: { id: "gid://shopify/Order/" + order.id, restock: false, note: "hold for review" } }),
+      const [settled] = await db.select().from(orders).where(eq(orders.orgId, orgId));
+      assert.equal(settled.financialStatus, "voided");
+      assert.equal(settled.cancelReason, "staff");
+      assert.equal(settled.cancelRestock, false);
+      const messages = await pool.query("select message from base.cm__order_comments where org_id=$1 and order_id=$2", [orgId, order.id]);
+      assert.deepEqual(messages.rows, [{ message: "hold for review" }]);
+      const events = await pool.query("select payload from base.cm__outbox where org_id=$1 and topic='orders/cancelled'", [orgId]);
+      assert.equal(events.rows.length, 1);
+      assert.equal(events.rows[0].payload.notify_customer, false);
     });
-    const result = await response.json() as Json;
-    assert.deepEqual(result.data?.result?.orderCancelUserErrors, [], JSON.stringify(result));
-    assert.deepEqual(stripe.canceledIntents, [intent.id]);
-    assert.equal((await deliver(app, orgId, event)).status, 200);
-    const [settled] = await db.select().from(orders).where(eq(orders.orgId, orgId));
-    assert.equal(settled.financialStatus, "voided");
-    assert.equal(settled.cancelReason, "staff");
-    assert.equal(settled.cancelRestock, false);
-    const messages = await pool.query("select message from base.cm__order_comments where org_id=$1 and order_id=$2", [orgId, order.id]);
-    assert.deepEqual(messages.rows, [{ message: "hold for review" }]);
-    const events = await pool.query("select payload from base.cm__outbox where org_id=$1 and topic='orders/cancelled'", [orgId]);
-    assert.equal(events.rows.length, 1);
-    assert.equal(events.rows[0].payload.notify_customer, false);
-  });
+  }
 
   test("approval rechecks the order version and installation grant before touching stock", async () => {
     const { orgId, A } = w.shop;

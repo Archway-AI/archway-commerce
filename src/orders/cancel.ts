@@ -151,8 +151,10 @@ async function releaseCancelReservation(db: Db, orgId: string, requestId: string
  */
 export async function cancelOrder(db: Db, stripe: StripePort | undefined, orgId: string, requestId: string, ref: string, input: CancelInput, actor: string, now: Date, deps: CaptureDeps = {}, approval?: CancelApproval) {
   const seen = await findOrder(db, orgId, ref);
-  if (seen.financialStatus === "authorized") {
-    await refusal(db, orgId, seen);
+  // A webhook can complete this exact void while the original response is lost.
+  // voidAuthorizedOrder checks the persisted request ID before returning a settled order.
+  if (seen.financialStatus === "authorized" || (seen.financialStatus === "voided" && seen.status === "cancelled" && seen.captureMethod !== "automatic")) {
+    if (seen.financialStatus === "authorized") await refusal(db, orgId, seen);
     const order = await voidAuthorizedOrder(db, orgId, seen.id, { ...deps, stripe, requestId, actor, cancel: input, approval, now });
     return { order, contract: null };
   }

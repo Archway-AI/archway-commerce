@@ -290,6 +290,12 @@ async function perform(db: Db, orgId: string, ref: string, request: Request, ope
     if (active?.leaseUntil && active.leaseUntil > now) return conflict("Authorization operation in progress");
     if (proof && (active?.operationKey !== proof.operationKey || active.attemptFence !== proof.attemptFence))
       return conflict("Authorization operation changed during reconciliation");
+    // A governed cancellation chooses stock, notice and comment effects.
+    // Another request must not adopt that choice or replace it with its own.
+    if (active?.operation === "order_void" && active.operationKey !== operationKey &&
+        (request.cancel || await reservedCancellation(tx, order, active))) {
+      return conflict("Another cancellation is waiting for authorization settlement.");
+    }
     if (active && !proof) return { reconcile: active };
     const [authorization] = await tx.select({ id: paymentTransactions.id }).from(paymentTransactions).where(and(
       eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id),
