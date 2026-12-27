@@ -157,7 +157,7 @@ const SHIPMENT_STATUS: Record<string, string> = {
   label_printed: "LABEL_PRINTED", label_purchased: "LABEL_PURCHASED", attempted_delivery: "ATTEMPTED_DELIVERY", ready_for_pickup: "READY_FOR_PICKUP", confirmed: "CONFIRMED",
   in_transit: "IN_TRANSIT", out_for_delivery: "OUT_FOR_DELIVERY", delivered: "DELIVERED", failure: "FAILURE",
 };
-const CANCEL_REASON: Record<string, string> = { customer: "CUSTOMER", declined: "DECLINED", fraud: "FRAUD", inventory: "INVENTORY", other: "OTHER" };
+const CANCEL_REASON: Record<string, string> = { customer: "CUSTOMER", declined: "DECLINED", fraud: "FRAUD", inventory: "INVENTORY", staff: "STAFF", other: "OTHER" };
 const FULFILLMENT_RECORD: Record<string, string> = { pending: "PENDING", open: "OPEN", success: "SUCCESS", cancelled: "CANCELLED", failure: "FAILURE" };
 const TRANSACTION_KIND: Record<string, string> = { authorization: "AUTHORIZATION", capture: "CAPTURE", sale: "SALE", manual: "SALE", void: "VOID", refund: "REFUND", dispute: "CHANGE" };
 const TRANSACTION_STATUS: Record<string, string> = { pending: "PENDING", succeeded: "SUCCESS", failed: "FAILURE" };

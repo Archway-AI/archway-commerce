@@ -5,7 +5,7 @@ import type { CheckoutDeps } from "../checkout/config.ts";
 import { recordSaleTax } from "../checkout/tax-sale.ts";
 import type { StripePort } from "../checkout/stripe.ts";
 import { withTx, type Db, type Queryable, type Tx } from "../db/client.ts";
-import { fulfillmentHolds, landedCostQuotes, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations as ops } from "../db/schema.ts";
+import { fulfillmentHolds, govRequests, landedCostQuotes, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations as ops } from "../db/schema.ts";
 import { fraudGate } from "../fraud/store.ts";
 import { finishTender, heldTender, readHeldTender } from "../giftcards/tender.ts";
 import { finishStoreCreditTender, heldStoreCreditTender, readHeldStoreCreditTender } from "../customer/store-credit-tender.ts";
@@ -15,7 +15,7 @@ import { logger } from "../ops/log.ts";
 import type { Amount, Payment, PaymentGatewayPort } from "../payments/port.ts";
 import { StripeGatewayAdapter } from "../payments/stripe-adapter.ts";
 import { editFlag, withSegment } from "./attention.ts";
-import { cancelOrderNow, type CancelInput } from "./cancel.ts";
+import { cancelInput, cancelOrderNow, checkCancellation, type CancelApproval, type CancelInput } from "./cancel.ts";
 import { cancelReservation, findOrder, lockOrder, queueOrderPaid, type OrderRow } from "./common.ts";
 import { currentTotal } from "./edit.ts";
 
@@ -25,7 +25,7 @@ export type CaptureDeps = {
   paymentsShop?: string;
   now?: Date;
 };
-type Request = CaptureDeps & { requestId: string; actor: string; amountMinor?: bigint; cancel?: CancelInput };
+type Request = CaptureDeps & { requestId: string; actor: string; amountMinor?: bigint; cancel?: CancelInput; approval?: CancelApproval };
 type Operation = typeof ops.$inferSelect;
 const call = { retries: 0, timeoutMs: 10000 } as const;
 const keyOf = (o: OrderRow) => and(eq(orders.orgId, o.orgId), eq(orders.id, o.id));
@@ -148,6 +148,21 @@ async function recordTransaction(tx: Tx, order: OrderRow, kind: "capture" | "voi
     stripeObjectId: provider === "stripe" ? providerPaymentId : null, stripeSessionId: order.stripeCheckoutSessionId });
 }
 
+// The provider webhook may confirm a void before the request returns. The
+// reservation identifies the governed cancellation that chose the stock and notice options.
+async function reservedCancellation(tx: Tx, order: OrderRow, op: Operation | undefined) {
+  if (op?.operation !== "order_void") return;
+  const requestId = op.operationKey.split(":")[2];
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId ?? "")) return;
+  const [row] = await tx.select({ params: govRequests.params, requester: govRequests.requester }).from(govRequests).where(and(
+    eq(govRequests.orgId, order.orgId), eq(govRequests.id, requestId), eq(govRequests.action, "cm.order.cancel"),
+  ));
+  if (!row) return;
+  const params = row.params as { idOrNumber?: string; body?: unknown };
+  if (params.idOrNumber !== order.id || !params.body) return;
+  return { cancel: cancelInput(params.body), actor: (row.requester as { display: string }).display };
+}
+
 export async function confirmAuthorizationRelease(tx: Tx, orgId: string, orderId: string, reason: string | null,
   now = new Date(), request?: Request): Promise<OrderRow> {
   const order = await lockOrder(tx, orgId, orderId);
@@ -164,8 +179,9 @@ export async function confirmAuthorizationRelease(tx: Tx, orgId: string, orderId
     .where(and(eq(landedCostQuotes.orgId, orgId), eq(landedCostQuotes.id, order.landedCostQuoteId)));
   await tx.update(orders).set({ financialStatus: "voided", attentionReason: withSegment(order.attentionReason, expiryPrefix,
     reason ? expiryPrefix + reason : null) }).where(keyOf(order));
-  return cancelOrderNow(tx, orgId, orderId, { reason: "other", note: null, by: null, cancelSubscription: false,
-    ...request?.cancel, restock: true }, request?.actor ?? "system", now);
+  const decision = request?.cancel ? request : await reservedCancellation(tx, order, op);
+  const input = decision?.cancel ?? { reason: "other", note: null, by: null, cancelSubscription: false, restock: true };
+  return cancelOrderNow(tx, orgId, orderId, input, decision?.actor ?? request?.actor ?? "system", now);
 }
 
 export async function settleManualOperation(tx: Tx, order: OrderRow, paymentId: string, state: "paid" | "voided" | "declined",
@@ -264,6 +280,7 @@ async function perform(db: Db, orgId: string, ref: string, request: Request, ope
   const gateway = await gatewayFor(db, seen, request);
   const reserve = (proof?: Operation) => withTx(db, async tx => {
     const order = await lockOrder(tx, orgId, seen.id);
+    if (request.cancel) await checkCancellation(tx, order, request.approval);
     const now = request.now ?? new Date();
     if (order.financialStatus !== "authorized" || order.status === "cancelled" || cancelReservation(order, now) ||
       order.providerPaymentId !== paymentId || order.merchantAccountId !== route.merchantAccountId ||

@@ -51,6 +51,7 @@ import { segmentMutationResolvers, segmentQueryResolvers } from "./segments.ts";
 import { appMutationResolvers, appQueryResolvers } from "./apps.ts";
 import { bulkOperationMutationResolvers, bulkOperationQueryResolvers } from "./bulk-operations.ts";
 import { bulkCycleMutationResolvers } from "./bulk-cycles.ts";
+import { orderCancelMutationResolvers } from "./order-cancel.ts";
 import { paymentCollectionMutationResolvers } from "./payment-collection.ts";
 import { tenderQueryResolvers } from "./tender.ts";
 import { paymentTermsMutationResolvers, paymentTermsQueryResolvers } from "./payment-terms.ts";
@@ -228,6 +229,7 @@ export const adminMutationResolvers = {
   ...bulkCycleMutationResolvers,
   ...paymentTermsMutationResolvers,
   ...paymentCollectionMutationResolvers,
+  ...orderCancelMutationResolvers,
   ...webPixelMutationResolvers,
   ...savedMethodMutationResolvers,
   ...customerConsentMutationResolvers,

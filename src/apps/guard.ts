@@ -88,6 +88,7 @@ export const TYPE_NEEDS: Readonly<Record<string, readonly string[]>> = {
   Customer: CUSTOMERS, CustomerEmailAddress: CUSTOMERS, CustomerPhoneNumber: CUSTOMERS, CustomerEmailMarketingConsentState: CUSTOMERS,
   // orders
   AbandonedCheckout: ORDERS, AbandonedCheckoutLineItem: ORDERS, AbandonedCheckoutLineItemComponent: ORDERS,
+  OrderCancelJobResult: ORDERS, OrderCancelUserError: OPEN,
   Order: ORDERS, LineItem: ORDERS, LineItemGroup: ORDERS, OrderTransaction: ORDERS, TenderTransaction: ORDERS, Refund: ORDERS, RefundLineItem: ORDERS, RefundShippingLine: ORDERS, ShippingLine: ORDERS, OrderAdjustment: ORDERS,
   ReturnPolicyProfile: ["read_legal_policies"], ReturnPoliciesReturnRules: ["read_legal_policies"],
   CalculatedOrder: ORDER_EDITS, CalculatedLineItem: ORDER_EDITS, CalculatedShippingLine: ORDER_EDITS,
@@ -224,6 +225,7 @@ export const MUTATION_NEEDS: Readonly<Record<string, readonly string[]>> = {
   inventoryActivate: ["write_inventory"], inventoryItemUpdate: ["write_inventory"],
   inventorySetQuantities: ["write_inventory"], inventoryAdjustQuantities: ["write_inventory"], inventoryMoveQuantities: ["write_inventory"],
   orderCapture: ["write_orders"], transactionVoid: ["write_orders"],
+  orderCancel: ["write_orders"],
   orderOpen: ["write_orders"], orderClose: ["write_orders"], orderUpdate: ["write_orders"], orderMarkAsPaid: ["write_orders"], orderCreateManualPayment: ["write_orders"], refundCreate: ["write_orders"],
   customerEmailMarketingConsentUpdate: ["write_customers"], customerSmsMarketingConsentUpdate: ["write_customers"],
   customerPaymentMethodSendUpdateEmail: ["write_customers"],

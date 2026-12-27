@@ -559,6 +559,7 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
       : { ...facts, handle: "order_payment_receipt", amountMinor: big(row.payload.payment_minor ?? row.payload.totalMinor),
           gateway: Array.isArray(gateways) ? text(gateways[0]) : order.paymentProvider ?? "", createdAt: text(row.payload.paid_at) || text(row.payload.updated_at) }, forOrder));
   }
+  if (row.topic === "orders/cancelled" && row.payload.notify_customer === false) throw new Skip("the customer was not to be told");
   if (row.topic === "orders/cancelled")
     return finish(order.email, await renderOrderCancelledNotification(db, row.org_id, {
       shopName, number: order.number, displayName: order.displayName, totalMinor: order.totalMinor, currency: order.currency, cancelReason: order.cancelReason,

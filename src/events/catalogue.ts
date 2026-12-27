@@ -398,7 +398,7 @@ const coreCatalogue = {
   }, ["admin_graphql_api_order_id", "risk_level", "facts"])),
   "orders/cancelled": e("An order was cancelled. An imported one (imported: true) carries only its id and number.", ["cm.order.cancel", "cm.orders.void", "cm.order.import"], {
     ...order({ restock: bool(), cancelled_by: str() }),
-    properties: { ...order().properties, id: { type: ["integer", "string"] }, number: int(), restock: bool(), cancelled_by: str(), async_payment_failed: bool("An asynchronous checkout payment failed"), imported },
+    properties: { ...order().properties, id: { type: ["integer", "string"] }, number: int(), restock: bool(), cancelled_by: str(), notify_customer: bool(), async_payment_failed: bool("An asynchronous checkout payment failed"), imported },
     required: ["id"],
   }),
   "orders/fulfilled": e("Every line of an order is fulfilled.", ["cm.fulfillment.create", "cm.fulfillment.cancel"], order()),

@@ -409,7 +409,8 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.order.cancel": E("Cancel an order, restocking or writing off its stock. With cancelSubscription it also ends the subscription contract the order created or renewed (and the Stripe subscription). Refunds nothing.", "POST", "/orders/{idOrNumber}/cancel", obj({
     idOrNumber: uuid,
     body: obj({
-      reason: { type: "string", enum: ["customer", "inventory", "fraud", "declined", "other"] }, restock: bool("true puts the stock back on sale, false writes it off"), by: str("optional display note; the actor comes from the key's identity"),
+      reason: { type: "string", enum: ["customer", "inventory", "fraud", "declined", "staff", "other"] }, restock: bool("true puts the stock back on sale, false writes it off"), by: str("optional display note; the actor comes from the key's identity"),
+      notifyCustomer: bool("Send a cancellation email. Defaults to true through REST."), staffNote: str("Private cancellation comment, up to 255 characters"),
       note: str("added to the order's note"), cancelSubscription: bool("default false. true also cancels the order's subscription contract, once, in the same action"),
     }, ["reason", "restock"]),
   }, ["idOrNumber", "body"])),

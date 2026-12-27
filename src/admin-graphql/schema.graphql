@@ -7608,6 +7608,7 @@ type Mutation {
   metaobjectDelete(id: ID!): MetaobjectDeletePayload
   metaobjectUpdate(id: ID!, metaobject: MetaobjectUpdateInput!): MetaobjectUpdatePayload
   metaobjectUpsert(handle: MetaobjectHandleInput!, metaobject: MetaobjectUpsertInput, values: JSON): MetaobjectUpsertPayload
+  orderCancel(orderId: ID!, refundMethod: OrderCancelRefundMethodInput, restock: Boolean!, reason: OrderCancelReason!, notifyCustomer: Boolean = false, staffNote: String = null): OrderCancelPayload
   orderCapture(input: OrderCaptureInput!): OrderCapturePayload
   orderClose(input: OrderCloseInput!): OrderClosePayload
   orderCreateManualPayment(id: ID!, amount: MoneyInput, paymentMethodName: String, processedAt: DateTime): OrderCreateManualPaymentPayload
@@ -7858,6 +7859,20 @@ enum OrderAdjustmentInputDiscrepancyReason {
   OTHER
 }
 
+type OrderCancelJobResult implements Node {
+  done: Boolean!
+  errors: [OrderCancelUserError!]!
+  id: ID!
+  order: Order
+  status: OrderCancelStatus!
+}
+
+type OrderCancelPayload {
+  job: Job
+  jobResult: OrderCancelJobResult
+  orderCancelUserErrors: [OrderCancelUserError!]!
+}
+
 enum OrderCancelReason {
   CUSTOMER
   DECLINED
@@ -7865,6 +7880,40 @@ enum OrderCancelReason {
   INVENTORY
   STAFF
   OTHER
+}
+
+input OrderCancelRefundMethodInput {
+  originalPaymentMethodsRefund: Boolean
+  storeCreditRefund: OrderCancelStoreCreditRefundInput
+}
+
+enum OrderCancelStatus {
+  STARTED
+  SUCCEEDED
+  FAILED
+}
+
+input OrderCancelStoreCreditRefundInput {
+  expiresAt: DateTime
+}
+
+type OrderCancelUserError {
+  code: OrderCancelUserErrorCode
+  field: [String!]
+  message: String!
+}
+
+enum OrderCancelUserErrorCode {
+  NO_REFUND_PERMISSION
+  NO_REFUND_TO_STORE_CREDIT_PERMISSION
+  STORE_CREDIT_REFUND_EXPIRATION_IN_PAST
+  STORE_CREDIT_REFUND_MISSING_CUSTOMER
+  STORE_CREDIT_REFUND_B2B_NOT_SUPPORTED
+  NOT_FOUND
+  INVALID
+  INTERNAL_ERROR
+  PENDING_APPROVAL
+  GOVERNANCE_DENIED
 }
 
 input OrderCaptureInput {

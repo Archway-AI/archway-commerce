@@ -6,6 +6,11 @@
 // `cancelSubscription: true` also ends the subscription contract the order created or renewed (and the Stripe subscription behind it), in the same
 // governed action. Stripe is asked first, outside any transaction, with the governance request's id as its idempotency key; the order and the contract
 // then change in one transaction. The order is checked first, so a refusal (already cancelled, already shipped) leaves the subscription alone.
+import { randomUUIDv7 } from "node:crypto";
+import { installationGrant } from "../apps/installation-grant.ts";
+import { expand, satisfies } from "../apps/scopes.ts";
+import { ordersCutoff } from "../apps/guard.ts";
+import type { Actor } from "../governance/port.ts";
 import { voidAuthorizedOrder, type CaptureDeps } from "./capture.ts";
 import { cancelOrderFraudEvaluations } from "../fraud/service.ts";
 import { and, eq, sql } from "drizzle-orm";
@@ -13,7 +18,7 @@ import { assertKnownKeys, UserError, WriteError } from "../admin/input.ts";
 import type { StripePort } from "../checkout/stripe.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Tx } from "../db/client.ts";
-import { orders, refundLines, refunds, subscriptionContracts as subscriptionContractsTable } from "../db/schema.ts";
+import { orderComments, orders, refundLines, refunds, subscriptionContracts as subscriptionContractsTable } from "../db/schema.ts";
 import { prepareLandedCostCancel } from "../landed-cost/operations.ts";
 import { retireVoidedCards } from "../giftcards/products.ts";
 import { cancelContractRow, cancelStripeSubscription, readContracts, summarize } from "../subscriptions/contracts.ts";
@@ -23,13 +28,32 @@ import { revokeDigitalGrants } from "../digital/store.ts";
 import { closeOpenSchedules } from "./deferred-balance.ts";
 import { lineStates, refreshFulfillmentState, releaseRemaining } from "./state.ts";
 
-export const CANCEL_REASONS = ["customer", "inventory", "fraud", "declined", "other"] as const;
+export const CANCEL_REASONS = ["customer", "inventory", "fraud", "declined", "staff", "other"] as const;
 export type CancelReason = (typeof CANCEL_REASONS)[number];
-export type CancelInput = { reason: CancelReason; note: string | null; restock: boolean; by: string | null; cancelSubscription: boolean };
+export type CancelInput = {
+  reason: CancelReason; note: string | null; restock: boolean; by: string | null; cancelSubscription: boolean;
+  staffNote?: string | null; notifyCustomer?: boolean;
+};
+export type CancelApproval = { expectedVersion?: number; app?: Actor["app"] };
+
+// Validate the approval under the order lock before stock changes or an authorization void is reserved.
+export async function checkCancellation(tx: Tx, order: OrderRow, approval?: CancelApproval) {
+  if (approval?.expectedVersion !== undefined && order.version !== approval.expectedVersion) {
+    throw new WriteError(409, "The order changed. Reload the order before cancelling.");
+  }
+  if (approval?.app) {
+    const grant = await installationGrant(tx, order.orgId, approval.app.appId, true);
+    if (!grant || grant.id !== approval.app.installationId) throw new WriteError(403, "The requesting app is no longer installed.");
+    const scopes = expand(grant.scopes);
+    if (!satisfies(scopes, ["write_orders"])) throw new WriteError(403, "The app no longer has order write access.");
+    const cutoff = ordersCutoff({ app: { scopes } });
+    if (cutoff && order.createdAt < cutoff) throw new WriteError(403, "The order is outside the app's access window.");
+  }
+}
 
 export function cancelInput(raw: unknown): CancelInput {
   const input = obj(raw, "body");
-  assertKnownKeys(input, ["reason", "restock", "note", "by", "cancelSubscription"]);
+  assertKnownKeys(input, ["reason", "restock", "note", "by", "cancelSubscription", "staffNote", "notifyCustomer"]);
   if (!(CANCEL_REASONS as readonly unknown[]).includes(input.reason)) {
     throw new UserError(400, `reason must be one of ${CANCEL_REASONS.join(", ")}`, { field: "reason" });
   }
@@ -37,7 +61,13 @@ export function cancelInput(raw: unknown): CancelInput {
   if (restock === undefined) {
     throw new UserError(400, "restock is required: true puts the stock back on sale, false writes it off", { field: "restock" });
   }
-  return { reason: input.reason as CancelReason, note: optStr(input.note, "note") ?? null, restock, by: optStr(input.by, "by", 200) ?? null, cancelSubscription: bool(input.cancelSubscription, "cancelSubscription") ?? false };
+  const staffNote = optStr(input.staffNote, "staffNote", 510);
+  if (staffNote && Array.from(staffNote).length > 255) throw new UserError(400, "Enter at most 255 characters.", { field: "staffNote" });
+  return {
+    reason: input.reason as CancelReason, note: optStr(input.note, "note") ?? null, restock,
+    by: optStr(input.by, "by", 200) ?? null, cancelSubscription: bool(input.cancelSubscription, "cancelSubscription") ?? false,
+    staffNote, notifyCustomer: bool(input.notifyCustomer, "notifyCustomer"),
+  };
 }
 
 /** The line states of an order that can be cancelled; 409 for one that cannot. */
@@ -58,8 +88,9 @@ async function refusal(db: Tx | Db, orgId: string, order: OrderRow) {
 }
 
 /** Ends the order and settles its stock. Used by the admin action and, with restock, when a draft order's payment fails. */
-export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: CancelInput, actor: string, now: Date, opts: { asyncPaymentFailed?: boolean } = {}): Promise<OrderRow> {
+export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: CancelInput, actor: string, now: Date, opts: { asyncPaymentFailed?: boolean; approval?: CancelApproval } = {}): Promise<OrderRow> {
   const order = await lockOrder(tx, orgId, ref);
+  await checkCancellation(tx, order, opts.approval);
   if (order.financialStatus === "authorized") throw new WriteError(409, "Void authorization before cancellation");
   const states = await refusal(tx, orgId, order);
   // Everything the order still holds is let go, wherever it is held now (a move of a fulfilment order may have taken it from where it was placed: stock.ts openCommitments reads the moves).
@@ -77,7 +108,14 @@ export async function cancelOrderNow(tx: Tx, orgId: string, ref: string, input: 
   await cancelOrderFraudEvaluations(tx, cancelled, now);
   const after = await refreshFulfillmentState(tx, cancelled, now);
   await retireVoidedCards(tx, after); // a card its hold voided stays disabled for good (src/giftcards/products.ts)
-  await queueOrderCancelled(tx, after, { cancelled_by: actor, restock: input.restock, ...(opts.asyncPaymentFailed ? { async_payment_failed: true } : {}) });
+  if (input.staffNote) {
+    await tx.insert(orderComments).values({ orgId, id: randomUUIDv7(), orderId: order.id, author: actor, message: input.staffNote, createdAt: now });
+  }
+  await queueOrderCancelled(tx, after, {
+    cancelled_by: actor, restock: input.restock,
+    ...(input.notifyCustomer !== undefined && { notify_customer: input.notifyCustomer }),
+    ...(opts.asyncPaymentFailed && { async_payment_failed: true }),
+  });
   // Shopify sends orders/updated beside orders/cancelled, so a subscriber of orders/updated alone hears of the cancel.
   await queueEvent(tx, orgId, "orders/updated", orderPayload(after));
   return after;
@@ -111,11 +149,11 @@ async function releaseCancelReservation(db: Db, orgId: string, requestId: string
  * refused Stripe call releases the reservation and changes nothing. When the local step fails after Stripe has answered, the reservation stays and the
  * same request, run again, asks Stripe again (the same idempotency key) and finishes the local steps.
  */
-export async function cancelOrder(db: Db, stripe: StripePort | undefined, orgId: string, requestId: string, ref: string, input: CancelInput, actor: string, now: Date, deps: CaptureDeps = {}) {
+export async function cancelOrder(db: Db, stripe: StripePort | undefined, orgId: string, requestId: string, ref: string, input: CancelInput, actor: string, now: Date, deps: CaptureDeps = {}, approval?: CancelApproval) {
   const seen = await findOrder(db, orgId, ref);
   if (seen.financialStatus === "authorized") {
     await refusal(db, orgId, seen);
-    const order = await voidAuthorizedOrder(db, orgId, seen.id, { ...deps, stripe, requestId, actor, cancel: input, now });
+    const order = await voidAuthorizedOrder(db, orgId, seen.id, { ...deps, stripe, requestId, actor, cancel: input, approval, now });
     return { order, contract: null };
   }
   const [contract] = input.cancelSubscription && seen.subscriptionContractId ? await readContracts(db, orgId, { id: seen.subscriptionContractId }) : [];
@@ -127,7 +165,7 @@ export async function cancelOrder(db: Db, stripe: StripePort | undefined, orgId:
     catch (error) { await releaseCancelReservation(db, orgId, requestId, seen.id); throw error; }
   }
   return withTx(db, async (tx) => {
-    const order = await cancelOrderNow(tx, orgId, ref, input, actor, now);
+    const order = await cancelOrderNow(tx, orgId, ref, input, actor, now, { approval });
     if (!live) return { order, contract: null };
     const [locked] = await tx.select().from(subscriptionContractsTable).where(and(eq(subscriptionContractsTable.orgId, orgId), eq(subscriptionContractsTable.id, live.id))).for("update");
     // Stripe's own event may have ended the contract between the check and now: nothing more to do then.

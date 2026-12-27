@@ -216,7 +216,9 @@ export function orderExecutors(deps: OrderExecutorDeps, background: (db: Db) => 
     "cm.order.cancel": async ({ db, orgId, requestId, requester }, p) => {
       const input = cancelInput(p.body);
       if (input.cancelSubscription && requester.app) throw new WriteError(403, "The app does not own this subscription contract");
-      const { order, contract } = await cancelOrder(db, deps.stripe, orgId, requestId, text(p, "idOrNumber"), input, requester.display, new Date(), deps);
+      const { order, contract } = await cancelOrder(db, deps.stripe, orgId, requestId, text(p, "idOrNumber"), input, requester.display, new Date(), deps, {
+        expectedVersion: p.expectedVersion === undefined ? undefined : version(p), app: requester.app,
+      });
       // A draft order's payment link is closed so nobody pays for an order that is gone. Best effort: the webhook ignores a payment on a cancelled order's session.
       if (deps.stripe && order.stripeCheckoutSessionId && !order.manualPayment && order.draftOrderId && order.financialStatus === "pending") {
         await deps.stripe.expireSession(order.stripeCheckoutSessionId, STRIPE_CLIENT_CALL).catch((error) => logger.warn("order.cancel.session_not_expired", { orgId, orderId: order.id, reason: error instanceof Error ? error.message : String(error) }));

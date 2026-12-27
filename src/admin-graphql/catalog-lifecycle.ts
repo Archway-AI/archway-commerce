@@ -75,6 +75,7 @@ const jobScopes = new Map<string, string>([
   ["cm.discount.bulk", "read_discounts"],
   ["cm.discount.redeem_codes_delete", "read_discounts"],
   ["cm.collection.reorder_products", "read_products"],
+  ["cm.order.cancel", "read_orders"],
   ["cm.product_media.reorder", "read_products"],
   ["cm.shipping_profile.delete", "read_shipping"],
 ]);
