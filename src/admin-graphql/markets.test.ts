@@ -314,11 +314,28 @@ describe("Admin regional markets", () => {
     assert.deepEqual(removed.deletedMetafields, [{ ownerId: market.id, key: key.key }]);
     assert.equal(await ok(byId, { id: field.id }), null);
 
-    const [second] = (await ok(set, { items: [input] })).metafields;
+    const reserved = await call(set, { items: [{ ...input, namespace: "app--123" }] });
+    assert.ok(reserved.result.userErrors.length);
+    const writer = await tokenWith("write_markets");
+    await w.t.pool.query("insert into base.cm__gov_policy (org_id, rules) values ($1, $2) on conflict (org_id) do update set rules = excluded.rules",
+      [w.shop.orgId, { "cm.metafield.set": { level: 1 } }]);
+    const pending = await call(set, { items: [input] }, writer);
+    assert.equal(pending.result.userErrors[0].code, "PENDING_APPROVAL");
+    assert.ok(pending.request);
+    const orgId = w.shop.orgId;
+    await w.db.execute(sql`update base.cm__metafield_definitions
+      set app_id = (select id from base.cm__apps where org_id = ${orgId} limit 1)
+      where org_id = ${orgId} and owner_type = 'MARKET' and key = ${key.key}`);
+    await w.ok("POST", `/approvals/${pending.request}/approve`, {});
+    const [receipt] = await w.db.select().from(govRequests).where(eq(govRequests.id, pending.request));
+    assert.equal(receipt.status, "failed");
+    const owned = await call(set, { items: [input] });
+    assert.ok(owned.result.userErrors.length);
+    const [second] = (await ok(set, { items: [{ ...input, key: "other_note" }] })).metafields;
     await ok(remove, { id: market.id });
     assert.equal(await ok(byId, { id: second.id }), null);
     const rows = await w.db.execute(sql`select count(*)::int as count from base.cm__metafields
-      where org_id = ${w.shop.orgId} and owner_type = 'MARKET' and key = ${key.key}`);
+      where org_id = ${w.shop.orgId} and owner_type = 'MARKET'`);
     assert.equal(rows.rows[0].count, 0);
   });
 });

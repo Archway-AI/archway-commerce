@@ -74,7 +74,9 @@ export function contentExecutors(write: Write): Executors {
     "cm.metafield_definition.pin": write(200, (tx, org, p) => setDefinitionPinned(tx, org, text(p, "id"), version(p), true, definitionOwner(p))),
     "cm.metafield_definition.unpin": write(200, (tx, org, p) => setDefinitionPinned(tx, org, text(p, "id"), version(p), false, definitionOwner(p))),
     "cm.metafield.set": write(200, async (tx, org, p) => {
-      const result = await setMetafields(tx, org, governedMetafieldInputs(org, body(p)));
+      // The governed endpoint writes merchant data. Recheck definition ownership
+      // after locking the keys, including when an approval resumes a saved request.
+      const result = await setMetafields(tx, org, governedMetafieldInputs(org, body(p)), true);
       await notifyLocations(tx, org, result.metafields);
       return result;
     }, (result) => {
@@ -89,8 +91,8 @@ export function contentExecutors(write: Write): Executors {
         once: result,
       };
     }),
-    "cm.metafield.delete": write(200, async (tx, org, p, _requestId, actor) => {
-      const result = await deleteMetafields(tx, org, restDeleteMetafieldInputs(body(p)), !!actor.app || p.graphqlDigest !== undefined);
+    "cm.metafield.delete": write(200, async (tx, org, p) => {
+      const result = await deleteMetafields(tx, org, restDeleteMetafieldInputs(body(p)), true);
       await notifyLocations(tx, org, result.deleted);
       return result;
     }),
