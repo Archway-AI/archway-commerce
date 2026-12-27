@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import { lineStatesWithReturns } from "../orders/state.ts";
 import type { Queryable } from "../db/client.ts";
 import { orderLines, returnDispositions, returnLines, reverseDeliveries, reverseDeliveryLines } from "../db/schema.ts";
 
@@ -26,4 +27,28 @@ export async function outstandingPackages(db: Queryable, orgId: string, orderId:
     .groupBy(orderLines.productTitle, returnLines.orgId, returnLines.id, reverseDeliveryLines.orgId, reverseDeliveryLines.id)
     .having(sql`${pending} > 0`)
     .orderBy(reverseDeliveryLines.unitOffset, reverseDeliveryLines.position);
+}
+
+// A return line is a FIFO sequence. Receipts, package slots and inspections
+// can overlap. A unit before an outstanding parcel must stay reserved too,
+// otherwise a direct refund could make the parcel impossible to inspect.
+export async function returnCapacity(db: Queryable, orgId: string, orderId: string) {
+  const { states, disposed } = await lineStatesWithReturns(db, orgId, orderId);
+  const packed = disposed.length ? await outstandingPackages(db, orgId, orderId) : [];
+  const offsets = new Map(disposed.map(line => [line.id, Math.max(line.received, line.quantity)]));
+  for (const item of packed) {
+    const id = item.returnLineItemId;
+    offsets.set(id, Math.max(offsets.get(id)!, item.endOffset));
+  }
+
+  // lineStates already subtracted inspections. Only subtract the uninspected
+  // prefix from the order-wide capacity. Its own return can still inspect it.
+  const free = new Map(states.map(state => [state.line.id, state.returnable]));
+  const reserved = new Map<string, number>();
+  for (const line of disposed) {
+    const pending = offsets.get(line.id)! - line.quantity;
+    reserved.set(line.id, pending);
+    free.set(line.orderLineId, (free.get(line.orderLineId) ?? 0) - pending);
+  }
+  return { states, packed, offsets, free, reserved };
 }

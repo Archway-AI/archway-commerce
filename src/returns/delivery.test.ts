@@ -212,6 +212,30 @@ describe("reverse delivery packages", () => {
     assert.deepEqual(inspected.dispositions.map(row => [row.deliveryLineId, row.quantity]), [[null, 1], [firstBox.delivery.lines[0].id, 1]]);
   });
 
+  for (const refundFirst of [false, true]) {
+    test(`a direct refund ${refundFirst ? "before" : "after"} packing cannot consume a received unit or its next parcel`, async () => {
+      const { plan, first, order } = await opened(2, true);
+      const unit = { ...first, quantity: 1 };
+      const [{ orderLineId }] = (await shippedReturnLines(w.db, w.shop.orgId, order.id)).filter(row => row.quantity === 2);
+      const refund = () => w.admin("POST", `/orders/${order.number}/refunds`, {
+        refundLineItems: [{ lineItemId: orderLineId, quantity: 1, restockType: "RETURN" }],
+      });
+      const received = await withTx(w.db, tx => receiveReturn(tx, w.shop.orgId, plan.id, plan.expectedVersion, [unit], false));
+      const next = { ...plan, expectedVersion: received.return.version, items: [unit] };
+      if (refundFirst) {
+        assert.equal((await refund()).status, 201);
+        await assert.rejects(write(next), { code: "INVALID" });
+        const result = await dispose(plan, unit, received.return.version);
+        assert.equal(result.dispositions[0].deliveryLineId, null);
+      } else {
+        const box = await write(next);
+        assert.equal((await refund()).status, 409);
+        const result = await dispose(plan, first, box.return.version);
+        assert.deepEqual(result.dispositions.map(d => d.deliveryLineId), [null, box.delivery.lines[0].id]);
+      }
+    });
+  }
+
   test("two competing parcels cannot reserve the same units", async () => {
     const { plan, read } = await opened(2);
     const before = (await w.events(topic)).length;

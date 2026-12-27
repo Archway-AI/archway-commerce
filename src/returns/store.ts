@@ -36,6 +36,7 @@ import { inboundGid, decimal, fractionDigits, gid, iso, parseGid } from "../form
 import { refundableOrderBalance } from "../orders/base-refund-reservation.ts";
 import { activeReturnLines, directRefundsForReturn, returnRefundClaims } from "../orders/return-refund-balance.ts";
 import { lockOrder } from "../orders/common.ts";
+import { returnCapacity } from "./packages.ts";
 import { move, perVariant, stockLocation } from "../orders/stock.ts";
 import { refundedOnLine, settleFirst } from "../orders/paid-units.ts";
 import { paidLineOf, paidUnits } from "../orders/paid-units-loader.ts";
@@ -1288,13 +1289,22 @@ async function lockedLines(tx: Tx, orgId: string, ret: ReturnRow, items: ItemQua
 
 /** Goods arrived. Each line takes at most what was asked to come back, less what already arrived. */
 export async function receiveReturn(tx: Tx, orgId: string, id: string, expected: number, items: ItemQuantity[], notifyCustomer = true) {
+  const peek = await loadReturn(tx, orgId, id);
+  await lockOrder(tx, orgId, peek.orderId);
   const ret = await loadReturn(tx, orgId, id, true);
   sameVersion(ret, expected);
   need(ret, "open", "received");
   const lines = await lockedLines(tx, orgId, ret, items);
+  const capacity = await returnCapacity(tx, orgId, ret.orderId);
   for (const item of items) {
     const line = lines.get(item.returnLineItemId)!;
     if (line.receivedQuantity + item.quantity > line.quantity) throw new UserError(409, `only ${line.quantity - line.receivedQuantity} more of this line can be received (${line.quantity} asked, ${line.receivedQuantity} received)`);
+    if (line.fulfillmentId) {
+      const additional = Math.max(0, line.receivedQuantity + item.quantity - capacity.offsets.get(line.id)!);
+      const free = capacity.free.get(line.orderLineId) ?? 0;
+      if (additional > free) throw new UserError(409, "The order has insufficient unreserved units to receive these items.", { code: "INVALID_STATE" });
+      capacity.free.set(line.orderLineId, free - additional);
+    }
     await tx.update(returnLines).set({ receivedQuantity: line.receivedQuantity + item.quantity }).where(and(eq(returnLines.orgId, orgId), eq(returnLines.id, line.id)));
   }
   return moved(tx, orgId, ret, "returns/receive", {}, notifyCustomer);

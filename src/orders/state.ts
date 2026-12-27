@@ -59,6 +59,10 @@ export const orderLineColumns = {
 };
 
 export async function lineStates(db: Queryable, orgId: string, orderId: string): Promise<LineState[]> {
+  return (await lineStatesWithReturns(db, orgId, orderId)).states;
+}
+
+export async function lineStatesWithReturns(db: Queryable, orgId: string, orderId: string) {
   const lines = await db.select(orderLineColumns).from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, orderId))).orderBy(asc(orderLines.shopifyLinePosition), asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
   const done = await db.select({ orderLineId: fulfillmentLines.orderLineId, quantity: sql<number>`sum(${fulfillmentLines.quantity})::int` }).from(fulfillmentLines)
     .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
@@ -83,7 +87,7 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
   // A direct refund must not return missing or discarded goods to inventory. Count
   // staff restocks (including legacy ones) once, even on a split disposition.
   const disposed = await db.select({
-    orderLineId: returnLines.orderLineId,
+    id: returnLines.id, received: returnLines.receivedQuantity, orderLineId: returnLines.orderLineId,
     quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(sum(${returnDispositions.quantity}), 0))::int`,
   }).from(returnLines).leftJoin(returnDispositions, and(
     eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
@@ -94,7 +98,7 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
   const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
   const disposedByLine = new Map<string, number>();
   for (const row of disposed) disposedByLine.set(row.orderLineId, (disposedByLine.get(row.orderLineId) ?? 0) + row.quantity);
-  return lines.map((line) => {
+  const states: LineState[] = lines.map((line) => {
     const ordered = orderedQuantity(line);
     const fulfilled = byLine.get(line.id) ?? 0;
     const claim = claimsByLine.get(line.id);
@@ -114,6 +118,7 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
       returnable, remaining, nonFulfillableQuantity, refundableQuantity,
     };
   });
+  return { states, disposed };
 }
 
 export async function defaultLocationId(db: Queryable, orgId: string): Promise<string> {

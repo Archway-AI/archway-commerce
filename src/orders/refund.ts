@@ -19,7 +19,7 @@
 // Re-running a request whose plan exists skips step 1 and returns the stored answer once step 3 is done.
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { outstandingPackages } from "../returns/packages.ts";
+import { returnCapacity } from "../returns/packages.ts";
 import { claimsReturnedUnits } from "../returns/claims.ts";
 import { withTx } from "../db/client.ts";
 import type { Db, Tx, Queryable } from "../db/client.ts";
@@ -210,7 +210,9 @@ async function evaluateRefund(
     eq(paymentTransactions.provider, "store_credit"), eq(paymentTransactions.kind, "sale"),
     eq(paymentTransactions.status, "succeeded"),
   )).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
-  const states = await lineStates(db, orgId, order.id);
+  const capacity = spec.refundLineItems?.some(item => item.restockType === "RETURN")
+    ? await returnCapacity(db, orgId, order.id) : null;
+  const states = capacity?.states ?? await lineStates(db, orgId, order.id);
   const paid = await paidUnits(db, order);
   const [refundAgg] = await db.select({
     pendingAmount: sql<string>`coalesce(sum(${refunds.amountMinor}) filter (where ${refunds.status} = 'pending'), 0)`,
@@ -279,12 +281,6 @@ async function evaluateRefund(
     const prior = priorByLine.get(row.lineId) ?? { qty: 0, paid: 0n };
     priorByLine.set(row.lineId, { qty: prior.qty + row.quantity, paid: sumMinor(prior.paid, row.amount) });
     alreadyRefundedLineSubtotalsMinor = sumMinor(alreadyRefundedLineSubtotalsMinor, row.amount);
-  }
-  const packedByLine = new Map<string, number>();
-  if (requestedLines.some(item => item.restockType === "RETURN")) {
-    for (const item of await outstandingPackages(db, orgId, order.id)) {
-      packedByLine.set(item.orderLineId, (packedByLine.get(item.orderLineId) ?? 0) + item.quantity);
-    }
   }
   const exchangedByLine = new Map<string, number>();
   if (requestedLines.length) {
@@ -374,8 +370,7 @@ async function evaluateRefund(
       }
       resolvedLocationId = item.locationId ?? firstCommittedLoc;
     } else if (item.restockType === "RETURN") {
-      // Units already on a reverse delivery must be inspected through that return.
-      const returnableQty = Math.max(0, state.returnable - (packedByLine.get(item.lineItemId) ?? 0));
+      const returnableQty = Math.max(0, capacity?.free.get(item.lineItemId) ?? 0);
       if (item.quantity > returnableQty) {
         throw refundError(409, `only ${returnableQty} fulfilled unit(s) of "${state.line.productTitle}" can be RETURN-restocked, not ${item.quantity}`, `${prefix}.quantity`);
       }

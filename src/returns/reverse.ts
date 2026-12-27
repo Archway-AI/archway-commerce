@@ -10,9 +10,9 @@ import {
 import { queueReverseDisposition } from "../events/reverse-disposition.ts";
 import type { Actor } from "../governance/port.ts";
 import { notifyBackInStock } from "../inventory/waitlist-notify.ts";
-import { outstandingPackages } from "./packages.ts";
+import { returnCapacity } from "./packages.ts";
 import { lockOrder } from "../orders/common.ts";
-import { lineStates, type LineState } from "../orders/state.ts";
+import type { LineState } from "../orders/state.ts";
 import {
   checkReturnAccess, loadReturn, presentReturn, queueReturnEvent, returnDetail, sameVersion, shippedReturnLines,
   type ItemQuantity, type ReturnLineRow,
@@ -107,17 +107,10 @@ async function applyDispositions(
   const lines = await tx.select().from(returnLines)
     .where(and(eq(returnLines.orgId, orgId), eq(returnLines.returnId, id))).orderBy(asc(returnLines.id)).for("update");
   const byId = new Map(lines.map(line => [line.id, line]));
-  const states = new Map((await lineStates(tx, orgId, order.id)).map(s => [s.line.id, s]));
+  const { states: rows, packed, free, reserved } = await returnCapacity(tx, orgId, order.id);
+  const states = new Map(rows.map(s => [s.line.id, s]));
   const previous = await dispositionsOf(tx, orgId, id);
-  // A packed unit on this line can be inspected here. Units on another
-  // return for the same order line are reserved for that return.
-  const packed = await outstandingPackages(tx, orgId, order.id);
   const packages = Map.groupBy(packed, item => item.returnLineItemId);
-  const reserved = new Map<string, number>();
-  for (const item of packed) {
-    reserved.set(item.orderLineId, (reserved.get(item.orderLineId) ?? 0) + item.quantity);
-  }
-  const orderLeft = new Map([...states].map(([key, state]) => [key, state.returnable]));
   // The counter includes earlier staff restocks for which no precise
   // disposition time or location was recorded. Count those units only once.
   const remaining = new Map(lines.map(line => [line.id, line.quantity - line.restockedQuantity]));
@@ -152,10 +145,10 @@ async function applyDispositions(
     // A direct refund can already have put some of this order line back on the shelf.
     // Apply the order cap to every outcome, including missing or discarded items.
     const parcels = packages.get(line.id) ?? [];
-    const own = parcels.reduce((total, item) => total + item.quantity, 0);
-    const other = (reserved.get(line.orderLineId) ?? 0) - own;
+    const own = reserved.get(line.id) ?? 0;
+    const available = free.get(line.orderLineId) ?? 0;
     const lineLeft = remaining.get(line.id)!;
-    const left = Math.min(lineLeft, Math.max(0, orderLeft.get(line.orderLineId)! - other));
+    const left = Math.min(lineLeft, Math.max(0, available + own));
     if (source === "staff" && line.restockedQuantity + quantity > line.receivedQuantity) {
       throw new UserError(409, `only ${Math.max(0, line.receivedQuantity - line.restockedQuantity)} more of this line can be restocked (${line.receivedQuantity} received, ${line.restockedQuantity} already restocked)`);
     }
@@ -164,7 +157,8 @@ async function applyDispositions(
       throw new DispositionError(position, "quantity", `Quantity must be positive and cannot exceed the remaining quantity of ${left}.`);
     }
     remaining.set(line.id, lineLeft - quantity);
-    orderLeft.set(line.orderLineId, orderLeft.get(line.orderLineId)! - quantity);
+    reserved.set(line.id, Math.max(0, own - quantity));
+    free.set(line.orderLineId, available - Math.max(0, quantity - own));
     if (locationId !== null && !active.has(locationId)) throw new DispositionError(position, "locationId", "Location not found.", "NOT_FOUND");
     if (dispositionType === "RESTOCKED") {
       if (!locationId) throw new DispositionError(position, "locationId", "A restock location is required.", "BLANK");
@@ -189,8 +183,6 @@ async function applyDispositions(
         }
         const assigned = Math.min(end, item.endOffset) - cursor;
         append(item.id, assigned);
-        item.quantity -= assigned;
-        reserved.set(line.orderLineId, reserved.get(line.orderLineId)! - assigned);
         cursor += assigned;
       }
       if (cursor < end) append(null, end - cursor);
