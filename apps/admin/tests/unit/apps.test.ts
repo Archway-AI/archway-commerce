@@ -1,4 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { AppFunctionSettings } from "../../src/app/(admin)/settings/apps/app-function-settings.tsx";
 import {
   accessChange,
   appHref,
@@ -158,6 +161,55 @@ const installed = (granted: string[]): AppView["installation"] => ({
   installedBy: "Olive Owner",
   installedAt: "2026-12-06T14:24:00.000Z",
   tokens: [],
+});
+
+describe("installed app function settings", () => {
+  const delivery = {
+    id: "fn1", title: "Delivery rules", apiType: "delivery_customization", description: "Offer pickup on weekdays.",
+    createUrl: "https://app.example.com/new",
+    owners: [
+      { id: "a", title: "Local pickup", detailsUrl: "https://app.example.com/edit/a" },
+      { id: "b", title: "Office pickup", detailsUrl: "https://app.example.com/edit/b" },
+    ],
+  };
+  const render = (over: Partial<AppView>, owner = true) => renderToStaticMarkup(createElement(AppFunctionSettings, {
+    app: app({ installation: installed(["write_delivery_customizations"]), appUrl: "https://app.example.com/home", functionSettings: [delivery], ...over }),
+    owner,
+  }));
+
+  it("opens each setting on the installed app and keeps existing rules editable when creation is off", () => {
+    const html = render({ functionSettings: [
+      { ...delivery, createUrl: null },
+      { ...delivery, id: "fn2", title: "Other rules", description: null, owners: [], createUrl: "https://app.example.com/other/new" },
+    ] });
+    expect(html).toContain(delivery.description);
+    expect(html).not.toContain(delivery.createUrl);
+    for (const entry of delivery.owners) {
+      expect(html).toContain(`href="${entry.detailsUrl}"`);
+      expect(html).toContain(`Edit ${entry.title}`);
+    }
+    expect(html).toContain('href="https://app.example.com/other/new"');
+    expect(html).toContain("for Other rules (opens in a new tab)");
+    expect(html.match(/target="_blank" rel="noopener noreferrer"/g)).toHaveLength(3);
+  });
+
+  it("hides unavailable settings, empty actions and staff links", () => {
+    expect(render({}, false)).toBe("");
+    expect(render({ installation: null })).toBe("");
+    expect(render({ appUrl: null })).toBe("");
+    expect(render({ functionSettings: [] })).toBe("");
+    expect(render({ functionSettings: [{ ...delivery, createUrl: null, owners: [] }] })).toBe("");
+  });
+
+  it("rejects unsafe and unrelated destinations while supporting loopback apps", () => {
+    for (const href of ["https://other.example.com/", "javascript:alert(1)", "https://me@app.example.com/", "blob:https://app.example.com/id", "https:app.example.com/new"]) {
+      expect(render({ functionSettings: [{ ...delivery, createUrl: href, owners: [{ id: "a", title: "Rule", detailsUrl: href }] }] })).toBe("");
+    }
+    const local = "http://localhost:3010/";
+    expect(render({ appUrl: local, functionSettings: [{ ...delivery, createUrl: local }] })).toContain(`href="${local}"`);
+    const remote = "http://app.example.com/";
+    expect(render({ appUrl: remote, functionSettings: [{ ...delivery, createUrl: remote }] })).toBe("");
+  });
 });
 
 describe("an app's access state", () => {
