@@ -185,9 +185,6 @@ async function reconcileAppFunctions(
   for (const fn of desired) {
     const owned = ownedByHandle.get(fn.handle);
     if (owned) {
-      if (owned.target !== fn.target) {
-        throw new UserError(409, `Function handle "${fn.handle}" is already assigned to ${owned.target}.`, { field: "functions", code: "TAKEN" });
-      }
       const [updated] = await tx
         .update(shopFunctions)
         .set({

@@ -367,7 +367,13 @@ export async function applyDiscountFunctions(
   let pricing = basePricing;
   if (executedOutputs.length) {
     const mergeLines: MergeLine[] = priceLines.map((line, i) => ({ ...line, gid: cartLineGid(cart.token, entries[i].line.id) }));
-    pricing = priceCartWithFunctions(mergeLines, discounts, cart.currency, priceContext, executedOutputs);
+    // A discount app must see the same rated profiles as the cart. Sending every
+    // raw zone back to the engine can reopen an uncovered shipping destination.
+    const { resolvedShipping, deliveryGroups } = basePricing;
+    const rated = resolvedShipping === undefined ? priceContext : { ...priceContext, shipping: resolvedShipping };
+    pricing = priceCartWithFunctions(mergeLines, discounts, cart.currency, rated, executedOutputs);
+    if (resolvedShipping !== undefined) pricing.resolvedShipping = resolvedShipping;
+    if (deliveryGroups) pricing.deliveryGroups = deliveryGroups;
   }
   // 3. Renames and moves apply to the options the shopper is shown, after pricing.
   return { pricing: customizeOptions(pricing, deliveryOps), runs: input.withBuyer(runs) };

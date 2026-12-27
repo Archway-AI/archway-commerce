@@ -112,6 +112,31 @@ describe("markets: what the cart shows", () => {
     await w.ok("DELETE", `/markets/${aud.uuid}`, { expectedVersion: aud.version });
   });
 
+  test("line edits refresh market prices before returning the new currency", async () => {
+    const { writeCart, readCart, cartGid, lineGid } = await import("../cart/cart.ts");
+    const ctx = { ...w.shop.ctx, country: "CA" };
+    const cart = await cartIn(w, "CA", [{ variant: w.shop.A, quantity: 1 }, { variant: w.shop.B, quantity: 1 }]);
+    const [a, b] = [w.shop.A, w.shop.B].map(v => lineGid(cart.credentials.token, cart.entries.find(e => e.variant.id === v.id)!.line.id));
+    const id = cartGid(cart.credentials);
+    const enabled = (value: boolean) => w.db.update(markets).set({ enabled: value }).where(and(eq(markets.orgId, w.shop.orgId), eq(markets.id, w.ca.uuid)));
+    try {
+      await enabled(false);
+      const changed = await writeCart(ctx, { kind: "update", lines: [{ id: b, quantity: 2 }] }, id);
+      assert.deepEqual(changed.userErrors, []);
+      assert.equal(changed.cart!.cart.currency, "USD");
+      assert.equal(changed.cart!.pricing.subtotalMinor, 4000n);
+      assert.equal(changed.cart!.pricing.subtotalMinor, (await readCart(ctx, id))?.pricing.subtotalMinor);
+      await enabled(true);
+      const removed = await writeCart(ctx, { kind: "remove", lineIds: [a] }, id);
+      assert.deepEqual(removed.userErrors, []);
+      assert.equal(removed.cart!.cart.currency, "CAD");
+      assert.equal(removed.cart!.pricing.subtotalMinor, 3000n);
+      assert.equal(removed.cart!.pricing.subtotalMinor, (await readCart(ctx, id))?.pricing.subtotalMinor);
+    } finally {
+      await enabled(true);
+    }
+  });
+
   test("changing the buyer's country moves the cart to that market", async () => {
     const cart = await cartIn(w, "US", [{ variant: w.shop.A, quantity: 1 }]);
     const { writeCart } = await import("../cart/cart.ts");

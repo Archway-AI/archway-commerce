@@ -12,7 +12,7 @@ import { cartLines, checkouts, functionRuns, orderLines, products, shippingProfi
 import { installFunctionInput } from "../functions/admin-input.ts";
 import { createCartTransform, deleteCartTransform } from "../functions/cart-transforms.ts";
 import { shutdownFunctionHost } from "../functions/host.ts";
-import { installFunction } from "../functions/store.ts";
+import { installFunction, setFunctionEnabled } from "../functions/store.ts";
 import { staticOutputWasm } from "../functions/test-support.ts";
 import { createApp as storefront } from "../server.ts";
 import { cartGid, lineGid, readCart, writeCart } from "./cart.ts";
@@ -167,6 +167,11 @@ describe("cart transform from app deployment to checkout", () => {
       await t.db.insert(shippingZones).values({ orgId, id: zoneId, name: "Canada", countries: ["CA"], profileId: profile });
       await t.db.insert(shippingRates).values({ orgId, id: randomUUID(), zoneId, kind: "flat", name: "Standard", amountMinor: rate });
     }
+    const discount = await withTx(t.db, tx => installFunction(tx, orgId, installFunctionInput({
+      handle: "discount", title: "Line discount", inputQuery: "query { cart { lines { id } } }",
+      wasmBase64: Buffer.from(staticOutputWasm(JSON.stringify({ operations: [] }))).toString("base64"),
+    })), { orgId });
+    await withTx(t.db, tx => setFunctionEnabled(tx, orgId, discount.id, discount.version, true), { orgId });
     const { cartLineId, cart, id } = await source(1);
     await activate([{ lineExpand: { cartLineId, expandedCartItems: [
       { merchandiseId: shop.B.gid, quantity: 1 }, { merchandiseId: "gid://shopify/ProductVariant/31", quantity: 1 },

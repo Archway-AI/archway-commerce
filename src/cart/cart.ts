@@ -861,6 +861,8 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
     let edit: CartChange = change;
     if (change.kind === "update" || change.kind === "remove") {
       const byId = new Map(variants.map(v => [v.id, v]));
+      // Editing lines cannot move the buyer, but the merchant may have changed the market.
+      await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
       editInputs = await loadPricingInputs(tx, orgId, cart, now, [...byId.keys()], sessionNow, { markets, rates });
       if (editInputs.functions.some(f => f.target === CART_TRANSFORM_TARGET)) {
         const previous = priceSnapshot(cart, before, byId, await loadDiscounts(tx, orgId, cart.discountCodes), editInputs, now, plans.byId);
@@ -893,7 +895,7 @@ export async function writeCart(ctx: Ctx, change: CartChange, gid?: string, offe
       return fail(userError(["input", "buyerIdentity", "countryCode"], "Choose a country served by this shop to check out."));
     }
     // Every write puts the cart in the market that serves its country now: a new cart, a changed country, or a market that was disabled since.
-    await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
+    if (!editInputs) await applyCartMarket(tx, orgId, cart, shopCurrency, markets, rates);
     const giftChange: { change: GiftCardChange; field: string[] } | undefined = change.kind === "giftCards" ? { change: change.change, field: ["giftCardCodes"] }
       : change.kind === "create" && change.input.giftCardCodes?.length ? { change: { kind: "set", codes: change.input.giftCardCodes }, field: ["input", "giftCardCodes"] } : undefined;
     if (giftChange) {
