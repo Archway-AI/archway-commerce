@@ -924,8 +924,9 @@ describe("ci.yml workflow structure", () => {
     assert.match(cargoTests, /\(cd "\$crate" && cargo test --locked\) &/);
     assert.match(cargoTests, /wait "\$pid" \|\| status=1/);
     assert.match(cargoTests, /exit "\$status"/);
-    assert.equal(getStep(rustJob, "Verify committed engine.wasm matches crates/pricing").run, "node --test src/pricing/engine.test.ts");
-    assert.equal(getStep(rustJob, "Verify committed host.wasm matches crates/function-host").run, "node --test src/functions/host-wasm.test.ts");
+    const rebuild = getStep(rustJob, "Verify committed engine.wasm and host.wasm against both crates");
+    assert.equal(rebuild.run, "node --test --test-concurrency=2 src/pricing/engine.test.ts src/functions/host-wasm.test.ts");
+    assert.equal("continue-on-error" in rebuild, false);
     assert.equal(getStep(rustJob, "Reconciler end to end").run, "node --test scripts/reconciler-snapshot.test.ts");
     assert.ok(rustJob.services, "the reconciler end-to-end test needs the Postgres service");
     assert.ok(normalizeNeeds(jobs.gate.needs).includes("rust-wasm"));
