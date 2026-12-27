@@ -296,6 +296,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "metafield_definitions.key": SHOP_CONFIG,
   "metafield_definitions.name": SHOP_CONFIG,
   "metafield_definitions.namespace": SHOP_CONFIG,
+  "metafield_definitions.standard_template_id": "a public template ID from the fixed standard metafield registry",
   "metafield_definitions.type": SHOP_CONFIG,
   "metafields.key": SHOP_CONFIG,
   "metafields.value": "shop content only. Order metafields are excluded from listMetafields and hidden by the GraphQL personal-data guard without customer_pii (cart/metafields.test.ts)",

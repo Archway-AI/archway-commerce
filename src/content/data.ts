@@ -1,6 +1,7 @@
 // Custom data: metafield definitions and values, metaobject definitions and entries, and the files references can point at.
 // Reads serve the Storefront API; writes serve the admin API and run in the caller's transaction.
 import { randomUUIDv7 } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { keyedDigest } from "../shop/secrets.ts";
 import { and, asc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -19,6 +20,7 @@ import { isReferenceType, normalizeValue, parseReferenceGid, parseType, referenc
 import { canVerifyValidations, checkValidationInput, regexBudget, validationProblem, type RegexBudget } from "./validations.ts";
 import { carriedOrderValue, orderValueStub } from "./order-metafield-values.ts";
 import { definitionCategoryIds, definitionConstraints } from "./definition-constraints.ts";
+import { standardTemplate, standardTemplateByKey, type StandardMetafieldTemplate } from "./standard-metafields.ts";
 
 // Order values are not written through the generic admin routes: their params, buyer's text included, would be stored in governance history.
 // Checkout writes them, and so does Admin GraphQL metafieldsSet, whose request keeps only a stub of each value (governedMetafieldInputs, order-metafield-values.ts).
@@ -102,25 +104,33 @@ function storefrontAccessInput(body: Record<string, unknown>, at: string[]): boo
   if (body.access === undefined) return legacy;
   const access = object(body.access, "access");
   for (const key of Object.keys(access)) {
+    if (key === "admin" && access.admin == null) continue;
     if (key === "admin") throw userError(400, [...at, "access", "admin"], "Admin access is set by the app that owns a definition, not for a merchant's own", "ADMIN_ACCESS_INPUT_NOT_ALLOWED");
     if (key !== "storefront" && key !== "customerAccount") throw userError(400, [...at, "access", key], `access.${key} is not supported`, "INVALID_INPUT_COMBINATION");
   }
   if (access.storefront === undefined) return legacy;
+  if (access.storefront === null && body.standardTemplateId !== undefined) return false;
   const level = oneOf(access.storefront, "access.storefront", ["NONE", "PUBLIC_READ"] as const);
   if (legacy !== undefined && legacy !== (level === "PUBLIC_READ")) throw userError(400, [...at, "access", "storefront"], "access.storefront and storefrontAccess disagree", "INVALID_INPUT_COMBINATION");
   return level === "PUBLIC_READ";
 }
 
 function definitionCapabilities(body: Record<string, unknown>, at: string[]) {
-  const caps = body.capabilities === undefined ? {} : object(body.capabilities, "capabilities");
+  const caps = body.capabilities == null ? {} : object(body.capabilities, "capabilities");
   for (const key of Object.keys(caps)) {
     if (key !== "uniqueValues" && key !== "cartToOrderCopyable") throw userError(400, [...at, "capabilities", key], `The ${key} capability is not available on this store`, "INVALID_CAPABILITY");
   }
-  const uniqueValues = caps.uniqueValues === undefined ? undefined
-    : bool(object(caps.uniqueValues, "capabilities.uniqueValues").enabled, "capabilities.uniqueValues.enabled");
+  function setting(key: string) {
+    if (caps[key] == null) return undefined;
+    const value = object(caps[key], `capabilities.${key}`);
+    if (typeof value.enabled !== "boolean" || Object.keys(value).length !== 1) {
+      throw userError(400, [...at, "capabilities", key], "Supply only a boolean enabled setting.", "INVALID_CAPABILITY");
+    }
+    return value.enabled;
+  }
+  const uniqueValues = setting("uniqueValues");
   const copy = caps.cartToOrderCopyable;
-  const enabled = copy === undefined || typeof copy === "boolean" ? copy
-    : bool(object(copy, "capabilities.cartToOrderCopyable").enabled, "capabilities.cartToOrderCopyable.enabled");
+  const enabled = typeof copy === "boolean" ? copy : setting("cartToOrderCopyable");
   const direct = bool(body.cartToOrderCopyable, "cartToOrderCopyable");
   if (direct !== undefined && enabled !== undefined && enabled !== direct) {
     throw userError(400, [...at, "capabilities", "cartToOrderCopyable"], "The copy settings disagree", "INVALID_INPUT_COMBINATION");
@@ -156,9 +166,21 @@ function checkDefinitionCapabilities(owner: MetafieldOwnerType, type: string, in
   }
 }
 
+const activationFields = ["ownerType", "standardTemplateId", "pin", "access", "capabilities"];
+const definitionFields = [
+  "ownerType", "namespace", "key", "name", "description", "type", "validations", "constraints", "constraintsUpdates",
+  "pin", "access", "capabilities", "storefrontAccess", "cartToOrderCopyable", "expectedVersion",
+];
+
 export function metafieldDefinitionInput(body: Record<string, unknown>) {
   const at = ["definition"];
+  const standardTemplateId = optStr(body.standardTemplateId, "standardTemplateId", { max: 64 });
+  const fields = standardTemplateId === undefined ? definitionFields : activationFields;
+  for (const key of Object.keys(body)) {
+    if (!fields.includes(key)) throw userError(400, [...at, key], `${key} is not supported for this definition.`, "INVALID_INPUT_COMBINATION");
+  }
   return {
+    standardTemplateId,
     ownerType: body.ownerType === undefined ? undefined : oneOf(body.ownerType, "ownerType", OWNER_TYPES),
     namespace: body.namespace === undefined ? undefined : keyPart(body.namespace, "namespace", [...at, "namespace"]),
     key: body.key === undefined ? undefined : keyPart(body.key, "key", [...at, "key"]),
@@ -582,29 +604,68 @@ async function adoptMetafields(tx: Tx, def: MetafieldDefinition) {
   }
 }
 
+/** Under the value-key lock, activation must leave every existing value and its version intact. */
+async function checkStandardValues(tx: Tx, orgId: string, ownerType: MetafieldOwnerType, template: StandardMetafieldTemplate) {
+  const m = cm.metafields;
+  const scope = and(eq(m.orgId, orgId), eq(m.ownerType, ownerType), eq(m.namespace, template.namespace), eq(m.key, template.key))!;
+  const conflict = () => userError(409, ["definition", "standardTemplateId"],
+    "Existing metafields are incompatible with this standard definition.", "UNSTRUCTURED_ALREADY_EXISTS");
+  const budget = regexBudget();
+  const checkReferences = isReferenceType(template.type);
+  for await (const batch of metafieldValueBatches(tx, scope)) {
+    const references: string[] = [];
+    for (const field of batch) {
+      if (field.type !== template.type) throw conflict();
+      const value = normalizedDefinitionValue(template, field.value, budget);
+      if (value === null) throw conflict();
+      if (checkReferences) references.push(...referencedGids(template.type, value));
+    }
+    if (references.length) {
+      try { await assertReferencesExist(tx, orgId, references, "definition"); }
+      catch (error) {
+        if (error instanceof WriteError && error.status === 400) throw conflict();
+        throw error;
+      }
+    }
+  }
+}
+
 export async function createMetafieldDefinition(tx: Tx, orgId: string, input: Partial<ReturnType<typeof metafieldDefinitionInput>>) {
   const at = ["definition"];
-  if (!input.ownerType) throw userError(400, [...at, "ownerType"], "ownerType is required", "BLANK");
-  if (!input.namespace) throw userError(400, [...at, "namespace"], "namespace is required", "BLANK");
-  if (!input.key) throw userError(400, [...at, "key"], "key is required", "BLANK");
-  if (!input.type) throw userError(400, [...at, "type"], "type is required", "BLANK");
-  requireMerchantField(input.namespace);
-  checkDefinitionCapabilities(input.ownerType, input.type, input);
-  await lockPinOrder(tx, orgId, input.ownerType); // the same order as every other change: pin order first, then value keys
+  const { ownerType, standardTemplateId } = input;
+  if (!ownerType) throw userError(400, [...at, "ownerType"], "ownerType is required", "BLANK");
+  const template = standardTemplateId === undefined ? undefined : standardTemplate(standardTemplateId);
+  if (standardTemplateId !== undefined && !template) {
+    throw userError(400, [...at, "standardTemplateId"], "Standard metafield template not found.", "TEMPLATE_NOT_FOUND");
+  }
+  if (template && !template.ownerTypes.includes(ownerType)) {
+    throw userError(400, [...at, "ownerType"], "This template is unavailable for the selected owner type.", "INVALID");
+  }
+  const { namespace, key, type, name, description, validations: rules } = template ?? input;
+  if (!namespace) throw userError(400, [...at, "namespace"], "namespace is required", "BLANK");
+  if (!key) throw userError(400, [...at, "key"], "key is required", "BLANK");
+  if (!type) throw userError(400, [...at, "type"], "type is required", "BLANK");
+  requireMerchantField(namespace);
+  if (!template && standardTemplateByKey(namespace, key)?.ownerTypes.includes(ownerType)) {
+    throw userError(400, [...at, "key"], "Activate the standard definition for this namespace and key.", "RESERVED_NAMESPACE_KEY");
+  }
+  checkDefinitionCapabilities(ownerType, type, input);
+  await lockPinOrder(tx, orgId, ownerType); // the same order as every other change: pin order first, then value keys
   const t = cm.metafieldDefinitions;
-  const [taken] = await tx.select({ id: t.id }).from(t).where(and(eq(t.orgId, orgId), eq(t.ownerType, input.ownerType), eq(t.namespace, input.namespace), eq(t.key, input.key)));
-  if (taken) throw userError(409, [...at, "key"], `A ${input.ownerType.toLowerCase()} definition for ${input.namespace}.${input.key} already exists`, "TAKEN");
-  const validations = checkValidationInput(input.type, input.validations) ?? [];
-  const categoryIds = await definitionCategoryIds(tx, orgId, input.ownerType, input.constraints);
-  await lockValueKey(tx, orgId, input.ownerType, input.namespace, input.key);
+  const [taken] = await tx.select({ id: t.id }).from(t).where(and(eq(t.orgId, orgId), eq(t.ownerType, ownerType), eq(t.namespace, namespace), eq(t.key, key)));
+  if (taken) throw userError(409, [...at, "key"], `A ${ownerType.toLowerCase()} definition for ${namespace}.${key} already exists`, "TAKEN");
+  const validations = checkValidationInput(type, rules) ?? [];
+  const categoryIds = template ? [] : await definitionCategoryIds(tx, orgId, ownerType, input.constraints);
+  await lockValueKey(tx, orgId, ownerType, namespace, key);
+  if (template) await checkStandardValues(tx, orgId, ownerType, template);
   const [legacyId] = await allocateLegacyIds(tx, orgId);
   const [row] = await tx.insert(t).values({
-    orgId, id: randomUUIDv7(), legacyId, ownerType: input.ownerType, namespace: input.namespace, key: input.key, name: input.name ?? input.key, description: input.description ?? null,
-    type: input.type, validations, storefrontAccess: input.storefrontAccess ?? (input.ownerType !== "ORDER" && input.ownerType !== "CUSTOMER"), uniqueValues: input.uniqueValues ?? false,
+    orgId, id: randomUUIDv7(), legacyId, standardTemplateId, ownerType, namespace, key, name: name ?? key, description: description ?? null,
+    type, validations, storefrontAccess: input.storefrontAccess ?? template?.visibleToStorefrontApi ?? (ownerType !== "ORDER" && ownerType !== "CUSTOMER"), uniqueValues: input.uniqueValues ?? false,
     customerAccountAccess: input.customerAccountAccess ?? "NONE", categoryIds,
     cartToOrderCopyable: input.cartToOrderCopyable ?? false,
   }).returning();
-  await adoptMetafields(tx, row);
+  if (!template) await adoptMetafields(tx, row);
   if (row.uniqueValues) await assertValuesDistinct(tx, orgId, row);
   if (input.pin) await pinDefinition(tx, orgId, row);
   const [made] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, row.id)));
@@ -616,6 +677,15 @@ export async function updateMetafieldDefinition(tx: Tx, orgId: string, id: strin
   const t = cm.metafieldDefinitions;
   const current = await lockDefinition(tx, orgId, id, expectedOwner);
   requireVersion(expected, current.version);
+  if (input.standardTemplateId !== undefined) {
+    throw userError(400, ["definition", "standardTemplateId"], "A template can only be activated on creation.", "INVALID_INPUT_COMBINATION");
+  }
+  if (current.standardTemplateId !== null) {
+    for (const key of ["name", "description", "validations", "constraints"] as const) {
+      if (input[key] === undefined || (key !== "constraints" && isDeepStrictEqual(input[key], current[key]))) continue;
+      throw userError(400, ["definition", key], `A standard definition's ${key} cannot change.`, "INVALID_INPUT_COMBINATION");
+    }
+  }
   // Shopify's update input names the definition by owner type, namespace and key, and its type never changes: repeating them is fine, changing them is not.
   const same = (a: string | undefined, b: string) => a === undefined || a === b;
   if (!same(input.ownerType, current.ownerType) || !same(input.namespace, current.namespace) || !same(input.key, current.key) || !same(input.type, current.type)) {

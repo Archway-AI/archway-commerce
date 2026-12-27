@@ -129,6 +129,7 @@ export const READ_SCOPES: Readonly<Record<string, Scope | null>> = {
   billing: "read_settings", backups: "read_settings",
   ucp: "read_settings", import: "read_settings", imports: "read_settings", "import-jobs": "read_settings", payments: "read_settings", "return-policy": "read_settings",
   "order-risk-settings": "read_settings", "packing-slip-template": "read_settings", metafields: "read_settings", "metafield-definitions": "read_settings",
+  "standard-metafield-definition-templates": "read_settings",
   apps: "read_apps", modules: "read_apps", functions: "read_apps", webhooks: "read_apps", events: "read_apps", manifest: "read_apps", scopes: "read_apps",
   shop: null, preferences: null, session: null, approvals: null, keys: null, tags: null, countries: null,
   "bulk-operations": "read_settings",

@@ -2830,6 +2830,7 @@ export const metafieldDefinitions = base.table(
     orgId: uuid("org_id").notNull().references(() => orgs.id),
     id: uuid("id").notNull(),
     legacyId: bigint("legacy_id", { mode: "bigint" }).notNull(),
+    standardTemplateId: text("standard_template_id"),
     ownerType: text("owner_type").$type<MetafieldOwnerType>().notNull(),
     namespace: text("namespace").notNull(),
     key: text("key").notNull(),

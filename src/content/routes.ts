@@ -1,14 +1,14 @@
 // Admin routes for menus, redirects, metafields, metaobjects, files and the brand, under /admin/v1/orgs/:orgId. Updates and deletes carry the
 // version the caller read (`expectedVersion`, in the body or the query). Each write is one governed action (src/governance/actions.ts): the route's planner checks the request and names the action, and the
 // executor in executors.ts runs it in one transaction.
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { credentialOf } from "../governance/auth.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
 import type { ActionName } from "../governance/actions.ts";
 import { pageInput, required, WriteError } from "../admin/input.ts";
 import {
-  brandInput, fileInput, governedMetafieldParams, listMetafields, metafieldDefinitionInput, metaobjectDefinitionInput, metaobjectInput, readMetaobjectDefinitions, readMetaobjects, restDeleteMetafieldInputs,
+  OWNER_TYPES, brandInput, fileInput, governedMetafieldParams, listMetafields, metafieldDefinitionInput, metaobjectDefinitionInput, metaobjectInput, readMetaobjectDefinitions, readMetaobjects, restDeleteMetafieldInputs,
 } from "./data.ts";
 import { carryMetafieldValue, withMetafieldValueScope } from "./order-metafield-values.ts";
 import { registerArticleReads } from "./article-reads.ts";
@@ -17,9 +17,10 @@ import { policyInput, registerLookupRoutes } from "./blog.ts";
 import { readMetafieldDefinitionViews, readMetaobjectDefinitionViews } from "./definition-reads.ts";
 import { menuInput, readAdminMenu, readMenus } from "./menus.ts";
 import { listRedirectPage, previewRedirectImport, redirectInput } from "./redirects.ts";
-import { object } from "./input.ts";
+import { object, oneOf } from "./input.ts";
+import { STANDARD_METAFIELD_TEMPLATES } from "./standard-metafields.ts";
 import { registerSectionRoutes } from "./sections/routes.ts";
-import { and, eq } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import { isSectionType } from "./sections/definitions.ts";
 import * as cm from "../db/schema.ts";
 
@@ -100,6 +101,20 @@ export function registerContentRoutes(app: Hono, kit: AdminKit): void {
   app.delete(`${org}/redirects/:redirectId`, remove("cm.redirect.delete", "redirectId"));
 
   // Metafield definitions
+  app.get(`${org}/standard-metafield-definition-templates`, read(async (db, orgId, c) => {
+    const ownerType = oneOf(c.req.query("ownerType"), "ownerType", OWNER_TYPES);
+    const available = STANDARD_METAFIELD_TEMPLATES.filter(t => t.ownerTypes.includes(ownerType));
+    if (!available.length) return { templates: [] };
+    const d = cm.metafieldDefinitions;
+    const rows = await db.select({ id: d.id, namespace: d.namespace, key: d.key, standardTemplateId: d.standardTemplateId })
+      .from(d).where(and(eq(d.orgId, orgId), eq(d.ownerType, ownerType),
+        or(...available.map(t => and(eq(d.namespace, t.namespace), eq(d.key, t.key))))));
+    const templates = available.map(template => {
+      const existing = rows.find(r => r.namespace === template.namespace && r.key === template.key);
+      return { ...template, activated: existing?.standardTemplateId === template.id, existingDefinitionId: existing?.id ?? null };
+    });
+    return { templates };
+  }));
   app.get(`${org}/metafield-definitions`, read(async (db, orgId, c) => plain({ definitions: await readMetafieldDefinitionViews(db, orgId, { ownerType: c.req.query("ownerType") }) })));
   app.get(`${org}/metafield-definitions/:definitionId`, read(async (db, orgId, c) => {
     const [definition] = await readMetafieldDefinitionViews(db, orgId, { id: id(c, "definitionId") });
@@ -108,9 +123,33 @@ export function registerContentRoutes(app: Hono, kit: AdminKit): void {
   }));
   app.post(`${org}/metafield-definitions/:definitionId/pin`, write("cm.metafield_definition.pin", async (_o, body, c) => ({ id: id(c, "definitionId"), expectedVersion: version(c, body) })));
   app.post(`${org}/metafield-definitions/:definitionId/unpin`, write("cm.metafield_definition.unpin", async (_o, body, c) => ({ id: id(c, "definitionId"), expectedVersion: version(c, body) })));
-  app.post(`${org}/metafield-definitions`, create("cm.metafield_definition.create", metafieldDefinitionInput));
-  app.patch(`${org}/metafield-definitions/:definitionId`, update("cm.metafield_definition.update", "definitionId", metafieldDefinitionInput));
-  app.delete(`${org}/metafield-definitions/:definitionId`, write("cm.metafield_definition.delete", async (_o, body, c) => ({ id: id(c, "definitionId"), expectedVersion: version(c, body), deleteValues: body.deleteValues === true || c.req.query("deleteValues") === "true" })));
+  function checkDefinitionWrite(c: Context, body: Record<string, unknown>) {
+    const { customerAccountAccess } = metafieldDefinitionInput(body);
+    if (customerAccountAccess && customerAccountAccess !== "NONE" && !mayReadPersonalData(credentialOf(c))) {
+      throw new WriteError(403, "customer_pii scope is required to grant customer account access");
+    }
+  }
+  app.post(`${org}/metafield-definitions`, write("cm.metafield_definition.create", async (_o, body, c) => {
+    checkDefinitionWrite(c, body);
+    return { body };
+  }));
+  app.patch(`${org}/metafield-definitions/:definitionId`, write("cm.metafield_definition.update", async (_o, body, c) => {
+    const params = { id: id(c, "definitionId"), expectedVersion: version(c, body), body };
+    checkDefinitionWrite(c, body);
+    return params;
+  }));
+  app.delete(`${org}/metafield-definitions/:definitionId`, write("cm.metafield_definition.delete", async (orgId, body, c) => {
+    const definitionId = id(c, "definitionId");
+    const deleteValues = body.deleteValues === true || c.req.query("deleteValues") === "true";
+    if (deleteValues && !mayReadPersonalData(credentialOf(c))) {
+      const d = cm.metafieldDefinitions;
+      const [row] = await kit.db.select({ owner: d.ownerType }).from(d).where(and(eq(d.orgId, orgId), eq(d.id, definitionId)));
+      if (row?.owner === "CUSTOMER" || row?.owner === "ORDER") {
+        throw new WriteError(403, "customer_pii scope is required to delete private metafield values");
+      }
+    }
+    return { id: definitionId, expectedVersion: version(c, body), deleteValues };
+  }));
 
   // Metafield values (CUSTOMER values are stubbed in governance history and require personal data permission)
   app.get(`${org}/metafields`, read(async (db, orgId, c) => plain({ metafields: await listMetafields(db, orgId, mayReadPersonalData(credentialOf(c)), { ownerType: c.req.query("ownerType"), ownerId: c.req.query("ownerId"), namespace: c.req.query("namespace") }) })));
