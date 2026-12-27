@@ -106,6 +106,7 @@ import type { Params } from "./port.ts";
 import { storeExecutionResult } from "./ledger.ts";
 import type { ExecResult, Executor, Executors } from "./run.ts";
 import { moduleExecutors } from "../modules/runtime.ts";
+import { configExecutors } from "../config/routes.ts";
 
 export type ExecutorDeps = {
   outbox?: OutboxConfig; email?: EmailDeps; stripe?: StripePort; events?: EventsConfig;
@@ -156,6 +157,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
 
   const executors: Executors = {
     ...moduleExecutors(write),
+    ...configExecutors(),
     "cm.product.create": write(201, (tx, org, p) => createProductWithVariants(tx, org, productCreateInput(body(p)))),
     "cm.product.update": write(200, (tx, org, p) => updateProduct(tx, org, text(p, "id"), version(p), productInput(body(p), versioned))),
     "cm.product.delete": write(200, (tx, org, p) => deleteProduct(tx, org, text(p, "id"), version(p))),

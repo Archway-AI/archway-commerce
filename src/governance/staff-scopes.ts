@@ -48,7 +48,7 @@ const PERSON_ACTIONS: Readonly<Record<string, readonly Scope[]>> = {
 };
 const PERSON_AREAS: Readonly<Record<string, readonly Scope[]>> = {
   app: ["write_apps"], platform_app: ["write_apps"], function: ["write_apps"], webhook: ["write_apps"],
-  approval: ["write_settings"], brand: ["write_settings"], customer_account: ["write_settings"], email: ["write_settings"], media: ["write_settings"],
+  approval: ["write_settings"], brand: ["write_settings"], config: ["write_settings"], customer_account: ["write_settings"], email: ["write_settings"], media: ["write_settings"],
   import: ["write_settings"], key: ["write_settings"], local_delivery: ["write_settings"], metafield: ["write_settings"], metafield_definition: ["write_settings"],
   notification: ["write_settings"], packing_slip_template: ["write_settings"], payments: ["write_settings"], pixel: ["write_settings"], privacy: ["write_settings"],
   return_policy: ["write_settings"], session: ["write_settings"], shop: ["write_settings"], ucp_platform: ["write_settings"], tags: ["write_settings"],
@@ -116,7 +116,7 @@ export const READ_SCOPES: Readonly<Record<string, Scope | null>> = {
   sections: "read_content", translations: "read_content", "section-types": "read_content", "section-references": "read_content", filters: "read_content",
   reports: "read_reports", metrics: "read_reports",
   finance: "finance", "payments-check": "finance",
-  settings: "read_settings", "settings-pages": "read_settings", brand: "read_settings", "checkout-settings": "read_settings", "privacy-settings": "read_settings", "checkout-theme": "read_settings",
+  settings: "read_settings", "settings-pages": "read_settings", brand: "read_settings", config: "read_settings", "checkout-settings": "read_settings", "privacy-settings": "read_settings", "checkout-theme": "read_settings",
   "checkout-blocks": "read_settings", "custom-pixels": "read_settings", "customer-account": "read_settings", domains: "read_settings",
   "local-delivery": "read_settings", markets: "read_settings", channels: "read_products", "exchange-rates": "read_settings", notifications: "read_settings", email: "read_settings",
   policies: "read_settings", shipping: "read_settings", "shipping-profiles": "read_settings", packages: "read_settings", tax: "read_settings",

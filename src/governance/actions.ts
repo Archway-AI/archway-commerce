@@ -73,6 +73,7 @@ const coreActions = {
   "cm.shop.create": { movesMoney: false, showsOnce: "owner" },
   "cm.shop.disable": { movesMoney: false },
   "cm.shop.settings_update": { movesMoney: false },
+  "cm.config.apply": { movesMoney: false },
   "cm.shop.secret_set": { movesMoney: false },
   "cm.product.create": { movesMoney: false },
   "cm.product.update": { movesMoney: false },
