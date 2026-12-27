@@ -132,6 +132,27 @@ describe("Admin payment reminders", () => {
     assert.deepEqual(await call(remind, scheduleId), success);
   });
 
+  test("backoff cannot extend a failed reminder past its last eligible delivery", async () => {
+    const { order, scheduleId } = await invoice("backoff@example.test");
+    await drain();
+    const orgId = w.shop.orgId;
+    const id = scheduleId.split("/").at(-1)!;
+    const [row] = await w.db.select().from(orders).where(eq(orders.id, order.id));
+    await withTx(w.db, tx => queueNotice(tx, orgId, topic, {
+      id: String(row.legacyId), order_id: String(row.legacyId), payment_schedule_id: id,
+    }), { orgId });
+    // Deliver one minute before expiry. The next attempt would fall outside the seven-day window.
+    const queued = await w.t.pool.query(`update base.cm__outbox set attempts=7,
+      created_at=now()-interval '7 days 1 minute', next_attempt_at=now()-interval '3 minutes'
+      where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`, [orgId, topic, id]);
+    assert.equal(queued.rowCount, 1);
+    w.mailbox.failNext = true;
+    const result = await deliverEmails(w.db, w.email, { now: new Date(Date.now() - 120_000) });
+    assert.equal(result.failed, 1);
+    assert.equal(w.mailbox.failNext, false);
+    assert.deepEqual(await call(remind, scheduleId), success);
+  });
+
   test("wrong ID types, another tenant, read-only tokens and stale approvals cannot enqueue a reminder", async () => {
     const { order, termsId, scheduleId } = await invoice("guarded@example.test");
     const orgId = w.shop.orgId;

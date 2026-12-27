@@ -25,7 +25,7 @@
 // plus a crash between the send and the one UPDATE that records it.
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { waitUntil } from "@vercel/functions";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { Hono } from "hono";
 import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
@@ -729,10 +729,16 @@ async function deliverEmailsOnce(db: Db, rawDeps: EmailDeps, opts: EmailDeliverO
       if (sent) result.sent++; else result.skipped++;
     } catch (error) {
       const reason = row.topic === "gift_cards/create" ? "Gift card email delivery failed" : `${(error as Error).name}: ${(error as Error).message}`.slice(0, 500);
-      const retry = row.topic === "checkouts/payment_failed" ? {} : {
-        nextAttemptAt: row.topic === "orders/payment_reminder" && row.attempts >= MAX_ATTEMPTS ? now : new Date(now.getTime() + backoffMs(row.attempts)),
-      };
-      await db.update(outbox).set({ ...retry, lastError: reason }).where(key);
+      const next = new Date(now.getTime() + backoffMs(row.attempts));
+      // A reminder's retry timestamp also protects a live delivery. After a failure,
+      // release it as soon as the reminder runs out of attempts or ages out.
+      let nextAttemptAt: Date | SQL | undefined = next;
+      if (row.topic === "checkouts/payment_failed") nextAttemptAt = undefined;
+      if (row.topic === "orders/payment_reminder") {
+        nextAttemptAt = row.attempts >= MAX_ATTEMPTS ? now
+          : sql`least(${next}::timestamptz, ${outbox.createdAt} + ${MAX_AGE_MS} * interval '1 millisecond')`;
+      }
+      await db.update(outbox).set({ nextAttemptAt, lastError: reason }).where(key);
       result.failed++;
     }
   }));
