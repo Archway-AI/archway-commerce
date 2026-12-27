@@ -103,7 +103,7 @@ export const CLAIM_PREDICATE = sql.raw(`delivered_at is null and attempts < ${MA
  * Older rows are not sent: a first deploy must not mail a backlog of old orders, nor a month-old confirmation arrive after an
  * outage. A confirmation that waited for payment counts from the order's last update (the moment it was paid), not from creation.
  */
-const MAX_AGE_MS = 7 * 24 * 3_600_000;
+export const MAX_AGE_MS = 7 * 24 * 3_600_000;
 
 export type EmailDeliverOptions = { now?: Date; limit?: number; inline?: boolean };
 export type EmailDeliverResult = { claimed: number; sent: number; skipped: number; failed: number };
@@ -270,7 +270,8 @@ async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Messag
   return messages;
 }
 
-async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<Message[]> {
+async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date): Promise<Message[]> {
+  if ((TRIGGERED_TOPICS as readonly string[]).includes(row.topic)) return [await composeTriggered(db, deps, row, now)];
   const { org_id: orgId, payload } = row;
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   switch (row.topic) {
@@ -346,7 +347,7 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed): Promise<M
  * The seven notifications a person or a customer action asked for (src/email/triggers.ts). Each reads the order, customer or gift card as it is stored
  * now, so a row that waited shows current facts, and skips what is no longer true (a paid order's reminder, an erased customer, a withdrawn opt-in).
  */
-async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
+async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed, now: Date): Promise<{ to: string } & Rendered> {
   const { org_id: orgId, payload } = row;
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   const accountUrl = deps.storefrontUrl ? `${deps.storefrontUrl}/account` : "";
@@ -370,13 +371,14 @@ async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<
         return finish(order.email, await renderTriggeredNotification(db, orgId, "order_link", { name, order_status_url: statusUrl }, { ...at, customer }, { ...opts, currency: order.currency }));
       }
       const scheduleId = payload.payment_schedule_id === undefined ? undefined : text(payload.payment_schedule_id);
-      const balance = await reminderBalance(db, order, scheduleId);
+      const balance = await reminderBalance(db, order, scheduleId, now);
       if (!balance) throw new Skip("the order has no payment outstanding");
-      const url = httpLink(balance.paymentUrl ?? await paymentLinkOf(db, orgId, order.id)) || statusUrl || "";
+      const link = scheduleId && !order.manualPaymentTerms ? balance.paymentUrl : await paymentLinkOf(db, orgId, order.id);
+      const url = httpLink(link) || statusUrl || "";
       return finish(order.email, await renderTriggeredNotification(db, orgId, "payment_reminder", {
         name, order: { name, order_number: order.number, currency: order.currency },
         outstanding_amount: minorAsNumber(balance.amount),
-        invoice: { url, due_date: balance.dueAt?.slice(0, 10) ?? "", overdue: !!balance.dueAt && Date.parse(balance.dueAt) < Date.now() },
+        invoice: { url, due_date: balance.dueAt?.slice(0, 10) ?? "", overdue: !!balance.dueAt && Date.parse(balance.dueAt) < now.getTime() },
       }, { ...at, customer }, { ...opts, currency: order.currency }));
     }
     case "gift_cards/receipt": {
@@ -426,7 +428,6 @@ async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed): Promise<
 /** The message for one claimed row, from the order as it is stored. */
 async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
   if (row.topic === "fulfillments/create" || row.topic === "fulfillments/update") return composeShipping(db, deps, row);
-  if ((TRIGGERED_TOPICS as readonly string[]).includes(row.topic)) return composeTriggered(db, deps, row);
   const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
   if (row.topic === "checkouts/payment_failed") {
     const checkoutId = text(row.payload.checkoutId).toLowerCase();
@@ -613,7 +614,7 @@ async function sendRow(db: Db, deps: ReturnType<typeof requireReady>, row: Claim
     return "skipped: payment link expired";
   let messages: Message[];
   try {
-    messages = await inRowReadScope(db, row.org_id, () => composeMessages(db, deps, row));
+    messages = await inRowReadScope(db, row.org_id, () => composeMessages(db, deps, row, now));
   } catch (error) {
     if (error instanceof Skip) return `skipped: ${error.message}`;
     throw error;

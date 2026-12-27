@@ -6259,6 +6259,7 @@ export const orderPaymentSchedules = base.table(
     nextAttemptAt: ts("next_attempt_at"),
     lastError: text("last_error"),
     paymentSessionId: text("payment_session_id"),
+    paymentSessionExpiresAt: ts("payment_session_expires_at"),
     paymentUrl: text("payment_url"),
     paymentIntentId: text("payment_intent_id"),
     paidAt: ts("paid_at"),

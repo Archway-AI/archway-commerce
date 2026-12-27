@@ -18,11 +18,11 @@ export async function queueNotice(tx: Tx, orgId: string, topic: TriggeredTopic, 
 }
 
 /** Re-read when the request is approved and again at delivery. Never fall back from a retired schedule to another balance. */
-export async function reminderBalance(db: Queryable, order: typeof orders.$inferSelect, scheduleId?: string) {
+export async function reminderBalance(db: Queryable, order: typeof orders.$inferSelect, scheduleId?: string, now = new Date()) {
   if (order.status === "cancelled") return null;
   const terms = order.manualPaymentTerms;
   if (terms) {
-    if ((scheduleId !== undefined && terms.id !== scheduleId) || terms.completedAt) return null;
+    if ((scheduleId !== undefined && terms.id !== scheduleId) || terms.completedAt || !terms.dueAt) return null;
     // Checkout also queues notices. Loading the order editing graph while it initializes would create an import cycle.
     const { manualAmount } = await import("../orders/manual-payment.ts");
     try {
@@ -42,11 +42,12 @@ export async function reminderBalance(db: Queryable, order: typeof orders.$infer
   const [schedule] = await db.select().from(orderPaymentSchedules)
     .where(and(eq(orderPaymentSchedules.orgId, order.orgId), eq(orderPaymentSchedules.orderId, order.id)))
     .orderBy(desc(orderPaymentSchedules.createdAt)).limit(1);
-  if (!schedule || schedule.id !== scheduleId || schedule.paymentIntentId || schedule.currency !== order.currency ||
+  if (!schedule || !schedule.dueAt || schedule.id !== scheduleId || schedule.paymentIntentId || schedule.currency !== order.currency ||
       schedule.amountMinor <= 0n || (schedule.status !== "pending" && schedule.status !== "overdue")) return null;
+  const { activeBalanceLink } = await import("../orders/deferred-balance.ts");
   return {
-    amount: schedule.amountMinor, dueAt: schedule.dueAt?.toISOString() ?? null,
-    revision: schedule.updatedAt.toISOString(), paymentUrl: schedule.paymentUrl,
+    amount: schedule.amountMinor, dueAt: schedule.dueAt.toISOString(),
+    revision: schedule.updatedAt.toISOString(), paymentUrl: activeBalanceLink(schedule, now),
   };
 }
 

@@ -6,7 +6,7 @@ import { createApp, installApp } from "../apps/store.ts";
 import { deliver, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { checkouts, orders, products } from "../db/schema.ts";
+import { checkouts, orderPaymentSchedules, orders, products } from "../db/schema.ts";
 import { deliverEmails, settleBackgroundEmails } from "../email/deliver.ts";
 import { queueNotice } from "../email/notice-queue.ts";
 import { createKey } from "../governance/keys.ts";
@@ -76,12 +76,43 @@ describe("Admin payment reminders", () => {
     await w.ok("POST", `/orders/${order.number}/mark-as-paid`, { id: order.id });
     assert.deepEqual(await call(remind, scheduleId, { key }), success);
     const rejected = await call(remind, scheduleId);
-    assert.equal(rejected.success, false);
+    assert.equal(rejected.success, null);
     assert.equal(rejected.userErrors[0].code, failure);
-    assert.deepEqual(rejected.userErrors[0].field, ["paymentScheduleId"]);
+    assert.equal(rejected.userErrors[0].field, null);
+    assert.equal(rejected.userErrors[0].message, "Payment schedule is already completed");
     const other = await invoice("second@example.test");
     assert.equal((await call(remind, other.scheduleId, { key })).userErrors[0].code, failure);
     assert.equal((await w.events(topic)).length, 1);
+  });
+
+  test("distinct keys contend for one reminder per order in a rolling 24-hour window", async () => {
+    const email = "once@example.test";
+    const { order, scheduleId, termsId } = await invoice(email);
+    const keys = [randomUUID(), randomUUID()];
+    const outcomes = await Promise.all(keys.map(key => call(remind, scheduleId, { key })));
+    const sent = outcomes.findIndex(result => result.success);
+    assert.ok(sent >= 0);
+    const duplicate = outcomes[1 - sent];
+    assert.equal(duplicate.success, null);
+    assert.equal(duplicate.userErrors[0].field, null);
+    assert.equal(duplicate.userErrors[0].code, failure);
+    assert.match(duplicate.userErrors[0].message, /24/);
+    assert.deepEqual(await call(remind, scheduleId, { key: keys[sent] }), success);
+    await drain();
+    assert.equal(w.mailbox.sent.filter(m => m.to === email && /Overdue payment/.test(m.subject)).length, 1);
+
+    await call(`mutation($id:ID!) { result:paymentTermsDelete(input:{paymentTermsId:$id}) { deletedId } }`, termsId);
+    const replacement = await call(create, "gid://shopify/Order/" + order.id);
+    const next = replacement.paymentTerms.paymentSchedules.nodes[0].id;
+    assert.notEqual(next, scheduleId);
+    assert.equal((await call(remind, next)).userErrors[0].code, failure);
+    const old = [w.shop.orgId, topic, scheduleId.split("/").at(-1)];
+    await w.t.pool.query(`update base.cm__outbox set created_at=now()-interval '25 hours'
+      where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`, old);
+    assert.equal((await call(remind, next)).userErrors[0].code, failure);
+    await w.t.pool.query(`update base.cm__outbox set delivered_at=now()-interval '24 hours'
+      where org_id=$1 and topic=$2 and payload->>'payment_schedule_id'=$3`, old);
+    assert.deepEqual(await call(remind, next), success);
   });
 
   test("wrong ID types, another tenant, read-only tokens and stale approvals cannot enqueue a reminder", async () => {
@@ -176,6 +207,51 @@ describe("Admin payment reminders", () => {
     assert.match(sent.html, /5\.00/);
     assert.match(sent.html, /2099-04-07/);
     assert.ok(sent.html.includes(paymentUrl));
+    const [stored] = await w.db.select().from(orderPaymentSchedules).where(eq(orderPaymentSchedules.id, schedule.id));
+    const link = w.stripe.sessions.get(stored.paymentSessionId!)!;
+    const expiresAt = new Date(link.params.expires_at! * 1000);
+    assert.deepEqual(stored.paymentSessionExpiresAt, expiresAt);
+    const queueDelayed = async (now?: Date) => {
+      await settleBackgroundEmails();
+      await withTx(w.db, tx => queueNotice(tx, orgId, topic, {
+        id: String(order.legacyId), order_id: String(order.legacyId), payment_schedule_id: schedule.id,
+      }), { orgId });
+      const before = w.mailbox.sent.length;
+      await deliverEmails(w.db, w.email, { now });
+      return w.mailbox.sent.slice(before).find(m => m.to === email && /Payment reminder/.test(m.subject));
+    };
+    const delayed = await queueDelayed(expiresAt);
+    assert.ok(delayed);
+    assert.ok(!delayed.html.includes(paymentUrl));
+    assert.match(delayed.html, /\/orders\/status\//);
+    await w.db.update(orderPaymentSchedules).set({ paymentSessionExpiresAt: null }).where(eq(orderPaymentSchedules.id, schedule.id));
+    const unknown = await queueDelayed();
+    assert.ok(unknown && !unknown.html.includes(paymentUrl));
+    assert.match(unknown.html, /\/orders\/status\//);
+    await w.db.update(orderPaymentSchedules).set({ paymentSessionExpiresAt: expiresAt }).where(eq(orderPaymentSchedules.id, schedule.id));
+    const expired = () => stripeEvent("checkout.session.expired", {
+      id: stored.paymentSessionId!, client_reference_id: null, metadata: link.params.metadata,
+    });
+    assert.equal((await deliver(w.app, orgId, expired())).status, 200);
+    const [retired] = await w.db.select().from(orderPaymentSchedules).where(eq(orderPaymentSchedules.id, schedule.id));
+    assert.equal(retired.paymentUrl, null);
+    assert.equal(retired.status, "pending");
+    const afterExpiry = await queueDelayed();
+    assert.ok(afterExpiry && !afterExpiry.html.includes(paymentUrl));
+    assert.match(afterExpiry.html, /\/orders\/status\//);
+
+    await w.db.update(orderPaymentSchedules).set({ dueAt: null }).where(eq(orderPaymentSchedules.id, schedule.id));
+    assert.equal(await queueDelayed(), undefined);
+    const undated = await call(remind, scheduleId);
+    assert.equal(undated.userErrors[0].code, failure);
+    assert.match(undated.userErrors[0].message, /due date/);
+    await w.db.update(orderPaymentSchedules).set({ dueAt: stored.dueAt }).where(eq(orderPaymentSchedules.id, schedule.id));
+    w.stripe.failPaymentIntent = true;
+    const replacement = await collect();
+    w.stripe.failPaymentIntent = false;
+    assert.notEqual(replacement.paymentUrl, paymentUrl);
+    assert.equal((await deliver(w.app, orgId, expired())).status, 200);
+    assert.ok((await queueDelayed())?.html.includes(replacement.paymentUrl));
     w.stripe.paymentIntentStatus = "processing";
     assert.equal((await collect()).outcome, "processing");
     assert.equal((await call(remind, scheduleId)).userErrors[0].code, failure);

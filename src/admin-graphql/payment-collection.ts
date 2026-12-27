@@ -10,8 +10,8 @@ const field = ["paymentScheduleId"];
 const fallbackCode = "PAYMENT_REMINDER_SEND_UNSUCCESSFUL";
 const allowedCodes = new Set([fallbackCode, "GOVERNANCE_DENIED", "PENDING_APPROVAL"]);
 
-function fail(message: string) {
-  return { success: false, userErrors: [{ code: fallbackCode, field, message }] };
+function fail(message: string, at: string[] | null = field) {
+  return { success: null, userErrors: [{ code: fallbackCode, field: at, message }] };
 }
 
 export const paymentCollectionMutationResolvers = {
@@ -27,10 +27,15 @@ export const paymentCollectionMutationResolvers = {
     if (!params) {
       if (!order.email) return fail("The order has no email address.");
       const balance = await reminderBalance(ctx.db, order, key.id);
-      if (!balance) return fail("This payment schedule has no outstanding payment to remind the buyer about.");
+      if (!balance) {
+        if (order.manualPaymentTerms?.completedAt || order.financialStatus === "paid") return fail("Payment schedule is already completed", null);
+        return fail("A payment reminder requires an open schedule with a due date and an outstanding balance.", null);
+      }
       params = { id: order.id, scheduleId: key.id, expectedVersion: order.version, expectedRevision: balance.revision };
     }
     const result = await runGoverned(ctx, action, params, { field, allowedCodes, fallbackCode });
-    return result.ok ? { success: true, userErrors: [] } : { success: false, userErrors: result.userErrors };
+    if (result.ok) return { success: true, userErrors: [] };
+    if (result.userErrors[0]?.code === fallbackCode) return fail(result.userErrors[0].message, null);
+    return { success: false, userErrors: result.userErrors };
   },
 };

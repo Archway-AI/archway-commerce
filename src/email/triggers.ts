@@ -7,7 +7,7 @@
 // Staff-asked: send an order's status link, send a payment reminder, contact a customer, ask a customer to update a saved payment method
 // (governed actions, below). Customer-caused: an email change (src/importer/writes.ts), a marketing opt-in (src/customer/consent.ts) and a gift card
 // receipt to its buyer (src/giftcards/store.ts) call `queueNotice` (src/email/notice-queue.ts) themselves.
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { UserError, assertKnownKeys } from "../admin/input.ts";
 import type { AdminKit } from "../admin/kit.ts";
@@ -18,9 +18,9 @@ import type { Write } from "../content/executors.ts";
 import type { Executor, Executors } from "../governance/run.ts";
 import type { Params } from "../governance/port.ts";
 import type { Tx } from "../db/client.ts";
-import { customerPaymentMethods, customers, orders } from "../db/schema.ts";
+import { customerPaymentMethods, customers, orders, outbox } from "../db/schema.ts";
 import type { EmailDeps } from "./config.ts";
-import { deliverEmailsInBackground } from "./deliver.ts";
+import { deliverEmailsInBackground, MAX_AGE_MS } from "./deliver.ts";
 import { queueNotice, reminderBalance } from "./notice-queue.ts";
 
 const MAX_SUBJECT = 200;
@@ -83,6 +83,15 @@ export const emailTriggerExecutors = (write: Write, email?: EmailDeps): Executor
       if (scheduleId !== undefined && (order.version !== p.expectedVersion || balance.revision !== p.expectedRevision)) {
         throw new UserError(409, "The order or payment schedule changed. Reload the order.");
       }
+      // The order lock serializes different request keys and replacement schedules. Pending notices can still reach the buyer.
+      const [recent] = await tx.select({ id: outbox.id }).from(outbox).where(and(
+        eq(outbox.orgId, orgId), eq(outbox.topic, "orders/payment_reminder"),
+        sql`${outbox.payload}->>'order_id' = ${String(order.legacyId)}`,
+        sql`${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond' - interval '24 hours'`,
+        sql`((${outbox.deliveredAt} is null and ${outbox.createdAt} > statement_timestamp() - ${MAX_AGE_MS} * interval '1 millisecond')
+          or (${outbox.lastError} is null and ${outbox.deliveredAt} > statement_timestamp() - interval '24 hours'))`,
+      )).limit(1);
+      if (recent) throw new UserError(409, "You cannot send more than 1 payment reminders for the same order in a 24hour period");
       const queued = await queueNotice(tx, orgId, "orders/payment_reminder", {
         id: String(order.legacyId), order_id: String(order.legacyId), ...(scheduleId && { payment_schedule_id: scheduleId }),
       });

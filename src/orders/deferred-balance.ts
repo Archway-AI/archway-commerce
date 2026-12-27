@@ -76,7 +76,7 @@ export async function openSchedules(tx: Tx, orgId: string, orderId: string): Pro
  * no person can collect them. Returns the closed rows, whose payment links the caller expires.
  */
 export async function closeOpenSchedules(tx: Tx, orgId: string, orderId: string, now: Date): Promise<ScheduleRow[]> {
-  return tx.update(orderPaymentSchedules).set({ status: "cancelled", nextAttemptAt: null, updatedAt: now })
+  return tx.update(orderPaymentSchedules).set({ status: "cancelled", nextAttemptAt: null, paymentUrl: null, paymentSessionExpiresAt: null, updatedAt: now })
     .where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.orderId, orderId), inArray(orderPaymentSchedules.status, ["pending", "overdue"])))
     .returning();
 }
@@ -99,9 +99,14 @@ export const scheduleIdOf = (orgId: string, o: { metadata?: Record<string, strin
   return m?.org_id === orgId && m[SCHEDULE_KEY] ? m[SCHEDULE_KEY]! : null;
 };
 
+export function activeBalanceLink(s: ScheduleRow, now: Date) {
+  return s.paymentSessionId && s.paymentSessionExpiresAt && s.paymentSessionExpiresAt > now &&
+    !s.paymentIntentId && (s.status === "pending" || s.status === "overdue") ? s.paymentUrl : null;
+}
+
 export const scheduleView = (s: ScheduleRow) => ({
   id: s.id, paymentTermsType: s.paymentTermsType, amountMinor: s.amountMinor.toString(), currency: s.currency, dueAt: s.dueAt?.toISOString() ?? null,
-  status: s.status, attemptCount: s.attemptCount, lastError: s.lastError, paymentUrl: s.paymentUrl, paidAt: s.paidAt?.toISOString() ?? null,
+  status: s.status, attemptCount: s.attemptCount, lastError: s.lastError, paymentUrl: activeBalanceLink(s, new Date()), paidAt: s.paidAt?.toISOString() ?? null,
   createdAt: s.createdAt.toISOString(),
 });
 
@@ -140,7 +145,8 @@ async function bookBalance(tx: Tx, order: OrderRow, schedule: ScheduleRow, payme
     stripeObjectId: paymentIntent, stripeSessionId: sessionId ?? undefined, providerEventId: `balance:${schedule.id}`, createdAt: now,
   }, route, order);
   if (!inserted && transaction.orderId !== order.id) throw new Error(`Balance ${schedule.id} paid ${paymentIntent}, which is already booked for another order`);
-  const [paid] = await tx.update(orderPaymentSchedules).set({ status: "paid", paidAt: now, paymentIntentId: paymentIntent, nextAttemptAt: null, lastError: null, updatedAt: now })
+  const [paid] = await tx.update(orderPaymentSchedules).set({ status: "paid", paidAt: now, paymentIntentId: paymentIntent, nextAttemptAt: null,
+    paymentUrl: null, paymentSessionExpiresAt: null, lastError: null, updatedAt: now })
     .where(and(eq(orderPaymentSchedules.orgId, order.orgId), eq(orderPaymentSchedules.id, schedule.id))).returning();
   if (!inserted) return { order, schedule: paid! };
   const rest = (await openSchedules(tx, order.orgId, order.id)).length;
@@ -199,7 +205,10 @@ export async function collectOrderBalance(db: Db, deps: BalanceDeps, orgId: stri
   if (claimed.refusal !== null) throw new WriteError(409, claimed.refusal);
   const { order } = claimed;
   let { schedule } = claimed;
-  const result = (outcome: BalanceOutcome, s: ScheduleRow, o: OrderRow) => ({ outcome, schedule: scheduleView(s), order: orderBrief(o), paymentUrl: s.paymentUrl });
+  const result = (outcome: BalanceOutcome, s: ScheduleRow, o: OrderRow) => {
+    const view = scheduleView(s);
+    return { outcome, schedule: view, order: orderBrief(o), paymentUrl: view.paymentUrl };
+  };
 
   // An earlier off-session PaymentIntent may still be processing, or may have settled/failed while its webhook was delayed or after Stripe pruned
   // its 24-hour idempotency key. Reconcile that intent with Stripe before creating a second charge or a payment link.
@@ -248,7 +257,14 @@ export async function collectOrderBalance(db: Db, deps: BalanceDeps, orgId: stri
   }
 
   // The link the last attempt left is closed first, so the buyer cannot pay it as well as the card being charged now (or a second link).
-  if (schedule.paymentSessionId) await retireBalanceLink(deps.stripe, schedule.paymentSessionId);
+  const oldSession = schedule.paymentSessionId;
+  if (oldSession) {
+    await retireBalanceLink(deps.stripe, oldSession);
+    // A timeout in the next charge must not leave the retired link available for reminders.
+    await inOrg(db, orgId, tx => tx.update(orderPaymentSchedules).set({
+      paymentSessionId: null, paymentUrl: null, paymentSessionExpiresAt: null, updatedAt: new Date(),
+    }).where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, schedule.id), eq(orderPaymentSchedules.paymentSessionId, oldSession))));
+  }
   const card = await savedCard(deps.stripe, order, schedule);
   const attempt = schedule.attemptCount + 1;
   const key = `bal:${orgId}:${schedule.id}:${attempt}`;
@@ -297,7 +313,7 @@ export async function collectOrderBalance(db: Db, deps: BalanceDeps, orgId: stri
             const [row] = await tx.update(orderPaymentSchedules).set({
               nextAttemptAt: null, paymentIntentId: pi.id, lastError: "The payment is processing",
               stripeCustomerId: card.customer, stripePaymentMethodId: card.paymentMethod,
-              paymentSessionId: null, paymentUrl: null, updatedAt: at,
+              paymentSessionId: null, paymentUrl: null, paymentSessionExpiresAt: null, updatedAt: at,
             }).where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, s.id))).returning();
             return { order: locked, schedule: row! };
           });
@@ -314,13 +330,14 @@ export async function collectOrderBalance(db: Db, deps: BalanceDeps, orgId: stri
 
   // The card cannot pay without the buyer: a hosted page they pay on. The attempt is counted, so the next one asks Stripe afresh.
   let link: { id: string; url: string | null } | null = null;
+  const expiresAt = Math.floor(now.getTime() / 1000) + LINK_LIFETIME_S;
   try {
     link = await deps.stripe.createSession({
       mode: "payment", adaptive_pricing: { enabled: false },
       line_items: [{ quantity: 1, price_data: { currency: schedule.currency.toLowerCase(), unit_amount: toStripeAmount(schedule.amountMinor, schedule.currency), product_data: { name: `Remaining balance · Order #${order.number}` } } }],
       ...(card ? { customer: card.customer } : order.email ? { customer_email: order.email } : {}),
       metadata: tags, payment_intent_data: { metadata: tags },
-      expires_at: Math.floor(now.getTime() / 1000) + LINK_LIFETIME_S,
+      expires_at: expiresAt,
       success_url: `${deps.pay.storefrontUrl}/?order_balance=${order.number}`, cancel_url: `${deps.pay.storefrontUrl}/`,
     }, `${key}:link`, STRIPE_CLIENT_CALL);
   } catch (error) {
@@ -334,7 +351,8 @@ export async function collectOrderBalance(db: Db, deps: BalanceDeps, orgId: stri
     const [row] = await tx.update(orderPaymentSchedules).set({
       attemptCount: attempt, lastError: failure.message, nextAttemptAt: null, status: s.dueAt && s.dueAt <= at ? "overdue" : "pending",
       ...(card ? { stripeCustomerId: card.customer, stripePaymentMethodId: card.paymentMethod } : {}),
-      paymentSessionId: link?.url ? link.id : null, paymentUrl: link?.url ?? null, updatedAt: at,
+      paymentSessionId: link?.url ? link.id : null, paymentUrl: link?.url ?? null,
+      paymentSessionExpiresAt: link?.url ? new Date(expiresAt * 1000) : null, updatedAt: at,
     }).where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, s.id))).returning();
     return { order: locked, schedule: row! };
   });
@@ -388,7 +406,17 @@ export async function settleBalanceWebhook(tx: Tx, ctx: EventCtx, type: string, 
   await assertStripeRoute(tx, ctx.orgId, order, ctx.route);
   const schedule = (await lockSchedule(tx, ctx.orgId, id))!;
   const paid = type === "checkout.session.async_payment_succeeded" || (type === "checkout.session.completed" && session.payment_status === "paid");
-  if (!paid || schedule.status === "paid") return true;
+  if (schedule.status === "paid") return true;
+  if (!paid) {
+    // An older session's late event cannot retire the replacement. An unpaid completion can still settle asynchronously.
+    if (schedule.paymentSessionId === session.id && schedule.paymentUrl) {
+      await tx.update(orderPaymentSchedules).set({
+        paymentUrl: null, paymentSessionExpiresAt: null, updatedAt: ctx.now,
+        ...(type === "checkout.session.expired" && { paymentSessionId: null }),
+      }).where(and(eq(orderPaymentSchedules.orgId, ctx.orgId), eq(orderPaymentSchedules.id, id)));
+    }
+    return true;
+  }
   const intent = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id;
   if (!intent) throw new Error(`Stripe session ${session.id} paid payment schedule ${id} with no payment intent`);
   await bookBalance(tx, order, schedule, intent, session.id, ctx.now, ctx.route);
