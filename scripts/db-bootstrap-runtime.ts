@@ -130,6 +130,26 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
       await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA base TO ${ident}`);
       // 5. Apply explicit EXECUTE grants and narrow table and view writes before committing.
       await client.query(grants.join("\n"));
+      // REVOKE only removes grants from the issuing grantor. Check effective
+      // rights before committing in case another grantor still allows writes.
+      const { rows: unexpected } = await client.query<{ privilege: string }>(`
+        SELECT privilege FROM (VALUES ('TEMP'), ('CREATE')) AS db(privilege)
+        WHERE has_database_privilege($1, current_database(), privilege)
+        UNION ALL
+        SELECT 'TRUNCATE on ' || relname FROM pg_class
+        WHERE relnamespace = 'base'::regnamespace AND relkind IN ('r', 'p', 'v')
+          AND has_table_privilege($1, oid, 'TRUNCATE')
+        UNION ALL
+        SELECT 'write on ' || relname FROM pg_class
+        WHERE relnamespace = 'base'::regnamespace AND relkind = 'v'
+          AND (has_any_column_privilege($1, oid, 'INSERT, UPDATE') OR has_table_privilege($1, oid, 'DELETE'))
+        UNION ALL
+        SELECT 'UPDATE on cm__market_catalog_exclusions'
+        WHERE has_any_column_privilege($1, 'base.cm__market_catalog_exclusions', 'UPDATE')
+      `, [role]);
+      if (unexpected.length) {
+        throw new Error(`Runtime role "${role}" has unexpected ${unexpected.map(row => row.privilege).join(", ")}`);
+      }
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});

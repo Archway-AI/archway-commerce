@@ -105,6 +105,7 @@ export function renderRoles(row: pg.QueryResultRow, aliases: Map<number, string>
 
 export async function capture(client: pg.Client, app: string, owner: string): Promise<Manifest> {
   await requirePostgres18(client);
+  await client.query("SET LOCAL search_path = pg_catalog");
   const { rows: [ids] } = await client.query(`SELECT
     (SELECT oid FROM pg_roles WHERE rolname=$1) AS app,
     (SELECT oid FROM pg_roles WHERE rolname=$2) AS migrator,

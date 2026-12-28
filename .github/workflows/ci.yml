@@ -422,6 +422,7 @@ jobs:
       - name: Bootstrap the disposable PG18 service
         run: |
           export ARCHWAY_DB_APP_PASSWORD="$(openssl rand -hex 24)"
+          createdb commerce_ci
           pnpm db:privileges:setup --expect-db commerce_ci --expect-host 127.0.0.1
 
       - name: Check privilege manifest

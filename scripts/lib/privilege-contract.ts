@@ -40,6 +40,14 @@ for (const [, table, body] of ddl.matchAll(/^CREATE TABLE base\.(\w+) \(\n(.*?)^
   }
 }
 
+// pg_dump indents the outer SELECT by one space, even after a CTE.
+const viewColumns = new Set<string>();
+for (const [, view, projection] of ddl.matchAll(/^CREATE VIEW base\.(\w+) [^;]*?^ SELECT ([^;]*?)^   FROM /gm)) {
+  for (const [, column] of projection.matchAll(/(?:^ *| AS )(\w+),?$/gm)) {
+    viewColumns.add(view + "." + column);
+  }
+}
+
 // pg_dump prints defaults in the header. pg_get_function_identity_arguments omits them.
 const signatures = new Map<string, { definer: boolean; config: string[] | null }>();
 for (const [, kind, name, args, attributes] of ddl.matchAll(
@@ -140,20 +148,21 @@ export function assertSecurityContract(s: Manifest) {
     assert.deepEqual(r.effective, all.map(p => app.includes(p)), name + ".effective");
     if (!sequence) writable.set(name, app);
   }
-  const unverified = new Set(tableColumns);
+  assert.equal(viewColumns.size, 102, "view projection inventory");
+  const unverified = new Set([...tableColumns, ...viewColumns]);
   const remaining = new Set(updates);
   for (const c of s.columns) {
     const name = c.relname + "." + c.attname;
     assert.equal(c.schema, "base");
     const app = writable.get(c.relname);
     assert.ok(app, name);
-    if (tables.includes(c.relname)) assert.ok(unverified.delete(name), name);
+    assert.ok(unverified.delete(name), name);
     const update = remaining.delete(name);
     assert.equal(c.acl_null, !update, name);
     assert.deepEqual(c.acl, update ? [["migrator", "commerce_app", "UPDATE", false]] : [], name);
     assert.deepEqual(c.effective, columnRights.map(p => app.includes(p) || (update && p === "UPDATE")), name);
   }
-  assert.equal(unverified.size, 0, "missing table columns");
+  assert.equal(unverified.size, 0, "missing table or view columns");
   assert.equal(remaining.size, 0);
   assert.deepEqual([...new Set(s.columns.map(c => c.relname))].sort(), [...writable.keys()].sort());
   assert.deepEqual(s.policies.map(t => t.name).sort(), tables.filter(t => t.startsWith("cm__")).sort());

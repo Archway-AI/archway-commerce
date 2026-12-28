@@ -1,6 +1,6 @@
 # Database Architecture
 
-Archway Commerce runs on **PostgreSQL 18** with all tables, views, sequences, constraints, triggers, and helper functions living in schema `base` under the `cm__` module prefix.
+Archway Commerce runs on **PostgreSQL 18** with database objects in schema `base`. Commerce uses the `cm__` prefix for module tables. The shared `base.orgs` table and `base.archway_org_id()` helper sit outside that convention.
 
 ## Namespace and Multi-Tenant Key Architecture
 
@@ -83,7 +83,7 @@ At startup, when `ARCHWAY_REQUIRE_TENANT_RLS=1` (enabled by default in `docker-c
 - **Revoked from `PUBLIC`:** `ALL ON DATABASE`, `CREATE ON SCHEMA public`, `ALL ON SCHEMA base`, `ALL ON ALL TABLES IN SCHEMA base`, `ALL ON ALL SEQUENCES IN SCHEMA base`, and `EXECUTE` on all 19 `SECURITY DEFINER` `base.cm_preorg_*` and system functions (`db/activation/revoke_public_lookups.sql`).
 - **Database, schema, and sequences (`commerce_app`):** Bootstrap explicitly revokes `TEMP` from the runtime role on each run. The role has only `CONNECT` on the database, `USAGE` on schema `base`, and `USAGE, SELECT` on all sequences in schema `base`.
 - **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, `base.cm__finance_balance_transactions_v`, and `base.cm__payment_acceptance_v` (all `security_invoker = true`).
-- **Functions (`commerce_app`):** `EXECUTE` on `base.archway_org_id()`, `base.cm_ledger_total_minor`, `base.cm_count_discount_code_use`, `base.cm_lock_discount_code_uses`, and all 19 `SECURITY DEFINER` pre-org and system lookups listed in `db/activation/grant_app_role.sql`.
+- **Functions (`commerce_app`):** The runtime role can execute all 88 routines in `base`, including those accessible through `PUBLIC`. It holds 23 direct `EXECUTE` grants on `base.archway_org_id()`, `base.cm_ledger_total_minor`, `base.cm_count_discount_code_use`, `base.cm_lock_discount_code_uses`, and all 19 `SECURITY DEFINER` pre-org and system lookups listed in `db/activation/grant_app_role.sql`.
 - **Tables (`commerce_app`):** `SELECT, INSERT, UPDATE, DELETE` on tenant operational tables, tightened with explicit table-level revocations:
   - **Read-only (`SELECT` only):** `base.cm__schema_migrations`.
   - **Append-only (`SELECT, INSERT` only — `UPDATE, DELETE, TRUNCATE` revoked):** `base.cm__shipping_label_ledger`, `base.cm__order_shipping_lines`, `base.cm__return_dispositions`, `base.cm__reverse_delivery_lines`.

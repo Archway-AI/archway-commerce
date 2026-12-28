@@ -8,7 +8,7 @@ import { withFixture } from "./lib/privilege-fixture.ts";
 import { runtimeProof } from "./runtime-proof.ts";
 import { runtimeCallers } from "./runtime-callers.ts";
 import { test } from "node:test";
-import type pg from "pg";
+import pg from "pg";
 import { bootstrapRuntimeDatabase, validateAppRoleName } from "./db-bootstrap-runtime.ts";
 
 const base = process.env.DATABASE_URL;
@@ -43,6 +43,12 @@ function contractProbes(fresh: Manifest) {
     ["extra grantee", s => relation(s, "cm__products").acl.push(["migrator", "PUBLIC", "SELECT", false])],
     ["grant option", s => { definer(s).acl[0][3] = true }],
     ["missing column", s => s.columns.pop()],
+    ["missing view column", s => {
+      s.columns = s.columns.filter(c => c.relname !== "cm__payment_acceptance_v" || c.attname !== "org_id");
+    }],
+    ["duplicate view column", s => {
+      s.columns.push(s.columns.find(c => c.relname === "cm__payment_acceptance_v")!);
+    }],
     ["sequence update", s => { s.relations.find(r => r.relkind === "S")!.effective[2] = true }],
     ["view", s => { relation(s, "cm__payment_acceptance_v").reloptions = null }],
     ["wrong kind", s => { relation(s, "orgs").relkind = "v" }],
@@ -102,6 +108,12 @@ test("fresh PostgreSQL 18 bootstrap, transactional drift, replay and runtime cal
     await assert.rejects(snapshot(catalog, appUser, appUser), /distinct runtime and migration roles/);
     const verify = () => snapshot(catalog, appUser, owner, baseline);
     const fresh = await verify();
+    await catalog.query("SET search_path = base, public");
+    try {
+      assert.equal(await snapshot(catalog, appUser, owner), fresh);
+    } finally {
+      await catalog.query("RESET search_path");
+    }
     const reference: Manifest = JSON.parse(fresh);
     contractProbes(reference);
     await probeDefaults(catalog, appUser, owner);
@@ -206,7 +218,32 @@ test("fresh PostgreSQL 18 bootstrap, transactional drift, replay and runtime cal
       env: { ...process.env, DATABASE_URL: appUrl.href, ARCHWAY_DB_APP_USER: appUser }, timeout: 30000,
     });
     assert.match(audit.stdout, /matches PostgreSQL 18/);
+    const app = new pg.Client({ connectionString: appUrl.href });
+    await app.connect();
+    try {
+      assert.ok((await app.query("SELECT count(*)::int AS n FROM base.cm__schema_migrations")).rows[0].n > 0);
+      await assert.rejects(
+        app.query("INSERT INTO base.cm__schema_migrations (name, checksum) VALUES ('9999_fake.sql', repeat('0', 64))"),
+        { code: "42501" },
+      );
+    } finally {
+      await app.end();
+    }
     await runtimeProof(appUrl.href, appUser);
     await runtimeCallers(appUrl.href);
+
+    // The database owner cannot revoke a grant issued by another grantor.
+    await catalog.query(`CREATE ROLE ${drift}`);
+    try {
+      await catalog.query(`
+        GRANT TEMP ON DATABASE ${escapedDb} TO ${drift} WITH GRANT OPTION;
+        SET ROLE ${drift};
+        GRANT TEMP ON DATABASE ${escapedDb} TO ${escapedRole};
+        RESET ROLE`);
+      await assert.rejects(bootstrapRuntimeDatabase({ url: dbUrl, appUser, appPassword }), /unexpected TEMP/);
+      assert.equal(await hasTemp(), true);
+    } finally {
+      await catalog.query(`RESET ROLE; DROP OWNED BY ${drift} CASCADE; DROP ROLE ${drift}`);
+    }
   });
 });
