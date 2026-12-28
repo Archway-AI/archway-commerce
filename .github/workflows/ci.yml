@@ -419,6 +419,9 @@ jobs:
           unsafe=$(find ci-node-compile ! -type d \( ! -type f -o -perm -100 -o -perm -010 -o -perm -001 \) -print -quit)
           test -z "$unsafe"
 
+      - name: Check privilege manifest
+        run: pnpm db:privileges:check
+
       - name: Unit and integration tests
         id: tests
         env:

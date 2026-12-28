@@ -78,6 +78,12 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
       throw new Error(`Could not provision least-privilege runtime role "${role}" (SQLSTATE ${code})`);
     }
 
+    const memberships = await client.query(
+      "SELECT 1 FROM pg_catalog.pg_auth_members WHERE member = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1) LIMIT 1",
+      [role],
+    );
+    if (memberships.rowCount) throw new Error(`Runtime role "${role}" must not have role memberships`);
+
     // 3. Activate forced tenant row-level security with (SELECT base.archway_org_id()).
     await runMigrationFile(client, readFileSync(new URL("tenant_rls.sql", ACTIVATION), "utf8"));
 
@@ -87,6 +93,7 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
     await client.query("BEGIN");
     try {
       await client.query(`REVOKE ALL ON DATABASE ${dbIdent} FROM PUBLIC`);
+      await client.query(`REVOKE TEMP ON DATABASE ${dbIdent} FROM ${ident}`);
       await client.query(`GRANT CONNECT ON DATABASE ${dbIdent} TO ${ident}`);
       await client.query("REVOKE CREATE ON SCHEMA public FROM PUBLIC");
       await client.query("REVOKE ALL ON SCHEMA base FROM PUBLIC");

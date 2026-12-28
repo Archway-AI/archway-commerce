@@ -107,8 +107,9 @@ jobs:
           # Negative check directly as commerce_app without app.org_id: 0 rows visible and insert rejected (42501).
           unscoped=$(docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -U commerce_app -d commerce -c "select count(*) from base.cm__products")
           test "$unscoped" = "0"
-          ! docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -v ON_ERROR_STOP=1 -U commerce_app -d commerce -c \
-            "insert into base.cm__products (org_id, id, legacy_id, handle, title) values ('$ARCHWAY_ADMIN_TOKEN_ORG', gen_random_uuid(), 999999, 'rls-probe', 'Probe')"
+          result=$(docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -U commerce_app -d commerce -c \
+            "insert into base.cm__products (org_id, id, legacy_id, handle, title) values ('$ARCHWAY_ADMIN_TOKEN_ORG', gen_random_uuid(), 999999, 'rls-probe', 'Probe')" 2>&1) && exit 1
+          [[ "$result" == *"42501"* ]]
 
       - name: Sign in with a new demo owner key
         run: |

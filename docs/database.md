@@ -81,14 +81,22 @@ At startup, when `ARCHWAY_REQUIRE_TENANT_RLS=1` (enabled by default in `docker-c
 
 - **Revoked from `PUBLIC`:** `ALL ON DATABASE`, `CREATE ON SCHEMA public`, `ALL ON SCHEMA base`, `ALL ON ALL TABLES IN SCHEMA base`, `ALL ON ALL SEQUENCES IN SCHEMA base`, and `EXECUTE` on all 19 `SECURITY DEFINER` `base.cm_preorg_*` and system functions (`db/activation/revoke_public_lookups.sql`).
 - **Database, schema, and sequences (`commerce_app`):** `CONNECT` on the database, `USAGE` on schema `base`, and `USAGE, SELECT` on all sequences in schema `base`.
-- **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, and `base.cm__finance_balance_transactions_v` (all `security_invoker = true`).
+- **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, and `base.cm__finance_balance_transactions_v`, and `base.cm__payment_acceptance_v` (all `security_invoker = true`).
 - **Functions (`commerce_app`):** `EXECUTE` on `base.archway_org_id()`, `base.cm_ledger_total_minor`, `base.cm_count_discount_code_use`, `base.cm_lock_discount_code_uses`, and all 19 `SECURITY DEFINER` pre-org and system lookups listed in `db/activation/grant_app_role.sql`.
 - **Tables (`commerce_app`):** `SELECT, INSERT, UPDATE, DELETE` on tenant operational tables, tightened with explicit table-level revocations:
   - **Read-only (`SELECT` only):** `base.cm__schema_migrations`.
   - **Append-only (`SELECT, INSERT` only — `UPDATE, DELETE, TRUNCATE` revoked):** `base.cm__shipping_label_ledger`, `base.cm__order_shipping_lines`, `base.cm__return_dispositions`, `base.cm__reverse_delivery_lines`.
   - **Append + bounded column updates (`DELETE, TRUNCATE` revoked, column-scoped `UPDATE`):** `base.cm__subscription_cycle_batches` (`UPDATE (refused_keys)`), `base.cm__reverse_deliveries` (`UPDATE (tracking_number, tracking_url, tracking_company, label_url, label_created_at, label_updated_at, updated_at, version)`).
   - **No hard delete (`DELETE, TRUNCATE` revoked; soft-delete or tombstone only):** `base.cm__platform_apps`, `base.cm__console_bindings`, `base.cm__shop_keys`, `base.cm__shipping_accounts`, `base.cm__privacy_settings`, `base.cm__store_credit_holds`, `base.cm__digital_download_grants`, `base.cm__payment_customizations`, `base.cm__cart_validations`, `base.cm__delivery_customizations`.
-  - **Replace-only (`SELECT, INSERT, DELETE` — `UPDATE, TRUNCATE` revoked):** `base.cm__cart_transforms`.
+  - **Replace-only (`SELECT, INSERT, DELETE` — `UPDATE, TRUNCATE` revoked):** `base.cm__cart_transforms` and `base.cm__market_catalog_exclusions`.
+
+## Privilege catalog and startup timing
+
+`db/privileges.json` records the PostgreSQL 18 bootstrap catalog after installed loyalty migrations and role setup. It includes owners, ACLs, effective runtime rights, RLS flags, routine paths, column grants, and creator defaults. Run `DATABASE_URL=... pnpm db:privileges:check` to compare a disposable bootstrap; `pnpm db:privileges:write` regenerates the file. Review the diff. The check also applies independent restrictions before comparing the file.
+
+A database-only fresh bootstrap took 13.388 seconds on 2026-12-28, measured with `performance.now()` around `bootstrapRuntimeDatabase` after creating an empty database, including migrations, loyalty, role setup and activation. The checkout was based on `9849096a5a9d76ae3edd39341f7db37e753a9abe` with this change in progress. The machine was an 8-vCPU Linux 6.12 x86_64 workbench running PostgreSQL 18.7 locally. Other database tests ran concurrently. This is one observation, not a full-stack benchmark; it excludes database creation, seed, build, network pulls and service readiness.
+
+Docker Compose full-stack cold and warm measurements remain open on a Docker host. Measure from the first build, pull or start through readiness and the tenant proof, using isolated empty volumes and uncached images for cold runs, then stopped services with the same initialized volumes and images for warm runs. Record cache and network state, versions, seed work, failures and raw paired runs. The five-minute quickstart is an estimate until these measurements are collected.
 
 ## Canonical `db/schema.sql` Snapshot
 

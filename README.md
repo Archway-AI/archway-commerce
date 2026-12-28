@@ -28,7 +28,9 @@ Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Gro
 - **Database (`db` & `db-init`):** PostgreSQL 18 storing catalog, carts, orders, inventory, governance audit logs, outbox/webhook queues, and encrypted shop settings. `db-init` runs as the owner role to apply migrations, force tenant RLS (`base.archway_org_id()`), provision the least-privilege `commerce_app` (`NOSUPERUSER NOBYPASSRLS`) role, and revoke `PUBLIC` access before `app` boots with `ARCHWAY_REQUIRE_TENANT_RLS=1`.
 - **Scheduler (`cron`):** Runs the engine's background jobs (checkout sweep, webhooks, email delivery, bulk operations, scheduled publishing, backups, reconciliation).
 
-## Quickstart (5 minutes)
+## Quickstart (estimated 5 minutes)
+
+This estimate has not yet been validated with full-stack cold and warm timings. See [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing).
 
 Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run these commands from the repository root. The seed script loads the public demo catalog from `mock.shop`.
 
