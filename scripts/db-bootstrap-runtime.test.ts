@@ -242,6 +242,19 @@ test("fresh PostgreSQL 18 bootstrap, transactional drift, replay and runtime cal
         RESET ROLE`);
       await assert.rejects(bootstrapRuntimeDatabase({ url: dbUrl, appUser, appPassword }), /unexpected TEMP/);
       assert.equal(await hasTemp(), true);
+
+      await catalog.query(`
+        REVOKE TEMP ON DATABASE ${escapedDb} FROM ${drift} CASCADE;
+        GRANT USAGE ON SCHEMA base TO ${drift};
+        GRANT DELETE ON base.cm__schema_migrations TO ${drift} WITH GRANT OPTION;
+        SET ROLE ${drift};
+        GRANT DELETE ON base.cm__schema_migrations TO ${escapedRole};
+        RESET ROLE`);
+      assert.equal(await hasTemp(), false);
+      await assert.rejects(
+        bootstrapRuntimeDatabase({ url: dbUrl, appUser, appPassword }),
+        /cm__schema_migrations.*DELETE|DELETE.*cm__schema_migrations/i,
+      );
     } finally {
       await catalog.query(`RESET ROLE; DROP OWNED BY ${drift} CASCADE; DROP ROLE ${drift}`);
     }

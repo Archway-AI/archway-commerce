@@ -1,3 +1,5 @@
+import { columnRights, runtimeRights, sequenceRights, tableRights, updates } from "../../src/db/runtime-grants.ts";
+export { columnRights, sequenceRights, tableRights } from "../../src/db/runtime-grants.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { exceptions, policyGaps, type inventory } from "../../src/db/tenant-rls-catalog-test-support.ts";
@@ -61,20 +63,6 @@ for (const [, kind, name, args, attributes] of ddl.matchAll(
   });
 }
 
-export const tableRights = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"];
-export const sequenceRights = ["USAGE", "SELECT", "UPDATE"];
-export const columnRights = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
-
-const restricted = new Map<string, string[]>();
-function restrict(names: string, rights: string[]) {
-  for (const name of names.split(" ")) restricted.set("cm__" + name, rights);
-}
-restrict("schema_migrations", ["SELECT"]);
-restrict("market_catalog_exclusions cart_transforms", ["SELECT", "INSERT", "DELETE"]);
-restrict("shipping_label_ledger order_shipping_lines return_dispositions reverse_delivery_lines subscription_cycle_batches reverse_deliveries", ["SELECT", "INSERT"]);
-restrict("platform_apps console_bindings shop_keys shipping_accounts privacy_settings store_credit_holds digital_download_grants payment_customizations cart_validations delivery_customizations", ["SELECT", "INSERT", "UPDATE"]);
-const updates = new Set(["cm__subscription_cycle_batches.refused_keys",
-  ..."tracking_number tracking_url tracking_company label_url label_created_at label_updated_at updated_at version".split(" ").map(c => "cm__reverse_deliveries." + c)]);
 const explicit = ["archway_org_id", "cm_count_discount_code_use", "cm_lock_discount_code_uses", "cm_ledger_total_minor"];
 
 export function sortAcl(acl: Grant[]) {
@@ -143,7 +131,7 @@ export function assertSecurityContract(s: Manifest) {
     if (r.relkind === "v") assert.deepEqual(r.reloptions, ["security_invoker=true"], name);
     const sequence = r.relkind === "S";
     const all = sequence ? sequenceRights : tableRights;
-    const app = sequence ? ["USAGE", "SELECT"] : r.relkind === "v" ? ["SELECT"] : restricted.get(name) ?? tableRights.slice(0, 4);
+    const app = runtimeRights(name, r.relkind);
     checkAcl(name, r, all, app);
     assert.deepEqual(r.effective, all.map(p => app.includes(p)), name + ".effective");
     if (!sequence) writable.set(name, app);

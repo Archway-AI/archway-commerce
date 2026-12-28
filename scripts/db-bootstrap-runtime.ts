@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import pg from "pg";
 import { appRoleGrant } from "../src/db/app-role-grant.ts";
+import { columnRights, runtimeRights, sequenceRights, tableRights, updates } from "../src/db/runtime-grants.ts";
 import { runMigrationFile, splitStatements } from "../src/db/migration-sql.ts";
 import { loadCommerceMigrations } from "./lib/commerce-migrations.ts";
 import { hostMatches, migrationTarget, openTarget } from "./lib/database-url.ts";
@@ -135,20 +136,37 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
       const { rows: unexpected } = await client.query<{ privilege: string }>(`
         SELECT privilege FROM (VALUES ('TEMP'), ('CREATE')) AS db(privilege)
         WHERE has_database_privilege($1, current_database(), privilege)
-        UNION ALL
-        SELECT 'TRUNCATE on ' || relname FROM pg_class
-        WHERE relnamespace = 'base'::regnamespace AND relkind IN ('r', 'p', 'v')
-          AND has_table_privilege($1, oid, 'TRUNCATE')
-        UNION ALL
-        SELECT 'write on ' || relname FROM pg_class
-        WHERE relnamespace = 'base'::regnamespace AND relkind = 'v'
-          AND (has_any_column_privilege($1, oid, 'INSERT, UPDATE') OR has_table_privilege($1, oid, 'DELETE'))
-        UNION ALL
-        SELECT 'UPDATE on cm__market_catalog_exclusions'
-        WHERE has_any_column_privilege($1, 'base.cm__market_catalog_exclusions', 'UPDATE')
       `, [role]);
-      if (unexpected.length) {
-        throw new Error(`Runtime role "${role}" has unexpected ${unexpected.map(row => row.privilege).join(", ")}`);
+      const { rows: grantsHeld } = await client.query<{
+        relname: string; relkind: string; attname: string | null; privilege: string; held: boolean;
+      }>(`
+        WITH objects AS (
+          SELECT oid, relname, relkind FROM pg_class
+          WHERE relnamespace = 'base'::regnamespace AND relkind IN ('r','p','v','m','f','S')
+        )
+        SELECT relname, relkind, NULL::name AS attname, privilege,
+          has_table_privilege($1, oid, privilege) AS held
+        FROM objects CROSS JOIN unnest($2::text[]) AS rights(privilege)
+        WHERE relkind <> 'S'
+        UNION ALL
+        SELECT relname, relkind, NULL, privilege, has_sequence_privilege($1, oid, privilege)
+        FROM objects CROSS JOIN unnest($3::text[]) AS rights(privilege)
+        WHERE relkind = 'S'
+        UNION ALL
+        SELECT relname, relkind, attname, privilege, has_column_privilege($1, objects.oid, attnum, privilege)
+        FROM objects JOIN pg_attribute ON attrelid = objects.oid
+        CROSS JOIN unnest($4::text[]) AS rights(privilege)
+        WHERE relkind <> 'S' AND attnum > 0 AND NOT attisdropped
+      `, [role, tableRights, sequenceRights, columnRights]);
+      const violations = unexpected.map(row => row.privilege);
+      for (const { relname, relkind, attname, privilege, held } of grantsHeld) {
+        const target = attname === null ? relname : relname + "." + attname;
+        const allowed = runtimeRights(relname, relkind).includes(privilege)
+          || (privilege === "UPDATE" && updates.has(target));
+        if (held !== allowed) violations.push(`${held ? "" : "missing "}${privilege} on ${target}`);
+      }
+      if (violations.length) {
+        throw new Error(`Runtime role "${role}" has unexpected ${violations.join(", ")}`);
       }
       await client.query("COMMIT");
     } catch (error) {
@@ -195,20 +213,13 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
     const { rows: [privs] } = await client.query<{
       public_preorg: boolean;
       app_helper: boolean;
-      app_ledger_write: boolean;
-      app_ledger_read: boolean;
     }>(`
       SELECT
         has_function_privilege('public', 'base.cm_preorg_domain(text)', 'EXECUTE') AS public_preorg,
-        has_function_privilege($1, 'base.archway_org_id()', 'EXECUTE') AS app_helper,
-        has_table_privilege($1, 'base.cm__schema_migrations', 'INSERT') AS app_ledger_write,
-        has_table_privilege($1, 'base.cm__schema_migrations', 'SELECT') AS app_ledger_read
+        has_function_privilege($1, 'base.archway_org_id()', 'EXECUTE') AS app_helper
     `, [role]);
     if (privs.public_preorg) throw new Error("PUBLIC still has EXECUTE on base.cm_preorg_domain(text)");
     if (!privs.app_helper) throw new Error(`Runtime role "${role}" lacks EXECUTE on base.archway_org_id()`);
-    if (privs.app_ledger_write || !privs.app_ledger_read) {
-      throw new Error(`Runtime role "${role}" must have read-only access to base.cm__schema_migrations`);
-    }
 
     log(`bootstrap ok: role "${role}" (NOSUPERUSER NOBYPASSRLS), ${forcedTables.length} forced RLS tables, PUBLIC lookups revoked`);
     return {
