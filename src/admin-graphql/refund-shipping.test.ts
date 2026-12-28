@@ -13,6 +13,7 @@ import { emailDepsFromEnv } from "../email/config.ts";
 import { baseGovernance } from "../governance/base.ts";
 import { FakeBase } from "../governance/fake-base.ts";
 import { createKey } from "../governance/keys.ts";
+import { paramsDigest } from "../governance/canonical.ts";
 import { insertRequest } from "../governance/ledger.ts";
 import { API_VERSION } from "../http/api-version.ts";
 import { setLogSink } from "../ops/log.ts";
@@ -58,16 +59,67 @@ describe("refundCreate with lines and shipping", () => {
     const { rows: [line] } = await t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [shop.orgId, order.id]);
     return { order, gid: adminGid("Order", order.legacyId), lineGid: `gid://shopify/LineItem/${line.id}` };
   }
-  const REFUND = `mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message code } } }`;
+  const REFUND = `mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message code } } }`;
   const refundCreate = async (input: Json, key: string = crypto.randomUUID()) => {
     const res = await fetch(`${baseUrl}/admin/api/${API_VERSION}/graphql.json`, { method: "POST",
-      headers: { "content-type": "application/json", "x-shopify-access-token": owner.key, "idempotency-key": key }, body: JSON.stringify({ query: REFUND, variables: { input } }) });
+      headers: { "content-type": "application/json", "x-shopify-access-token": owner.key }, body: JSON.stringify({ query: REFUND, variables: { input, key } }) });
     assert.equal(res.status, 200);
     const json = await res.json() as Json;
     assert.equal(json.errors, undefined, JSON.stringify(json.errors));
     return json.data.refundCreate as { refund: { id: string } | null; userErrors: { field: string[]; message: string; code: string }[] };
   };
   const refunded = async (id: string) => (await t.pool.query("select refunded_minor from base.cm__orders where id=$1", [id])).rows[0].refunded_minor as string;
+
+  test("refundCreate requires a field key, rejects a conflicting header and replays the same refund", async () => {
+    const { order, gid } = await place();
+    const input = { orderId: gid, shipping: { amount: "2.00" } };
+    const key = crypto.randomUUID();
+    const missing = "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } } }";
+    for (const [query, fieldKey, headerKey, reason] of [
+      [missing, key, key, /requires @idempotent/],
+      [REFUND, key, crypto.randomUUID(), /Conflicting idempotency keys/],
+      [REFUND, "k".repeat(201), "k".repeat(201), /1 to 200 printable characters/],
+    ] as const) {
+      const response = await app.request(`/admin/api/${API_VERSION}/graphql.json`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-shopify-access-token": owner.key, "idempotency-key": headerKey },
+        body: JSON.stringify({ query, variables: { input, key: fieldKey } }),
+      });
+      const body = await response.json() as Json;
+      assert.equal(body.errors?.[0]?.extensions.code, "BAD_USER_INPUT");
+      assert.match(body.errors[0].message, reason);
+      assert.equal(await refunded(order.id), "0");
+    }
+    const first = await refundCreate(input, key);
+    assert.ok(first.refund);
+    assert.deepEqual(await refundCreate(input, key), first);
+    for (const shipping of [{ amount: "1.00" }, { fullRefund: true }]) {
+      const changed = await refundCreate({ ...input, shipping }, key);
+      assert.equal(changed.refund, null);
+      assert.match(changed.userErrors[0]?.message ?? "", /different parameters/);
+    }
+    assert.equal(await refunded(order.id), "200");
+  });
+
+  test("a directive with the old header key can recover a refund recorded before input tracking", async () => {
+    const { order, gid } = await place();
+    const key = crypto.randomUUID();
+    const input = { orderId: gid, shipping: { fullRefund: true } };
+    const made = await refundCreate(input, key);
+    assert.ok(made.refund);
+
+    // Reproduce the persisted shape from the header-only client.
+    const { rows: [original] } = await t.pool.query(
+      "select id, params from base.cm__gov_requests where org_id=$1 and idempotency_key=$2", [shop.orgId, key],
+    );
+    const { graphqlDigest, ...legacy } = original.params;
+    assert.equal(graphqlDigest, paramsDigest({ ...input, refundMethods: [], allowOverRefunding: false }));
+    await t.pool.query("update base.cm__gov_requests set params=$1, params_sha256=$2 where id=$3",
+      [legacy, paramsDigest(legacy), original.id]);
+
+    assert.deepEqual(await refundCreate(input, key), made);
+    assert.equal(await refunded(order.id), "500");
+  });
 
   test("one line and the full shipping refunds 1500; one line and 2.00 of shipping refunds 1200", async () => {
     for (const [shipping, total] of [[{ fullRefund: true }, "1500"], [{ amount: "2.00" }, "1200"]] as const) {
@@ -145,9 +197,6 @@ describe("refundCreate with lines and shipping", () => {
     // The shipping is gone now: another call for it is refused, the replay is not.
     assert.match((await refundCreate({ orderId: gid, shipping: { fullRefund: true } })).userErrors[0]?.message ?? "", /amount|greater than zero/i);
     assert.equal((await refundCreate(input, key)).refund?.id, first.refund.id);
-    const badKey = await refundCreate(input, "k".repeat(201));
-    assert.equal(badKey.refund, null, "a key governance refuses is still a user error, as before the lookup moved");
-    assert.ok(badKey.userErrors.length);
     const rest = { amountMinor: 1000, reason: "line", refundLineItems: [{ lineItemId: lineGid.split("/").at(-1), quantity: 1 }] };
     const restKey = crypto.randomUUID();
     const post = () => fetch(`${baseUrl}/admin/v1/orgs/${shop.orgId}/orders/${order.id}/refunds`, { method: "POST",
@@ -250,8 +299,8 @@ describe("refundCreate with lines and shipping", () => {
       const { order, gid } = await place();
       const call = async () => {
         const res = await baseApp.request(`/admin/api/${API_VERSION}/graphql.json`, { method: "POST",
-          headers: { "content-type": "application/json", "x-shopify-access-token": owner.key, "idempotency-key": crypto.randomUUID() },
-          body: JSON.stringify({ query: REFUND, variables: { input: { orderId: gid, shipping: { fullRefund: true } } } }) });
+          headers: { "content-type": "application/json", "x-shopify-access-token": owner.key },
+          body: JSON.stringify({ query: REFUND, variables: { key: crypto.randomUUID(), input: { orderId: gid, shipping: { fullRefund: true } } } }) });
         return (await res.json() as Json).data.refundCreate as { refund: unknown; userErrors: { message: string }[] };
       };
       const answers = await Promise.all([call(), call()]);

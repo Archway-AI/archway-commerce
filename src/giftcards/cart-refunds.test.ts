@@ -137,8 +137,8 @@ describe("gift cards on a cart", () => {
         const id = adminGid("Order", order.legacy_id);
         const res = await app.request("/admin/api/2026-10/graphql.json", {
           method: "POST", headers: { "x-shopify-access-token": key, "content-type": "application/json" },
-          body: JSON.stringify({ query: `mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message code } } }`,
-            variables: { input: { orderId: id, transactions: [{ orderId: id, gateway: "stripe", kind: "REFUND", amount: "14.00" }] } } }),
+          body: JSON.stringify({ query: `mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message code } } }`,
+            variables: { key: randomUUIDv7(), input: { orderId: id, transactions: [{ orderId: id, gateway: "stripe", kind: "REFUND", amount: "14.00" }] } } }),
         });
         const body = (await res.json()) as any;
         assert.equal(body.errors, undefined, JSON.stringify(body.errors));
@@ -152,8 +152,8 @@ describe("gift cards on a cart", () => {
         const id = adminGid("Order", order.legacy_id);
         const res = await app.request("/admin/api/2026-10/graphql.json", {
           method: "POST", headers: { "x-shopify-access-token": key, "content-type": "application/json" },
-          body: JSON.stringify({ query: `mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message code } } }`,
-            variables: { input: { orderId: id, transactions: [{ orderId: id, gateway: "stripe", kind: "REFUND", amount }] } } }),
+          body: JSON.stringify({ query: `mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message code } } }`,
+            variables: { key: randomUUIDv7(), input: { orderId: id, transactions: [{ orderId: id, gateway: "stripe", kind: "REFUND", amount }] } } }),
         });
         const body = (await res.json()) as any;
         assert.equal(body.errors, undefined, JSON.stringify(body.errors));

@@ -414,9 +414,9 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       const id = adminGid("Order", order.legacyId);
       const key = randomUUID();
       const refund = (idempotencyKey = key, amount = "10.00") =>
-        shopifyClient(baseUrl, ownerKey.key, { "Idempotency-Key": idempotencyKey }).request(`mutation($input: RefundInput!) {
-          refundCreate(input: $input) { refund { id } userErrors { field message code } }
-        }`, { variables: { input: {
+        shopifyClient(baseUrl, ownerKey.key, { "Idempotency-Key": idempotencyKey }).request(`mutation($input: RefundInput!, $key: String!) {
+          refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message code } }
+        }`, { variables: { key: idempotencyKey, input: {
           orderId: id, transactions: [{ orderId: id, gateway: "stripe", kind: "REFUND", amount }],
         } } });
       stripe.refundFault = "timeout_after";
@@ -731,7 +731,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       // Order total is 2 * 10.00 + 1 * 25.00 + flat shipping (5.00? let's check order total). Wait: seedShop has A=2500, B=4000 -> 2*2500 + 4000 = 9000 ($90.00)!
       // First: staff refund >= $50.00 ($55.00) -> PENDING_APPROVAL (movesMoney = true, level = 1)!
       const bigRefund = await staffClient.request(`mutation($input: RefundInput!) {
-        refundCreate(input: $input) {
+        refundCreate(input: $input) @idempotent(key: "${randomUUID()}") {
           refund { id }
           order { id }
           userErrors { field message code }
@@ -759,7 +759,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
 
       // Second: staff refund < $50.00 ($10.00) -> auto-executes at level 2 through Stripe!
       const smallRefund = await staffClient.request(`mutation($input: RefundInput!) {
-        refundCreate(input: $input) {
+        refundCreate(input: $input) @idempotent(key: "${randomUUID()}") {
           refund { id note totalRefundedSet { shopMoney { amount currencyCode } } }
           order { id displayFinancialStatus totalRefundedSet { shopMoney { amount } } }
           userErrors { field message code }
