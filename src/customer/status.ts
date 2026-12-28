@@ -121,7 +121,8 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
       const url = safeUrl(f.trackingUrl);
       const linked = (text: string) => (url && text ? `<a href="${esc(url)}" rel="noopener noreferrer">${text}</a>` : text);
       const company = f.trackingCompany ? esc(f.trackingCompany) : "";
-      const track = f.trackingNumber ? [company, linked(esc(f.trackingNumber))].filter(Boolean).join(" ") : linked(company || (url ? "Track shipment" : ""));
+      const number = f.trackingNumber?.match(/.{1,12}/gsu)?.map(esc).join("<wbr>");
+      const track = number ? [company, linked(number)].filter(Boolean).join(" ") : linked(company || (url ? "Track shipment" : ""));
       return `<li class="shipment"><p class="shipment-state"><strong>${esc(f.status === "success" ? "Shipped" : f.status === "cancelled" ? "Cancelled" : "Preparing")}</strong></p>${items ? `<p class="shipment-items">${items}</p>` : ""}${track ? `<p class="tracking">${track}</p>` : ""}</li>`;
     }).join("")}</ul>`;
     const shipTo = addressLinesOf(order.shippingAddress);
@@ -147,14 +148,14 @@ ${tracking && !cancelled ? `<a class="button" href="${esc(tracking)}" rel="noope
 <dl class="details">
 <div><dt>Status</dt><dd${!cancelled && order.fulfillmentStatus === "fulfilled" ? ' class="on-way"' : ""} data-testid="fulfillment-status">${esc(cancelled ? "Cancelled" : SHIPPING[order.fulfillmentStatus] ?? order.fulfillmentStatus)}</dd></div>
 <div><dt>Last update</dt><dd>${esc(updated)}</dd></div>
-</dl>`, "box shipments")}
+</dl>
+<dl class="details"><dt class="sr-only">Shipments</dt><dd>${shipmentsHtml}</dd></dl>`, "box shipments")}
 ${hasOtherReason(shopperFlag(order.attentionReason)) ? `<p role="status">We are reviewing this order and will email you if we need anything.</p>` : ""}
 ${downloadsHtml(downloads, "status-downloads-h")}
 <aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
 <div class="summary-body"><h2>Items</h2>${summary.items}</div>
 </aside>
 ${box("status-h", "Order total", `<dl class="details"><div><dt data-testid="payment-status">${esc(cancelled ? "Cancelled" : PAYMENT[order.financialStatus] ?? order.financialStatus)}</dt><dd>${fm(order.totalMinor)}</dd></div></dl>${summary.totals}`)}
-${shipmentsHtml}
 ${refundRows.length ? box("refunds-h", "Refunds", `<ul class="plain-list" data-testid="refunds">${refundRows.map((r) => `<li>${fm(r.amountMinor)} on ${esc(when(r.createdAt))}</li>`).join("")}</ul>`) : ""}
 ${returnsHtml}
 ${shipTo.length ? box("address-h", "Shipping address", `<p>${shipTo.map(esc).join("<br>")}</p>`) : ""}

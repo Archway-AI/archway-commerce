@@ -4,7 +4,6 @@
 // The two forms (sign-in, sign-out) accept a POST only from this site (Origin, else Referer), sign-out needs a session, and
 // failed sign-ins are rate limited per client address (rate-limit.ts). There is no cap across all clients: a correct key is never
 // refused because other people failed.
-import { readFile } from "node:fs/promises";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -79,11 +78,6 @@ export function orderPageRoutes(db: Db, { now = Date.now }: PageOptions = {}, li
     const next = safeNext(url.pathname + url.search) ? url.pathname + url.search : "/admin/orders";
     return page(c, signInPage(next), 401);
   };
-
-  app.get("/admin/instrument-sans.woff2", async (c) => {
-    const font = await readFile(new URL("./fonts/instrument-sans-latin-wght-normal.woff2", import.meta.url));
-    return c.body(font, 200, { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=86400" });
-  });
 
   app.post("/admin/sign-in", async (c) => {
     if (!fromThisSite(c)) return refuseForeignPost(c);

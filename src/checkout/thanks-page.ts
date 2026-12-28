@@ -152,7 +152,7 @@ function firstName(order: ThanksOrder): string | null {
 
 // ---- the thank-you page -------------------------------------------------------------------------
 
-function detailsHtml(order: ThanksOrder): string {
+function detailsHtml(order: ThanksOrder, stage: ReturnType<typeof thanksStage>): string {
   const m = (minor: bigint) => esc(formatMoney(minor, order.currency));
   const row = (label: string, value: string, cls = "") => `<div${cls ? ` class="${cls}"` : ""}><dt>${label}</dt><dd>${value}</dd></div>`;
   // The contact row spans both columns on a wide screen (checkout.css), so an ordinary email is not broken across lines.
@@ -175,7 +175,10 @@ function detailsHtml(order: ThanksOrder): string {
     const how = order.paymentMethod ? esc(describePaymentMethod(order.paymentMethod)) : "";
     tenders.push([how, charged > 0n ? m(charged) : ""].filter(Boolean).join(" &middot; "));
   }
-  if (tenders.length) rows.push(row(!order.paymentMethod && !gifts.length && !storeCredit ? "Amount charged" : "Payment method", tenders.join("<br>")));
+  if (tenders.length) {
+    const amountLabel = stage === "confirmed" ? "Amount charged" : "Amount";
+    rows.push(row(order.paymentMethod || gifts.length || storeCredit ? "Payment method" : amountLabel, tenders.join("<br>")));
+  }
   const bought = order.purchasedGiftCards ?? [];
   if (bought.length) rows.push(row("Gift cards you bought", bought.map((g) => `<code>${esc(g.code)}</code> &middot; ${m(g.amountMinor)}`).join("<br>")));
   const billTo = addressLines(order.billingAddress);
@@ -224,7 +227,7 @@ ${signup ? `<h1>Thank you for your order</h1>
 ${signup ? "" : `<input type="checkbox" id="summary-check" checked class="summary-check sr-only"><label for="summary-check" class="summary-toggle"><span class="toggle-label"><span class="when-closed">Show order summary</span><span class="when-open">Hide order summary</span></span><strong>${total}</strong></label>`}
 <div class="summary-body"><h2${signup ? ' class="sr-only"' : ""}>Order summary</h2>${summary}</div>
 </aside>
-<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${signup ? "" : afterDetails}
+<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order, stage)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${signup ? "" : afterDetails}
 <div class="thanks-foot"><p class="help">${help}</p><a class="button ${signup ? "secondary" : "primary"}" href="${esc(ctx.storefrontUrl)}">Continue shopping</a></div>
 </div></main>
 

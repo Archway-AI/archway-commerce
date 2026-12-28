@@ -43,9 +43,11 @@ describe("the thank-you page's payment method line", () => {
     const base = chargeObject({ id: `ch_paymethod_${++n}`, paymentIntent: pi, amountRefunded: 0, orgId: orgId ?? shop.orgId });
     return { ...base, status: "succeeded", paid: true, metadata: orgId ? base.metadata : {}, payment_method_details: { type: "card", card: card } };
   };
-  const line = async (sessionId: string) => {
+  const line = async (sessionId: string, label = "Payment method") => {
     const html = await (await app.request(`/orders/thanks?session_id=${sessionId}`)).text();
-    return /<dt>Payment method<\/dt><dd>([^<]*)<\/dd>/.exec(html)?.[1] ?? "";
+    const row = /<dt>(Payment method|Amount charged)<\/dt><dd>([^<]*)<\/dd>/.exec(html);
+    assert.equal(row?.[1], label);
+    return row?.[2];
   };
 
   test("names the card of a stored charge that carries no shop metadata", async () => {
@@ -79,15 +81,15 @@ describe("the thank-you page's payment method line", () => {
     assert.equal(stripe.listCalls.charges, reads + 1, "one read for two views");
     const none = await placed("pi_paymethod_none");
     const before = stripe.listCalls.charges;
-    assert.equal(await line(none.sessionId), "CA$15.00");
-    assert.equal(await line(none.sessionId), "CA$15.00");
+    assert.equal(await line(none.sessionId, "Amount charged"), "CA$15.00");
+    assert.equal(await line(none.sessionId, "Amount charged"), "CA$15.00");
     assert.equal(stripe.listCalls.charges, before + 1, "no card found is kept too");
   });
 
   test("a listed charge that names another shop is not this order's", async () => {
     const c = await placed("pi_paymethod_foreign");
     stripe.listedCharges.push(chargeOf("pi_paymethod_foreign", { brand: "visa", last4: "1881" }, OTHER_ORG));
-    assert.equal(await line(c.sessionId), "CA$15.00");
+    assert.equal(await line(c.sessionId, "Amount charged"), "CA$15.00");
   });
 
   // The read of Stripe has one bound for the whole lookup, the invoice's payments and the charges together: a deadline and a few records. Stripe's
@@ -205,7 +207,7 @@ describe("the thank-you page's payment method line", () => {
       .where(and(eq(orders.orgId, shop.orgId), eq(orders.stripeCheckoutSessionId, c.sessionId)));
     stripe.failInvoicePayments = true;
     try {
-      assert.equal(await line(c.sessionId), "CA$15.00");
+      assert.equal(await line(c.sessionId, "Amount charged"), "CA$15.00");
     } finally {
       stripe.failInvoicePayments = false;
     }

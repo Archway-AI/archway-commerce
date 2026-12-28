@@ -1,4 +1,5 @@
 // Shopper-facing routes: the cart's checkout URL and the Stripe success page.
+import { readFile } from "node:fs/promises";
 import { cartGid, readSavedCart } from "../cart/cart.ts";
 import { currentShopSettings } from "../shop/settings.ts";
 import { countryName } from "./address-format.ts";
@@ -134,8 +135,12 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // Current content hashes from asset-names.ts are cached for good. The plain names keep the short
   // cache they had. A hash this release did not make (a page from another release, mid-deploy) gets today's bytes with the short cache, so nothing
   // stale is cached for good. providers/ holds only the adapters the closed registry names; any other name there is a 404.
-  app.get(`${ASSET_PATH}/:file{(?:providers/stripe|providers/braintree|providers/braintree-3ds|providers/adyen|providers/paypal|providers/nmi|providers/authorizenet|hosted-card|express-embed|tip|checkout|analytics|fields|thanks|pending|order-status|pixels)(?:\\.[0-9a-f]+)?\\.(?:js|css)}`, (c) => {
+  app.get(`${ASSET_PATH}/:file{(?:instrument-sans\\.woff2|(?:providers/stripe|providers/braintree|providers/braintree-3ds|providers/adyen|providers/paypal|providers/nmi|providers/authorizenet|hosted-card|express-embed|tip|checkout|analytics|fields|thanks|pending|order-status|pixels)(?:\\.[0-9a-f]+)?\\.(?:js|css))}`, async (c) => {
     const file = c.req.param("file");
+    if (file === "instrument-sans.woff2") {
+      const font = await readFile(new URL("../orders/fonts/instrument-sans-latin-wght-normal.woff2", import.meta.url));
+      return c.body(font, 200, { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff" });
+    }
     const hashed = /^(.+)\.[0-9a-f]{12}\.(js|css)$/.exec(file);
     const plain = hashed ? `${hashed[1]}.${hashed[2]}` : file;
     if (hashed && !HASHED.includes(plain as HashedAsset)) return c.notFound();

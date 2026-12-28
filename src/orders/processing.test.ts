@@ -63,7 +63,7 @@ describe("Settings > Checkout and Customer accounts take effect", () => {
     await settings({ shippingPhone: "OPTIONAL" });
     const o = await open("phone-optional@example.com");
     assert.equal(o.session.params.phone_number_collection, undefined, "Stripe cannot make it optional, so the session collects none");
-    assert.match(o.html, /<label for="f-phone">Phone \(optional\)<\/label><input type="tel" id="f-phone" name="phone" autocomplete="tel" inputmode="tel" value=""/);
+    assert.match(o.html, /<label for="f-phone">Mobile number \(optional\)<\/label><input type="tel" id="f-phone" name="phone" autocomplete="tel" inputmode="tel" value=""/);
     assert.ok(o.html.includes('data-phone="OPTIONAL"'));
     assert.ok(!/data-required="[^"]*\bphone\b/.test(o.html), "phone is not among the required fields");
     assert.equal((await keep(o, "not a phone")).status, 400);

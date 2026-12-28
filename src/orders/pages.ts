@@ -122,7 +122,7 @@ export function layout(title: string, body: Html, opts: { standalone?: boolean; 
   if (opts.standalone) return html`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
 <title>${title} · Commerce</title><style>
-@font-face { font-family: "Instrument Sans"; src: url("/admin/instrument-sans.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }
+@font-face { font-family: "Instrument Sans"; src: url("/checkout-assets/instrument-sans.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }
 ${CSS}</style></head>
 <body class="standalone"><main>${body}
 ${opts.signedIn ? html`<form class="signout" method="post" action="/admin/sign-out"><button class="plain" type="submit">Sign out</button></form>` : ""}

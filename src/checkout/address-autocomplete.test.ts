@@ -70,7 +70,9 @@ describe("checkout.addressAutocomplete", () => {
       const { html, csp } = await open(true);
       assert.match(html, /data-address-autocomplete="1"/);
       const delivery = /<section class="step" data-archway-slot="delivery"[\s\S]*?<\/section>/.exec(html)![0];
-      assert.match(delivery, /<h2 id="delivery-h">Delivery<\/h2>\n<div id="address-element" class="slot address-slot" data-archway-slot="address-autocomplete"><\/div>\n<div class="field field-country">/);
+      assert.match(delivery, /<h2 id="delivery-h">Delivery<\/h2>\n<div id="address-element" class="slot address-slot" data-archway-slot="address-autocomplete"><\/div>\n<div id="delivery-fields" /);
+      assert.equal(delivery.match(/data-archway-slot="address-autocomplete"/g)?.length, 1);
+      assert.match(delivery, /<div class="field field-country"><label for="f-country">Country<\/label><select id="f-country"/);
       assert.match(delivery, /id="f-address1"/, "the page's own fields stay: they are the fallback and what is sent");
       assert.ok(csp.get("script-src")!.includes(MAPS) && csp.get("connect-src")!.includes(MAPS));
     });

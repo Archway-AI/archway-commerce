@@ -146,7 +146,7 @@ describe("Wave UX-3b-3: Order edit shipping lines & store credit checkout redemp
     assert.equal(page1.status, 200);
     const html1 = await page1.text();
     assert.match(html1, /id="store-credit-toggle"/, "signed-in customer with balance sees store credit toggle");
-    assert.match(html1, /Apply store credit/, "shows Apply store credit prompt");
+    assert.match(html1, /id="store-credit-toggle" data-apply="1">Use store credit \(CA\$15\.00 available\)<\/button>/, "offers the available balance");
 
     const [open1] = await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, memberCart.cart.cart.id), eq(checkouts.status, "open")));
     const toggleOn = await w.app.request(`/checkouts/cn/${memberCart.cart.credentials.token}/store-credit`, {

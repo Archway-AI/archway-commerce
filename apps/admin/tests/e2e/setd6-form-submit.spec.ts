@@ -119,7 +119,7 @@ test.describe("a Settings form never sends a stale write or shows a false confli
           expect((await accounts(page)).customerAccounts).toBe("DISABLED");
         } else {
           // The tick is made on a page that shows accounts are off ("requiring sign-in turns them on"), so it is not a conflict.
-          await expect(page.getByText(/Customer accounts are off now/)).toBeVisible();
+          await expect(page.getByText("This turns off guest checkout and turns on customer accounts. Email is still required.", { exact: true })).toBeVisible();
           await box.check();
           await save.click();
           await expect(saved(page)).toBeVisible();
