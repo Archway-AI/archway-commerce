@@ -18,7 +18,7 @@ import type Stripe from "stripe";
 import { giftCardRemovedMessage } from "../giftcards/cart.ts";
 import { GiftCardCodeChanged, holdTender } from "../giftcards/tender.ts";
 import { availableStoreCreditMinor, holdStoreCreditTender } from "../customer/store-credit-tender.ts";
-import { priceCart } from "../cart/pricing.ts";
+import { costsInCartOrder, priceCart } from "../cart/pricing.ts";
 import { functionInputs, transformSnapshot } from "../cart/transforms.ts";
 import { presentInputs } from "../markets/apply.ts";
 import { acceptsFreePayment, applySnapshotDiscountFunctions, priceSnapshot, shopTaxMode } from "../cart/cart.ts";
@@ -656,8 +656,9 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   const bundled = entries.some((e) => e.variant.hasComponents)
     ? await bundleParts(tx, orgId, entries.map((e) => e.variant.id))
     : new Map<string, OrderLineComponent[]>();
-  const snapshot: SnapshotLine[] = entries.map(({ line, variant, plan }) => {
-    const cost = pricing.lines.find((l) => l.id === line.id)!;
+  const lineCosts = costsInCartOrder(entries, pricing.lines);
+  const snapshot: SnapshotLine[] = entries.map(({ line, variant, plan }, index) => {
+    const cost = lineCosts[index];
     return {
       lineId: line.id,
       variantId: variant.id,
@@ -821,7 +822,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       ...(opts.express && inputs.functions.some((fn) => fn.deliveryCustomization) && { deliveryOptionOrder: ship.options.map((o) => o.id) }),
       shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
       ...(storeCreditCustomerId && storeCreditAvailableMinor > 0n ? { storeCreditCustomerId, storeCreditAvailableMinor, useStoreCredit } : {}),
-      giftCardLinesMinor: sumMinor(entries.flatMap(({ line, variant }) => (variant.isGiftCard ? [pricing.lines.find((l) => l.id === line.id)!.totalMinor] : []))),
+      giftCardLinesMinor: sumMinor(entries.flatMap(({ variant }, index) => variant.isGiftCard ? [lineCosts[index].totalMinor] : [])),
       deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
     };
     return { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp };

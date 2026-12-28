@@ -197,3 +197,18 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
 }
 
 export type CartPricing = ReturnType<typeof priceCart>;
+
+// Rust normally returns costs in cart order. Match by ID when the order differs,
+// so a deposit, a discount or a gift card always uses the intended line.
+export function costsInCartOrder(entries: readonly { line: { id: string } }[], costs: CartPricing["lines"]) {
+  if (entries.length !== costs.length) throw new Error("Pricing returned a different number of cart lines");
+  if (entries.every(({ line }, i) => line.id === costs[i].id)) return costs;
+
+  const remaining = new Map(costs.map(cost => [cost.id, cost]));
+  return entries.map(({ line }) => {
+    const cost = remaining.get(line.id);
+    if (!cost) throw new Error("Pricing results do not match the cart lines");
+    remaining.delete(line.id);
+    return cost;
+  });
+}
