@@ -25,15 +25,16 @@ test("cart and line totals reconcile to exact minor units, including rounded all
 });
 
 test("line costs follow their cart IDs through reordering and refuse incomplete or conflicting results", () => {
-  const entries = lines.map(line => ({ line }));
   const costs = priceCart(lines, [percentage], "USD").lines;
-  assert.equal(costsInCartOrder(entries, costs), costs);
+  assert.equal(costsInCartOrder(lines, costs), costs);
   const reversed = [...costs].reverse();
-  assert.deepEqual(costsInCartOrder(entries, reversed), costs);
+  assert.deepEqual(costsInCartOrder(lines, reversed), costs);
   assert.deepEqual(reversed, [...costs].reverse());
-  assert.throws(() => costsInCartOrder(entries, costs.slice(1)), /number of cart lines/);
-  assert.throws(() => costsInCartOrder(entries, [costs[0], costs[0], costs[2]]), /do not match/);
-  assert.throws(() => costsInCartOrder([entries[0], entries[0], entries[2]], costs), /do not match/);
+  assert.throws(() => costsInCartOrder(lines, costs.slice(1)), /number of cart lines/);
+  assert.throws(() => costsInCartOrder(lines, [costs[0], costs[0], costs[2]]), /do not match/);
+  const duplicate = [lines[0], lines[0], lines[2]];
+  assert.throws(() => costsInCartOrder(duplicate, costs), /do not match/);
+  assert.throws(() => priceCart(duplicate, [], "USD"), /do not match/);
 });
 
 test("stacked discounts cannot make any total negative", () => {

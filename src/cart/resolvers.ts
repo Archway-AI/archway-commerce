@@ -13,7 +13,6 @@ import { cartGid, cloneCart, deliveryAddressGid, lineGid, readCart, writeCart, w
 import { completionAttempt, prepareCompletion, submitCompletion } from "./completion.ts";
 import { cartDeliveryGroups, ONE_GROUP, pickedShippingMinor } from "./delivery-groups.ts";
 import { cartMetafieldName, validateCartMetafields, type CartMetafieldInput } from "./metafields.ts";
-import { costsInCartOrder } from "./pricing.ts";
 import type { CartChange, CartSnapshot, CreateInput } from "./cart.ts";
 import type { Attribute, DeliveryAddress } from "../db/schema.ts";
 import { shopSettings } from "../shop/settings.ts";
@@ -41,7 +40,6 @@ function shares(total: bigint, weights: bigint[]): bigint[] {
 
 function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   const { cart, credentials, pricing, entries } = snapshot;
-  const costs = costsInCartOrder(entries, pricing.lines);
   const { currency } = cart;
   // The variants' own prices are the shop's. In a market the merchandise shows the market's price for the same variant.
   const market = snapshot.inputs.presentment;
@@ -59,7 +57,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     subtotalAmount,
     totalAmount: money(afterDiscounts - giftCardPays, currency),
     // A line on a plan with a trial charges nothing at checkout (checkoutChargeOf), a pre-order its deposit; every other line its price before discounts.
-    checkoutChargeAmount: money(sumMinor(costs.map((l, i) => {
+    checkoutChargeAmount: money(sumMinor(pricing.lines.map((l, i) => {
       const plan = entries[i]?.plan?.plan;
       const terms = plan ? termsOf(plan) : null;
       return terms ? depositOf(presentTerms(terms, market), l.subtotalMinor, entries[i]!.line.quantity) : checkoutChargeOf(plan, l.subtotalMinor);
@@ -107,7 +105,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
     .products({ ids: [...new Set(entries.flatMap(({ variant }) => [variant.productId, ...variant.components.map((c) => c.variant.productId)]))] });
 
   const nodes = entries.map(({ line, variant, plan }, index) => {
-    const priced = costs[index];
+    const priced = pricing.lines[index];
     // A scheduled sale price: the line sells at the sale price and shows the price it replaced as the "compare at" price.
     const amountPerQuantity = money(priced.unitMinor, currency);
     const compareAtAmountPerQuantity = priced.compareAtMinor === null ? null : money(priced.compareAtMinor, currency);
