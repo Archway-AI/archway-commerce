@@ -7,7 +7,6 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm install --global pnpm@12.23.0
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/admin/package.json ./apps/admin/
-COPY apps/admin/local-ui/archwayai-ui-0.14.0.tgz ./apps/admin/local-ui/
 
 FROM workspace AS build
 
