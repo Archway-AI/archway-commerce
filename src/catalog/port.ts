@@ -127,6 +127,9 @@ const visibleCollection = sql`${liveFrom(cm.collections.publishedAt)} and not ${
 
 export { visible };
 
+// All plans that join listing children as c must price and count the same published variants.
+export const visibleListingChild = visible(alias(cm.products, "c"));
+
 export { VARIANT_AVAILABLE };
 
 const byIds = productBatch<string[]>("products_by_id", sql`${visible(p, true)} and p.id = any($2::uuid[])`);
@@ -143,7 +146,7 @@ const byFamily = productBatch<string>("listing_family", sql`${visible(p)} and
  * ran a sequential scan of the shop's variants for every product (load/README.md, "Fixes").
  */
 export const LISTED_VARIANT =
-  sql`v.product_id = any (array(select p.id union all select c.id from base.cm__products c where c.org_id = p.org_id and c.combined_listing_parent_id = p.id and ${visible(alias(cm.products, "c"))}))`;
+  sql`v.product_id = any (array(select p.id union all select c.id from base.cm__products c where c.org_id = p.org_id and c.combined_listing_parent_id = p.id and ${visibleListingChild}))`;
 
 /**
  * True when some variant a listing shows (alias `v`, see LISTED_VARIANT) satisfies `cond`. `joins` adds tables after `base.cm__variants v`.
@@ -646,12 +649,14 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
           from (select u.id, ${orgId}::uuid as org_id from u limit ${FEW_TO_PRICE}) p where (select how from how) = 'few'
         union all
         select l.id, coalesce(min(m.price), 0) from (select s.id, s.id as listed from (select id from u limit ${SOME_TO_PRICE}) s union all
-            select s.id, c.id from (select id from u limit ${SOME_TO_PRICE}) s join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = s.id) l
+            select s.id, c.id from (select id from u limit ${SOME_TO_PRICE}) s join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = s.id
+              and ${visibleListingChild}) l
           left join lateral (select min(v.price_minor) as price from base.cm__variants v where v.org_id = ${orgId} and v.product_id = l.listed) m on true
           where (select how from how) = 'some' group by l.id
         union all
         select l.id, coalesce(min(v.price_minor), 0) from (select u.id, u.id as listed from u union all
-            select u.id, c.id from u join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = u.id) l
+            select u.id, c.id from u join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = u.id
+              and ${visibleListingChild}) l
           left join base.cm__variants v on v.org_id = ${orgId} and v.product_id = l.listed
           where (select how from how) = 'many' group by l.id)`;
     const ctes = [...parts.flatMap((part) => part.ctes ?? []), ...(priced.length ? [prices] : [])];
