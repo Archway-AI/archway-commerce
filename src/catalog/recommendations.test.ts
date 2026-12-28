@@ -92,6 +92,33 @@ test("the storefront follows activated recommendation fields, stock, ordering an
   const twelve = await check(ordered.slice(0, 10).map(p => p.handle));
   assert.equal(twelve, one, "recommendations should load in a batch");
 
+  const parent = await product("rec-parent", 0);
+  const child = await product("rec-child");
+  await s.t_pool_rows("update base.cm__products set combined_listing_parent_id=$2 where org_id=$1 and id=$3",
+    [s.orgId, parent.id, child.id]);
+  for (const key of ["related_products", "complementary_products"]) await set(key, JSON.stringify([parent.gid]));
+  async function checkListing(visible: boolean) {
+    const response = await s.gql(`query { product(handle:"rec-parent") { variants(first:10) { nodes { id } } } }`, {});
+    assert.equal(response.errors, undefined, JSON.stringify(response.errors));
+    assert.equal(response.data.product.variants.nodes.length, visible ? 2 : 1);
+    const expected = visible ? [parent.handle] : [];
+    await check(expected);
+    await check(expected, "COMPLEMENTARY");
+  }
+  await checkListing(true);
+  async function publishChild(published: boolean) {
+    await s.ok("PUT", "/products/" + child.id + "/channels", { channels: [{ channel: "online_store", published }] });
+  }
+  await publishChild(false);
+  await checkListing(false);
+  await publishChild(true);
+  for (const status of ["draft", "unlisted", "active"]) {
+    await s.t_pool_rows("update base.cm__products set status=$2 where org_id=$1 and id=$3", [s.orgId, status, child.id]);
+    await checkListing(status === "active");
+  }
+  await s.t_pool_rows("update base.cm__products set published_at=now()+interval '1 day' where org_id=$1 and id=$2", [s.orgId, child.id]);
+  await checkListing(false);
+
   await s.t_pool_rows("delete from base.cm__product_recommendations where org_id=$1 and product_id=$2", [s.orgId, source.id]);
   const def = activation.get("14")!;
   await s.ok("DELETE", "/metafield-definitions/" + def.id, { expectedVersion: def.version });

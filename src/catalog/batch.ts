@@ -1,5 +1,8 @@
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { visibleOnlineProduct } from "../channels/visibility.ts";
+import { products } from "../db/schema.ts";
 import { prepared } from "../db/prepared.ts";
 import { packedMarkets, type PackedMarkets } from "../markets/store.ts";
 import type { Media, Option, OptionValue, Product } from "./port.ts";
@@ -99,6 +102,7 @@ export function productBatch<Keys extends string | string[]>(name: string, match
       join base.cm__variants v on v.org_id = $1 and v.product_id = child.id
       where child.org_id = $1
         and child.combined_listing_parent_id is not null
+        and ${visibleOnlineProduct(alias(products, "child"))}
         and child.combined_listing_parent_id = any(array(select id from selected))
     ), active_locs as materialized (
       select id from base.cm__locations where org_id = $1 and active and fulfills_online_orders
