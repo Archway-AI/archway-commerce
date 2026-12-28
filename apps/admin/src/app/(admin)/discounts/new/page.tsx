@@ -23,13 +23,17 @@ export default async function NewDiscountPage({
   const type = duplicateFrom && !params.type ? typeOf(duplicateFrom) : parseType(params.type);
 
   return (
-    <Page title={duplicateFrom ? `Duplicate ${typeLabel(type).toLowerCase()}` : typeLabel(type)} breadcrumb={[{ label: "Discounts", href: "/discounts" }]}>
-      <DiscountForm
-        mode="create"
-        type={type}
-        duplicateFrom={duplicateFrom}
-        currency={session.principal.currency}
-      />
+    <Page title={duplicateFrom ? `Duplicate ${typeLabel(type).toLowerCase()}` : "New discount"} breadcrumb={[{ label: "Discounts", href: "/discounts" }]}>
+      {sourceRes && !sourceRes.ok ? (
+        <div role="alert" className="banner banner-err">We couldn’t load the discount you wanted to duplicate. Go back to Discounts and try again.</div>
+      ) : <div className="contents [&_[data-slot=card-header]]:border-0 [&_[data-slot=card-header]]:pb-0 [&_div:has(>button[aria-label='Applies_to'])]:w-full! [&_button[aria-label='Applies_to']]:w-full!">
+        <DiscountForm key={duplicateFrom?.id ?? type}
+          mode="create"
+          type={type}
+          duplicateFrom={duplicateFrom}
+          currency={session.principal.currency}
+        />
+      </div>}
     </Page>
   );
 }

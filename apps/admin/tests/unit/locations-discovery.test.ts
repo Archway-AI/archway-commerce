@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_DISPLAY_OPTIONS,
   filterLocations,
@@ -74,3 +74,14 @@ describe("locations discovery and create payload (Item 38)", () => {
     });
   });
 });
+
+it("explains the default after fulfillment and keeps deactivation out of its actions", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { LocationDetailForm, LocationActions } = await import("../../src/app/(admin)/settings/locations/location-detail.tsx");
+  const location = { id: "a", name: "Depot", address: {}, active: true, isDefault: true, fulfillsOnlineOrders: false };
+  const html = renderToStaticMarkup(createElement(LocationDetailForm, { location, countries: [] }));
+  expect(html).toMatch(/Location name.*Fulfillment.*Default location.*first make another active location/);
+  expect(renderToStaticMarkup(createElement(LocationActions, { location }))).not.toMatch(/Make default|Deactivate/);
+});
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));

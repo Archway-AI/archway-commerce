@@ -15,23 +15,27 @@ import type { SetupGuideModel } from "../lib/setup-guide.ts";
  */
 export function HomeSetupGuide({
   guide,
+  children,
   dismissHref,
   forceInspect = false,
 }: {
   guide: SetupGuideModel;
+  children?: React.ReactNode;
   dismissHref?: string | undefined;
   forceInspect?: boolean | undefined;
 }) {
   const isShadowStore = useIsShadowStore();
   const [expandedInShadow, setExpandedInShadow] = useState(false);
 
+  const [hidden, setHidden] = useState(false);
   if (!guide.visible) return null;
 
+  if (hidden) return <><button type="button" className="mb-4 text-sm underline" onClick={() => setHidden(false)}>Show setup guide</button>{children}</>;
   if (isShadowStore && !forceInspect && !expandedInShadow) {
     return (
-      <div className="mb-4 flex items-center">
+      <><div className="mb-4 flex items-center">
         <SetupGuideCollapsedPill isShadow onExpand={() => setExpandedInShadow(true)} />
-      </div>
+      </div>{children}</>
     );
   }
 
@@ -40,7 +44,7 @@ export function HomeSetupGuide({
       href={dismissHref}
       prefetch={false}
       data-testid="setup-guide-dismiss"
-      className="text-xs font-medium text-muted underline underline-offset-4 hover:text-fg"
+      className="text-xs font-medium text-muted hover:text-fg"
     >
       Hide
     </Link>
@@ -49,11 +53,11 @@ export function HomeSetupGuide({
       type="button"
       data-testid="setup-guide-dismiss"
       onClick={() => setExpandedInShadow(false)}
-      className="cursor-pointer text-xs font-medium text-muted underline underline-offset-4 hover:text-fg"
+      className="cursor-pointer text-xs font-medium text-muted hover:text-fg"
     >
       Hide
     </button>
-  ) : undefined;
+  ) : <button type="button" className="text-[13px] font-medium text-muted" onClick={() => setHidden(true)}>Hide</button>;
 
   return <SetupGuideCard guide={guide} collapseAction={collapseAction} />;
 }

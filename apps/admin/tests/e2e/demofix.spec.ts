@@ -10,12 +10,15 @@ test.describe("DEMOFIX", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${fx.plainOrder.id}`);
     // Shipping has a state; the fixture's billing address (Stripe's customer_details) has none.
-    for (const [title, region] of [["Shipping address", "Toronto, ON M5V 1A1"], ["Billing address", "Toronto, M5V 1A1"]] as const) {
-      const card = page.getByText(title, { exact: true }).locator("xpath=following-sibling::address");
-      await expect(card.getByText("Ada Lovelace", { exact: true })).toBeVisible();
-      await expect(card.getByText("1 Main St", { exact: true })).toBeVisible();
-      await expect(card.getByText(region, { exact: true })).toBeVisible();
-      await expect(card.getByText("Canada", { exact: true })).toBeVisible();
+    const shipping = page.getByRole("complementary", { name: "Details" }).getByTestId("order-shipping-address");
+    await expect(shipping.getByText("Ship to", { exact: true })).toBeVisible();
+    await expect(shipping.locator("address")).toHaveText("Ada Lovelace, 1 Main St, Toronto, ON M5V 1A1, Canada");
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Billing address" }).click();
+    const billing = page.locator("#billing-address");
+    await expect(billing.getByRole("heading", { name: "Billing address" })).toBeVisible();
+    for (const line of ["Ada Lovelace", "1 Main St", "Toronto, M5V 1A1", "Canada"]) {
+      await expect(billing.locator("address").getByText(line, { exact: true })).toBeVisible();
     }
     await shoot(page, "demofix-order-address", `/orders/${fx.plainOrder.id}`);
   });
@@ -28,11 +31,18 @@ test.describe("DEMOFIX", () => {
 
     // The Inventory page is the engine's own account of stock.
     await page.goto("/inventory");
+    await expect(page.getByRole("columnheader", { name: "Ready to sell" })).toBeVisible();
+    const headers = await page.getByRole("columnheader").allInnerTexts();
     const stockOf = async (sku: string) => {
       const row = page.getByRole("row").filter({ hasText: sku });
       await expect(row).toBeVisible();
       const c = (await row.getByRole("cell").allInnerTexts()).map((x) => x.trim());
-      return { committed: Number(c.at(-3)), available: Number(c.at(-2)), onHand: Number(c.at(-1)) };
+      const count = (label: string) => {
+        const value = c[headers.indexOf(label)];
+        expect(value).toMatch(/^\d+$/);
+        return Number(value);
+      };
+      return { committed: count("For orders"), available: count("Ready to sell"), onHand: count("In stock") };
     };
     const a = await stockOf("TEE-S-BLK");
     const b = await stockOf("TEE-L-BLK");
@@ -40,15 +50,15 @@ test.describe("DEMOFIX", () => {
     expect(a.available).toBeLessThan(a.onHand);
 
     await page.goto("/products");
-    await expect(page.getByText(`${a.available + b.available} in stock`)).toBeVisible();
-    await expect(page.getByText(`${a.onHand + b.onHand} in stock`)).toHaveCount(0);
+    await expect(page.getByText(`${a.available + b.available} ready to sell`)).toBeVisible();
+    await expect(page.getByText(`${a.onHand + b.onHand} ready to sell`)).toHaveCount(0);
     await shoot(page, "demofix-products", "/products");
 
     // The editor's grid labels the typed count On hand and shows Available beside it.
     await page.goto(`/products/${fx.productId}`);
     const grid = page.getByTestId("variant-grid");
-    await expect(grid.getByRole("columnheader", { name: "On hand" })).toBeVisible();
-    await expect(grid.getByRole("columnheader", { name: "Available" })).toBeVisible();
+    await expect(grid.getByRole("columnheader", { name: "In stock" })).toBeVisible();
+    await expect(grid.getByRole("columnheader", { name: "Ready to sell" })).toBeVisible();
     await shoot(page, "demofix-product-editor", `/products/${fx.productId}`);
   });
 });

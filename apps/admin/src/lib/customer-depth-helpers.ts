@@ -1,7 +1,7 @@
 // Pure helpers for the customer timeline, store credit and merge screens. No React, no fetch, no clock: callers pass `now` and a time zone.
 
 import { fractionDigitsForCurrency } from "./format.ts";
-import { safeTimeZone } from "./relative.ts";
+import { safeTimeZone, clockTime } from "./relative.ts";
 
 // ---- money --------------------------------------------------------------------------------------------------------------------------------
 
@@ -71,7 +71,8 @@ export function parseMoneyInput(raw: string, currency: string): AmountResult {
   if (text === "") return { ok: false, message: "Enter an amount." };
   if (!/^\d+(\.\d+)?$/.test(text)) return { ok: false, message: "Enter an amount such as 12.50." };
   const [whole = "0", fraction = ""] = text.split(".");
-  if (/[1-9]/.test(fraction.slice(storedDigits))) {
+  const inputDigits = currency.trim().toUpperCase() === "CLF" ? 4 : digits;
+  if (fraction.length > inputDigits || /[1-9]/.test(fraction.slice(storedDigits))) {
     return { ok: false, message: storedDigits === 0 ? "Enter a whole amount." : `Use at most ${storedDigits} decimal places.` };
   }
   if (Number(whole) === 0 && Number(fraction || "0") === 0) return { ok: false, message: "Enter an amount greater than 0." };
@@ -121,7 +122,7 @@ function keyToDays(key: string): number | null {
   return Math.round(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86_400_000);
 }
 
-/** "Today", "Yesterday", "Dec 3", or "Dec 3, 2025" for another year. */
+/** "Today", "Yesterday", "3 Dec", or "3 Dec 2025" for another year. */
 export function dayLabel(key: string, todayKey: string): string {
   const d = keyToDays(key);
   const t = keyToDays(todayKey);
@@ -129,8 +130,8 @@ export function dayLabel(key: string, todayKey: string): string {
   if (d === t) return "Today";
   if (d === t - 1) return "Yesterday";
   const [year = "", month = "1", day = "1"] = key.split("-");
-  const base = `${MONTHS[Number(month) - 1] ?? ""} ${Number(day)}`;
-  return year === todayKey.slice(0, 4) ? base : `${base}, ${year}`;
+  const base = `${Number(day)} ${MONTHS[Number(month) - 1] ?? ""}`;
+  return year === todayKey.slice(0, 4) ? base : `${base} ${year}`;
 }
 
 export type DayGroup<T> = { key: string; label: string; items: T[] };
@@ -148,23 +149,9 @@ export function groupByDay<T extends { at: string }>(items: readonly T[], now: D
   return groups;
 }
 
-/** "2:24 pm" in the given time zone (the browser's when none is given). */
-export function formatClockTime(iso: string, timeZone?: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const tz = timeZone ? safeTimeZone(timeZone) : undefined;
-  return new Intl.DateTimeFormat("en-US", {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-    ...(tz ? { timeZone: tz } : {}),
-  })
-    .format(d)
-    .replace(/\s/g, " ")
-    .toLowerCase();
-}
+export const formatClockTime = clockTime;
 
-/** "Dec 3" or "Dec 3, 2025"; "Today" and "Yesterday" as the timeline does. */
+/** "3 Dec" or "3 Dec 2025"; "Today" and "Yesterday" as the timeline does. */
 export function formatDayLabel(iso: string, now: Date, timeZone?: string): string {
   const key = dayKey(iso, timeZone);
   return key ? dayLabel(key, dayKey(now.toISOString(), timeZone)) : "—";

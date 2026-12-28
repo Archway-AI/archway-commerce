@@ -74,3 +74,9 @@ describe("collection save lifecycle and partial-failure state (Item 09)", () => 
     expect(collectionSaveScopeNote({ savedSmart: true, partialFailure: false })).toBeUndefined();
   });
 });
+
+it("rejects rolled dates and parses the publish field in UTC", async () => {
+  const { fromPublishDateInput } = await import("../../src/lib/collection-save.ts");
+  expect(fromPublishDateInput("2027-02-30 14:00")).toBeNull();
+  expect(fromPublishDateInput("2027-02-28 14:00")).toBe("2027-02-28T14:00:00.000Z");
+});

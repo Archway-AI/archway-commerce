@@ -1,3 +1,4 @@
+import { moneyProblem, PRICE_REQUIRED } from "./format.ts";
 // The Create order form's request, apart from the form so it can be tested: Shopify's DraftOrderInput (lineItems, purchasingEntity, email, note,
 // shippingLine, shippingAddress, billingAddress as MailingAddress) from what the merchant typed. Returns a message instead of a request when it is wrong.
 
@@ -20,7 +21,7 @@ function mailing(a: AddressForm, which: string): { ok: true; address: Record<str
   return { ok: true, address: Object.fromEntries(entries) };
 }
 
-export function buildDraftInput(form: DraftForm): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+export function buildDraftInput(form: DraftForm, currency = "USD"): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
   const lineItems: Record<string, unknown>[] = [];
   for (const l of form.lines) {
     const quantity = Number(l.quantity);
@@ -29,10 +30,14 @@ export function buildDraftInput(form: DraftForm): { ok: true; body: Record<strin
       if (!l.variantId) return { ok: false, error: "Pick a product for each line, or add a custom item." };
       lineItems.push({ variantId: l.variantId, quantity });
     } else {
+      const problem = moneyProblem(l.price, currency);
+      if (problem && /^\d*(?:\.\d*)?$/.test(l.price.trim())) return { ok: false, error: `Custom item ${lineItems.length + 1}. ${l.price.trim() ? problem : PRICE_REQUIRED}` };
       if (!l.title.trim() || !decimal(l.price)) return { ok: false, error: "A custom item needs a title and a price such as 12.50." };
       lineItems.push({ title: l.title.trim(), quantity, originalUnitPrice: l.price.trim(), requiresShipping: true });
     }
   }
+  const problem = moneyProblem(form.shippingPrice, currency, !form.shippingTitle.trim());
+  if (problem) return { ok: false, error: "Shipping price. " + problem };
   if ((form.shippingPrice.trim() !== "" || form.shippingTitle.trim() !== "") && (!decimal(form.shippingPrice) || !form.shippingTitle.trim())) return { ok: false, error: "Shipping needs a name and a price such as 4.00." };
   const shipping = mailing(form.shippingAddress, "shipping");
   if (!shipping.ok) return shipping;

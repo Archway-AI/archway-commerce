@@ -6,6 +6,7 @@ import { ChannelsManager } from "../../src/app/(admin)/settings/sales-channels/c
 import { buildChannelPayload, handleOf, publishedSummary, publishingChanges, type ProductChannel, type SalesChannel } from "../../src/lib/channels.ts";
 import { proxyPathProblem } from "../../src/lib/proxy-prefixes.ts";
 
+vi.mock("../../src/components/editor-panel.tsx", () => ({ EditorPanel: ({ children }: { children: unknown }) => children }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 const channel = (handle: string, name: string, extra: Partial<SalesChannel> = {}): SalesChannel => ({
@@ -24,8 +25,10 @@ describe("Sales channels", () => {
 
   it("lists every channel with its switches, count and feed copy button", () => {
     const out = html(createElement(ChannelsManager, { initialChannels: wide, storefrontDomain: "shop.example.com", canEdit: true }));
-    expect(out).toContain("Online Store");
-    expect(out).toContain("Storefront at shop.example.com");
+    expect(out).toContain(">Online store<");
+    expect(out.match(/>More</g) ?? []).toHaveLength(1);
+    expect(out).toContain('href="/settings/domains"');
+    expect(out).toContain("shop.example.com");
     expect(out).toContain("Google &amp; YouTube");
     expect(out).toContain("TikTok");
     expect(out).toContain("Inactive");
@@ -37,7 +40,7 @@ describe("Sales channels", () => {
   it("a read-only viewer sees no add button and no feed switches enabled", () => {
     const out = html(createElement(ChannelsManager, { initialChannels: wide, storefrontDomain: null, canEdit: false }));
     expect(out).not.toContain("Add custom channel");
-    expect(out).toContain("Storefront domain: Not set");
+    expect(out).toContain("Storefront domain not set");
   });
 
   it("builds the custom channel payload and its handle", () => {
@@ -47,12 +50,12 @@ describe("Sales channels", () => {
   });
 
   it("the Publishing card shows a checkbox per channel and a summary", () => {
-    const out = html(createElement(PublishingCard, { productId: "p1", channels: matrix, canEdit: true }));
+    const out = html(createElement(PublishingCard, { saved: matrix, desired: {}, onChange: () => {}, canEdit: true }));
     expect(out).toContain("Publishing");
     expect(out).toContain("Published on 2 of 3 channels");
     expect(out).toContain("TikTok");
     expect(out).toContain("(channel inactive)");
-    expect(out).toContain("Save publishing");
+    expect(out).not.toContain("Save publishing");
   });
 
   it("sends only the channels that changed", () => {

@@ -54,3 +54,20 @@ test("print invoice fetches one authenticated order as script-free, private HTML
   expect(res.headers.get("referrer-policy")).toBe("no-referrer");
   expect(res.headers.get("x-content-type-options")).toBe("nosniff");
 });
+
+test("only single order slip failures return to that order and access refusals stay visible", async () => {
+  let status = 503;
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "Unavailable" }, { status })));
+  const print = (query: string) => GET(new Request(`https://admin.example.test/api/packing-slips?orders=${query}`));
+  const result = await print("1001&fromOrder=1");
+  expect(result.status).toBe(303);
+  expect(result.headers.get("location")).toBe("/orders/1001?packingSlips=failed");
+  expect(result.headers.get("cache-control")).toBe("no-store");
+  for (const query of ["1001", "1001,1002&fromOrder=1", "1001&document=invoice&fromOrder=1"]) {
+    expect((await print(query)).status).toBe(503);
+  }
+  status = 403;
+  const refused = await print("1001&fromOrder=1");
+  expect(refused.status).toBe(403);
+  expect(refused.headers.has("location")).toBe(false);
+});

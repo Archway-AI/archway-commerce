@@ -23,10 +23,10 @@ test.describe("ADMINPARITY4 Item 19: Admin shell navigation, search and drawer",
     await signIn(page, fx.keys.owner);
 
     // 1. One search button. Escape closes its dialog and returns focus to it.
-    const search = page.getByRole("button", { name: "Search store", exact: true });
+    const search = page.getByRole("button", { name: "Search Commerce", exact: true });
     await expect(search).toHaveCount(1);
     await search.click();
-    const searchDialog = page.getByRole("dialog", { name: "Search store" });
+    const searchDialog = page.getByRole("dialog", { name: "Search Commerce" });
     await expect(searchDialog).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(searchDialog).toBeHidden();
@@ -40,25 +40,32 @@ test.describe("ADMINPARITY4 Item 19: Admin shell navigation, search and drawer",
     await expect(page.getByRole("menuitem", { name: "Organization & stores" })).toBeHidden();
     await expect(account).toBeFocused();
 
-    // 3. An entry's pages are listed below it while it is open.
+    // 3. An open entry lists its pages below the title.
     const menu = menuColumn(page);
     await expect(menu.getByRole("link", { name: "Collections", exact: true })).toHaveCount(0);
     await menu.getByRole("link", { name: "Products", exact: true }).click();
-    await menu.getByRole("link", { name: "Collections", exact: true }).click();
+    const products = page.getByRole("navigation", { name: "Products pages" });
+    await products.getByRole("link", { name: "Collections", exact: true }).click();
     await expect(page).toHaveURL(/\/collections$/);
-    await expect(menu.locator('a[aria-current="page"]')).toHaveText("Collections");
+    await expect(products.locator('a[aria-current="page"]')).toHaveText("Collections");
     await shots(page, "item19-shell-desktop");
 
-    // 4. Narrow viewport (640x900): the title opens the menu, and a choice closes it.
+    // 4. Narrow viewport (640x900): Open menu shows the navigation, and a choice closes it.
     await page.setViewportSize({ width: 640, height: 900 });
-    await page.getByRole("button", { name: "Collections menu", exact: true }).click();
-    const phoneMenu = page.getByRole("menu", { name: "Collections menu" });
+    await page.getByRole("button", { name: "Open menu", exact: true }).click();
+    const phoneMenu = menuColumn(page);
     await expect(phoneMenu).toBeVisible();
     await page.screenshot({ path: path.join(SHOTS_DIR, "item19-shell-narrow-menu-640.png") });
-    await phoneMenu.getByRole("menuitem", { name: "Gift cards", exact: true }).click();
-    await expect(page).toHaveURL(/\/gift-cards$/);
+    await phoneMenu.getByRole("link", { name: "Products", exact: true }).click();
+    await expect(page).toHaveURL(/\/products$/);
     await expect(phoneMenu).toBeHidden();
-    await expect(page.getByRole("heading", { name: "Gift cards", level: 1 })).toBeVisible();
+    await products.getByRole("link", { name: "Gift cards", exact: true }).click();
+    await expect(page).toHaveURL(/\/gift-cards$/);
+    await expect(page.getByRole("heading", { name: "Products", level: 1 })).toBeVisible();
+    await expect(products.getByRole("link", { name: "Gift cards" })).toHaveAttribute("aria-current", "page");
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/products$/);
 
     await page.goBack();
     await expect(page).toHaveURL(/\/collections$/);

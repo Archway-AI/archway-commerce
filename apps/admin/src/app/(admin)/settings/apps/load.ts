@@ -1,3 +1,7 @@
+import { readServiceConnections } from "../../../../lib/service-connections.ts";
+import { loadBulkOperations } from "../bulk-operations/load.ts";
+import type { SalesChannel } from "../../../../lib/channels.ts";
+import { serviceStatus } from "../../../../lib/service-status.ts";
 import { notFound } from "next/navigation";
 import { plainError } from "../../../../lib/apps.ts";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
@@ -27,4 +31,17 @@ export async function loadApp(session: SessionData, urlId: string): Promise<{ ap
     throw new Error(plainError(appRes.status, appRes.error));
   }
   return { app: appRes.data.app, scopes: scopesRes.ok ? scopesRes.data.scopes : [] };
+}
+
+export async function loadServices(session: SessionData) {
+  const [connections, channels, bulk] = await Promise.all([
+    readServiceConnections(session),
+    engineOrgFetch<{ channels: SalesChannel[] }>(session, "/channels"),
+    loadBulkOperations(session),
+  ]);
+  return serviceStatus({
+    ...connections,
+    channels: channels.ok ? channels.data.channels : undefined,
+    runs: bulk.error ? undefined : bulk.operations,
+  });
 }

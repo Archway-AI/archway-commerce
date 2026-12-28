@@ -20,7 +20,7 @@ async function chooseEvent(dialog: Locator, topic: string) {
   await input.click();
   await input.fill(topic);
   await input.press("Enter");
-  await expect(input).toHaveValue(topic);
+  await expect(input).toHaveValue(({ "orders/paid": "Order paid", "customers/create": "Customer created", "pages/create": "Pages create" } as Record<string, string>)[topic] ?? topic);
 }
 
 type Received = { headers: IncomingHttpHeaders; body: string };
@@ -46,7 +46,7 @@ test.afterAll(async () => {
 async function signIn(page: Page, key: string) {
   await page.context().clearCookies();
   await page.goto("/sign-in");
-  await page.getByLabel("Staff key").fill(key);
+  await page.getByLabel("Staff sign-in key").fill(key);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
@@ -99,8 +99,8 @@ test.describe("Settings > Notifications > Webhooks", () => {
 
     // The page: header, create button, signing line, empty list.
     await page.goto(LIST);
-    await expect(page.getByRole("heading", { name: "Webhooks", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Create webhook" }).first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Notifications", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add destination" }).first()).toBeVisible();
     await expect(page.getByText("No webhooks yet")).toBeVisible();
     await expect(page.getByText("XML is not supported")).toBeVisible();
     await expect(page.getByText("2026-10").first()).toBeVisible();
@@ -108,7 +108,8 @@ test.describe("Settings > Notifications > Webhooks", () => {
 
     // The signing secret stays hidden until Reveal, then reads as the shop's secret.
     const secretValue = page.getByTestId("signing-secret-value");
-    await expect(page.getByText("Your webhooks will be signed with")).toBeVisible();
+    await page.getByRole("button", { name: "For developers" }).click();
+    await expect(page.getByText("Webhook signing secret")).toBeVisible();
     await expect(secretValue).not.toContainText(/whsec_[A-Za-z0-9_-]{10}/);
     await page.getByRole("button", { name: "Reveal" }).click();
     await expect(secretValue).toContainText(/^whsec_[A-Za-z0-9_-]{20,}$/);
@@ -116,59 +117,60 @@ test.describe("Settings > Notifications > Webhooks", () => {
     await expect(page.getByRole("button", { name: "Copy to clipboard" })).toBeVisible();
     await page.getByRole("button", { name: "Hide" }).click();
     await expect(secretValue).not.toContainText(secret);
+    await page.getByRole("button", { name: "Done" }).click();
 
     // Create webhook: the form checks what a person can fix, then the engine's answer shows as a notice.
-    await page.getByRole("button", { name: "Create webhook" }).first().click();
-    const dialog = page.getByRole("dialog", { name: "Create webhook" });
+    await page.getByRole("button", { name: "Add destination" }).first().click();
+    const dialog = page.getByRole("dialog", { name: "New event destination" });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel("Format")).toHaveValue("JSON");
+    await expect(dialog.getByLabel("Format")).toHaveText("JSON");
     await expect(dialog.getByText("XML is not supported")).toBeVisible();
+    await dialog.getByRole("button", { name: "More", exact: true }).click();
     await expect(dialog.getByLabel("Webhook API version")).toBeDisabled();
-    await expect(dialog.getByLabel("Webhook API version")).toHaveValue("2026-10");
+    await expect(dialog.getByLabel("Webhook API version")).toHaveText("2026-10");
     // Blank required fields keep Create disabled; an event alone does not enable it, the URL does.
-    const submit = dialog.getByRole("button", { name: "Create webhook" });
+    const submit = dialog.getByRole("button", { name: "Save" });
     await expect(submit).toBeDisabled();
 
     await chooseEvent(dialog, "pages/create");
-    await expect(dialog.getByText("A page was created.")).toBeVisible();
+    await expect(dialog.getByRole("combobox", { name: "Event" })).toHaveValue("Pages create");
     await expect(submit).toBeDisabled();
-    await dialog.getByLabel("URL").fill("not a url");
-    await expect(submit).toBeEnabled();
-    await dialog.getByRole("button", { name: "Create webhook" }).click();
-    await expect(dialog.getByText("Enter a URL that starts with https://")).toBeVisible();
+    await dialog.getByLabel("Destination address").fill("not a url");
+    await expect(submit).toBeDisabled();
+    await expect(dialog.getByText("Enter a public HTTPS address.")).toBeVisible();
 
-    await dialog.getByLabel("URL").fill(RECEIVER_URL);
-    await dialog.getByRole("button", { name: "More options" }).click();
+    await dialog.getByLabel("Destination address").fill(RECEIVER_URL);
+
     await dialog.getByLabel("Name (optional)").fill("Orders sync");
     await shoot(page, "webhooks-create", 1440, 900, false);
-    await shoot(page, "webhooks-create", 390, 844, false, () => dialog.getByRole("button", { name: "Create webhook" }).scrollIntoViewIfNeeded());
+    await shoot(page, "webhooks-create", 390, 844, false, () => dialog.getByRole("button", { name: "Save" }).scrollIntoViewIfNeeded());
     await page.setViewportSize({ width: 1440, height: 900 });
-    await dialog.getByRole("button", { name: "Create webhook" }).click();
+    await dialog.getByRole("button", { name: "Save" }).click();
     await expect(page.getByText("Webhook created.")).toBeVisible();
     await expect(dialog).toBeHidden();
 
     // A second webhook, so the list reads as a list.
-    await page.getByRole("button", { name: "Create webhook" }).first().click();
+    await page.getByRole("button", { name: "Add destination" }).first().click();
     await chooseEvent(page.getByRole("dialog"), "orders/paid");
-    await page.getByRole("dialog").getByLabel("URL").fill("http://127.0.0.1:4789/hooks/orders-paid");
-    await page.getByRole("dialog").getByRole("button", { name: "Create webhook" }).click();
+    await page.getByRole("dialog").getByLabel("Destination address").fill("http://127.0.0.1:4789/hooks/orders-paid");
+    await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("dialog")).toBeHidden();
 
-    const row = page.getByRole("row").filter({ hasText: "pages/create" });
+    const row = page.getByRole("row").filter({ hasText: "Pages create" });
     await expect(row).toBeVisible();
     await expect(row).toContainText("Orders sync");
     await expect(row).toContainText("JSON");
     await expect(row).toContainText(RECEIVER_URL);
     // The API version is in the section's description, not a column of the list.
     await expect(page.getByText(/webhook API version 2026-10/)).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Webhooks (2)" })).toBeVisible();
+    await expect(page.getByRole("row").filter({ hasText: "JSON" })).toHaveCount(2);
     await expectNoInternals(page);
 
     // The same event to the same URL twice is refused in plain words.
-    await page.getByRole("button", { name: "Create webhook" }).first().click();
+    await page.getByRole("button", { name: "Add destination" }).first().click();
     await chooseEvent(page.getByRole("dialog"), "pages/create");
-    await page.getByRole("dialog").getByLabel("URL").fill(RECEIVER_URL);
-    await page.getByRole("dialog").getByRole("button", { name: "Create webhook" }).click();
+    await page.getByRole("dialog").getByLabel("Destination address").fill(RECEIVER_URL);
+    await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("dialog").getByRole("alert")).toContainText("This store already sends that event to that URL.");
     await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
 
@@ -178,8 +180,10 @@ test.describe("Settings > Notifications > Webhooks", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
 
     // Check the test notification signature against the shop's signing secret.
+    await page.getByRole("button", { name: "For developers" }).click();
     await page.getByRole("button", { name: "Reveal" }).click();
     await expect(secretValue).toContainText(secret);
+    await page.getByRole("button", { name: "Done" }).click();
     received.length = 0;
     await row.getByRole("button", { name: "More actions for pages/create webhook" }).click();
     await page.getByRole("menuitem", { name: "Send test notification" }).click();
@@ -206,7 +210,7 @@ test.describe("Settings > Notifications > Webhooks", () => {
     expect(received.map((r) => r.headers["x-shopify-topic"])).toEqual(["pages/create", "pages/create"]);
 
     // The detail view and its delivery log.
-    await row.getByRole("link", { name: "pages/create" }).click();
+    await row.getByRole("link", { name: "Pages create" }).click();
     await expect(page.getByRole("heading", { name: "pages/create" })).toBeVisible();
     await expect(page).toHaveURL(/\/settings\/notifications\/webhooks\?subscription=\d+$/);
     const log = page.getByRole("table", { name: "Delivery log" });
@@ -222,9 +226,15 @@ test.describe("Settings > Notifications > Webhooks", () => {
     await shoot(page, "webhooks-delivery-log", 390, 844);
     await page.setViewportSize({ width: 1440, height: 900 });
 
+    await retrying.getByRole("button", { name: /^View delivery/ }).first().click();
+    const panel = page.getByRole("dialog", { name: "Delivery log" });
+    await expect(panel.getByRole("button", { name: "Try again" })).toBeVisible();
+    await panel.press("Escape");
+    await expect(panel).toBeHidden();
+
     // Retry: queued at once, sent on the next run, then delivered.
     received.length = 0;
-    await retrying.getByRole("button", { name: /^Retry pages\/create/ }).click();
+    await retrying.getByRole("button", { name: /^Try again · pages\/create/ }).click();
     await expect(page.getByText("The delivery is queued. We will send it again shortly.")).toBeVisible();
     await expect(log.getByRole("row").filter({ hasText: "Queued" })).toBeVisible();
     expect((await runDelivery()).delivered).toBe(1);
@@ -240,7 +250,7 @@ test.describe("Settings > Notifications > Webhooks", () => {
     // Edit: URL, fields, filter and name. A filter the engine refuses comes back in plain words.
     await page.getByRole("button", { name: "Edit", exact: true }).click();
     const edit = page.getByRole("dialog", { name: "Edit webhook" });
-    await expect(edit.getByLabel("Event")).toHaveValue("pages/create");
+    await expect(edit.getByLabel("Event")).toHaveValue("Pages create");
     await expect(edit.getByLabel("Event")).toHaveAttribute("readonly", "");
     await expect(edit.getByLabel("Name (optional)")).toHaveValue("Orders sync");
     await edit.getByLabel("Filter (optional)").fill("(title:Returns");
@@ -263,8 +273,8 @@ test.describe("Settings > Notifications > Webhooks", () => {
     await page.getByRole("button", { name: "Delete", exact: true }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: "Delete webhook" }).click();
     await expect(page).toHaveURL(/\/settings\/notifications\/webhooks$/);
-    await expect(page.getByRole("row").filter({ hasText: "pages/create" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Webhooks (1)" })).toBeVisible();
+    await expect(page.getByRole("row").filter({ hasText: "Pages create" })).toHaveCount(0);
+    await expect(page.getByRole("row").filter({ hasText: "JSON" })).toHaveCount(1);
 
     // Delete from the list, the last one: the empty state comes back.
     await page.getByRole("button", { name: "More actions for orders/paid webhook" }).click();
@@ -287,30 +297,33 @@ test.describe("Settings > Notifications > Webhooks", () => {
     // Something for staff to read.
     await signIn(page, fixture.keys.owner);
     await page.goto(LIST);
-    await page.getByRole("button", { name: "Create webhook" }).first().click();
+    await page.getByRole("button", { name: "Add destination" }).first().click();
     await chooseEvent(page.getByRole("dialog"), "customers/create");
-    await page.getByRole("dialog").getByLabel("URL").fill(RECEIVER_URL);
-    await page.getByRole("dialog").getByRole("button", { name: "Create webhook" }).click();
+    await page.getByRole("dialog").getByLabel("Destination address").fill(RECEIVER_URL);
+    await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("dialog")).toBeHidden();
 
     await signIn(page, fixture.keys.staff);
     await page.goto(LIST);
-    await expect(page.getByRole("heading", { name: "Webhooks", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Notifications", exact: true })).toBeVisible();
     await expect(page.getByText("You can view the webhooks in this store.")).toBeVisible();
-    await expect(page.getByRole("row").filter({ hasText: "customers/create" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Create webhook" })).toHaveCount(0);
+    await expect(page.getByRole("row").filter({ hasText: "Customer created" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add destination" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Send test notification/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Edit/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Reveal" })).toHaveCount(0);
-    await expect(page.getByText("Only an owner can see it.")).toBeVisible();
+    await page.getByRole("button", { name: "For developers" }).click();
+    await expect(page.getByText("Only the owner can reveal this value.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Reveal" })).toBeDisabled();
+    await page.getByRole("button", { name: "Done" }).click();
     await expectNoInternals(page);
 
     await page.getByRole("link", { name: "View" }).click();
     await expect(page.getByRole("heading", { name: "customers/create" })).toBeVisible();
     await expect(page.getByText("You can view this webhook.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: /^Retry/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Try again/ })).toHaveCount(0);
     await expect(page.getByText("Nothing sent yet")).toBeVisible();
   });
 

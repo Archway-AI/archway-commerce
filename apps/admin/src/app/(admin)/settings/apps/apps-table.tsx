@@ -1,16 +1,10 @@
 "use client";
 
-// The one table of Settings > Apps: the app (name, who made it, when it was installed) and a "..." menu per row.
-// Uninstall is the only change made here, and it asks first. Its answer shows above the list (apps-notice.tsx), not in this table, which leaves
-// the page when the view empties. Everything else about an app is on its own page.
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import type { AppWriteResponse } from "../../../../lib/engine-types.ts";
+import { useState, type ReactNode } from "react";
+import { ChevronRight, Search } from "lucide-react";
 import { StatusBadge } from "../../../../components/ui.tsx";
-import { useAppsNotice } from "./apps-notice.tsx";
-import { appRequest, ConfirmDialog } from "./apps-ui.tsx";
-import { RowMenu, type RowMenuItem } from "./row-menu.tsx";
+import { AppsViewTabs, type AppsView } from "./apps-header.tsx";
 
 export type AppTableRow = {
   id: string;
@@ -26,77 +20,63 @@ export type AppTableRow = {
   ownedSummary?: string | null;
   /** "Installed Dec 3" or "Not installed. Added Dec 3". */
   detail: string;
+  installed: boolean;
   accessChanged: boolean;
-  canUninstall: boolean;
+  typeLabel: string;
 };
 
-export function AppsTable({ rows }: { rows: readonly AppTableRow[] }) {
-  const router = useRouter();
-  const [target, setTarget] = useState<AppTableRow | null>(null);
-  const [busy, setBusy] = useState(false);
-  const { setNotice } = useAppsNotice();
-
-  async function uninstall() {
-    if (!target) return;
-    setBusy(true);
-    const res = await appRequest<AppWriteResponse>(`/apps/${encodeURIComponent(target.id)}/uninstall`, { method: "POST", body: {} });
-    setBusy(false);
-    const title = target.title;
-    setTarget(null);
-    if (!res.ok) return setNotice(res.notice);
-    setNotice({ kind: "ok", message: `${title} was uninstalled.` });
-    router.refresh();
-  }
-
-  const menu = (row: AppTableRow): RowMenuItem[] => [
-    { label: "View details", href: row.href },
-    ...(row.canUninstall ? [{ label: "Uninstall", destructive: true, onSelect: () => { setNotice(null); setTarget(row); } }] : []),
-  ];
-
+export function AppsTable({ rows, active, empty }: {
+  rows: readonly AppTableRow[];
+  active: AppsView;
+  empty?: ReactNode;
+}) {
+  const [query, setQuery] = useState("");
+  const shown = rows.filter(row => `${row.title} ${row.byline} ${row.typeLabel}`.toLowerCase().includes(query.trim().toLowerCase()));
   return (
-    <>
+    <section aria-label="Apps" className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <AppsViewTabs active={active} />
+        <label className="flex w-full items-center gap-2 rounded-md border border-line bg-surface px-3 py-1.5 focus-within:ring-2 sm:w-60">
+          <Search className="size-4 text-muted" aria-hidden />
+          <input type="search" aria-label="Search apps" placeholder="Search apps" value={query}
+            onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 border-0! bg-transparent! p-0! text-[13px] shadow-none! outline-none" />
+        </label>
+      </div>
+      <div className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
+        {rows.length === 0 ? empty : !shown.length ? <p role="status" className="p-4 text-sm">No matching apps.</p> : (
       <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
         <table className="w-full text-left text-sm">
           <thead>
-            <tr className="border-b border-line text-xs text-muted">
-              <th scope="col" className="px-4 py-2 font-medium">App</th>
-              <th scope="col" className="w-12 px-2 py-2"><span className="sr-only">Actions</span></th>
+            <tr className="border-b border-line text-xs text-dim">
+              <th scope="col" className="px-4 py-2.5 font-normal">App</th>
+              <th scope="col" className="w-32 py-2.5 font-normal sm:w-48">Status</th>
+              <th scope="col" className="w-8 px-2 py-2"><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line">
-            {rows.map((row) => (
-              <tr key={row.id}>
+            {shown.map((row) => (
+              <tr key={row.id} className="relative hover:bg-hover">
                 <td className="min-w-0 px-4 py-3">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <Link href={row.href} className="break-words font-medium text-fg hover:underline">{row.title}</Link>
+                    <Link href={row.href} title={`${row.byline} · ${row.detail}`} className="font-medium text-fg [overflow-wrap:anywhere] after:absolute after:inset-0 hover:underline">{row.title}</Link>
                     {row.versionLabel && <StatusBadge label={row.versionLabel} tone="neutral" />}
-                    {row.accessChanged && <StatusBadge label="Access changed" tone="warning" />}
+
                   </div>
-                  <p className="break-words text-xs text-muted">{row.byline}</p>
+                  <p className="break-words text-[13px] text-muted">{row.typeLabel}</p>
                   {row.sourceLabel && (
                     <p className="mt-0.5 break-all font-mono text-[11px] text-muted">{row.sourceLabel}</p>
                   )}
-                  <p className="text-xs text-muted">
-                    {row.detail}
-                    {row.ownedSummary ? ` · ${row.ownedSummary}` : ""}
-                  </p>
+                  {row.ownedSummary && <p className="text-xs text-muted">{row.ownedSummary}</p>}
                 </td>
-                <td className="px-2 py-3 text-right align-top"><RowMenu label={`More actions for ${row.title}`} items={menu(row)} /></td>
+                <td><StatusBadge capitalize={false} label={row.accessChanged ? "Access changed" : row.installed ? "Installed" : "Not installed"} tone={row.accessChanged ? "warning" : row.installed ? "success" : "neutral"} /></td>
+                <td className="pr-4"><ChevronRight className="size-4 text-muted" aria-hidden /></td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-      <ConfirmDialog
-        open={target !== null}
-        onOpenChange={(open) => { if (!open) setTarget(null); }}
-        title={`Uninstall ${target?.title ?? "app"}?`}
-        description="The app loses its access to this store. Its access tokens stop working and its webhooks are removed. You can install it again later."
-        confirmLabel="Uninstall"
-        destructive
-        busy={busy}
-        onConfirm={uninstall}
-      />
-    </>
+        )}
+      </div>
+    </section>
   );
 }

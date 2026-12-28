@@ -95,7 +95,7 @@ export function summarizeDiscountCampaigns(
       id: d.id,
       label: d.title || d.code || "Discount",
       code: d.code,
-      method: d.method === "automatic" ? "Automatic" : "Discount code",
+      method: d.method === "automatic" ? "Automatic" : "Code",
       status,
       orders: rep?.orders ?? 0,
       netSalesMinor: rep?.net_sales ?? 0,

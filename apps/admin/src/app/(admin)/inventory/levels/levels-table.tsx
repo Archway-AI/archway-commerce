@@ -1,21 +1,25 @@
 "use client";
 
-import { ChevronDown, Pencil } from "lucide-react";
+import { MetricStrip } from "@archwayai/ui/ui";
+
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
+import { ChevronDown } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
-import { ContextualSaveBar } from "../../../../components/inv-ui/contextual-save-bar.tsx";
+import { SaveBar } from "../../../../components/save-bar.tsx";
 import { type LevelTarget, MoveQuantityDialog, ThresholdDialog } from "../../../../components/inv-ui/inventory-dialogs.tsx";
 import { NoticeBanner } from "../../../../components/inv-ui/notices.tsx";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
-import { btn, input } from "../../../../components/inv-ui/styles.ts";
+import { btn, input, card } from "../../../../components/inv-ui/styles.ts";
 import { useInvWrite } from "../../../../components/inv-ui/use-invwrite.ts";
 import { hasRealVariant } from "../../../../lib/inv/format.ts";
 import { ADJUST_REASON_OPTIONS, unavailableParts } from "../../../../lib/inv/labels.ts";
 import type { Counts, InventoryItem, ItemLevel } from "../../../../lib/inv/types.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SimpleSelect } from "../../../../components/ui/select.tsx";
 import { Popover, PopoverContent, PopoverTrigger } from "../../../../components/ui/popover.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
 
+type Adjustment = { inventoryItemId: string; locationId: string; quantityAfterChange: number };
 type Row = { item: InventoryItem; counts: Counts; level: ItemLevel | null };
 
 function QuantityAdjustPopover({
@@ -56,7 +60,7 @@ function QuantityAdjustPopover({
         <button
           type="button"
           aria-label={label}
-          className="inline-flex size-6 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg cursor-pointer"
+          className="inline-flex pointer-fine:-mr-4 pointer-fine:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 size-6 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg cursor-pointer"
         >
           <ChevronDown className="size-3.5" aria-hidden />
         </button>
@@ -96,11 +100,7 @@ function QuantityAdjustPopover({
         </p>
         <label className="block space-y-1 text-muted">
           <span>Reason</span>
-          <NativeSelect value={reason} onChange={(e) => setReason(e.target.value)} className={`${input} w-full text-xs`}>
-            {ADJUST_REASON_OPTIONS.map((r) => (
-              <option key={r.value} value={r.value}>{r.label}</option>
-            ))}
-          </NativeSelect>
+          <SimpleSelect ariaLabel="Reason" value={reason} onValueChange={setReason} options={ADJUST_REASON_OPTIONS} />
         </label>
         <div className="flex justify-end gap-1.5 pt-1">
           <Button type="button" size="sm" variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
@@ -125,8 +125,19 @@ function QuantityAdjustPopover({
  * Choose a location to edit availability, move units between states or set a low stock alert.
  * The save bar applies one reason to all availability edits. All locations shows read-only totals.
  */
-export function LevelsTable({ items, locationId, locationName, emptyText }: { items: InventoryItem[]; locationId: string | null; locationName: string | null; emptyText: string }) {
-  const rows: Row[] = items.map((item) => ({ item, counts: locationId ? (item.levels[0] ?? item.totals) : item.totals, level: locationId ? (item.levels[0] ?? null) : null }));
+export function LevelsTable({ items, locationId, locationName, emptyText, summary, children }: { children?: React.ReactNode; summary?: boolean; items: InventoryItem[]; locationId: string | null; locationName: string | null; emptyText: string }) {
+  const singleProduct = new Set(items.map(item => item.productId)).size === 1;
+  // A refresh can return the old level. Retire its receipt once a newer version arrives.
+  const [confirmed, setConfirmed] = useState<Record<string, Adjustment & { version: number }>>({});
+  const rows: Row[] = items.map(item => {
+    const level = locationId ? item.levels[0] : null;
+    if (!level) return { item, counts: item.totals, level: null };
+    const receipt = confirmed[item.inventoryItemId];
+    const available = receipt?.locationId === level.locationId && receipt.version === level.version
+      ? receipt.quantityAfterChange : level.available;
+    const counts = { ...level, available, onHand: level.onHand + available - level.available };
+    return { item, counts, level: counts };
+  });
   const editable = locationId !== null;
   const { run, busy, notice, setNotice } = useInvWrite();
   const [edits, setEdits] = useState<Record<string, string>>({});
@@ -136,6 +147,7 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
 
+  const invalid = Object.values(edits).some(value => !value.trim() || !Number.isInteger(Number(value)) || Number(value) < 0);
   const changed = rows.flatMap(({ item, counts, level }) => {
     const raw = edits[item.inventoryItemId];
     if (raw === undefined || !level) return [];
@@ -150,17 +162,30 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
     title: item.productTitle,
     variant: hasRealVariant(item.variantTitle) ? item.variantTitle : null,
     available: level.available,
+    onHand: level.onHand,
     unavailable: level.unavailable,
     lowStockThreshold: level.lowStockThreshold,
   });
 
   async function save() {
-    const res = await run(
+    const res = await run<{ inventoryAdjustmentGroup: { changes: Adjustment[] } | null }>(
       "/inventory/adjustments",
       { method: "POST", body: { reason, name: "available", changes: changed.map((c) => ({ delta: c.delta, inventoryItemId: c.item.inventoryItemId, locationId: c.locationId })) } },
       changed.length === 1 ? "Quantity updated." : `${changed.length} quantities updated.`,
     );
-    if (res.kind === "ok") setEdits({});
+    if (res.kind === "ok") {
+      const changes = res.data.inventoryAdjustmentGroup?.changes ?? [];
+      const versions = new Map(rows.map(({ item, level }) => [item.inventoryItemId, level?.version]));
+      setConfirmed(prev => {
+        const next = { ...prev };
+        for (const change of changes) {
+          const version = versions.get(change.inventoryItemId);
+          if (version !== undefined) next[change.inventoryItemId] = { ...change, version };
+        }
+        return next;
+      });
+      setEdits({});
+    }
   }
 
   if (rows.length === 0) return <p className="px-4 py-10 text-center text-sm text-muted">{emptyText}</p>;
@@ -175,28 +200,13 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
 
   return (
     <div>
+      <SaveBar saveLabel="Adjust stock" dirty={changed.length > 0 || invalid} disabled={invalid} action="cm.inventory.adjust" saving={busy}
+        onDiscard={() => { setEdits({}); setNotice(null); }} onSave={save} />
+      {invalid && <p role="alert" className="p-3 text-danger">Enter whole quantities of zero or more.</p>}
       {changed.length > 0 && (
-        <div className="p-3">
-          <ContextualSaveBar
-            message={`${changed.length} unsaved ${changed.length === 1 ? "change" : "changes"}`}
-            busy={busy}
-            onDiscard={() => {
-              setEdits({});
-              setNotice(null);
-            }}
-            onSave={save}
-          >
-            <label className="flex items-center gap-2 text-sm">
-              <span>Reason</span>
-              <NativeSelect aria-label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} className="rounded-[var(--radius-sm)] border border-bg/40 bg-fg px-2 py-1 text-sm text-bg [--select-chevron:var(--select-chevron-inverted)]">
-                {ADJUST_REASON_OPTIONS.map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-              </NativeSelect>
-            </label>
-          </ContextualSaveBar>
+        <div className="flex flex-wrap items-center gap-3 p-3 text-sm">
+          <span>{changed.length} {changed.length === 1 ? "change" : "changes"} at {locationName}</span>
+          <SimpleSelect ariaLabel="Reason" className="w-auto" value={reason} onValueChange={setReason} options={ADJUST_REASON_OPTIONS} />
         </div>
       )}
       {notice && (
@@ -204,19 +214,24 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
           <NoticeBanner notice={notice} />
         </div>
       )}
+      {rows.length > 0 && (summary || singleProduct) && <div className="mb-4"><MetricStrip label="Stock on this page" items={[
+        { label: "Ready to sell", value: rows.reduce((sum, row) => sum + row.counts.available, 0), caption: locationName ? `${singleProduct ? items[0]?.productTitle : "Items on this page"} at ${locationName}` : "On this page" },
+        { label: "In stock", value: rows.reduce((sum, row) => sum + row.counts.onHand, 0) },
+        { label: "On the way", value: rows.reduce((sum, row) => sum + row.counts.incoming, 0) },
+      ]} /></div>}
+      <section className={card}>
       {!editable && <p className="border-b border-line px-4 py-2 text-xs text-muted">Showing totals for all locations. Choose a location to change quantities.</p>}
       <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-        <table aria-label="Inventory" className="w-full border-collapse text-left text-sm">
+        <table aria-label="Inventory" className="w-full whitespace-nowrap [&_tbody_tr]:h-14 border-collapse text-left text-sm">
           <thead>
             {selected.size > 0 ? (
               <tr className="border-b border-line bg-surface-strong">
                 <th className="w-9 px-2 sm:px-3 py-1.5">
-                  <input
-                    type="checkbox"
+                  <SharedCheckbox
                     aria-label="Select all inventory items on page"
-                    checked={allSelected}
-                    ref={(el) => { if (el) el.indeterminate = someSelected; }}
-                    onChange={() => {
+                    checked={someSelected ? "indeterminate" : allSelected}
+
+                    onCheckedChange={() => {
                       if (allSelected) {
                         setSelected(new Set());
                         setShowSelectedOnly(false);
@@ -226,7 +241,7 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                     }}
                   />
                 </th>
-                <th colSpan={editable ? 9 : 7} className="px-2 sm:px-3 py-1.5 font-normal">
+                <th colSpan={editable ? 9 : 8} className="px-2 sm:px-3 py-1.5 font-normal">
                   <div role="toolbar" aria-label="Inventory bulk actions" className="flex flex-wrap items-center gap-2">
                     <span className="text-[13px] font-medium" aria-live="polite">{selected.size} selected</span>
                     <Link
@@ -260,30 +275,26 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                 </th>
               </tr>
             ) : (
-              <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">
+              <tr className="border-b border-line text-xs text-muted [&_th]:font-normal">
                 <th scope="col" className="w-9 px-2 sm:px-3 py-2">
-                  <input
-                    type="checkbox"
+                  <SharedCheckbox
+                    className="pointer-fine:opacity-0 hover:opacity-100 focus-visible:opacity-100"
                     aria-label="Select all inventory items on page"
-                    checked={allSelected}
-                    ref={(el) => { if (el) el.indeterminate = someSelected; }}
-                    onChange={() => setSelected(allSelected ? new Set() : new Set(rows.map((r) => r.item.inventoryItemId)))}
+                    checked={someSelected ? "indeterminate" : allSelected}
+
+                    onCheckedChange={() => setSelected(allSelected ? new Set() : new Set(rows.map((r) => r.item.inventoryItemId)))}
                   />
                 </th>
                 <th scope="col" className="px-2 sm:px-3 py-2">Product</th>
                 <th scope="col" className="hidden px-2 sm:px-3 py-2 md:table-cell">SKU</th>
-                <th scope="col" className="px-2 sm:px-3 py-2 text-right">Unavailable</th>
-                <th scope="col" className="hidden px-2 sm:px-3 py-2 text-right sm:table-cell">Committed</th>
-                <th scope="col" className="px-2 sm:px-3 py-2 text-right">Available</th>
-                <th scope="col" className="px-2 sm:px-3 py-2 text-right">On hand</th>
-                <th scope="col" className="hidden px-2 sm:px-3 py-2 text-right sm:table-cell">Incoming</th>
+                <th scope="col" className="px-2 sm:px-3 py-2 text-right">Set aside</th>
+                <th scope="col" className="px-2 sm:px-3 py-2 text-right">For orders</th>
+                <th scope="col" className="px-2 sm:px-3 py-2 text-right">At checkout</th>
+                <th scope="col" className="px-2 sm:px-3 py-2 text-right">Ready to sell</th>
+                <th scope="col" className="px-2 sm:px-3 py-2 text-right">In stock</th>
+                <th scope="col" className="hidden px-2 sm:px-3 py-2 text-right sm:table-cell">On the way</th>
                 {editable && <th scope="col" className="px-2 sm:px-3 py-2 text-right">Low stock alert</th>}
-                {editable && (
-                  <th scope="col" className="px-2 sm:px-3 py-2">
-                    <span className="sr-only">Actions</span>
-                  </th>
-                )}
-              </tr>
+                </tr>
             )}
           </thead>
           <tbody className="divide-y divide-line">
@@ -297,15 +308,16 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                 ? Number(edits[item.inventoryItemId])
                 : counts.available;
               const currentOnHand = counts.onHand + (currentAvailable - counts.available);
+              const lowStock = (level ? [level] : item.levels).some(l =>
+                (!locationId || l.locationId === locationId) && l.lowStockThreshold != null && l.available <= l.lowStockThreshold);
               const minOnHand = counts.unavailable.total + counts.committed + counts.reserved;
               return (
-                <tr key={item.inventoryItemId} data-selected={checked} className={dirty ? "bg-warning/5" : checked ? "bg-surface-strong" : "hover:bg-hover/60"}>
+                <tr key={item.inventoryItemId} data-selected={checked} className={`group ${dirty ? "bg-warning/5" : checked ? "bg-surface-strong" : "hover:bg-hover/60"}`}>
                   <td className="px-2 sm:px-3 py-1.5">
-                    <input
-                      type="checkbox"
+                    <SharedCheckbox
                       aria-label={`Select ${full}`}
                       checked={checked}
-                      onChange={() => {
+                      onCheckedChange={() => {
                         const next = new Set(selected);
                         if (next.has(item.inventoryItemId)) next.delete(item.inventoryItemId);
                         else next.add(item.inventoryItemId);
@@ -319,12 +331,18 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                       <span className="hidden sm:inline-flex">
                         <ProductThumb url={item.imageUrl} />
                       </span>
-                      <div className="min-w-0">
+                      <div className="max-w-56 truncate" title={full}>
                         <Link href={`/inventory/items/${item.inventoryItemId}`} className="font-medium text-fg hover:underline">
                           {item.productTitle}
                         </Link>
-                        {variant && <span className="ml-2 rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-xs text-muted">{variant}</span>}
+                        {variant && <span className="block text-[13px] text-muted">{variant}</span>}
+                        <span className="block text-[13px] tabular-nums sm:hidden">
+                          {lowStock && <span className="text-warning" role="img" aria-label="Low stock">● </span>}
+                          {dirty ? "Saved ready to sell" : "Ready to sell"} · {counts.available}
+                        </span>
                       </div>
+                      {editable && level && <button type="button" onClick={() => setMoving(target(item, level))}
+                        aria-label={`Move quantity, ${full}`} className="ml-auto text-xs text-muted pointer-fine:opacity-0 group-hover:opacity-100 focus-visible:opacity-100">Move</button>}
                     </div>
                   </td>
                   <td className="hidden px-2 sm:px-3 py-1.5 text-muted md:table-cell">{item.sku ?? "No SKU"}</td>
@@ -333,15 +351,15 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                       <PopoverTrigger asChild>
                         <button
                           type="button"
-                          aria-label={`Unavailable breakdown, ${full}`}
+                          aria-label={`Set aside breakdown, ${full}`}
                           className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 hover:bg-hover cursor-pointer"
                         >
                           {counts.unavailable.total}
-                          <ChevronDown className="size-3 text-muted" aria-hidden />
+
                         </button>
                       </PopoverTrigger>
                       <PopoverContent align="end" className="w-56 space-y-2 p-3 text-left text-xs">
-                        <p className="font-semibold text-fg">Unavailable inventory</p>
+                        <p className="font-semibold text-fg">Set aside</p>
                         <dl className="space-y-1">
                           {parts.map((p) => (
                             <div key={p.label} className="flex items-center justify-between gap-2">
@@ -360,26 +378,26 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                       </PopoverContent>
                     </Popover>
                   </td>
-                  <td className="hidden px-2 sm:px-3 py-1.5 text-right tabular-nums sm:table-cell">
+                  <td className="px-2 sm:px-3 py-1.5 text-right tabular-nums">
                     <Popover>
                       <PopoverTrigger asChild>
                         <button
                           type="button"
-                          aria-label={`Committed details, ${full}`}
+                          aria-label={`For orders details, ${full}`}
                           className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 hover:bg-hover cursor-pointer"
                         >
                           {counts.committed}
                         </button>
                       </PopoverTrigger>
                       <PopoverContent align="end" className="w-56 space-y-1.5 p-3 text-left text-xs">
-                        <p className="font-semibold text-fg">Committed: {counts.committed}</p>
+                        <p className="font-semibold text-fg">For orders: {counts.committed}</p>
                         {counts.reserved > 0 && (
-                          <p className="text-muted">Active checkout holds: {counts.reserved}</p>
+                          <p className="text-muted">Held at checkout: {counts.reserved}</p>
                         )}
                         <p className="text-muted">
                           {counts.committed > 0
-                            ? "Reserved for open unfulfilled orders."
-                            : "No units are committed to open orders."}
+                            ? "For open orders awaiting fulfillment."
+                            : "No units for open orders."}
                         </p>
                         <Link href={`/inventory/items/${item.inventoryItemId}`} className="inline-block font-medium text-fg underline">
                           View item history
@@ -387,20 +405,23 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                       </PopoverContent>
                     </Popover>
                   </td>
+                  <td className="px-2 sm:px-3 py-1.5 text-right tabular-nums">{counts.reserved}</td>
                   <td className="px-2 sm:px-3 py-1.5 text-right tabular-nums">
+                    {lowStock &&
+                      <span className="text-warning" role="img" aria-label="Low stock">●</span>}
                     {editable && level ? (
-                      <span className="inline-flex items-center justify-end gap-1">
+                      <span className="inline-flex items-center justify-end">
                         <input
                           type="number"
                           min={0}
                           step={1}
-                          aria-label={`Available, ${full}`}
+                          aria-label={`Ready to sell, ${full}`}
                           value={edits[item.inventoryItemId] ?? String(counts.available)}
                           onChange={(e) => setEdits((cur) => ({ ...cur, [item.inventoryItemId]: e.target.value }))}
-                          className={`${input} w-20 text-right tabular-nums`}
+                          className={`${input} min-w-6! w-auto! max-w-20! [field-sizing:content] px-1! text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none ${dirty ? "" : "border-transparent! bg-transparent! shadow-none! hover:border-line-strong! focus:border-line-strong!"}`}
                         />
                         <QuantityAdjustPopover
-                          label={`Adjust or set available, ${full}`}
+                          label={`Adjust or set Ready to sell, ${full}`}
                           current={currentAvailable}
                           minValue={0}
                           initialReason={reason}
@@ -416,10 +437,10 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                   </td>
                   <td className="px-2 sm:px-3 py-1.5 text-right tabular-nums">
                     {editable && level ? (
-                      <span className="inline-flex items-center justify-end gap-1">
+                      <span className="inline-flex items-center justify-end">
                         <span>{currentOnHand}</span>
                         <QuantityAdjustPopover
-                          label={`Adjust or set on hand, ${full}`}
+                          label={`Adjust or set In stock, ${full}`}
                           current={currentOnHand}
                           minValue={minOnHand}
                           initialReason={reason}
@@ -442,19 +463,10 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                           type="button"
                           aria-label={`Low stock alert, ${full}`}
                           onClick={() => setAlerting(target(item, level))}
-                          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] px-2 py-1 hover:bg-hover"
+                          className="inline-flex items-center py-1 hover:bg-hover"
                         >
                           {level.lowStockThreshold === null ? <span className="text-dim">None</span> : level.lowStockThreshold}
-                          <Pencil className="size-3 text-muted" aria-hidden />
-                        </button>
-                      )}
-                    </td>
-                  )}
-                  {editable && (
-                    <td className="px-2 sm:px-3 py-1.5 text-right">
-                      {level && (
-                        <button type="button" onClick={() => setMoving(target(item, level))} aria-label={`Move quantity, ${full}`} className={btn.plain}>
-                          Move
+
                         </button>
                       )}
                     </td>
@@ -465,6 +477,8 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
           </tbody>
         </table>
       </div>
+      {children}
+      </section>
       {locationName && <p className="sr-only">Quantities at {locationName}</p>}
       <MoveQuantityDialog target={moving} onClose={() => setMoving(null)} onSaved={(message) => setNotice({ kind: "ok", message })} />
       <ThresholdDialog target={alerting} onClose={() => setAlerting(null)} onSaved={(message) => setNotice({ kind: "ok", message })} />

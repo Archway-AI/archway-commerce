@@ -2,6 +2,9 @@
 
 // Group access scopes by API and resource. Each resource has Read and Write boxes.
 // Write implies Read, so selecting Write checks and locks Read. Mark scopes the Admin API does not yet use.
+import { expandDetails } from "../../../../components/expand-details.ts";
+import { Disclosure } from "@archwayai/ui/ui";
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { StatusBadge } from "../../../../components/ui.tsx";
@@ -15,11 +18,13 @@ export function ScopePicker({
   value,
   onChange,
   disabled = false,
+  compact = false,
 }: {
   scopes: ScopeView[];
   value: string[];
   onChange: (next: string[]) => void;
   disabled?: boolean;
+  compact?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const groups = useMemo(() => groupScopes(scopes), [scopes]);
@@ -34,11 +39,10 @@ export function ScopePicker({
     const locked = checked && !value.includes(def.handle);
     return (
       <label className={`flex w-20 items-center gap-1.5 text-xs ${disabled ? "text-dim" : "text-fg"}`}>
-        <input
-          type="checkbox"
+        <SharedCheckbox
           checked={checked}
           disabled={disabled || locked}
-          onChange={(e) => onChange(toggleScope(value, def.handle, e.target.checked, scopes))}
+          onCheckedChange={selectedValue => onChange(toggleScope(value, def.handle, selectedValue === true, scopes))}
           aria-label={`${access === "read" ? "Read" : "Write"} ${row.label.toLowerCase()} (${def.handle})`}
         />
         {access === "read" ? "Read" : "Write"}
@@ -46,7 +50,7 @@ export function ScopePicker({
     );
   }
 
-  return (
+  const allPermissions = (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="relative w-full sm:max-w-xs">
@@ -68,10 +72,9 @@ export function ScopePicker({
       {shown.length === 0 && <p className="rounded-[var(--radius-md)] border border-dashed border-line-strong px-3 py-6 text-center text-sm text-muted">No access matches that search.</p>}
 
       {shown.map((group) => (
-        <details key={group.family} open={group.family === "admin" || query.trim() !== ""} className="rounded-[var(--radius-md)] border border-line">
-          <summary className="cursor-pointer select-none px-3 py-2 text-sm font-medium text-fg">
+        <Disclosure key={group.family} open={group.family === "admin"} ref={expandDetails(!!query.trim())} className="rounded-[var(--radius-md)] border border-line" summary={<>
             {group.title} <span className="font-normal text-muted">({group.rows.length})</span>
-          </summary>
+          </>}>
           <p className="border-t border-line px-3 py-2 text-xs text-muted">{group.description}</p>
           <ul className="max-h-[26rem] divide-y divide-line overflow-y-auto border-t border-line">
             {group.rows.map((row) => {
@@ -97,8 +100,36 @@ export function ScopePicker({
               );
             })}
           </ul>
-        </details>
+        </Disclosure>
       ))}
+    </div>
+  );
+
+  if (!compact) return allPermissions;
+  const common = [
+    ["read_orders", "View orders"],
+    ["write_orders", "Edit orders"],
+    ["read_products", "View products"],
+    ["read_customers", "View customers"],
+  ] as const;
+  return (
+    <div className="space-y-3">
+      {common.map(([handle, label]) => {
+        if (!scopes.some(s => s.handle === handle && s.kind === "admin" && s.support === "api" && !s.removed)) return null;
+        const checked = open.has(handle);
+        return (
+          <label key={handle} className="flex items-center gap-2 text-sm">
+            <SharedCheckbox
+              aria-label={label}
+              checked={checked}
+              disabled={disabled || (checked && !value.includes(handle))}
+              onCheckedChange={next => onChange(toggleScope(value, handle, next === true, scopes))}
+            />
+            {label}
+          </label>
+        );
+      })}
+      <Disclosure summary="More">{allPermissions}</Disclosure>
     </div>
   );
 }

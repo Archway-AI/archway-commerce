@@ -1,6 +1,6 @@
+import GeneralPage from "../page.tsx";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
-import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import type { ShopDetailsResponse } from "../../../../../lib/settings-types.ts";
 import { BrandForm } from "./brand-form.tsx";
@@ -13,8 +13,9 @@ export default async function BrandPage() {
   if (gate.denied) return gate.denied;
   const shop = await engineOrgFetch<ShopDetailsResponse>(gate.session, "/shop");
   return (
-    <SettingsFrame title="Brand" back={{ label: "General", href: "/settings/general" }}>
+    <>
+      <GeneralPage />
       {shop.ok ? <BrandForm brand={shop.data.brand ?? { slogan: null, shortDescription: null }} /> : <LoadError what="The brand" />}
-    </SettingsFrame>
+    </>
   );
 }

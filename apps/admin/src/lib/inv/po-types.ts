@@ -1,7 +1,7 @@
 // Purchase orders as the admin reads them (engine route /purchase-orders). Client-safe: types and pure helpers only, no server imports.
 // Ids are used for links and requests; screens never print them.
 import type { StatusTone } from "../../components/inv-ui/status-badge.tsx";
-import { inputToMinor, minorToInput } from "../format.ts";
+import { minorUnits, moneyProblem, minorToInput } from "../format.ts";
 
 export type PurchaseOrderStatus = "DRAFT" | "ORDERED" | "PARTIALLY_RECEIVED" | "RECEIVED" | "CLOSED";
 
@@ -93,9 +93,7 @@ export function actionsFor(status: PurchaseOrderStatus): { edit: boolean; order:
 
 /** Money in minor units, so sums are exact. "12.50" in USD is 1250. Zero-decimal currencies (JPY) use their own scale. */
 export function toMinor(amount: string, currency: string): number | null {
-  const n = Number(amount.trim());
-  if (!amount.trim() || !Number.isFinite(n) || n < 0) return null;
-  return inputToMinor(n, currency);
+  return minorUnits(amount.trim(), currency);
 }
 
 export type DraftLine = { inventoryItemId: string; productTitle: string; variantTitle: string; sku: string | null; imageUrl: string | null; quantity: string; unitCost: string };
@@ -127,6 +125,12 @@ export function buildPurchaseOrderBody(input: {
   tags: readonly string[];
   lines: readonly DraftLine[];
 }): { body: Record<string, unknown> } | { error: string } {
+  if (input.expectedDate) {
+    const date = new Date(input.expectedDate + "T00:00:00Z");
+    if (!/^\d{4}-\d\d-\d\d$/.test(input.expectedDate) || Number.isNaN(date.getTime()) || !date.toISOString().startsWith(input.expectedDate)) {
+      return { error: "Enter a valid estimated arrival date as YYYY-MM-DD." };
+    }
+  }
   if (!input.supplierName.trim()) return { error: "Enter the supplier's name." };
   if (!input.destinationLocationId) return { error: "Choose where the stock will be delivered." };
   if (input.lines.length === 0) return { error: "Add at least one product." };
@@ -135,7 +139,10 @@ export function buildPurchaseOrderBody(input: {
     const quantity = Number(line.quantity);
     if (!Number.isInteger(quantity) || quantity < 1) return { error: `Enter a whole quantity of 1 or more for ${line.productTitle}.` };
     const minor = toMinor(line.unitCost, input.currencyCode);
-    if (minor === null) return { error: `Enter a cost per unit for ${line.productTitle}.` };
+    if (minor === null) {
+      const detail = line.unitCost.trim() ? " " + moneyProblem(line.unitCost, input.currencyCode) : "";
+      return { error: `Enter a cost per unit for ${line.productTitle}.${detail}` };
+    }
     lineItems.push({ inventoryItemId: line.inventoryItemId, quantity, unitCost: { amount: minorToInput(minor, input.currencyCode) } });
   }
   const supplier: Record<string, string> = { name: input.supplierName.trim() };
@@ -162,4 +169,10 @@ export function calendarDate(value: string | null | undefined, thisYear: number)
   if (!m) return "—";
   const date = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric", ...(Number(m[1]) === thisYear ? {} : { year: "numeric" }) }).format(date);
+}
+
+export function receiptProblem(accepted: number, rejected: number, remaining: number, title: string): string | null {
+  if (![accepted, rejected].every(n => Number.isInteger(n) && n >= 0)) return "Quantities must be whole numbers, zero or more.";
+  if (accepted + rejected > remaining) return `Only ${remaining} of ${title} ${remaining === 1 ? "unit is" : "units are"} still on order.`;
+  return null;
 }

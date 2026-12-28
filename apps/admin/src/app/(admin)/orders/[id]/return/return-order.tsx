@@ -1,10 +1,14 @@
 "use client";
 
+import { ProductThumb } from "../../../../../components/inv-ui/product-thumb.tsx";
+import { mediaPreviewUrl } from "../../../../../lib/media-list.ts";
+
 // Record a quantity and reason for each return line and allow optional exchanges.
 // The route identifies the order. Request return waits for approval. Create return opens the return immediately.
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { callAdminApi } from "../../../../../components/governed-notice.tsx";
+import { TitleSlot } from "../../../../../components/frame-page.tsx";
 import { Button } from "../../../../../components/ui/button.tsx";
 import { Checkbox } from "../../../../../components/ui/checkbox.tsx";
 import { Input } from "../../../../../components/ui/input.tsx";
@@ -15,14 +19,14 @@ import { RETURN_REASON_OPTIONS, estimateReturn } from "../../../../../lib/return
 import { Result, useAction } from "../order-panels.tsx";
 import { DetailLayout } from "../../../../../components/detail.tsx";
 
-export type ReturnLine = { id: string; title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number };
+export type ReturnLine = { imageUrl?: string | null; id: string; title: string; variantTitle: string; sku: string | null; unitPriceMinor: string; quantity: number };
 export type ExchangeVariant = { id: string; productTitle: string; variantTitle: string; sku: string | null; priceMinor: string; currency: string };
 
 type Selection = { selected: boolean; quantity: number; reason: string; note: string };
 type Exchange = { key: number; variantId: string; quantity: number; discount: string };
 
-const card = "rounded-[var(--radius-lg)] border border-line bg-surface p-3";
-const cardTitle = "text-[13px] font-semibold text-fg";
+const card = "rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] px-4 py-3 [&>h2]:-mx-4 [&>h2]:mb-3 [&>h2]:border-b [&>h2]:border-line [&>h2]:px-4 [&>h2]:pb-3 [&>h2]:text-sm [&>h2]:font-medium";
+const cardTitle = "text-sm font-medium text-fg";
 const row = "flex items-baseline justify-between gap-3";
 const emptySelection: Selection = { selected: false, quantity: 1, reason: "SIZE_TOO_SMALL", note: "" };
 
@@ -116,19 +120,20 @@ export function ReturnOrder({
                 return (
                   <li key={line.id} className="space-y-2 py-2.5 text-[13px] first:pt-0 last:pb-0">
                     <div className="flex items-center gap-3">
-                      <Checkbox aria-label={`Return ${line.title}`} checked={s.selected} onCheckedChange={(v) => patchSel(line.id, { selected: v === true })} />
+                      <Checkbox className="rounded-[3px]" aria-label={`Return ${line.title}`} checked={s.selected} onCheckedChange={(v) => patchSel(line.id, { selected: v === true })} />
+                      {line.imageUrl && <ProductThumb url={mediaPreviewUrl(line.imageUrl)} alt={line.title} size={36} />}
                       <div className="min-w-0 flex-1">
                         <span className="font-medium text-fg">{line.title}</span>
-                        <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted">
-                          {line.variantTitle && line.variantTitle !== "Default Title" && <span className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-fg">{line.variantTitle}</span>}
+                        <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[13px] text-muted">
+                          {line.variantTitle && line.variantTitle !== "Default Title" && <span className="text-muted">{line.variantTitle}</span>}
                           {line.sku && <span>{line.sku}</span>}
                         </p>
                       </div>
-                      <span className="whitespace-nowrap text-xs text-muted">{money(line.unitPriceMinor)} × {line.quantity}</span>
+                      <span className="whitespace-nowrap text-sm tabular-nums">{money(line.unitPriceMinor)} <span className="text-[13px] text-muted">× {line.quantity}</span></span>
                     </div>
                     {s.selected && (
-                      <div className="grid gap-3 pl-7 sm:grid-cols-[5rem_1fr_1fr]">
-                        <label className="block text-xs font-medium text-muted">Quantity
+                      <div className="grid gap-3 sm:grid-cols-[5rem_minmax(0,1fr)]">
+                        <label className="block text-[13px] font-medium text-fg">Quantity
                           <Input
                             className="mt-1"
                             aria-label={`Return quantity for ${line.title}`}
@@ -139,11 +144,11 @@ export function ReturnOrder({
                             onChange={(e) => patchSel(line.id, { quantity: Math.max(1, Math.min(line.quantity, Number(e.target.value) || 1)) })}
                           />
                         </label>
-                        <div className="text-xs font-medium text-muted">
+                        <div className="text-[13px] font-medium text-fg">
                           <span className="mb-1 block">Return reason</span>
                           <SimpleSelect ariaLabel={`Return reason for ${line.title}`} value={s.reason} onValueChange={(v) => patchSel(line.id, { reason: v })} options={reasonOptions} />
                         </div>
-                        <label className="block text-xs font-medium text-muted">Customer note
+                        <label className="block text-[13px] font-medium text-fg sm:col-span-2">Customer note
                           <Input className="mt-1" aria-label={`Customer note for ${line.title}`} value={s.note} placeholder="Optional" onChange={(e) => patchSel(line.id, { note: e.target.value })} />
                         </label>
                       </div>
@@ -155,29 +160,28 @@ export function ReturnOrder({
           </section>
 
           <section className={card} aria-label="Exchange items">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className={cardTitle}>Exchange items</h2>
-                <p className="mt-0.5 text-xs text-muted">Optional. Exchange items reserve stock when the return is approved and ship on a new fulfillment.</p>
+                {eligible.length > 0 && <p className="mt-0.5 text-[13px] text-muted">Exchange items reserve stock on approval and ship separately.</p>}
               </div>
-              <Button
+              {eligible.length > 0 && <Button
                 type="button"
                 variant="secondary"
                 size="sm"
-                disabled={eligible.length === 0}
                 onClick={() => { setExchanges((prev) => [...prev, { key: nextKey, variantId: eligible[0]?.id ?? "", quantity: 1, discount: "" }]); setNextKey(nextKey + 1); }}
               >
                 Add exchange item
-              </Button>
+              </Button>}
             </div>
             {exchanges.length === 0 ? (
-              <p className="mt-2 text-xs text-muted" data-testid="exchange-note">
-                {eligible.length === 0 ? "Exchanges are not available for this order yet. The returned items will be refunded." : "No exchange items. The returned items will be refunded."}
+              <p className="mt-2 text-[13px] text-muted" data-testid="exchange-note">
+                {eligible.length === 0 ? "Exchanges are unavailable for this order. Creating a return does not issue a refund." : "No exchange items. Creating a return does not issue a refund."}
               </p>
             ) : (
               <ul className="mt-3 space-y-3">
                 {exchanges.map((x, i) => (
-                  <li key={x.key} className="grid items-end gap-3 text-xs font-medium text-muted sm:grid-cols-[1fr_5rem_6rem_auto]">
+                  <li key={x.key} className="grid items-end gap-3 text-[13px] font-medium text-fg sm:grid-cols-[1fr_5rem_6rem_auto]">
                     <div>
                       <span className="mb-1 block">Replacement item</span>
                       <SimpleSelect ariaLabel={`Replacement item ${i + 1}`} value={x.variantId} onValueChange={(v) => patchExchange(x.key, { variantId: v })} options={variantOptions} />
@@ -215,22 +219,24 @@ export function ReturnOrder({
                 <dd>{est.netMinor === 0n ? "Even" : money(est.netMinor > 0n ? est.netMinor : -est.netMinor)}</dd>
               </div>
             </dl>
-            <p className="mt-2 text-xs text-muted">An estimate. The final figures are set when the return is made.</p>
+            {!policy && <p role="alert" className="mt-2 text-xs text-danger">Return fees could not be loaded. The estimate may be incomplete.</p>}
+            <p className="mt-2 text-[13px] text-muted">An estimate. The final figures are set when the return is made.</p>
           </section>
 
           <section className={card} aria-label="Return note">
-            <label className="block text-xs font-medium text-muted">Note
+            <h2 className="mb-2 text-sm font-medium">Return note</h2>
+            <label><span className="block text-[13px] font-medium">Note</span>
               <Input className="mt-1" placeholder="Internal note for this return" value={note} onChange={(e) => setNote(e.target.value)} />
             </label>
-            <div className="mt-3 flex flex-wrap gap-2">
+            <TitleSlot>
               <Button type="button" variant="secondary" disabled={busy} onClick={() => submit(false)} data-archway-action="cm.return.request">
                 {exchanging ? "Request exchange" : "Request return"}
               </Button>
-              <Button type="button" disabled={busy} onClick={() => submit(true)} data-archway-action="cm.return.create">
+              <Button type="button" variant="default" disabled={busy} onClick={() => submit(true)} data-archway-action="cm.return.create">
                 {busy ? "Working..." : exchanging ? "Create exchange" : "Create return"}
               </Button>
-            </div>
-            <p className="mt-2 text-xs text-muted">A request waits for approval. Create opens it now and reserves any exchange stock.</p>
+            </TitleSlot>
+            <p className="mt-2 text-[13px] text-muted">Request waits for approval. Create opens it now{exchanging ? " and reserves the exchange stock" : ""}.</p>
             <div className="mt-3"><Result feedback={feedback} /></div>
           </section>
         </>

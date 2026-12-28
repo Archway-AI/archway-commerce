@@ -43,10 +43,12 @@ test("a product takes a large video, a video link and a 3D model", async ({ page
   await signIn(page, fx.keys.owner);
   await page.goto("/products/new");
   await page.getByLabel("Title", { exact: true }).fill("Media Kinds Chair");
-  await page.getByRole("button", { name: "Create product" }).click();
+  await page.getByLabel(/^Price for/).fill("0");
+  await page.getByRole("button", { name: "Create active product", exact: true }).click();
   await expect(page).toHaveURL(/\/products\/[0-9a-f-]+$/);
   const tiles = page.getByTestId("media-tile");
 
+  await page.getByRole("button", { name: "Add media" }).click();
   await page.getByRole("button", { name: "Add video link" }).click();
   await page.getByLabel("Video link").fill("https://evil.example/watch?v=dQw4w9WgXcQ");
   await page.getByRole("button", { name: "Add", exact: true }).click();
@@ -54,6 +56,7 @@ test("a product takes a large video, a video link and a 3D model", async ({ page
   await page.getByLabel("Video link").fill("https://youtu.be/dQw4w9WgXcQ?si=share");
   await page.getByLabel("Poster URL (optional)").fill(POSTER);
   await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Done" }).click();
   await expect(tiles.nth(0).getByRole("link", { name: "Open video" })).toHaveAttribute("href", "https://www.youtube.com/embed/dQw4w9WgXcQ");
 
   await page.getByLabel("Upload product media").setInputFiles({ name: "spin.webm", mimeType: "video/webm", buffer: await recordWebm(page, 12 * 1024 * 1024) });

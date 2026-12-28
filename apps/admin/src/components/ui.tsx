@@ -1,3 +1,4 @@
+import { Card as SharedCard, CardContent, CardDescription, CardHeader, CardTitle, EmptyState as SharedEmptyState } from "@archwayai/ui/ui";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { Page } from "./page.tsx";
@@ -18,12 +19,14 @@ export function PageHeader({
 
 export function Card({
   id,
+  flush,
   title,
   description,
   actions,
   children,
   className = "",
 }: {
+  flush?: boolean;
   id?: string | undefined;
   title?: string | undefined;
   description?: string | undefined;
@@ -32,18 +35,18 @@ export function Card({
   className?: string | undefined;
 }) {
   return (
-    <section id={id} className={`scroll-mt-4 rounded-[var(--radius-lg)] border border-line bg-surface ${className}`}>
+    <SharedCard id={id} className={`min-w-0 scroll-mt-4 ${className}`}>
       {(title || actions) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5">
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
           <div>
-            {title && <h2 className="text-sm font-semibold text-fg">{title}</h2>}
-            {description && <p className="mt-0.5 text-xs text-muted">{description}</p>}
+            {title && <CardTitle>{title}</CardTitle>}
+            {description && <CardDescription>{description}</CardDescription>}
           </div>
           {actions && <div className="flex items-center gap-2">{actions}</div>}
-        </div>
+        </CardHeader>
       )}
-      <div className="p-4 sm:p-5">{children}</div>
-    </section>
+      {flush ? children : <CardContent>{children}</CardContent>}
+    </SharedCard>
   );
 }
 
@@ -60,7 +63,7 @@ export function StatCard({
 }) {
   const inner = (
     <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-4 transition-colors hover:border-line-strong">
-      <p className="text-xs font-medium text-muted">{label}</p>
+      <p className="text-[13px] leading-[18px] text-muted">{label}</p>
       <p className="mt-1.5 text-2xl font-semibold tracking-tight text-fg tabular-nums">{value}</p>
       {hint && <p className="mt-1 text-xs text-dim">{hint}</p>}
     </div>
@@ -77,10 +80,10 @@ export function StatCard({
 
 export type BadgeTone = "neutral" | "success" | "warning" | "danger" | "info";
 
-export function StatusBadge({ label, tone = "neutral" }: { label: string; tone?: BadgeTone | undefined }) {
+export function StatusBadge({ label, tone = "neutral", capitalize = true }: { label: string; tone?: BadgeTone | undefined; capitalize?: boolean }) {
   const variant = tone === "danger" ? "critical" : tone;
   return (
-    <Badge variant={variant} className="capitalize">
+    <Badge variant={variant} className={capitalize ? "capitalize" : undefined}>
       {label.replace(/_/g, " ")}
     </Badge>
   );
@@ -116,13 +119,7 @@ export function EmptyState({
   description: string;
   action?: ReactNode | undefined;
 }) {
-  return (
-    <div className="flex flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed border-line-strong bg-surface px-6 py-12 text-center">
-      <p className="text-sm font-semibold text-fg">{title}</p>
-      <p className="mt-1 max-w-md text-xs text-muted">{description}</p>
-      {action && <div className="mt-4">{action}</div>}
-    </div>
-  );
+  return <SharedEmptyState title={title} description={description}>{action}</SharedEmptyState>;
 }
 
 export function PaginationBar({

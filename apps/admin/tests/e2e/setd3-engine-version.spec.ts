@@ -79,7 +79,7 @@ test.describe("the engine checks the version", () => {
 
   test("Storefront filters: two saves in a row from one tab, before the page has refreshed, are not a conflict", async ({ page }, info) => {
     const url = "/settings?section=filters";
-    const rows = page.locator("section[aria-label='Collection and search filters'] ul > li");
+    const rows = page.locator("section[aria-label='Filters on collection and search pages'] ul > li");
     await page.goto(url);
     const defaults = page.getByRole("button", { name: "Add default filters" });
     if (await defaults.count()) await defaults.click();
@@ -113,7 +113,7 @@ test.describe("the engine checks the version", () => {
 
   test("Storefront filters: an edit typed after Saved, before the page's refresh lands, is still there when it lands, and the Save bar stays", async ({ page }, info) => {
     const url = "/settings?section=filters";
-    const rows = page.locator("section[aria-label='Collection and search filters'] ul > li");
+    const rows = page.locator("section[aria-label='Filters on collection and search pages'] ul > li");
     await page.goto(url);
     const defaults = page.getByRole("button", { name: "Add default filters" });
     if (await defaults.count()) await defaults.click();
@@ -155,7 +155,7 @@ test.describe("the engine checks the version", () => {
     // Both tabs edit Prefix before the first tab finishes refreshing after a save.
     // The data that lands holds the other tab's Prefix. The form keeps what was typed, but it must not take the version it lands with and save over it.
     await page.goto("/settings/general");
-    const prefix = page.getByLabel("Prefix", { exact: true });
+    const prefix = page.getByLabel("Order number prefix", { exact: true });
     const suffix = page.getByLabel("Suffix", { exact: true });
     const save = page.getByRole("button", { name: "Save", exact: true });
     const shopNow = async () => (await (await page.request.get("/api/admin/shop")).json()) as { orderNumberFormatPrefix: string; orderNumberFormatSuffix: string; version: number };
@@ -184,7 +184,7 @@ test.describe("the engine checks the version", () => {
       await conflict(page).getByRole("button", { name: "Reload" }).click();
       await expect(prefix).toHaveValue(`B${t}`);
       await expect(suffix).toHaveValue(`S${t}`);
-      await expect(save).toHaveCount(0);
+      await expect(save).toBeDisabled();
       await expect(conflict(page)).toHaveCount(0);
     } finally {
       await refresh.release();
@@ -195,7 +195,7 @@ test.describe("the engine checks the version", () => {
 
   test("Storefront filters: another tab's rename of a filter, landing in the refresh window while this tab edits the list, is a conflict, not a revert", async ({ page }, info) => {
     // Pairing an old edit with a new digest would overwrite the entire list.
-    const rows = page.locator("section[aria-label='Collection and search filters'] ul > li");
+    const rows = page.locator("section[aria-label='Filters on collection and search pages'] ul > li");
     await page.goto("/settings?section=filters");
     const defaults = page.getByRole("button", { name: "Add default filters" });
     if (await defaults.count()) await defaults.click();
@@ -240,7 +240,7 @@ test.describe("the engine checks the version", () => {
 
   test("General: two saves in a row from one tab, before the page has refreshed, are not a conflict", async ({ page }, info) => {
     await page.goto("/settings/general");
-    const prefix = page.getByLabel("Prefix", { exact: true });
+    const prefix = page.getByLabel("Order number prefix", { exact: true });
     const original = await prefix.inputValue();
     const save = page.getByRole("button", { name: "Save", exact: true });
     const refresh = await holdRefresh(page, "/settings/general");
@@ -256,7 +256,7 @@ test.describe("the engine checks the version", () => {
       await expect(conflict(page)).toHaveCount(0);
       await refresh.release();
       await page.reload();
-      await expect(page.getByLabel("Prefix", { exact: true })).toHaveValue(original);
+      await expect(page.getByLabel("Order number prefix", { exact: true })).toHaveValue(original);
     } finally {
       await refresh.release();
       const now = (await (await page.request.get("/api/admin/shop")).json()) as { orderNumberFormatPrefix: string; version: number };
@@ -268,7 +268,7 @@ test.describe("the engine checks the version", () => {
     const mine = `setd4-own-${Date.now()}-${info.repeatEachIndex}@example.com`;
     const save = page.getByRole("button", { name: "Save", exact: true });
     await page.goto("/settings/general");
-    const prefix = page.getByLabel("Prefix", { exact: true });
+    const prefix = page.getByLabel("Order number prefix", { exact: true });
     const original = await prefix.inputValue();
     try {
       // The General page is open, with the details version it was opened with. Another tab adds a recipient.
@@ -282,7 +282,9 @@ test.describe("the engine checks the version", () => {
 
       // The other way round: the Staff page is open, and another tab saves General.
       await page.goto("/settings/notifications/staff");
-      await expect(page.getByRole("heading", { name: "Staff notifications", level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Notifications", level: 1 })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Staff emails", selected: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Staff notifications", level: 3 })).toBeVisible();
       const now = (await (await page.request.get("/api/admin/shop")).json()) as { version: number };
       expect((await page.request.patch("/api/admin/shop", { headers: writeHeaders(page), data: { orderNumberFormatPrefix: original, expectedVersion: now.version } })).status()).toBe(200);
       await page.getByRole("button", { name: `More actions for ${mine}` }).click();

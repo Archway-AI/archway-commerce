@@ -4,7 +4,7 @@ import { seedShop } from "../../../../src/checkout/test-support.ts";
 import { createDb } from "../../../../src/db/client.ts";
 import { createKey } from "../../../../src/governance/keys.ts";
 import { checkE2eDatabaseUrl } from "../../scripts/e2e-database-guard.mjs";
-import { ENGINE, engine, idOf, signIn } from "./helpers.ts";
+import { customerTool, ENGINE, engine, idOf, signIn } from "./helpers.ts";
 
 test("CUSTUI4: a USD shop refuses confirmed IDR credit when the customer has no IDR account", async ({ page, request }) => {
   test.setTimeout(180_000);
@@ -23,6 +23,7 @@ test("CUSTUI4: a USD shop refuses confirmed IDR credit when the customer has no 
     const path = `/customers/${customerId}/store-credit`;
     await signIn(page, owner.key);
     await page.goto(`/customers/${customerId}`);
+    await customerTool(page, "Store credit");
     await expect(page.getByRole("region", { name: "IDR balance" })).toBeVisible({ timeout: 60_000 });
     await page.getByRole("button", { name: "Add credit", exact: true }).click();
     const dialog = page.getByRole("dialog");

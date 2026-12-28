@@ -6,7 +6,7 @@ import { MarketsManager } from "../../src/app/(admin)/markets/markets-manager.ts
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
 import {
-  buildMarketPayload,
+  buildMarketPayload, marketChanges, marketCountries,
   formatExchangeRate,
   marketCheckoutImpact,
   marketDeliveryImpact,
@@ -35,6 +35,24 @@ const baseMarket: MarketRecord = {
   version: 1,
 };
 
+test("renaming a market preserves language overrides and stored rates", () => {
+  expect(marketChanges({ name: "South", expectedVersion: 1, webPresence: { defaultLocale: "EN" },
+    exchangeRate: { rate: "0.95", source: "manual" } }, baseMarket, "0.9500")).toEqual({ name: "South", expectedVersion: 1 });
+});
+
+test("identifies countries and the server catalog size before applying market pricing", () => {
+  const html = renderToStaticMarkup(createElement(MarketsManager, {
+    selected: baseMarket, count: 78, initialMarkets: [baseMarket], zones: [], exchangeRates: [], shopCurrency: "USD", canEdit: true,
+  }));
+  expect(html).toMatch(/market-currency.*market-locale.*market-tax.*market-adj-pct.*reset-market-defaults-btn/s);
+  expect(html).not.toMatch(/<details[^>]*>(?:(?!<\/details>).)*market-adj-pct/s);
+  expect(html).toContain("78 included products");
+  expect(html).toContain("France");
+  expect(html).toContain("Germany");
+  expect(html).toContain("Spain");
+  expect(html).toContain("cm.market.update");
+});
+
 test("keeps market actions inside the scrolling table and search outside", () => {
   const html = renderToStaticMarkup(createElement(MarketsManager, {
     initialMarkets: [baseMarket],
@@ -43,10 +61,10 @@ test("keeps market actions inside the scrolling table and search outside", () =>
     shopCurrency: "USD",
     canEdit: true,
   }));
-  expect(html).toMatch(/Search markets.*min-w-0 max-w-full overflow-x-auto"><table class="[^"]*min-w-4xl[^"]*".*Edit Europe.*<\/table>/s);
+  expect(html).toMatch(/Search markets.*min-w-0 max-w-full overflow-x-auto[^"]*"><table class="[^"]*w-full[^"]*".*Edit Europe.*<\/table>/s);
   expect(html).toContain("EUR (1 USD = 0.95 EUR)");
   expect(html).not.toContain("0.9500000000");
-  expect(html).toContain("min-w-[230px]");
+  expect(html).toContain("min-w-[170px]");
 });
 
 describe("markets domain helpers (item 12a)", () => {
@@ -192,4 +210,12 @@ describe("marketing overview helpers (item 12b)", () => {
     expect(summary.attributedNetSalesMinor).toBe(12000);
     expect(summary.rows[0]?.code).toBe("WELCOME10");
   });
+});
+
+test("market search finds names and codes and keeps custom selections available for removal", () => {
+  expect(marketCountries(" canada ", [])).toContainEqual({ code: "CA", name: "Canada" });
+  expect(marketCountries("GB", []).map(c => c.code)).toEqual(["GB"]);
+  expect(marketCountries("", ["CA", "UY"]).filter(c => c.code === "CA")).toHaveLength(1);
+  expect(marketCountries("Uruguay", ["UY"]).map(c => c.code)).toEqual(["UY"]);
+  expect(marketCountries("nowhere", ["UY"])).toEqual([]);
 });

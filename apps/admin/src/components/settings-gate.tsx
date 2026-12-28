@@ -1,4 +1,5 @@
-import Link from "next/link";
+import { EmptyState } from "@archwayai/ui/ui";
+import { LockKeyhole } from "lucide-react";
 import { SettingsFrame } from "./settings-screen.tsx";
 import { roleLabel } from "../lib/nav.ts";
 import { requireServerSession } from "../lib/principal.ts";
@@ -15,17 +16,15 @@ export async function settingsSession(title: string, { ownerOnly = false } = {})
     return {
       denied: (
         <SettingsFrame title={title}>
-          <div role="alert" data-testid="owner-access-denied" className="space-y-2 rounded-[var(--radius-md)] border border-warning/40 bg-warning-soft p-4 text-sm text-fg">
-            <p className="font-medium">Owner access required.</p>
-            <p className="text-xs text-muted">
-              Signed in as {name} ({roleLabel(role)}) for {orgName}. Only a store owner can view or manage {title.toLowerCase()} for this store.
-            </p>
-            <div>
-              <Link href="/settings/general" className="text-xs font-medium text-fg underline underline-offset-4">
-                Return to General settings
-              </Link>
-            </div>
-          </div>
+          <EmptyState
+            role="alert"
+            data-testid="owner-access-denied"
+            icon={<LockKeyhole aria-hidden="true" />}
+            title="Owner access required"
+            description={`Ask the store owner to open these settings. Signed in as ${name} (${roleLabel(role)}) for ${orgName}.`}
+            primaryLabel="Back to Commerce"
+            primaryHref="/"
+          />
         </SettingsFrame>
       ),
     };

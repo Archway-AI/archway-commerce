@@ -1,5 +1,8 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
+import { ShippingEditor } from "./shipping-editor.tsx";
+
 import { MoreHorizontal } from "lucide-react";
 import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Field, inputClass, NoticeBanner } from "../../../../components/settings-screen.tsx";
@@ -8,10 +11,10 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../../components/ui/dropdown-menu.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import type { ShippingRateView, ShippingZoneView } from "../../../../lib/engine-types.ts";
-import { inputToMinor, minorToInput, formatMoney } from "../../../../lib/format.ts";
+import { moneyProblem, minorUnits, minorToInput, formatMoney } from "../../../../lib/format.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
 import { validateRateInput, validateZoneInput, type ExistingZoneSummary } from "./shipping-validation.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 
 /** The "..." button of a row, with its actions. */
 export function RowMenu({ label, items }: { label: string; items: readonly { label: string; destructive?: boolean; onSelect: () => void }[] }) {
@@ -31,17 +34,24 @@ export function RowMenu({ label, items }: { label: string; items: readonly { lab
 }
 
 /** A dialog that runs one governed write and closes when it is done. A write that needs approval keeps the dialog open with the notice. */
-function WriteDialog({ open, onOpenChange, title, action, submitLabel, busyLabel, children, onSubmit, notice, busy, danger }: {
-  open: boolean; onOpenChange: (open: boolean) => void; title: string; action: string; submitLabel: string; busyLabel?: string;
+function WriteDialog({ panel, open, onOpenChange, title, action, submitLabel, busyLabel, children, onSubmit, notice, busy, danger }: {
+  panel?: boolean; open: boolean; onOpenChange: (open: boolean) => void; title: string; action: string; submitLabel: string; busyLabel?: string;
   children: ReactNode; onSubmit: () => void; notice: Parameters<typeof NoticeBanner>[0]["notice"]; busy: boolean; danger?: boolean;
 }) {
   const pending = notice?.kind === "pending";
+  if (panel) {
+    return open ? <ShippingEditor title={title} action={action} submitLabel={busy ? (busyLabel ?? "Saving…") : submitLabel}
+      busy={busy} pending={pending} onSubmit={onSubmit} onOpenChange={onOpenChange}
+      notice={notice && <NoticeBanner notice={notice} />}>
+      {children}
+    </ShippingEditor> : null;
+  }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader><DialogTitle>{title}</DialogTitle></DialogHeader>
         <form onSubmit={(e: FormEvent) => { e.preventDefault(); if (!busy && !pending) onSubmit(); }}>
-          <div className="space-y-3 p-4">
+          <div className="space-y-3">
             {notice && <NoticeBanner notice={notice} />}
             {!pending && children}
           </div>
@@ -120,7 +130,7 @@ export function ZoneDialog({
       </Field>
       {zone ? (
         <label className="flex min-h-11 items-center gap-2 text-sm">
-          <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Offer this zone at checkout
+          <SharedCheckbox checked={active} onCheckedChange={selectedValue => setActive(selectedValue === true)} /> Offer this zone at checkout
         </label>
       ) : null}
       {problem ? <p role="alert" className="text-xs text-danger">{problem}</p> : null}
@@ -151,7 +161,7 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   const pickup = zoneId === null;
   const [name, setName] = useState(rate?.name ?? (pickup ? "Pickup in store" : "Standard"));
   const [transit, setTransit] = useState<string>("custom");
-  const [price, setPrice] = useState(rate ? minorToInput(rate.amountMinor, currency) : pickup ? "0.00" : "");
+  const [price, setPrice] = useState(rate ? minorToInput(rate.amountMinor, currency) : pickup ? minorToInput(0, currency) : "");
   const [kind, setKind] = useState<Kind>(rate && rate.kind !== "pickup" ? rate.kind : "flat");
   const [minWeight, setMinWeight] = useState(rate?.minWeightGrams?.toString() ?? "");
   const [maxWeight, setMaxWeight] = useState(rate?.maxWeightGrams?.toString() ?? "");
@@ -159,11 +169,11 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   const [maxTotal, setMaxTotal] = useState(minorToInput(rate?.maxSubtotalMinor, currency));
   const [freeOver, setFreeOver] = useState(minorToInput(rate?.freeOverMinor, currency));
   const [active, setActive] = useState(rate?.active ?? true);
-  const [sampleOrder, setSampleOrder] = useState("75.00");
+  const [sampleOrder, setSampleOrder] = useState("75");
   const [sampleWeight, setSampleWeight] = useState("500");
   const [problem, setProblem] = useState<string | null>(null);
 
-  const money = (text: string) => (text.trim() === "" ? null : inputToMinor(text, currency));
+  const money = (text: string) => (minorUnits(text.trim(), currency));
   const whole = (text: string) => (text.trim() === "" ? null : Number(text));
 
   const transitPreset = TRANSIT_PRESETS.find((t) => t.key === transit);
@@ -181,7 +191,12 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   const waivedByFreeOver = previewFreeOverMinor !== null && previewOrderMinor >= previewFreeOverMinor;
   const effectiveMinor = waivedByFreeOver ? 0 : previewPriceMinor;
 
+  const rateError = moneyProblem(price, currency) ?? moneyProblem(freeOver, currency, true)
+      ?? (kind === "price" ? moneyProblem(minTotal, currency, true) ?? moneyProblem(maxTotal, currency, true) : null);
+  const previewError = rateError ?? moneyProblem(sampleOrder, currency);
+
   function submit() {
+    if (rateError) return setProblem(rateError);
     const amountMinor = money(price);
     const freeOverMinor = money(freeOver);
     const minSubtotalMinor = money(minTotal);
@@ -223,19 +238,24 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
   );
 
   return (
-    <WriteDialog open={open} onOpenChange={onOpenChange} title={rate ? (pickup ? "Edit pickup option" : "Edit rate") : (pickup ? "Add pickup option" : "Add rate")}
-      action={rate ? "cm.shipping_rate.update" : "cm.shipping_rate.create"} submitLabel={rate ? "Save rate" : pickup ? "Add pickup option" : "Add rate"} busy={busy} notice={notice} onSubmit={submit}>
+    <WriteDialog panel={pickup} open={open} onOpenChange={onOpenChange} title={rate ? (pickup ? `Pickup at ${rate.name}` : "Edit rate") : (pickup ? "Add pickup option" : "Add rate")}
+      action={rate ? "cm.shipping_rate.update" : "cm.shipping_rate.create"} submitLabel={rate ? pickup ? "Save" : "Save rate" : pickup ? "Add pickup option" : "Add rate"} busy={busy} notice={notice} onSubmit={submit}>
+      {pickup && rate && <>
+        <label className="flex items-center gap-2 text-sm">
+          <SharedCheckbox checked={active} onCheckedChange={value => setActive(value === true)} /> Offer pickup here
+        </label>
+        <p className="text-xs text-muted">This pickup option applies to the whole store.</p>
+      </>}
       <Field label="Rate name" htmlFor={`${id}-name`} >
         <input id={`${id}-name`} className={inputClass} value={name} maxLength={255} onChange={(e) => setName(e.target.value)} />
       </Field>
       {!pickup && (
         <Field label="Transit time estimate" htmlFor={`${id}-transit`} hint="Choosing a preset updates the rate display name shown at checkout.">
-          <NativeSelect
+          <SettingsSelect
             id={`${id}-transit`}
-            className={inputClass}
             value={transit}
-            onChange={(e) => {
-              const next = e.target.value;
+            onValueChange={(selected) => {
+              const next = selected;
               setTransit(next);
               const preset = TRANSIT_PRESETS.find((t) => t.key === next);
               if (preset && preset.suffix) {
@@ -245,19 +265,19 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
             }}
           >
             {TRANSIT_PRESETS.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
-          </NativeSelect>
+          </SettingsSelect>
         </Field>
       )}
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3">
         {num("Price", price, setPrice, currency, "price")}
         {num("Free over order total", freeOver, setFreeOver, currency, "free")}
       </div>
       {!pickup && (
         <>
           <Field label="Conditions" htmlFor={`${id}-kind`}>
-            <NativeSelect id={`${id}-kind`} className={inputClass} value={kind} onChange={(e) => setKind(e.target.value as Kind)}>
+            <SettingsSelect id={`${id}-kind`} value={kind} onValueChange={(selected) => setKind(selected as Kind)}>
               {(Object.keys(KIND_LABELS) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABELS[k]}</option>)}
-            </NativeSelect>
+            </SettingsSelect>
           </Field>
           {kind === "weight" && <div className="grid gap-3 sm:grid-cols-2">{num("Minimum weight", minWeight, setMinWeight, "grams", "minw")}{num("Maximum weight", maxWeight, setMaxWeight, "grams", "maxw")}</div>}
           {kind === "price" && <div className="grid gap-3 sm:grid-cols-2">{num("Minimum order price", minTotal, setMinTotal, currency, "mint")}{num("Maximum order price", maxTotal, setMaxTotal, currency, "maxt")}</div>}
@@ -280,7 +300,7 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
             </label>
           )}
         </div>
-        {qualifies ? (
+        {previewError ? <p className="text-muted">{previewError}</p> : qualifies ? (
           <div className="flex items-center justify-between rounded border border-line bg-surface px-2.5 py-2">
             <div>
               <p className="font-medium text-fg">{name.trim() || "Shipping rate"}</p>
@@ -294,9 +314,9 @@ export function RateDialog({ open, onOpenChange, currency, zoneId, rate }: {
           <p className="text-muted">This rate would not appear for the sample order above because it falls outside the configured {kind} limits.</p>
         )}
       </div>
-      {rate ? (
+      {rate && !pickup ? (
         <label className="flex min-h-11 items-center gap-2 text-sm">
-          <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Offer this rate at checkout
+          <SharedCheckbox checked={active} onCheckedChange={selectedValue => setActive(selectedValue === true)} /> Offer this rate at checkout
         </label>
       ) : null}
       {problem ? <p role="alert" className="text-xs text-danger">{problem}</p> : null}

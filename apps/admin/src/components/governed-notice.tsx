@@ -3,11 +3,12 @@
 import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { settingsAnswer } from "../lib/settings-write.ts";
 import { APPROVER_HINT } from "../lib/format.ts";
 
 export type ActionFeedback =
   | { kind: "ok"; message: string }
-  | { kind: "pending"; requestId: string; reason: string; level?: number | undefined }
+  | { kind: "pending"; requestId: string; reason: string; level?: number | undefined; notSent?: string }
   | { kind: "error"; message: string }
   /** The engine may or may not have done it (lost answer, 5xx, still running). See lib/action-outcome.ts. */
   | { kind: "unknown"; message: string }
@@ -29,14 +30,14 @@ function StaleNotice({ message }: { message: string }) {
 }
 
 /** `onStartOver`: the way out of an unknown outcome that sending again can never settle (use-governed-action.ts). Only an unknown outcome shows it. */
-export function GovernedFeedback({ feedback, onStartOver }: { feedback: ActionFeedback | null; onStartOver?: (() => void) | null }) {
+export function GovernedFeedback({ feedback, onStartOver, approvalTitle }: { approvalTitle?: string; feedback: ActionFeedback | null; onStartOver?: (() => void) | null }) {
   if (!feedback) return null;
 
   if (feedback.kind === "pending") {
     return (
       <div role="status" className="banner banner-warn">
-        <p className="font-medium text-fg">Needs approval from an owner</p>
-        <p className="mt-0.5 text-xs text-muted" data-testid="approver-hint">{APPROVER_HINT}</p>
+        <p className="font-medium text-fg">{feedback.notSent ?? approvalTitle ?? "Needs approval from an owner"}</p>
+        {!feedback.notSent && <p className="mt-0.5 text-xs text-muted" data-testid="approver-hint">{APPROVER_HINT}</p>}
         <Link href={`/approvals/${feedback.requestId}`} className="mt-2 inline-block text-xs font-medium text-fg underline underline-offset-4">
           View approval request
         </Link>
@@ -74,7 +75,7 @@ export function GovernedFeedback({ feedback, onStartOver }: { feedback: ActionFe
 
 export async function callAdminApi<T = Record<string, unknown>>(
   path: string,
-  options: { method?: string; body?: unknown; idempotencyKey?: string } = {},
+  options: { method?: string; body?: unknown; signal?: AbortSignal; idempotencyKey?: string; settingsWrite?: boolean } = {},
 ): Promise<{
   ok: boolean;
   status: number;
@@ -86,16 +87,18 @@ export async function callAdminApi<T = Record<string, unknown>>(
 }> {
   const normalized = path.startsWith("/") ? path : `/${path}`;
   const headers: Record<string, string> = {};
-  if (options.body !== undefined) headers["content-type"] = "application/json";
+  const multipart = options.body instanceof FormData ? options.body : null;
+  if (!multipart && options.body !== undefined) headers["content-type"] = "application/json";
   if (options.idempotencyKey) headers["idempotency-key"] = options.idempotencyKey;
 
   const res = await fetch(`/api/admin${normalized}`, {
     method: options.method ?? "GET",
+    ...(options.signal ? { signal: options.signal } : {}),
     headers,
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    ...(options.body !== undefined ? { body: multipart ?? JSON.stringify(options.body) } : {}),
   });
 
-  const data = (await res.json().catch(() => null)) as (Record<string, unknown> & T) | null;
+  const data = (options.settingsWrite ? await settingsAnswer(res) : await res.json().catch(() => null)) as (Record<string, unknown> & T) | null;
   const requestId = res.headers.get("x-governance-request");
   if (res.status === 202 && data && data.status === "pending_approval") {
     return {

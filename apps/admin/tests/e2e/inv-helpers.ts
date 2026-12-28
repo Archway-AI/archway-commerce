@@ -22,7 +22,7 @@ export function loadFixture(): InvFixture {
 export async function signIn(page: Page, key: string) {
   await page.context().clearCookies();
   await page.goto("/sign-in");
-  await page.getByLabel("Staff key").fill(key);
+  await page.getByLabel("Staff sign-in key").fill(key);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();

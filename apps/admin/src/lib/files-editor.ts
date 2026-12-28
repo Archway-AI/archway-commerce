@@ -15,6 +15,12 @@ export type AdminFileItem = {
 export type FileKindFilter = "all" | "image" | "video" | "other";
 export type FileSortKey = "newest" | "oldest" | "largest" | "name";
 
+export function fileType(file?: Pick<AdminFileItem, "mimeType" | "kind">): string {
+  const format = file?.mimeType?.split(";")[0]?.split("/")[1];
+  if (format && format !== "octet-stream") return format.replace(/\+xml$/, "").toUpperCase();
+  return file?.kind === "video" ? "Video" : file?.kind === "image" ? "Image" : "—";
+}
+
 export function filePreviewSrc(url: string): string {
   return url.includes("/media/") ? `/api/media/${url.split("/media/")[1]}` : url;
 }
@@ -128,4 +134,14 @@ export function computeResizedDimensions(
     return { width: val, height: Math.max(1, Math.round(val / ratio)) };
   }
   return { width: Math.max(1, Math.round(val * ratio)), height: val };
+}
+
+export async function copyFileText(value: string, clipboard: Pick<Clipboard, "writeText"> | undefined) {
+  if (!clipboard) return false;
+  try {
+    await clipboard.writeText(value);
+    return true;
+  } catch {
+    return false;
+  }
 }

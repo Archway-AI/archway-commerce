@@ -25,7 +25,7 @@ export default async function BulkProductsPage({ searchParams }: { searchParams:
     : null);
 
   return (
-    <Page title="Bulk edit products" breadcrumb={[{ label: "Products", href: "/products" }]} fullWidth>
+    <Page title={error ? "Edit products" : `Edit ${loaded.items.length} product${loaded.items.length === 1 ? "" : "s"}`} breadcrumb={[{ label: "Products", href: "/products" }]} fullWidth>
       {error ? <p role="alert" className="text-danger">{error}</p> : <BulkEditor products={loaded.items} categories={categories} />}
     </Page>
   );

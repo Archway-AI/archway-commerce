@@ -1,5 +1,6 @@
 "use client";
 
+import { DialogFooter } from "@archwayai/ui/ui";
 import { X } from "lucide-react";
 import { useEffect, useId, useRef, type FormEvent, type ReactNode } from "react";
 import { btn } from "./styles.ts";
@@ -12,7 +13,10 @@ export function FormDialog({
   onSubmit,
   submitLabel,
   busy = false,
+  submitDisabled = false,
   destructive = false,
+  filled = false,
+  cancelLabel = "Cancel",
   banner,
   children,
   wide = false,
@@ -23,10 +27,13 @@ export function FormDialog({
   onSubmit: () => void | Promise<void>;
   submitLabel: string;
   busy?: boolean;
+  submitDisabled?: boolean;
   destructive?: boolean;
+  filled?: boolean;
+  cancelLabel?: string;
   banner?: ReactNode;
   children: ReactNode;
-  wide?: boolean;
+  wide?: boolean | "medium";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -51,29 +58,29 @@ export function FormDialog({
       onClick={(e) => {
         if (e.target === ref.current) onClose();
       }}
-      className={`m-auto w-[calc(100vw-2rem)] ${wide ? "max-w-2xl" : "max-w-md"} rounded-[var(--radius-lg)] border border-line-strong bg-surface p-0 text-fg shadow-xl backdrop:bg-black/40`}
+      className={`m-auto w-[calc(100vw-2rem)] ${wide === "medium" ? "max-w-[36rem]" : wide ? "max-w-2xl" : "max-w-[30rem]"} rounded-[var(--radius-lg)] border border-line-strong bg-surface p-0 text-fg shadow-xl backdrop:bg-black/40`}
     >
       <form onSubmit={submit} className="flex max-h-[85vh] flex-col">
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
-          <h2 id={titleId} className="text-sm font-semibold">
+        <div className="flex items-center justify-between gap-3 px-6 pt-5">
+          <h2 id={titleId} className="text-lg font-semibold break-words">
             {title}
           </h2>
           <button type="button" onClick={onClose} aria-label="Close" className="rounded-[var(--radius-sm)] p-1 text-muted hover:bg-hover hover:text-fg">
             <X className="size-4" aria-hidden />
           </button>
         </div>
-        <div className="space-y-3 overflow-y-auto px-4 py-4">
+        <div className="space-y-3 overflow-y-auto px-6 pt-2 text-sm">
           {banner}
           {children}
         </div>
-        <div className="flex justify-end gap-2 border-t border-line px-4 py-3">
+        <DialogFooter className="[--aui-dialog-pad:0px] px-4">
           <button type="button" onClick={onClose} className={btn.secondary}>
-            Cancel
+            {cancelLabel}
           </button>
-          <button type="submit" disabled={busy} className={destructive ? btn.danger : btn.primary}>
+          <button type="submit" disabled={busy || submitDisabled} className={destructive ? filled ? `${btn.primary} bg-danger! text-white! hover:bg-danger/90!` : btn.danger : btn.primary}>
             {busy ? "Working…" : submitLabel}
           </button>
-        </div>
+        </DialogFooter>
       </form>
     </dialog>
   );

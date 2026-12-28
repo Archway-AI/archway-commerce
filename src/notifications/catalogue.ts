@@ -119,18 +119,21 @@ export const isNotificationHandle = (value: unknown): value is NotificationHandl
 
 /**
  * Every default body's frame. Its styles, logo and notes come from `brand` (src/checkout/theme.ts emailBrand), which Archway builds from the shop's
- * parsed checkout theme: style strings from validated tokens, the logo only while it is on one of the shop's hosts, and the notes as plain text. With
- * no theme every `brand` string is the one this frame held before themes, and the notes are empty, so the mail is unchanged byte for byte.
+ * parsed checkout theme: style strings from validated tokens, the logo only while it is on one of the shop's hosts, and the notes as plain text. Without
+ * a theme the default template supplies its own header and primary action. Custom templates retain their original brand tokens.
  */
-const emailShell = (titleExpr: string, inner: string): string => `<!doctype html>
+const emailShell = (titleExpr: string, inner: string, staff = false): string => `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${titleExpr}</title></head>
-<body style="{{ brand.body_style }}">
-<div style="{{ brand.card_style }}">
-{% if brand.themed %}<div style="{{ brand.header_style }}">{% if brand.logo_url != blank %}<img src="{{ brand.logo_url }}" alt="{{ shop.name }}" height="{{ brand.logo_height }}" style="display:block;border:0;height:{{ brand.logo_height }}px;width:auto;max-width:100%;">{% else %}{{ shop.name }}{% endif %}</div>{% else %}<p style="margin:0 0 16px;font-size:14px;letter-spacing:.04em;text-transform:uppercase;color:#4a4a4a;">{{ shop.name }}</p>{% endif %}{% if brand.header_note != blank %}
+<body style="{% if brand.themed %}{{ brand.body_style }}{% else %}margin:0;background:#ffffff;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.45;color:#1a1a1a;{% endif %}">
+<div style="{% if brand.themed %}{{ brand.card_style }}{% else %}max-width:600px;margin:0 auto;padding:16px;box-sizing:border-box;border-radius:12px;overflow-wrap:anywhere;{% endif %}">
+{% if brand.themed %}<div style="{{ brand.header_style }}">{% if brand.logo_url != blank %}<img src="{{ brand.logo_url }}" alt="{{ shop.name }}" height="{{ brand.logo_height }}" style="display:block;border:0;height:{{ brand.logo_height }}px;width:auto;max-width:100%;">{% else %}{{ shop.name }}{% endif %}</div>{% else %}<p style="margin:0 0 12px;font-size:14px;font-weight:500;color:#1a1a1a;">{{ shop.name }}</p>{% endif %}{% if brand.header_note != blank %}
 <p style="margin:0 0 16px;font-size:14px;color:#4a4a4a;">{{ brand.header_note }}</p>{% endif %}
+<div style="min-height:240px;">
 ${inner}{% if copy.footer_text != blank %}
-<p style="margin:24px 0 0;">{{ copy.footer_text }}</p>{% endif %}{% if brand.footer_note != blank %}
+<p style="margin:24px 0 0;padding-top:16px;border-top:1px solid #e5e5e0;">{{ copy.footer_text }}</p>{% endif %}
+</div>
+<footer style="margin:12px -16px 0;padding:12px 16px 0;border-top:1px solid #eaeaea;font-size:14px;${staff ? "font-weight:500;" : ""}">{{ shop.name }}</footer>{% if brand.footer_note != blank %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">{{ brand.footer_note }}</p>{% endif %}
 </div>
 </body>
@@ -138,6 +141,18 @@ ${inner}{% if copy.footer_text != blank %}
 
 /** A link's style: the theme's accent (brand.link_style). */
 const LINK = "{{ brand.link_style }}";
+
+const staffButton = (url: string, label: string) =>
+  `{% if ${url} != blank %}<p style="margin:12px 0 0;"><a href="{{ ${url} }}" style="display:inline-block;background:#1c1917;color:white;text-decoration:none;border-radius:6px;padding:7px 12px;font-size:13px;line-height:18px;font-weight:500;">${label}</a></p><p style="margin:4px 0 0;font-size:13px;color:#57534e;">Use the button above to act in Admin.</p>{% endif %}`;
+
+const SHIPMENT_TRACKING = `{% if fulfillment.tracking_number != "" or fulfillment.tracking_url != "" %}<h2 style="font-size:18px;margin:24px 0 8px;">Tracking</h2>
+<p style="margin:0;">{% if fulfillment.tracking_company != "" %}{{ fulfillment.tracking_company }}<br>{% endif %}{% if fulfillment.tracking_number != "" %}Tracking number: <strong>{{ fulfillment.tracking_number }}</strong>{% endif %}</p>
+{% if fulfillment.tracking_url != "" %}<p style="margin:16px 0 0;"><a href="{{ fulfillment.tracking_url }}" style="${LINK}">Track shipment</a></p>{% endif %}{% endif %}
+{% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="{% if brand.themed %}{{ brand.link_style }}{% else %}color:#57534e;text-decoration:none;{% endif %}">Check your order status</a></p>{% endif %}`;
+
+// The provider supplies a decimal amount. Keep every digit, including whole major units.
+const DISPUTE_AMOUNT = '{% case dispute.currency %}{% when "USD" %}${{ dispute.amount }}{% when "GBP" %}£{{ dispute.amount }}{% when "EUR" %}€{{ dispute.amount }}{% when "JPY" %}¥{{ dispute.amount }}{% else %}{{ dispute.amount }} {{ dispute.currency }}{% endcase %}';
+const DISPUTE_REASON = `{% if dispute.reason == "fraudulent" %}Suspected fraud{% elsif dispute.reason == blank %}Not known{% else %}{{ dispute.reason | replace: "_", " " | capitalize }}{% endif %}`;
 
 const SHOP_VARS: readonly VariableDoc[] = [
   { name: "shop.name", description: "Store name" },
@@ -220,29 +235,35 @@ const BASE_CATALOGUE: Record<NotificationHandle, BaseSpec> = {
     defaultSubject: "Order {{ name }} confirmed",
     defaultBody: emailShell(
       "Order {{ name }} confirmed",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Thank you for your order</h1>
+      `<h1 style="font-size:24px;font-weight:600;margin:0 0 8px;">Thank you for your order</h1>
 <p style="margin:0 0 16px;">Order <strong>{{ name }}</strong> is confirmed. We will email you again if anything changes.</p>
-<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
-<caption style="text-align:left;font-size:18px;font-weight:700;padding-bottom:8px;">Items</caption>
-<thead><tr><th scope="col" style="${CSS.cell}text-align:left;font-weight:700;">Item</th><th scope="col" style="${CSS.cell}${CSS.right}font-weight:700;">Price</th></tr></thead>
+{% if confirmation_url != "" %}<p style="margin:0 0 16px;"><a href="{{ confirmation_url }}" style="${LINK}">View your order confirmation page</a></p>{% endif %}
+<table aria-label="Items" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;border-top:1px solid #e5e5e0;">
+<thead style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);"><tr><th scope="col">Item</th><th scope="col">Price</th></tr></thead>
 <tbody>
-{% for line in line_items %}<tr><td style="${CSS.cell}">{{ line.title }}{% if line.variant_title != "" and line.variant_title != "Default Title" %}<br><span style="color:#4a4a4a;">{{ line.variant_title }}</span>{% endif %}{% for p in line.properties %}<br><span style="color:#4a4a4a;">{{ p.first }}: {{ p.last }}</span>{% endfor %}<br><span style="color:#4a4a4a;">Quantity: {{ line.quantity }}</span></td><td style="${CSS.cell}${CSS.right}">{{ line.original_line_price | money_with_currency }}</td></tr>
-{% endfor %}</tbody>
+{% for line in line_items %}<tr>
+<td style="${CSS.cell}">
+<table role="presentation" cellspacing="0" cellpadding="0"><tr>
+<td style="padding-right:12px;"><div aria-hidden="true" style="width:48px;line-height:48px;text-align:center;border-radius:8px;background:#f5f5f4;color:#57534e;font-size:18px;">{{ line.title | strip | slice: 0, 1 | upcase }}</div></td>
+<td style="font-size:13px;"><span style="font-size:14px;font-weight:500;">{{ line.title }}</span>{% if line.variant_title != "" and line.variant_title != "Default Title" %}<br><span style="color:#4a4a4a;">{{ line.variant_title }}</span>{% endif %}{% for p in line.properties %}<br><span style="color:#4a4a4a;">{{ p.first }}: {{ p.last }}</span>{% endfor %}<br><span style="color:#4a4a4a;">Quantity: {{ line.quantity }}</span></td>
+</tr></table>
+</td>
+<td style="${CSS.cell}${CSS.right}vertical-align:middle;">{{ line.original_line_price | money_with_currency }}</td>
+</tr>{% endfor %}</tbody>
 </table>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin-top:16px;">
 <caption style="text-align:left;font-size:18px;font-weight:700;padding-bottom:8px;">Order summary</caption>
 <tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Subtotal</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ subtotal_price | money_with_currency }}</td></tr>
 {% if discounts_amount > 0 %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Discount{% if discounts.size > 0 %} ({% for d in discounts %}{{ d.code }}{% unless forloop.last %}, {% endunless %}{% endfor %}){% endif %}</th><td style="${CSS.cell}${CSS.right}font-weight:400;">&minus;{{ discounts_amount | money_with_currency }}</td></tr>
-{% endif %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Shipping</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ shipping_price | money_with_currency }}</td></tr>
+{% endif %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-size:13px;color:#57534e;font-weight:400;">Shipping</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ shipping_price | money_with_currency }}</td></tr>
 <tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">{% if taxes_included %}Included tax{% else %}Tax{% endif %}</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ tax_price | money_with_currency }}</td></tr>
-<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:700;">Total</th><td style="${CSS.cell}${CSS.right}font-weight:700;">{{ total_price | money_with_currency }}</td></tr>
+<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:500;">Total</th><td style="${CSS.cell}${CSS.right}font-weight:500;">{{ total_price | money_with_currency }}</td></tr>
 </table>
 {% if shipping_address.lines.size > 0 %}<h2 style="font-size:18px;margin:24px 0 8px;">Shipping address</h2>
 <p style="margin:0;">{% for addr_line in shipping_address.lines %}{{ addr_line }}{% unless forloop.last %}<br>{% endunless %}{% endfor %}</p>{% endif %}
 {% if gift_cards.size > 0 %}<h2 style="font-size:18px;margin:24px 0 8px;">Your gift cards</h2>
 {% for gc in gift_cards %}<p style="margin:0 0 4px;"><code>{{ gc.code }}</code> &middot; {{ gc.initial_value | money_with_currency }}</p>
 {% endfor %}{% endif %}
-{% if confirmation_url != "" %}<p style="margin:24px 0 0;"><a href="{{ confirmation_url }}" style="${LINK}">View your order confirmation page</a></p>{% endif %}
 {% if order_status_url != "" %}<p style="margin:8px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">Check your order status</a></p>{% endif %}`,
     ),
     defaultText: `{{ shop.name }}
@@ -252,7 +273,9 @@ const BASE_CATALOGUE: Record<NotificationHandle, BaseSpec> = {
 {% endif %}{% if copy.heading != blank %}{{ copy.heading }}
 
 {% else %}Thank you for your order. {% endif %}{% if copy.intro_text != blank %}{{ copy.intro_text }}{% else %}Order {{ name }} is confirmed.{% endif %}
-
+{% if confirmation_url != "" %}
+{% if copy.cta_label != blank %}{{ copy.cta_label }}{% else %}View your order confirmation page{% endif %}: {{ confirmation_url }}
+{% endif %}
 Items
 {% for line in line_items %}- {{ line.title }}{% if line.variant_title != "" and line.variant_title != "Default Title" %} ({{ line.variant_title }}){% endif %}, quantity {{ line.quantity }}: {{ line.original_line_price | money_with_currency }}{% for p in line.properties %}
   {{ p.first }}: {{ p.last }}{% endfor %}
@@ -268,12 +291,11 @@ Shipping address
 {% endfor %}{% endif %}{% if gift_cards.size > 0 %}
 Your gift cards
 {% for gc in gift_cards %}{{ gc.code }}: {{ gc.initial_value | money_with_currency }}
-{% endfor %}{% endif %}{% if confirmation_url != "" %}
-{% if copy.cta_label != blank %}{{ copy.cta_label }}{% else %}View your order confirmation page{% endif %}: {{ confirmation_url }}
-{% endif %}{% if order_status_url != "" %}Check your order status: {{ order_status_url }}
+{% endfor %}{% endif %}{% if order_status_url != "" %}Check your order status: {{ order_status_url }}
 {% endif %}{% if copy.footer_text != blank %}
 {{ copy.footer_text }}
-{% endif %}{% if brand.footer_note != blank %}
+{% endif %}
+{{ shop.name }}{% if brand.footer_note != blank %}
 {{ brand.footer_note }}
 {% endif %}`,
   },
@@ -297,7 +319,7 @@ Your gift cards
     defaultSubject: "Changes to order {{ name }}",
     defaultBody: emailShell(
       "Changes to order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your order was updated</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your order was updated</h1>
 <p style="margin:0 0 16px;">Order <strong>{{ name }}</strong> has been edited. Here is your updated summary.</p>
 {% if order_edit.additions.size > 0 %}<h2 style="font-size:18px;margin:16px 0 8px;">Added</h2>
 <ul style="margin:0 0 8px;padding-left:20px;">{% for item in order_edit.additions %}<li>{{ item.title }}, quantity {{ item.quantity }}</li>{% endfor %}</ul>
@@ -330,10 +352,10 @@ Your gift cards
       { name: "total_price", description: "Amount due (use | money_with_currency)" },
       { name: "customer.first_name", description: "Customer first name" },
     ],
-    defaultSubject: "Invoice for order {{ name }}",
+    defaultSubject: "Invoice for draft {{ name }}",
     defaultBody: emailShell(
-      "Invoice for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Invoice for order {{ name }}</h1>
+      "Invoice for draft {{ name }}",
+      `<h1 style="font-size:18px;margin:0 0 8px;">Invoice for draft {{ name }}</h1>
 <p style="margin:0 0 16px;">Amount due: <strong>{{ total_price | money_with_currency }}</strong>.</p>
 {% if draft_order.invoice_url != "" %}<p style="margin:24px 0 0;"><a href="{{ draft_order.invoice_url }}" style="${LINK}">Pay this invoice</a></p>{% endif %}`,
     ),
@@ -355,11 +377,11 @@ Your gift cards
       { name: "total_price", description: "Order total (use | money_with_currency)" },
       { name: "customer.first_name", description: "Customer first name" },
     ],
-    defaultSubject: "Order {{ name }} cancelled",
+    defaultSubject: "Order {{ name }} was canceled",
     defaultBody: emailShell(
-      "Order {{ name }} cancelled",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Order {{ name }} cancelled</h1>
-<p style="margin:0 0 16px;">Your order {{ name }} has been cancelled.</p>
+      "Order {{ name }} was canceled",
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your order was canceled</h1>
+<p style="margin:0 0 16px;">Your order {{ name }} was canceled.</p>
 {% if cancel_reason != "" %}<p style="margin:0 0 16px;color:#4a4a4a;">Reason: {{ cancel_reason }}</p>{% endif %}`,
     ),
   },
@@ -385,7 +407,7 @@ Your gift cards
     defaultSubject: "Refund for order {{ name }}",
     defaultBody: emailShell(
       "Refund for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your refund is on its way</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your refund is on its way</h1>
 <p style="margin:0 0 16px;">We refunded <strong>{{ refund.amount | money_with_currency }}</strong> for order <strong>{{ name }}</strong>. It can take 5 to 10 business days to appear on your statement.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <caption style="text-align:left;font-size:18px;font-weight:700;padding-bottom:8px;">Refund summary</caption>
@@ -416,7 +438,7 @@ Your gift cards
     defaultSubject: "You left something in your cart at {{ shop.name }}",
     defaultBody: emailShell(
       "You left something in your cart at {{ shop.name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Still thinking it over?</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Still thinking it over?</h1>
 <p style="margin:0 0 16px;">You started checking out and did not finish. Your items are below. We cannot hold stock for you, so they may sell out.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <caption style="text-align:left;font-size:18px;font-weight:700;padding-bottom:8px;">In your cart</caption>
@@ -443,7 +465,7 @@ Your gift cards
     defaultSubject: "Order {{ name }} has shipped",
     defaultBody: emailShell(
       "Order {{ name }} has shipped",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your order is on its way</h1>
+      `<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">Your order is on its way</h1>
 <p style="margin:0 0 16px;">Order {{ name }} has shipped. Here is what is in this shipment and how to follow it.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <caption style="text-align:left;font-size:18px;font-weight:700;padding-bottom:8px;">In this shipment</caption>
@@ -451,9 +473,7 @@ Your gift cards
 {% for item in fulfillment.fulfillment_line_items %}<tr><td style="${CSS.cell}">{{ item.line_item.title }}{% if item.line_item.variant_title != "" and item.line_item.variant_title != "Default Title" %}<br><span style="color:#4a4a4a;">{{ item.line_item.variant_title }}</span>{% endif %}{% for p in item.line_item.properties %}<br><span style="color:#4a4a4a;">{{ p.first }}: {{ p.last }}</span>{% endfor %}</td><td style="${CSS.cell}${CSS.right}">Quantity: {{ item.quantity }}</td></tr>
 {% endfor %}</tbody>
 </table>
-{% if fulfillment.tracking_number != "" or fulfillment.tracking_url != "" %}<h2 style="font-size:18px;margin:24px 0 8px;">Tracking</h2>
-<p style="margin:0;">{% if fulfillment.tracking_company != "" %}{{ fulfillment.tracking_company }}<br>{% endif %}{% if fulfillment.tracking_number != "" %}Tracking number: <strong>{{ fulfillment.tracking_number }}</strong>{% endif %}{% if fulfillment.tracking_url != "" %}<br><a href="{{ fulfillment.tracking_url }}" style="${LINK}">Track your package</a>{% endif %}</p>{% endif %}
-{% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">Check your order status</a></p>{% endif %}`,
+${SHIPMENT_TRACKING}`,
     ),
   },
 
@@ -470,7 +490,7 @@ Your gift cards
     defaultSubject: "Shipping update for order {{ name }}",
     defaultBody: emailShell(
       "Shipping update for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your tracking information changed</h1>
+      `<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">Your tracking details changed</h1>
 <p style="margin:0 0 16px;">The tracking information for your shipment of order {{ name }} changed. This is the current information.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <caption style="text-align:left;font-size:18px;font-weight:700;padding-bottom:8px;">In this shipment</caption>
@@ -478,9 +498,7 @@ Your gift cards
 {% for item in fulfillment.fulfillment_line_items %}<tr><td style="${CSS.cell}">{{ item.line_item.title }}{% if item.line_item.variant_title != "" and item.line_item.variant_title != "Default Title" %}<br><span style="color:#4a4a4a;">{{ item.line_item.variant_title }}</span>{% endif %}{% for p in item.line_item.properties %}<br><span style="color:#4a4a4a;">{{ p.first }}: {{ p.last }}</span>{% endfor %}</td><td style="${CSS.cell}${CSS.right}">Quantity: {{ item.quantity }}</td></tr>
 {% endfor %}</tbody>
 </table>
-{% if fulfillment.tracking_number != "" or fulfillment.tracking_url != "" %}<h2 style="font-size:18px;margin:24px 0 8px;">Tracking</h2>
-<p style="margin:0;">{% if fulfillment.tracking_company != "" %}{{ fulfillment.tracking_company }}<br>{% endif %}{% if fulfillment.tracking_number != "" %}Tracking number: <strong>{{ fulfillment.tracking_number }}</strong>{% endif %}{% if fulfillment.tracking_url != "" %}<br><a href="{{ fulfillment.tracking_url }}" style="${LINK}">Track your package</a>{% endif %}</p>{% endif %}
-{% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">Check your order status</a></p>{% endif %}`,
+${SHIPMENT_TRACKING}`,
     ),
   },
 
@@ -497,7 +515,7 @@ Your gift cards
     defaultSubject: "Order {{ name }} is out for delivery",
     defaultBody: emailShell(
       "Order {{ name }} is out for delivery",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your order is out for delivery</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your order is out for delivery</h1>
 <p style="margin:0 0 16px;">Your shipment for order <strong>{{ name }}</strong> is out for delivery today.</p>
 {% if fulfillment.tracking_number != "" or fulfillment.tracking_url != "" %}<p style="margin:0 0 16px;">{% if fulfillment.tracking_company != "" %}{{ fulfillment.tracking_company }} &middot; {% endif %}{% if fulfillment.tracking_number != "" %}Tracking: <strong>{{ fulfillment.tracking_number }}</strong>{% endif %}{% if fulfillment.tracking_url != "" %}<br><a href="{{ fulfillment.tracking_url }}" style="${LINK}">Track your package</a>{% endif %}</p>{% endif %}
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">Check your order status</a></p>{% endif %}`,
@@ -517,7 +535,7 @@ Your gift cards
     defaultSubject: "Order {{ name }} has been delivered",
     defaultBody: emailShell(
       "Order {{ name }} has been delivered",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your order has been delivered</h1>
+      `<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">Your order was delivered</h1>
 <p style="margin:0 0 16px;">Your shipment for order <strong>{{ name }}</strong> has been delivered.</p>
 {% if fulfillment.tracking_number != "" %}<p style="margin:0 0 16px;">Tracking number: <strong>{{ fulfillment.tracking_number }}</strong></p>{% endif %}
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">View your order</a></p>{% endif %}`,
@@ -543,9 +561,10 @@ Your gift cards
     defaultSubject: "Order {{ name }} is ready for pickup",
     defaultBody: emailShell(
       "Order {{ name }} is ready for pickup",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Order {{ name }} is ready for pickup</h1>
-{% if location.name != "" %}<p style="margin:0 0 16px;">Collect your order at {{ location.name }}.</p>{% else %}<p style="margin:0 0 16px;">You can collect your order now.</p>{% endif %}
-{% if location.address != "" %}<p style="margin:0 0 16px;color:#4a4a4a;">{{ location.address }}</p>{% endif %}`,
+      `<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">Your order is ready</h1>
+{% if location.name != "" %}<p style="margin:0 0 16px;">Collect order {{ name }} at {{ location.name }}.</p>{% else %}<p style="margin:0 0 16px;">You can collect order {{ name }} now.</p>{% endif %}
+{% if location.address != "" %}<p style="margin:0 0 16px;color:#4a4a4a;">{{ location.address }}</p>{% endif %}
+{% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">View your order</a></p>{% endif %}`,
     ),
   },
 
@@ -569,10 +588,10 @@ Your gift cards
     defaultSubject: "Your gift card from {{ shop.name }}",
     defaultBody: emailShell(
       "Your gift card from {{ shop.name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your gift card</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">You received a gift card</h1>
 <p style="margin:0 0 16px;">Your {{ gift_card.initial_value | money_with_currency }} gift card is ready to use.</p>
 <p style="margin:0 0 16px;">Gift card code: <code>{{ gift_card.code }}</code></p>
-{% if gift_card.expires_on != "" %}<p style="margin:0;color:#4a4a4a;">Expires on: {{ gift_card.expires_on }}</p>{% endif %}`,
+{% if gift_card.expires_on != "" %}<p style="margin:0;color:#4a4a4a;">Expires on: {{ gift_card.expires_on | calendar_day }}</p>{% endif %}`,
     ),
   },
 
@@ -595,10 +614,10 @@ Your gift cards
     defaultSubject: "Customer account activation for {{ shop.name }}",
     defaultBody: emailShell(
       "Customer account activation",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Activate your account</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">You're invited</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, you have been invited to activate your customer account at {{ shop.name }}.</p>{% if invite.custom_message != blank %}
 <p style="margin:0 0 16px;">{{ invite.custom_message }}</p>{% endif %}
-{% if customer.account_activation_url != "" %}<p style="margin:24px 0 0;"><a href="{{ customer.account_activation_url }}" style="${LINK}">Activate your account</a></p>{% endif %}`,
+{% if customer.account_activation_url != "" %}<p style="margin:24px 0 0;"><a href="{{ customer.account_activation_url }}" style="${LINK}">Open your account</a></p>{% endif %}`,
     ),
   },
 
@@ -620,9 +639,9 @@ Your gift cards
     defaultSubject: "Welcome to {{ shop.name }}",
     defaultBody: emailShell(
       "Welcome to {{ shop.name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Welcome to {{ shop.name }}</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your account is ready</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, your customer account is active. You can view your order history and manage your details any time.</p>
-{% if customer.account_url != "" %}<p style="margin:24px 0 0;"><a href="{{ customer.account_url }}" style="${LINK}">Visit your account</a></p>{% endif %}`,
+{% if customer.account_url != "" %}<p style="margin:24px 0 0;"><a href="{{ customer.account_url }}" style="${LINK}">Sign in</a></p>{% endif %}`,
     ),
   },
 
@@ -644,7 +663,7 @@ Your gift cards
     defaultSubject: "Reset your password for {{ shop.name }}",
     defaultBody: emailShell(
       "Reset your password",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Reset your password</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Reset your password</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, follow the link below to reset your password for {{ shop.name }}.</p>
 {% if customer.reset_password_url != "" %}<p style="margin:24px 0 0;"><a href="{{ customer.reset_password_url }}" style="${LINK}">Reset your password</a></p>{% endif %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">If you did not request a password reset, you can safely ignore this email.</p>`,
@@ -669,7 +688,7 @@ Your gift cards
     defaultSubject: "Return request received for order {{ name }}",
     defaultBody: emailShell(
       "Return request received for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">We received your return request</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">We received your request</h1>
 <p style="margin:0 0 16px;">Your return request <strong>{{ return.name }}</strong> for order <strong>{{ name }}</strong> is being reviewed.</p>
 <ul>{% for item in return.return_line_items %}<li>{{ item.title }} (Quantity: {{ item.quantity }})</li>{% endfor %}</ul>`,
     ),
@@ -693,7 +712,7 @@ Your gift cards
     defaultSubject: "Return approved for order {{ name }}",
     defaultBody: emailShell(
       "Return approved for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your return was approved</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your return was approved</h1>
 <p style="margin:0 0 16px;">Return <strong>{{ return.name }}</strong> for order <strong>{{ name }}</strong> has been approved. Please ship the approved items back to us.</p>
 <ul>{% for item in return.return_line_items %}<li>{{ item.title }} (Quantity: {{ item.quantity }})</li>{% endfor %}</ul>`,
     ),
@@ -718,7 +737,7 @@ Your gift cards
     defaultSubject: "Return request declined for order {{ name }}",
     defaultBody: emailShell(
       "Return request declined for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your return request was declined</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your return was declined</h1>
 <p style="margin:0 0 16px;">We could not approve return <strong>{{ return.name }}</strong> for order <strong>{{ name }}</strong>.</p>
 {% if return.decline_reason != "" %}<p style="margin:0 0 8px;">Reason: {{ return.decline_reason }}</p>{% endif %}
 {% if return.decline_note != "" %}<p style="margin:0;color:#4a4a4a;">{{ return.decline_note }}</p>{% endif %}`,
@@ -742,8 +761,8 @@ Your gift cards
     defaultSubject: "Return received for order {{ name }}",
     defaultBody: emailShell(
       "Return received for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Return received for order {{ name }}</h1>
-<p style="margin:0 0 16px;">We received your returned items.</p>`,
+      `<h1 style="font-size:18px;margin:0 0 8px;">We received your return</h1>
+<p style="margin:0 0 16px;">Your items from order {{ name }} arrived.</p>`,
     ),
   },
 
@@ -766,7 +785,7 @@ Your gift cards
     defaultSubject: "Exchange confirmation for order {{ name }}",
     defaultBody: emailShell(
       "Exchange confirmation for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your exchange is confirmed</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your exchange is confirmed</h1>
 <p style="margin:0 0 16px;">Exchange <strong>{{ exchange.name }}</strong> for order <strong>{{ name }}</strong> has been created.</p>
 <h2 style="font-size:18px;margin:16px 0 8px;">Replacement items</h2>
 <ul>{% for item in exchange.add_items %}<li>{{ item.title }} (Quantity: {{ item.quantity }})</li>{% endfor %}</ul>`,
@@ -783,6 +802,7 @@ Your gift cards
     defaultEnabled: true,
     topic: "staff_notifications/new_order",
     variables: [
+      { name: "admin_url", description: "Link to this record in Admin" },
       ...SHOP_VARS,
       { name: "name", description: "Order name (for example #1001)" },
       { name: "email", description: "Customer email address" },
@@ -793,9 +813,16 @@ Your gift cards
     defaultSubject: "New order {{ name }}",
     defaultBody: emailShell(
       "New order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">New order {{ name }}</h1>
-<p style="margin:0 0 8px;">Customer: {{ email }}</p>
-<p style="margin:0 0 16px;">Order total: {{ total_price | money_with_currency }}.</p>`,
+      `{% if copy.heading != blank or email == blank %}
+<h1 style="font-size:18px;margin:0 0 8px;">New order {{ name }}</h1>
+{% if email != blank %}<p style="margin:0 0 8px;">Customer: {{ email }}</p>{% endif %}
+{% else %}
+<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">{{ email }} placed an order</h1>
+{% endif %}
+<p style="margin:0 0 8px;">Order {{ name }}</p>
+<p style="margin:0 0 16px;">Order total: {{ total_price | money_with_currency }}.</p>
+${staffButton("admin_url", "Open order")}`,
+      true,
     ),
   },
 
@@ -813,14 +840,22 @@ Your gift cards
       { name: "name", description: "Order name (for example #1001)" },
       { name: "return.name", description: "Return identifier" },
       { name: "customer.email", description: "Customer email address" },
-      { name: "return.return_line_items", description: "Items requested for return" },
+      { name: "return.return_line_items", description: "Items requested for return, including reason and customer_note" },
+      { name: "return.review_url", description: "Link to the return in Admin" },
     ],
     defaultSubject: "New return request {{ return.name }} for order {{ name }}",
     defaultBody: emailShell(
       "New return request {{ return.name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">New return request</h1>
-<p style="margin:0 0 16px;">Return <strong>{{ return.name }}</strong> was requested for order <strong>{{ name }}</strong> by {{ customer.email }}.</p>
-<ul>{% for item in return.return_line_items %}<li>{{ item.title }} (Quantity: {{ item.quantity }})</li>{% endfor %}</ul>`,
+      `{% if copy.heading != blank or customer.email == blank %}
+<h1 style="font-size:18px;margin:0 0 8px;">New return request</h1>
+{% if customer.email != blank %}<p style="margin:0 0 8px;">Customer: {{ customer.email }}</p>{% endif %}
+{% else %}
+<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">{{ customer.email }} requested a return</h1>
+{% endif %}
+<p style="margin:0 0 16px;">Return <strong>{{ return.name }}</strong> was requested for order <strong>{{ name }}</strong>.</p>
+{% for item in return.return_line_items %}<p style="margin:0 0 8px;">{{ item.quantity }} {{ item.title }}.{% if item.reason != blank and item.reason != "UNKNOWN" %} Reason given: {{ item.reason | downcase | replace: "_", " " }}.{% endif %}{% if item.customer_note != blank %}<br>Note: {{ item.customer_note }}{% endif %}</p>{% endfor %}
+${staffButton("return.review_url", "Review return")}`,
+      true,
     ),
   },
 
@@ -845,7 +880,7 @@ Your gift cards
     defaultSubject: "Low stock alert: {{ inventory_level.product_title }} ({{ inventory_level.available }} left)",
     defaultBody: emailShell(
       "Low stock alert",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Low stock alert</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Low stock alert</h1>
 <p style="margin:0 0 16px;"><strong>{{ inventory_level.product_title }}</strong>{% if inventory_level.variant_title != "" and inventory_level.variant_title != "Default Title" %} ({{ inventory_level.variant_title }}){% endif %} is low on stock at {{ inventory_level.location_name }}.</p>
 <p style="margin:0;">SKU: {{ inventory_level.sku }}<br>Available: <strong>{{ inventory_level.available }}</strong> (threshold: {{ inventory_level.threshold }})</p>`,
     ),
@@ -871,7 +906,7 @@ Your gift cards
     defaultSubject: "Balance due on order {{ name }}",
     defaultBody: emailShell(
       "Balance due on order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">A balance is due on your order</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">A balance is due on your order</h1>
 <p style="margin:0 0 16px;">Order <strong>{{ name }}</strong> has <strong>{{ outstanding_amount | money_with_currency }}</strong> left to pay.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Order total</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ total_price | money_with_currency }}</td></tr>
@@ -900,7 +935,7 @@ Your gift cards
     defaultSubject: "Your link to order {{ name }}",
     defaultBody: emailShell(
       "Your link to order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Here is your order link</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Here is your order link</h1>
 <p style="margin:0 0 16px;">Use the link below to see the latest on order <strong>{{ name }}</strong>.</p>
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">Open your order</a></p>{% endif %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">If you did not ask for this link, you can ignore this email. Nobody can change your order with it.</p>`,
@@ -928,7 +963,7 @@ Your gift cards
     defaultSubject: "Payment received for order {{ name }}",
     defaultBody: emailShell(
       "Payment received for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">We received your payment</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">We received your payment</h1>
 <p style="margin:0 0 16px;">Thank you. We recorded <strong>{{ transaction.amount | money_with_currency }}</strong> against order <strong>{{ name }}</strong>.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 {% if transaction.gateway_display_name != blank %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Paid with</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ transaction.gateway_display_name }}</td></tr>
@@ -958,7 +993,7 @@ Your gift cards
     defaultSubject: "Payment cleared for order {{ name }}",
     defaultBody: emailShell(
       "Payment cleared for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your payment has cleared</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your payment has cleared</h1>
 <p style="margin:0 0 16px;">Good news: the payment for order <strong>{{ name }}</strong> went through, and we are getting your order ready.</p>
 <p style="margin:0 0 16px;">Amount paid: <strong>{{ total_price | money_with_currency }}</strong></p>
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">Follow your order</a></p>{% endif %}`,
@@ -984,7 +1019,7 @@ Your gift cards
     defaultSubject: "Payment for order {{ name }} did not clear",
     defaultBody: emailShell(
       "Payment for order {{ name }} did not clear",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your payment did not clear</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your payment did not clear</h1>
 <p style="margin:0 0 16px;">The payment for order <strong>{{ name }}</strong> was not completed, so we cannot send this order.</p>
 <p style="margin:0 0 16px;">If you still want these items, you are welcome to place the order again with another payment method. Reply to this email if you need a hand.</p>
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">View your order</a></p>{% endif %}`,
@@ -1012,7 +1047,7 @@ Your gift cards
     defaultSubject: "{% if invoice.overdue %}Overdue payment{% else %}Payment reminder{% endif %} for order {{ name }}",
     defaultBody: emailShell(
       "Payment reminder for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">A friendly payment reminder</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">A friendly payment reminder</h1>
 <p style="margin:0 0 16px;">{% if invoice.overdue %}The payment for order <strong>{{ name }}</strong> was due on {{ invoice.due_date }} and has not reached us yet.{% else %}The payment for order <strong>{{ name }}</strong> is due on {{ invoice.due_date }}.{% endif %}</p>
 <p style="margin:0 0 16px;">Amount due: <strong>{{ outstanding_amount | money_with_currency }}</strong></p>
 {% if invoice.url != blank %}<p style="margin:24px 0 0;"><a href="{{ invoice.url }}" style="${LINK}">Pay now</a></p>{% endif %}
@@ -1037,7 +1072,7 @@ Your gift cards
     defaultSubject: "We couldn't complete your payment",
     defaultBody: emailShell(
       "We couldn't complete your payment",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your payment didn't go through</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your payment didn't go through</h1>
 <p style="margin:0 0 16px;">The payment you tried at {{ shop.name }} could not be completed.</p>
 <p style="margin:0 0 16px;">You can return to checkout to try again or choose a different payment method.</p>
 {% if checkout.url != blank %}<p style="margin:24px 0 0;"><a href="{{ checkout.url }}" style="${LINK}">Return to checkout</a></p>{% endif %}
@@ -1058,7 +1093,7 @@ Your gift cards
     defaultSubject: "Order {{ name }} was picked up",
     defaultBody: emailShell(
       "Order {{ name }} was picked up",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Thanks for picking up your order</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Thanks for picking up your order</h1>
 <p style="margin:0 0 16px;">Order <strong>{{ name }}</strong> has been collected{% if location.name != "" %} from {{ location.name }}{% endif %}. Enjoy!</p>
 ${ITEMS_TABLE("Collected items")}
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">View your order</a></p>{% endif %}`,
@@ -1078,7 +1113,7 @@ ${ITEMS_TABLE("Collected items")}
     defaultSubject: "Order {{ name }} is on its way to you",
     defaultBody: emailShell(
       "Order {{ name }} is on its way to you",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your local delivery is on its way</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your local delivery is on its way</h1>
 <p style="margin:0 0 16px;">We are bringing order <strong>{{ name }}</strong> to you today. Please keep an eye out for our driver.</p>
 ${ITEMS_TABLE("In this delivery")}
 {% if location.instructions != blank %}<p style="margin:16px 0 0;color:#4a4a4a;">{{ location.instructions }}</p>{% endif %}
@@ -1099,7 +1134,7 @@ ${ITEMS_TABLE("In this delivery")}
     defaultSubject: "Order {{ name }} was delivered",
     defaultBody: emailShell(
       "Order {{ name }} was delivered",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your local delivery has arrived</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your local delivery has arrived</h1>
 <p style="margin:0 0 16px;">Our driver dropped off order <strong>{{ name }}</strong>. We hope you love it.</p>
 ${ITEMS_TABLE("Delivered items")}
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">View your order</a></p>{% endif %}`,
@@ -1119,7 +1154,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "We missed you with order {{ name }}",
     defaultBody: emailShell(
       "We missed you with order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Sorry we missed you</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Sorry we missed you</h1>
 <p style="margin:0 0 16px;">We tried to deliver order <strong>{{ name }}</strong> but could not hand it over.</p>
 <p style="margin:0 0 16px;">Reply to this email{% if shop.email != blank %} or write to {{ shop.email }}{% endif %} and we will arrange a new time.</p>
 {% if order_status_url != "" %}<p style="margin:24px 0 0;"><a href="{{ order_status_url }}" style="${LINK}">View your order</a></p>{% endif %}`,
@@ -1147,7 +1182,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "{% if gift_card.recipient.name != blank %}Your gift card for {{ gift_card.recipient.name }} is on its way{% else %}Your gift card purchase from {{ shop.name }}{% endif %}",
     defaultBody: emailShell(
       "Your gift card purchase",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Your gift is on its way</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Your gift is on its way</h1>
 <p style="margin:0 0 16px;">Thanks for buying a {{ gift_card.initial_value | money_with_currency }} gift card{% if gift_card.recipient.name != blank %} for {{ gift_card.recipient.name }}{% endif %}.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 {% if gift_card.recipient.email != blank %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Sent to</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ gift_card.recipient.email }}</td></tr>
@@ -1178,13 +1213,13 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "You have new store credit at {{ shop.name }}",
     defaultBody: emailShell(
       "You have new store credit",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Store credit added</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Store credit added</h1>
 <p style="margin:0 0 16px;">We added <strong>{{ issued_store_credit.amount | money_with_currency }}</strong> of store credit to your account. It is applied at checkout when you sign in.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:700;">Your balance</th><td style="${CSS.cell}${CSS.right}font-weight:700;">{{ issued_store_credit.balance | money_with_currency }}</td></tr>
-{% if issued_store_credit.expires_at != blank %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Use it by</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ issued_store_credit.expires_at }}</td></tr>
+{% if issued_store_credit.expires_at != blank %}<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Use it by</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ issued_store_credit.expires_at | calendar_day }}</td></tr>
 {% endif %}</table>
-{% if customer.account_url != blank %}<p style="margin:24px 0 0;"><a href="{{ customer.account_url }}" style="${LINK}">Go to your account</a></p>{% endif %}`,
+{% if customer.account_url != blank %}<p style="margin:24px 0 0;"><a href="{{ customer.account_url }}" style="${LINK}">View store credit</a></p>{% endif %}`,
     ),
   },
 
@@ -1206,7 +1241,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "{{ product.title }} is back in stock at {{ shop.name }}",
     defaultBody: emailShell(
       "Back in stock",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Back in stock</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Back in stock</h1>
 <p style="margin:0 0 16px;"><strong>{{ product.title }}</strong>{% if variant.title != blank %} ({{ variant.title }}){% endif %} is available again. You asked us to tell you, so here it is.</p>
 {% if product.url != blank %}<p style="margin:24px 0 0;"><a href="{{ product.url }}" style="${LINK}">Shop now</a></p>{% endif %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">Popular items can sell out again quickly. We will not email you about this item again unless you ask to be told next time.</p>`,
@@ -1231,10 +1266,10 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Confirm your new email address for {{ shop.name }}",
     defaultBody: emailShell(
       "Confirm your new email address",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Confirm your new email address</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Confirm your new email address</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, someone asked to change the email address on your {{ shop.name }} account.</p>
 <p style="margin:0 0 16px;">New address: <strong>{{ email_change.new_email }}</strong></p>
-{% if email_change.confirmation_url != blank %}<p style="margin:24px 0 0;"><a href="{{ email_change.confirmation_url }}" style="${LINK}">Confirm this address</a></p>{% endif %}
+{% if email_change.confirmation_url != blank %}<p style="margin:24px 0 0;"><a href="{{ email_change.confirmation_url }}" style="${LINK}">Confirm address</a></p>{% endif %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">If this was not you, ignore this email and your account keeps its current address.</p>`,
     ),
   },
@@ -1257,9 +1292,9 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Please confirm your subscription to {{ shop.name }}",
     defaultBody: emailShell(
       "Please confirm your subscription",
-      `<h1 style="font-size:24px;margin:0 0 8px;">One more step to subscribe</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Confirm your email signup</h1>
 <p style="margin:0 0 16px;">Thanks for signing up for news from {{ shop.name }}. Confirm below and we will start sending you updates.</p>
-{% if marketing_confirmation.url != blank %}<p style="margin:24px 0 0;"><a href="{{ marketing_confirmation.url }}" style="${LINK}">Yes, subscribe me</a></p>{% endif %}
+{% if marketing_confirmation.url != blank %}<p style="margin:24px 0 0;"><a href="{{ marketing_confirmation.url }}" style="${LINK}">Confirm signup</a></p>{% endif %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">Did not sign up? Ignore this email and you will not be subscribed.</p>`,
     ),
   },
@@ -1283,7 +1318,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "{% if message.subject != blank %}{{ message.subject }}{% else %}A message from {{ shop.name }}{% endif %}",
     defaultBody: emailShell(
       "A message from {{ shop.name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">A message from {{ shop.name }}</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">A message from {{ shop.name }}</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, we have a note for you.</p>
 <p style="margin:0 0 16px;">{{ message.body }}</p>
 {% if message.sender_name != blank %}<p style="margin:0;color:#4a4a4a;">{{ message.sender_name }}, {{ shop.name }}</p>{% endif %}`,
@@ -1303,9 +1338,9 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Add a payment method for {{ shop.name }}",
     defaultBody: emailShell(
       "Add a payment method",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Add a payment method</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Add a card</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, {{ shop.name }} asked you to save a payment method so future orders can be paid without checking out again.</p>
-{% if payment_method.url != blank %}<p style="margin:24px 0 0;"><a href="{{ payment_method.url }}" style="${LINK}">Add a payment method</a></p>{% endif %}
+{% if payment_method.url != blank %}<p style="margin:24px 0 0;"><a href="{{ payment_method.url }}" style="${LINK}">Add a card</a></p>{% endif %}
 <p style="margin:24px 0 0;font-size:14px;color:#4a4a4a;">Your details are entered on a secure payment page and never sent by email.</p>`,
     ),
   },
@@ -1323,10 +1358,10 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Please update your payment method for {{ shop.name }}",
     defaultBody: emailShell(
       "Please update your payment method",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Time to update your payment method</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Update your card</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, the payment method saved for your {{ shop.name }} purchases needs updating.</p>
 {% if payment_method.brand != blank %}<p style="margin:0 0 16px;">{{ payment_method.brand }}{% if payment_method.last_digits != blank %} ending in {{ payment_method.last_digits }}{% endif %}{% if payment_method.expiry != blank %}, expires {{ payment_method.expiry }}{% endif %}</p>{% endif %}
-{% if payment_method.url != blank %}<p style="margin:24px 0 0;"><a href="{{ payment_method.url }}" style="${LINK}">Update payment method</a></p>{% endif %}`,
+{% if payment_method.url != blank %}<p style="margin:24px 0 0;"><a href="{{ payment_method.url }}" style="${LINK}">Update your card</a></p>{% endif %}`,
     ),
   },
 
@@ -1343,7 +1378,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Restore your saved payment method for {{ shop.name }}",
     defaultBody: emailShell(
       "Restore your saved payment method",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Please restore your payment method</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Please restore your payment method</h1>
 <p style="margin:0 0 16px;">Hi {{ customer.first_name }}, a payment method you saved with {{ shop.name }} is no longer available, so upcoming orders cannot be charged.</p>
 {% if payment_method.url != blank %}<p style="margin:24px 0 0;"><a href="{{ payment_method.url }}" style="${LINK}">Restore payment method</a></p>{% endif %}`,
     ),
@@ -1371,9 +1406,9 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "{% if return_label.url != blank %}Return label{% else %}Return instructions{% endif %} for order {{ name }}",
     defaultBody: emailShell(
       "Return instructions for order {{ name }}",
-      `{% if return_label.url != blank %}<h1 style="font-size:24px;margin:0 0 8px;">Your return label is ready</h1>
+      `{% if return_label.url != blank %}<h1 style="font-size:18px;margin:0 0 8px;">Your return label is ready</h1>
 <p style="margin:0 0 16px;">Print the label for return <strong>{{ return.name }}</strong>, attach it to your parcel and drop it off with the carrier.</p>
-{% else %}<h1 style="font-size:24px;margin:0 0 8px;">Your return shipment</h1>
+{% else %}<h1 style="font-size:18px;margin:0 0 8px;">Your return shipment</h1>
 <p style="margin:0 0 16px;">Pack the items below together for return <strong>{{ return.name }}</strong>.</p>{% endif %}
 <ul>{% for item in return.return_line_items %}<li>{{ item.title }} (Quantity: {{ item.quantity }})</li>{% endfor %}</ul>
 {% if return_label.tracking_number != blank %}<p style="margin:0 0 16px;">{% if return_label.tracking_company != blank %}{{ return_label.tracking_company }} &middot; {% endif %}Tracking: <strong>{{ return_label.tracking_number }}</strong></p>{% endif %}
@@ -1392,6 +1427,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultEnabled: true,
     topic: "draft_orders/create",
     variables: [
+      { name: "admin_url", description: "Link to this record in Admin" },
       ...SHOP_VARS,
       { name: "name", description: "Draft order name (for example #D101)" },
       { name: "draft_order.total_price", description: "Draft order total (use | money_with_currency)" },
@@ -1401,10 +1437,12 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "New draft order {{ name }}",
     defaultBody: emailShell(
       "New draft order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">New draft order {{ name }}</h1>
-<p style="margin:0 0 16px;">A draft order worth {{ draft_order.total_price | money_with_currency }} is waiting in your admin.</p>
+      `<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">A draft is ready to review</h1>
+<p style="margin:0 0 16px;">Draft {{ name }} worth {{ draft_order.total_price | money_with_currency }} is waiting in your admin.</p>
 {% if customer.email != blank %}<p style="margin:0 0 8px;">Customer: {{ customer.email }}</p>{% endif %}
-<ul>{% for line in draft_order.line_items %}<li>{{ line.title }}{% if line.variant_title != "" and line.variant_title != "Default Title" %} ({{ line.variant_title }}){% endif %} &times; {{ line.quantity }}</li>{% endfor %}</ul>`,
+<ul>{% for line in draft_order.line_items %}<li>{{ line.title }}{% if line.variant_title != "" and line.variant_title != "Default Title" %} ({{ line.variant_title }}){% endif %} &times; {{ line.quantity }}</li>{% endfor %}</ul>
+${staffButton("admin_url", "Open draft")}`,
+      true,
     ),
   },
 
@@ -1418,6 +1456,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultEnabled: true,
     topic: "disputes/create",
     variables: [
+      { name: "admin_url", description: "Link to this record in Admin" },
       ...SHOP_VARS,
       { name: "name", description: "Order name (for example #1001)" },
       { name: "dispute.id", description: "The payment provider's dispute reference" },
@@ -1430,15 +1469,17 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Payment dispute on order {{ name }} ({{ dispute.amount }} {{ dispute.currency }})",
     defaultBody: emailShell(
       "Payment dispute on order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">A payment was disputed</h1>
+      `<h1 style="font-size:18px;font-weight:600;margin:0 0 8px;">Your payment needs a response</h1>
 <p style="margin:0 0 16px;">A {% if dispute.kind == "inquiry" %}payment inquiry{% else %}chargeback{% endif %} was opened on order <strong>{{ name }}</strong>.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
-<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Amount</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ dispute.amount }} {{ dispute.currency }}</td></tr>
-<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Reason</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ dispute.reason }}</td></tr>
-<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:700;">Respond by</th><td style="${CSS.cell}${CSS.right}font-weight:700;">{% if dispute.evidence_due_by != blank %}{{ dispute.evidence_due_by }}{% else %}not stated{% endif %}</td></tr>
+<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Amount</th><td style="${CSS.cell}${CSS.right}font-weight:400;">${DISPUTE_AMOUNT}</td></tr>
+<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Reason</th><td style="${CSS.cell}${CSS.right}font-weight:400;">${DISPUTE_REASON}</td></tr>
+<tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:700;">Respond by</th><td style="${CSS.cell}${CSS.right}font-weight:700;">{% if dispute.evidence_due_by != blank %}{{ dispute.evidence_due_by | calendar_day }}{% else %}not stated{% endif %}</td></tr>
 <tr><th scope="row" style="${CSS.cell}text-align:left;font-weight:400;">Reference</th><td style="${CSS.cell}${CSS.right}font-weight:400;">{{ dispute.id }}</td></tr>
 </table>
-<p style="margin:16px 0 0;">Send your evidence from your payment provider's dashboard before the date above. A dispute that gets no response is usually decided for the cardholder.</p>`,
+<p style="margin:16px 0 0;">{% if admin_url != blank %}Review evidence in Admin to see where to respond.{% else %}Check your payment provider’s dashboard for response options.{% endif %} Respond before the deadline. A dispute that gets no response is usually decided for the cardholder.</p>
+${staffButton("admin_url", "Review evidence")}`,
+      true,
     ),
   },
 
@@ -1463,7 +1504,7 @@ ${ITEMS_TABLE("Delivered items")}
     defaultSubject: "Fulfillment request for order {{ name }} from {{ shop.name }}",
     defaultBody: emailShell(
       "Fulfillment request for order {{ name }}",
-      `<h1 style="font-size:24px;margin:0 0 8px;">Please fulfil order {{ name }}</h1>
+      `<h1 style="font-size:18px;margin:0 0 8px;">Please fulfil order {{ name }}</h1>
 <p style="margin:0 0 16px;">{{ shop.name }} asks {% if fulfillment_request.service_name != blank %}{{ fulfillment_request.service_name }}{% else %}you{% endif %} to pack and ship the items below.</p>
 <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;">
 <thead><tr><th scope="col" style="${CSS.cell}text-align:left;font-weight:700;">Item</th><th scope="col" style="${CSS.cell}text-align:left;font-weight:700;">SKU</th><th scope="col" style="${CSS.cell}${CSS.right}font-weight:700;">Quantity</th></tr></thead>
@@ -1481,7 +1522,7 @@ ${ITEMS_TABLE("Delivered items")}
 
 };
 
-const HEADING = /(<h1 style="font-size:24px;margin:0 0 8px;">)([\s\S]*?)(<\/h1>)/;
+const HEADING = /(<h1 style="font-size:(?:18|24)px;(?:font-weight:600;)?margin:0 0 8px;">)([\s\S]*?)(<\/h1>)/;
 const INTRO = /(<\/h1>\n<p style="margin:0 0 16px;">)([\s\S]*?)(<\/p>)/;
 const CTA = /(style="\{\{ brand\.link_style \}\}">)([^<{}]+)(<\/a>)/;
 // A piece may be swapped only when its default wording shows nothing plain text cannot say: no tag, and no value but the three introText may name.
@@ -1510,6 +1551,8 @@ function withCopySlots(spec: BaseSpec): NotificationSpec {
     defaultCopy[field] = m[2];
     copyFields.push(field);
   }
+  // Style the first named action only after finding its editable label. Keep secondary links inline.
+  body = body.replace('style="{{ brand.link_style }}">', 'style="{% if brand.themed %}{{ brand.link_style }}{% else %}display:inline-block;padding:7px 12px;border-radius:6px;background:#1a1a1a;color:#ffffff;font-size:13px;font-weight:500;text-decoration:none;{% endif %}">');
   copyFields.push("footerText");
   return { ...spec, defaultBody: body, copyFields, defaultCopy, lockedCopyFields };
 }

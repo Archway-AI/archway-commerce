@@ -51,7 +51,7 @@ const ACTION: Record<string, string> = {
 const FIELD: Record<string, string> = {
   descriptionHtml: "Description",
   priceMinor: "Price",
-  compareAtPriceMinor: "Compare-at price",
+  compareAtPriceMinor: "Before price",
   costMinor: "Cost",
   productType: "Type",
   categoryId: "Category",

@@ -33,3 +33,11 @@ describe("webhooks form usability and blank-field gating (Item 43)", () => {
     expect(filterTopics(TOPICS, "does-not-exist")).toEqual([]);
   });
 });
+
+it("blocks insecure public destinations and leaves local receiver checks to the engine", () => {
+  const allowed = (callbackUrl: string) => canSubmitWebhookForm({ ...EMPTY_FORM, callbackUrl, topic: "orders/create" }, "create");
+  expect(allowed("http://connect.example.com/orders")).toBe(false);
+  expect(allowed("https://connect.example.com/orders")).toBe(true);
+  expect(allowed("not a url")).toBe(false);
+  expect(allowed("http://127.0.0.1:4789/hooks")).toBe(true);
+});

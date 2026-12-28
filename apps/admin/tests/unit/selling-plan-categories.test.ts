@@ -203,7 +203,7 @@ describe("what the group list says about a plan", () => {
 
   it("names the category, then the cadence of a subscription or the deposit terms of a deferred plan", () => {
     expect(planSummary(subscription, "USD", day)).toBe("Subscription · every 1 month · 10% off");
-    expect(planSummary(preorder, "USD", day)).toBe("Pre-order · 25% deposit · balance 2027-03-01 · ships 2027-03-01");
+    expect(planSummary(preorder, "USD", day)).toBe("Preorder · 25% deposit · balance 2027-03-01 · ships 2027-03-01");
     const tryFirst: DeferredPlanView = {
       ...preorder, category: "TRY_BEFORE_YOU_BUY",
       billing: { checkoutCharge: { type: "PRICE", value: 0 }, remainingBalanceChargeTrigger: "TIME_AFTER_CHECKOUT", remainingBalanceChargeExactTime: null, remainingBalanceChargeAfterDays: 14 },
@@ -215,6 +215,6 @@ describe("what the group list says about a plan", () => {
       ...preorder,
       billing: { ...preorder.billing, checkoutCharge: { type: "PERCENTAGE", value: 10_000 }, remainingBalanceChargeTrigger: "NO_REMAINING_BALANCE" },
     };
-    expect(planSummary(paidInFull, "USD", day)).toBe("Pre-order · Paid in full at checkout · ships 2027-03-01");
+    expect(planSummary(paidInFull, "USD", day)).toBe("Preorder · Paid in full at checkout · ships 2027-03-01");
   });
 });

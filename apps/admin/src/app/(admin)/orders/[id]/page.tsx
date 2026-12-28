@@ -1,10 +1,14 @@
+import { refundBalance } from "../../../../lib/refund-balance.ts";
+import { TriangleAlert } from "lucide-react";
+import { Disclosure } from "@archwayai/ui/ui";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { DetailLayout } from "../../../../components/detail.tsx";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
-import { BUTTON_QUIET, Page } from "../../../../components/page.tsx";
+import { HistoryEvent, OrderDetails, OrderSectionLinks, PrintOrder } from "./order-panels.tsx";
+import { Page } from "../../../../components/page.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, PaymentSchedulesResponse, SubscriptionContractView } from "../../../../lib/engine-types.ts";
@@ -30,18 +34,20 @@ import { RiskCard } from "./risk-card.tsx";
 import { Properties, splitProperties } from "./properties.tsx";
 import { AuthorizationPanel } from "./authorization-panel.tsx";
 import { PaymentSchedules } from "./payment-schedules.tsx";
-import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPanel, HoldPanel, OrderNotesCard, OrderShippingAddress, OrderTagsCard } from "./order-panels.tsx";
+import { ArchiveOrderPanel, CancelPanel, ReturnPanel, CommentBox, FulfillActions, FulfillPanel, HoldPanel, OrderNotesCard, OrderShippingAddress, OrderTagsCard } from "./order-panels.tsx";
 
 export const metadata: Metadata = { title: "Order detail" };
 export const dynamic = "force-dynamic";
 
 export default async function OrderDetailPage({
-  params,
+  params, searchParams,
 }: {
+  searchParams?: Promise<{ packingSlips?: string }>;
   params: Promise<{ id: string }>;
 }) {
   const session = await requireServerSession();
   const { id } = await params;
+  const printFailed = (await searchParams)?.packingSlips === "failed";
 
   const [orderRes, listRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes] = await Promise.all([
     engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`),
@@ -95,28 +101,23 @@ export default async function OrderDetailPage({
   const allLocations = locationsRes.ok ? locationsRes.data.locations : [];
   const places = locationNames(allLocations);
   const subLink = linkedSubscriptionsForOrder(order, contracts);
-  // Refunds the engine has taken but Stripe has not settled are not in `refundedMinor` yet (the engine counts a Stripe share when Stripe's refund is booked),
-  // so a second tab or device would offer the same money again. They come off what can be refunded, and the order says they are waiting.
-  const pendingRefundMinor = refunds.filter((r) => r.status === "pending").reduce((sum, r) => sum + Number(r.amountMinor), 0);
-  const refundableMinor = Math.max(
-    0,
-    Number(order.totals.capturedMinor) - Number(order.totals.refundedMinor) - pendingRefundMinor,
-  );
+  const { pendingRefundMinor, refundableMinor } = refundBalance(orderRes.data);
 
   // Build chronological timeline from order events, payments, holds, and refunds.
   const timeline: TimelineEntry[] = [
     {
       at: order.placedAt,
-      label: `Order #${order.number} placed`,
-      detail: `By ${order.email} for ${formatMoney(order.totals.totalMinor, order.currency)}`,
+      label: customer ? `${customer.firstName || customer.email} placed the order` : `Order #${order.number} placed`,
+      detail: `By ${order.email || "Not known"} for ${formatMoney(order.totals.totalMinor, order.currency)}`,
     },
   ];
   for (const tx of paymentTransactions) {
+    const captured = tx.kind === "capture" && tx.status === "succeeded";
     const providerLabel = tx.provider === "store_credit" ? " · Store credit" : tx.provider === "gift_card" ? " · Gift card" : "";
     timeline.push({
       at: tx.created,
-      label: `Payment ${tx.kind} ${tx.status}`,
-      detail: `${formatMoney(tx.amountMinor, tx.currency)}${providerLabel}`,
+      label: captured ? `Payment of ${formatMoney(tx.amountMinor, tx.currency)} taken${providerLabel}` : `Payment ${tx.kind} ${tx.status}`,
+      detail: captured ? "" : `${formatMoney(tx.amountMinor, tx.currency)}${providerLabel}`,
     });
   }
   if (order.hold?.resolvedAt) {
@@ -183,6 +184,10 @@ export default async function OrderDetailPage({
   const shippingMethod =
     typeof order.shippingMethod === "string" ? order.shippingMethod : (order.shippingMethod?.title ?? order.shippingMethod?.name ?? null);
 
+  const labels = (!imported && (
+              <ShippingLabelsSection orderNumber={order.number} session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
+                fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
+            ));
   const PAYMENT_TITLE: Record<string, string> = {
     paid: "Paid",
     pending: "Payment pending",
@@ -192,6 +197,7 @@ export default async function OrderDetailPage({
     refunded: "Refunded",
     voided: "Payment voided",
   };
+  const taxReview = /tax review/i.test(fence.unitRefunds ?? "");
   const paymentTitle = PAYMENT_TITLE[order.financialStatus] ?? "Payment";
   const money = (minor: string | number) => formatMoney(minor, order.currency);
   const netMinor = Number(order.totals.capturedMinor) - Number(order.totals.refundedMinor);
@@ -234,122 +240,176 @@ export default async function OrderDetailPage({
       address={order.shippingAddress}
       initialVersion={order.version}
       editable={addressEditable}
+      orderLabel={`Order ${order.number} · ${customerName ?? order.email}`}
       fallbackCountry={order.billingAddress?.countryCode ?? "US"}
     />
   );
-  const sideCard = "rounded-[var(--radius-lg)] border border-line bg-surface p-3";
-  const sideTitle = "mb-1.5 text-[13px] font-semibold text-fg";
+  const sideCard = "rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] p-4";
+  const readyToPack = !imported && !cancelled && !held && order.status === "open" && order.financialStatus === "paid" && order.fulfillmentStatus === "unfulfilled" && unfulfilled;
+  const sideTitle = "mb-1.5 text-sm font-semibold text-fg";
 
   return (
     <Page
-      title={`#${order.number}`}
+      title={String(order.number)}
       breadcrumb={[{ label: "Orders", href: "/orders" }]}
       badges={
         <span className="flex flex-wrap items-center gap-1.5">
-          <PaymentBadge status={order.financialStatus} />
-          <FulfillmentBadge status={cancelled ? "cancelled" : order.fulfillmentStatus} />
+          {readyToPack && <span className="flex items-center gap-1 text-xs sm:hidden"><span className="size-1.5 rounded-full bg-warning" />Pack</span>}
+          {!readyToPack && <>
+            <PaymentBadge status={order.financialStatus} />
+            <FulfillmentBadge status={cancelled ? "cancelled" : order.fulfillmentStatus} />
+          </>}
           {order.status === "closed" && <PlainBadge label="Archived" />}
           {held && <PlainBadge label="On hold" tone="warning" />}
           {subLink.hasSubscription && <PlainBadge label="Subscription" tone="info" />}
           {risk && risk.riskLevel !== "LOW" && <PlainBadge label={`${risk.riskLevel === "HIGH" ? "High" : "Medium"} risk`} tone={risk.riskLevel === "HIGH" ? "critical" : "warning"} />}
         </span>
       }
-      subtitle={`${longDateTime(order.placedAt, timeZone)}${order.channel ? ` from ${order.channel}` : ""}`}
+      compactActions
+      phoneActions={<OrderSectionLinks />}
       secondary={[
-        <a key="invoice" className={BUTTON_QUIET} href={`/api/packing-slips?document=invoice&orders=${order.number}`} target="_blank" rel="noreferrer">Print invoice</a>,
         ...(imported ? [] : [
-          <a key="packing" className={BUTTON_QUIET} href={`/api/packing-slips?orders=${order.number}`} target="_blank" rel="noreferrer">Print packing slip</a>,
           // The refund page collects items, shipping, a reason and the amount per payment.
-          { label: "Refund", action: "cm.payment.refund", href: `/orders/${order.id}/refund`, disabled: refundableMinor <= 0 },
-          // Staged order edits (orderEditBegin ... orderEditCommit) on their own page.
-          ...(order.status !== "cancelled" ? [{ label: hasOpenEditDraft ? "Resume edit" : "Edit", action: "cm.order_edit.begin", href: `/orders/${order.id}/edit`, disabled: fence.edits !== null }] : []),
+          { label: "Refund", variant: "outline" as const, action: "cm.payment.refund", href: `/orders/${order.id}/refund`, disabled: refundableMinor <= 0 || (taxReview && !cancelled) },
         ]),
+        <PrintOrder failed={printFailed} key="print" number={order.number} imported={imported} />,
       ]}
       more={imported || order.status === "cancelled" ? [] : [
+        ...(taxReview && refundableMinor > 0 ? [{ label: "Refund by amount", action: "cm.payment.refund", href: `/orders/${order.id}/refund` }] : []),
+        ...(!hasOpenEditDraft ? [{ label: "Edit", action: "cm.order_edit.begin", href: `/orders/${order.id}/edit`, disabled: fence.edits !== null }] : []),
         ...(returnable && fence.unitRefunds === null ? [{ label: "Return items", action: "cm.return.request", href: `/orders/${order.id}/return` }] : []),
+        { label: "Billing address", action: "orders.view", href: "#billing-address" },
+        { label: "Order notes", action: "cm.order.update", href: "#order-notes" },
+        { label: "Tags", action: "cm.order.update", href: "#order-tags" },
         { label: order.status === "closed" ? "Unarchive order" : "Archive order", action: order.status === "closed" ? "cm.order.open" : "cm.order.close", href: "#archive" },
         { label: "Cancel order", action: "cm.order.cancel", href: "#cancel", tone: "danger" },
       ]}
       prevHref={near.prev ? `/orders/${near.prev.number}` : undefined}
       nextHref={near.next ? `/orders/${near.next.number}` : undefined}
     >
-      <DetailLayout
-        main={
-          <>
+      <div id="warehouse-notices" className="mb-3 empty:hidden" />
+            {!imported && taxReview && fence.edits === "Tax review required." && fence.unitRefunds === fence.edits ? (
+              <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-subtle p-3 text-sm">
+                <TriangleAlert size={15} aria-hidden /><strong>Tax review needed</strong>
+                Editing, item refunds and returns are unavailable until the tax review is complete.
+              </div>
+            ) : !imported && ((!cancelled && fence.edits) || fence.unitRefunds) && (
+              <div role="status" className="banner banner-warn">
+                {fence.edits && !cancelled && <p>Editing unavailable. {fence.edits}</p>}
+                {fence.unitRefunds && <p>Item refunds and returns unavailable. {fence.unitRefunds}</p>}
+              </div>
+            )}
+            {printFailed && <div role="alert" className="mb-3 flex items-center justify-between rounded-lg border border-line bg-surface-subtle p-3 text-sm">
+              <TriangleAlert size={15} aria-hidden /><strong className="mr-auto ml-2 font-medium">Packing slips could not load</strong>
+              <a className="rounded border border-line bg-surface px-3 py-1.5 text-[13px] font-medium" href={`/api/packing-slips?orders=${order.number}&fromOrder=1`}>Try again</a>
+            </div>}
+            {schedulesRes && !schedulesRes.ok && <p role="alert" className="banner banner-warn">Payment schedule unavailable. Reload before collecting a payment.</p>}
             {imported && (
               <section aria-label="Shopify history" className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-                <h2 className="text-[13px] font-semibold text-fg">Shopify history</h2>
+                <h2 className="text-sm font-semibold text-fg">Shopify history</h2>
                 <p className="mt-1 text-xs text-muted">This imported order is read-only.</p>
               </section>
             )}
-            {orderDisputes.map((d) => {
-              const due = awaitsEvidence(d.status) ? evidenceDueText(d.evidenceDueBy, new Date()) : "";
-              return (
-                <div key={d.id} role="status" data-testid="order-dispute" className={`banner ${awaitsEvidence(d.status) ? "banner-warn" : "banner-info"}`}>
-                  <p className="font-medium text-fg">{disputeTypeLabel(d.type)} of {formatMoneyV2(d.amount)}: {disputeStatus(d.status).label}</p>
-                  <p className="mt-0.5 text-xs text-muted">
-                    {due ? `${due}. ` : ""}<Link href={disputeHref(d.id)} prefetch={false} className="font-medium underline">View {disputeTypeLabel(d.type).toLowerCase()}</Link>
-                  </p>
-                </div>
-              );
-            })}
-            {order.attentionReason ? <div role="status" className="banner banner-warn">{order.attentionReason}</div> : null}
-            {hasOpenEditDraft && !imported && order.status !== "cancelled" && (
-              <div role="status" data-testid="open-edit-draft-banner" className="banner banner-warn flex flex-wrap items-center justify-between gap-2">
-                <p className="font-medium text-fg">An unfinished edit draft is open for this order.</p>
-                <Link href={`/orders/${order.id}/edit`} prefetch={false} className="text-xs font-medium text-fg underline underline-offset-4">
-                  Resume edit
-                </Link>
+            {!imported && refundableByEditMinor > 0 && (
+              <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-subtle p-3 text-sm">
+                <TriangleAlert size={15} aria-hidden />
+                <strong>Refund due from edit</strong>
+                <span className="text-[13px] text-muted">The customer paid {money(refundableByEditMinor)} more than the updated total.</span>
+                {pendingRefundMinor > 0 && " Check the pending refund before sending more."}
               </div>
             )}
-            {held && !imported && <HoldPanel orderId={order.id} orderNumber={order.number} staffName={session.principal.name} />}
+      <DetailLayout
+        main={
+          <>
+            {(orderDisputes.length > 0 || order.attentionReason || (hasOpenEditDraft && !imported && order.status !== "cancelled")) && (
+              <section aria-label="Needs attention" className="divide-y divide-line rounded-lg border border-line bg-surface-subtle px-3">
+                {orderDisputes.map((d) => {
+                  const due = awaitsEvidence(d.status) ? evidenceDueText(d.evidenceDueBy, new Date()) : "";
+                  return (
+                    <div key={d.id} role="status" data-testid="order-dispute" className="flex flex-wrap items-baseline justify-between gap-2 py-2 text-[13px]">
+                      <p className="flex items-center gap-2 font-semibold text-fg"><TriangleAlert size={15} aria-hidden />{disputeTypeLabel(d.type)} of {formatMoneyV2(d.amount)}: {disputeStatus(d.status).label}</p>
+                      <p className="mt-0.5 text-xs text-muted">
+                        {due ? `${due}. ` : ""}<Link href={disputeHref(d.id)} prefetch={false} className="inline-block rounded border border-line bg-surface px-3 py-1.5 font-medium">View {disputeTypeLabel(d.type).toLowerCase()}</Link>
+                      </p>
+                    </div>
+                  );
+                })}
+                {order.attentionReason ? <div role="status" className="banner banner-warn">{order.attentionReason}</div> : null}
+                {hasOpenEditDraft && !imported && order.status !== "cancelled" && (
+                  <div role="status" data-testid="open-edit-draft-banner" className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px]">
+                    <p className="flex items-center gap-2 font-semibold text-fg"><TriangleAlert size={15} aria-hidden />Unfinished order edit</p>
+                    <Link href={`/orders/${order.id}/edit`} prefetch={false} className="rounded border border-line bg-surface px-3 py-1.5 text-[13px] font-medium text-fg">
+                      Resume edit
+                    </Link>
+                  </div>
+                )}
+              </section>
+            )}
+            {hasOpenEditDraft && !imported && !cancelled && (
+              <nav aria-label="Order details" className="grid divide-y divide-line rounded-lg border border-line px-4 text-sm font-medium sm:hidden">
+                <a className="py-3" href="#order-payment">Payment details</a>
+                <a className="py-3" href="#order-history">History</a>
+                <a className="py-3" href="#order-customer">Customer</a>
+                <a className="py-3" href="#order-tags">Tags</a>
+              </nav>
+            )}
+            {held && !imported && <HoldPanel captured={money(order.totals.capturedMinor)} reason={order.hold?.reason} orderId={order.id} orderNumber={order.number} staffName={session.principal.name} />}
 
             {(unfulfilled || shipments.length === 0) && (
-            <section className="rounded-[var(--radius-lg)] border border-line bg-surface">
-              <div className="flex items-center justify-between gap-2 px-3 pt-3">
+            <section className={`rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] ${readyToPack ? "max-sm:-mx-4 max-sm:-mt-4 max-sm:rounded-none max-sm:border-0 max-sm:[&_ul]:divide-y max-sm:[&_ul]:divide-line" : ""}`}>
+              <div className={`items-center justify-between gap-2 px-4 pt-4 ${readyToPack ? "hidden sm:flex" : "flex"}`}>
                 {cancelled
-                  ? <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-fg"><FulfillmentBadge status="cancelled" /></h2>
-                  : <h2 className="text-[13px] font-semibold text-fg">{unfulfilled ? "Unfulfilled" : order.fulfillmentStatus === "fulfilled" ? "Fulfilled" : "Items"}</h2>}
-                {!imported && <FulfillActions unfulfilled={unfulfilled && !cancelled} />}
+                  ? <h2 className="flex items-center gap-1.5 text-sm font-semibold text-fg"><FulfillmentBadge status="cancelled" /></h2>
+                  : <h2 className="text-sm font-semibold text-fg">{unfulfilled ? "To ship" : order.fulfillmentStatus === "fulfilled" ? "Fulfilled" : "Items"}</h2>}
+                {location && <span data-testid="unfulfilled-location" className="text-right text-[13px] text-muted wrap-anywhere">From {location}</span>}
               </div>
-              <div className="m-3 rounded-[var(--radius-md)] border border-line">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs text-muted wrap-anywhere">
-                  <span>{shippingMethod ?? "Shipping"}</span>
-                  {location && <span data-testid="unfulfilled-location" className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-fg">{location}</span>}
-                </div>
-                <ul className="divide-y divide-line">
+              <div className="flex flex-col pb-3">
+                <ul>
                   {shownLines.map(({ line, quantity }) => (
-                    <li key={line.id} className="grid grid-cols-[2.25rem_minmax(0,1fr)] items-start gap-x-3 gap-y-1.5 px-3 py-2 text-[13px] sm:flex sm:items-center">
-                      <ProductThumb url={line.imageUrl ? mediaPreviewUrl(line.imageUrl) : null} alt={line.productTitle} size={36} showPlaceholderIcon={false} />
+                    <li key={line.id} className={`${line.sku ? "grid grid-cols-[2.25rem_minmax(0,1fr)] sm:flex" : "flex"} items-center gap-x-3 gap-y-1.5 px-4 py-3 text-sm`}>
+                      <ProductThumb url={line.imageUrl ? mediaPreviewUrl(line.imageUrl) : null} alt={line.productTitle} size={40} showPlaceholderIcon={false} />
                       <div className="min-w-0 flex-1 wrap-anywhere">
                         {line.productId ? (
-                          <Link href={`/products/${line.productId}?title=${encodeURIComponent(line.productTitle)}`} prefetch={false} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
+                          <Link href={`/products/${line.productId}?title=${encodeURIComponent(line.productTitle)}`} prefetch={false} className="font-semibold text-fg hover:underline">{line.productTitle}</Link>
                         ) : (
-                          <span className="font-medium text-fg">{line.productTitle}</span>
+                          <span className="font-semibold text-fg">{line.productTitle}</span>
                         )}
-                        <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted">
-                          {line.variantTitle && line.variantTitle !== "Default Title" && <span className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-fg">{line.variantTitle}</span>}
+                        <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[13px] text-muted">
+                          {line.variantTitle && line.variantTitle !== "Default Title" && <span className="text-muted">{line.variantTitle}<span className="sm:hidden">, {quantity}</span></span>}
+                          {(!line.variantTitle || line.variantTitle === "Default Title") && <span className="sm:hidden">Quantity {quantity}</span>}
                           {line.sku && <span>{line.sku}</span>}
                         </p>
                         <Properties attributes={line.attributes} />
                       </div>
                       <div className="col-span-full flex flex-wrap items-baseline justify-end gap-x-3 gap-y-1 sm:shrink-0">
-                        <span className="whitespace-nowrap text-xs text-muted">{money(line.unitPriceMinor)} × <span className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-fg">{quantity}</span></span>
-                        <span className="min-w-20 text-right sm:w-20">{money(Number(line.unitPriceMinor) * quantity)}</span>
+                        <span className="hidden whitespace-nowrap text-sm text-fg sm:inline" title={`${money(line.unitPriceMinor)} each`}><span className="rounded-[var(--radius-sm)] px-1.5 py-0.5 text-muted">{quantity}</span></span>
+                        <span className="min-w-20 text-right text-sm font-medium sm:w-20">{money(Number(line.unitPriceMinor) * quantity)}</span>
                       </div>
                     </li>
                   ))}
                 </ul>
+                {!imported && (
+                  <div className="flex flex-wrap items-center gap-2 px-4 pt-2 max-sm:flex-col max-sm:items-stretch max-sm:[&_button[data-archway-action]]:min-h-11">
+                    <div className="min-w-0 space-y-2 text-sm wrap-anywhere sm:hidden">
+                      <div className="flex justify-between border-y border-line py-3"><span>Total, {paymentTitle.toLowerCase()}</span><span>{money(order.totals.totalMinor)}</span></div>
+                      <p>{customerName ?? order.email}</p>
+                      <p className="text-xs text-muted">{addressLines(order.shippingAddress).filter(line => line !== customerName).join(", ")}</p>
+                    </div>
+                    <FulfillActions unfulfilled={unfulfilled && !cancelled} />
+                    {labels}
+                  </div>
+                )}
               </div>
             </section>
             )}
+            {!unfulfilled && shipments.length > 0 && labels}
             {shipments.map((card) => (
-              <section key={card.id} aria-label={`Fulfilled ${card.name}`} className="rounded-[var(--radius-lg)] border border-line bg-surface" data-testid="fulfillment-card">
+              <section key={card.id} aria-label={`Fulfilled ${card.name}`} className="rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)]" data-testid="fulfillment-card">
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-3">
-                  <h2 className="text-[13px] font-semibold text-fg">{card.cancelled ? `Cancelled ${card.name}` : `Fulfilled ${card.name}`}</h2>
+                  <h2 className="text-sm font-semibold text-fg">{card.cancelled ? `Cancelled ${card.name}` : `Fulfilled ${card.name}`}</h2>
                   <span className="text-xs text-muted">{longDateTime(card.created, timeZone)}</span>
                 </div>
-                <div className="m-3 rounded-[var(--radius-md)] border border-line">
+                <div className="py-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs text-muted">
                     <span data-testid="fulfillment-tracking" className="wrap-anywhere">
                       {card.tracking ? (
@@ -361,7 +421,7 @@ export default async function OrderDetailPage({
                         </>
                       ) : "No tracking number"}
                     </span>
-                    {card.location && <span className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-fg">{card.location}</span>}
+                    {card.location && <span className="rounded-[var(--radius-sm)] px-1.5 py-0.5 text-fg">{card.location}</span>}
                   </div>
                   {card.emailRequested && <p data-testid="fulfillment-notice" className="border-b border-line px-3 py-2 text-xs text-muted">Shipment email requested</p>}
                   <ul className="divide-y divide-line">
@@ -369,10 +429,10 @@ export default async function OrderDetailPage({
                       <li key={item.lineId} className="flex items-center justify-between gap-3 px-3 py-2 text-[13px]">
                         <div className="min-w-0 wrap-anywhere">
                           <span className="font-medium text-fg">{item.title}</span>
-                          {item.variantTitle && item.variantTitle !== "Default Title" && <span className="ml-1.5 rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-xs text-fg">{item.variantTitle}</span>}
+                          {item.variantTitle && item.variantTitle !== "Default Title" && <span className="ml-1.5 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-xs text-fg">{item.variantTitle}</span>}
                           <Properties attributes={lines.find((l) => l.id === item.lineId)?.attributes} />
                         </div>
-                        <span className="whitespace-nowrap text-xs text-muted">× <span className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-fg">{item.quantity}</span></span>
+                        <span className="whitespace-nowrap text-xs text-muted">× <span className="rounded-[var(--radius-sm)] px-1.5 py-0.5 text-fg">{item.quantity}</span></span>
                       </li>
                     ))}
                   </ul>
@@ -390,15 +450,10 @@ export default async function OrderDetailPage({
                 initialLocations={locationsRes.ok ? (allLocations as LocationOption[]) : undefined}
               />
             )}
-            {!imported && (
-              <ShippingLabelsSection session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
-                fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
-            )}
-
             {orderReturns.length > 0 && (
-              <section aria-label="Returns and exchanges" className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
+              <section aria-label="Returns and exchanges" className="rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] p-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-[13px] font-semibold text-fg">Returns &amp; exchanges</h2>
+                  <h2 className="text-sm font-semibold text-fg">Returns &amp; exchanges</h2>
                   {!imported && returnable && fence.unitRefunds === null && <Link href={`/orders/${order.id}/return`} prefetch={false} className="text-xs font-medium text-fg hover:underline">Return items</Link>}
                 </div>
                 <ul className="mt-2 divide-y divide-line text-[13px]">
@@ -425,27 +480,32 @@ export default async function OrderDetailPage({
               </section>
             )}
 
-            <section className="rounded-[var(--radius-lg)] border border-line bg-surface">
-              <h2 className="px-3 pt-3 text-[13px] font-semibold text-fg">{paymentTitle}</h2>
-              <div className="m-3 rounded-[var(--radius-md)] border border-line text-[13px]">
-                <dl className="space-y-1.5 px-3 py-2.5">
-                  <div className={row}><dt>Subtotal</dt><dd className="mr-auto pl-8 text-muted">{itemCount} {itemCount === 1 ? "item" : "items"}</dd><dd>{money(order.totals.subtotalMinor)}</dd></div>
+            <OrderDetails id="order-payment" initiallyOpen={!readyToPack || pendingRefundMinor > 0 || showSchedules || owedMinor > 0 || refundableByEditMinor > 0}>
+            <section className="rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)]">
+              <h2 className="px-4 pt-3 text-sm font-semibold text-fg">Payment <span className="float-right text-xs font-normal">{order.financialStatus === "paid" ? <PlainBadge label="Paid" tone="success" /> : <PaymentBadge status={order.financialStatus} />}</span></h2>
+              <div className="text-sm [&_dt]:text-[13px] [&_dt]:text-muted [&_.font-semibold_dt]:text-fg">
+                <dl className="space-y-3 px-3 py-4">
+                  <div className={row}><dt>Items</dt><dd className="sr-only">{itemCount} {itemCount === 1 ? "item" : "items"}</dd><dd>{money(order.totals.subtotalMinor)}</dd></div>
                   {hasDiscount && (
                     <div className={row}><dt>Discounts</dt><dd className="mr-auto pl-8 text-muted">{discounts.map((d) => d.code ?? "Automatic discount").join(", ")}</dd><dd>-{money(order.totals.discountMinor)}</dd></div>
                   )}
                   <div className={row}><dt>Shipping</dt><dd className="mr-auto pl-8 text-muted">{hasShipmentBreakdown(shippingLines) ? "" : (shippingMethod ?? "")}</dd><dd>{money(order.currentShippingMinor ?? order.totals.shippingMinor)}</dd></div>
                   {hasShipmentBreakdown(shippingLines) && <ShippingBreakdown lines={shippingLines} currency={order.currency} />}
-                  <div className={row}><dt>Taxes</dt><dd>{money(order.totals.taxMinor)}</dd></div>
+                  <div className={row}><dt>Tax</dt><dd>{money(order.totals.taxMinor)}</dd></div>
                   {order.totals.tipMinor && BigInt(order.totals.tipMinor) > 0n && (
                     <div className={row}><dt>Tip</dt><dd>{money(order.totals.tipMinor)}</dd></div>
                   )}
-                  <div className={`${row} font-semibold`}><dt>Total</dt><dd>{money(order.totals.totalMinor)}</dd></div>
+                  {(order.financialStatus !== "paid" || order.totals.totalMinor !== order.totals.capturedMinor) && (
+                    <div className={`${row} font-semibold`}><dt className="text-sm!">Order total</dt><dd>{money(order.totals.totalMinor)}</dd></div>
+                  )}
                 </dl>
                 <dl className="space-y-1.5 border-t border-line px-3 py-2.5">
                   {order.storeCreditMinor && BigInt(order.storeCreditMinor) > 0n && (
                     <div className={row}><dt>Store credit</dt><dd>{money(order.storeCreditMinor)}</dd></div>
                   )}
-                  <div className={row}><dt>Paid</dt><dd>{money(order.totals.capturedMinor)}</dd></div>
+                  {(imported || order.financialStatus === "authorized" || refundableByEditMinor <= 0 || Number(order.totals.refundedMinor) > 0) && (
+                    <div className={`${row} font-semibold`}><dt>Paid</dt><dd>{money(order.totals.capturedMinor)}</dd></div>
+                  )}
                   {Number(order.totals.refundedMinor) > 0 && (
                     <>
                       <div className={row}><dt>Refunded</dt><dd>-{money(order.totals.refundedMinor)}</dd></div>
@@ -458,11 +518,10 @@ export default async function OrderDetailPage({
                 </dl>
               </div>
               {order.financialStatus === "authorized" && (
-                <AuthorizationPanel orderId={order.id} amount={order.authorizedMinor ? money(order.authorizedMinor) : null}
+                <AuthorizationPanel orderNumber={order.number} orderId={order.id} amount={order.authorizedMinor ? money(order.authorizedMinor) : null}
                   expiresAt={order.authorizationExpiresAt ?? null} readOnly={imported || cancelled || !order.captureMethod || order.captureMethod === "automatic"}
                   onFulfill={order.captureMethod === "manual_on_fulfill"} held={Boolean(order.hold && !order.hold.resolution)} />
               )}
-            </section>
             {showSchedules && paymentSchedules && (
               <PaymentSchedules
                 orderId={order.id}
@@ -473,52 +532,115 @@ export default async function OrderDetailPage({
                 readOnly={imported || cancelled}
               />
             )}
+              {!imported && order.financialStatus !== "authorized" && <EditBalance paidMinor={netMinor} totalMinor={order.totals.totalMinor} orderId={order.id} currency={order.currency} owedMinor={owedMinor} refundableMinor={refundableByEditMinor} canRefund={refundableMinor > 0} edit={edits.at(-1) ?? null} manualPending={manualPending} />}
+            </section>
+            </OrderDetails>
             {!imported && (
               <>
-                {order.financialStatus !== "authorized" && <EditBalance orderId={order.id} currency={order.currency} owedMinor={owedMinor} refundableMinor={refundableByEditMinor} edit={edits.at(-1) ?? null} manualPending={manualPending} />}
-                {order.status !== "cancelled" && (
-                  <>
-                    <CancelPanel orderId={order.id} orderNumber={order.number} hasSubscription={subLink.hasSubscription} staffName={session.principal.name} />
-                    <ArchiveOrderPanel orderId={order.id} orderNumber={order.number} closed={order.status === "closed"} />
-                  </>
+                <CancelPanel orderId={order.id} orderNumber={order.number} hasSubscription={subLink.hasSubscription} staffName={session.principal.name} cancelled={cancelled} />
+                {!cancelled && <ArchiveOrderPanel orderId={order.id} orderNumber={order.number} closed={order.status === "closed"} />}
+                {returnable && fence.unitRefunds === null && (
+                  <ReturnPanel orderId={order.id} orderNumber={order.number}
+                    lines={lines.filter(line => !line.addedByReturn).map(line => ({
+                      id: line.id, title: line.productTitle, quantity: line.quantity,
+                    }))} />
                 )}
               </>
             )}
 
-            <section aria-label="Timeline">
-              <h2 className="mb-2 text-[13px] font-semibold text-fg">Timeline</h2>
-              {!imported && <CommentBox orderId={order.id} orderNumber={order.number} />}
-              <div className="mt-3 border-l border-line pl-4">
+            <OrderDetails id="order-history">
+            <section aria-label="Timeline" className="rounded-lg border border-line bg-[var(--ds-card)] p-4">
+              <h2 className="mb-2 text-sm font-semibold text-fg">History</h2>
+              <div className="mt-3">
                 {days.map((day) => (
                   <div key={day.heading} className="mb-3">
-                    <p className="mb-1.5 text-xs font-medium text-muted">{day.heading}</p>
-                    <ol className="space-y-2.5">
+                    {days.length > 1 && <p className="mb-1.5 text-xs font-medium text-muted">{day.heading}</p>}
+                    <ol className="space-y-3">
                       {day.entries.map((entry, idx) => (
-                        <li key={`${entry.at}-${idx}`} className="relative flex items-start justify-between gap-3 text-[13px]">
-                          <span className="absolute -left-[21px] top-1.5 size-2 rounded-full bg-fg" aria-hidden="true" />
+                        <li key={`${entry.at}-${idx}`} className="relative flex items-start justify-between gap-3 text-sm">
                           {entry.comment ? (
                             <div className="min-w-0 wrap-anywhere">
                               <p className="text-fg">{entry.label}</p>
                               <p className="whitespace-pre-wrap text-fg" data-testid="timeline-comment">{entry.detail}</p>
                             </div>
                           ) : (
-                            <details open className="min-w-0 wrap-anywhere">
-                              <summary className="cursor-pointer text-fg">{entry.label}</summary>
-                              <p className="text-xs text-muted">{entry.detail}</p>
-                            </details>
+                            <HistoryEvent label={entry.label} detail={entry.detail} />
                           )}
-                          <span className="shrink-0 text-xs text-muted">{clockTime(entry.at, timeZone)}</span>
+                          <time dateTime={entry.at} title={longDateTime(entry.at, timeZone)} className="shrink-0 text-right text-[13px] leading-5 text-muted tabular-nums">{clockTime(entry.at, timeZone)}</time>
                         </li>
                       ))}
                     </ol>
                   </div>
                 ))}
               </div>
+              {!imported && <CommentBox orderId={order.id} orderNumber={order.number} />}
             </section>
+            </OrderDetails>
           </>
         }
         aside={
+          <OrderDetails id="order-customer" initiallyOpen={!readyToPack || !!order.note || risk?.riskLevel !== "LOW"}>
           <RecordVersionProvider initialVersion={order.version}>
+            <div className="space-y-5">
+            <div className={sideCard}>
+              <h2 className={sideTitle}>Customer</h2>
+              {customer ? (
+                <div className="space-y-4 text-[13px]">
+                  <div className="flex items-center gap-3">
+                    <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-full bg-surface-subtle text-[11px] font-semibold text-muted">
+                      {([customer.firstName, customer.lastName].map(name => name?.[0]).join("") || customer.email[0])?.toUpperCase()}
+                    </span>
+                    <div>
+                      <Link href={`/customers/${customer.id}?email=${encodeURIComponent(customer.email)}`} prefetch={false} className="text-sm font-semibold wrap-anywhere text-fg hover:underline">{customerName}</Link>
+                      <p className="text-xs text-muted">{orderCount > 0 ? `${orderCount} ${orderCount === 1 ? "order" : "orders"} shown` : "Orders · Not known"}</p>
+                    </div>
+                  </div>
+                  <dl className="space-y-3">
+                    <div className={row}><dt className="text-[13px] text-muted">Email</dt><dd className="text-right text-sm wrap-anywhere">{customer.email}</dd></div>
+                    <div className={row}><dt className="text-[13px] text-muted">Phone</dt><dd>{customer.phone ?? order.phone ?? "Not known"}</dd></div>
+                  </dl>
+                </div>
+              ) : (
+                <div className="space-y-2 text-[13px]">
+                  <p className="text-xs text-muted">Email (guest checkout)</p><p className="wrap-anywhere">{order.email}</p>
+                  {order.phone && <div><p className="text-xs text-muted">Phone</p>{order.phone}</div>}
+                </div>
+              )}
+            </div>
+            <div className={sideCard}>
+              {shippingAddress}
+              <section id="billing-address" className={`mt-2 text-xs ${!imported && !cancelled ? "hidden target:block" : ""}`}>
+                <h2 className={sideTitle}>Billing address</h2>{addr(order.billingAddress)}
+              </section>
+            </div>
+            {!imported && (
+              <div className={sideCard}>
+                <h2 className={sideTitle}>Risk</h2>
+                <RiskCard orderId={order.id} risk={risk} />
+              </div>
+            )}
+            {imported ? (
+              <div className={sideCard}>
+                <h2 className={sideTitle}>Tags</h2>
+                <p className="text-xs text-muted">{tags.length ? tags.join(", ") : "No tags"}</p>
+              </div>
+            ) : (
+              <OrderTagsCard orderId={order.id} initialTags={tags} initialVersion={order.version} />
+            )}
+            {conversion.length > 0 && (
+              <Disclosure className={sideCard} data-testid="order-conversion-summary" summary="Conversion summary">
+                <dl className="space-y-2 text-[13px]">
+                  {conversion.map((item) => (
+                    <div key={item.id} className="min-w-0 wrap-anywhere">
+                      <dt className="text-[13px] text-muted">{item.label}</dt>
+                      <dd dir="auto" className="text-fg">{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </Disclosure>
+            )}
+            <section id="order-notes" className={`text-sm ${!order.note && !imported && !cancelled ? "hidden target:block focus-within:block" : ""}`}>
+            <p className="text-xs text-muted">Placed {longDateTime(order.placedAt, timeZone)}{order.channel ? ` from ${order.channel}` : ""}</p>
             {imported ? (
               <div className={sideCard}>
                 <h2 className={sideTitle}>Notes</h2>
@@ -527,6 +649,7 @@ export default async function OrderDetailPage({
             ) : (
               <OrderNotesCard orderId={order.id} initialNote={order.note} initialVersion={order.version} />
             )}
+            </section>
             {hasAdditionalDetails && (
               <div className={sideCard} data-testid="order-additional-details">
                 <h2 className={sideTitle}>Additional details</h2>
@@ -549,59 +672,6 @@ export default async function OrderDetailPage({
                 </dl>
               </div>
             )}
-            <div className={sideCard}>
-              <h2 className={sideTitle}>Customer</h2>
-              {customer ? (
-                <div className="space-y-2 text-[13px]">
-                  <div>
-                    <Link href={`/customers/${customer.id}?email=${encodeURIComponent(customer.email)}`} prefetch={false} className="font-medium text-fg hover:underline">{customerName}</Link>
-                    {orderCount > 0 && <p className="text-xs text-muted">{orderCount} {orderCount === 1 ? "order" : "orders"}</p>}
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-fg">Contact information</p>
-                    <p className="text-xs text-muted">{customer.email}</p>
-                    {(customer.phone ?? order.phone) && <p className="text-xs text-muted">{customer.phone ?? order.phone}</p>}
-                  </div>
-                  {shippingAddress}
-                  <div><p className="text-xs font-semibold text-fg">Billing address</p>{addr(order.billingAddress)}</div>
-                </div>
-              ) : (
-                <div className="space-y-2 text-[13px]">
-                  <p className="text-xs text-muted">{order.email} (guest checkout)</p>
-                  {shippingAddress}
-                  <div><p className="text-xs font-semibold text-fg">Billing address</p>{addr(order.billingAddress)}</div>
-                </div>
-              )}
-            </div>
-            <div className={sideCard} data-testid="order-conversion-summary">
-              <h2 className={sideTitle}>Conversion summary</h2>
-              {conversion.length > 0 ? (
-                <dl className="space-y-2 text-[13px]">
-                  {conversion.map((item) => (
-                    <div key={item.id} className="min-w-0 wrap-anywhere">
-                      <dt className="text-xs text-muted">{item.label}</dt>
-                      <dd dir="auto" className="text-fg">{item.value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              ) : (
-                <p className="text-xs text-muted">There aren&apos;t any conversion details available for this order</p>
-              )}
-            </div>
-            {!imported && (
-              <div className={sideCard}>
-                <h2 className={sideTitle}>Order risk</h2>
-                <RiskCard orderId={order.id} risk={risk} />
-              </div>
-            )}
-            {imported ? (
-              <div className={sideCard}>
-                <h2 className={sideTitle}>Tags</h2>
-                <p className="text-xs text-muted">{tags.length ? tags.join(", ") : "No tags"}</p>
-              </div>
-            ) : (
-              <OrderTagsCard orderId={order.id} initialTags={tags} initialVersion={order.version} />
-            )}
             {subLink.hasSubscription && (
               <div className={sideCard}>
                 <h2 className={sideTitle}>Subscription</h2>
@@ -612,7 +682,9 @@ export default async function OrderDetailPage({
                 </ul>
               </div>
             )}
+            </div>
           </RecordVersionProvider>
+          </OrderDetails>
         }
       />
     </Page>

@@ -3,7 +3,7 @@
 export type SavedView = { id: string; name: string; query: string };
 
 /** Params that page through results, and the metrics strip's date range (it sets the strip, not the list): never part of a saved view or a filter chip. */
-const PAGING = new Set(["cursor", "back", "range"]);
+const PAGING = new Set(["cursor", "back", "range", "shown"]);
 
 export type RawParams = Record<string, string | string[] | undefined>;
 
@@ -115,4 +115,20 @@ export function tabHrefWithSort(pathname: string, tabQuery: string, sort: string
   const q = new URLSearchParams(tabQuery);
   if (sort?.trim() && !q.has("sort")) q.set("sort", sort.trim());
   return q.size > 0 ? `${pathname}?${q.toString()}` : pathname;
+}
+
+
+/** Reveal more rows from a complete result. Previously shared cursor URLs still open their original page. */
+export function visiblePage<T>(items: readonly T[], path: string, params: Record<string, string>, step: number) {
+  if (params.cursor) {
+    const offset = Math.max(0, Number.parseInt(params.cursor, 10) || 0);
+    const end = offset + 20;
+    return { items: items.slice(offset, end), moreHref: undefined, ...pageHrefs(path, params, end < items.length ? String(end) : null) };
+  }
+  const requested = Number(params.shown);
+  const shown = Number.isSafeInteger(requested) && requested >= step ? requested : step;
+  const query = new URLSearchParams(params);
+  query.delete("back");
+  query.set("shown", String(Math.min(items.length, shown + step)));
+  return { items: items.slice(0, shown), moreHref: shown < items.length ? `${path}?${query}` : undefined, prevHref: undefined, nextHref: undefined };
 }

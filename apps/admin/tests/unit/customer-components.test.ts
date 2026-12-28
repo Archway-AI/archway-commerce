@@ -43,19 +43,20 @@ const render = (el: Parameters<typeof renderToString>[0]) => renderToString(el).
 describe("customer form", () => {
   it("shows the create layout with the address block and no save bar", () => {
     const html = render(createElement(CustomerForm, { mode: "create" }));
-    for (const text of ["Customer overview", "Marketing", "Default address", "Tax settings", "Notes", "Tags", "Collect tax", "Customer agreed to receive marketing emails", "Customer agreed to receive SMS marketing texts", "Country/region"]) {
+    for (const text of ["Customer overview", "Marketing", "Default address", "Tax settings", "Notes", "Tags", "Collect tax", "Customer agreed to get marketing emails", "Customer agreed to get marketing texts", "Country", "Only you and other staff can see notes"]) {
       expect(html).toContain(text);
     }
     expect(html).not.toContain("Unsaved changes");
   });
 
-  it("shows the edit layout filled in, without the address block, the id or the version", () => {
+  it("shows the edit layout filled in, with the default address, the id or the version", () => {
     const html = render(createElement(CustomerForm, { mode: "edit", customer: CUSTOMER }));
     expect(html).toContain("ada@example.com");
     expect(html).toContain("Lovelace");
     expect(html).toContain("Remove tag vip");
-    expect(html).not.toContain("Default address");
-    expect(html).not.toContain(ID);
+    expect(html).toContain("Default address");
+    expect(html).toContain(`href="/customers/${ID}#address-book"`);
+    expect(html.replace(/<[^>]+>/g, "")).not.toContain(ID);
     expect(html).not.toContain("7342");
     expect(html).not.toContain("Unsaved changes");
   });
@@ -67,9 +68,18 @@ describe("address book", () => {
     { id: "01950000-0000-7000-8000-0000000000cc", firstName: null, lastName: null, company: null, address1: "9 Rue Neuve", address2: null, city: "Paris", provinceCode: null, countryCode: "FR", zip: "75001", phone: null, isDefault: false },
   ];
 
+  it("shows a single default address inline and keeps its actions in the address menu", () => {
+    const html = render(createElement(AddressBook, { customerId: ID, addresses: addresses.slice(0, 1) }));
+    expect(html).toContain("1 Main St, Ottawa, ON K1A 0B1, Canada");
+    expect(html).toContain("Analytical Engines");
+    expect(html).toContain("+16135550100");
+    expect(html).toContain("Address actions");
+    expect(html).not.toContain(">Default<");
+  });
+
   it("lists each address with a Default badge and an actions menu, with no ids", () => {
     const html = render(createElement(AddressBook, { customerId: ID, addresses }));
-    for (const text of ["Addresses", "Add address", "Ada Lovelace", "Analytical Engines", "Ottawa, ON K1A 0B1", "Canada", "France", "Default", "Actions for Ada Lovelace"]) {
+    for (const text of ["Address", "Add address", "Ada Lovelace", "Analytical Engines", "Ottawa, ON K1A 0B1", "Canada", "France", "Default", "Actions for Ada Lovelace"]) {
       expect(html).toContain(text);
     }
     expect(html).not.toContain(ADDRESS_ID);
@@ -82,7 +92,7 @@ describe("address book", () => {
 });
 
 describe("marketing and tax card", () => {
-  it("shows consent badges, the tax switch and the exemption chips in words", () => {
+  it("shows consent badges, the tax checkbox and the exemption chips in words", () => {
     const html = render(
       createElement(ConsentTaxCard, {
         customerId: ID,
@@ -95,13 +105,14 @@ describe("marketing and tax card", () => {
         taxExemptions: CUSTOMER.taxExemptions,
       }),
     );
-    for (const text of ["Marketing and tax", "Subscribed", "Update email consent", "Opt-in level: Confirmed opt-in", "Update SMS consent", "Collect tax", "US, TX: reseller exemption", "Only the Collect tax switch changes prices"]) {
+    for (const text of ["Marketing and tax", "Subscribed", "Update email consent", "Opt-in level: Confirmed opt-in", "Update SMS consent", "Collect tax", "US, TX: reseller exemption", "Only Collect tax changes prices"]) {
       expect(html).toContain(text);
     }
     expect(html).not.toContain("US_TX_RESELLER_EXEMPTION");
     expect(html).not.toContain(ID);
     expect(html).not.toContain("7342");
     expect(html).not.toContain("min-w-56");
+    expect(html).toContain('role="checkbox"');
     expect(html).toContain('data-archway-action="cm.customers.record_marketing_consent"');
   });
 
@@ -118,7 +129,7 @@ describe("marketing and tax card", () => {
         taxExemptions: [],
       }),
     );
-    expect(html).toMatch(/<button[^>]*disabled[^>]*>Update SMS consent/);
+    expect(html).toMatch(/<button[^>]*aria-label="Update SMS consent"[^>]*disabled/);
     expect(html).toContain("international format");
     expect(html).toContain("Not subscribed");
     expect(html).toContain("Update email consent");
@@ -190,7 +201,7 @@ describe("privacy requests card", () => {
     expect(html).toContain("Privacy requests");
     expect(html).toContain("No privacy requests");
     expect(html).toContain("Record data request");
-    expect(html).toContain("Redact customer");
+    expect(html).toContain("Erase personal details");
     expect(html).toContain("Audit reason");
     expect(html).not.toContain("Only an owner can record a data request or redact personal data.");
     expect(html).not.toContain(ID);
@@ -233,7 +244,7 @@ describe("privacy requests card", () => {
       expect(html).toContain("No privacy requests");
       expect(html).toContain("Only an owner can record a data request or redact personal data.");
       expect(html).not.toContain("Record data request");
-      expect(html).not.toContain("Redact customer");
+      expect(html).not.toContain("Erase personal details");
       expect(html).not.toContain("Audit reason");
     }
 
@@ -259,16 +270,38 @@ describe("privacy requests card", () => {
     expect(withRequestsHtml).toContain("Ticket #99");
     expect(withRequestsHtml).toContain("Only an owner can record a data request or redact personal data.");
     expect(withRequestsHtml).not.toContain("Record data request");
-    expect(withRequestsHtml).not.toContain("Redact customer");
+    expect(withRequestsHtml).not.toContain("Erase personal details");
     expect(withRequestsHtml).not.toContain("Audit reason");
     expect(withRequestsHtml).not.toContain(reqId);
   });
 
   it("shows erased state without mutation buttons when redacted", () => {
     const html = render(createElement(PrivacyActions, { customerId: ID, principalName: "Olive Owner", redacted: true, canManagePrivacy: true, timeZone: "UTC" }));
-    expect(html).toContain("Personal data erased.");
+    expect(html).toContain("Personal details erased.");
     expect(html).not.toContain("Record data request");
-    expect(html).not.toContain("Redact customer");
+    expect(html).not.toContain("Erase personal details");
     expect(html).not.toContain("Only an owner can record a data request or redact personal data.");
   });
+});
+
+it("shows customer metrics alongside the credit controls without assuming a zero balance", async () => {
+  const { CustomerSummary, StoreCreditCard } = await import("../../src/app/(admin)/customers/[id]/store-credit-card.tsx");
+  const summary = {
+    customerId: "one", label: "Customer summary", items: [{ label: "Orders", value: 3 }],
+    children: createElement(StoreCreditCard, { customerId: "one", customerName: "Example" }),
+  };
+  const html = renderToString(createElement(CustomerSummary, summary));
+  expect(html).toContain("Store credit");
+  expect(html).toContain('id="store-credit"');
+  expect(html).toContain("Loading store credit");
+  expect(html).not.toContain("$0.00");
+});
+
+it("starts with just the customer summary and a dash for unavailable credit", async () => {
+  const { CustomerSummary } = await import("../../src/app/(admin)/customers/[id]/store-credit-card.tsx");
+  const summary = { customerId: undefined, label: "Customer summary", items: [{ label: "Spent", value: null }], children: null };
+  const html = renderToString(createElement(CustomerSummary, summary));
+  expect(html.match(/Unavailable/g)).toHaveLength(2);
+  expect(html).toContain("Store credit");
+  expect(html).not.toContain("View credit");
 });

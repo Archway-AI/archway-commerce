@@ -25,7 +25,13 @@ const text = document.getElementById("pending-text");
 const auto = document.getElementById("pending-auto");
 auto.hidden = false; // "This page updates by itself" is only true with this script
 
-const say = ({ title: heading, text: body }) => {
+const say = ({ title: heading, text: body }, state) => {
+  const icon = root.querySelector(".shop-alert svg");
+  if (icon) icon.style.display = state === "processing" ? "none" : "";
+  const status = document.getElementById("pending-status");
+  const pageHeading = root.querySelector("h1");
+  if (pageHeading && state === "paid") pageHeading.textContent = "Payment status";
+  if (status) status.textContent = state === "paid" ? "Paid" : "Awaiting confirmation";
   if (title.textContent !== heading) { title.textContent = heading; document.title = heading; }
   if (text.textContent !== body) text.textContent = body; // the paragraph is a live region: a change is announced, a repeat is not
 };
@@ -34,7 +40,7 @@ const cart = document.getElementById("pending-cart");
 const sayWaiting = (state) => {
   if (!copy.waiting[state]) return;
   if (cart) cart.hidden = state !== "unknown";
-  say(copy.waiting[state]);
+  say(copy.waiting[state], state);
 };
 
 /** Fetches this same address, which now renders the thank-you page, and puts it in place of this page's body. Returns false when it could not. */
@@ -64,7 +70,7 @@ async function swapIn() {
 
 const result = await pollOrderStatus(sessionId, { onState: ({ state }) => sayWaiting(state) });
 if (result.timedOut) {
-  say(copy.gaveUp[result.state] ?? copy.gaveUp.unknown);
+  say(copy.gaveUp[result.state] ?? copy.gaveUp.unknown, result.state);
 } else if (!(await swapIn())) {
   // Something is off (a failed fetch, a page that is not ready). A plain page load is the safe way to learn what it is, once: a second
   // failure in the same tab stops here with the honest "could not check" wording, so a broken page cannot reload itself forever.

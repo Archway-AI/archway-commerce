@@ -1,6 +1,6 @@
 export const slots = {
   before_express_checkout: "Above express checkout",
-  after_order_summary: "Below order summary",
+  after_order_summary: "Under order summary",
   before_pay_button: "Above Pay now",
   thank_you_after_details: "Thank you · below details",
   order_status_after_details: "Order status · below details",
@@ -33,7 +33,7 @@ export type CheckoutBlock = { id: string; slot: Slot; order: number; enabled: bo
 export type BlocksResponse = { blocks: CheckoutBlock[]; version: number };
 export const blockNames: Record<Content["type"], string> = {
   rating_banner: "Rating banner",
-  trust_grid: "Trust grid",
+  trust_grid: "Trust points",
   callout_banner: "Callout banner",
   quote_card: "Quote card",
   upsell_offer: "Product offer",
@@ -71,4 +71,36 @@ export function previewPage(slot: Slot) {
   if (slot === "thank_you_after_details") return "Thank you";
   if (slot === "order_status_after_details") return "Order status";
   return "Checkout";
+}
+
+export function trafficProblem(variants: readonly { weight: number }[]): string | null {
+  if (variants.some(v => !Number.isInteger(v.weight) || v.weight < 1 || v.weight > 100)) {
+    return "Use a whole percentage from 1 to 100 for each variant.";
+  }
+  const total = variants.reduce((sum, v) => sum + v.weight, 0);
+  return total === 100 ? null : `Traffic totals ${total}%. Adjust the variants to total 100%.`;
+}
+
+/** The variant key identifies the assignment in the engine. Show what customers will see instead. */
+export function variantOptions(versions: readonly Content[]) {
+  const names = versions.map(content => {
+    if (content.type === "control_holdout") return "Show nothing";
+    const text = content.type === "trust_grid" ? content.items[0]?.title
+      : "title" in content ? content.title
+      : "heading" in content ? content.heading
+      : "label" in content ? content.label
+      : content.attribution;
+    return text?.trim() || blockNames[content.type];
+  });
+  return names.map((name, index) => ({
+    value: String(index),
+    label: names.indexOf(name) === names.lastIndexOf(name) ? name : `${name} (${index + 1})`,
+  }));
+}
+
+type Provider = { id: string; title: string; appUrl: string | null; installation: { grantedScopes: string[] } | null };
+
+export function providerOptions(apps: Provider[]) {
+  return apps.filter(app => app.appUrl && app.installation?.grantedScopes.some(scope => scope === "read_orders" || scope === "write_orders"))
+    .map(app => ({ value: app.id, label: app.title }));
 }

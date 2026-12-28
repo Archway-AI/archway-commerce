@@ -5,10 +5,10 @@ const REASONS: Record<string, string> = {
   correction: "Correction",
   cycle_count_available: "Cycle count",
   damaged: "Damaged",
-  movement_created: "Incoming stock added",
+  movement_created: "Stock on the way",
   movement_updated: "Stock moved",
-  movement_received: "Incoming stock received",
-  movement_canceled: "Incoming stock canceled",
+  movement_received: "Stock received",
+  movement_canceled: "Shipment canceled",
   other: "Other",
   promotion: "Promotion",
   quality_control: "Quality control",
@@ -46,7 +46,7 @@ export function activityLabel(row: Pick<AdjustmentRow, "reason" | "refType" | "n
 
 /** Reasons for manual inventory adjustments. */
 export const ADJUST_REASON_OPTIONS = [
-  { value: "correction", label: "Correction (default)" },
+  { value: "correction", label: "Correction" },
   { value: "cycle_count_available", label: "Cycle count" },
   { value: "received", label: "Received" },
   { value: "restock", label: "Restock" },
@@ -57,7 +57,7 @@ export const ADJUST_REASON_OPTIONS = [
 ] as const;
 
 export const MOVE_REASON_OPTIONS = [
-  { value: "correction", label: "Correction (default)" },
+  { value: "correction", label: "Correction" },
   { value: "damaged", label: "Damaged" },
   { value: "quality_control", label: "Quality control" },
   { value: "safety_stock", label: "Safety stock" },
@@ -66,7 +66,7 @@ export const MOVE_REASON_OPTIONS = [
 
 /** Quantity states a merchant can move between, with the engine's name for each. */
 export const STATE_OPTIONS = [
-  { value: "available", label: "Available" },
+  { value: "available", label: "Ready to sell" },
   { value: "damaged", label: "Damaged" },
   { value: "quality_control", label: "Quality control" },
   { value: "safety_stock", label: "Safety stock" },
@@ -100,13 +100,14 @@ export function unavailableParts(u: Unavailable): { label: string; quantity: num
   ];
 }
 
-/** What one ledger row changed, e.g. [{ label: "Available", delta: 5 }] or [{ label: "Damaged", delta: 3 }]. */
+/** The ledger records the pool and units set aside separately. Moving between them leaves total stock unchanged. */
 export function adjustmentChanges(row: Pick<AdjustmentRow, "onHandDelta" | "committedDelta" | "incomingDelta" | "unavailableName" | "unavailableDelta">): { label: string; delta: number }[] {
   const out: { label: string; delta: number }[] = [];
-  if (row.onHandDelta !== 0) out.push({ label: "Available", delta: row.onHandDelta });
-  if (row.committedDelta !== 0) out.push({ label: "Committed", delta: row.committedDelta });
+  const stockDelta = row.onHandDelta + (row.unavailableDelta ?? 0);
+  if (stockDelta !== 0) out.push({ label: "In stock", delta: stockDelta });
+  if (row.committedDelta !== 0) out.push({ label: "For orders", delta: row.committedDelta });
   if (row.unavailableName && row.unavailableDelta) out.push({ label: stateLabel(row.unavailableName), delta: row.unavailableDelta });
-  if (row.incomingDelta !== 0) out.push({ label: "Incoming", delta: row.incomingDelta });
+  if (row.incomingDelta !== 0) out.push({ label: "On the way", delta: row.incomingDelta });
   return out;
 }
 

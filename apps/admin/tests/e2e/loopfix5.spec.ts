@@ -44,13 +44,13 @@ async function openRefund(page: Page, orderId: string, amount?: string, reason =
   await page.goto(`/orders/${orderId}/refund`);
   const amountBox = page.getByRole("textbox", { name: /^Refund amount/ });
   await expect(amountBox).toBeVisible();
-  await page.getByLabel("Reason for refund").fill(reason);
+  await page.getByRole("textbox", { name: "Reason for refund", exact: true }).fill(reason);
   if (amount !== undefined) await amountBox.fill(amount);
   return amountBox;
 }
 /** Presses "Refund $<amount>" and confirms it in the dialog. */
 async function sendRefund(page: Page) {
-  await page.locator('button[data-archway-action="cm.payment.refund"]').click();
+  await page.getByRole("main").locator('button[data-archway-action="cm.payment.refund"]').click();
   await page.getByRole("dialog").getByRole("button", { name: /^Refund \$/ }).click();
 }
 /** A refund the engine confirmed takes the page back to the order. */

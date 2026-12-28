@@ -1,17 +1,22 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover.tsx";
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useMemo, useRef, useState } from "react";
-import { Copy, Check, FileText, Film, Grid2X2, Image as ImageIcon, List, Search, SlidersHorizontal, Upload } from "lucide-react";
+import { Copy, Check, FileText, Film, Image as ImageIcon, Search, SlidersHorizontal } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
-import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
+import { Page, BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SelectField } from "@archwayai/ui/ui";
+import { TitleSlot } from "@/components/frame-page.tsx";
 import {
   fileNameFromUrl,
+  copyFileText,
   filePreviewSrc,
   filterFiles,
   formatFileSize,
+  fileType,
   sortFiles,
   type AdminFileItem,
   type FileKindFilter,
@@ -23,28 +28,41 @@ import { ImageEditorModal } from "./image-editor-modal.tsx";
 export function FilesManager({
   files,
   timeZone,
+  loadError,
 }: {
   files: readonly AdminFileItem[];
   timeZone: string;
+  loadError?: string | null;
 }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [kind, setKind] = useState<FileKindFilter>("all");
   const [sort, setSort] = useState<FileSortKey>("newest");
   const [layout, setLayout] = useState<"list" | "grid">("list");
-  const [q, setQ] = useState("");
+  const q = useSearchParams().get("q") ?? "";
+  function setQ(value: string) {
+    const url = new URL(window.location.href);
+    if (value) url.searchParams.set("q", value);
+    else url.searchParams.delete("q");
+    window.history.replaceState(null, "", url);
+  }
   const [altText, setAltText] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletionNotices, setDeletionNotices] = useState<{ name: string; feedback: ActionFeedback }[]>([]);
+  const selectedName = (id: string) => fileNameFromUrl(files.find(file => file.id === id)?.url ?? "") || id;
   const [deleting, setDeleting] = useState(false);
+  const [manualUrl, setManualUrl] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
   const [editing, setEditing] = useState<AdminFileItem | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
-  const visible = useMemo(() => {
+  const [limit, setLimit] = useState(5);
+  const matching = useMemo(() => {
     const filtered = sortFiles(filterFiles(files, { q, kind }), sort);
     if (showSelectedOnly && selectedIds.length > 0) {
       const set = new Set(selectedIds);
@@ -53,6 +71,7 @@ export function FilesManager({
     return filtered;
   }, [files, q, kind, sort, showSelectedOnly, selectedIds]);
 
+  const visible = matching.slice(0, limit);
   const counts = useMemo(() => {
     let image = 0;
     let video = 0;
@@ -67,7 +86,7 @@ export function FilesManager({
 
   async function uploadList(fileList: FileList | File[]) {
     const list = Array.from(fileList);
-    if (list.length === 0) return;
+    if (uploading || list.length === 0) return;
     setUploading(true);
     setFeedback(null);
     let uploaded = 0;
@@ -77,20 +96,15 @@ export function FilesManager({
         const form = new FormData();
         form.append("file", file);
         if (altText.trim()) form.append("alt", altText.trim());
-        const res = await fetch("/api/admin/media/upload", { method: "POST", body: form }).catch(() => null);
-        if (!res) {
-          errors.push(`${file.name}: network error`);
-          continue;
-        }
-        const json = (await res.json().catch(() => null)) as { error?: string } | null;
-        if (!res.ok) {
-          errors.push(`${file.name}: ${json?.error ?? `HTTP ${res.status}`}`);
+        const res = await callAdminApi("/media/upload", { method: "POST", body: form }).catch(() => null);
+        if (!res?.ok || res.pending) {
+          errors.push(`${file.name}: ${res?.pending ? "Awaiting approval" : res?.error ?? "Upload unconfirmed"}`);
         } else {
           uploaded++;
         }
       }
       if (errors.length > 0) {
-        setFeedback({ kind: "error", message: `Uploaded ${uploaded}; failed: ${errors.join("; ")}` });
+        setFeedback({ kind: "error", message: `Uploaded ${uploaded}. Check: ${errors.join("; ")}` });
       } else {
         setAltText("");
         setFeedback({ kind: "ok", message: `Uploaded ${uploaded} ${uploaded === 1 ? "file" : "files"}.` });
@@ -107,18 +121,25 @@ export function FilesManager({
     setDeleting(true);
     setFeedback(null);
     let deleted = 0;
+    const notices: typeof deletionNotices = [];
     const failed: string[] = [];
+    setDeletionNotices([]);
     try {
       for (const id of selectedIds) {
-        const res = await callAdminApi(`/files/${encodeURIComponent(id)}`, { method: "DELETE" });
-        if (res.ok) deleted++;
-        else failed.push(id);
+        const name = selectedName(id);
+        const res = await callAdminApi(`/files/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => null);
+        if (res?.pending) notices.push({ name, feedback: { kind: "pending", ...res.pending } });
+        else if (res?.ok) deleted++;
+        else if (!res || res.status >= 500) {
+          notices.push({ name, feedback: { kind: "error", message: "Deletion unconfirmed. Check the file before retrying." } });
+        } else failed.push(name);
       }
       setSelectedIds([]);
       setShowSelectedOnly(false);
+      setDeletionNotices(notices);
       if (failed.length > 0) {
-        setFeedback({ kind: "error", message: `Deleted ${deleted}; ${failed.length} failed.` });
-      } else {
+        setFeedback({ kind: "error", message: `Deleted ${deleted}. Failed to delete ${failed.length}: ${failed.join(", ")}.` });
+      } else if (deleted > 0) {
         setFeedback({ kind: "ok", message: `Deleted ${deleted} ${deleted === 1 ? "file" : "files"}.` });
       }
       router.refresh();
@@ -150,7 +171,12 @@ export function FilesManager({
   }
 
   async function copyUrl(file: AdminFileItem) {
-    await navigator.clipboard?.writeText(file.url).catch(() => {});
+    if (!await copyFileText(file.url, navigator.clipboard)) {
+      setCopiedId(null);
+      setManualUrl(file.url);
+      return;
+    }
+    setManualUrl("");
     setCopiedId(file.id);
     setTimeout(() => setCopiedId((cur) => (cur === file.id ? null : cur)), 1800);
   }
@@ -158,10 +184,9 @@ export function FilesManager({
   const now = new Date();
 
   return (
-    <div className="space-y-4">
-      <GovernedFeedback feedback={feedback} />
-
-      <div
+    <Page title={unavailable ? "Content" : "Files"} hideTabs={unavailable}>
+      {loadError && <p role="alert" className="banner banner-err mb-4">Could not load files: {loadError}</p>}
+    <div
         onDragOver={(e) => {
           e.preventDefault();
           setDragOver(true);
@@ -172,15 +197,20 @@ export function FilesManager({
           setDragOver(false);
           if (e.dataTransfer.files?.length) void uploadList(e.dataTransfer.files);
         }}
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-dashed p-4 transition-colors ${
-          dragOver ? "border-primary bg-surface-strong" : "border-line-strong bg-surface"
-        }`}
+        className={`space-y-4 ${dragOver ? "outline outline-line-strong" : ""}`}
       >
-        <div className="min-w-0 flex-1 space-y-1">
-          <p className="text-sm font-medium text-fg">Upload files</p>
-          <p className="text-xs text-muted">
-            Drag and drop images, videos, or documents here, or choose files from your computer.
-          </p>
+      <GovernedFeedback feedback={feedback} />
+      {deletionNotices.map(({ name, feedback: result }, index) => (
+        <div className="wrap-anywhere" key={index}>{name}<GovernedFeedback feedback={result} /></div>
+      ))}
+      {manualUrl && <label className="block text-sm" role="alert">Could not copy. Select the file URL to copy it manually.
+        <input readOnly aria-label="File URL" value={manualUrl} onFocus={e => e.target.select()} className="block w-full border border-line bg-surface p-1" />
+      </label>}
+      <TitleSlot>
+          <Popover>
+            <PopoverTrigger asChild><button type="button" className={BUTTON_SECONDARY}>More</button></PopoverTrigger>
+            <PopoverContent align="end">
+              <label className="text-sm">Alt text for uploads
           <input
             type="text"
             aria-label="Default alt text for upload"
@@ -189,8 +219,9 @@ export function FilesManager({
             placeholder="Optional alt text for uploaded files"
             className="mt-1 w-full max-w-sm rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs text-fg"
           />
-        </div>
-        <div className="flex items-center gap-2">
+              </label>
+            </PopoverContent>
+          </Popover>
           <input
             ref={inputRef}
             type="file"
@@ -207,14 +238,12 @@ export function FilesManager({
             onClick={() => inputRef.current?.click()}
             className={BUTTON_PRIMARY}
           >
-            <Upload className="mr-1.5 size-3.5" aria-hidden />
+
             {uploading ? "Uploading..." : "Upload files"}
           </button>
-        </div>
-      </div>
-
-      <section className="rounded-[var(--radius-lg)] border border-line bg-surface" aria-label="Files library">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2">
+      </TitleSlot>
+      <section hidden={unavailable} className="space-y-4" aria-label="Files library">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           {selectedIds.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="font-semibold text-fg">{selectedIds.length} selected</span>
@@ -244,69 +273,47 @@ export function FilesManager({
             </div>
           ) : (
             <div className="flex flex-1 flex-wrap items-center gap-2">
-              <div role="tablist" aria-label="File type" className="flex items-center gap-1">
-                {([
-                  ["all", `All (${counts.all})`],
-                  ["image", `Images (${counts.image})`],
-                  ["video", `Videos (${counts.video})`],
-                  ["other", `Other (${counts.other})`],
-                ] as const).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={kind === key}
-                    onClick={() => setKind(key)}
-                    className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-xs font-medium ${
-                      kind === key ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <label className="relative min-w-[180px] flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted" aria-hidden />
-                <input
-                  type="search"
-                  aria-label="Search files"
-                  placeholder="Search file name, alt text, or MIME type"
-                  value={q}
-                  onChange={(e) => setQ(e.target.value)}
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-xs text-fg"
-                />
-              </label>
-              <NativeSelect
-                aria-label="Sort files"
-                value={sort}
-                onChange={(e) => setSort(e.target.value as FileSortKey)}
-                className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2 py-1 text-xs text-fg"
-              >
-                <option value="newest">Newest first</option>
-                <option value="oldest">Oldest first</option>
-                <option value="largest">Largest first</option>
-                <option value="name">File name (A to Z)</option>
-              </NativeSelect>
-              <div className="flex items-center rounded-[var(--radius-sm)] border border-line bg-bg p-0.5">
+              <SelectField aria-label="File type" className="w-auto [&_button]:h-8! [&_button]:text-[13px]! [&_button]:font-medium!" value={kind} onValueChange={v => setKind(v as FileKindFilter)}
+                options={[
+                  { value: "all", label: "All types" },
+                  { value: "image", label: `Images (${counts.image})` },
+                  { value: "video", label: `Videos (${counts.video})` },
+                  { value: "other", label: `Other (${counts.other})` },
+                ]} />
+              <SelectField className="w-auto max-w-full [&_button]:h-8! [&_button]:text-[13px]! [&_button]:font-medium!" aria-label="Sort files" value={sort} onValueChange={v => setSort(v as FileSortKey)}
+                options={[{ value: "newest", label: "Newest first" }, { value: "oldest", label: "Oldest first" },
+                  { value: "largest", label: "Largest first" }, { value: "name", label: "File name (A to Z)" }]} />
+              <div className="flex items-center gap-1 text-sm">
                 <button
                   type="button"
                   aria-label="List view"
                   aria-pressed={layout === "list"}
                   onClick={() => setLayout("list")}
-                  className={`rounded p-1 ${layout === "list" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"}`}
+                  className={`rounded px-2 py-1 text-[13px] aria-pressed:font-medium ${layout === "list" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"}`}
                 >
-                  <List className="size-3.5" aria-hidden />
+                  List
                 </button>
                 <button
                   type="button"
                   aria-label="Grid view"
                   aria-pressed={layout === "grid"}
                   onClick={() => setLayout("grid")}
-                  className={`rounded p-1 ${layout === "grid" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"}`}
+                  className={`rounded px-2 py-1 text-[13px] aria-pressed:font-medium ${layout === "grid" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"}`}
                 >
-                  <Grid2X2 className="size-3.5" aria-hidden />
+                  Grid
                 </button>
               </div>
+              <label className="relative ml-auto min-w-[180px] max-w-64 flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted" aria-hidden />
+                <input
+                  type="search"
+                  aria-label="Search files"
+                  placeholder="Search name, alt text or type"
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-[13px] text-fg"
+                />
+              </label>
             </div>
           )}
         </div>
@@ -315,7 +322,8 @@ export function FilesManager({
           <div className="px-6 py-12 text-center text-sm text-muted">
             {files.length === 0 ? "No files uploaded yet." : "No files match your search."}
           </div>
-        ) : layout === "grid" ? (
+        ) : <div className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
+          {layout === "grid" ? (
           <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
             {visible.map((file) => {
               const name = fileNameFromUrl(file.url);
@@ -324,11 +332,10 @@ export function FilesManager({
               return (
                 <div key={file.id} className="group relative flex flex-col overflow-hidden rounded-[var(--radius-md)] border border-line bg-bg">
                   <div className="absolute left-2 top-2 z-10">
-                    <input
-                      type="checkbox"
+                    <SharedCheckbox
                       aria-label={`Select ${name}`}
                       checked={checked}
-                      onChange={(e) => toggleRow(file.id, e.target.checked)}
+                      onCheckedChange={selectedValue => toggleRow(file.id, selectedValue === true)}
                       className="size-4 rounded border-line-strong bg-surface"
                     />
                   </div>
@@ -358,15 +365,14 @@ export function FilesManager({
           </div>
         ) : (
           <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-            <table className="w-full text-left text-[13px]">
+            <table className="w-full text-left text-sm">
               <thead>
-                <tr className="border-b border-line bg-surface-strong text-xs text-muted">
+                <tr className="border-b border-line bg-surface text-xs text-muted">
                   <th className="w-9 px-3 py-2">
-                    <input
-                      type="checkbox"
-                      aria-label="Select all visible files"
+                    <SharedCheckbox
+                      className={selectedIds.length ? "" : "pointer-fine:opacity-0 hover:opacity-100 focus-visible:opacity-100"} aria-label="Select all visible files"
                       checked={allVisibleSelected}
-                      onChange={(e) => toggleAllVisible(e.target.checked)}
+                      onCheckedChange={selectedValue => toggleAllVisible(selectedValue === true)}
                     />
                   </th>
                   <th className="px-3 py-2 font-medium">File</th>
@@ -385,11 +391,10 @@ export function FilesManager({
                   return (
                     <tr key={file.id} className="hover:bg-hover">
                       <td className="px-3 py-2">
-                        <input
-                          type="checkbox"
+                        <SharedCheckbox
                           aria-label={`Select ${name}`}
                           checked={checked}
-                          onChange={(e) => toggleRow(file.id, e.target.checked)}
+                          onCheckedChange={selectedValue => toggleRow(file.id, selectedValue === true)}
                         />
                       </td>
                       <td className="px-3 py-2">
@@ -406,17 +411,17 @@ export function FilesManager({
                               {file.kind === "video" ? <Film className="size-4" aria-hidden /> : <ImageIcon className="size-4" aria-hidden />}
                             </span>
                           )}
-                          <span className="max-w-[240px] truncate font-mono text-xs text-fg">{name}</span>
+                          <span className="max-w-48 truncate text-sm text-fg sm:max-w-60" title={name}>{name}</span>
                         </button>
                       </td>
-                      <td className="max-w-[200px] truncate px-3 py-2 text-xs text-muted">
-                        {file.alt || "No alt text"}
+                      <td className="max-w-[200px] truncate px-3 py-2 text-sm text-fg">
+                        {file.alt || <span className="text-[13px] text-muted"><span className="mr-1 text-warning" aria-hidden>●</span>No alt text</span>}
                       </td>
-                      <td className="px-3 py-2 font-mono text-xs text-muted">{file.mimeType ?? file.kind}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right text-xs tabular-nums text-muted">
+                      <td className="px-3 py-2 text-sm text-fg">{fileType(file)}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right text-sm tabular-nums text-fg">
                         {formatFileSize(file.sizeBytes)}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-xs text-muted">
+                      <td className="whitespace-nowrap px-3 py-2 text-sm text-fg">
                         {relativeDate(file.createdAt, now, timeZone)}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 text-right">
@@ -448,23 +453,43 @@ export function FilesManager({
             </table>
           </div>
         )}
+          <div className="flex items-center justify-between border-t border-line px-4 py-3 text-[13px] text-muted">
+            {visible.length} of {matching.length} files
+            {visible.length < matching.length && <button className={BUTTON_SECONDARY} onClick={() => setLimit(n => n + 20)}>Show more</button>}
+          </div>
+        </div>}
       </section>
 
       <ConfirmDialog
         open={confirmDelete}
+        size="regular"
         onOpenChange={setConfirmDelete}
         title={`Delete ${selectedIds.length} ${selectedIds.length === 1 ? "file" : "files"}?`}
-        description="This removes the file records from your library."
+        description="These files may still be used in your store. Check where you use them before deleting. Existing links may break."
         confirmLabel="Delete files"
         danger
         busy={deleting}
         onConfirm={() => void deleteSelected()}
-      />
+      >
+        <div className="min-w-0 max-w-full mt-3 max-h-56 overflow-auto rounded-[var(--radius-md)] border border-line px-4">
+          <table className="w-full text-left text-sm">
+            <thead className="text-xs text-muted [&_th]:py-2 [&_th]:font-normal"><tr><th>File</th><th className="w-1/4 text-left!">Type</th></tr></thead>
+            <tbody>{selectedIds.map(id => (
+              <tr key={id} className="border-t border-line">
+                <td className="wrap-anywhere py-2">{selectedName(id)}</td>
+                <td className="h-12 text-left!">{fileType(files.find(file => file.id === id))}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      </ConfirmDialog>
 
       {editing && (
         <ImageEditorModal
           file={editing}
-          onClose={() => setEditing(null)}
+          unavailable={unavailable}
+          setUnavailable={setUnavailable}
+          onClose={() => { setEditing(null); setUnavailable(false); }}
           onSaved={() => {
             setEditing(null);
             setFeedback({ kind: "ok", message: "Edited copy saved to Files." });
@@ -473,5 +498,6 @@ export function FilesManager({
         />
       )}
     </div>
+    </Page>
   );
 }

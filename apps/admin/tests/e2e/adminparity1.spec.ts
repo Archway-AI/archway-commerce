@@ -44,63 +44,77 @@ test.describe("Product editing, inventory and order management", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`);
 
-    await expect(page.getByTestId("media-save-scope")).toContainText("Media changes save immediately");
+    await expect(page.getByRole("main").getByTestId("media-save-scope")).toContainText("Media changes save immediately");
 
     // Make title dirty so SaveBar appears with explicit scope note
-    const titleInput = page.locator("#product-title");
+    const titleInput = page.getByRole("main").locator("#product-title");
     await titleInput.fill(`Dirty Title ${tag}`);
     await expect(page.getByTestId("save-bar")).toBeVisible();
     await expect(page.getByTestId("save-bar-note")).toContainText("Media saves immediately");
 
-    // Add 2 images by URL while title is dirty
+    // Add both images from the Photos panel while the title is dirty.
+    const photos = page.getByRole("dialog", { name: "Photos" });
+    const done = photos.getByRole("button", { name: "Done" });
+    const firstPhoto = page.getByRole("main").getByTestId("media-tile").first().getByRole("button", { name: /^Edit photos/ });
+    await page.getByRole("button", { name: "Add media" }).click();
     await page.getByRole("button", { name: "Add from URL" }).click();
     await page.getByLabel("Image URL").fill("https://cdn.example.com/first.png");
     await page.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(page.getByTestId("media-tile")).toHaveCount(1);
+    await expect(page.getByRole("main").getByTestId("media-tile")).toHaveCount(1);
     await expect(page.getByTestId("featured-media-badge")).toHaveText("Featured");
 
     await page.getByRole("button", { name: "Add from URL" }).click();
     await page.getByLabel("Image URL").fill("https://cdn.example.com/second.png");
     await page.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
+    await expect(page.getByRole("main").getByTestId("media-tile")).toHaveCount(2);
 
+    await done.click();
+    await page.getByRole("main").getByTestId("media-tile").nth(1).getByRole("button", { name: /^Edit photos/ }).click();
     // Edit alt text on image 2 and move image 2 earlier so it becomes Featured
-    const alt2 = page.getByLabel("Alt text for image 2");
+    const alt2 = page.getByLabel("Alt text for photo 2");
     await alt2.fill("Studio back view");
     await alt2.blur();
+    await done.click();
     await expect(page.getByText("Saved product media.")).toBeVisible();
+    await page.getByRole("main").getByTestId("media-tile").nth(1).getByRole("button", { name: /^Edit photos/ }).click();
 
-    await page.getByLabel("Move image 2 earlier").click();
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
+    await photos.getByRole("button", { name: "Move up" }).click();
+    await expect(page.getByLabel("Alt text for photo 1")).toHaveValue("Studio back view");
+    await done.click();
 
     await captureModes(page, "01-product-media-dirty");
 
     // Discard dirty title: title reverts, persisted media survives!
     await page.getByTestId("save-bar").getByRole("button", { name: "Discard" }).click();
-    await expect(page.getByTestId("save-bar")).toHaveCount(0);
+    await expect(page.getByTestId("save-bar-note")).toHaveCount(0);
+    await expect(page.getByTestId("save-bar").getByRole("button", { name: "Save" })).toBeDisabled();
     await expect(titleInput).toHaveValue(`Media Parity ${tag}`);
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
+    await expect(page.getByRole("main").getByTestId("media-tile")).toHaveCount(2);
+    await firstPhoto.click();
+    await expect(page.getByLabel("Alt text for photo 1")).toHaveValue("Studio back view");
+    await done.click();
 
     // Reload to prove media persisted while discarded title did not
     await page.reload();
     await expect(titleInput).toHaveValue(`Media Parity ${tag}`);
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Studio back view");
+    await expect(page.getByRole("main").getByTestId("media-tile")).toHaveCount(2);
+    await firstPhoto.click();
+    await expect(page.getByLabel("Alt text for photo 1")).toHaveValue("Studio back view");
+    await done.click();
 
     // Simulate upload succeeding while PUT /products/:id/media attachment fails -> error must NOT be clobbered and tiles must revert
     await page.route(`**/api/admin/products/${productId}/media`, (route) =>
       route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Attachment policy refused" }) }),
     );
-    await page.getByLabel("Upload product media").setInputFiles({
+    await page.getByRole("main").getByLabel("Upload product media").setInputFiles({
       name: "reject.png",
       mimeType: "image/png",
       buffer: TINY_PNG,
     });
-    const alert = page.getByTestId("detail-layout").getByRole("alert");
+    const alert = page.getByRole("main").getByRole("alert");
     await expect(alert).toContainText("Attachment policy refused");
     await expect(page.getByText(/^Uploaded and saved/)).toHaveCount(0);
-    await expect(page.getByTestId("media-tile")).toHaveCount(2);
+    await expect(page.getByRole("main").getByTestId("media-tile")).toHaveCount(2);
     await page.unroute(`**/api/admin/products/${productId}/media`);
   });
 
@@ -148,7 +162,8 @@ test.describe("Product editing, inventory and order management", () => {
     }
 
     // Filter to Color = Black, select visible, bulk edit prices & SKUs
-    await page.getByLabel("Filter by Color").selectOption("Black");
+    await page.getByRole("combobox", { name: "Filter by Color" }).click();
+    await page.getByRole("option", { name: "Black", exact: true }).click();
     await expect(grid).toContainText("Black / S");
     await expect(grid).not.toContainText("Cream / S");
 
@@ -163,13 +178,14 @@ test.describe("Product editing, inventory and order management", () => {
 
     // Clear filter and verify Cream variants preserved original 40.00 price
     await page.getByRole("button", { name: "Clear filters" }).click();
-    await expect(page.getByLabel("Grid price for Black / S")).toHaveValue("55.00");
-    await expect(page.getByLabel("Grid price for Black / M")).toHaveValue("55.00");
-    await expect(page.getByLabel("Grid price for Cream / S")).toHaveValue("40.00");
-    await expect(page.getByLabel("Grid price for Cream / M")).toHaveValue("40.00");
+    await expect(page.getByRole("main").getByLabel("Grid price for Black / S")).toHaveText("$55.00");
+    await expect(page.getByRole("main").getByLabel("Grid price for Black / M")).toHaveText("$55.00");
+    await expect(page.getByRole("main").getByLabel("Grid price for Cream / S")).toHaveText("$40.00");
+    await expect(page.getByRole("main").getByLabel("Grid price for Cream / M")).toHaveText("$40.00");
 
     // Group by Color
-    await page.getByLabel("Group variants by").selectOption("Color");
+    await page.getByRole("combobox", { name: "Group variants by" }).click();
+    await page.getByRole("option", { name: "Group by: Color", exact: true }).click();
     await expect(page.getByTestId("variant-group-row")).toHaveCount(2);
 
     // Assign image to Black / S via variant image picker
@@ -180,14 +196,15 @@ test.describe("Product editing, inventory and order management", () => {
 
     // Save and reload to verify persistence
     await page.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Saved product changes.")).toBeVisible();
+    await expect(page.getByText("Changes saved.")).toBeVisible();
 
     await captureModes(page, "02-product-2d-variants");
 
     await page.reload();
-    await expect(page.getByLabel("Grid price for Black / S")).toHaveValue("55.00");
-    await expect(page.getByLabel("Grid price for Cream / S")).toHaveValue("40.00");
-    await expect(page.getByLabel("Grid SKU for Black / S")).toHaveValue("BLK-1");
+    await expect(page.getByRole("main").getByLabel("Grid price for Black / S")).toHaveText("$55.00");
+    await expect(page.getByRole("main").getByLabel("Grid price for Cream / S")).toHaveText("$40.00");
+    await expect(grid.getByRole("row").filter({ has: page.getByRole("button", { name: "Black / S", exact: true }) }).getByRole("cell", { name: "BLK-1", exact: true })).toBeVisible();
+    await grid.getByRole("button", { name: "Black / S", exact: true }).click();
     await expect(page.getByRole("button", { name: "Assign image Black photo to Black / S" })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -238,28 +255,28 @@ test.describe("Product editing, inventory and order management", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`);
 
-    const locTable = page.getByTestId("variant-location-inventory");
+    const locTable = page.getByRole("main").getByTestId("variant-location-inventory");
     await expect(locTable).toBeVisible();
     await expect(locTable).toContainText(defaultLoc.name);
     await expect(locTable).toContainText(`West Hub ${tag}`);
 
-    const loc1OnHand = page.getByLabel(`On hand at ${defaultLoc.name} for Default Title`);
-    const loc2OnHand = page.getByLabel(`On hand at West Hub ${tag} for Default Title`);
+    const loc1OnHand = page.getByRole("main").getByLabel(`In stock at ${defaultLoc.name} for Default Title`);
+    const loc2OnHand = page.getByRole("main").getByLabel(`In stock at West Hub ${tag} for Default Title`);
     await expect(loc1OnHand).toHaveValue("10");
     await expect(loc2OnHand).toHaveValue("15");
 
     // Edit ONLY loc1 onHand from 10 -> 14 and save
     await loc1OnHand.fill("14");
     await page.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Saved product changes.")).toBeVisible();
+    await expect(page.getByText("Changes saved.")).toBeVisible();
 
     await captureModes(page, "03-product-location-inventory");
 
     await page.reload();
-    await expect(page.getByLabel(`On hand at ${defaultLoc.name} for Default Title`)).toHaveValue("14");
-    await expect(page.getByLabel(`Available at ${defaultLoc.name} for Default Title`)).toHaveValue("12");
-    await expect(page.getByLabel(`On hand at West Hub ${tag} for Default Title`)).toHaveValue("15");
-    await expect(page.getByLabel(`Available at West Hub ${tag} for Default Title`)).toHaveValue("15");
+    await expect(page.getByRole("main").getByLabel(`In stock at ${defaultLoc.name} for Default Title`)).toHaveValue("14");
+    await expect(page.getByRole("main").getByLabel(`Ready to sell at ${defaultLoc.name} for Default Title`)).toHaveValue("12");
+    await expect(page.getByRole("main").getByLabel(`In stock at West Hub ${tag} for Default Title`)).toHaveValue("15");
+    await expect(page.getByRole("main").getByLabel(`Ready to sell at West Hub ${tag} for Default Title`)).toHaveValue("15");
   });
 
   test("4. Refund quote freshness guard: recalculating blocks Confirm while delayed or errored", async ({ page, request }) => {
@@ -284,11 +301,13 @@ test.describe("Product editing, inventory and order management", () => {
 
     const qtyInput = page.getByLabel(/Quantity of .* to refund/).first();
     await qtyInput.fill("1");
-    await expect(page.getByTestId("refund-recalculating")).toBeVisible();
+    await expect(page.getByRole("main").getByTestId("refund-recalculating")).toBeVisible();
     await expect(page.getByRole("button", { name: /Recalculating/ })).toBeDisabled();
 
+    const amount = page.getByPlaceholder("Not known yet");
+    await expect(amount).toHaveValue("");
     releaseDelayed();
-    await expect(page.getByTestId("refund-recalculating")).toHaveCount(0);
+    await expect(page.getByRole("main").getByTestId("refund-recalculating")).toHaveCount(0);
     const refundBtn = page.getByRole("button", { name: /^Refund \$22\.50$/ });
     await expect(refundBtn).toBeEnabled();
 
@@ -301,11 +320,19 @@ test.describe("Product editing, inventory and order management", () => {
     );
     await qtyInput.fill("2");
     await expect(page.getByTestId("refund-quote-error")).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Refund / })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Refund", exact: true })).toBeDisabled();
+
+    await expect(amount).toHaveValue("");
+    await amount.fill("42.50");
+    await expect(page.getByRole("button", { name: "Refund", exact: true })).toBeDisabled();
 
     // Retry after recovering -> enables Confirm, dialog Escape returns focus
     await page.unroute(`**/api/admin/orders/${order.id}/refunds/suggest`);
-    await page.getByRole("button", { name: "Retry quote" }).click();
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByRole("button", { name: "Refund $42.50" })).toBeEnabled();
+    const card = page.getByLabel(/Original payment \(card\)/);
+    await expect(card).toHaveValue("42.50");
+    await card.fill("45.00");
     const fullRefundBtn = page.getByRole("button", { name: /^Refund \$45\.00$/ });
     await expect(fullRefundBtn).toBeEnabled();
     await fullRefundBtn.click();
@@ -340,8 +367,14 @@ test.describe("Product editing, inventory and order management", () => {
     await expect(page).toHaveURL(/sort=total_desc/);
 
     const readTotals = async () => {
-      const cells = await page.locator("tbody tr td:nth-child(7)").allTextContents();
-      return cells.map((t) => Number(t.replace(/[^0-9.]/g, "")));
+      const orders = page.getByTestId("index-orders");
+      const total = orders.getByRole("columnheader", { name: /^Total/ });
+      const column = await total.evaluate(th => (th as HTMLTableCellElement).cellIndex + 1);
+      const cells = await orders.locator(`tbody tr:visible td:nth-child(${column})`).allTextContents();
+      return cells.map(text => {
+        expect(text).toMatch(/\$[\d,]+\.\d{2}/);
+        return Number(text.replace(/[^0-9.]/g, ""));
+      });
     };
     const page1Totals = await readTotals();
     expect(page1Totals.length).toBe(20);
@@ -360,17 +393,17 @@ test.describe("Product editing, inventory and order management", () => {
     expect(page1Totals.at(-1)!).toBeGreaterThanOrEqual(page2Totals[0]!);
 
     // Switching built-in tab preserves sort
-    await page.getByRole("tab", { name: "Open" }).click();
+    await page.getByRole("link", { name: "Open", exact: true }).click();
     await expect(page).toHaveURL(/status=open/);
     await expect(page).toHaveURL(/sort=total_desc/);
 
     // Save sorted view and restore it
     await page.getByRole("button", { name: "Save as view" }).click();
-    await page.getByLabel("View name").fill("Top open");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByRole("tab", { name: "Top open" })).toBeVisible();
+    await page.getByLabel("Saved view", { exact: true }).fill("Top open");
+    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Top open" })).toBeVisible();
     await page.goto("/orders");
-    await page.getByRole("tab", { name: "Top open" }).click();
+    await page.getByRole("link", { name: "Top open" }).click();
     await expect(page).toHaveURL(/sort=total_desc/);
     await expect(page).toHaveURL(/status=open/);
   });
@@ -382,16 +415,16 @@ test.describe("Product editing, inventory and order management", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${order.id}/edit`);
 
-    const banner = page.getByTestId("edit-draft-status");
+    const banner = page.getByRole("main").getByTestId("edit-draft-status");
     await expect(banner).toContainText("Edit draft started");
     await expect(banner).toHaveAttribute("data-draft-state", "started");
 
     await captureModes(page, "06-order-edit-started");
 
-    // Click Back -> Order detail shows unfinished draft banner and Resume edit button
-    await page.getByRole("banner").getByRole("link", { name: `Order #${order.number}` }).click();
+    // Follow the draft link -> Order detail shows unfinished draft banner and Resume edit button
+    await banner.getByRole("link", { name: `Order #${order.number}` }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
-    await expect(page.getByTestId("open-edit-draft-banner")).toBeVisible();
+    await expect(page.getByRole("main").getByTestId("open-edit-draft-banner")).toBeVisible();
     await expect(page.getByRole("link", { name: "Resume edit" }).first()).toBeVisible();
 
     // Re-enter -> Resumed open edit draft banner!
@@ -401,9 +434,11 @@ test.describe("Product editing, inventory and order management", () => {
 
     // Discard -> draft deleted, Order detail no longer shows unfinished draft banner
     await page.getByRole("button", { name: "Discard" }).click();
+    await page.getByRole("dialog", { name: "Discard edit draft?" }).getByRole("button", { name: "Discard draft" }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
-    await expect(page.getByTestId("open-edit-draft-banner")).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Edit", exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByTestId("open-edit-draft-banner")).toHaveCount(0);
+    await page.getByRole("button", { name: "More actions" }).click();
+    await expect(page.getByRole("menuitem", { name: "Edit", exact: true })).toBeVisible();
   });
 
   test("7. P2 polish: Escape/focus-return across menus, Settings return-arrow label, and expired-but-enabled gift card", async ({ page, request }) => {
@@ -423,9 +458,9 @@ test.describe("Product editing, inventory and order management", () => {
     await signIn(page, fx.keys.owner);
 
     // 7a. Global search Escape + focus return
-    const headerSearch = page.getByRole("button", { name: "Search store", exact: true });
+    const headerSearch = page.getByRole("button", { name: "Search Commerce", exact: true });
     await headerSearch.click();
-    const searchBox = page.getByRole("searchbox", { name: "Search store" });
+    const searchBox = page.getByRole("combobox", { name: "Search Commerce" });
     await expect(searchBox).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Escape");
@@ -453,14 +488,14 @@ test.describe("Product editing, inventory and order management", () => {
 
     // 7d. Discounts Create discount menu Escape + focus return
     await page.goto("/discounts");
-    const createDisc = page.getByRole("button", { name: /Create discount/ });
+    const createDisc = page.getByRole("button", { name: "New discount" });
     await createDisc.click();
     await page.keyboard.press("Escape");
     await expect(createDisc).toBeFocused();
 
     // 7e. Settings return-arrow explicit accessible name returns to originating page (/discounts)
     await openSettings(page);
-    const backToAdmin = page.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Back to admin", exact: true });
+    const backToAdmin = page.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Commerce", exact: true });
     await expect(backToAdmin).toBeVisible();
     await captureModes(page, "07-settings-return");
     await backToAdmin.click();

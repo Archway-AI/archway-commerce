@@ -12,12 +12,14 @@ import { Badge, Dialog, DialogActions, ErrorList, TextAreaField, TextField, admi
 const NO_SENDER = "The invitation was recorded, but no email sender is set up, so no email was sent.";
 
 export function AccountCard({
+  storeName,
   customerId,
   state,
   accountInvitedAt,
   email,
   timeZone,
 }: {
+  storeName?: string;
   customerId: string;
   state: "DISABLED" | "INVITED" | "ENABLED" | "DECLINED";
   accountInvitedAt: string | null;
@@ -54,8 +56,14 @@ export function AccountCard({
     setSending(false);
 
     if (outcome.kind === "ok") {
-      const queued = (outcome.data?.invite as { emailQueued?: boolean } | undefined)?.emailQueued === true;
-      setFeedback(queued ? { kind: "ok", message: `The invitation was sent to ${email}.` } : { kind: "ok", message: NO_SENDER });
+      const invite = outcome.data?.invite as { emailStatus?: string; emailQueued?: boolean } | undefined;
+      if (invite?.emailStatus === "queued" && invite.emailQueued) {
+        setFeedback({ kind: "ok", message: `Invitation queued for ${email}.` });
+      } else if (invite?.emailStatus === "not_configured") {
+        setFeedback({ kind: "error", message: NO_SENDER });
+      } else {
+        setFeedback({ kind: "unknown", message: "Email delivery could not be confirmed. Check the invitation before sending another." });
+      }
       setSubject("");
       setMessage("");
       close();
@@ -63,6 +71,8 @@ export function AccountCard({
     } else if (outcome.kind === "pending") {
       setFeedback({ kind: "pending", ...outcome.pending });
       close();
+    } else if (outcome.kind === "error" && (!outcome.status || outcome.status >= 500)) {
+      setErrors(["The invitation may already be queued. Check before sending another."]);
     } else if (outcome.kind === "conflict") {
       setErrors(["This customer changed since you opened it. Reload the page and try again."]);
     } else {
@@ -92,9 +102,10 @@ export function AccountCard({
       {open && (
         <Dialog title="Send account invite" onClose={close}>
           <form onSubmit={send} className="space-y-4">
-            <p className="text-sm text-muted">
-              The customer gets an email at <span className="font-medium text-fg">{email}</span> with a link to set up their account.
-            </p>
+            <p className="text-sm">Send an invitation for the {storeName ? `${storeName} ` : ""}customer account.</p>
+            <label className="block text-sm">To
+              <input className="mt-1 w-full rounded border border-line bg-surface p-2" readOnly value={email ?? ""} />
+            </label>
             <ErrorList messages={errors} />
             <TextField label="Subject (optional)" value={subject} onChange={setSubject} maxLength={200} hint="Leave empty to use the standard subject." autoComplete="off" />
             <TextAreaField label="Message (optional)" value={message} onChange={setMessage} maxLength={5000} rows={5} hint="Added to the invitation email." />
@@ -103,7 +114,7 @@ export function AccountCard({
                 Cancel
               </button>
               <button type="submit" className={btnPrimary} disabled={sending}>
-                {sending ? "Sending…" : "Send"}
+                {sending ? "Sending…" : "Send invite"}
               </button>
             </DialogActions>
           </form>

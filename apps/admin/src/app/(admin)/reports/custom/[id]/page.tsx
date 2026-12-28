@@ -22,7 +22,7 @@ export default async function CustomReportPage({ params }: { params: Promise<{ i
   ]);
   if (!saved.ok && saved.status === 404) notFound();
   return (
-    <Page title={saved.ok ? saved.data.report.name : "Custom report"} breadcrumb={[{ label: "Reports", href: "/reports" }]} subtitle="Custom report">
+    <Page title={saved.ok ? saved.data.report.name : "Custom report"} breadcrumb={[{ label: "Reports", href: "/reports" }]}>
       {fields.ok && saved.ok
         ? <CustomReportBuilder fields={fields.data} report={saved.data.report} />
         : <EmptyState title="This report could not be loaded" description={(!fields.ok ? fields.error : !saved.ok ? saved.error : "") || "Try again."} />}

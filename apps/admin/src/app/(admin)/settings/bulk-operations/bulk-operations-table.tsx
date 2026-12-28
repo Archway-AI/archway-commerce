@@ -1,10 +1,12 @@
 "use client";
 
+import { CardHeader, CardTitle, DialogFooter, Disclosure } from "@archwayai/ui/ui";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { ModalDialog } from "../../../../components/modal-dialog.tsx";
-import { Card, EmptyState, StatusBadge } from "../../../../components/ui.tsx";
+import { EditorPanel } from "../../../../components/editor-panel.tsx";
+import { EmptyState, StatusBadge } from "../../../../components/ui.tsx";
 import { cancelPath, statusTone, type BulkOperationRow } from "../../../../lib/bulk-operations.ts";
 import { failureMessage } from "../../../../lib/customer-depth-helpers.ts";
 
@@ -18,6 +20,29 @@ export function BulkOperationsTable({ rows }: { rows: readonly BulkOperationRow[
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
+  async function download(row: BulkOperationRow) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const response = await callAdminApi<{ bulkOperation: { id: string; url: string | null; partialDataUrl: string | null } }>(`/bulk-operations/${encodeURIComponent(row.id)}`);
+      const operation = response.data?.bulkOperation;
+      const link = operation?.url ?? operation?.partialDataUrl;
+      if (!response.ok || operation?.id !== row.id || !link || !link.startsWith("https://")) {
+        setFeedback({ kind: "error", message: "No download available. Only the key that started the run can download its available output." });
+        return;
+      }
+      const anchor = document.createElement("a");
+      anchor.href = link;
+      anchor.referrerPolicy = "no-referrer";
+      anchor.download = "result.jsonl";
+      anchor.click();
+    } catch {
+      setFeedback({ kind: "error", message: "Could not read the result. Try again." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function cancel(row: BulkOperationRow) {
     setBusy(true);
     let res: Awaited<ReturnType<typeof callAdminApi>>;
@@ -26,6 +51,7 @@ export function BulkOperationsTable({ rows }: { rows: readonly BulkOperationRow[
     } catch {
       setBusy(false);
       setConfirming(null);
+      router.refresh();
       setFeedback({ kind: "unknown", message: "The answer was lost, so the run may or may not be canceling. Reload to see its status." });
       return;
     }
@@ -35,11 +61,16 @@ export function BulkOperationsTable({ rows }: { rows: readonly BulkOperationRow[
       setFeedback({ kind: "pending", requestId: res.pending.requestId, reason: res.pending.reason, ...(res.pending.level !== undefined ? { level: res.pending.level } : {}) });
       return;
     }
+    if (res.status >= 500 || !res.data) {
+      router.refresh();
+      setFeedback({ kind: "unknown", message: "Cancellation unconfirmed. Check the refreshed status before trying again." });
+      return;
+    }
     if (!res.ok) {
       setFeedback({ kind: "error", message: failureMessage(res.data, res.error, "The run could not be canceled.") });
       return;
     }
-    setFeedback({ kind: "ok", message: "Cancel requested. The run stops shortly." });
+    setFeedback({ kind: "ok", message: "Cancellation requested. Check the refreshed status." });
     router.refresh();
   }
 
@@ -48,62 +79,40 @@ export function BulkOperationsTable({ rows }: { rows: readonly BulkOperationRow[
   }
 
   return (
-    <Card title="Runs" description="Each row is one bulk query or mutation. Objects are all objects read or changed, then the root ones.">
-      <div className="space-y-4">
-        <GovernedFeedback feedback={feedback} />
-        <div className="min-w-0 max-w-full overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-line text-xs text-muted">
-                <th scope="col" className="py-2 pr-3 font-medium">Type</th>
-                <th scope="col" className="py-2 pr-3 font-medium">Status</th>
-                <th scope="col" className="py-2 pr-3 text-right font-medium">Objects (all / root)</th>
-                <th scope="col" className="py-2 pr-3 text-right font-medium">File size</th>
-                <th scope="col" className="py-2 pr-3 font-medium">Created</th>
-                <th scope="col" className="py-2 pr-3 font-medium">Completed</th>
-                <th scope="col" className="py-2 pr-3 font-medium">Query</th>
-                <th scope="col" className="py-2 text-right font-medium"><span className="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {rows.map((r) => (
-                <tr key={r.id} className="align-top">
-                  <td className="py-2 pr-3 capitalize">{r.type}</td>
-                  <td className="py-2 pr-3">
-                    <StatusBadge label={r.status} tone={statusTone(r.status)} />
-                    {r.errorCode && <p className="mt-1 font-mono text-xs text-danger">{r.errorCode}</p>}
-                  </td>
-                  <td className="py-2 pr-3 text-right tabular-nums">{r.objects}</td>
-                  <td className="py-2 pr-3 text-right tabular-nums text-muted">{r.fileSize}</td>
-                  <td className="py-2 pr-3 text-xs text-muted">{r.created}</td>
-                  <td className="py-2 pr-3 text-xs text-muted">{r.completed}</td>
-                  <td className="max-w-80 py-2 pr-3">
-                    {r.query.length > r.queryPreview.length ? (
-                      <details>
-                        <summary className="cursor-pointer break-words font-mono text-xs text-fg" title={r.query}>{r.queryPreview}</summary>
-                        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-line bg-surface p-2 font-mono text-xs text-fg">{r.query}</pre>
-                      </details>
-                    ) : (
-                      <span className="break-words font-mono text-xs text-fg" title={r.query}>{r.queryPreview || "—"}</span>
-                    )}
-                  </td>
-                  <td className="py-2 text-right">
-                    {r.cancelable && <button type="button" className={dangerButton} disabled={busy} onClick={() => setConfirming(r)}>Cancel</button>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
+    <EditorPanel title="Bulk export results" back="/settings/apps" busy={busy} footer={<button type="button" disabled={busy} className={plainButton} onClick={() => router.push("/settings/apps")}>Done</button>}>
+      <GovernedFeedback feedback={feedback} />
+      <ul className="space-y-4">
+        {rows.map(r => (
+          <li key={r.id} className="rounded-lg border border-line text-sm">
+            <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
+              <CardTitle>{r.type === "mutation" ? "Bulk update" : /\{\s*products\b/.test(r.query) ? "Product export" : /\{\s*inventoryItems\b/.test(r.query) ? "Inventory export" : "Data export"}</CardTitle>
+              {(r.status === "completed" || r.status === "failed") && <button type="button" className={plainButton} disabled={busy} onClick={() => void download(r)}>{r.status === "completed" ? "Download" : "Check partial result"}</button>}
+              {r.cancelable && <button type="button" className={plainButton} disabled={busy} onClick={() => setConfirming(r)}>Cancel run</button>}
+            </CardHeader>
+            <dl className="grid grid-cols-[auto_1fr] gap-2 p-4 [&_dt]:text-muted [&_dd]:text-right">
+              <dt>Started</dt><dd>{r.started === "—" ? "Not known" : r.started}</dd>
+              <dt>Status</dt><dd><StatusBadge label={r.status} tone={statusTone(r.status)} /></dd>
+              {r.status === "failed" && <><dt>Reason</dt><dd className="wrap-anywhere">{r.errorCode === "TIMEOUT" ? "The run timed out." : r.errorCode || "Not known"}</dd></>}
+              {!r.cancelable && r.status !== "canceling" && <><dt>Rows</dt><dd>{r.rows === "—" ? "Not known" : r.rows}</dd></>}
+            </dl>
+          </li>
+        ))}
+      </ul>
+      <Disclosure summary="For developers">
+        {rows.map(r => <div key={r.id} className="space-y-2 border-t border-line py-3 text-xs">
+          <p>Created {r.created} · Completed {r.completed} · {r.fileSize}</p>
+          <p>Objects (all / root) · {r.objects}</p>
+          {r.errorCode && <p className="break-all text-danger">{r.errorCode}</p>}
+          <pre className="whitespace-pre-wrap break-words">{r.query}</pre>
+        </div>)}
+      </Disclosure>
       <ModalDialog open={confirming !== null} onClose={() => { if (!busy) setConfirming(null); }} title="Cancel this run?">
         <p className="text-sm text-muted">The run stops before it finishes. This can&apos;t be undone.</p>
-        <div className="mt-4 flex justify-end gap-2">
+        <DialogFooter>
           <button type="button" className={plainButton} disabled={busy} onClick={() => setConfirming(null)}>Keep running</button>
           <button type="button" className={dangerButton} disabled={busy || confirming === null} onClick={() => { if (confirming) void cancel(confirming); }}>{busy ? "Canceling…" : "Cancel run"}</button>
-        </div>
+        </DialogFooter>
       </ModalDialog>
-    </Card>
+    </EditorPanel>
   );
 }

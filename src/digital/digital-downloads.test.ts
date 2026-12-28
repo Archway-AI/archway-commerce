@@ -177,7 +177,7 @@ describe("digital downloads", () => {
     await w.db.update(digitalDownloadGrants).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(digitalDownloadGrants.orderId, order.id));
     const expired = await fetchLink(url);
     assert.equal(expired.status, 410);
-    assert.match(await expired.text(), /expired/);
+    assert.match(await expired.text(), /expired.*Contact the shop and quote your order number/s);
   });
 
   test("staff revoke and reissue: reissue kills the old link, restarts the count and the lifetime, and the new link works", async () => {

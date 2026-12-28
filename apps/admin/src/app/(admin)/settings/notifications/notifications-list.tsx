@@ -1,13 +1,15 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import Link from "next/link";
-import { AlertTriangle, ChevronRight, Search } from "lucide-react";
-import { EmptyState, StatusBadge } from "../../../../components/ui.tsx";
+import { Disclosure } from "@archwayai/ui/ui";
+import { SummaryList } from "../../../../components/settings-patterns.tsx";
+import { SectionCard, secondaryButton } from "../../../../components/settings-screen.tsx";
+import { FeaturedTemplates, featuredHandles, TemplateRow } from "./featured.tsx";
+import { AlertTriangle, Search } from "lucide-react";
+import { EmptyState } from "../../../../components/ui.tsx";
 import type { NotificationView } from "../../../../lib/engine-types.ts";
 import {
   filterNotifications,
-  formatRelativeDate,
   groupNotifications,
   type NotificationFilterTab,
 } from "../../../../lib/notifications.ts";
@@ -16,15 +18,24 @@ const TABS: { id: NotificationFilterTab; label: string }[] = [
   { id: "all", label: "All" },
   { id: "customer", label: "Customer" },
   { id: "staff", label: "Staff" },
-  { id: "customized", label: "Customized" },
 ];
 
 export function NotificationsList({ notifications }: { notifications: NotificationView[] }) {
   const [tab, setTab] = useState<NotificationFilterTab>("all");
   const [query, setQuery] = useState("");
 
-  const filtered = useMemo(() => filterNotifications(notifications, tab, query), [notifications, tab, query]);
-  const sections = useMemo(() => groupNotifications(filtered), [filtered]);
+  const [customized, setCustomized] = useState(false);
+  const filtered = useMemo(() => {
+    const matches = filterNotifications(notifications, tab, query);
+    return customized ? filterNotifications(matches, "customized", "") : matches;
+  }, [notifications, tab, query, customized]);
+  const sections = groupNotifications(filtered.filter(t => !featuredHandles.has(t.handle)));
+  const other = sections.flatMap(section => section.groups.map(({ group, items }) => (
+    <SectionCard key={section.category + group} title={group}>
+      <SummaryList>{items.map(item => <TemplateRow key={item.handle} handle={item.handle} label={item.title}
+        description={item.description} template={item} />)}</SummaryList>
+    </SectionCard>
+  )));
   const alertCount = useMemo(
     () => notifications.filter((n) => n.recentOpsNotice !== null).length,
     [notifications],
@@ -49,8 +60,7 @@ export function NotificationsList({ notifications }: { notifications: Notificati
       )}
 
       {/* Keep filters on one line. */}
-      <div className="rounded-[var(--radius-lg)] border border-line bg-surface">
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1" role="tablist" aria-label="Filter notifications">
             {TABS.map((t) => {
               const active = tab === t.id;
@@ -61,10 +71,10 @@ export function NotificationsList({ notifications }: { notifications: Notificati
                   role="tab"
                   aria-selected={active}
                   onClick={() => setTab(t.id)}
-                  className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] transition-colors ${
                     active
-                      ? "bg-surface-strong text-fg"
-                      : "text-muted hover:bg-hover hover:text-fg"
+                      ? "bg-surface-strong font-medium text-fg"
+                      : "font-normal text-muted hover:bg-hover hover:text-fg"
                   }`}
                 >
                   {t.label}
@@ -72,86 +82,30 @@ export function NotificationsList({ notifications }: { notifications: Notificati
               );
             })}
           </div>
-          <div className="relative ml-auto flex-1 min-w-[200px] max-w-sm">
+          <div className="relative ml-auto flex-1 min-w-[200px] max-w-56">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" aria-hidden="true" />
             <input
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search notifications"
-              aria-label="Search notifications"
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-xs text-fg placeholder:text-muted"
+              placeholder="Search email templates"
+              aria-label="Search email templates"
+              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-sm text-fg placeholder:text-muted"
             />
           </div>
+          <button type="button" className={secondaryButton} aria-pressed={customized}
+            onClick={() => setCustomized(!customized)} title="Show customized or disabled templates">
+            {customized ? "Customized or disabled ×" : "Filter"}
+          </button>
         </div>
-
-        {sections.length === 0 ? (
-          <div className="p-6">
-            <EmptyState
-              title="No matching notifications"
-              description="Try a different search term or switch back to All notifications."
-              action={
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTab("all");
-                    setQuery("");
-                  }}
-                  className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
-                >
-                  Show all notifications
-                </button>
-              }
-            />
-          </div>
-        ) : (
-          <div className="divide-y divide-line">
-            {sections.map((section) => (
-              <div key={section.category} className="p-4 sm:p-5 space-y-5">
-                <h2 className="text-sm font-semibold text-fg">{section.title}</h2>
-                <div className="space-y-4">
-                  {section.groups.map(({ group, items }) => (
-                    <div key={group} className="rounded-[var(--radius-md)] border border-line bg-bg overflow-hidden">
-                      <div className="border-b border-line bg-surface px-3.5 py-2 text-xs font-medium text-muted">
-                        {group}
-                      </div>
-                      <ul className="divide-y divide-line">
-                        {items.map((item) => (
-                          <li key={item.handle}>
-                            <Link
-                              href={`/settings/notifications/${encodeURIComponent(item.handle)}`}
-                              className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-hover"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-medium text-fg">{item.title}</span>
-                                  {item.customized && <StatusBadge label="Customized" tone="info" />}
-                                  {!item.enabled && <StatusBadge label="Disabled" tone="neutral" />}
-                                  {item.topic === null && <StatusBadge label="Not sent automatically" tone="neutral" />}
-                                  {item.recentOpsNotice && <StatusBadge label="Fallback alert" tone="warning" />}
-                                </div>
-                                <p className="mt-0.5 truncate text-xs text-muted">{item.description}</p>
-                              </div>
-                              <div className="flex items-center gap-3 shrink-0">
-                                {item.updatedAt && (
-                                  <span className="hidden text-xs text-muted sm:inline">
-                                    Edited {formatRelativeDate(item.updatedAt)}
-                                  </span>
-                                )}
-                                <ChevronRight className="size-4 text-muted" aria-hidden="true" />
-                              </div>
-                            </Link>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+        {!filtered.length ? (
+          <EmptyState title="No matching notifications" description="Try a different search term or switch back to All notifications."
+            action={<button type="button" className={secondaryButton} onClick={() => { setTab("all"); setCustomized(false); setQuery(""); }}>Show all notifications</button>} />
+        ) : <>
+          <FeaturedTemplates templates={filtered} />
+          {tab !== "all" || query || customized || alertCount > 0 ? other : other.length > 0 &&
+            <Disclosure summary="More"><div className="space-y-5 pt-3">{other}</div></Disclosure>}
+        </>}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { ProductThumb } from "@/components/inv-ui/product-thumb.tsx";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { PlainBadge } from "../../../components/badges.tsx";
@@ -54,22 +55,21 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
       version: c.version,
       sort: { title: c.title.toLowerCase(), products: c.productsCount },
       cells: {
-        title: <RowLink href={detailHref}>{c.title}</RowLink>,
-        products: c.productsCount,
+        title: <div className="flex items-center gap-2 lg:min-w-72"><ProductThumb url={c.imageUrl} /><RowLink href={detailHref}>{c.title}</RowLink></div>,
+        products: <span className="tabular-nums"><span className="stock-phone">Products · </span>{c.productsCount}</span>,
         channel: (
-          <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
-            <span className="text-xs text-fg">{channel.channel}</span>
-            <PlainBadge label={channel.label} tone={channel.status === "scheduled" ? "info" : "success"} />
+          <div className="commerce-row-status flex flex-wrap items-center gap-1.5 whitespace-nowrap">
+            <PlainBadge label={channel.status === "scheduled" ? channel.label : "Online store"} tone={channel.status === "scheduled" ? "info" : "success"} />
           </div>
         ),
         conditions: (
           <Link
             href={detailHref}
             prefetch={false}
-            className="block max-w-[340px] truncate text-xs text-muted hover:text-fg hover:underline"
+            className="block max-w-[340px] truncate text-[13px] text-muted hover:text-fg hover:underline"
             title={ruleSummary.rules.length > 0 ? ruleSummary.rules.join("\n") : ruleSummary.summary}
           >
-            {ruleSummary.summary}
+            {c.kind === "smart" ? ruleSummary.summary : "Chosen by hand"}
           </Link>
         ),
       },
@@ -105,11 +105,11 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
         params={params}
         views={views}
         selectionLink={{ label: "Bulk edit", action: "cm.collection.update", href: "/collections/bulk" }}
-        bulkActions={[{ label: "Delete collections", action: "cm.collection.delete", method: "DELETE", path: "/collections/{id}?expectedVersion={version}", tone: "danger", confirm: "Delete {n} collection(s)?" }]}
+        bulkActions={[{ label: "Delete collections", overflow: true, action: "cm.collection.delete", method: "DELETE", path: "/collections/{id}?expectedVersion={version}", tone: "danger", confirm: "Delete {n} collection(s)? Products in these collections stay in the store." }]}
         prevHref={prevHref}
         nextHref={nextHref}
         empty={{ icon: "products", text: "Group your products into collections.", actionLabel: "Create collection", actionHref: createHref, actionName: "cm.collection.create" }}
-        searchPlaceholder="Search and filter"
+        searchPlaceholder="Search collections"
         error={res.ok ? undefined : res.error}
       />
     </Page>

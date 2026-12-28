@@ -20,7 +20,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { writeCart } from "../cart/cart.ts";
 import { shopBrand } from "../checkout/checkout-page.ts";
 import { checkoutLink } from "../checkout/origin.ts";
-import { formatMoney, logoHosts, page } from "../checkout/pages.ts";
+import { formatMoney, logoHosts, page, safeLogoUrl } from "../checkout/pages.ts";
 import { withThemeCsp } from "../checkout/theme.ts";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
@@ -42,7 +42,7 @@ import { contractView, cyclesOf, loadContracts, subscriptionMutations } from "..
 import { loadCustomer, loadOrderById, orderConnection, orderLinesForAccount, orderNode, statusUrl } from "./account.ts";
 import type { AccountCtx } from "./account.ts";
 import {
-  addressesBody, ADDRESS_FIELDS, amount, BASE, creditBody, frameBody, orderBody, overviewBody, profileBody, reorderPartialBody, STYLE, subscriptionsBody,
+  addressesBody, ADDRESS_FIELDS, amount, BASE, creditBody, frameBody, orderBody, overviewBody, profileBody, STYLE, subscriptionsBody,
 } from "./account-portal-pages.ts";
 import type { AddressValues, OrderView, Tab } from "./account-portal-pages.ts";
 import { createAddress, deleteAddress, listAddresses, updateAddress } from "./addresses.ts";
@@ -131,24 +131,26 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
    * The signed-in customer, or null. The cookie must be this shop's, and its session row must be the portal's, unrevoked, younger than the cookie's
    * lifetime, and its customer not erased. One query, on every request.
    */
-  const signedIn = async (c: Context, orgId: string): Promise<AccountCtx | null> => {
+  type PortalContext = AccountCtx & { initials: string };
+  const signedIn = async (c: Context, orgId: string): Promise<PortalContext | null> => {
     const p = cookieSession(c);
     if (!p || p.org !== orgId || !isUuid(p.sid) || !isUuid(p.cus)) return null;
-    const [row] = await db.select({ id: customerTokens.id }).from(customerTokens)
+    const [row] = await db.select({ first: customers.firstName, last: customers.lastName }).from(customerTokens)
       .innerJoin(customers, and(eq(customers.orgId, customerTokens.orgId), eq(customers.id, customerTokens.customerId)))
       .where(and(
         eq(customerTokens.orgId, orgId), eq(customerTokens.sessionId, p.sid), eq(customerTokens.customerId, p.cus), eq(customerTokens.clientId, PORTAL_CLIENT),
         isNull(customerTokens.revokedAt), gt(customerTokens.createdAt, new Date(nowMs() - SESSION_SECONDS * 1000)), isNull(customers.redactedAt),
       )).limit(1);
     if (!row) return null;
-    return { db, deps, secret: deps.secret!, principal: { orgId, customerId: p.cus, clientId: PORTAL_CLIENT, sessionId: p.sid, scope: "account-portal" }, memo: new Map() };
+    const initials = [row.first, row.last].map(name => Array.from(name?.trim() ?? "")[0]).join("").toUpperCase();
+    return { db, deps, initials, secret: deps.secret!, principal: { orgId, customerId: p.cus, clientId: PORTAL_CLIENT, sessionId: p.sid, scope: "account-portal" }, memo: new Map() };
   };
 
   /**
    * A signed-in page. The shop is selected first, as for the returns lookup; then a POST from another site is refused before its session, its
    * body or any customer data is read. A request with no valid session is sent to sign in (a POST is answered 401).
    */
-  const authed = (handler: (c: Context, ctx: AccountCtx) => Promise<Response>) => async (c: Context) => {
+  const authed = (handler: (c: Context, ctx: PortalContext) => Promise<Response>) => async (c: Context) => {
     const post = c.req.method === "POST";
     headers(c);
     const shop = await open(c);
@@ -164,15 +166,15 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
   };
 
   /** A portal page in the shop's brand and checkout theme. The policy gains the logo's host and the theme's own (status.ts does the same). */
-  const render = async (c: Context, ctx: AccountCtx, tab: Tab, title: string, body: string, status: Status = 200) => {
+  const render = async (c: Context, ctx: PortalContext, tab: Tab, title: string, body: string, status: Status = 200, imageOrigins: string[] = []) => {
     const { orgId } = ctx.principal;
     const [brand, theme] = await Promise.all([shopBrand(db, orgId), shopThemeRender(db, orgId, deps)]);
-    headers(c, logoHosts(brand.logoUrl));
-    const res = await c.html(page(title, frameBody(tab, body), { ...brand, homeUrl: deps.storefrontUrl, head: theme.style + STYLE }), status);
+    headers(c, [...new Set([...logoHosts(brand.logoUrl), ...imageOrigins])]);
+    const res = await c.html(page(title, frameBody(tab, body), { ...brand, homeUrl: deps.storefrontUrl, shopNavigation: "account", initials: ctx.initials, head: theme.style + STYLE }), status);
     res.headers.set("Content-Security-Policy", withThemeCsp(res.headers.get("Content-Security-Policy") ?? "", theme));
     return res;
   };
-  const notFound = (c: Context, ctx: AccountCtx, what: string) => render(c, ctx, "", "Not found", `<h1>Not found</h1><p role="alert">We could not find that ${what} in your account.</p>`, 404);
+  const notFound = (c: Context, ctx: PortalContext, what: string) => render(c, ctx, "", "Not found", `<h1>Not found</h1><p role="alert">We could not find that ${what} in your account.</p>`, 404);
 
   // ---- sign-in ------------------------------------------------------------------------------------------
 
@@ -243,7 +245,7 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
     const result = /^\d{6}$/.test(typed) ? await checkLoginCode(db, deps.secret!, login.org, email, typed, deps.now()) : "wrong";
     if (result !== "ok") {
       if (client) await fails.fail(client);
-      if (result === "expired") return c.html(emailPage(sealLogin({ org: login.org }), view, { error: "That code has expired or was used up. Ask for a new one.", email }), 400);
+      if (result === "expired") return c.html(codePage(sealLogin(login), email, view, { expired: true }), 400);
       return c.html(codePage(sealLogin(login), email, view, { error: "That code is not right. Check it and try again." }), 400);
     }
     if (client) await fails.clear(client);
@@ -290,13 +292,13 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
   }));
 
   /** The signed-in customer's order with this number. Another customer's, or another shop's, is not found. */
-  const ownOrder = async (ctx: AccountCtx, number: string) => {
+  const ownOrder = async (ctx: PortalContext, number: string) => {
     const [row] = await db.select().from(orders)
       .where(and(eq(orders.orgId, ctx.principal.orgId), eq(orders.customerId, ctx.principal.customerId), eq(orders.number, Number(number)))).limit(1);
     return row;
   };
 
-  const orderPage = async (c: Context, ctx: AccountCtx, order: typeof orders.$inferSelect, notice?: string, status: Status = 200) => {
+  const orderPage = async (c: Context, ctx: PortalContext, order: typeof orders.$inferSelect, notice?: string, status: Status = 200, partial?: OrderView["partial"]) => {
     const node = orderNode(ctx, order);
     const [lines, shipments, total] = await Promise.all([node.lineItems({}), node.fulfillments({}), node.totalPrice()]);
     const cur = order.currency;
@@ -305,16 +307,17 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
     const returnable = order.status !== "cancelled" && (order.financialStatus === "paid" || order.financialStatus === "partially_refunded");
     const view: OrderView = {
       number: order.number, name: displayOrderName(order), placedAt: node.processedAt, financial: node.financialStatus, fulfillment: node.fulfillmentStatus, cancelled: order.status === "cancelled",
-      lines: lines.nodes.map((l) => ({ title: l.title, variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity, price: l.price, total: l.totalPrice })),
-      shipTo: addressLines(order.shippingAddress), billTo: addressLines(order.billingAddress),
+      lines: lines.nodes.map((l) => ({ title: l.title, image: safeLogoUrl(l.image?.url), variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity, price: l.price, total: l.totalPrice })),
+      shipTo: order.shippingAddress, billTo: order.billingAddress,
       shipments: shipments.nodes.map((f) => ({ status: f.status, tracking: f.trackingInformation.map((t) => ({ company: t.company, number: t.number, url: safeUrl(t.url) })) })),
       totals: [
         ["Subtotal", formatMoney(shown.subtotalMinor, cur)], ["Discounts", formatMoney(order.discountMinor, cur)], ["Shipping", formatMoney(shown.shippingMinor, cur)],
         ["Tax", formatMoney(order.taxMinor, cur)], ["Tip", formatMoney(order.tipMinor, cur)], ["Total", amount(total)], ["Refunded", formatMoney(order.refundedMinor, cur)],
       ],
+      statusUrl: link, partial, total,
       receiptUrl: signedPath(link, "/receipt"), returnUrl: returnable ? signedPath(link, "/return") : null,
     };
-    return render(c, ctx, "", `Order ${view.name}`, orderBody(view, notice), status);
+    return render(c, ctx, "", `Order ${view.name}`, orderBody(view, notice), status, view.lines.flatMap(l => logoHosts(l.image)));
   };
 
   app.get(`${BASE}/orders/:number{[0-9]{1,9}}`, authed(async (c, ctx) => {
@@ -351,19 +354,19 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
     }
     const { token, key } = made.cart.credentials;
     const checkout = checkoutLink("", token, key);
-    if (skipped.length) return render(c, ctx, "", "Buy again", reorderPartialBody(displayOrderName(order), skipped, checkout));
+    if (skipped.length) return orderPage(c, ctx, order, undefined, 200, { skipped, checkoutUrl: checkout });
     return c.redirect(checkout, 303);
   }));
 
   // ---- addresses ----------------------------------------------------------------------------------------
 
   const addressInput = (form: Record<string, string>): AddressValues => Object.fromEntries(ADDRESS_FIELDS.map(([name]) => [name, form[name] ?? null]));
-  const addressesPage = async (c: Context, ctx: AccountCtx, failed?: { id: string | null; result: AddressResult; values: AddressValues }) => {
+  const addressesPage = async (c: Context, ctx: PortalContext, failed?: { id: string | null; result: AddressResult; values: AddressValues }) => {
     const rows = await listAddresses(db, ctx.principal.orgId, ctx.principal.customerId);
     return render(c, ctx, "/addresses", "Addresses", addressesBody(rows, failed && { id: failed.id, errors: failed.result.errors, values: failed.values }), failed ? 400 : 200);
   };
   /** The answer to an address change: back to the list, a 404 for an address that is not this customer's, or the form with what was wrong. */
-  const afterAddress = (c: Context, ctx: AccountCtx, id: string | null, result: AddressResult, values: AddressValues) => {
+  const afterAddress = (c: Context, ctx: PortalContext, id: string | null, result: AddressResult, values: AddressValues) => {
     if (!result.errors.length) return c.redirect(`${BASE}/addresses`, 303);
     if (result.errors.some((e) => e.code === "ADDRESS_ID_DOES_NOT_EXIST")) return notFound(c, ctx, "address");
     return addressesPage(c, ctx, { id, result, values });
@@ -391,7 +394,7 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
 
   // ---- profile ------------------------------------------------------------------------------------------
 
-  const profilePage = async (c: Context, ctx: AccountCtx, opts: { errors?: { code: string; field: string[]; message: string }[]; saved?: boolean } = {}) => {
+  const profilePage = async (c: Context, ctx: PortalContext, opts: { errors?: { code: string; field: string[]; message: string }[]; saved?: boolean } = {}) => {
     ctx.memo.delete("customer");
     const customer = (await loadCustomer(ctx))!;
     return render(c, ctx, "/profile", "Profile", profileBody(customer, opts), opts.errors?.length ? 400 : 200);
@@ -418,7 +421,7 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
 
   // ---- subscriptions ------------------------------------------------------------------------------------
 
-  const subscriptionsPage = async (c: Context, ctx: AccountCtx, notice?: string, status: Status = 200) => {
+  const subscriptionsPage = async (c: Context, ctx: PortalContext, notice?: string, status: Status = 200) => {
     const { orgId, customerId } = ctx.principal;
     const [contracts, externalPortalUrl] = await Promise.all([loadContracts(ctx), subscriptionPortalUrl(db, orgId)]);
     const methodIds = [...new Set(contracts.flatMap((k) => (k.customerPaymentMethodId ? [k.customerPaymentMethodId] : [])))];
@@ -429,7 +432,7 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
       const origin = k.originOrderId ? await loadOrderById(ctx, k.originOrderId) : null;
       const method = methods.find((m) => m.id === k.customerPaymentMethodId);
       return {
-        id: String(k.legacyId), status: k.status.toUpperCase(), nextBillingAt: k.status === "active" ? k.nextBillingAt : null,
+        id: String(k.legacyId), status: k.status.toUpperCase(), interval: k.billingInterval, count: k.billingIntervalCount, nextBillingAt: k.status === "active" ? k.nextBillingAt : null,
         lines: contractView(k).lineNodes.map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity, price: l.currentPrice })),
         shipTo: addressLines(contractShipping(k, origin).address), payment: method ? `${method.brand} ending in ${method.last4}` : null,
         canPause: !delegated && k.status === "active", canResume: !delegated && k.status === "paused", canSkip: !delegated && k.status === "active" && cyclesOf(k).some((x) => !x.skipped),

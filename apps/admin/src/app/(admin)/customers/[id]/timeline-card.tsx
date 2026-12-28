@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { CircleDot, Mail, MessageSquare, ShieldCheck, ShoppingBag, Wallet, type LucideIcon } from "lucide-react";
+import { createPortal } from "react-dom";
+import { CommentTarget } from "./customer-actions.tsx";
+import { useContext, useEffect, useRef, useState, type FormEvent } from "react";
 import { Card } from "../../../../components/ui.tsx";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import {
@@ -15,22 +16,12 @@ import {
   presentSummary,
   type DisplayTimelineEntry,
   type TimelineEntry,
-  type TimelineKind,
 } from "../../../../lib/customer-depth-helpers.ts";
 
 type TimelinePage = { timeline: TimelineEntry[]; nextCursor: string | null };
 type PostedComment = { comment: { id: string; at: string; summary: string; author?: string } };
 
 const PAGE_SIZE = 50;
-
-const ICONS: Record<TimelineKind, LucideIcon> = {
-  comment: MessageSquare,
-  order: ShoppingBag,
-  email: Mail,
-  consent: ShieldCheck,
-  credit: Wallet,
-  event: CircleDot,
-};
 
 function pageUrl(customerId: string, cursor: string | null): string {
   const before = cursor ? `&before=${encodeURIComponent(cursor)}` : "";
@@ -118,6 +109,38 @@ export function TimelineCard({ customerId, timeZone }: { customerId: string; tim
     }
   }
 
+  const target = useContext(CommentTarget);
+  const composer = (
+      <form onSubmit={post} className="group mt-4 space-y-1">
+        <label htmlFor={`timeline-comment-${customerId}`} className="block text-[13px] font-medium">
+          {target ? "Comment" : "Add a note for the team"}
+        </label>
+        <textarea
+          id={`timeline-comment-${customerId}`}
+          ref={draftRef}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          aria-label="Leave a comment"
+          rows={target ? 3 : draft ? 2 : 1}
+          maxLength={5000}
+          className="w-full resize-y rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-2 text-sm text-fg placeholder:text-dim"
+        />
+        <div className={`${target || draft ? "flex" : "hidden group-focus-within:flex"} flex-wrap items-center justify-between gap-2`}>
+          <p className="text-xs text-muted">Only you and other staff can see comments</p>
+          <button
+            type="submit"
+            disabled={posting || draft.trim() === ""}
+            className={target
+              ? "min-h-8 w-full rounded-[var(--radius-sm)] border border-line bg-surface text-sm hover:bg-hover disabled:opacity-50"
+              : "rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"}
+          >
+            {posting ? "Posting…" : "Post"}
+          </button>
+        </div>
+        <GovernedFeedback feedback={feedback} />
+      </form>
+  );
+
   const groups = now
     ? groupByDay(entries, now, timeZone).map((group) => ({
         ...group,
@@ -126,35 +149,8 @@ export function TimelineCard({ customerId, timeZone }: { customerId: string; tim
     : [];
 
   return (
-    <Card title="Timeline">
-      <form onSubmit={post} className="space-y-2">
-        <label htmlFor={`timeline-comment-${customerId}`} className="sr-only">
-          Leave a comment
-        </label>
-        <textarea
-          id={`timeline-comment-${customerId}`}
-          ref={draftRef}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="Leave a comment…"
-          rows={2}
-          maxLength={5000}
-          className="w-full resize-y rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-2 text-sm text-fg placeholder:text-dim"
-        />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs text-muted">Only you and other staff can see comments</p>
-          <button
-            type="submit"
-            disabled={posting || draft.trim() === ""}
-            className="rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-          >
-            {posting ? "Posting…" : "Post"}
-          </button>
-        </div>
-        <GovernedFeedback feedback={feedback} />
-      </form>
-
-      <div aria-live="polite" className="mt-5">
+    <Card title="Notes and history" className="[&_[data-slot=card-title]]:font-semibold! [&_[data-slot=card-header]]:border-0! [&_[data-slot=card-content]]:pt-0!">
+      <div aria-live="polite" className="empty:hidden">
         {status === "loading" && <p className="text-xs text-muted">Loading events…</p>}
         {status === "error" && (
           <p role="alert" className="text-xs text-danger">
@@ -166,10 +162,9 @@ export function TimelineCard({ customerId, timeZone }: { customerId: string; tim
 
       {groups.map((group) => (
         <section key={`${group.key}-${group.items[0]?.id ?? ""}`} aria-label={group.label} className="mt-4 first:mt-0">
-          <h3 className="mb-2 text-xs font-semibold text-muted">{group.label}</h3>
-          <ol className="relative space-y-3 border-l border-line pl-5">
+          <ol className="space-y-3">
             {group.items.map((entry) => (
-              <TimelineRow key={entry.id} entry={entry} timeZone={timeZone} />
+              <TimelineRow key={entry.id} entry={entry} day={group.label} timeZone={timeZone} />
             ))}
           </ol>
         </section>
@@ -192,44 +187,25 @@ export function TimelineCard({ customerId, timeZone }: { customerId: string; tim
           </button>
         </div>
       )}
+      {target ? createPortal(composer, target) : composer}
+
     </Card>
   );
 }
 
-function TimelineRow({ entry, timeZone }: { entry: DisplayTimelineEntry; timeZone?: string | undefined }) {
-  const Icon = ICONS[entry.kind];
+function TimelineRow({ entry, day, timeZone }: { entry: DisplayTimelineEntry; day: string; timeZone?: string | undefined }) {
   const summary = presentSummary(entry);
   const text = entry.count && entry.count > 1 ? `${summary} (${entry.count} times)` : summary;
   const time = formatClockTime(entry.at, timeZone);
   return (
-    <li className="relative">
-      <span
-        aria-hidden="true"
-        className="absolute -left-[1.85rem] top-0.5 flex size-5 items-center justify-center rounded-full border border-line bg-surface text-muted"
-      >
-        <Icon className="size-3" />
-      </span>
-      {entry.kind === "comment" ? (
-        <div className="rounded-[var(--radius-md)] border border-line bg-bg px-3 py-2">
-          <p className="whitespace-pre-wrap break-words text-sm text-fg">{text}</p>
-          <p className="mt-1 text-xs text-muted">{[entry.author, time].filter(Boolean).join(" · ")}</p>
-        </div>
-      ) : (
-        <div className="flex items-start justify-between gap-3">
-          <p className="min-w-0 break-words text-sm text-fg">
-            {entry.orderId ? (
-              <Link href={`/orders/${entry.orderId}`} className="underline underline-offset-4 hover:text-muted">
-                {text}
-              </Link>
-            ) : (
-              text
-            )}
-          </p>
-          <time dateTime={entry.at} className="shrink-0 text-xs text-muted">
-            {time}
-          </time>
-        </div>
-      )}
+    <li className="flex items-start justify-between gap-3 text-[13px]">
+      <p className="min-w-0 whitespace-pre-wrap wrap-anywhere">
+        {entry.orderId ? <Link href={`/orders/${entry.orderId}`} className="hover:underline">{text}</Link> : text}
+        {entry.kind === "comment" && entry.author && <span className="text-xs text-muted"> · {entry.author}</span>}
+      </p>
+      <time dateTime={entry.at} title={time} className="shrink-0 text-[13px] text-muted">
+        {day === "Today" ? `${day}, ${time}` : day}
+      </time>
     </li>
   );
 }

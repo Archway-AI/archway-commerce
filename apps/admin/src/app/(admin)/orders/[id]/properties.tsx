@@ -1,3 +1,4 @@
+import { Disclosure } from "@archwayai/ui/ui";
 // Show nonblank properties and attributes as key-value pairs. Keys starting with "_" hold storefront metadata.
 // Hide those keys from shoppers and collapse them for staff.
 type Attribute = { key: string; value: string };
@@ -27,10 +28,9 @@ export function Properties({ attributes }: { attributes: readonly Attribute[] | 
     <>
       {visible.length > 0 && <Rows items={visible} className="mt-1 space-y-0.5 text-xs text-muted" />}
       {internal.length > 0 && (
-        <details className="mt-1 text-xs text-muted">
-          <summary className="cursor-pointer select-none hover:text-fg">{`${internal.length} internal ${internal.length === 1 ? "property" : "properties"}`}</summary>
+        <Disclosure className="mt-1 text-xs text-muted" summary={<>{`${internal.length} internal ${internal.length === 1 ? "property" : "properties"}`}</>}>
           <Rows items={internal} className="mt-1 space-y-0.5 border-l border-line pl-2 font-mono text-[11px]" />
-        </details>
+        </Disclosure>
       )}
     </>
   );

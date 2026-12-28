@@ -31,6 +31,8 @@ export type ProductVariantView = {
   title: string;
   sku: string | null;
   barcode: string | null;
+  hsCode?: string | null;
+  countryOfOrigin?: string | null;
   taxable: boolean;
   requiresShipping: boolean;
   inventoryPolicy: "deny" | "continue";
@@ -54,7 +56,7 @@ export type ProductView = {
 };
 
 export type MetafieldRow = { id: string; ownerType: string; ownerId: string; namespace: string; key: string; type: string; value: string };
-export type MetafieldDefinition = { id: string; appId?: string | null; categoryIds?: string[]; ownerType: string; namespace: string; key: string; name: string; type: string };
+export type MetafieldDefinition = { validations?: { name: string; value: string }[]; id: string; appId?: string | null; categoryIds?: string[]; ownerType: string; namespace: string; key: string; name: string; type: string };
 
 export async function getCollection(session: SessionData, id: string): Promise<CollectionView | null> {
   const res = await invFetch<CollectionView>(session, `/collections/${encodeURIComponent(id)}`);

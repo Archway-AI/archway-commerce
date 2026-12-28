@@ -1,8 +1,9 @@
 "use client";
 
-import { MapPin } from "lucide-react";
+
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { NativeSelect } from "../ui/native-select.tsx";
+import { requestLeave } from "../save-bar.tsx";
+import { SimpleSelect } from "../ui/select.tsx";
 
 /** The "All locations" chip in the header: choosing one sets ?location= and clears the page cursor. */
 export function LocationPicker({
@@ -24,25 +25,13 @@ export function LocationPicker({
     else q.delete("location");
     q.delete("after");
     const qs = q.toString();
-    router.push(qs ? `${pathname}?${qs}` : pathname);
+    requestLeave(() => router.push(qs ? `${pathname}?${qs}` : pathname));
   }
 
   return (
-    <label className="relative inline-flex items-center">
-      <MapPin className="pointer-events-none absolute left-2 size-3.5 text-muted" aria-hidden />
-      <NativeSelect
-        aria-label="Location"
-        value={value}
-        onChange={(e) => choose(e.target.value)}
-        className="rounded-[var(--radius-sm)] border border-line-strong bg-surface py-1 pl-7 pr-7 text-sm font-medium text-fg hover:bg-hover"
-      >
-        <option value="">{allLabel}</option>
-        {locations.map((l) => (
-          <option key={l.id} value={l.id}>
-            {l.name}
-          </option>
-        ))}
-      </NativeSelect>
+    <label className="inline-flex items-center gap-2 text-sm text-muted">
+      <SimpleSelect ariaLabel="Location" className="max-w-56 text-fg" value={value} onValueChange={choose}
+        options={[{ value: "", label: value ? allLabel : `Location: ${allLabel}` }, ...locations.map(l => ({ value: l.id, label: l.id === value ? `Location: ${l.name}` : l.name }))]} />
     </label>
   );
 }

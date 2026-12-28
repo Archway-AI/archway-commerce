@@ -85,3 +85,19 @@ it("does not say the store could not be reached when a reply is lost, because th
   }
   expect(retry.current).not.toBeNull();
 });
+
+it("preserves a payment request after a refused retry", async () => {
+  const retry: SettingsRetry = { current: null };
+  const answers = [408, 403, 200];
+  const keys: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    keys.push(new Headers(init.headers).get("idempotency-key") ?? "");
+    return Response.json({}, { status: answers.shift()! });
+  });
+  const send = () => settingsWrite("/payments/routing-rules", { body: { priority: 2 } }, retry);
+  expect((await send()).kind).toBe("error");
+  expect((await send()).kind).toBe("error");
+  expect((await send()).kind).toBe("ok");
+  expect(new Set(keys).size).toBe(1);
+  expect(retry.current).toBeNull();
+});

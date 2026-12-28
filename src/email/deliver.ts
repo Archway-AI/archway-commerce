@@ -279,13 +279,13 @@ async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Messag
     shopName, number: order.number, displayName: order.displayName, returnName: event.name,
     lines: (event.return_line_items ?? []).flatMap(item => {
       const quantity = expected ? Math.min(item.quantity, expected.get(item.id) ?? 0) : item.quantity;
-      return quantity ? [{ title: byId.get(item.line_item_id) ?? "", quantity, reason: item.return_reason }] : [];
+      return quantity ? [{ title: byId.get(item.line_item_id) ?? "", quantity, reason: item.return_reason, customerNote: item.customer_note }] : [];
     }),
     addItems, declineReason: event.decline?.reason, declineNote: event.decline?.note,
   };
   const context = { ...at, customer: await orderCustomer(db, orgId, order) };
   const messages = row.topic === "returns/request"
-    ? await composeStaff(db, orgId, await renderReturnEventNotification(db, orgId, { ...facts, handle: "staff_new_return_request" }, context))
+    ? await composeStaff(db, orgId, await renderReturnEventNotification(db, orgId, { ...facts, returnId: current.id, handle: "staff_new_return_request" }, context))
     : [];
   if (order.email) {
     const handle = row.topic === "returns/request" ? "return_request_confirmation"
@@ -299,7 +299,7 @@ async function composeReturn(db: Db, row: Claimed, at: Delivery): Promise<Messag
 async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date): Promise<Message[]> {
   if ((TRIGGERED_TOPICS as readonly string[]).includes(row.topic)) return [await composeTriggered(db, deps, row, now)];
   const { org_id: orgId, payload } = row;
-  const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
+  const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl, canReply: Boolean(shopContactAddress(deps)) };
   switch (row.topic) {
     case "returns/request":
     case "returns/approve":
@@ -360,7 +360,7 @@ async function composeMessages(db: Db, deps: EmailDeps, row: Claimed, now: Date)
       const [draft] = await db.select().from(draftOrders).where(and(eq(draftOrders.orgId, orgId), eq(draftOrders.legacyId, big(payload.id))));
       if (!draft) throw new Skip("draft unavailable");
       return composeStaff(db, orgId, await renderStaffNewDraftOrderNotification(db, orgId, {
-        name: `#D${draft.number}`, currency: draft.currency, totalMinor: draft.totalMinor, lines: draft.lines,
+        draftId: draft.id, name: `#D${draft.number}`, currency: draft.currency, totalMinor: draft.totalMinor, lines: draft.lines,
       }, { ...at, customer: customerVars("", "", draft.email) }));
     }
     case "back_in_stock/notify": {
@@ -476,7 +476,7 @@ async function composeTriggered(db: Db, deps: EmailDeps, row: Claimed, now: Date
 /** The message for one claimed row, from the order as it is stored. */
 async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: string } & Rendered> {
   if (row.topic === "fulfillments/create" || row.topic === "fulfillments/update") return composeShipping(db, deps, row);
-  const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl };
+  const at: Delivery = { outboxId: row.id, shopUrl: deps.storefrontUrl, publicUrl: deps.publicUrl, canReply: Boolean(shopContactAddress(deps)) };
   if (row.topic === "checkouts/payment_failed") {
     const checkoutId = text(row.payload.checkoutId).toLowerCase();
     if (!isUuid(checkoutId)) throw new Skip("invalid checkout ID");
@@ -512,7 +512,7 @@ async function compose(db: Db, deps: EmailDeps, row: Claimed): Promise<{ to: str
     if (!to) throw new Skip("the shop has no address to be told at (EMAIL_FROM is unset or a no-reply address)");
     const { order, shopName } = await loadOrder(db, row.org_id, big(String(row.payload.order_id)));
     return finish(to, await renderStaffOrderDisputeNotification(db, row.org_id, {
-      shopName, number: order.number, displayName: order.displayName, disputeId: text(row.payload.id), kind: text(row.payload.type), amount: text(row.payload.amount),
+      shopName, number: order.number, displayName: order.displayName, disputeId: String(row.payload.id ?? ""), kind: text(row.payload.type), amount: text(row.payload.amount),
       currency: text(row.payload.currency), reason: text(row.payload.reason), dueBy: text(row.payload.evidence_due_by) || null,
     }, at));
   }

@@ -1,5 +1,5 @@
 import type { ProductSummary, VariantDetail } from "../../../../lib/engine-types.ts";
-import { fractionDigitsForCurrency } from "../../../../lib/format.ts";
+import { fractionDigitsForCurrency, minorUnits, PRICE_REQUIRED } from "../../../../lib/format.ts";
 
 type BulkVariant = VariantDetail & {
   version: number;
@@ -28,7 +28,7 @@ export const fields = {
   sku: "Variant SKU",
   barcode: "Barcode",
   priceMinor: "Price",
-  compareAtPriceMinor: "Compare-at price",
+  compareAtPriceMinor: "Before price",
   costMinor: "Cost per item",
   taxable: "Taxable",
   inventoryTracked: "Track quantity",
@@ -38,13 +38,12 @@ export const fields = {
   hsCode: "HS code",
 };
 export type Field = keyof typeof fields;
-export const columns = Object.keys(fields) as Field[];
+export const columns = [...new Set<Field>(["title", "status", "priceMinor", "sku", "categoryId", "tags", ...Object.keys(fields) as Field[]])];
 export const DEFAULT_HIDDEN_COLUMNS: readonly Field[] = [
   "productType",
-  "tags",
+  "vendor",
   "seoTitle",
   "seoDescription",
-  "sku",
   "barcode",
   "compareAtPriceMinor",
   "costMinor",
@@ -168,15 +167,6 @@ function displayAmount(value: string | number | null | undefined, currency: stri
   return digits ? `${raw.slice(0, -digits)}.${raw.slice(-digits)}` : raw;
 }
 
-function minorUnits(value: string, currency: string) {
-  const digits = fractionDigitsForCurrency(currency);
-  if (!/^\d+(?:\.\d+)?$/.test(value)) return null;
-  const [whole, fraction = ""] = value.split(".");
-  if (fraction.length > digits) return null;
-  const amount = Number(whole + fraction.padEnd(digits, "0"));
-  return Number.isSafeInteger(amount) ? amount : null;
-}
-
 export function gridRows(products: BulkProduct[]): GridRow[] {
   return products.flatMap((product) => {
     const variants = product.variants.length ? product.variants : [undefined];
@@ -199,6 +189,12 @@ export function gridRows(products: BulkProduct[]): GridRow[] {
         values.weight = String(variant.weightGrams ?? "");
         values.hsCode = variant.hsCode ?? "";
       }
+      for (const field of columns) {
+        if (!(field in values)) continue;
+        const key = field === "compareAtPriceMinor" ? "compareAtMinor" : field === "weight" ? "weightGrams" : field;
+        const source = field in productFields ? product : variant;
+        if (!source || !Object.hasOwn(source, key)) delete values[field];
+      }
       return { product, variant, values };
     });
   });
@@ -214,6 +210,7 @@ export function cellError(field: Field, value: string, currency: string) {
     case "compareAtPriceMinor":
     case "costMinor":
     case "priceMinor":
+      if (field === "priceMinor" && !text) return PRICE_REQUIRED;
       if ((field === "compareAtPriceMinor" || field === "costMinor") && !text) return;
       if (minorUnits(text, currency) === null) return `Enter a nonnegative ${currency} amount with up to ${fractionDigitsForCurrency(currency)} decimal places.`;
       return;
@@ -250,7 +247,7 @@ export function prepareBatch(rows: GridRow[], edits: Edits) {
   rows.forEach(({ product, variant, values }, index) => {
     const changes = edits[index];
     if (!changes) return;
-    const changed = columns.filter((field) => changes[field] !== undefined && changes[field] !== values[field]);
+    const changed = columns.filter((field) => values[field] !== undefined && changes[field] !== undefined && changes[field] !== values[field]);
     if (!changed.length) return;
     changedRows++;
     cells += changed.length;

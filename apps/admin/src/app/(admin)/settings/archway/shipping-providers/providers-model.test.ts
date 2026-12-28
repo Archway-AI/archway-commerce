@@ -167,3 +167,18 @@ describe("the writes the card sends", () => {
     expect(await saveSettings("/settings", "PATCH", { shipping: { trackingProvider: "easypost" } })).toEqual({ kind: "approval", requestId: "req-1" });
   });
 });
+
+it("keeps live rates separate from shipment tracking", () => {
+  const view = providersViewFrom({ settings: { "shipping.rateProvider": "easypost", "shipping.trackingProvider": "shipengine" }, secrets: {} }, null, null);
+  expect(view.rateProvider).toBe("easypost");
+  expect(view.trackingProvider).toBe("shipengine");
+  expect(providerSettingsPatch(formFrom(view), ["shipping.trackingProvider"])).toEqual({ shipping: { trackingProvider: "shipengine" } });
+});
+
+it("checks the intended EasyPost mode against the key before sending", () => {
+  const name = "shipping.easypostApiKey";
+  expect(secretSubmission(name, " EZTK-example ", "test").ok).toBe(true);
+  expect(secretSubmission(name, " EZTK-example ", "live").ok).toBe(false);
+  expect(secretSubmission(name, "other", "test").ok).toBe(false);
+  expect(secretSubmission(name, "other", "live").ok).toBe(true);
+});

@@ -14,13 +14,17 @@ async function giftCardOrder(request: APIRequestContext, disable: boolean): Prom
 /** #35's refund page (/orders/:id/refund): a refund of an amount alone, which needs a reason. */
 async function openRefund(page: Page, orderId: string, dollars: string) {
   await page.goto(`/orders/${orderId}/refund`);
-  await page.getByLabel("Reason for refund").fill("Return");
+  await page.getByRole("textbox", { name: "Reason for refund", exact: true }).fill("Return");
   await page.getByRole("textbox", { name: /^Refund amount/ }).fill(dollars);
 }
 
 /** Presses "Refund $<amount>" and confirms it in the dialog. */
 async function sendRefund(page: Page, dollars: string) {
   await page.getByRole("button", { name: `Refund $${dollars}` }).click();
+  const facts = page.getByRole("dialog").locator("dl");
+  await expect(facts).toContainText("Order");
+  await expect(facts).toContainText("Notify");
+  await expect(facts).toContainText(`$${dollars}`);
   await page.getByRole("dialog").getByRole("button", { name: `Refund $${dollars}` }).click();
 }
 
@@ -41,6 +45,8 @@ test.describe("replacement gift card code reaches a person across refund dialog 
 
     const codeEl = page.getByTestId("replacement-gift-card-code");
     await expect(codeEl).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(codeEl).toBeVisible();
     const shownCode = (await codeEl.textContent())?.trim() ?? "";
     expect(shownCode).toMatch(CODE_RE);
     await expect(page.getByText("It will not be shown again.")).toBeVisible();
@@ -52,7 +58,7 @@ test.describe("replacement gift card code reaches a person across refund dialog 
 
     // Opening the refund page again never shows the one-time code again.
     await page.goto(`/orders/${order.id}/refund`);
-    await expect(page.getByRole("heading", { name: "Refund", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `Refund order ${order.number}`, exact: true })).toBeVisible();
     await expect(page.getByTestId("replacement-gift-card-code")).toHaveCount(0);
   });
 
@@ -84,6 +90,8 @@ test.describe("replacement gift card code reaches a person across refund dialog 
 
       const codeEl = page.getByTestId("replacement-gift-card-code");
       await expect(codeEl).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(codeEl).toBeVisible();
       const shownCode = (await codeEl.textContent())?.trim() ?? "";
       expect(shownCode).toMatch(CODE_RE);
       await expect(page.getByText("It will not be shown again.")).toBeVisible();
@@ -135,7 +143,7 @@ test("a refund Stripe refuses (409) still shows the replacement gift card code i
     await page.getByRole("button", { name: "I have copied it" }).click();
     await expect(code).toHaveCount(0);
     await page.reload();
-    await expect(page.getByRole("heading", { name: "Refund", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `Refund order ${order.number}`, exact: true })).toBeVisible();
     await expect(code).toHaveCount(0);
   } finally {
     await setRefundFault(page.request, "none");
@@ -188,7 +196,7 @@ test("a refund response arriving after Escape stays available until acknowledged
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(page.getByRole("link", { name: "View replacement gift card code" })).toHaveCount(0);
   await page.goto(`/orders/${order.id}/refund`);
-  await expect(page.getByRole("heading", { name: "Refund", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: `Refund order ${order.number}`, exact: true })).toBeVisible();
   await expect(code).toHaveCount(0);
 });
 
@@ -205,10 +213,14 @@ test("replaying a lost answer links the owner to reissue the funded card's code"
   await sendRefund(page, "20.00");
   await expect(page.getByTestId("outcome-unknown")).toBeVisible();
   await sendRefund(page, "20.00");
-  const recovery = page.getByRole("link", { name: "Open replacement gift card" });
+  const recovery = page.getByRole("link", { name: "Open gift card" });
   await expect(recovery).toBeVisible();
   await recovery.click();
   await page.getByRole("button", { name: "Reissue code" }).click();
+  const confirmation = page.getByRole("dialog", { name: "Replace the gift card code?" });
+  await expect(confirmation).toContainText("already reserved funds");
+  await expect(confirmation.getByText("Remaining balance", { exact: true })).toBeVisible();
+  await confirmation.getByRole("button", { name: "Reissue code" }).click();
   const code = page.getByTestId("reissued-gift-card-code");
   await expect(code).toBeVisible();
   expect(CODE_RE.test((await code.textContent()) ?? "")).toBe(true);
@@ -252,6 +264,7 @@ test("the requesting owner can finish an approved reissue from another browser",
   await page.goto(`/approvals/${requestId}`);
   await page.getByRole("link", { name: "Finish on the gift card and copy the new code" }).click();
   await page.getByRole("button", { name: "Finish code reissue" }).click();
+  await page.getByRole("dialog", { name: "Replace the gift card code?" }).getByRole("button", { name: "Finish code reissue", exact: true }).click();
   await expect(page.getByTestId("reissued-gift-card-code")).toBeVisible();
   await page.getByRole("button", { name: "I have copied it" }).click();
   await expect(page.getByTestId("reissued-gift-card-code")).toHaveCount(0);
@@ -277,6 +290,7 @@ test("a return refund shows the replacement gift card code once with a copy butt
   await signIn(page, fx.keys.owner);
   await page.goto(`/returns/${returnId}`);
   await page.getByRole("button", { name: /^Refund \$/ }).click();
+  await page.getByRole("dialog", { name: "Refund customer?" }).getByRole("button", { name: "Refund $22.50", exact: true }).click();
   const code = page.getByTestId("replacement-gift-card-code");
   await expect(code).toBeVisible();
   expect(CODE_RE.test((await code.textContent())?.trim() ?? "")).toBe(true);

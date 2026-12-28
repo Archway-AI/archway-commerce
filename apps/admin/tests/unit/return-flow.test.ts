@@ -26,7 +26,11 @@ describe("the order's Return flow", () => {
     );
     expect(out).toContain("Heavyweight Cotton Tee");
     expect(out).toContain('aria-label="Return Heavyweight Cotton Tee"');
-    expect(out).toContain("Add exchange item");
+    expect(out).not.toContain("Add exchange item");
+    expect(out).toContain("Exchanges are unavailable for this order.");
+    expect(out).toContain("Exchanges are unavailable");
+    expect(out).not.toContain("Replacement item");
+    expect(out).toContain("Internal note");
     expect(out).toContain("Request return");
     expect(out).toContain("Create return");
     expect(out).toContain("Net difference");

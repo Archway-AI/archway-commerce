@@ -1,6 +1,10 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { MoneyInput } from "../../../../components/ui/input.tsx";
+import { DialogFooter } from "@archwayai/ui/ui";
+import { Input as SharedInput } from "@archwayai/ui/ui";
+import { MetricStrip, type MetricStripProps } from "@archwayai/ui/ui";
+import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Card } from "../../../../components/ui.tsx";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { ModalDialog } from "../../../../components/modal-dialog.tsx";
@@ -32,14 +36,18 @@ const primaryButton =
 const plainButton =
   "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50";
 
-export function StoreCreditCard({
-  customerId,
-  customerName,
-  timeZone,
-}: {
-  customerId: string;
-  customerName: string;
-  timeZone?: string | undefined;
+const CreditContext = createContext<{
+  accounts: Account[] | null;
+  loadError: string | null;
+  now: Date | null;
+  reload: () => void;
+} | null>(null);
+
+export function CustomerSummary({ customerId, items, label, children }: {
+  customerId: string | undefined;
+  items: MetricStripProps["items"];
+  label: string;
+  children: ReactNode;
 }) {
   const [accounts, setAccounts] = useState<Account[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -47,6 +55,7 @@ export function StoreCreditCard({
   const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
+    if (!customerId) return;
     let cancelled = false;
     (async () => {
       const res = await callAdminApi<{ accounts: Account[] }>(`/customers/${encodeURIComponent(customerId)}/store-credit`);
@@ -58,19 +67,50 @@ export function StoreCreditCard({
       setLoadError(null);
       setAccounts(res.data.accounts);
       setNow(new Date());
-    })();
+    })().catch(() => {
+      if (!cancelled) setLoadError("Store credit could not be loaded.");
+    });
     return () => {
       cancelled = true;
     };
   }, [customerId, reloadTick]);
 
+  const balances = !loadError && accounts?.length
+    ? accounts.map(account => formatDecimalMoney(account.balance.amount, account.currencyCode)).join(" · ")
+    : null;
+  return (
+    <CreditContext.Provider value={{ accounts, loadError, now, reload: () => setReloadTick(n => n + 1) }}>
+      <div className="mb-4">
+      <MetricStrip className="[&_.aui-num]:text-lg!" label={label} items={[
+        ...items,
+        { label: "Store credit", value: balances },
+      ]} />
+      {loadError && <p role="alert" className="mt-2 text-sm">{loadError} <button type="button" className="underline" onClick={() => setReloadTick(n => n + 1)}>Try again</button></p>}
+      </div>
+      {children}
+    </CreditContext.Provider>
+  );
+}
+
+export function StoreCreditCard({
+  customerId,
+  customerName,
+  timeZone,
+}: {
+  customerId: string;
+  customerName: string;
+  timeZone?: string | undefined;
+}) {
+  const credit = useContext(CreditContext);
+  if (!credit) throw new Error("Store credit requires a customer summary");
+  const { accounts, loadError, now, reload } = credit;
   return (
     <Card title="Store credit">
-      <div aria-live="polite">
+      <div id="store-credit" tabIndex={-1} aria-live="polite">
         {!accounts && !loadError && <p className="text-xs text-muted">Loading store credit…</p>}
         {loadError && (
           <p role="alert" className="text-xs text-danger">
-            {loadError}
+            {loadError} <button type="button" className="underline" onClick={reload}>Try again</button>
           </p>
         )}
       </div>
@@ -86,7 +126,7 @@ export function StoreCreditCard({
                 customerName={customerName}
                 now={now}
                 timeZone={timeZone}
-                onDone={() => setReloadTick((n) => n + 1)}
+                onDone={reload}
               />
             ))}
           </div>
@@ -384,7 +424,8 @@ function AdjustForm({
         <p className="text-sm text-fg">
           {isCredit ? `Add ${amountLabel} store credit to ${customerName}?` : `Take ${amountLabel} of store credit from ${customerName}?`}
         </p>
-        <dl className="mt-3 space-y-1 text-xs text-muted">
+        <p className="mb-3 text-sm text-muted">Large amounts need an owner&apos;s approval first.</p>
+        <dl className="mb-4 space-y-2 text-sm px-4 [&_dt]:text-[13px] [&_dt]:text-muted [&_div]:justify-between [&_dd]:text-right [&_dd]:wrap-anywhere">
           {isCredit && (
             <div className="flex gap-2">
               <dt>Expires</dt>
@@ -398,15 +439,14 @@ function AdjustForm({
             </div>
           )}
         </dl>
-        <p className="mt-3 text-xs text-muted">This changes the customer&apos;s balance. Large amounts need an owner&apos;s approval first.</p>
-        <div className="mt-4 flex justify-end gap-2">
+        <DialogFooter>
           <button type="button" disabled={busy} onClick={() => setConfirmation(null)} className={plainButton}>
             Back
           </button>
           <button type="button" disabled={busy} onClick={confirm} className={primaryButton}>
             {busy ? "Saving…" : isCredit ? "Add credit" : "Debit"}
           </button>
-        </div>
+        </DialogFooter>
       </div>
     );
   }
@@ -417,10 +457,9 @@ function AdjustForm({
         <label htmlFor={`${idPrefix}-amount`} className="mb-1 block text-xs font-medium text-fg">
           Amount ({currency})
         </label>
-        <input
+        <MoneyInput currency={currency}
           id={`${idPrefix}-amount`}
           type="text"
-          inputMode="decimal"
           autoComplete="off"
           value={amountText}
           onChange={(e) => setAmountText(e.target.value)}
@@ -442,7 +481,7 @@ function AdjustForm({
           <label htmlFor={`${idPrefix}-expiry`} className="mb-1 block text-xs font-medium text-fg">
             Expiry date (optional)
           </label>
-          <input
+          <SharedInput
             id={`${idPrefix}-expiry`}
             type="date"
             value={expiry}
@@ -480,14 +519,14 @@ function AdjustForm({
         </p>
       )}
 
-      <div className="flex justify-end gap-2 pt-1">
+      <DialogFooter>
         <button type="button" onClick={onClose} className={plainButton}>
           Cancel
         </button>
         <button type="submit" className={primaryButton}>
           Continue
         </button>
-      </div>
+      </DialogFooter>
     </form>
   );
 }

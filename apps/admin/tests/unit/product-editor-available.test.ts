@@ -22,12 +22,12 @@ describe("product editor, a variant with stock committed to an order", () => {
   })));
 
   it("shows Available as on hand less committed, and says why", () => {
-    expect(/aria-label="Available for Default Title"[^>]*value="7"/.test(out)).toBe(true);
-    expect(out).toContain("3 committed to orders or held in checkouts");
+    expect(/aria-label="Ready to sell for Default Title"[^>]*value="7"/.test(out)).toBe(true);
+    expect(out).toContain("For orders 3 · Held at checkout 0 · Set aside 0");
   });
 
   it("keeps the on hand count as the field a person edits", () => {
-    expect(/aria-label="On hand for Default Title"[^>]*value="10"/.test(out) || /value="10"[^>]*aria-label="On hand for Default Title"/.test(out)).toBe(true);
+    expect(/aria-label="In stock for Default Title"[^>]*value="10"/.test(out) || /value="10"[^>]*aria-label="In stock for Default Title"/.test(out)).toBe(true);
   });
 });
 
@@ -40,7 +40,15 @@ describe("product editor, a variant with damaged and committed stock", () => {
   })));
 
   it("shows the detail read's available number, not its own arithmetic", () => {
-    expect(/aria-label="Available for Default Title"[^>]*value="18"/.test(out)).toBe(true);
-    expect(/aria-label="On hand for Default Title"[^>]*value="22"/.test(out)).toBe(true);
+    expect(/aria-label="Ready to sell for Default Title"[^>]*value="18"/.test(out)).toBe(true);
+    expect(/aria-label="In stock for Default Title"[^>]*value="22"/.test(out)).toBe(true);
   });
+});
+
+it("places a stock row for each location after variants and before shipping", () => {
+  const out = renderToStaticMarkup(createElement(TooltipProvider, null, createElement(ProductEditor, {
+    mode: "create", currency: "USD", categories: [],
+    locations: [{ id: "1", name: "Shop" }, { id: "2", name: "Depot" }],
+  })));
+  expect(out).toMatch(/>Price<.*>Variants<.*>Inventory<.*<table.*Quantity at Shop.*<\/tr><tr.*Quantity at Depot.*<\/table>.*>Shipping</s);
 });

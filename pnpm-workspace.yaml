@@ -15,6 +15,7 @@ minimumReleaseAgeExclude:
 # Exact pin kept from the old apps/admin lockfile: the editor packages must stay on one version. A bump of @tiptap/* in apps/admin/package.json is
 # overridden until these lines change too.
 overrides:
+  "@archwayai/ui@0.14.0": "file:apps/admin/local-ui/archwayai-ui-0.14.0.tgz"
   "@tiptap/extension-link": "3.35.1"
   "@tiptap/extension-underline": "3.35.1"
   "@tiptap/pm": "3.35.1"

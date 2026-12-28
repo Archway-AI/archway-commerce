@@ -1,3 +1,8 @@
+import Link from "next/link";
+import { Disclosure } from "@archwayai/ui/ui";
+import { ReportExplorer } from "../[slug]/report-explorer.tsx";
+import { PeriodMenu } from "../period-menu.tsx";
+import { HorizontalBarList } from "../../../../components/analytics-charts.tsx";
 import type { Metadata } from "next";
 import { Card, EmptyState, StatCard, StatusBadge } from "../../../../components/ui.tsx";
 import { Page } from "../../../../components/page.tsx";
@@ -23,12 +28,13 @@ const RANGES = {
 };
 
 function formatMetricLabel(name: string): string {
+  if (name === "site_traffic/conversion_rate") return "Sessions that bought";
   const short = name.replace(/^site_traffic\//, "");
   return short.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 }
 
 function formatMetricValue(m: MetricValue): string {
-  if (m.value === null) return "No data";
+  if (m.value === null) return "—";
   if (m.state === "count") return m.value.toLocaleString("en-US");
   return `${(m.value * 100).toFixed(2)}%`;
 }
@@ -68,40 +74,16 @@ export default async function TrafficAndOrdersPage({
     ? `${range.label} · Updated ${formatDateTime(to.toISOString(), timeZone)}`
     : `${formatDateShort(from.toISOString(), timeZone)} – ${formatDateShort(to.toISOString(), timeZone)}`;
 
-  return (
-    <Page
-      title={live ? "Live view" : "Traffic and orders"}
-      breadcrumb={[{ label: "Reports", href: "/reports" }]}
-      subtitle={subtitle}
-      secondary={live ? [<LiveUpdates key="updates" />] : []}
-    >
-    <div className="space-y-6">
-
-      <Card>
+  const filters = (<>
         <ReportsFilterBar
           key={`${rangeKey}:${basis}`}
           initialRange={rangeKey}
           initialBasis={basis}
           ranges={Object.entries(RANGES).map(([value, r]) => ({ value, label: r.label }))}
         />
-      </Card>
-
-      {!metricsRes.ok && (
-        <div role="alert" className="banner banner-err">
-          Could not load traffic metrics: {metricsRes.error}
-        </div>
-      )}
-
-      {operations && (
-        <div className="grid gap-4 sm:grid-cols-3">
-          <StatCard label="Orders placed" value={String(operations.orders)} href="/orders" />
-          <StatCard label="Revenue" hint={`After refunds · ${operations.currency}`} value={formatMoney(operations.revenueMinor, operations.currency)} />
-          <StatCard label="Total refunded" value={formatMoney(operations.refundedMinor, operations.currency)} />
-        </div>
-      )}
-
-      {metricsRes.ok && <Card
-        title="Site traffic & funnel metrics"
+      </>);
+  const table = (<Card
+        title="Traffic and conversion"
         description="Sessions and visitors are counted once per UTC day. Rates based on small samples are flagged."
       >
         {metrics.length === 0 ? (
@@ -110,13 +92,13 @@ export default async function TrafficAndOrdersPage({
             description="Storefront events will populate page views, sessions, cart additions, and conversion rates here."
           />
         ) : (
-          <div className="overflow-x-auto">
+          <div className="commerce-row-status overflow-x-auto">
             <table className="w-full border-collapse text-left text-sm">
-              <thead>
+              <thead className="[&_th]:font-normal">
                 <tr className="border-b border-line text-xs text-muted">
                   <th className="pb-2 pr-4">Metric</th>
                   <th className="pb-2 pr-4 text-right">Value</th>
-                  <th className="pb-2 pr-4 text-right">Numerator / Denominator</th>
+                  <th className="pb-2 pr-4 text-right">Sample</th>
                   <th className="pb-2 text-right">Quality</th>
                 </tr>
               </thead>
@@ -124,25 +106,18 @@ export default async function TrafficAndOrdersPage({
                 {metrics.map((m) => (
                   <tr key={m.metric}>
                     <td className="py-2.5 pr-4">
-                      <p className="font-medium text-fg">{formatMetricLabel(m.metric)}</p>
-                      <p className="font-mono text-xs text-muted">{m.metric}</p>
+                      <p className="text-fg">{formatMetricLabel(m.metric)}</p>
                     </td>
-                    <td className="py-2.5 pr-4 text-right tabular-nums font-semibold text-fg">
+                    <td className="py-2.5 pr-4 text-right tabular-nums text-fg">
                       {formatMetricValue(m)}
                     </td>
                     <td className="py-2.5 pr-4 text-right tabular-nums text-xs text-muted">
-                      {m.denominator !== null ? `${m.numerator ?? 0} / ${m.denominator}` : `${m.numerator ?? 0}`}
+                      {m.denominator !== null ? `${m.numerator ?? "—"} / ${m.denominator}` : `${m.numerator ?? "—"}`}
                     </td>
                     <td className="py-2.5 text-right">
                       <StatusBadge
-                        label={m.state}
-                        tone={
-                          m.state === "ok" || m.state === "count"
-                            ? "success"
-                            : m.state === "low-sample"
-                              ? "warning"
-                              : "neutral"
-                        }
+                        label={m.lowSample || m.state === "low-sample" ? "Small sample" : m.state === "zero-denominator" ? "No denominator" : m.state === "count" ? "Count" : "Available"}
+                        tone={m.lowSample || m.state === "low-sample" ? "warning" : "neutral"}
                       />
                     </td>
                   </tr>
@@ -151,7 +126,46 @@ export default async function TrafficAndOrdersPage({
             </table>
           </div>
         )}
-      </Card>}
+        {!live && <p className="mt-2 border-t border-line pt-3 text-[13px] text-muted">{subtitle}</p>}
+      </Card>);
+  return (
+    <Page
+      title={live ? "Live view" : "Traffic and orders"}
+      breadcrumb={[{ label: "Analytics", href: "/analytics" }]}
+      subtitle={live ? subtitle : undefined}
+      secondary={live ? [<LiveUpdates key="updates" />] : [
+        <PeriodMenu key="period" field="range" value={rangeKey} options={Object.entries(RANGES).map(([key, r]) => ({ key, label: r.label }))} params={params} />,
+      ]}
+    >
+    <div className="space-y-6">
+
+      {live && <Card>{filters}</Card>}
+
+      {!metricsRes.ok && (
+        <div role="alert" className="banner banner-err">
+          Could not load traffic metrics: {metricsRes.error}
+        </div>
+      )}
+
+      {live && operations && (
+        <div className="grid gap-4 sm:grid-cols-3">
+          <StatCard label="Orders" value={String(operations.orders)} href="/orders" />
+          <StatCard label="Net sales" hint={`After refunds · ${operations.currency}`} value={formatMoney(operations.revenueMinor, operations.currency)} />
+          <StatCard label="Refunds" value={formatMoney(operations.refundedMinor, operations.currency)} />
+        </div>
+      )}
+
+      {metricsRes.ok && (live ? table : <ReportExplorer slug="traffic-and-orders" initialView="table"
+        querySpec={`GET /metrics?${metricsQuery}`}
+        metrics={operations ? [
+          { id: "orders", label: "Orders", group: "Sales", currentText: String(operations.orders) },
+          { id: "net", label: "Net sales", group: "Sales", currentText: formatMoney(operations.revenueMinor, operations.currency) },
+          { id: "refunds", label: "Refunds", group: "Sales", currentText: formatMoney(operations.refundedMinor, operations.currency) },
+        ] : []}
+        chart={<Card title="Traffic counts"><HorizontalBarList items={metrics.flatMap(m => m.state === "count" && m.value !== null
+          ? [{ id: m.metric, label: formatMetricLabel(m.metric), value: m.value, formattedValue: formatMetricValue(m) }] : [])} emptyLabel="No recorded counts in this window." /></Card>}
+        table={table} />)}
+      {!live && <Disclosure summary="More" openOnError>{filters}<Link href="/orders" className="mt-3 inline-block text-sm underline">View orders</Link></Disclosure>}
     </div>
     </Page>
   );

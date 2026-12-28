@@ -1,3 +1,4 @@
+import { blankGroup } from "../../src/lib/selling-plan-form.ts";
 // Two client components driven without a DOM, as component-wiring.test.ts does: each is called as a function under stand-in hooks and the handlers it
 // renders are called the way a click or a keystroke would. Covers the selling plan form sending a pre-order body, and the order's payment schedule
 // card showing what is left and charging it through the governed write.
@@ -103,25 +104,34 @@ describe("the selling plan group form", () => {
     return SellingPlanGroupForm(props);
   };
 
+  it("keeps More open while clearing a saved app name", () => {
+    const props = { currency: "USD", edit: { id: "g", version: 1, planId: "p", initial: { ...blankGroup(), appName: "Subscriptions" } } };
+    const more = () => one(render(props), el => el.props.summary === "More", "plan options");
+    expect(more().open).toBe(true);
+    type(one(render(props), field("App name"), "app name"), "");
+    expect(more().open).toBe(true);
+    expect(one(render(props), field("App name"), "app name").value).toBe("");
+  });
+
   it("hides the interval and the trial once a pre-order is chosen, and asks for the deposit and the two triggers instead", () => {
     const props = { currency: "USD" };
-    expect(elements(render(props)).filter(select("Interval"))).toHaveLength(1);
-    choose(one(render(props), select("Plan type"), "the plan type"), "PRE_ORDER");
+    expect(elements(render(props)).filter(select("Billing interval"))).toHaveLength(1);
+    choose(one(render(props), select("Type"), "the plan type"), "PRE_ORDER");
     const tree = render(props);
-    for (const gone of ["Interval"]) expect(elements(tree).filter(select(gone)), gone).toHaveLength(0);
+    for (const gone of ["Billing interval"]) expect(elements(tree).filter(select(gone)), gone).toHaveLength(0);
     expect(elements(tree).filter(field("Trial days"))).toHaveLength(0);
-    for (const shown of ["Deposit", "Remaining balance", "Fulfillment"]) expect(elements(tree).filter(select(shown)), shown).toHaveLength(1);
-    expect(elements(tree).filter(field("Deposit %"))).toHaveLength(1);
+    for (const shown of ["Deposit", "Balance due", "Fulfillment"]) expect(elements(tree).filter(select(shown)), shown).toHaveLength(1);
+    expect(elements(tree).filter(field("Deposit (%)"))).toHaveLength(1);
   });
 
   it("sends the pre-order body to POST /selling-plan-groups", async () => {
     const props = { currency: "USD" };
     type(one(render(props), field("Group name"), "group name"), "Spring drop");
-    choose(one(render(props), select("Plan type"), "plan type"), "PRE_ORDER");
+    choose(one(render(props), select("Type"), "plan type"), "PRE_ORDER");
     type(one(render(props), field("Plan name"), "plan name"), "Pre-order");
-    type(one(render(props), field("Option shown to the customer"), "option"), "Ships in March");
-    type(one(render(props), field("Deposit %"), "deposit"), "25");
-    choose(one(render(props), select("Remaining balance"), "remaining balance"), "EXACT_TIME");
+    type(one(render(props), field("Option shown to customer"), "option"), "Ships in March");
+    type(one(render(props), field("Deposit (%)"), "deposit"), "25");
+    choose(one(render(props), select("Balance due"), "remaining balance"), "EXACT_TIME");
     type(one(render(props), field("Balance charged on"), "balance date"), "2027-03-01");
     choose(one(render(props), select("Fulfillment"), "fulfillment"), "EXACT_TIME");
     type(one(render(props), field("Ships on"), "ship date"), "2027-03-01");
@@ -184,7 +194,7 @@ describe("the selling plan group form", () => {
   it("says what to fix and sends nothing when a deferred plan has no date", async () => {
     const props = { currency: "USD" };
     type(one(render(props), field("Group name"), "group name"), "Spring drop");
-    choose(one(render(props), select("Plan type"), "plan type"), "PRE_ORDER");
+    choose(one(render(props), select("Type"), "plan type"), "PRE_ORDER");
     submit(render(props));
     await settle();
     expect(api.calls).toHaveLength(0);
@@ -223,10 +233,14 @@ describe("the order's payment schedule card", () => {
     const badge = (row: ReactElement<Props>) => elements(row).map((el) => el.props.label).find((l) => typeof l === "string");
     const second = text(rows[1]);
     expect(second).toContain("$75.00");
-    expect(second).toContain("March 1, 2027");
+    expect(second).toContain("1 Mar 2027, 0:00");
     expect(second).toContain("2 attempts");
     expect(second).toContain("Your card was declined.");
     expect(second).toContain("https://pay.example/s2");
+    expect(second).not.toContain("Copy payment link");
+    expect(text(tree)).toContain("Copy payment link");
+    expect(text(tree)).not.toContain("https://pay.example/s1");
+    expect(text(rows[0])).not.toContain("Copy payment link");
     expect(badge(rows[1]!)).toBe("Overdue");
     expect(badge(rows[0]!)).toBe("Paid");
     // A paid (or cancelled) instalment's link is closed: it is not offered to the customer.
@@ -266,7 +280,7 @@ describe("the order's payment schedule card", () => {
     const tree = render(props({
       schedules: [schedule({ id: "s-proc", status: "pending", lastError: "The payment is processing" })],
     }));
-    const note = one(tree, (el) => text(el) === "The payment is processing", "processing note");
+    const note = one(tree, (el) => el.type === "p" && text(el) === "The payment is processing", "processing note");
     expect(String(note.className ?? "")).not.toContain("text-danger");
     expect(note.role).toBe("status");
   });

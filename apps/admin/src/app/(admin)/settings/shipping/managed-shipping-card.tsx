@@ -1,7 +1,10 @@
 "use client";
 
+import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
+
 // Settings > Shipping and delivery: Archway Shipping, the platform's pre-negotiated carrier rates. It holds no credentials: the shop's own ShipEngine and
 // EasyPost keys stay on their own page, and turning this on or off never changes them.
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Field, Row, SectionCard, dangerButton, inputClass, primaryButton, secondaryButton } from "../../../../components/settings-screen.tsx";
@@ -51,12 +54,19 @@ function WalletSection({ account, canEdit }: { account: NonNullable<ManagedShipp
   const [priority, setPriority] = useState<"primary" | "secondary">("primary");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const [review, setReview] = useState(false);
   const funded = account.walletFundedAt;
 
-  async function submit(event: React.FormEvent) {
+  function submit(event: React.FormEvent) {
     event.preventDefault();
     const problem = walletFormError({ customer, method });
     if (problem) return setMessage({ text: problem, error: true });
+    setReview(true);
+  }
+
+  async function attach() {
+    if (busy || !review) return;
+    setReview(false);
     setBusy(true);
     setMessage(null);
     try {
@@ -93,17 +103,21 @@ function WalletSection({ account, canEdit }: { account: NonNullable<ManagedShipp
           <Field label="Payment method reference" htmlFor="wallet-method" hint="Starts with pm_, card_ or ba_">
             <input id="wallet-method" className={inputClass} value={method} onChange={(e) => setMethod(e.target.value)} autoComplete="off" spellCheck={false} placeholder="pm_..." disabled={busy} />
           </Field>
-          <Field label="Priority" htmlFor="wallet-priority">
-            <select id="wallet-priority" className={inputClass} value={priority} onChange={(e) => setPriority(e.target.value === "secondary" ? "secondary" : "primary")} disabled={busy}>
+          <Field label="Priority" htmlFor="wallet-priority" hint="Choose Secondary to add a backup payment method.">
+            <SettingsSelect id="wallet-priority" value={priority} onValueChange={(selected) => setPriority(selected === "secondary" ? "secondary" : "primary")} disabled={busy}>
               <option value="primary">Primary</option>
               <option value="secondary">Secondary (backup)</option>
-            </select>
+            </SettingsSelect>
           </Field>
           <div className="flex items-end">
             <button type="submit" disabled={busy || !customer || !method} data-archway-action="cm.shipping.managed_wallet_add" className={primaryButton}>{busy ? "Adding…" : "Add payment method"}</button>
           </div>
         </form>
       )}
+      {canEdit && <ConfirmDialog open={review} onOpenChange={setReview}
+        title="Add payment method to postage wallet?"
+        description={`${MODE[account.mode]} mode · ${priority === "primary" ? "Primary" : "Secondary"} payment method. ${BILLING[account.billingMode]}`}
+        confirmLabel="Add payment method" danger={account.mode === "live"} busy={busy} onConfirm={() => void attach()} />}
       {!canEdit && <p role="status" className="mt-2 text-xs text-muted">Only a store owner can add a payment method.</p>}
     </section>
   );
@@ -136,7 +150,7 @@ export function ManagedShippingCard({ view, isOwner }: { view: ManagedShippingVi
       id="archway-shipping"
       title="Archway Shipping (Pre-negotiated USPS, UPS, DHL)"
       description="Quote rates, buy labels and track parcels at pre-negotiated prices, with no carrier account of your own."
-      actions={state && <StatusBadge label={state.label} tone={state.tone} />}
+      actions={state && <StatusBadge capitalize={false} label={state.label} tone={state.tone} />}
     >
       {!view && <p role="alert" className="text-sm text-warning">The Archway Shipping status could not be loaded. Reload the page to try again.</p>}
       {message && <p role={message.error ? "alert" : "status"} className={`text-sm ${message.error ? "text-danger" : "text-fg"}`}>{message.text}</p>}
@@ -154,7 +168,7 @@ export function ManagedShippingCard({ view, isOwner }: { view: ManagedShippingVi
             <p className="text-xs text-muted">Live labels need money in your postage wallet. Add a payment method to it below.</p>
           )}
           {view.account?.status === "suspended" && <p role="alert" className="text-sm text-warning">Your platform operator suspended this account, so no labels can be bought through it.</p>}
-          {!view.available && !state.disable && view.account?.status !== "suspended" && <p className="text-sm text-muted">Archway Shipping is not available on this store&rsquo;s platform.</p>}
+          {!view.available && !state.disable && view.account?.status !== "suspended" && <p className="text-xs text-muted">Archway Shipping is not available on this store&rsquo;s platform.</p>}
           {isOwner ? (
             <>
               {state.enable && (

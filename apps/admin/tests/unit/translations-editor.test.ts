@@ -109,11 +109,20 @@ describe("saving translations", () => {
     expect(api.mock.calls.map((c) => [c[0], c[1].method])).toEqual([["/translations/product/p1", "PUT"], ["/translations/product/p2", "PUT"]]);
   });
 
+  it("keeps the unsent draft and reports progress after losing a later answer", async () => {
+    api.mockResolvedValueOnce(ok).mockRejectedValueOnce(new Error("offline"));
+    const settled: string[] = [];
+    const notice = await saveAll("fr", "product", fieldRows(two), draft, ids => settled.push(...ids));
+    expect(settled).toEqual(["p1:title"]);
+    expect(notice.message).toContain("Tee was saved.");
+    expect(notice).toMatchObject({ title: "Save unconfirmed for Cap" });
+  });
+
   it("does not call a resource saved when its write waits for approval", async () => {
     api.mockResolvedValueOnce(held).mockResolvedValueOnce(refused);
     const notice = await saveAll("fr", "product", fieldRows(two), draft);
     expect(notice.kind).toBe("error");
-    expect(notice.message).toBe("Cap: The source changed. Waiting for approval: Tee.");
+    expect(notice).toMatchObject({ title: "Cap could not be saved", message: "The source changed. Waiting for approval: Tee." });
     expect(notice.message).not.toContain("Saved");
   });
 });
@@ -126,15 +135,18 @@ describe("Settings > Languages > Translate", () => {
     const out = html(await LanguagesPage());
     expect(out).toContain('href="/settings/languages/fr"');
     expect(out).not.toContain('href="/settings/languages/en"');
+    expect(out).toContain("Add a language to a market to show it there.");
   });
 
   it("reads the locale's products and shows default text beside the translation, with an Outdated badge and filters", async () => {
     read.mockResolvedValue({ ok: true, data: { locale: "fr", resourceType: "product", resources: [tee], pageInfo: { hasNextPage: false, endCursor: "p1" } } });
     const page = await TranslatePage({ params: Promise.resolve({ locale: "fr" }), searchParams: Promise.resolve({}) });
-    expect((page.props as { title?: string }).title).toBe("Translate: French");
-    const out = html(page);
+    expect((page.props as { title?: string }).title).toBe("French");
+    const out = html(page) + (await Promise.all([
+      { type: "collection" }, { type: "page" }, { type: "shop_policy" }, { filter: "untranslated" }, { filter: "outdated" },
+    ].map(async query => html(await TranslatePage({ params: Promise.resolve({ locale: "fr" }), searchParams: Promise.resolve(query) }))))).join("");
     expect(read.mock.calls[0]?.[1]).toBe("/translations?locale=fr&resourceType=product&limit=50");
-    for (const value of ["Products", "Collections", "Pages", "Policies", "Untranslated (1)", "Outdated (1)", "All (3)", "Tee | Shop", "T-shirt", "Outdated"]) {
+    for (const value of ["Products", "Collections", "Pages", "Policies", "Untranslated", "1 of 1 products need work", "All", "Tee | Shop", "T-shirt", "Outdated"]) {
       expect(out).toContain(value);
     }
     expect(out).toContain("&lt;p&gt;Soft.&lt;/p&gt;");

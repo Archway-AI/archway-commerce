@@ -9,9 +9,9 @@ test.describe("Admin on an order placed at checkout", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${fx.productId}`);
     // The seeded shop holds 25 of variant A on hand; order #1001 (two of A, paid, not shipped) commits two.
-    const onHand = page.getByLabel(/^On hand for /).first();
+    const onHand = page.getByLabel(/^In stock for /).first();
     await expect(onHand).toHaveValue("25");
-    await expect(page.getByLabel(/^Available for /).first()).toHaveValue("23");
+    await expect(page.getByLabel(/^Ready to sell for /).first()).toHaveValue("23");
     await expect(page.getByText("2 committed to orders or held in checkouts").first()).toBeVisible();
   });
 
@@ -30,7 +30,7 @@ test.describe("Admin on an order placed at checkout", () => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${fx.plainOrder.number}`);
-    await page.getByRole("link", { name: "Mark as fulfilled" }).click();
+    await page.getByRole("link", { name: "Mark as shipped" }).click();
     const dialog = page.getByRole("dialog", { name: /Fulfill items/ });
     const notify = dialog.getByLabel("Send shipment details to your customer now");
     await expect(notify).toBeChecked();

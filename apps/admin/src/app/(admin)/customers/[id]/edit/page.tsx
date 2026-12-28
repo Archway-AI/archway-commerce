@@ -28,7 +28,7 @@ export default async function EditCustomerPage({ params }: { params: Promise<{ i
 
   return (
     <div>
-      <FramePage title="Edit customer" back={{ label: name ?? "Customers", href: customer ? `/customers/${encodeURIComponent(id)}` : "/customers" }} />
+      <FramePage title={name ? `Edit ${name}` : "Edit customer"} back={{ label: "Customers", href: "/customers" }} />
       {customer ? (
         <CustomerForm mode="edit" customer={customer} />
       ) : (

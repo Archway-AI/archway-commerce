@@ -1,21 +1,28 @@
 "use client";
 
+import { CopyCheckoutUrlButton } from "./copy-checkout-url.tsx";
+import { TitleSlot } from "../../../../components/frame-page.tsx";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Archive, ArchiveRestore } from "lucide-react";
+import Link from "next/link";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
-import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
+import { BUTTON_PRIMARY, BUTTON_QUIET, BUTTON_SECONDARY } from "../../../../components/page.tsx";
 
 export function AbandonedOpsCard({
   checkoutId,
+  cartRecoveryUrl,
   initialNote,
   initialArchived,
+  orderNumber,
   principalRole,
   principalKind,
 }: {
   checkoutId: string;
+  cartRecoveryUrl?: string | null | undefined;
   initialNote: string | null;
   initialArchived: boolean;
+  orderNumber: number | null;
   principalRole: string;
   principalKind: string;
 }) {
@@ -64,7 +71,7 @@ export function AbandonedOpsCard({
     setBusy("archive");
     setFeedback(null);
     try {
-      const res = await callAdminApi<{ updated: number; archived: boolean }>(
+      const res = await callAdminApi<{ updated: number; archived: boolean; ids: string[] }>(
         "/abandoned-checkouts/bulk-archive",
         {
           method: "POST",
@@ -76,8 +83,10 @@ export function AbandonedOpsCard({
         setFeedback({ kind: "pending", ...res.pending });
       } else if (!res.ok) {
         setFeedback({ kind: "error", message: res.error ?? "Could not update archive status." });
+      } else if (res.data?.updated !== 1 || res.data.ids?.[0] !== checkoutId || res.data.archived !== nextArchived) {
+        setFeedback({ kind: "error", message: "The archive change was not confirmed. Reload this checkout to check its status." });
       } else {
-        setArchived(nextArchived);
+        setArchived(res.data.archived);
         setFeedback({
           kind: "ok",
           message: nextArchived ? "Checkout archived." : "Checkout restored from archive.",
@@ -94,10 +103,13 @@ export function AbandonedOpsCard({
       className="space-y-3 rounded-[var(--radius-lg)] border border-line bg-surface p-4"
       aria-labelledby="abandoned-staff-note-heading"
     >
-      <div className="flex items-center justify-between gap-2">
-        <h2 id="abandoned-staff-note-heading" className="text-[13px] font-semibold text-fg">
-          Staff note &amp; status
+      <div className="-mx-4 -mt-4 flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+        <h2 id="abandoned-staff-note-heading" className="text-sm font-medium text-fg">
+          Staff note
         </h2>
+        <LeaveGuard dirty={dirty} />
+        <TitleSlot>
+        {cartRecoveryUrl && <CopyCheckoutUrlButton url={cartRecoveryUrl} />}
         <button
           type="button"
           onClick={() => void toggleArchive()}
@@ -107,25 +119,31 @@ export function AbandonedOpsCard({
         >
           {archived ? (
             <>
-              <ArchiveRestore className="mr-1.5 size-3.5" aria-hidden />
+
               {busy === "archive" ? "Restoring…" : "Unarchive"}
             </>
           ) : (
             <>
-              <Archive className="mr-1.5 size-3.5" aria-hidden />
+
               {busy === "archive" ? "Archiving…" : "Archive"}
             </>
           )}
         </button>
+        {orderNumber !== null
+          ? <Link className={BUTTON_SECONDARY} href={`/orders/${orderNumber}`}>Open order</Link>
+          : principalRole !== "agent" && (archived
+            ? <button type="button" disabled className={BUTTON_SECONDARY}>Create checkout link</button>
+            : <Link className={BUTTON_PRIMARY} href="/checkout-links/new" data-archway-action="checkout_links.create">Create checkout link</Link>)}
+        </TitleSlot>
       </div>
 
       <div>
-        <label htmlFor="abandoned-staff-note" className="mb-1 block text-xs font-medium text-muted">
+        <label htmlFor="abandoned-staff-note" className="mb-1 block text-[13px] font-medium text-fg">
           Internal note
         </label>
         <textarea
           id="abandoned-staff-note"
-          rows={3}
+          rows={2}
           maxLength={2000}
           value={note}
           disabled={!canWrite || busy !== null}
@@ -135,13 +153,13 @@ export function AbandonedOpsCard({
         />
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] text-muted">{note.length}/2000</span>
-          <div className="flex items-center gap-2">
+          <div className="order-first flex flex-row-reverse items-center gap-2">
             {savedNote && (
               <button
                 type="button"
                 disabled={!canWrite || busy !== null}
                 onClick={() => void saveNote(null)}
-                className={BUTTON_SECONDARY}
+                className={BUTTON_QUIET}
               >
                 Clear
               </button>
@@ -150,7 +168,7 @@ export function AbandonedOpsCard({
               type="button"
               disabled={!canWrite || busy !== null || !dirty}
               onClick={() => void saveNote(note.trim() || null)}
-              className={BUTTON_PRIMARY}
+              className={BUTTON_SECONDARY}
               data-testid="abandoned-note-save"
             >
               {busy === "note" ? "Saving…" : "Save note"}

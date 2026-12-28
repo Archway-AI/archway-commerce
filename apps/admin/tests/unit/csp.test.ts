@@ -9,7 +9,7 @@ import nextConfig from "../../next.config.ts";
 import RootLayout from "../../src/app/layout.tsx";
 import { config, proxy } from "../../src/proxy.ts";
 
-vi.mock("next/font/google", () => ({ Geist_Mono: () => ({}), Instrument_Sans: () => ({}) }));
+vi.mock("next/font/local", () => ({ default: () => ({ variable: "local-sans" }) }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ "x-nonce": "layoutNonce" }) }));
 
 const origin = "https://admin.example.test";

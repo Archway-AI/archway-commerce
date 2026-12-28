@@ -1,11 +1,12 @@
 "use client";
 
 // Marketing consent (email and SMS) and tax settings of one customer, as one card.
-// Only the Collect tax switch changes prices. Exemptions are records of certificates the customer holds.
+// Only Collect tax changes prices. Exemptions are records of certificates the customer holds.
 
 import { useRouter } from "next/navigation";
 import { useId, useState, useTransition } from "react";
-import { Card } from "../../../../components/ui.tsx";
+import { Checkbox } from "@archwayai/ui/ui";
+import { ChevronDown } from "lucide-react";
 import { GovernedFeedback, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { useRecordVersion } from "../../../../components/record-version.tsx";
 import {
@@ -20,12 +21,10 @@ import {
   type SmsConsentRecord,
 } from "../../../../lib/customer-form-helpers.ts";
 import {
-  Badge,
   Dialog,
   DialogActions,
   ErrorList,
   SelectField,
-  SwitchField,
   TextField,
   adminWrite,
   btnPrimary,
@@ -95,7 +94,7 @@ export function ConsentTaxCard({
   const labelOf = (value: string) => exemptions.options?.find((o) => o.value === value)?.label ?? humanizeExemption(value);
   const when = (iso: string | null | undefined) => (now && iso ? relativeDate(iso, now, timeZone) : "");
 
-  /** Runs one write and shows its result. Returns the outcome so the caller can close a dialog or undo a switch. */
+  /** Runs one write and shows its result. Returns the outcome so the caller can close a dialog or undo a change. */
   async function run(path: string, method: "POST" | "PATCH" | "PUT" | "DELETE", body: unknown, okMessage: string): Promise<WriteOutcome> {
     setFeedback(null);
     setConflict(false);
@@ -141,7 +140,7 @@ export function ConsentTaxCard({
   const available = (exemptions.options ?? []).filter((o) => !taxExemptions.includes(o.value));
 
   return (
-    <Card title="Marketing and tax">
+    <section aria-label="Marketing and tax">
       <div className="space-y-5">
         <GovernedFeedback feedback={feedback} />
         {conflict && (
@@ -157,63 +156,50 @@ export function ConsentTaxCard({
         )}
 
         <section aria-labelledby={`${listId}-email`} className="space-y-2">
-          <h3 id={`${listId}-email`} className="text-xs font-semibold text-muted">
+          <h3 id={`${listId}-email`} className="text-sm font-medium">
             Email marketing
           </h3>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0 max-w-full space-y-1">
-              <p className="flex flex-wrap items-center gap-2 text-sm text-fg">
-                <span className="min-w-0 max-w-full break-all">{email}</span>
-                <Badge label={emailStatus.label} tone={emailStatus.tone} />
-              </p>
-              {emailConsent.consentUpdatedAt && when(emailConsent.consentUpdatedAt) && <p className="text-xs text-muted">Consent updated {when(emailConsent.consentUpdatedAt)}</p>}
-            </div>
-            <button
-              type="button"
-              data-archway-action="cm.customers.record_marketing_consent"
-              className={btnSecondary}
-              disabled={working}
-              onClick={() => setDialog("email")}
-            >
-              Update email consent
-            </button>
-          </div>
+          <button
+            type="button" aria-label="Update email consent" aria-haspopup="dialog"
+            data-archway-action="cm.customers.record_marketing_consent"
+            disabled={working} onClick={() => setDialog("email")}
+            className="flex w-full items-center justify-between rounded-sm border border-line bg-surface px-3 py-2 text-sm disabled:opacity-60"
+          >
+            <span>{emailStatus.label}</span><ChevronDown size={14} aria-hidden />
+          </button>
+          <p className="wrap-anywhere text-xs text-muted">{email}</p>
+          {emailConsent.consentUpdatedAt && when(emailConsent.consentUpdatedAt) && <p className="text-xs text-muted">Consent updated {when(emailConsent.consentUpdatedAt)}</p>}
         </section>
 
-        <section aria-labelledby={`${listId}-sms`} className="space-y-2 border-t border-line pt-5">
-          <h3 id={`${listId}-sms`} className="text-xs font-semibold text-muted">
-            SMS marketing
+        <section aria-labelledby={`${listId}-sms`} className="space-y-2">
+          <h3 id={`${listId}-sms`} className="text-sm font-medium">
+            Text marketing
           </h3>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0 max-w-full space-y-1">
-              <p className="flex flex-wrap items-center gap-2 text-sm text-fg">
-                <span className="min-w-0 max-w-full break-all">{phone ?? "No phone number"}</span>
-                <Badge label={smsStatus.label} tone={smsStatus.tone} />
-              </p>
-              {(smsConsent?.marketingState === "SUBSCRIBED" || smsConsent?.marketingState === "PENDING") && (
-                <p className="text-xs text-muted">Opt-in level: {optInLevelLabel(smsConsent.marketingOptInLevel)}</p>
-              )}
-              {smsConsent?.consentUpdatedAt && when(smsConsent.consentUpdatedAt) && <p className="text-xs text-muted">Consent updated {when(smsConsent.consentUpdatedAt)}</p>}
-            </div>
-            <button type="button" className={btnSecondary} disabled={working || !phoneOk} onClick={() => setDialog("sms")}>
-              Update SMS consent
-            </button>
-          </div>
+          <button
+            type="button" aria-label="Update SMS consent" aria-haspopup="dialog"
+            disabled={working || !phoneOk} onClick={() => setDialog("sms")}
+            className="flex w-full items-center justify-between rounded-sm border border-line bg-surface px-3 py-2 text-sm disabled:opacity-60"
+          >
+            <span>{smsStatus.label}</span><ChevronDown size={14} aria-hidden />
+          </button>
+          <p className="wrap-anywhere text-xs text-muted">{phone ?? "No phone number"}</p>
+          {(smsConsent?.marketingState === "SUBSCRIBED" || smsConsent?.marketingState === "PENDING") && (
+            <p className="text-xs text-muted">Opt-in level: {optInLevelLabel(smsConsent.marketingOptInLevel)}</p>
+          )}
+          {smsConsent?.consentUpdatedAt && when(smsConsent.consentUpdatedAt) && <p className="text-xs text-muted">Consent updated {when(smsConsent.consentUpdatedAt)}</p>}
           {!phoneOk && <p className="text-xs text-dim">Add a phone number in international format, for example +14155550123, to record SMS consent.</p>}
         </section>
 
         <section aria-labelledby={`${listId}-tax`} className="space-y-3 border-t border-line pt-5">
-          <h3 id={`${listId}-tax`} className="text-xs font-semibold text-muted">
+          <h3 id={`${listId}-tax`} className="text-sm font-medium">
             Tax settings
           </h3>
-          <SwitchField
-            label="Collect tax"
-            checked={collectTax}
-            disabled={working}
-            onChange={(c) => void toggleTax(c)}
-            description="Turn this off for a customer who does not pay tax, such as a reseller. It applies at checkout once the customer is signed in to their account."
-          />
-          <p className="text-xs text-muted">Only the Collect tax switch changes prices. Exemptions below are a record of the certificates the customer holds, such as a reseller number. They do not change any price.</p>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={collectTax} disabled={working} onCheckedChange={checked => void toggleTax(checked === true)} />
+            Collect tax
+          </label>
+          <p className="text-xs text-muted">Changes immediately. Turn this off for a customer who does not pay tax, such as a reseller. It applies at checkout once the customer signs in.</p>
+          <p className="text-xs text-muted">Only Collect tax changes prices. Exemptions below are a record of the certificates the customer holds, such as a reseller number. They do not change any price.</p>
 
           {taxExemptions.length > 0 && (
             <ul className="flex flex-wrap gap-1.5" aria-label="Tax exemptions on this customer">
@@ -301,7 +287,7 @@ export function ConsentTaxCard({
           }}
         />
       )}
-    </Card>
+    </section>
   );
 }
 
@@ -445,7 +431,7 @@ function SmsDialog({
     <Dialog title="Update SMS consent" onClose={onClose}>
       <form onSubmit={submit} className="space-y-4">
         <ErrorList messages={errors} />
-        <SelectField label="SMS marketing" value={state} onChange={setState} options={SMS_STATES} />
+        <SelectField label="Text marketing" value={state} onChange={setState} options={SMS_STATES} />
         {state !== "UNSUBSCRIBED" && <SelectField label="Opt-in level" value={level} onChange={setLevel} options={OPT_IN_LEVELS} hint="How the customer agreed: one step, or after confirming a text." />}
         <DialogActions>
           <button type="button" className={btnSecondary} onClick={onClose}>

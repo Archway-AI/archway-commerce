@@ -177,14 +177,15 @@ export function consoleSignInError(code: string | undefined, issuer: string): Co
       return {
         code,
         tone: "warn",
-        title: "This Console sign-in link has expired",
-        body: "Console sign-in attempts expire after 10 minutes or can only be used once. Try signing in with Console again.",
+        title: "This link expired. Ask the store owner for a new one.",
+        body: "Console links expire after 10 minutes or one use.",
       };
     case "role_required":
       return {
         code,
         tone: "err",
-        title: "Organization admin access required",
+        title: "You do not have access to Commerce",
+        action: { label: "Console home", href: issuer },
         body: "Commerce Admin requires an owner or admin role in your Console organization.",
       };
     case "store_unbound":

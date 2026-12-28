@@ -1,13 +1,15 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { memo, useCallback, useEffect, useMemo, useState, type ClipboardEvent, type KeyboardEvent, type MouseEvent } from "react";
-import { ChevronDown, ChevronRight, Columns3, Redo2, Search, Undo2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Search, X } from "lucide-react";
 import { callAdminApi, GovernedFeedback } from "../../../../components/governed-notice.tsx";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
 import { SaveBar } from "../../../../components/save-bar.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
 import { Input } from "../../../../components/ui/input.tsx";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { ChangeList } from "../../../../components/change-list.tsx";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../../components/ui/select.tsx";
 import { Popover, PopoverContent, PopoverTrigger } from "../../../../components/ui/popover.tsx";
 import { useGovernedAction } from "../../../../components/use-governed-action.ts";
 import {
@@ -52,17 +54,11 @@ const POLICY_LABELS: Record<string, string> = {
   continue: "Continue selling",
 };
 
-function statusPillClass(value: string): string {
-  switch (value.toLowerCase()) {
-    case "active":
-      return "bg-[var(--ds-success-soft)] text-success border-success/25";
-    case "draft":
-      return "bg-[var(--ds-info-soft)] text-info border-info/25";
-    case "unlisted":
-      return "bg-[var(--ds-warning-soft)] text-warning border-warning/25";
-    default:
-      return "bg-surface-strong text-muted border-line-strong";
-  }
+function displayValue(field: Field, value: string, categories: readonly BulkCategoryOption[]) {
+  if (field === "categoryId") return categories.find(c => c.id === value)?.name ?? (value ? "Unknown category" : "None");
+  if (field === "status") return STATUS_LABELS[value] ?? value;
+  if (field === "inventoryPolicy") return POLICY_LABELS[value] ?? value;
+  return value;
 }
 
 const NUMERIC_FIELDS = new Set<Field>(["priceMinor", "compareAtPriceMinor", "costMinor", "weight"]);
@@ -76,7 +72,7 @@ const EMPTY_HISTORY: HistoryState = { past: [], present: {}, future: [] };
 function navigate(event: KeyboardEvent<HTMLTableElement>) {
   if (event.key !== "Enter" || event.nativeEvent.isComposing || !(event.target instanceof HTMLElement)) return;
   const field = event.target.dataset.field;
-  if (!field) return;
+  if (!field || event.target.getAttribute("role") === "combobox") return;
   event.preventDefault();
   const cells = [...event.currentTarget.querySelectorAll<HTMLElement>(`[data-field="${field}"]`)];
   cells[cells.indexOf(event.target) + (event.shiftKey ? -1 : 1)]?.focus();
@@ -154,7 +150,7 @@ const EditorRow = memo(function EditorRow({
 }) {
   const { product, variant, values } = row;
   const variantSubtitle = [variant?.title, variant?.currency].filter(Boolean).join(" · ");
-  const showVariantSub = Boolean(variant && (variantCount > 1 || (variant.title && variant.title !== "Default Title")));
+  const showVariantSub = variantCount > 1;
   const label = [product.title, variant?.title, variant?.currency].filter(Boolean).join(" · ");
 
   const titleInitial = values.title;
@@ -171,13 +167,13 @@ const EditorRow = memo(function EditorRow({
           scope="row"
           data-in-range={titleInRange ? "true" : undefined}
           onMouseEnter={() => { if (draggingField === "title") onHoverFillRow(index, "title"); }}
-          className={`relative min-w-[260px] max-w-[340px] border-r border-line px-2.5 py-1 text-left text-[13px] font-normal align-middle sm:sticky sm:left-0 sm:z-10 ${
+          className={`relative min-w-[260px] max-w-[340px] px-2.5 py-2.5 text-left text-[13px] font-normal align-middle sm:sticky sm:left-0 sm:z-10 ${
             titleError
               ? "bg-danger/10"
               : titleInRange
                 ? "bg-surface ring-2 ring-inset ring-primary"
                 : titleDirty
-                  ? "bg-primary/8"
+                  ? "bg-surface"
                   : "bg-surface group-hover:bg-hover/40"
           }`}
         >
@@ -210,7 +206,7 @@ const EditorRow = memo(function EditorRow({
                     onChange={(event) => change(index, "title", event.target.value)}
                     onPaste={(event) => onPasteCell(index, "title", event)}
                     className={`h-7 w-full border bg-transparent px-1.5 text-[13px] font-medium text-fg shadow-none focus-visible:ring-0 ${
-                      titleError ? "border-danger" : titleDirty ? "border-primary/60" : "border-transparent hover:border-line-strong focus:border-transparent"
+                      titleError ? "border-danger" : titleDirty ? "border-fg!" : "border-transparent hover:border-line-strong focus:border-line-strong"
                     }`}
                   />
                 ) : (
@@ -219,7 +215,7 @@ const EditorRow = memo(function EditorRow({
                 {collapsed && variantCount > 1 && (
                   <span
                     data-testid={`variant-count-${product.id}`}
-                    className="shrink-0 rounded-full border border-line bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted"
+                    className="shrink-0 rounded-full border border-line bg-surface px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted"
                   >
                     {variantCount} variants
                   </span>
@@ -247,7 +243,7 @@ const EditorRow = memo(function EditorRow({
       ) : (
         <th
           scope="row"
-          className="min-w-[260px] max-w-[340px] border-r border-line bg-surface py-1.5 pl-12 pr-3 text-left text-xs font-normal text-muted align-middle group-hover:bg-hover/40 sm:sticky sm:left-0 sm:z-10"
+          className="min-w-[260px] max-w-[340px] bg-surface py-2.5 pl-12 pr-3 text-left text-xs font-normal text-muted align-middle group-hover:bg-hover/40 sm:sticky sm:left-0 sm:z-10"
         >
           <div className="flex items-center gap-1.5">
             <span aria-hidden className="inline-block h-2.5 w-2 shrink-0 rounded-bl-[2px] border-b border-l border-line-strong" />
@@ -258,7 +254,7 @@ const EditorRow = memo(function EditorRow({
       {extraColumns.map((field) => {
         const initial = values[field];
         if (initial === undefined) {
-          return <td key={field} className="border-l border-line bg-surface-subtle/60" />;
+          return <td key={field} className="px-2 text-xs text-muted">{isFirstVariant || (variant && field in fields && COLUMN_GROUPS.slice(1, 4).some(group => group.fields.includes(field))) ? "—" : null}</td>;
         }
         const value = edits?.[field] ?? initial;
         const dirty = initial !== value;
@@ -291,82 +287,53 @@ const EditorRow = memo(function EditorRow({
             key={field}
             data-in-range={inRange ? "true" : undefined}
             onMouseEnter={() => { if (draggingField === field) onHoverFillRow(index, field); }}
-            className={`relative border-l border-line px-1.5 py-1 align-middle ${
+            className={`relative px-1.5 py-1 align-middle ${
               error
                 ? "bg-danger/10"
                 : inRange
-                  ? "bg-primary/[0.06] ring-2 ring-inset ring-primary"
+                  ? "bg-surface"
                   : dirty
-                    ? "bg-primary/8"
+                    ? "bg-surface"
                     : "group-hover:bg-hover/30"
             }`}
           >
-            {field === "status" && options ? (
-              <NativeSelect
-                {...baseControl}
-                className={`h-7 w-full rounded-full border pl-2.5 pr-7 text-xs font-medium shadow-none focus-visible:ring-0 ${statusPillClass(value)}`}
-              >
-                {!options.includes(initial) && <option value={initial}>{STATUS_LABELS[initial] ?? initial}</option>}
-                {options.map((option) => (
-                  <option key={option} value={option}>
-                    {STATUS_LABELS[option] ?? option}
-                  </option>
-                ))}
-              </NativeSelect>
-            ) : field === "categoryId" && categoryOptions.length > 0 ? (
+            {options || (field === "categoryId" && categoryOptions.length > 0) ? (
               <div className="flex items-center gap-1">
-                <NativeSelect
-                  {...baseControl}
-                  title={categoryTitle}
-                  className={`h-7 min-w-0 flex-1 border px-2 text-xs shadow-none focus-visible:ring-0 ${
-                    value
-                      ? "rounded-full border-violet-500/25 bg-violet-500/10 font-medium text-violet-700 dark:text-violet-300"
-                      : "rounded-[var(--radius-sm)] border-transparent bg-transparent text-muted hover:border-line-strong"
-                  }`}
-                >
-                  <option value="">None</option>
-                  {value && !categoryOptions.some((c) => c.id === value) && <option value={value}>{value}</option>}
-                  {categoryOptions.map((cat) => (
-                    <option key={cat.id} value={cat.id}>{cat.name}</option>
-                  ))}
-                </NativeSelect>
-                {value && !disabled && (
-                  <button
-                    type="button"
-                    aria-label={`Clear category for ${product.title}`}
-                    title="Clear category"
-                    onClick={() => change(index, "categoryId", "")}
-                    className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted hover:bg-hover hover:text-fg"
-                  >
+                <Select value={value || "__none"} disabled={disabled} onValueChange={next => change(index, field, next === "__none" ? "" : next)}>
+                  <SelectTrigger aria-label={baseControl["aria-label"]} title={categoryTitle} data-field={field}
+                    data-value={value} aria-invalid={Boolean(error)} aria-describedby={baseControl["aria-describedby"]}
+                    onFocus={baseControl.onFocus} onClick={event => onSelectCell(index, field, event.shiftKey)}
+                    className="h-7 min-w-0 border-transparent bg-transparent text-[13px] font-normal hover:border-line-strong">
+                    <SelectValue>{displayValue(field, value, categoryOptions)}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {[...new Set([initial, ...(options ?? ["", ...categoryOptions.map(c => c.id)])])].map(option => (
+                      <SelectItem key={option} value={option || "__none"}>{displayValue(field, option, categoryOptions)}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {field === "categoryId" && value && !disabled && (
+                  <button type="button" aria-label={`Clear category for ${product.title}`} onClick={() => change(index, field, "")}>
                     <X className="size-3" aria-hidden />
                   </button>
                 )}
               </div>
-            ) : options ? (
-              <NativeSelect
-                {...baseControl}
-                className={`h-7 w-full border bg-transparent px-2 text-[13px] shadow-none focus-visible:ring-0 ${
-                  error ? "border-danger" : dirty ? "border-primary/60" : "border-transparent hover:border-line-strong"
-                }`}
-              >
-                {!options.includes(initial) && <option value={initial}>{initial}</option>}
-                {options.map((option) => (
-                  <option key={option} value={option}>
-                    {field === "inventoryPolicy" ? (POLICY_LABELS[option] ?? option) : option}
-                  </option>
-                ))}
-              </NativeSelect>
             ) : (
+              <div className="relative">
+              {CURRENCY_FIELDS.has(field) && variant?.currency && <span aria-hidden className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-xs">
+                {new Intl.NumberFormat("en-US", { style: "currency", currency: variant.currency, currencyDisplay: "narrowSymbol" }).formatToParts(0).find(part => part.type === "currency")?.value}
+              </span>}
               <Input
                 {...baseControl}
                 list={field === "vendor" ? VENDOR_DATALIST_ID : undefined}
                 onPaste={(event) => onPasteCell(index, field, event)}
                 inputMode={field === "weight" ? "numeric" : CURRENCY_FIELDS.has(field) ? "decimal" : "text"}
-                placeholder={field === "tags" ? "Comma-separated" : ""}
+
                 className={`h-7 w-full border bg-transparent px-2 text-[13px] shadow-none focus-visible:ring-0 ${
-                  isNumeric ? "text-right tabular-nums" : ""
-                } ${error ? "border-danger" : dirty ? "border-primary/60" : "border-transparent hover:border-line-strong focus:border-transparent"}`}
+                  CURRENCY_FIELDS.has(field) ? "pl-7! text-left tabular-nums" : isNumeric ? "text-right tabular-nums" : ""
+                } ${error ? "border-danger" : dirty ? "border-fg!" : "border-line hover:border-line-strong focus:border-line-strong"}`}
               />
+              </div>
             )}
             {isFillCorner && !disabled && (
               <button
@@ -441,11 +408,6 @@ function Sheet({
   const [selection, setSelection] = useState<CellSelection | null>(null);
   const [fillDrag, setFillDrag] = useState<{ field: Field; anchorRow: number; value: string } | null>(null);
 
-  const sharedCurrency = useMemo(() => {
-    const currencies = new Set(rows.map((r) => r.variant?.currency).filter((c): c is string => Boolean(c)));
-    return currencies.size === 1 ? [...currencies][0]! : null;
-  }, [rows]);
-
   const vendorSuggestions = useMemo(() => {
     const seen = new Set<string>();
     for (const r of rows) {
@@ -462,6 +424,19 @@ function Sheet({
   const edits = history.present;
   const bounds = useMemo(() => selectionBounds(selection), [selection]);
   const { cells, changedRows, error, body } = prepareBatch(rows, edits);
+  const changedProducts = new Set<string>();
+  const changes = rows.flatMap(({ product, variant, values }, index) => columns.flatMap(field => {
+    const before = values[field];
+    const after = edits[index]?.[field];
+    if (before === undefined || after === undefined || before === after) return [];
+    changedProducts.add(product.id);
+    return [{
+      record: [product.title, variant?.title, variant?.currency].filter(Boolean).join(" · "),
+      field: fields[field],
+      before: displayValue(field, before, categoryOptions),
+      after: displayValue(field, after, categoryOptions),
+    }];
+  }));
 
   const pushEdits = useCallback((compute: (current: Edits) => Edits) => {
     setHistory((prev) => {
@@ -593,31 +568,7 @@ function Sheet({
 
   return (
     <>
-      <SaveBar gutter="inset" action="cm.product.bulk_edit" dirty={cells > 0} saving={action.busy} onSave={save}
-        onDiscard={() => { setHistory(EMPTY_HISTORY); action.setFeedback(null); }}
-        note={`${changedRows} ${changedRows === 1 ? "row" : "rows"} · ${cells} ${cells === 1 ? "cell" : "cells"}`} />
-      {error && <div role="alert" className="banner banner-err flex flex-wrap items-center gap-2">{error}
-        {hidden.length > 0 && <Button variant="secondary" size="sm" onClick={() => setHidden([])}>Show all columns</Button>}
-        {collapsedProducts.size > 0 && <Button variant="secondary" size="sm" onClick={() => setCollapsedProducts(new Set())}>Expand all variants</Button>}
-      </div>}
-
-      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] font-semibold tabular-nums text-fg">
-            Editing {productCount} {productCount === 1 ? "product" : "products"}
-          </span>
-          {rows.length > productCount && (
-            <span className="text-xs tabular-nums text-muted">
-              · {rows.length} rows
-            </span>
-          )}
-          {rangeCount > 1 && bounds && (
-            <Button type="button" size="sm" variant="secondary" disabled={action.busy} onClick={fillSelection}>
-              Fill {rangeCount} cells in {fields[bounds.field]}
-            </Button>
-          )}
-        </div>
-
+      <SaveBar alwaysVisible secondary={
         <div className="flex items-center gap-1.5">
           <Button
             type="button"
@@ -629,7 +580,7 @@ function Sheet({
             title="Undo (⌘Z)"
             className="px-2"
           >
-            <Undo2 className="size-3.5" aria-hidden />
+            Undo
           </Button>
           <Button
             type="button"
@@ -641,13 +592,13 @@ function Sheet({
             title="Redo (⇧⌘Z)"
             className="px-2"
           >
-            <Redo2 className="size-3.5" aria-hidden />
+            Redo
           </Button>
           <Popover>
             <PopoverTrigger asChild>
               <Button type="button" size="sm" variant="secondary">
-                <Columns3 className="size-3.5" aria-hidden />
-                Columns ({visible.length}/{columns.length})
+                Columns ({visible.length - 1} of {columns.length - 1})
+                <ChevronDown className="size-3.5" aria-hidden />
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-72 space-y-2.5 p-3 text-xs">
@@ -677,11 +628,10 @@ function Sheet({
                               pinned ? "cursor-default text-muted" : "cursor-pointer text-fg hover:bg-hover"
                             }`}
                           >
-                            <input
-                              type="checkbox"
+                            <SharedCheckbox
                               checked={pinned || visible.includes(field)}
                               disabled={pinned}
-                              onChange={(event) => setHidden(event.target.checked ? hidden.filter((item) => item !== field) : [...hidden, field])}
+                              onCheckedChange={selectedValue => setHidden(selectedValue === true ? hidden.filter((item) => item !== field) : [...hidden, field])}
                             />
                             <span>{fields[field]}</span>
                           </label>
@@ -709,7 +659,41 @@ function Sheet({
             </PopoverContent>
           </Popover>
         </div>
-      </div>
+      } gutter="inset" action="cm.product.bulk_edit" dirty={cells > 0} disabled={Boolean(error)} saving={action.busy} onSave={save}
+        onDiscard={() => { setHistory(EMPTY_HISTORY); action.setFeedback(null); }} />
+      {cells > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="font-medium" role="status">Unsaved changes in {cells} {cells === 1 ? "cell" : "cells"} · {changedProducts.size} {changedProducts.size === 1 ? "product" : "products"} · {changedRows} {changedRows === 1 ? "row" : "rows"}</span>
+          <span className="text-[13px] text-muted">Drag the corner of a cell to fill the rows below it.</span>
+          {action.feedback?.kind === "error" || error ? (
+            <details open={action.feedback?.kind === "error" || Boolean(error)} className="w-full">
+              <summary className="cursor-pointer">Review changes</summary>
+              <ChangeList changes={changes} />
+            </details>
+          ) : (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button type="button" variant="secondary" size="sm" className="ml-auto">Review changes</Button>
+              </PopoverTrigger>
+              <PopoverContent className="max-h-80 overflow-auto">
+                <p>{changedProducts.size} of {productCount} products · {changedRows} of {rows.length} rows</p>
+                <ChangeList changes={changes} />
+              </PopoverContent>
+            </Popover>
+          )}
+        </div>
+      )}
+      {cells > 0 && action.feedback?.kind === "error" && <p role="alert">The batch failed. All listed changes are still unsaved.</p>}
+      {error && <div role="alert" className="banner banner-err flex flex-wrap items-center gap-2">{error}
+        {hidden.length > 0 && <Button variant="secondary" size="sm" onClick={() => setHidden([])}>Show all columns</Button>}
+        {collapsedProducts.size > 0 && <Button variant="secondary" size="sm" onClick={() => setCollapsedProducts(new Set())}>Expand all variants</Button>}
+      </div>}
+
+      {rangeCount > 1 && bounds && (
+        <Button type="button" size="sm" variant="secondary" disabled={action.busy} onClick={fillSelection}>
+          Fill {rangeCount} cells in {fields[bounds.field]}
+        </Button>
+      )}
 
       {vendorSuggestions.length > 0 && (
         <datalist id={VENDOR_DATALIST_ID}>
@@ -719,10 +703,10 @@ function Sheet({
 
       <div className="w-full min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-md)] border border-line bg-surface sm:scroll-pl-[260px]">
         <table className="w-full border-collapse text-sm" onKeyDown={onTableKeyDown} aria-label="Bulk product editor">
-          <thead className="sticky top-0 z-20 bg-surface-subtle text-left text-xs text-muted">
+          <thead className="sticky top-0 z-20 bg-surface text-left text-xs text-muted">
             <tr className="border-b border-line">
-              <th scope="col" className="min-w-[260px] max-w-[340px] border-r border-line bg-surface-subtle px-3 py-2 font-medium sm:sticky sm:left-0 sm:z-30">
-                {fields.title}
+              <th scope="col" className="min-w-[260px] max-w-[340px] bg-surface px-3 py-2 font-medium sm:sticky sm:left-0 sm:z-30">
+                Product
               </th>
               {extraColumns.map((field) => {
                 const isCurrency = CURRENCY_FIELDS.has(field);
@@ -731,16 +715,9 @@ function Sheet({
                   <th
                     key={field}
                     scope="col"
-                    className={`border-l border-line px-3 py-2 font-medium ${columnWidthClass(field)} ${isNumeric && !isCurrency ? "text-right" : ""}`}
+                    className={`px-3 py-2 font-medium ${columnWidthClass(field)} ${isNumeric && !isCurrency ? "text-right" : ""}`}
                   >
-                    {isCurrency && sharedCurrency ? (
-                      <div className="flex items-center justify-between gap-2">
-                        <span>{fields[field]}</span>
-                        <span className="text-[11px] font-normal uppercase tracking-wide text-dim">{sharedCurrency}</span>
-                      </div>
-                    ) : (
-                      fields[field]
-                    )}
+                    {field === "sku" ? "SKU" : fields[field]}
                   </th>
                 );
               })}
@@ -772,7 +749,7 @@ function Sheet({
           </tbody>
         </table>
       </div>
-      <p className="text-xs text-muted">
+      <p className="sr-only">
         Tab across, Enter down, Shift+click or drag cell corner to fill, paste spreadsheet columns.
       </p>
     </>

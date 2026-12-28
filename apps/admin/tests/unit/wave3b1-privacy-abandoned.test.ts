@@ -90,6 +90,10 @@ describe("privacy settings helpers", () => {
       }),
     );
     expect(out).toContain("Cookie banner");
+    expect(out).toContain("Page address");
+    expect(out).toContain("Background color picker");
+    expect(out).toContain('aria-label="Regions"');
+    expect(out).not.toContain("<details");
     expect(out).toContain("Data sharing opt-out page");
     expect(out).toContain("Show email marketing sign-up checkbox at checkout");
     expect(out).toContain('data-testid="cookie-banner-preview"');

@@ -34,13 +34,23 @@ test.describe("ADMINPARITY4 Item 12: Growth and Markets", () => {
     const dialog = page.getByRole("dialog", { name: "Create market" });
     await expect(dialog).toBeVisible();
 
+    await dialog.getByLabel("Search countries").fill("France");
+    await expect(dialog.getByText("France (FR)")).toBeVisible();
+    await expect(dialog.getByText("Germany (DE)")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await page.getByTestId("create-market-btn").click();
+    await expect(dialog.getByLabel("Search countries")).toHaveValue("");
     await dialog.getByLabel("Market name").fill(marketName);
     await dialog.getByLabel(/France \(FR\)/).check();
     await dialog.getByLabel(/Germany \(DE\)/).check();
-    await dialog.getByLabel("Checkout currency").selectOption("EUR");
+    await dialog.getByLabel("Checkout currency").click();
+    await page.getByRole("option", { name: "EUR — Euro", exact: true }).click();
     await dialog.getByLabel(/Exchange rate/).fill("0.92");
-    await dialog.getByLabel("Tax pricing strategy").selectOption("INCLUDES_TAXES_IN_PRICE");
-    await dialog.getByLabel("Price rounding").selectOption("ends_99");
+    await dialog.getByLabel("Tax pricing strategy").click();
+    await page.getByRole("option", { name: "Prices include tax", exact: true }).click();
+    await dialog.getByLabel("Rounding").click();
+    await page.getByRole("option", { name: "End in .99", exact: true }).click();
 
     // Checkout & delivery impact preview updates live before saving
     await expect(dialog.getByTestId("market-impact-preview")).toContainText("EUR");
@@ -56,33 +66,42 @@ test.describe("ADMINPARITY4 Item 12: Growth and Markets", () => {
     await page.reload();
     const table = page.getByTestId("markets-table");
     await expect(table).toContainText(marketName);
-    await expect(table).toContainText("France (FR)");
+    await expect(table.getByRole("cell", { name: "DE, FR", exact: true })).toBeVisible();
     await expect(table).toContainText("EUR");
-    await expect(table).toContainText("Tax-inclusive prices");
+    await expect(table).toContainText("Prices include tax");
     await shots(page, "item12-markets-list");
 
-    await page.getByLabel("Filter by currency").selectOption("EUR");
+    await page.getByLabel("Filter by currency").click();
+    await page.getByRole("option", { name: "EUR", exact: true }).click();
     await expect(table).toContainText(marketName);
     await page.getByLabel("Search markets").fill("Germany");
     await expect(table).toContainText(marketName);
     await page.getByLabel("Search markets").fill("");
-    await page.getByLabel("Filter by currency").selectOption("all");
+    await page.getByLabel("Filter by currency").click();
+    await page.getByRole("option", { name: "All currencies", exact: true }).click();
 
     // Edit market to Draft and add Spain (ES)
     await page.getByRole("button", { name: `Edit ${marketName}` }).click();
-    const editDialog = page.getByRole("dialog", { name: `Edit market: ${marketName}` });
-    await expect(editDialog).toBeVisible();
-    await editDialog.getByLabel(/Spain \(ES\)/).check();
-    await editDialog.getByLabel("Status").selectOption("DRAFT");
-    await editDialog.getByTestId("save-market-btn").click();
-    await expect(editDialog).toBeHidden();
-    await expect(table).toContainText("Spain (ES)");
+    await expect(page).toHaveURL(/view=edit/);
+    const edit = page.locator("#market-form");
+    await expect(edit.getByLabel("Market name")).toHaveValue(marketName);
+    await expect(edit.getByRole("checkbox", { name: "Spain (ES)" })).toBeVisible();
+    await edit.getByRole("checkbox", { name: "Spain (ES)" }).check();
+    await edit.getByLabel("Status", { exact: true }).click();
+    await page.getByRole("option", { name: "Draft (hidden from shoppers)" }).click();
+    await page.getByTestId("save-bar").getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByTestId("markets-banner")).toContainText(`Saved changes to ${marketName}`);
+    await page.goto("/markets");
+    await expect(edit).toBeHidden();
+    await expect(table.getByRole("cell", { name: "DE, ES, FR", exact: true })).toBeVisible();
     await expect(table).toContainText("Draft");
 
     // Filter by Draft
-    await page.getByLabel("Filter by status").selectOption("DRAFT");
+    await page.getByLabel("Filter by status").click();
+    await page.getByRole("option", { name: "Draft", exact: true }).click();
     await expect(table).toContainText(marketName);
-    await page.getByLabel("Filter by status").selectOption("all");
+    await page.getByLabel("Filter by status").click();
+    await page.getByRole("option", { name: "All statuses", exact: true }).click();
 
     // Delete the synthetic market cleanly
     await page.getByRole("button", { name: `Delete ${marketName}` }).click();
@@ -101,18 +120,19 @@ test.describe("ADMINPARITY4 Item 12: Growth and Markets", () => {
     await expect(page.getByRole("heading", { name: "Marketing", exact: true })).toBeVisible();
     await expect(main.getByTestId("marketing-kpis")).toHaveCount(1);
     await expect(main.getByTestId("marketing-kpis")).toBeVisible();
-    await expect(page.getByTestId("marketing-channels")).toBeVisible();
-    await expect(page.getByTestId("marketing-campaigns")).toBeVisible();
-    await expect(page.getByTestId("marketing-automations")).toBeVisible();
+    await expect(main.getByTestId("marketing-channels").filter({ visible: true })).toBeVisible();
+    await expect(main.getByTestId("marketing-campaigns").filter({ visible: true })).toBeVisible();
+    await expect(main.getByTestId("marketing-automations").filter({ visible: true })).toBeVisible();
     await expect(page.getByRole("link", { name: "Review checkouts" })).toHaveAttribute("href", "/abandoned-checkouts");
-    await expect(page.getByRole("link", { name: "Open segments" })).toHaveAttribute("href", "/segments");
+    await expect(page.getByRole("link", { name: "Open groups" })).toHaveAttribute("href", "/segments");
     await shots(page, "item12-marketing-overview");
 
     // Switch reporting preset to 7d
-    // Wait for the 7-day page to replace the old one: the link is current, and the shell's main holds one KPI grid.
-    await main.getByRole("link", { name: "Last 7 days" }).click();
+    // Wait for the 7-day page to replace the old one: the period button reflects the choice, and the shell's main holds one KPI grid.
+    await page.getByRole("button", { name: "Last 30 days" }).click();
+    await page.getByRole("menuitem", { name: "Last 7 days" }).click();
     await expect(page).toHaveURL(/preset=7d/);
-    await expect(main.getByRole("link", { name: "Last 7 days" })).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("button", { name: "Last 7 days", exact: true })).toBeVisible();
     await expect(main.getByTestId("marketing-kpis")).toHaveCount(1);
     await expect(main.getByTestId("marketing-kpis")).toBeVisible();
   });

@@ -68,7 +68,7 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         href: "/customers",
         icon: "people",
         roles: ALL_ROLES,
-        children: [{ id: "segments", label: "Segments", href: "/segments" }],
+        children: [{ id: "segments", label: "Groups", href: "/segments" }],
       },
       { id: "marketing", label: "Marketing", href: "/marketing", icon: "mail", roles: ALL_ROLES },
       {
@@ -90,9 +90,9 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
           { id: "content-posts", label: "Blog posts", href: "/content/blog-posts" },
           { id: "content-landings", label: "Landing pages", href: "/content/landing-pages" },
           { id: "content-menus", label: "Menus", href: "/content/menus" },
-          { id: "content-metaobjects", label: "Metaobjects", href: "/content/metaobjects" },
+          { id: "content-metaobjects", label: "Content types", href: "/content/metaobjects" },
           { id: "content-files", label: "Files", href: "/content/files" },
-          { id: "content-redirects", label: "URL redirects", href: "/content/redirects" },
+          { id: "content-redirects", label: "Redirects", href: "/content/redirects" },
         ],
       },
       { id: "markets", label: "Markets", href: "/markets", icon: "building", roles: ALL_ROLES },
@@ -104,7 +104,11 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
         roles: ALL_ROLES,
         scope: "finance",
         // Staff reach transactions and disputes from Payouts, the summary and individual orders.
-        children: [{ id: "payouts", label: "Payouts", href: "/finance/payouts" }],
+        children: [
+          { id: "payouts", label: "Payouts", href: "/finance/payouts" },
+          { id: "transactions", label: "Transactions", href: "/finance/transactions" },
+          { id: "disputes", label: "Chargebacks", href: "/finance/disputes" },
+        ],
       },
       {
         id: "analytics",
@@ -162,7 +166,8 @@ type CommandEntry = NonNullable<ShellProps["commands"]>[number];
 
 export function commandsForRole(role: Role): CommandEntry[] {
   const commands: CommandEntry[] = [
-    { id: "cmd-new-product", label: "Create product", href: "/products/new", group: "Create" },
+    { id: "cmd-new-order", label: "Create order", href: "/drafts/new", group: "Create" },
+    { id: "cmd-new-product", label: "Add product", href: "/products/new", group: "Create" },
     { id: "cmd-new-discount", label: "Create discount", href: "/discounts/new", group: "Create" },
     { id: "cmd-analytics", label: "Analytics overview", href: "/analytics", group: "Analytics" },
     { id: "cmd-reports", label: "Browse reports", href: "/reports", group: "Analytics" },
@@ -184,7 +189,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   drafts: "Drafts",
   "abandoned-checkouts": "Abandoned checkouts",
   collections: "Collections",
-  segments: "Segments",
+  segments: "Groups",
   marketing: "Marketing",
   markets: "Markets",
   finance: "Finance",
@@ -296,7 +301,7 @@ export function breadcrumbsForPath(pathname: string): ShellBreadcrumb[] {
     const label = isAppId
       ? "App details"
       : isContentMetaobjects
-        ? "Metaobjects"
+        ? "Content types"
         : (SEGMENT_LABELS[seg] ?? (ID_SEGMENT.test(seg) ? "Details" : decodeURIComponent(seg)));
     crumbs.push(isLast ? { label } : { label, href: current });
   });

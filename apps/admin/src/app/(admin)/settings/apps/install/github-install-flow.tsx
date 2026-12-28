@@ -1,6 +1,8 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import Link from "next/link";
+import { EditorPanel } from "../../../../../components/editor-panel.tsx";
 import { useState, type FormEvent } from "react";
 import { Card, StatusBadge } from "../../../../../components/ui.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../../components/page.tsx";
@@ -112,7 +114,7 @@ export function GithubInstallFlow() {
   const metafields = commerce?.metafields ?? [];
 
   return (
-    <div className="space-y-4">
+    <EditorPanel title="Install from GitHub" back="/settings/apps" dirty={!!sourceInput} busy={inspecting || installing}>
       <NoticeBanner notice={notice} />
       <Card
         title="Repository or manifest URL"
@@ -251,20 +253,18 @@ export function GithubInstallFlow() {
               <div className="space-y-3 border-t border-line pt-3">
                 {functions.length > 0 && (
                   <label className="flex items-center gap-2 text-xs text-fg">
-                    <input
-                      type="checkbox"
+                    <SharedCheckbox
                       checked={enableFunctions}
-                      onChange={(e) => setEnableFunctions(e.target.checked)}
+                      onCheckedChange={selectedValue => setEnableFunctions(selectedValue === true)}
                     />
                     Enable Wasm functions immediately (otherwise installed disabled for safe review)
                   </label>
                 )}
                 {pixels.length > 0 && (
                   <label className="flex items-center gap-2 text-xs text-fg">
-                    <input
-                      type="checkbox"
+                    <SharedCheckbox
                       checked={connectPixels}
-                      onChange={(e) => setConnectPixels(e.target.checked)}
+                      onCheckedChange={selectedValue => setConnectPixels(selectedValue === true)}
                     />
                     Connect custom pixels immediately (otherwise installed disconnected)
                   </label>
@@ -284,6 +284,6 @@ export function GithubInstallFlow() {
           </div>
         </Card>
       )}
-    </div>
+    </EditorPanel>
   );
 }

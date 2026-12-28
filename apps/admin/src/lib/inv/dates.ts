@@ -1,4 +1,4 @@
-// Dates for merchants: relative to now and in the shop's time zone ("Today at 2:24 pm", "Yesterday", "Dec 3"), never a UTC timestamp.
+// Dates for merchants: relative to now and in the shop's time zone ("Today at 2:24 pm", "Yesterday", "3 Dec"), never a UTC timestamp.
 
 const FALLBACK_ZONE = "UTC";
 
@@ -34,7 +34,7 @@ function clock(date: Date, timeZone: string): string {
 }
 
 /**
- * "Today at 2:24 pm", "Yesterday" (with the time when `withTime`), "Dec 3", and "Dec 3, 2025" for another year.
+ * "Today at 2:24 pm", "Yesterday" (with the time when `withTime`), "3 Dec", and "3 Dec 2025" for another year.
  * `now` and `timeZone` are arguments so the result is the same on the server and in tests.
  */
 export function relativeDate(
@@ -52,7 +52,7 @@ export function relativeDate(
   if (ago === 0) return `Today at ${time}`;
   if (ago === 1) return options.withTime ? `Yesterday at ${time}` : "Yesterday";
   const sameYear = dayParts(date, zone).y === dayParts(now, zone).y;
-  const day = new Intl.DateTimeFormat("en-US", {
+  const day = new Intl.DateTimeFormat("en-GB", {
     timeZone: zone,
     month: "short",
     day: "numeric",

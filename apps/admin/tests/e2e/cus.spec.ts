@@ -1,3 +1,4 @@
+import { customerTool } from "./helpers.ts";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -12,7 +13,7 @@ const fx = (): Fixture => JSON.parse(readFileSync(FIXTURE_FILE, "utf8")) as Fixt
 async function signIn(page: Page, key: string) {
   await page.context().clearCookies();
   await page.goto("/sign-in");
-  await page.getByLabel("Staff key").fill(key);
+  await page.getByLabel("Staff sign-in key").fill(key);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
 }
@@ -78,40 +79,51 @@ test.describe("customers: depth", () => {
     await expectNoInternals(page);
     await shoot(page, "03-customer-detail");
 
-    // Edit: Discard and Save appear only after a change.
+    // Edit: Discard stays available. Save requires a change.
     await page.goto(`/customers/${created}/edit`);
     await settle(page);
-    await expect(page.getByRole("button", { name: "Discard" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Discard" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
     await page.getByLabel("Last name").first().fill("Byron");
     await expect(page.getByRole("button", { name: "Discard" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
     await shoot(page, "04-customer-edit");
     await page.getByRole("button", { name: "Save" }).click();
     await expect(page).toHaveURL(new RegExp(`/customers/${created}$`), { timeout: 20_000 });
     await expect(page.getByRole("heading", { name: "Ada Byron" })).toBeVisible();
 
     // Timeline comment.
-    await page.getByPlaceholder("Leave a comment…").fill("Called about the wholesale price list.");
+    await page.getByLabel("Leave a comment").fill("Called about the wholesale price list.");
     await page.getByRole("button", { name: "Post" }).click();
     await expect(page.getByText("Called about the wholesale price list.")).toBeVisible();
 
     // Address book: add an address in the dialog.
-    await page.getByRole("button", { name: "Add address" }).click();
+    const actionsMenu = page.getByRole("button", { name: "Address actions" });
+    if (await actionsMenu.isVisible()) {
+      await actionsMenu.click();
+      await page.getByRole("menuitem", { name: "Add address" }).click();
+    } else {
+      await page.getByRole("button", { name: "Add address" }).click();
+    }
     const dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Country/region").selectOption({ label: "Canada" });
+    await dialog.getByLabel("Country").selectOption({ label: "Canada" });
     await dialog.getByLabel("Address", { exact: true }).fill("1 Sparks Street");
     await dialog.getByLabel("City").fill("Ottawa");
     await dialog.getByLabel("Province or state").selectOption({ index: 1 });
     await dialog.getByLabel("Postal code").fill("K1P 5A6");
     await shoot(page, "05a-address-dialog");
-    await dialog.getByRole("button", { name: "Save" }).click();
+    await dialog.getByRole("button", { name: "Add address" }).click();
     await expect(page.getByText("1 Sparks Street")).toBeVisible();
 
     // Account invite: engine has no mail provider here, so the invite is recorded and the card says so.
+    await customerTool(page, "Account");
     await page.getByRole("button", { name: "Send account invite" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: /Send/ }).last().click();
+    await page.getByRole("dialog").getByRole("button", { name: "Send invite" }).last().click();
     await expect(page.getByText(/Invited|Invite sent|Invite recorded/i).first()).toBeVisible({ timeout: 15_000 });
 
     // Store credit: add 25.00, then the balance shows it.
+    await expect(page.getByRole("heading", { name: /Account/i }).first()).toBeVisible();
+    await customerTool(page, "Store credit");
     await page.getByRole("button", { name: "Add credit" }).click();
     await page.getByRole("dialog").getByLabel(/Amount/).fill("25");
     await page.getByRole("dialog").getByRole("button", { name: "Continue" }).click();
@@ -120,7 +132,7 @@ test.describe("customers: depth", () => {
     await expect(page.getByText("$25.00").first()).toBeVisible({ timeout: 15_000 });
 
     // Cards from the engine record are all on the page.
-    for (const name of [/Addresses/i, /Timeline/i, /Store credit/i, /Account/i]) await expect(page.getByRole("heading", { name }).first()).toBeVisible();
+    for (const name of [/^Address$/, /Notes and history/i, /Store credit/i]) await expect(page.getByRole("heading", { name }).first()).toBeVisible();
     await shoot(page, "05-customer-detail-after");
     await expectNoInternals(page);
 
@@ -133,9 +145,8 @@ test.describe("customers: depth", () => {
     // Preview and complete a merge: the customer made above into a seeded one.
     await page.goto(`/customers/merge?one=${created}`);
     await settle(page);
-    const second = page.locator("select").nth(1);
-    const other = await second.locator("option", { hasText: "leo.subscriber" }).getAttribute("value");
-    await second.selectOption(other!);
+    await page.getByRole("combobox", { name: "Second customer" }).click();
+    await page.getByRole("option", { name: /leo\.subscriber/ }).click();
     await expect(page.getByText("What will happen")).toBeVisible({ timeout: 15_000 });
     await expectNoInternals(page);
     await shoot(page, "07-customer-merge-preview");

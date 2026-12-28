@@ -1,17 +1,15 @@
 "use client";
 
+import { EmptyState } from "@archwayai/ui/ui";
+import { calendarLabel } from "@/lib/calendar-label.ts";
+import { callAdminApi } from "@/components/governed-notice.tsx";
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
-  Crop,
   Crosshair,
-  FlipHorizontal2,
-  FlipVertical2,
   Lock,
-  RotateCcw,
-  RotateCw,
-  Scaling,
+  TriangleAlert,
   Unlock,
   X,
 } from "lucide-react";
@@ -21,18 +19,24 @@ import {
   computeCropRect,
   computeResizedDimensions,
   fileNameFromUrl,
+  copyFileText,
   filePreviewSrc,
   formatFileSize,
+  fileType,
   type AdminFileItem,
   type AspectPresetKey,
 } from "../../../../lib/files-editor.ts";
 
 export function ImageEditorModal({
   file,
+  unavailable,
+  setUnavailable,
   onClose,
   onSaved,
 }: {
   file: AdminFileItem;
+  unavailable: boolean;
+  setUnavailable: (failed: boolean) => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -57,18 +61,18 @@ export function ImageEditorModal({
   const [resizeH, setResizeH] = useState(file.height ?? 0);
   const [lockAspect, setLockAspect] = useState(true);
   const [altDraft, setAltDraft] = useState(file.alt ?? "");
+  const [copyFailed, setCopyFailed] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedFocal, setCopiedFocal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    const el = dialog.current;
+    el?.showModal();
+    return () => el?.close();
+  }, [unavailable]);
 
   const rotatedDims =
     rotation % 180 === 0
@@ -81,11 +85,16 @@ export function ImageEditorModal({
       : null;
 
   const hasTransforms =
+    focal.x !== 50 || focal.y !== 50 ||
     preset !== "free" ||
     rotation !== 0 ||
     flipH ||
     flipV ||
     (naturalSize.w > 0 && (resizeW !== naturalSize.w || resizeH !== naturalSize.h));
+
+  function close() {
+    if (!saving && (!(hasTransforms || altDraft !== (file.alt ?? "")) || window.confirm("Discard changes to this copy?"))) onClose();
+  }
 
   function resetTransforms() {
     setPreset("free");
@@ -139,11 +148,11 @@ export function ImageEditorModal({
       const outFile = new File([blob], `${base}-edited.${ext}`, { type: mime });
       const form = new FormData();
       form.append("file", outFile);
-      if (altDraft.trim()) form.append("alt", altDraft.trim());
+      if (altDraft) form.append("alt", altDraft);
 
-      const res = await fetch("/api/admin/media/upload", { method: "POST", body: form });
-      const json = (await res.json().catch(() => null)) as { error?: string } | null;
-      if (!res.ok) throw new Error(json?.error ?? `Upload failed (HTTP ${res.status})`);
+      const res = await callAdminApi("/media/upload", { method: "POST", body: form });
+      if (res.pending) throw new Error("Awaiting approval.");
+      if (!res.ok) throw new Error(res.error ?? "Upload failed.");
       onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save edited copy.");
@@ -152,42 +161,45 @@ export function ImageEditorModal({
     }
   }
 
+  if (unavailable) return (
+    <EmptyState className="py-24 [&_p]:text-sm!" role="alert" title="Content file could not load" icon={<TriangleAlert aria-hidden />}
+      description={`Try opening ${name || "the file"} again.`} primaryLabel="Try again" onPrimary={() => setUnavailable(false)}
+      secondaryLabel="Back to files" onSecondary={close} />
+  );
+
   return (
-    <div
-      role="dialog"
+    <dialog ref={dialog} onCancel={event => { event.preventDefault(); close(); }}
       aria-modal="true"
       aria-label={`File preview and editor: ${name}`}
-      className="fixed inset-0 z-50 flex flex-col bg-zinc-950 text-zinc-100"
+      className="m-auto h-[90dvh] lg:h-[min(700px,80dvh)] w-[94vw] max-w-[1080px] rounded-lg open:flex flex-col backdrop:bg-fg/30 bg-surface text-fg"
     >
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
         <div className="min-w-0">
-          <h2 className="truncate font-mono text-sm font-semibold text-white">{name}</h2>
-          <p className="text-xs text-zinc-400">
-            {[
-              file.mimeType ?? file.kind,
-              naturalSize.w > 0 ? `${naturalSize.w} x ${naturalSize.h}px` : null,
-              formatFileSize(file.sizeBytes),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
+          <h2 className="truncate text-sm font-medium text-fg">{name}</h2>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="rounded border border-line px-3 py-1.5 text-[13px] font-medium" onClick={async () => {
+            const ok = await copyFileText(file.url, navigator.clipboard);
+            setCopiedUrl(ok);
+            setCopyFailed(!ok);
+            if (ok) setTimeout(() => setCopiedUrl(false), 1800);
+          }}>{copiedUrl ? "Copied" : "Copy URL"}</button>
           {isImage && hasTransforms && (
             <button
               type="button"
               onClick={resetTransforms}
-              className="rounded-[var(--radius-sm)] border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              className="rounded-[var(--radius-sm)] border border-line px-3 py-1.5 text-[13px] font-medium text-fg hover:bg-surface-strong"
             >
               Reset
             </button>
           )}
+          <button type="button" className="rounded-[var(--radius-sm)] border border-line px-3 py-1.5 text-[13px] font-medium" disabled={saving} onClick={close}>Discard</button>
           {isImage && (
             <button
               type="button"
               disabled={saving || naturalSize.w === 0}
               onClick={() => void saveEditedCopy()}
-              className="rounded-[var(--radius-sm)] bg-white px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 disabled:opacity-50"
+              className="rounded-[var(--radius-sm)] bg-fg px-3 py-1.5 text-[13px] font-medium text-bg hover:bg-fg/90 disabled:opacity-50"
             >
               {saving ? "Saving..." : "Save as new file"}
             </button>
@@ -195,22 +207,26 @@ export function ImageEditorModal({
           <button
             type="button"
             aria-label="Close editor"
-            onClick={onClose}
-            className="inline-flex size-8 items-center justify-center rounded-[var(--radius-sm)] text-zinc-400 hover:bg-zinc-800 hover:text-white"
+            onClick={close}
+            className="inline-flex size-8 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-surface-strong hover:text-fg"
           >
             <X className="size-4" aria-hidden />
           </button>
         </div>
       </header>
+      {copyFailed && <label className="px-4 py-2 text-sm" role="alert">Could not copy. Select the file URL to copy it manually.
+        <input readOnly aria-label="File URL" value={file.url} onFocus={e => e.target.select()} className="block w-full border border-line bg-surface p-1" />
+      </label>}
 
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <div className="relative flex items-center justify-center overflow-auto bg-zinc-950 p-6">
+      <div className="grid min-h-0 flex-1 overflow-auto lg:overflow-hidden lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="relative flex items-center justify-center overflow-auto bg-surface-subtle p-6">
           {isImage ? (
             <div className="relative inline-block max-h-full max-w-full">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 ref={imgRef}
                 src={previewSrc}
+                onError={() => { setUnavailable(true); setNaturalSize({ w: 0, h: 0 }); }}
                 alt={file.alt ?? name}
                 crossOrigin="anonymous"
                 onLoad={(e) => {
@@ -233,7 +249,7 @@ export function ImageEditorModal({
                   objectFit: preset !== "free" ? "cover" : "contain",
                   objectPosition: `${focal.x}% ${focal.y}%`,
                 }}
-                className={`max-h-[72vh] max-w-full rounded border border-zinc-800 transition-transform ${
+                className={`max-h-[72vh] max-w-full rounded border border-line transition-transform ${
                   tab === "focal" ? "cursor-crosshair" : ""
                 }`}
               />
@@ -241,22 +257,22 @@ export function ImageEditorModal({
                 <span
                   aria-hidden
                   style={{ left: `${focal.x}%`, top: `${focal.y}%` }}
-                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-zinc-950/60 p-1.5 shadow"
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-line-strong bg-surface/60 p-1.5 shadow"
                 >
-                  <Crosshair className="size-3.5 text-white" />
+                  <Crosshair className="size-3.5 text-fg" />
                 </span>
               )}
               <canvas ref={canvasRef} className="hidden" />
             </div>
           ) : (
-            <div className="max-w-md space-y-2 rounded-lg border border-zinc-800 bg-zinc-900 p-6 text-center">
-              <p className="font-mono text-sm text-white">{name}</p>
-              <p className="text-xs text-zinc-400">Preview and transform controls are available for image files.</p>
+            <div className="max-w-md space-y-2 rounded-lg border border-line bg-surface p-6 text-center">
+              <p className="font-mono text-sm text-fg">{name}</p>
+              <p className="text-[13px] text-muted">Preview and transform controls are available for image files.</p>
               <a
                 href={file.url}
                 target="_blank"
                 rel="noreferrer"
-                className="mt-2 inline-block text-xs font-medium text-white underline underline-offset-4"
+                className="mt-2 inline-block text-[13px] font-medium text-fg underline underline-offset-4"
               >
                 Open file in new tab
               </a>
@@ -264,61 +280,80 @@ export function ImageEditorModal({
           )}
         </div>
 
-        <aside className="flex flex-col gap-4 overflow-y-auto border-t border-zinc-800 bg-zinc-900 p-4 lg:border-l lg:border-t-0">
+        <aside className="flex min-w-0 flex-col gap-4 lg:overflow-y-auto border-t border-line bg-surface p-4 lg:border-l lg:border-t-0">
+            <div>
+              <label htmlFor="file-editor-alt" className="mb-1 block text-[13px] font-medium">
+                Alt text
+              </label>
+              <input
+                id="file-editor-alt"
+                type="text"
+                value={altDraft}
+                onChange={(e) => setAltDraft(e.target.value)}
+                placeholder="Describe this image for screen readers"
+                className="w-full rounded border border-line bg-surface px-2.5 py-1.5 text-fg"
+              />
+            </div>
           {error && (
-            <div role="alert" className="rounded border border-red-500/40 bg-red-950/50 p-2.5 text-xs text-red-200">
+            <div role="alert" className="text-sm text-danger">
               {error}
             </div>
           )}
 
           {isImage && (
             <div className="space-y-3">
-              <div role="tablist" aria-label="Image editor tools" className="grid grid-cols-3 gap-1 rounded bg-zinc-950 p-1">
+              <div role="tablist" aria-label="Image editor tools" className="flex flex-wrap justify-start gap-1 rounded bg-surface">
                 {([
-                  ["crop", "Crop", Crop],
-                  ["resize", "Resize", Scaling],
-                  ["focal", "Focal", Crosshair],
-                ] as const).map(([key, label, Icon]) => (
+                  ["crop", "Crop"],
+                  ["resize", "Resize"],
+                  ["focal", "Focal point"],
+                ] as const).map(([key, label]) => (
                   <button
                     key={key}
                     type="button"
                     role="tab"
                     aria-selected={tab === key}
                     onClick={() => setTab(key)}
-                    className={`flex items-center justify-center gap-1 rounded px-2 py-1.5 text-xs font-medium ${
-                      tab === key ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-white"
+                    className={`flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[13px] ${
+                      tab === key ? "bg-surface-strong font-medium text-fg" : "text-muted hover:text-fg"
                     }`}
                   >
-                    <Icon className="size-3.5" aria-hidden />
                     {label}
                   </button>
                 ))}
               </div>
 
               {tab === "crop" && (
-                <div className="space-y-3 text-xs">
+                <div className="space-y-3 text-[13px]">
                   <div>
-                    <p className="mb-1.5 font-medium text-zinc-300">Aspect ratio</p>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {ASPECT_PRESETS.map((p) => (
+                    <p className="mb-1.5 font-medium text-fg">Aspect ratio</p>
+                    <div className="flex flex-wrap gap-1">
+                      {(["free", "1:1", "4:5", "16:9"] as const).map((key) => (
                         <button
-                          key={p.key}
+                          key={key}
                           type="button"
-                          onClick={() => setPreset(p.key)}
-                          className={`rounded border px-2 py-1.5 text-left ${
-                            preset === p.key
-                              ? "border-white bg-zinc-800 text-white"
-                              : "border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                          onClick={() => setPreset(key)}
+                          className={`rounded border px-2 py-1.5 text-left font-medium ${
+                            preset === key
+                              ? "border-line-strong bg-surface-strong text-fg"
+                              : "border-line text-fg hover:bg-surface-strong"
                           }`}
                         >
-                          {p.label}
+                          {key === "free" ? "Original" : key === "1:1" ? "Square" : key}
                         </button>
                       ))}
+                      <label className="inline-flex items-center">
+                        <select aria-label="More aspect ratios" className="bg-surface text-[13px]" value={preset === "4:3" || preset === "3:2" ? preset : ""}
+                          onChange={e => setPreset(e.target.value as AspectPresetKey)}>
+                          <option value="" disabled>More</option>
+                          {ASPECT_PRESETS.filter(p => p.key === "4:3" || p.key === "3:2").map(p => <option key={p.key} value={p.key}>{p.label}</option>)}
+                        </select>
+                      </label>
                     </div>
                   </div>
                   {preset !== "free" && preset !== "1:1" && (
                     <div>
-                      <p className="mb-1.5 font-medium text-zinc-300">Orientation</p>
+                      <p className="mb-1.5 font-medium text-fg">Orientation</p>
                       <div className="grid grid-cols-2 gap-1.5">
                         {(["landscape", "portrait"] as const).map((o) => (
                           <button
@@ -327,8 +362,8 @@ export function ImageEditorModal({
                             onClick={() => setOrientation(o)}
                             className={`rounded border px-2 py-1.5 capitalize ${
                               orientation === o
-                                ? "border-white bg-zinc-800 text-white"
-                                : "border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                                ? "border-line-strong bg-surface-strong text-fg"
+                                : "border-line text-fg hover:bg-surface-strong"
                             }`}
                           >
                             {o}
@@ -338,54 +373,50 @@ export function ImageEditorModal({
                     </div>
                   )}
                   <div>
-                    <p className="mb-1.5 font-medium text-zinc-300">Transform</p>
-                    <div className="grid grid-cols-4 gap-1.5">
+                    <p className="mb-1.5 font-medium text-fg">Turn and flip</p>
+                    <div className="flex flex-wrap gap-1">
                       <button
                         type="button"
                         aria-label="Rotate left 90 degrees"
                         onClick={() => setRotation((r) => (r + 270) % 360)}
-                        className="flex flex-col items-center gap-1 rounded border border-zinc-700 p-2 text-zinc-200 hover:bg-zinc-800"
+                        className="whitespace-nowrap rounded border border-line p-2 font-medium text-fg hover:bg-surface-strong"
                       >
-                        <RotateCcw className="size-3.5" aria-hidden />
-                        <span>-90°</span>
+                        <span>Left</span>
                       </button>
                       <button
                         type="button"
                         aria-label="Rotate right 90 degrees"
                         onClick={() => setRotation((r) => (r + 90) % 360)}
-                        className="flex flex-col items-center gap-1 rounded border border-zinc-700 p-2 text-zinc-200 hover:bg-zinc-800"
+                        className="whitespace-nowrap rounded border border-line p-2 font-medium text-fg hover:bg-surface-strong"
                       >
-                        <RotateCw className="size-3.5" aria-hidden />
-                        <span>+90°</span>
+                        <span>Right</span>
                       </button>
                       <button
                         type="button"
                         aria-label="Flip horizontal"
                         aria-pressed={flipH}
                         onClick={() => setFlipH((v) => !v)}
-                        className={`flex flex-col items-center gap-1 rounded border p-2 ${
-                          flipH ? "border-white bg-zinc-800 text-white" : "border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        className={`whitespace-nowrap rounded border p-2 font-medium ${
+                          flipH ? "border-line-strong bg-surface-strong text-fg" : "border-line text-fg hover:bg-surface-strong"
                         }`}
                       >
-                        <FlipHorizontal2 className="size-3.5" aria-hidden />
-                        <span>Flip H</span>
+                        <span>Flip across</span>
                       </button>
                       <button
                         type="button"
                         aria-label="Flip vertical"
                         aria-pressed={flipV}
                         onClick={() => setFlipV((v) => !v)}
-                        className={`flex flex-col items-center gap-1 rounded border p-2 ${
-                          flipV ? "border-white bg-zinc-800 text-white" : "border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        className={`whitespace-nowrap rounded border p-2 font-medium ${
+                          flipV ? "border-line-strong bg-surface-strong text-fg" : "border-line text-fg hover:bg-surface-strong"
                         }`}
                       >
-                        <FlipVertical2 className="size-3.5" aria-hidden />
-                        <span>Flip V</span>
+                        <span>Flip down</span>
                       </button>
                     </div>
                   </div>
                   {cropRect && (
-                    <p className="text-zinc-400">
+                    <p className="text-muted">
                       Output dimensions: {cropRect.sw} x {cropRect.sh}px
                     </p>
                   )}
@@ -393,9 +424,9 @@ export function ImageEditorModal({
               )}
 
               {tab === "resize" && (
-                <div className="space-y-3 text-xs">
+                <div className="space-y-3 text-[13px]">
                   <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-1 text-zinc-300">
+                    <label className="space-y-1 text-fg">
                       Width (px)
                       <input
                         type="number"
@@ -413,10 +444,10 @@ export function ImageEditorModal({
                           setResizeW(next.width);
                           setResizeH(next.height);
                         }}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-white tabular-nums"
+                        className="w-full rounded border border-line bg-surface px-2 py-1.5 text-fg tabular-nums"
                       />
                     </label>
-                    <label className="space-y-1 text-zinc-300">
+                    <label className="space-y-1 text-fg">
                       Height (px)
                       <input
                         type="number"
@@ -434,14 +465,14 @@ export function ImageEditorModal({
                           setResizeW(next.width);
                           setResizeH(next.height);
                         }}
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-white tabular-nums"
+                        className="w-full rounded border border-line bg-surface px-2 py-1.5 text-fg tabular-nums"
                       />
                     </label>
                   </div>
                   <button
                     type="button"
                     onClick={() => setLockAspect((v) => !v)}
-                    className="inline-flex items-center gap-1.5 rounded border border-zinc-700 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-800"
+                    className="inline-flex items-center gap-1.5 rounded border border-line px-2.5 py-1.5 text-fg hover:bg-surface-strong"
                   >
                     {lockAspect ? <Lock className="size-3.5" aria-hidden /> : <Unlock className="size-3.5" aria-hidden />}
                     {lockAspect ? "Aspect ratio locked" : "Aspect ratio unlocked"}
@@ -450,20 +481,24 @@ export function ImageEditorModal({
               )}
 
               {tab === "focal" && (
-                <div className="space-y-2 text-xs">
-                  <p className="text-zinc-300">
+                <div className="space-y-2 text-[13px]">
+                  <p className="text-fg">
                     Click anywhere on the image to position the focal point for cropped frames.
                   </p>
-                  <div className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-2.5 py-2 font-mono text-zinc-200">
+                  <div className="flex items-center justify-between rounded border border-line bg-surface px-2.5 py-2 font-mono text-fg">
                     <span>object-position: {focal.x}% {focal.y}%</span>
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(`object-position: ${focal.x}% ${focal.y}%;`).catch(() => {});
+                      onClick={async () => {
+                        if (!await copyFileText(`object-position: ${focal.x}% ${focal.y}%;`, navigator.clipboard)) {
+                          setCopiedFocal(false);
+                          setError("Could not copy. Select the object-position text to copy it manually.");
+                          return;
+                        }
                         setCopiedFocal(true);
                         setTimeout(() => setCopiedFocal(false), 1800);
                       }}
-                      className="text-zinc-400 hover:text-white"
+                      className="text-muted hover:text-fg"
                       aria-label="Copy focal point CSS"
                     >
                       {copiedFocal ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
@@ -474,48 +509,18 @@ export function ImageEditorModal({
             </div>
           )}
 
-          <div className="space-y-3 border-t border-zinc-800 pt-3 text-xs">
-            <h3 className="font-semibold text-zinc-200">File details</h3>
-            <div>
-              <label htmlFor="file-editor-alt" className="mb-1 block text-zinc-400">
-                Alt text (used when saving a new copy)
-              </label>
-              <input
-                id="file-editor-alt"
-                type="text"
-                value={altDraft}
-                onChange={(e) => setAltDraft(e.target.value)}
-                placeholder="Describe this image for screen readers"
-                className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-white"
-              />
-            </div>
-            <div>
-              <p className="mb-1 text-zinc-400">File URL</p>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  readOnly
-                  value={file.url}
-                  aria-label="File URL"
-                  className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-300"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(file.url).catch(() => {});
-                    setCopiedUrl(true);
-                    setTimeout(() => setCopiedUrl(false), 1800);
-                  }}
-                  className="inline-flex items-center gap-1 rounded border border-zinc-700 px-2 py-1 text-zinc-200 hover:bg-zinc-800"
-                >
-                  {copiedUrl ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                  {copiedUrl ? "Copied" : "Copy"}
-                </button>
-              </div>
-            </div>
+          <div className="rounded-[var(--radius-md)] border border-line p-3 text-[13px]">
+            <h3 className="sr-only">File details</h3>
+            <dl className="grid grid-cols-[auto_1fr] gap-2 [&_dd]:text-right [&_dt]:text-muted">
+              <dt>Type</dt><dd>{fileType(file) === "—" ? "Not known" : fileType(file)}</dd>
+              <dt>Size</dt><dd>{file.sizeBytes == null ? "Not known" : formatFileSize(file.sizeBytes)}</dd>
+              <dt>Pixels</dt><dd>{naturalSize.w && naturalSize.h ? `${naturalSize.w} × ${naturalSize.h}` : "Not known"}</dd>
+              <dt>Added</dt><dd>{calendarLabel(file.createdAt)}</dd>
+            </dl>
+
           </div>
         </aside>
       </div>
-    </div>
+    </dialog>
   );
 }

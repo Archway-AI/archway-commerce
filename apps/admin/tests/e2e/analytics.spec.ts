@@ -17,7 +17,7 @@ function loadFixture(): Fixture {
 async function signIn(page: Page, key: string) {
   await page.context().clearCookies();
   await page.goto("/sign-in");
-  await page.getByLabel("Staff key").fill(key);
+  await page.getByLabel("Staff sign-in key").fill(key);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/$/);
 }
@@ -48,7 +48,7 @@ test.describe("Analytics overview, Reports library, and CSV export", () => {
     await expect(page.getByRole("heading", { name: "Analytics" })).toBeVisible();
     const cents = (text: string) => Math.round(Number(text.replace(/[^0-9.-]/g, "")) * 100);
     // The amount is the first money value in a row; a row also holds its label and a change badge.
-    const total = cents((await main.getByTestId("metric-total-sales").innerText()).trim());
+    const total = cents((await main.getByLabel("Store totals").locator("div").filter({ has: page.getByText("Total sales", { exact: true }) }).locator("dd").first().innerText()).trim());
     const orders = Number((await main.getByTestId("metric-orders").innerText()).replace(/[^0-9]/g, ""));
     expect(orders).toBeGreaterThanOrEqual(1);
     expect(total).toBeGreaterThan(0);
@@ -73,16 +73,16 @@ test.describe("Analytics overview, Reports library, and CSV export", () => {
     expect(Math.abs(cents((await main.getByTestId("metric-aov").innerText()).trim()) - total / orders)).toBeLessThanOrEqual(1);
     await expect(main.getByText("Top products by units sold")).toBeVisible();
     await expect(main.getByText("Heavyweight Cotton Tee")).toBeVisible();
-    await expect(main.getByText("Sales by channel")).toBeVisible();
+    await expect(main.getByRole("heading", { name: "Sales by channel", exact: true })).toBeVisible();
     await expect(main.getByText("Online Store")).toBeVisible();
-    await expect(main.getByText("Returning customer rate")).toBeVisible();
-    await expect(main.getByText("Sessions over time")).toBeVisible();
+    await expect(main.getByLabel("Store totals").getByText("Returning customer rate", { exact: true })).toBeVisible();
+    await expect(main.getByRole("heading", { name: "Sessions over time", exact: true })).toBeVisible();
 
     await capturePair(page, "analytics-overview", "/analytics?preset=30d");
 
     // 2. Reports library: verify all 5 featured reports are listed and filterable.
     await page.goto("/reports");
-    await expect(page.getByRole("heading", { name: "Reports" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Reports", level: 1, exact: true })).toBeVisible();
     for (const title of [
       "Sales by product",
       "Sales over time",
@@ -96,8 +96,8 @@ test.describe("Analytics overview, Reports library, and CSV export", () => {
 
     // 3. Open each featured report screen and verify Export CSV returns real RFC 4180 CSV with matching numbers.
     await page.goto("/reports/sales-by-product?preset=30d");
-    await expect(page.getByRole("heading", { name: "Sales by product" })).toBeVisible();
-    await expect(main.getByText("Heavyweight Cotton Tee")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Sales by product", level: 1, exact: true })).toBeVisible();
+    await expect(main.getByRole("cell", { name: "Heavyweight Cotton Tee", exact: true })).toBeVisible();
     await capturePair(page, "report-sales-by-product", "/reports/sales-by-product?preset=30d");
 
     for (const slug of ["sales-by-product", "sales-over-time", "sales-by-discount", "orders-over-time", "inventory-value"]) {
@@ -109,7 +109,7 @@ test.describe("Analytics overview, Reports library, and CSV export", () => {
     }
 
     await page.goto("/reports/inventory-value");
-    await expect(page.getByRole("heading", { name: "Inventory value" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Inventory value", level: 1, exact: true })).toBeVisible();
     await expect(main.getByText("Heavyweight Cotton Tee").first()).toBeVisible();
   });
 });

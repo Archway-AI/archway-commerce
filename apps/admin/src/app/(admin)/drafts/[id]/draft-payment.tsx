@@ -1,7 +1,9 @@
 "use client";
 
+import { TriangleAlert } from "lucide-react";
+
 // Both actions create the order first. Mark as paid records a manual payment in a second call.
-// Send payment link gives the customer a Stripe link. If payment fails, show the unpaid order and link to it.
+// Create payment link prepares a Stripe link to copy. If payment fails, show the unpaid order and link to it.
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -15,7 +17,7 @@ type Completed = { order?: { id: string; number: number; financialStatus?: strin
 /** The order a completed draft became, as the engine now reports it. */
 export type DraftOrder = { id: string; number: number; financialStatus: string; manualPayment: boolean };
 /** The order exists but the second call (Mark as paid) did not end in "paid". `unconfirmed`: its answer never came, so the page re-read the order to say what is true. */
-type Waiting = { id: string; number: number; detail: string; unconfirmed: boolean };
+type Waiting = { id: string; number: number; detail: string; unconfirmed: boolean; missingLink?: boolean };
 
 export function DraftPayment({ draftId, version, email, completed, orderId, order, paymentUrl, totalLabel, variantTitles = {} }: {
   draftId: string; version: number; email: string | null; completed: boolean; orderId: string | null; order: DraftOrder | null; paymentUrl: string | null; totalLabel: string;
@@ -25,7 +27,7 @@ export function DraftPayment({ draftId, version, email, completed, orderId, orde
   const router = useRouter();
   const { feedback, setFeedback, busy, run } = useGovernedAction();
   const [link, setLink] = useState<string | null>(paymentUrl);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null);
   // Which button was pressed, to word its busy label; `busy` (the hook's) is what disables both.
   const [pressed, setPressed] = useState<"link" | "paid" | null>(null);
   const [waiting, setWaiting] = useState<Waiting | null>(null);
@@ -79,7 +81,9 @@ export function DraftPayment({ draftId, version, email, completed, orderId, orde
       // The engine answers a draft another tab already completed with that draft's own link, which is none when it was completed as paid by hand.
       const url = data?.paymentUrl ?? null;
       if (url) { setLink(url); setFeedback({ kind: "ok", message: paymentLinkReady(order.number) }); }
-      else setAlready({ ...placed, created: ownRequest && order.financialStatus !== "pending" });
+      else if (ownRequest && order.financialStatus === "pending") {
+        setWaiting({ ...placed, missingLink: true, detail: "No payment link was returned. Open the order to check payment options.", unconfirmed: false });
+      } else setAlready({ ...placed, created: ownRequest && order.financialStatus === "paid" });
       router.refresh();
       return;
     }
@@ -118,18 +122,32 @@ export function DraftPayment({ draftId, version, email, completed, orderId, orde
 
   async function copy() {
     if (!link) return;
-    await navigator.clipboard.writeText(link).catch(() => {});
-    setCopied(true);
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
   }
 
   return (
-    <div className="space-y-3 border-t border-line px-3 py-3">
+    <div className="space-y-3 border-t border-line px-3 py-3" data-testid={completed || waiting || already || link ? "draft-completed" : undefined}>
       <GovernedFeedback feedback={feedback?.kind === "error" ? { ...feedback, message: namedVariants(feedback.message, variantTitles) } : feedback} />
       {waiting && stillWaiting && (
-        <div role="alert" className="banner banner-err space-y-1" data-testid="draft-order-waiting">
-          <p className="font-medium">{`Order #${waiting.number} was created and is waiting for payment.`}</p>
-          <p className="text-xs">{waiting.detail}</p>
-          <Link href={`/orders/${waiting.id}`} className="inline-block text-xs font-medium underline underline-offset-4">Open order #{waiting.number}</Link>
+        <div role="alert" className="space-y-2 rounded-lg border border-line bg-surface-subtle p-3" data-testid="draft-order-waiting">
+          {waiting.missingLink ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <TriangleAlert className="size-4 text-warning" aria-hidden />
+              <strong className="font-medium">Payment link could not be created</strong>
+              <Link href={`/orders/${waiting.id}`} className={`ml-auto ${BUTTON_SECONDARY}`}>Open order</Link>
+            </div>
+          ) : (
+            <>
+              <p className="text-xs">{waiting.detail}</p>
+              <Link href={`/orders/${waiting.id}`} className={BUTTON_SECONDARY}>Open order #{waiting.number}</Link>
+            </>
+          )}
+          <p className="text-xs">{`Order #${waiting.number} was created and is waiting for payment.`}</p>
         </div>
       )}
       {waiting?.unconfirmed && order && order.financialStatus !== "pending" && (
@@ -143,14 +161,15 @@ export function DraftPayment({ draftId, version, email, completed, orderId, orde
           <Link href={`/orders/${already.id}`} className="inline-block text-xs font-medium underline underline-offset-4">Open order #{already.number}</Link>
         </div>
       )}
-      {completed ? (
-        <div className="space-y-2 text-[13px]" data-testid="draft-completed">
-          {summary && <p className="text-fg">{summary.headline}</p>}
-          <p className="text-xs text-muted">{orderId ? <Link href={`/orders/${orderId}`} className="font-medium text-fg underline underline-offset-4">{order ? `View order #${order.number}` : "View the order"}</Link> : null}</p>
-          {summary?.offerLink && link ? (
+      {completed || waiting || already || link ? (
+        <div className="space-y-2 text-[13px]">
+          {summary && !stillWaiting && <p className="text-fg">{summary.headline}</p>}
+          {!stillWaiting && !already && <p className="text-xs text-muted">{orderId ? <Link href={`/orders/${orderId}`} className="font-medium text-fg underline underline-offset-4">{order ? `Open order #${order.number}` : "Open order"}</Link> : null}</p>}
+          {link && (summary?.offerLink || !completed) ? (
             <div className="flex flex-wrap items-center gap-2">
               <input readOnly aria-label="Payment link" value={link} className="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-xs text-fg" onFocus={(e) => e.currentTarget.select()} />
               <button type="button" className={BUTTON_SECONDARY} onClick={copy}>{copied ? "Copied" : "Copy payment link"}</button>
+              {copied === false && <p role="alert" className="w-full text-xs text-danger">Copy failed. Select the payment link and copy it manually.</p>}
             </div>
           ) : null}
         </div>
@@ -164,15 +183,15 @@ export function DraftPayment({ draftId, version, email, completed, orderId, orde
               <button type="button" className={BUTTON_SECONDARY} disabled={busy || !customerEmail.includes("@")} onClick={addEmail}>Add customer</button>
             </div>
           )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
+          <p className="text-xs text-muted">{totalLabel} is due. Both actions create the order. Copy the payment link to send it to the customer. Mark as paid records a payment taken another way.</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className={BUTTON_PRIMARY} disabled={busy || !email} onClick={() => complete(false)} data-archway-action="cm.draft_order.complete">
+              {pressed === "link" ? "Creating the order…" : "Create payment link"}
+            </button>
             <button type="button" className={BUTTON_SECONDARY} disabled={busy || !email} onClick={() => complete(true)} data-archway-action="cm.draft_order.complete">
               {pressed === "paid" ? "Marking as paid…" : "Mark as paid"}
             </button>
-            <button type="button" className={BUTTON_PRIMARY} disabled={busy || !email} onClick={() => complete(false)} data-archway-action="cm.draft_order.complete">
-              {pressed === "link" ? "Creating the order…" : "Send payment link"}
-            </button>
           </div>
-          <p className="text-xs text-muted">{totalLabel} is due. <strong>Mark as paid</strong> records the money as taken another way; <strong>Send payment link</strong> makes the order and a Stripe link the customer pays through.</p>
         </>
       )}
     </div>

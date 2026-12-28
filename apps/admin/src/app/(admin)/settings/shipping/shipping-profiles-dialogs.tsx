@@ -32,9 +32,9 @@ export function ProfileNameDialog({ open, onOpenChange, profile }: DialogProps &
 
   return (
     <ActionDialog open={open} onOpenChange={onOpenChange} title={profile ? "Rename shipping profile" : "Add shipping profile"}
-      action={profile ? "cm.shipping_profile.update" : "cm.shipping_profile.create"} submitLabel={profile ? "Save" : "Add profile"} busyLabel="Saving…"
+      action={profile ? "cm.shipping_profile.update" : "cm.shipping_profile.create"} submitLabel={profile ? "Save" : "Create profile"} busyLabel="Saving…"
       busy={write.busy} outcome={write.outcome} onReload={write.reload} onSubmit={submit}>
-      <Field id={`${id}-name`} label="Name" help="Products in this profile ship with the zones and rates you add to it." error={error}>
+      <Field id={`${id}-name`} label="Name" help={profile ? "Products in this profile ship with the zones and rates you add to it." : "After saving, choose up to 1,000 products. The general profile covers products without a custom profile."} error={error}>
         <TextInput id={`${id}-name`} value={name} placeholder="Fragile items" error={error} onChange={(v) => { setName(v.slice(0, PROFILE_NAME_MAX + 1)); setProblem(null); }} />
       </Field>
     </ActionDialog>

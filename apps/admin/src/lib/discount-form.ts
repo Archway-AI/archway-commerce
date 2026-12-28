@@ -1,7 +1,7 @@
 // Form state and request bodies for amount off products, buy X get Y, amount off order and free shipping.
 // Pure so the page can be tested without a browser. Money is typed in the shop's major unit and sent in minor units.
 import type { DiscountView } from "./engine-types.ts";
-import { inputToMinor, minorToInput } from "./format.ts";
+import { moneyProblem, minorUnits, minorToInput } from "./format.ts";
 
 export type DiscountType = "product" | "bxgy" | "order" | "shipping";
 export type Picked = { id: string; label: string };
@@ -60,7 +60,27 @@ export function blankDiscount(type: DiscountType): DiscountFormState {
 const ids = (items: Picked[]) => items.map((i) => i.id);
 const iso = (local: string) => new Date(local).toISOString();
 
-/** The JSON body for POST /discounts (mode create) or PATCH /discounts/:id (edit, which cannot change method, kind, class or code). */
+export function shippingCountryProblem(s: DiscountFormState) {
+  if (s.type !== "shipping" || s.countryMode !== "selected") return null;
+  const codes = s.countryCodes.split(/[\s,]+/).filter(Boolean);
+  return !codes.length || codes.some(code => !/^[a-z]{2}$/i.test(code))
+    ? "Enter at least one two-letter country code, such as CA or US."
+    : null;
+}
+
+
+export function discountMoneyProblem(s: DiscountFormState, currency: string) {
+  const fields: [string, string][] = [];
+  if ((s.type === "product" || s.type === "order") && s.valueKind === "fixed_amount") fields.push(["Amount off", s.value]);
+  if (s.type !== "bxgy" && s.minimum === "amount") fields.push(["Minimum purchase", s.minAmount]);
+  if (s.type === "shipping" && s.excludeRates) fields.push(["Maximum shipping rate", s.maxShipping]);
+  for (const [label, value] of fields) {
+    const problem = moneyProblem(value, currency);
+    if (problem) return label + ". " + problem;
+  }
+  return null;
+}
+
 export function buildDiscountPayload(s: DiscountFormState, currency: string, mode: "create" | "edit"): Record<string, unknown> {
   const isCode = s.method === "code";
   const kind = s.type === "shipping" ? "free_shipping" : s.type === "bxgy" ? "buy_x_get_y" : s.valueKind;
@@ -68,7 +88,7 @@ export function buildDiscountPayload(s: DiscountFormState, currency: string, mod
     title: s.title.trim() || (isCode ? s.code.trim().toUpperCase() : ""),
     combinesWith: s.combines,
     customerIds: s.eligibility === "customers" ? ids(s.customers) : [],
-    minSubtotalMinor: s.type !== "bxgy" && s.minimum === "amount" ? inputToMinor(s.minAmount || "0", currency) : 0,
+    minSubtotalMinor: s.type !== "bxgy" && s.minimum === "amount" ? minorUnits(s.minAmount.trim(), currency) : 0,
     minQuantity: s.type !== "bxgy" && s.minimum === "quantity" ? Number(s.minQuantity || 0) : 0,
     usageLimit: isCode && s.limitTotal && s.usageLimit.trim() ? Number(s.usageLimit) : null,
     oncePerCustomer: isCode && s.oncePerCustomer,
@@ -86,7 +106,7 @@ export function buildDiscountPayload(s: DiscountFormState, currency: string, mod
   }
   if (s.type === "product" || s.type === "order") {
     if (s.valueKind === "percentage") body.percentOff = Number(s.value);
-    else { body.amountOffMinor = inputToMinor(s.value || "0", currency); body.currency = currency; }
+    else { body.amountOffMinor = minorUnits(s.value.trim(), currency); body.currency = currency; }
   }
   if (s.type === "bxgy") {
     body.buyQuantity = Number(s.buyQuantity);
@@ -99,7 +119,7 @@ export function buildDiscountPayload(s: DiscountFormState, currency: string, mod
   }
   if (s.type === "shipping") {
     body.countries = s.countryMode === "selected" ? s.countryCodes.split(/[\s,]+/).map((c) => c.trim().toUpperCase()).filter(Boolean) : [];
-    body.maxShippingMinor = s.excludeRates && s.maxShipping.trim() ? inputToMinor(s.maxShipping, currency) : null;
+    body.maxShippingMinor = s.excludeRates && s.maxShipping.trim() ? minorUnits(s.maxShipping.trim(), currency) : null;
   }
   if (mode === "create") {
     Object.assign(body, { method: s.method, kind, class: s.type === "bxgy" ? "product" : s.type, code: isCode ? s.code.trim().toUpperCase() : null });
@@ -161,4 +181,48 @@ export function discountShareUrl(
   if (!redirect) return base;
   const safePath = redirect.startsWith("/") ? redirect : `/${redirect}`;
   return `${base}?redirect=${encodeURIComponent(safePath)}`;
+}
+
+/** Compare in form units first so an untouched date keeps its server precision. */
+export function discountPatch(
+  original: DiscountView, saved: DiscountFormState, draft: DiscountFormState,
+  currency: string, active: boolean, savedActive: boolean, expectedVersion: number,
+) {
+  const before = buildDiscountPayload(saved, currency, "edit");
+  const after = buildDiscountPayload(draft, currency, "edit");
+  const patch: Record<string, unknown> = { expectedVersion };
+  for (const [field, value] of Object.entries(after)) {
+    if (field === "combinesWith" || !Object.hasOwn(original, field)) continue;
+    if (JSON.stringify(value) !== JSON.stringify(before[field])) patch[field] = value;
+  }
+  const combinations = Object.entries(draft.combines).filter(([kind, value]) =>
+    Object.hasOwn(original.combinesWith, kind) && saved.combines[kind as keyof typeof saved.combines] !== value);
+  if (combinations.length) patch.combinesWith = Object.fromEntries(combinations);
+  if (active !== savedActive && original.active !== undefined) patch.active = active;
+  return patch;
+}
+
+/** Build the summary card's list of discount details. */
+export function discountDetails(s: DiscountFormState, zone: string, currency: string): string[] {
+  const out: string[] = [];
+  const names = (items: Picked[]) => items.map(item => item.label).join(", ") || "Choose items";
+  if (s.type === "bxgy") {
+    out.push(`Buy ${s.buyQuantity} (${names(s.buyItems)})`);
+    out.push(`Get ${s.getQuantity} (${names(s.getItems)}) ${s.getValue === "free" ? "free" : (s.getPercent || "…") + "% off"}`);
+  } else if (s.type === "shipping") {
+    if (s.excludeRates) out.push(`Maximum shipping rate: ${currency} ${s.maxShipping || "…"}`);
+  } else {
+    out.push(!s.value ? "Enter a discount value" : s.valueKind === "percentage" ? `${s.value}% off` : `${currency} ${s.value} off`);
+    if (s.type === "product") out.push(names(s.items));
+  }
+  out.push(s.eligibility === "customers" ? `${s.customers.length || "Specific"} customer${s.customers.length === 1 ? "" : "s"}` : "All customers");
+  if (s.type === "shipping") out.push(s.countryMode === "selected" ? `For ${s.countryCodes.toUpperCase() || "selected countries (none chosen)"}` : "For all countries");
+  if (s.type !== "bxgy") out.push(s.minimum === "amount" ? `Minimum purchase of ${currency} ${s.minAmount || "…"}` : s.minimum === "quantity" ? `Minimum purchase of ${s.minQuantity || "…"} items` : "No minimum purchase requirement");
+  out.push(s.limitTotal && s.usageLimit ? `Limit of ${s.usageLimit} uses per code` : "No total usage limit");
+  if (s.oncePerCustomer) out.push("One use per customer");
+  const combos = (["product", "order", "shipping"] as const).filter((k) => s.combines[k]);
+  out.push(combos.length ? `Combines with ${combos.join(", ")} discounts` : "Can't combine with other discounts");
+  const end = s.hasEnd && s.endsAt ? ` to ${s.endsAt.replace("T", " ")}` : "";
+  out.push(`Active from ${s.startsAt.replace("T", " ")}${end} (${zone})`);
+  return out;
 }

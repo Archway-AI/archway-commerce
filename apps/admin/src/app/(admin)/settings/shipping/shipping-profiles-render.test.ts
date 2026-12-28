@@ -70,3 +70,16 @@ describe("shipping profiles and saved packages on Shipping and delivery", () => 
     expect(out).not.toContain("Add shipping profile");
   });
 });
+
+it("shows Free only for an actual zero rate in the profile", async () => {
+  const { ProfileRates } = await import("./profile-rates.tsx");
+  const markup = html(createElement(ProfileRates, { currency: "USD", names: {}, zones: [{
+    id: "home", name: "Home", version: 1, countries: ["US"], regions: [], position: 0, active: true,
+    rates: ["0", "500", ""].map((amountMinor, position) => ({
+      id: String(position), name: "Standard", zoneId: "home", version: 1, position, active: true, kind: "flat" as const,
+      minWeightGrams: null, maxWeightGrams: null, minSubtotalMinor: null, maxSubtotalMinor: null, freeOverMinor: null, amountMinor,
+    })),
+  }] }));
+  expect(markup.match(/value="Free"/g)).toHaveLength(1);
+  expect(markup).toContain('value="$5.00"');
+});

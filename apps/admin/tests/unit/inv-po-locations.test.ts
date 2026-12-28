@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { addressLine, refusalMessage, relocationTargets, stockSummary, type ShopLocation } from "../../src/lib/inv/location-types.ts";
-import { actionsFor, buildPurchaseOrderBody, calendarDate, draftTotals, remainingOnLine, toMinor, type DraftLine } from "../../src/lib/inv/po-types.ts";
+import { receiptProblem, actionsFor, buildPurchaseOrderBody, calendarDate, draftTotals, remainingOnLine, toMinor, type DraftLine } from "../../src/lib/inv/po-types.ts";
 import { minorToInput } from "../../src/lib/format.ts";
 
 const line = (over: Partial<DraftLine> = {}): DraftLine => ({ inventoryItemId: "i1", productTitle: "Canvas Tote Bag", variantTitle: "Natural", sku: "TOTE-N", imageUrl: null, quantity: "3", unitCost: "12.50", ...over });
@@ -24,6 +24,9 @@ describe("purchase order money", () => {
 
 describe("purchase order body", () => {
   const base = { supplierName: "Acme Textiles", supplierEmail: "", supplierPhone: "", destinationLocationId: "loc1", currencyCode: "USD", referenceNumber: "", paymentTerms: "", expectedDate: "", note: "", tags: [], lines: [line()] };
+  it("rejects impossible arrival dates", () => {
+    expect(buildPurchaseOrderBody({ ...base, expectedDate: "2027-02-29" })).toHaveProperty("error");
+  });
   it("builds the engine body with decimal strings and drops empty optional fields", () => {
     const built = buildPurchaseOrderBody(base);
     expect(built).toEqual({
@@ -62,7 +65,7 @@ describe("locations", () => {
   it("writes the address on one line and stock in words", () => {
     expect(addressLine({ city: "Brooklyn", provinceCode: "NY", countryCode: "US", zip: null })).toBe("Brooklyn, NY, United States");
     expect(stockSummary(undefined)).toBe("No stock");
-    expect(stockSummary({ onHand: 12, committed: 0, incoming: 3, items: 2 })).toBe("12 on hand, 3 incoming");
+    expect(stockSummary({ onHand: 12, committed: 0, incoming: 3, items: 2 })).toBe("12 in stock, 3 on the way");
   });
   it("offers only other active locations to move stock to", () => {
     expect(relocationTargets([loc("a"), loc("b"), loc("c", false)], "a").map((l) => l.id)).toEqual(["b"]);
@@ -72,4 +75,12 @@ describe("locations", () => {
     expect(refusalMessage({ message: "CANNOT_DISABLE_DEFAULT_LOCATION", code: "CANNOT_DISABLE_DEFAULT_LOCATION" })).toMatch(/default location/);
     expect(refusalMessage({ code: "SOMETHING_NEW" })).toBe("This location could not be deactivated.");
   });
+});
+
+it("checks accepted and rejected units together against the line remaining", () => {
+  expect(receiptProblem(3, 1, 4, "Cup")).toBeNull();
+  expect(receiptProblem(1, 1, 4, "Cup")).toBeNull();
+  expect(receiptProblem(4, 1, 4, "Cup")).toContain("Only 4 of Cup");
+  expect(receiptProblem(-1, 1, 4, "Cup")).toContain("zero or more");
+  expect(receiptProblem(0.5, 0, 4, "Cup")).toContain("whole numbers");
 });

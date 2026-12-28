@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { GovernedFeedback, callAdminApi } from "../../../../components/governed-notice.tsx";
 import { useGovernedAction } from "../../../../components/use-governed-action.ts";
@@ -11,7 +12,7 @@ import type { OrderEditView } from "../../../../lib/engine-types.ts";
  * with a manual payment (Mark as paid, which needs no edit), or refund a decrease with the refund that already exists.
  * `manualPending`: the order was placed with a manual payment and nothing has been paid yet; the engine's order-level mark-as-paid takes it.
  */
-export function EditBalance({ orderId, currency, owedMinor, refundableMinor, edit, manualPending = false }: { orderId: string; currency: string; owedMinor: number; refundableMinor: number; edit: OrderEditView | null; manualPending?: boolean }) {
+export function EditBalance({ paidMinor, totalMinor, orderId, currency, owedMinor, refundableMinor, canRefund, edit, manualPending = false }: { paidMinor: number; totalMinor: string; orderId: string; currency: string; owedMinor: number; refundableMinor: number; canRefund: boolean; edit: OrderEditView | null; manualPending?: boolean }) {
   // Each way of taking the money is its own action with its own key, held per order (an edit's own id, or the order's for the order-level payment).
   const prefixOf = (kind: "link" | "paid") => `ui-${kind === "paid" && manualPending ? "order" : "edit"}-${kind}-${kind === "paid" && manualPending ? orderId : edit?.id ?? orderId}`;
   const { feedback, startOver, busy, run } = useGovernedAction([
@@ -44,7 +45,7 @@ export function EditBalance({ orderId, currency, owedMinor, refundableMinor, edi
   // Nothing left to settle: the panel goes, but what the last action said stays (a payment recorded, or one that could not be confirmed).
   if (owedMinor <= 0 && refundableMinor <= 0) return feedback ? <div className="mb-4"><GovernedFeedback feedback={feedback} onStartOver={startOver} /></div> : null;
   return (
-    <div className="mb-4 rounded-[var(--radius-md)] border border-line bg-bg p-3 text-sm">
+    <div className="mx-3 p-3 text-sm">
       {owedMinor > 0 ? (
         <>
           <p className="font-medium text-fg">Amount to collect: {formatMoney(owedMinor, currency)}</p>
@@ -61,8 +62,13 @@ export function EditBalance({ orderId, currency, owedMinor, refundableMinor, edi
         </>
       ) : (
         <>
-          <p className="font-medium text-fg">Amount to refund: {formatMoney(refundableMinor, currency)}</p>
-          <p className="text-xs text-muted">This order was edited and now costs less than the customer paid. Use Refund in the governed actions to send it back.</p>
+          <h3 className="mb-2 font-medium">Order edit balance</h3>
+          <dl className="space-y-2 px-4 text-[13px] text-muted [&_dd]:text-fg">
+            <div className="flex justify-between"><dt>Paid</dt><dd>{formatMoney(paidMinor, currency)}</dd></div>
+            <div className="flex justify-between"><dt>Updated total</dt><dd>{formatMoney(totalMinor, currency)}</dd></div>
+            <div className="flex justify-between"><dt>Refund due</dt><dd>{formatMoney(refundableMinor, currency)}</dd></div>
+          </dl>
+          {canRefund && <Link href={`/orders/${orderId}/refund`} className="mt-3 ml-auto flex w-fit rounded-sm border border-line-strong px-3 py-2 text-[13px] font-medium">Refund balance</Link>}
         </>
       )}
       <div className="mt-2"><GovernedFeedback feedback={feedback} onStartOver={startOver} /></div>

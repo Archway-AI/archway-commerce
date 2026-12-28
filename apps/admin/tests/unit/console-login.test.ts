@@ -453,5 +453,6 @@ describe("when Console opens Commerce for a store", () => {
     expect(response.status).toBe(303);
     const data = unsealSession(response.cookies.get(SESSION_COOKIE_NAME)!.value)!;
     expect(data.principal.name).toBe("Ada Lovelace");
+    expect(data.principal.email).toBe("ada@example.test");
   });
 });

@@ -1,14 +1,20 @@
 "use client";
 
 import Link from "next/link";
+import { Switch } from "../../../../components/ui/switch.tsx";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { ContextualSaveBar } from "../../../../components/inv-ui/contextual-save-bar.tsx";
+import { SaveBar } from "../../../../components/save-bar.tsx";
 import { NoticeBanner } from "../../../../components/inv-ui/notices.tsx";
-import { btn, card, input, label } from "../../../../components/inv-ui/styles.ts";
+import { SectionCard } from "../../../../components/settings-screen.tsx";
+import { Disclosure } from "@archwayai/ui/ui";
+import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
+import { input } from "../../../../components/inv-ui/styles.ts";
 import { useInvWrite } from "../../../../components/inv-ui/use-invwrite.ts";
 import { COUNTRIES, type ShopLocation } from "../../../../lib/inv/location-types.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
+
+const label = "mb-1.5 block text-[13px] font-medium text-fg";
 
 type Fields = {
   name: string;
@@ -58,7 +64,7 @@ export function LocationForm({ mode, location }: { mode: "create" | "edit"; loca
     };
     if (mode === "create") {
       const res = await run<{ location: ShopLocation }>("/locations", { method: "POST", body });
-      if (res.kind === "ok") router.push("/settings/locations");
+      if (res.kind === "ok") { setInitial(f); router.push("/settings/locations"); }
     } else if (location) {
       const res = await run<{ location: ShopLocation }>(`/locations/${location.id}`, { method: "PATCH", body }, "Location saved.");
       if (res.kind === "ok") setInitial(f);
@@ -73,26 +79,26 @@ export function LocationForm({ mode, location }: { mode: "create" | "edit"; loca
       }}
       className="space-y-4"
     >
-      {mode === "edit" && dirty && (
-        <ContextualSaveBar
-          message="Unsaved changes"
-          busy={busy}
+      <SaveBar
+          alwaysVisible
+          action={mode === "create" ? "cm.location.create" : "cm.location.update"}
+          secondary={mode === "create" && <Link href="/settings/locations" className={BUTTON_SECONDARY}>Cancel</Link>}
+          dirty={dirty}
+          saving={busy}
           onSave={() => void save()}
-          onDiscard={() => {
+          onDiscard={mode === "create" ? undefined : () => {
             setF(initial);
             setProblem(null);
             setNotice(null);
           }}
         />
-      )}
       <NoticeBanner notice={notice} />
       {problem && (
         <div role="alert" className="banner banner-err">
           <p className="font-medium">{problem}</p>
         </div>
       )}
-      <section className={`${card} space-y-3 p-4`}>
-        <h2 className="text-sm font-semibold text-fg">Details</h2>
+      <SectionCard title="Details">
         <div>
           <label htmlFor="loc-name" className={label}>
             Location name
@@ -103,14 +109,14 @@ export function LocationForm({ mode, location }: { mode: "create" | "edit"; loca
           <label htmlFor="loc-country" className={label}>
             Country or region
           </label>
-          <NativeSelect id="loc-country" value={f.countryCode} onChange={(e) => set("countryCode", e.target.value)} className={input}>
+          <SettingsSelect id="loc-country" value={f.countryCode} onValueChange={(selected) => set("countryCode", selected)}>
             {COUNTRIES.map((c) => (
               <option key={c.code} value={c.code}>
                 {c.name}
               </option>
             ))}
             {!COUNTRIES.some((c) => c.code === f.countryCode) ? <option value={f.countryCode}>{f.countryCode}</option> : null}
-          </NativeSelect>
+          </SettingsSelect>
         </div>
         <div>
           <label htmlFor="loc-address1" className={label}>
@@ -124,18 +130,12 @@ export function LocationForm({ mode, location }: { mode: "create" | "edit"; loca
           </label>
           <input id="loc-address2" value={f.address2} onChange={(e) => set("address2", e.target.value)} className={input} autoComplete="off" />
         </div>
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-2">
           <div>
             <label htmlFor="loc-city" className={label}>
               City
             </label>
             <input id="loc-city" value={f.city} onChange={(e) => set("city", e.target.value)} className={input} autoComplete="off" />
-          </div>
-          <div>
-            <label htmlFor="loc-province" className={label}>
-              State or province
-            </label>
-            <input id="loc-province" value={f.provinceCode} onChange={(e) => set("provinceCode", e.target.value)} className={input} autoComplete="off" />
           </div>
           <div>
             <label htmlFor="loc-zip" className={label}>
@@ -150,29 +150,25 @@ export function LocationForm({ mode, location }: { mode: "create" | "edit"; loca
           </label>
           <input id="loc-phone" type="tel" value={f.phone} onChange={(e) => set("phone", e.target.value)} className={input} autoComplete="off" />
         </div>
-      </section>
+        <Disclosure summary="More" openOnError>
+          <div>
+            <label htmlFor="loc-province" className={label}>
+              State or province
+            </label>
+            <input id="loc-province" value={f.provinceCode} onChange={(e) => set("provinceCode", e.target.value)} className={input} autoComplete="off" />
+          </div>
+        </Disclosure>
+      </SectionCard>
 
-      <section className={`${card} p-4`}>
-        <h2 className="text-sm font-semibold text-fg">Fulfilment details</h2>
-        <label htmlFor="loc-online" className="mt-3 flex cursor-pointer items-start gap-3">
-          <input id="loc-online" type="checkbox" role="switch" checked={f.fulfillsOnlineOrders} onChange={(e) => set("fulfillsOnlineOrders", e.target.checked)} className="mt-0.5 size-4 accent-[var(--color-primary)]" />
+      <SectionCard title="Fulfillment">
+        <label htmlFor="loc-online" className="mt-3 flex justify-between cursor-pointer items-start gap-3">
           <span>
-            <span className="block text-sm font-medium text-fg">Fulfils online orders</span>
-            <span className="block text-xs text-muted">Online orders can be shipped from this location, and its stock counts as available on your store.</span>
+            <span className="block text-sm font-medium text-fg">Fulfills online orders</span>
+            <span className="block text-[13px] text-muted">Stock here can be sold online.</span>
           </span>
+          <Switch id="loc-online" checked={f.fulfillsOnlineOrders} onCheckedChange={on => set("fulfillsOnlineOrders", on)} />
         </label>
-      </section>
-
-      {mode === "create" && (
-        <div className="flex justify-end gap-2">
-          <Link href="/settings/locations" className={btn.secondary}>
-            Cancel
-          </Link>
-          <button type="submit" disabled={busy} className={btn.primary}>
-            {busy ? "Saving…" : "Save location"}
-          </button>
-        </div>
-      )}
+      </SectionCard>
     </form>
   );
 }

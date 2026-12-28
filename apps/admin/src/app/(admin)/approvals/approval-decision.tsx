@@ -1,5 +1,6 @@
 "use client";
 
+import { DecisionActions } from "./review-panel.tsx";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
@@ -9,6 +10,7 @@ import type { ApprovalItem } from "../../../lib/engine-types.ts";
 import type { OnceValue } from "../../../lib/shown-once.ts";
 
 export function ApprovalDecision({
+  action,
   approvalId,
   status,
   allowed,
@@ -16,6 +18,7 @@ export function ApprovalDecision({
   canFinish = false,
   finishBlockedReason,
 }: {
+  action?: string;
   approvalId: string;
   status?: ApprovalItem["status"] | undefined;
   allowed: boolean;
@@ -101,7 +104,7 @@ export function ApprovalDecision({
         </dl>
       )}
 
-      {runnable ? (
+      {finished || (status && status !== "pending" && !runnable) ? null : runnable ? (
         <div className="space-y-3">
           {!canFinish && finishBlockedReason && (
             <div role="status" className="banner banner-warn">
@@ -120,7 +123,7 @@ export function ApprovalDecision({
             type="button"
             disabled={!canFinish || busy !== null || finished}
             onClick={() => void finish()}
-            className="rounded-[var(--radius-sm)] bg-primary px-4 min-h-8 py-1 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
+            className="rounded-[var(--radius-sm)] bg-primary px-4 min-h-8 py-1 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
           >
             {busy === "execute" ? "Finishing…" : "Finish"}
           </button>
@@ -135,8 +138,8 @@ export function ApprovalDecision({
           )}
 
           <div>
-            <label htmlFor="decision-note" className="mb-1 block text-xs font-medium text-fg">
-              Decision note <span className="font-normal text-muted">(optional, max 500 chars)</span>
+            <label htmlFor="decision-note" className="mb-1 block text-[13px] font-medium text-fg">
+              Note (optional)
             </label>
             <textarea
               id="decision-note"
@@ -145,29 +148,32 @@ export function ApprovalDecision({
               disabled={!allowed || busy !== null}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="Explain why you approved or rejected this change"
+              placeholder="Say why you decline"
               className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-2 text-sm text-fg disabled:opacity-60"
             />
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            <button data-archway-action="cm.approval.approve"
-              type="button"
-              disabled={!allowed || busy !== null}
-              onClick={() => void decide("approve")}
-              className="rounded-[var(--radius-sm)] bg-primary px-4 min-h-8 py-1 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-            >
-              {busy === "approve" ? "Approving…" : "Approve & run"}
-            </button>
-            <button data-archway-action="cm.approval.reject"
-              type="button"
-              disabled={!allowed || busy !== null}
-              onClick={() => void decide("reject")}
-              className="rounded-[var(--radius-sm)] border border-danger/40 bg-surface px-4 min-h-8 py-1 text-sm font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
-            >
-              {busy === "reject" ? "Rejecting…" : "Reject"}
-            </button>
-          </div>
+          <p className="text-xs text-muted">Up to 500 characters.{action === "cm.payment.refund" && " Approval runs the refund."}</p>
+          <DecisionActions>
+            <div className="flex flex-wrap gap-2">
+              <button data-archway-action="cm.approval.approve"
+                type="button"
+                disabled={!allowed || busy !== null}
+                onClick={() => void decide("approve")}
+                className={`rounded-[var(--radius-sm)] px-4 min-h-8 py-1 text-[13px] font-medium disabled:opacity-50 ${action === "cm.payment.refund" ? "bg-danger text-white hover:bg-danger/90" : "bg-primary text-on-primary hover:bg-primary-hover"}`}
+              >
+                {busy === "approve" ? "Approving…" : action === "cm.payment.refund" ? "Approve and run refund" : "Approve & run"}
+              </button>
+              <button data-archway-action="cm.approval.reject"
+                type="button"
+                disabled={!allowed || busy !== null}
+                onClick={() => void decide("reject")}
+                className="rounded-[var(--radius-sm)] border border-line bg-surface px-4 min-h-8 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50"
+              >
+                {busy === "reject" ? "Declining…" : "Decline"}
+              </button>
+            </div>
+          </DecisionActions>
         </>
       )}
     </div>

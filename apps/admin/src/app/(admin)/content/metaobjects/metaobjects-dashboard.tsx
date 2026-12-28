@@ -1,17 +1,20 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
-import { Layers, Plus, Search } from "lucide-react";
+import { Layers, Search, TriangleAlert } from "lucide-react";
 import { PlainBadge } from "../../../../components/badges.tsx";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { Card } from "../../../../components/ui.tsx";
 import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { MetricStrip, SelectField } from "@archwayai/ui/ui";
 import type { MetaobjectDefinitionView } from "../../../../lib/custom-data.ts";
 import {
+  entryChangeLabel,
+  type EntryOutcome,
   entryDisplayName,
   filterMetaobjectEntries,
   summarizeMetaobjects,
@@ -45,6 +48,11 @@ export function MetaobjectsDashboard({
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [waiting, setWaiting] = useState<{ name: string; feedback: ActionFeedback }[]>([]);
+  const [publish, setPublish] = useState(false);
+  const [limit, setLimit] = useState(5);
+  const [results, setResults] = useState(new Map<string, { label: string; outcome: EntryOutcome }>());
+  const [resultTitle, setResultTitle] = useState("");
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
   const summary = useMemo(() => summarizeMetaobjects(definitions, entries), [definitions, entries]);
@@ -74,14 +82,15 @@ export function MetaobjectsDashboard({
     return matches;
   }, [entries, defsByType, q, typeFilter, statusFilter, showSelectedOnly, selectedIds]);
 
+  const visibleEntries = filteredEntries.slice(0, limit);
   const allVisibleSelected =
-    filteredEntries.length > 0 && filteredEntries.every((entry) => selectedIds.includes(entry.id));
+    visibleEntries.length > 0 && visibleEntries.every((entry) => selectedIds.includes(entry.id));
 
   function toggleAllVisible(checked: boolean) {
     if (checked) {
-      setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredEntries.map((e) => e.id)])));
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleEntries.map((e) => e.id)])));
     } else {
-      const visible = new Set(filteredEntries.map((e) => e.id));
+      const visible = new Set(visibleEntries.map((e) => e.id));
       setSelectedIds((prev) => {
         const next = prev.filter((id) => !visible.has(id));
         if (next.length === 0) setShowSelectedOnly(false);
@@ -98,63 +107,59 @@ export function MetaobjectsDashboard({
     });
   }
 
-  async function runBulkDelete() {
+  async function applySelection(action: "delete" | "active" | "draft") {
+    if (busy) return;
     setConfirmDelete(false);
+    setPublish(false);
     setBusy(true);
     setFeedback(null);
-    const chosen = entries.filter((e) => selectedIds.includes(e.id));
-    let deleted = 0;
-    let pending = 0;
+    setWaiting([]);
+    setResults(new Map());
+    const pending: typeof waiting = [];
     const failed: string[] = [];
+    const unknown: string[] = [];
+    const changes = new Map<string, { label: string; outcome: EntryOutcome }>();
+    let saved = 0;
+    let published = 0;
     try {
-      for (const entry of chosen) {
-        const res = await callAdminApi(`/metaobjects/${encodeURIComponent(entry.id)}?expectedVersion=${entry.version}`, {
-          method: "DELETE",
-        });
-        if (res.pending) pending++;
-        else if (res.ok) deleted++;
-        else failed.push(entry.handle);
+      for (const entry of entries.filter(e => selectedIds.includes(e.id))) {
+        const name = entryDisplayName(entry, defsByType.get(entry.type)) + " (" + entry.handle + ")";
+        const storefront = defsByType.get(entry.type)?.storefrontAccess === true;
+        let outcome: EntryOutcome = "unknown";
+        const path = `/metaobjects/${encodeURIComponent(entry.id)}`;
+        try {
+          const res = action === "delete"
+            ? await callAdminApi(`${path}?expectedVersion=${entry.version}`, { method: "DELETE" })
+            : await callAdminApi(path, { method: "PATCH", body: { expectedVersion: entry.version, status: action } });
+          if (res.pending) {
+            outcome = "pending";
+            pending.push({ name, feedback: { kind: "pending", ...res.pending } });
+          }
+          else if (res.ok) {
+            outcome = "saved";
+            saved++;
+            if (action === "active" && storefront) published++;
+          }
+          else if (res.status >= 500) unknown.push(name);
+          else { outcome = "failed"; failed.push(name); }
+        } catch { unknown.push(name); }
+        changes.set(entry.id, { label: entryChangeLabel(action, outcome, storefront), outcome });
       }
       setSelectedIds([]);
       setShowSelectedOnly(false);
-      if (failed.length > 0) {
-        setFeedback({ kind: "error", message: `Deleted ${deleted}; failed on ${failed.join(", ")}.` });
-      } else if (pending > 0) {
-        setFeedback({ kind: "error", message: `${pending} deletion(s) require owner approval.` });
-      } else {
-        setFeedback({ kind: "ok", message: `Deleted ${deleted} ${deleted === 1 ? "entry" : "entries"}.` });
-      }
-      router.refresh();
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function runBulkStatus(nextStatus: "active" | "draft") {
-    setBusy(true);
-    setFeedback(null);
-    const chosen = entries.filter((e) => selectedIds.includes(e.id));
-    let updated = 0;
-    const failed: string[] = [];
-    try {
-      for (const entry of chosen) {
-        const res = await callAdminApi(`/metaobjects/${encodeURIComponent(entry.id)}`, {
-          method: "PATCH",
-          body: { expectedVersion: entry.version, status: nextStatus },
-        });
-        if (res.ok) updated++;
-        else failed.push(entry.handle);
-      }
-      setSelectedIds([]);
-      setShowSelectedOnly(false);
-      if (failed.length > 0) {
-        setFeedback({ kind: "error", message: `Updated ${updated}; failed on ${failed.join(", ")}.` });
-      } else {
-        setFeedback({
-          kind: "ok",
-          message: `Set ${updated} ${updated === 1 ? "entry" : "entries"} to ${nextStatus}.`,
-        });
-      }
+      setResults(changes);
+      setWaiting(pending);
+      const heading = `${saved} ${saved === 1 ? "entry" : "entries"} ${published > 0 && published === saved ? "published" : action === "delete" ? "deleted" : "set " + action}.`;
+      setResultTitle(heading.slice(0, -1));
+      setFeedback({
+        kind: failed.length || unknown.length || pending.length ? "error" : "ok",
+        message: [
+          !failed.length && !unknown.length && !pending.length ? heading : "",
+          pending.map(item => `${item.name} awaits approval.`).join(" "),
+          failed.length ? `${failed.join(", ")} could not be ${action === "delete" ? "deleted" : action === "active" ? "made active" : "set to draft"}.` : "",
+          unknown.length ? `Unconfirmed for ${unknown.join(", ")}. Check before retrying.` : "",
+        ].filter(Boolean).join(" "),
+      });
       router.refresh();
     } finally {
       setBusy(false);
@@ -165,66 +170,50 @@ export function MetaobjectsDashboard({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4" data-testid="metaobjects-summary">
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Active entries</div>
-          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">{summary.activeEntries}</div>
+      {feedback?.kind === "error" ? (
+        <div role="alert" className="flex items-start gap-3 rounded-lg border border-line bg-surface px-4 py-3 text-sm">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
+          <div className="min-w-0 flex-1 break-words">
+            <p className="mr-2 inline font-medium">{resultTitle}</p>
+            <p className="inline text-[13px] text-muted">{feedback.message}</p>
+          </div>
+          {waiting.length > 0 && <button type="button" className={BUTTON_SECONDARY}
+            onClick={() => document.getElementById("approval-0")?.focus()}>Review</button>}
         </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Available on storefront</div>
-          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">{summary.storefrontEntries}</div>
+      ) : <GovernedFeedback feedback={feedback} />}
+      {waiting.map(({ name, feedback }, i) => (
+        <div key={i} tabIndex={-1} id={`approval-${i}`} className="space-y-3 break-words rounded-[var(--radius-md)] border border-line p-4 text-sm [&_a]:text-[13px]">
+          <p className="font-medium">{name}</p>
+          <GovernedFeedback feedback={feedback} approvalTitle="Needs approval from another person" />
         </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Draft entries</div>
-          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">{summary.draftEntries}</div>
-        </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Definitions</div>
-          <div className="mt-1 text-lg font-semibold tabular-nums text-fg">{summary.definitionsCount}</div>
-        </div>
-      </div>
+      ))}
+      <MetricStrip label="Content types" data-testid="metaobjects-summary" items={[
+        { label: "Entries in use", value: summary.activeEntries },
+        { label: "Shown in the store", value: summary.storefrontEntries },
+        { label: "Draft entries", value: summary.draftEntries },
+        { label: "Definitions", value: summary.definitionsCount },
+      ]} />
+      <ConfirmDialog open={publish} onOpenChange={setPublish} title={`Set ${selectedIds.length} active?`}
+        description="Entries in use can appear in the store." confirmLabel="Set active" busy={busy} onConfirm={() => void applySelection("active")} />
 
-      <GovernedFeedback feedback={feedback} />
-
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
-        <div role="tablist" aria-label="Metaobjects views" className="flex items-center gap-1">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === "definitions"}
-            onClick={() => setView("definitions")}
-            className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium ${view === "definitions" ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover"}`}
-          >
-            Definitions ({definitions.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={view === "all"}
-            onClick={() => setView("all")}
-            className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium ${view === "all" ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover"}`}
-          >
-            View all entries ({entries.length})
-          </button>
-        </div>
-      </div>
-
+      {view === "definitions" && <button className={BUTTON_SECONDARY} onClick={() => setView("all")}>All entries</button>}
       {view === "definitions" ? (
         definitions.length === 0 ? (
           <Card>
             <div className="flex flex-col items-center gap-2 py-8 text-center">
               <Layers className="size-8 text-muted" aria-hidden />
-              <h2 className="text-sm font-semibold text-fg">No metaobject definitions yet</h2>
+              <h2 className="text-sm font-semibold text-fg">No definitions yet</h2>
               <p className="max-w-md text-xs text-muted">
                 Create a definition for custom structured content such as size charts, FAQs, or designer profiles.
               </p>
-              <Link href="/settings/custom-data/metaobjects/new" className={`${BUTTON_SECONDARY} mt-2`}>
+              <Link href="/content/metaobjects?definition=new" className={`${BUTTON_SECONDARY} mt-2`}>
                 Add definition
               </Link>
             </div>
           </Card>
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
+            <Link href="/settings/custom-data" className={`${BUTTON_SECONDARY} col-span-full justify-self-start`}>Manage definitions</Link>
             {definitions.map((def) => {
               const counts = countsByType.get(def.type) ?? { active: 0, draft: 0 };
               const total = counts.active + counts.draft;
@@ -268,11 +257,12 @@ export function MetaobjectsDashboard({
                       >
                         View entries
                       </button>
+                      <Link href={`/content/metaobjects?definition=${encodeURIComponent(def.id)}`}>Edit</Link>
                       <Link
                         href={`/content/metaobjects/new?type=${encodeURIComponent(def.type)}`}
                         className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong px-2 py-1 font-medium text-fg hover:bg-hover"
                       >
-                        <Plus className="size-3" aria-hidden />
+
                         Add entry
                       </Link>
                     </div>
@@ -283,8 +273,8 @@ export function MetaobjectsDashboard({
           </div>
         )
       ) : (
-        <section className="rounded-[var(--radius-lg)] border border-line bg-surface" aria-label="Metaobject entries">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2">
+        <section className="space-y-4" aria-label="Metaobject entries">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             {selectedIds.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="font-semibold text-fg">{selectedIds.length} selected</span>
@@ -300,7 +290,7 @@ export function MetaobjectsDashboard({
                   type="button"
                   disabled={busy}
                   data-archway-action="cm.metaobject.update"
-                  onClick={() => void runBulkStatus("active")}
+                  onClick={() => setPublish(true)}
                   className={BUTTON_SECONDARY}
                 >
                   Set active
@@ -309,7 +299,7 @@ export function MetaobjectsDashboard({
                   type="button"
                   disabled={busy}
                   data-archway-action="cm.metaobject.update"
-                  onClick={() => void runBulkStatus("draft")}
+                  onClick={() => void applySelection("draft")}
                   className={BUTTON_SECONDARY}
                 >
                   Set draft
@@ -337,99 +327,85 @@ export function MetaobjectsDashboard({
               </div>
             ) : (
               <div className="flex flex-1 flex-wrap items-center gap-2">
-                <label className="relative min-w-[200px] flex-1">
+                <label className="relative order-last ml-auto min-w-[200px] max-w-64 flex-1">
                   <Search className="pointer-events-none absolute left-2.5 top-2 size-3.5 text-muted" aria-hidden />
                   <input
                     type="search"
-                    aria-label="Search metaobject entries"
-                    placeholder="Search display name, handle, or field values"
+                    aria-label="Search entries"
+                    placeholder="Search entries"
                     value={q}
                     onChange={(e) => setQ(e.target.value)}
-                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-xs text-fg"
+                    className="w-full rounded-[var(--radius-sm)] border border-line bg-surface py-1.5 pl-8 pr-2.5 text-[13px] text-fg"
                   />
                 </label>
-                <NativeSelect
-                  aria-label="Filter by definition"
-                  value={typeFilter}
-                  onChange={(e) => setTypeFilter(e.target.value)}
-                  className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2 py-1 text-xs text-fg"
-                >
-                  <option value="all">All definitions</option>
-                  {definitions.map((d) => (
-                    <option key={d.type} value={d.type}>
-                      {d.name}
-                    </option>
-                  ))}
-                </NativeSelect>
-                <NativeSelect
-                  aria-label="Filter by status"
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2 py-1 text-xs text-fg"
-                >
-                  <option value="all">All statuses</option>
-                  <option value="active">Active</option>
-                  <option value="draft">Draft</option>
-                </NativeSelect>
+                <SelectField className="w-auto max-w-full [&_button]:h-8! [&_button]:min-h-8! [&_button]:text-[13px]! [&_button]:font-medium! [&_svg]:size-3!" aria-label="Filter by definition" value={typeFilter} onValueChange={value => {
+                  if (value === "manage-definitions") setView("definitions");
+                  else setTypeFilter(value);
+                }}
+                  options={[{ value: "all", label: "All definitions" }, ...definitions.map(d => ({ value: d.type, label: d.name })), { value: "manage-definitions", label: "Manage definitions" }]} />
+                <SelectField className="w-auto max-w-full [&_button]:h-8! [&_button]:min-h-8! [&_button]:text-[13px]! [&_button]:font-medium! [&_svg]:size-3!" aria-label="Filter by status" value={statusFilter} onValueChange={setStatusFilter}
+                  options={[{ value: "all", label: "All statuses" }, { value: "active", label: "Active" }, { value: "draft", label: "Draft" }]} />
               </div>
             )}
           </div>
 
           {filteredEntries.length === 0 ? (
             <div className="px-6 py-10 text-center text-sm text-muted">
-              {entries.length === 0 ? "No metaobject entries yet." : "No entries match your filters."}
+              {entries.length === 0 ? "No entries yet." : "No entries match your filters."}
             </div>
           ) : (
-            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-              <table className="w-full text-left text-[13px]">
+            <div className="relative min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-lg)] border border-line bg-surface [contain:inline-size]">
+              <table className="w-full text-left text-sm">
                 <thead>
-                  <tr className="border-b border-line bg-surface-strong text-xs text-muted">
+                  <tr className="border-b border-line bg-surface text-xs text-muted">
                     <th className="w-9 px-3 py-2">
-                      <input
-                        type="checkbox"
+                      <SharedCheckbox
+                        className={selectedIds.length ? "" : "pointer-fine:opacity-0 hover:opacity-100 focus-visible:opacity-100"}
                         aria-label="Select all visible entries"
                         checked={allVisibleSelected}
                         disabled={busy}
-                        onChange={(e) => toggleAllVisible(e.target.checked)}
+                        onCheckedChange={selectedValue => toggleAllVisible(selectedValue === true)}
                       />
                     </th>
-                    <th className="px-3 py-2 font-medium">Display name</th>
-                    <th className="px-3 py-2 font-medium">Definition</th>
-                    <th className="px-3 py-2 font-medium">Handle</th>
-                    <th className="px-3 py-2 font-medium">Status</th>
-                    <th className="px-3 py-2 font-medium">Updated</th>
+                    <th className="px-3 py-2 font-normal">Name</th>
+                    <th className="px-3 py-2 font-normal">Definition</th>
+
+                    <th className="px-3 py-2 font-normal">Status</th>
+                    <th className="px-3 py-2 text-right font-normal">Updated</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
-                  {filteredEntries.map((entry) => {
+                  {visibleEntries.map((entry) => {
                     const def = defsByType.get(entry.type);
                     const name = entryDisplayName(entry, def);
+                    const result = results.get(entry.id);
                     const checked = selectedIds.includes(entry.id);
                     return (
                       <tr key={entry.id} className="hover:bg-hover">
                         <td className="px-3 py-2">
-                          <input
-                            type="checkbox"
+                          <SharedCheckbox
                             aria-label={`Select ${name}`}
                             checked={checked}
                             disabled={busy}
-                            onChange={(e) => toggleRow(entry.id, e.target.checked)}
+                            onCheckedChange={selectedValue => toggleRow(entry.id, selectedValue === true)}
                           />
                         </td>
-                        <td className="px-3 py-2 font-medium text-fg">
-                          <Link href={`/content/metaobjects/${entry.id}`} className="hover:underline">
+                        <td className="w-[48%] px-3 py-2.5 text-fg">
+                          <Link title={entry.handle} href={`/content/metaobjects/${entry.id}`} className="hover:underline">
                             {name}
                           </Link>
+                          <div className="text-xs font-normal text-muted">{entry.handle}</div>
                         </td>
-                        <td className="px-3 py-2 text-xs text-muted">{def?.name ?? entry.type}</td>
-                        <td className="px-3 py-2 font-mono text-xs text-muted">{entry.handle}</td>
+                        <td className="w-1/5 px-3 py-2">{def?.name ?? entry.type}</td>
+
                         <td className="px-3 py-2">
                           <PlainBadge
-                            label={entry.status === "active" ? "Active" : "Draft"}
-                            tone={entry.status === "active" ? "success" : "neutral"}
+                            label={result?.label ?? (entry.status === "active" ? "Active" : "Draft")}
+                            tone={result?.outcome === "failed" ? "critical" : result?.outcome === "pending" || result?.outcome === "unknown" ? "warning" :
+                              result?.outcome === "saved" ? result.label === "Set draft" ? "neutral" : "success" : entry.status === "active" ? "success" : "neutral"}
                           />
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-xs text-muted">
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
                           {relativeDate(entry.updatedAt, now, timeZone)}
                         </td>
                       </tr>
@@ -437,6 +413,10 @@ export function MetaobjectsDashboard({
                   })}
                 </tbody>
               </table>
+              <div className="flex items-center justify-between border-t border-line px-4 py-3 text-[13px] text-muted">
+                {visibleEntries.length} of {filteredEntries.length} entries
+                {visibleEntries.length < filteredEntries.length && <button className={BUTTON_SECONDARY} onClick={() => setLimit(n => n + 20)}>Show more</button>}
+              </div>
             </div>
           )}
         </section>
@@ -446,11 +426,11 @@ export function MetaobjectsDashboard({
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
         title={`Delete ${selectedIds.length} ${selectedIds.length === 1 ? "entry" : "entries"}?`}
-        description="This permanently removes the selected metaobject entries."
+        description="This permanently removes the selected entries."
         confirmLabel="Delete"
         danger
         busy={busy}
-        onConfirm={() => void runBulkDelete()}
+        onConfirm={() => void applySelection("delete")}
       />
     </div>
   );

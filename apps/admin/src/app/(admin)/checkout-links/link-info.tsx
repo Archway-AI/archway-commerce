@@ -4,7 +4,7 @@ import { STATUS_LABEL, type LinkStatus } from "../../../lib/checkout-links.ts";
 import type { SessionData } from "../../../lib/session.ts";
 import type { DomainAddresses } from "../../../lib/settings-types.ts";
 
-const TONE = { active: "success", paused: "warning", expired: "neutral", exhausted: "critical" } as const;
+const TONE = { active: "success", paused: "neutral", expired: "neutral", exhausted: "neutral" } as const;
 
 export function LinkStatusBadge({ status }: { status: LinkStatus }) {
   return <PlainBadge label={STATUS_LABEL[status]} tone={TONE[status]} />;

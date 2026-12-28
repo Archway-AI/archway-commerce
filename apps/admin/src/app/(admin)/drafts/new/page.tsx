@@ -21,7 +21,7 @@ export default async function NewDraftPage() {
     (p.variants ?? []).map((v) => ({ id: v.id, label: `${p.title} / ${v.title ?? "Default"}`, priceMinor: Number(v.priceMinor ?? 0) })),
   );
   return (
-    <Page title="Create order" breadcrumb={[{ label: "Orders", href: "/orders" }]}>
+    <Page title="Create order" breadcrumb={[{ label: "Drafts", href: "/drafts" }]}>
       <DraftOrderForm options={options} customers={customers} currency={session.principal.currency} />
     </Page>
   );

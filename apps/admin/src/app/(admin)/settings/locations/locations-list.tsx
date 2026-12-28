@@ -1,5 +1,6 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { Search, SlidersHorizontal, X } from "lucide-react";
 import Link from "next/link";
 import { useMemo, useState } from "react";
@@ -14,7 +15,7 @@ import {
   type LocationStatusFilter,
   type LocationSummary,
 } from "./locations-filter.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 
 const STATUS_TABS: { value: LocationStatusFilter; label: string }[] = [
   { value: "all", label: "All" },
@@ -95,16 +96,15 @@ export function LocationsList({ locations }: { locations: LocationSummary[] }) {
           })}
         </div>
 
-        <NativeSelect
+        <SettingsSelect
           aria-label="Filter by online fulfillment"
           value={fulfillment}
-          onChange={(e) => setFulfillment(e.target.value as LocationFulfillmentFilter)}
-          className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 text-xs font-medium text-fg focus:outline-none focus:ring-2 focus:ring-focus"
+          onValueChange={(selected) => setFulfillment(selected as LocationFulfillmentFilter)}
         >
           <option value="all">All fulfillment</option>
           <option value="online">Online fulfillment</option>
           <option value="offline">Offline only</option>
-        </NativeSelect>
+        </SettingsSelect>
 
         <div className="relative">
           <Button
@@ -126,18 +126,16 @@ export function LocationsList({ locations }: { locations: LocationSummary[] }) {
             >
               <p className="mb-2 text-xs font-semibold text-fg">Columns</p>
               <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-fg">
-                <input
-                  type="checkbox"
+                <SharedCheckbox
                   checked={display.showStatus}
-                  onChange={(e) => setDisplay((d) => ({ ...d, showStatus: e.target.checked }))}
+                  onCheckedChange={selectedValue => setDisplay((d) => ({ ...d, showStatus: selectedValue === true }))}
                 />
                 Status
               </label>
               <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm text-fg">
-                <input
-                  type="checkbox"
+                <SharedCheckbox
                   checked={display.showFulfillment}
-                  onChange={(e) => setDisplay((d) => ({ ...d, showFulfillment: e.target.checked }))}
+                  onCheckedChange={selectedValue => setDisplay((d) => ({ ...d, showFulfillment: selectedValue === true }))}
                 />
                 Online fulfillment
               </label>

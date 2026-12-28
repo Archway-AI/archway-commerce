@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }), usePathname: () => "/orders" }));
 
-import { FulfillForm } from "../../src/app/(admin)/orders/[id]/order-panels.tsx";
+import { CancelForm, ArchiveForm, FulfillForm } from "../../src/app/(admin)/orders/[id]/order-panels.tsx";
 import { fulfillBody } from "../../src/lib/fulfill-form.ts";
 
 const html = (email: string | null) => renderToStaticMarkup(createElement(FulfillForm, { orderId: "o1", orderNumber: 1001, lines: [{ id: "l1", title: "Tee", variantTitle: "Large", remaining: 2 }], email, close: () => {} }));
@@ -37,4 +37,25 @@ describe("the Fulfill items form: Send shipment details to your customer now", (
     expect(fulfillBody({ tracking: "", company: "", url: " https://t.example/1 ", notify: false, hasEmail: true, lines: [{ orderLineId: "l1", quantity: 1 }] }))
       .toEqual({ lines: [{ orderLineId: "l1", quantity: 1 }], trackingUrl: "https://t.example/1", notifyCustomer: false });
   });
+});
+
+it.each([true, false])("keeps the separate subscription choice unchecked when linked=%s", hasSubscription => {
+  const out = renderToStaticMarkup(createElement(CancelForm, { orderId: "o1", orderNumber: 1001, close: vi.fn(), staffName: "Staff", hasSubscription, cancelled: false }));
+  expect(out.includes("Also cancel the subscription")).toBe(hasSubscription);
+  expect(out.match(/checked=""/g)).toHaveLength(1);
+  expect(out).toMatch(/Refund any payment separately.*cannot undo cancellation.*Restock items.*Keep order.*Cancel order/);
+});
+
+it("distinguishes archive from cancelling or refunding", () => {
+  const out = renderToStaticMarkup(createElement(ArchiveForm, { orderId: "o1", orderNumber: 1001, close: vi.fn(), closed: false }));
+  expect(out).toMatch(/Archived.*does not cancel the order or refund.*Cancel.*Archive order/);
+});
+
+it("offers no new cancellation for an already cancelled order without a held request", () => {
+  const out = renderToStaticMarkup(createElement(CancelForm, {
+    orderId: "o1", orderNumber: 1001, close: vi.fn(), staffName: "Staff", hasSubscription: true, cancelled: true,
+  }));
+  expect(out).toContain("Refund any payment separately");
+  expect(out).not.toContain("cm.order.cancel");
+  expect(out).not.toContain("Also cancel the subscription");
 });

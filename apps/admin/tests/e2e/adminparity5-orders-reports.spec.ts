@@ -21,14 +21,14 @@ for (const width of [1440, 1280, 640]) {
       await expect.soft(more).toBeFocused({ timeout: 1500 });
 
       const timeline = page.getByRole("region", { name: "Timeline" });
-      const placed = timeline.locator("summary").filter({ hasText: `Order #${order.number} placed` });
+      const placed = timeline.getByRole("button", { name: /placed the order$|^Order #\d+ placed$/ });
       await expect(placed).toBeVisible({ timeout: 3000 });
       const detail = placed.locator("..").getByText(/^By /);
-      await expect(detail).toBeVisible();
-      await placed.press("Enter");
       await expect(detail).toBeHidden();
-      await placed.click();
+      await placed.press("Enter");
       await expect(detail).toBeVisible();
+      await placed.click();
+      await expect(detail).toBeHidden();
       const post = timeline.getByRole("button", { name: "Post" });
       await timeline.getByLabel("Leave a comment").fill("  ");
       await expect(post).toBeDisabled();
@@ -37,15 +37,16 @@ for (const width of [1440, 1280, 640]) {
       await post.click();
       await expect(timeline.getByTestId("timeline-comment")).toHaveText(note);
       await page.reload();
-      await expect(timeline).toContainText(`Order #${order.number} placed`);
+      await expect(page.getByRole("heading", { name: String(order.number), exact: true })).toBeVisible();
+      await expect(placed).toBeVisible();
       await expect(timeline.getByTestId("timeline-comment")).toHaveText(note);
       expect.soft(await timeline.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 
       await page.goto("/orders/packing-slips");
-      const all = page.getByLabel("Select all orders");
+      const all = page.getByLabel("Select all rows");
       const choice = page.getByLabel(`Select order #${order.number}`, { exact: true });
       await choice.press("Space");
-      await expect(page.getByRole("link", { name: "Print 1 slip" })).toHaveAttribute("href", `/api/packing-slips?orders=${order.number}`);
+      await expect(page.getByRole("link", { name: "Print slips for 1 order" })).toHaveAttribute("href", `/api/packing-slips?orders=${order.number}`);
       await expect.soft(all).toBeChecked({ indeterminate: true, timeout: 1500 });
       await all.check();
       await expect(all).toBeChecked();
@@ -61,10 +62,10 @@ for (const width of [1440, 1280, 640]) {
       expect(cancel.status).toBe(200);
       await signIn(page, fx.keys.owner);
       await page.goto(`/orders/${order.id}#cancel`);
-      await expect(page.getByRole("heading", { name: `#${order.number}` })).toBeVisible();
+      await expect(page.getByRole("heading", { name: `${order.number}` })).toBeVisible();
       await expect(page.getByTestId("page-actions").getByRole("button", { name: "More actions" })).toHaveCount(0);
       await expect(page.getByRole("dialog", { name: "Cancel order" })).toHaveCount(0);
-      await expect(page.locator('[data-slot="badge"]').filter({ hasText: /^Cancelled$/ })).toBeVisible();
+      await expect(page.locator('.aui-frame__title-group [data-slot="badge"]').filter({ hasText: /^Cancelled$/ })).toBeVisible();
     });
 
     test("23 archive and reopen from More actions show the new status after reload", async ({ page, request }) => {
@@ -73,14 +74,14 @@ for (const width of [1440, 1280, 640]) {
       await signIn(page, fx.keys.owner);
       await page.goto(`/orders/${order.id}`);
       const more = page.getByTestId("page-actions").getByRole("button", { name: "More actions" });
-      const badge = page.locator('[data-slot="badge"]').filter({ hasText: /^Archived$/ });
+      const badge = page.locator('.aui-frame__title-group [data-slot="badge"]').filter({ hasText: /^Archived$/ });
       for (const name of ["Archive order", "Unarchive order"]) {
         await more.click();
         await page.getByRole("menuitem", { name, exact: true }).click();
-        const dialog = page.getByRole("dialog", { name, exact: true });
+        const dialog = page.getByRole("dialog", { name: `${name} ${order.number}?`, exact: true });
         await dialog.getByRole("button", { name, exact: true }).press("Enter");
         const next = name === "Archive order" ? "Unarchive order" : "Archive order";
-        await expect(page.getByRole("dialog", { name: next, exact: true })).toBeVisible();
+        await expect(page.getByRole("dialog", { name: `${next} ${order.number}?`, exact: true })).toBeVisible();
         await page.keyboard.press("Escape");
         await expect(more).toBeFocused();
         await page.reload();
@@ -96,7 +97,7 @@ for (const width of [1440, 1280, 640]) {
       await page.getByRole("link", { name: "Live view" }).press("Enter");
       await expect(page.getByRole("heading", { name: "Live view" })).toBeVisible();
       await expect(page.getByText(/Last 5 minutes/).first()).toBeVisible();
-      const count = page.getByRole("row").filter({ hasText: "site_traffic/page_views" }).getByRole("cell").nth(1);
+      const count = page.getByRole("row").filter({ has: page.getByText("Page views", { exact: true }) }).getByRole("cell").nth(1);
       await expect(count).toHaveText(/^\d+$/);
       const initial = Number(await count.innerText());
       const pause = page.getByRole("button", { name: "Pause updates" });
@@ -130,16 +131,19 @@ for (const width of [1440, 1280, 640]) {
       await signIn(page, loadFixture().keys.owner);
       const from = "2025-03-03";
       const to = "2025-03-10";
+      const main = page.getByRole("main");
       await page.goto("/analytics");
-      await page.getByLabel("Date range").selectOption("custom");
-      await page.getByLabel("From", { exact: true }).fill(from);
-      await page.getByLabel("To", { exact: true }).fill(to);
+      await main.getByText("More", { exact: true }).click();
+      await main.locator("#anl-preset").click();
+      await page.getByRole("option", { name: "Custom range" }).click();
+      await main.getByLabel("From", { exact: true }).fill(from);
+      await main.getByLabel("To", { exact: true }).fill(to);
       await page.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/preset=custom/);
-      await page.locator('a[href^="/reports?"]').filter({ hasText: "Reports" }).first().click();
-      await page.getByRole("tab", { name: "Sales", exact: true }).click();
+      await page.getByRole("link", { name: "Reports", exact: true }).and(page.locator('a[href^="/reports?"]')).click();
+      await page.getByRole("button", { name: "Sales", exact: true }).click();
       await expect(page).toHaveURL(/category=Sales/);
-      const search = page.getByLabel("Search reports");
+      const search = main.getByLabel("Search reports");
       await search.fill("Sales over time");
       await search.press("Enter");
       await expect(page).toHaveURL(/q=Sales/);
@@ -147,14 +151,16 @@ for (const width of [1440, 1280, 640]) {
       const report = page.getByRole("link", { name: "Sales over time", exact: true });
       await expect(report).toHaveAttribute("href", `/reports/sales-over-time?from=${from}&to=${to}`);
       await report.click();
-      await expect(page.getByLabel("From", { exact: true })).toHaveValue(from);
-      await expect(page.getByLabel("To", { exact: true })).toHaveValue(to);
+      await expect(main.getByLabel("From", { exact: true })).toHaveValue(from);
+      await expect(main.getByLabel("To", { exact: true })).toHaveValue(to);
       const href = await page.getByRole("link", { name: "Export CSV" }).getAttribute("href");
       expect(href).toContain(`from=${from}&to=${to}`);
       const csv = await page.request.get(href!);
       expect(csv.status()).toBe(200);
       expect((await csv.text()).trim().split(/\r?\n/)).toEqual([expect.stringMatching(/^date,currency,orders,.*total_sales$/)]);
-      await page.getByLabel("Date range").selectOption("30d");
+      await main.getByText("More", { exact: true }).click();
+      await main.locator("#rpt-preset").click();
+      await page.getByRole("option", { name: "Last 30 days" }).click();
       await page.getByRole("button", { name: "Apply" }).click();
       await expect(page).toHaveURL(/preset=30d/);
       const recent = await page.getByRole("link", { name: "Export CSV" }).getAttribute("href");
@@ -162,14 +168,15 @@ for (const width of [1440, 1280, 640]) {
       expect(populated.status()).toBe(200);
       expect((await populated.text()).trim().split(/\r?\n/).length).toBeGreaterThan(1);
       await page.goto("/finance/payouts");
-      await page.getByTestId("payout-row").filter({ hasText: "$38.39", visible: true }).click();
+      await page.getByTestId("payout-row").filter({ hasText: "$38.39", visible: true }).getByRole("link").click();
       await expect(page).toHaveURL(/\/finance\/payouts\/[^/?]+$/);
-      await expect(page.getByRole("heading", { name: "Paid", exact: true })).toBeVisible();
+      await expect(main.getByTestId("payout-title")).toHaveText("Paid");
+      await expect(main.getByRole("region", { name: "Payout detail" }).getByText(/^on .+\./)).toBeVisible();
       await page.reload();
-      await expect(page.getByRole("main").getByTestId("summary-net")).toHaveText("$38.39");
-      await page.getByLabel("Search transactions").fill("refund");
-      await page.getByLabel("Search transactions").press("Enter");
-      await expect(page.getByTestId("transactions-table").getByRole("row")).toHaveCount(2);
+      await expect(page.getByRole("main").getByTestId("payout-summary").locator("div").filter({ has: page.getByText("Net", { exact: true }) }).locator("dd")).toHaveText("$38.39");
+      await page.getByRole("searchbox", { name: "Search transactions", exact: true }).fill("refund");
+      await page.getByRole("searchbox", { name: "Search transactions", exact: true }).press("Enter");
+      await expect(main.getByTestId("transactions-table").getByRole("row")).toHaveCount(2);
     });
   });
 }

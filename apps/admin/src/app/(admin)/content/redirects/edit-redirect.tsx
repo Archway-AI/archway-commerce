@@ -55,7 +55,7 @@ function EditForm({ redirect, onSaved }: { redirect: RedirectRecord; onSaved: ()
     try {
       const res = await callAdminApi<{ redirects: RedirectRecord[] }>(`/redirects?id=${encodeURIComponent(redirect.id)}&limit=1`);
       const saved = res.data?.redirects?.[0];
-      if (!res.ok || !saved) {
+      if (!res.ok || !saved || saved.id !== redirect.id) {
         setLoadError(res.error ?? "This redirect was deleted. Your draft is still available here.");
         return;
       }
@@ -97,6 +97,7 @@ function EditForm({ redirect, onSaved }: { redirect: RedirectRecord; onSaved: ()
           <Input id={field + "-target"} required maxLength={2048} value={target} disabled={loading || action.busy} onChange={(e) => setTarget(e.target.value)} />
         </div>
       </div>
+      <p>When applied, visitors are forwarded to the new destination. Changing the source stops forwarding the previous address.</p>
       <DialogFooter>
         <DialogClose asChild><Button type="button" variant="secondary">Cancel</Button></DialogClose>
         <Button type="submit" data-archway-action="cm.redirect.update" disabled={stale || action.busy || !changed || action.feedback?.kind === "pending"}>

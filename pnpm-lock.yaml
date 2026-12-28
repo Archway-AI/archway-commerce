@@ -182,6 +182,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@archwayai/ui@0.14.0': file:apps/admin/local-ui/archwayai-ui-0.14.0.tgz
   '@tiptap/extension-link': 3.35.1
   '@tiptap/extension-underline': 3.35.1
   '@tiptap/pm': 3.35.1
@@ -272,8 +273,8 @@ importers:
         specifier: 0.2.0
         version: 0.2.0
       '@archwayai/ui':
-        specifier: 0.14.0
-        version: 0.14.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: file:local-ui/archwayai-ui-0.14.0.tgz
+        version: file:apps/admin/local-ui/archwayai-ui-0.14.0.tgz(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@base-ui/react':
         specifier: 1.9.0
         version: 1.9.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -440,8 +441,9 @@ packages:
     resolution: {integrity: sha512-7Jn40+8MevpVWZr2klkADL7OcpEQvNYEx4aAiCCpZ/5YvhyRZ30NBaTo4F/Z+d7BMdXXJy4YVEEX57xSaX6Pwg==}
     engines: {node: '>=24.11.0'}
 
-  '@archwayai/ui@0.14.0':
-    resolution: {integrity: sha512-3BU/OIMNQOsWPryvLjFhH4uM8kTvDW3Jcwcobr1M6naA1dGfSk7zwJLMBsgkQQEaLk4p8LPsEQl4PRohU+8uKg==}
+  '@archwayai/ui@file:apps/admin/local-ui/archwayai-ui-0.14.0.tgz':
+    resolution: {integrity: sha512-wU9NVzcH6jYuG/pevhOiFzrgG15k06lHe4uw7EbvQnpZ5I9D8xtS7sB4qSqR9YpMQhb6QFLF2K0/yiSDfk99/w==, tarball: file:apps/admin/local-ui/archwayai-ui-0.14.0.tgz}
+    version: 0.14.0
     engines: {node: '>=22.6.0', pnpm: '>=10.0.0'}
     peerDependencies:
       lucide-react: '>=0.445 <2'
@@ -4985,7 +4987,7 @@ snapshots:
 
   '@archwayai/sender-port@0.2.0': {}
 
-  '@archwayai/ui@0.14.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@archwayai/ui@file:apps/admin/local-ui/archwayai-ui-0.14.0.tgz(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       clsx: 2.1.1
       radix-ui: 1.8.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)

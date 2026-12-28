@@ -1,4 +1,7 @@
 // Shopper-facing routes: the cart's checkout URL and the Stripe success page.
+import { cartGid, readSavedCart } from "../cart/cart.ts";
+import { currentShopSettings } from "../shop/settings.ts";
+import { countryName } from "./address-format.ts";
 import { buyerLinks } from "../digital/store.ts";
 import { braintreeMethods, customizedMethods } from "./payment-methods.ts";
 import { expressCheckout } from "./express.ts";
@@ -31,7 +34,7 @@ import { readPageShop } from "./page-data.ts";
 import type { PageShop } from "./page-data.ts";
 import { validDeviceData } from "../payments/braintree-sdk.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
-import { logoHosts, notCompletedPage, paidCartPage, refusalPage, unknownSessionPage } from "./pages.ts";
+import { logoHosts, notCompletedPage, paidCartPage, refusalPage, signInCheckoutPage, unavailableLinkPage, unknownSessionPage } from "./pages.ts";
 import type { Brand } from "./pages.ts";
 import { ASSET_PATH, ASSETS, CHECKOUT_MODULE_LINKS, HASHED, isCurrentHash, PIXEL_RUNTIME, providerAdapterUrl, STRIPE_ENTRY } from "./asset-names.ts";
 import type { AssetName, HashedAsset, PaymentProviderId } from "./asset-names.ts";
@@ -62,6 +65,27 @@ import { pagePixelsFrom, servablePixel } from "../pixels/store.ts";
 
 const PLAIN_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
 /** PLAIN_CSP, with the host of the shop's logo when the page shows one. */
+async function signInSummary(db: Db, orgId: string, token: string, key: string) {
+  const cart = await readSavedCart({ db, orgId, country: null, language: null }, cartGid({ token, key }));
+  // App functions can replace lines and prices. Never display the pre-transform amounts.
+  if (!cart || !cart.entries.length || cart.inputs.functions.length) return;
+  const settings = await currentShopSettings(db, orgId);
+  const tips = settings.checkout;
+  const tipping = tips.tippingEnabled && !cart.entries.some(entry => entry.plan);
+  const country = cart.cart.deliveryAddress?.countryCode || cart.cart.buyerCountry;
+  return {
+    country: country ? countryName(country) : "Not known",
+    currency: cart.cart.currency,
+    subtotalMinor: cart.pricing.subtotalMinor,
+    lines: cart.entries.map(({ line, variant }, i) => ({
+      title: variant.product.title, variantTitle: variant.title ?? "", quantity: line.quantity,
+      lineMinor: cart.pricing.lines[i].subtotalMinor, imageUrl: variant.image?.url ?? null,
+    })),
+    presets: tipping ? tips.tippingPresets : [],
+    custom: tipping && tips.tippingCustomEnabled,
+  };
+}
+
 const plainCsp = (brand: Brand) => PLAIN_CSP.replace("img-src 'self'", ["img-src 'self'", ...logoHosts(brand.logoUrl)].join(" "));
 
 
@@ -460,7 +484,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     if (c.req.query("key") !== undefined && c.req.query("h") !== undefined) {
       const brand = await requestBrand(c);
       c.header("Content-Security-Policy", plainCsp(brand));
-      return c.html(refusalPage("This checkout link is not valid.", deps.storefrontUrl, brand, deps.cartUrl), 400);
+      return c.html(unavailableLinkPage("missing", deps.storefrontUrl, brand.shopName ?? "Checkout", deps.cartUrl), 400);
     }
     let tip: unknown;
     if (c.req.method === "POST") {
@@ -498,6 +522,12 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         c.header("Content-Security-Policy", plainCsp(brand));
         const status = outcome.reason === "invalid_link" ? 404 : REFUSAL_STATUS[outcome.reason];
         if (outcome.reason === "cart_completed") return c.html(paidCartPage(outcome.message, deps.storefrontUrl, brand), status);
+        if (outcome.reason === "login_required" && outcome.orgId) {
+          const key = c.req.query("key");
+          const summary = key ? await signInSummary(db, outcome.orgId, c.req.param("token") ?? "", key).catch(() => undefined) : undefined;
+          return c.html(signInCheckoutPage(deps.storefrontUrl, brand, deps.cartUrl, outcome.orgId, summary), status);
+        }
+        if (outcome.reason === "invalid_link" || outcome.reason === "not_found") return c.html(unavailableLinkPage("missing", deps.storefrontUrl, brand.shopName ?? "Checkout", deps.cartUrl), status);
         return c.html(refusalPage(outcome.message, deps.storefrontUrl, brand, deps.cartUrl), status);
       }
       case "redirect": return c.redirect(outcome.url, 303);

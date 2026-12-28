@@ -1,6 +1,6 @@
 // Build the product editor's variant grid from every combination of options.
 import type { VariantDetail } from "./engine-types.ts";
-import { inputToMinor, minorToInput } from "./format.ts";
+import { minorUnits, moneyProblem, PRICE_REQUIRED, minorToInput } from "./format.ts";
 
 export type OptionDef = {
   id: string;
@@ -33,17 +33,19 @@ export type GridVariantRow = {
   compareAt: string;
   cost: string;
   weight: string;
-  sellWhenOut: boolean;
+  sellWhenOut: boolean | undefined;
   /** The units on hand in all locations; what the engine's stock write takes when per-location levels are absent. */
   onHand: string;
   /** What orders have committed and checkouts hold (read only). */
   held: number;
+  stockParts?: { committed: number; reserved: number; unavailable: number };
   /** What can be sold: the variant read's number, moved by edits to on hand or to it. Null for a variant the engine has not counted: a new row, or one not tracked. */
   available: number | null;
   /** Per-location inventory levels for edit mode so editing one location never clobbers another. */
   locationLevels?: VariantLocationRow[];
   /** Whether the store tracks inventory for this variant. */
-  tracked: boolean;
+  tracked: boolean | undefined;
+  unknown?: string[];
   barcode: string;
   /** Assigned product media row UUID (base.cm__variants.media_id); null uses the product's featured image. */
   mediaId?: string | null;
@@ -101,7 +103,7 @@ export function optionComboKey(selected: readonly SelectedOption[]): string {
 export function generateVariantGrid(
   options: readonly OptionDef[],
   existing: readonly GridVariantRow[],
-  fallbackPrice = "0.00",
+  fallbackPrice = "",
 ): GridVariantRow[] {
   const validOptions = options
     .map((o) => ({
@@ -169,12 +171,14 @@ export function generateVariantGrid(
       compareAt: reuse?.compareAt ?? "",
       cost: reuse?.cost ?? "",
       weight: reuse?.weight ?? "",
-      sellWhenOut: reuse?.sellWhenOut ?? false,
+      sellWhenOut: reuse ? reuse.sellWhenOut : false,
+      ...(reuse?.unknown ? { unknown: reuse.unknown } : {}),
       onHand: reuse?.onHand ?? "0",
       held: reuse?.held ?? 0,
+      ...(reuse?.stockParts && { stockParts: reuse.stockParts }),
       available: reuse?.available ?? null,
       ...(reuse?.locationLevels ? { locationLevels: reuse.locationLevels } : {}),
-      tracked: reuse?.tracked ?? true,
+      tracked: reuse ? reuse.tracked : true,
       barcode: reuse?.barcode ?? "",
       mediaId: reuse?.mediaId ?? null,
       qty: reuse?.qty ?? {},
@@ -213,12 +217,16 @@ export function variantDetailToGridRow(v: VariantDetail, currency: string): Grid
     compareAt: minorToInput(v.compareAtMinor, currency),
     cost: minorToInput(v.costMinor, currency),
     weight: v.weightGrams === null || v.weightGrams === undefined ? "" : String(v.weightGrams),
-    sellWhenOut: v.inventoryPolicy === "continue",
+    unknown: ["version", "priceMinor", "barcode", "onHand", "compareAtMinor", "costMinor", "weightGrams", "sku", "mediaId"].filter(key => !(key in v)),
+    sellWhenOut: v.inventoryPolicy === undefined ? undefined : v.inventoryPolicy === "continue",
     onHand: v.onHand === null || v.onHand === undefined ? "0" : String(v.onHand),
     held: (v.committed ?? 0) + (v.reserved ?? 0),
+    ...(v.committed != null && v.reserved != null && v.onHand != null && v.available != null && {
+      stockParts: { committed: v.committed, reserved: v.reserved, unavailable: v.onHand - v.available - v.committed - v.reserved },
+    }),
     available: v.available ?? null,
     ...(locationLevels ? { locationLevels } : {}),
-    tracked: v.inventoryTracked ?? true,
+    tracked: v.inventoryTracked,
     barcode: v.barcode ?? "",
     mediaId: v.mediaId ?? null,
     qty: {},
@@ -301,20 +309,35 @@ export function changedLocationStocks(row: Pick<GridVariantRow, "locationLevels"
 export type VariantGridPayload = {
   id?: string;
   options: SelectedOption[];
-  priceMinor: number;
+  priceMinor: number | null;
   compareAtMinor: number | null;
   costMinor: number | null;
   sku: string | null;
   barcode: string | null;
-  inventoryTracked: boolean;
+  inventoryTracked: boolean | undefined;
   weightGrams: number | null;
-  inventoryPolicy: "deny" | "continue";
+  inventoryPolicy: "deny" | "continue" | undefined;
   onHand?: number | null;
   locationStocks?: { locationId: string; onHand: number }[];
   mediaId: string | null;
 };
 
-/** Serializes an editable variant row into the engine payload using the shop's currency scale. */
+/** Check every row, including variants outside the current grid filter. */
+export function variantPriceProblem(rows: readonly GridVariantRow[], currency: string) {
+  for (const row of rows) {
+    for (const [key, label, value] of [
+      ["priceMinor", "Price", row.price],
+      ["compareAtMinor", "Before price", row.compareAt],
+      ["costMinor", "Cost per item", row.cost],
+    ] as const) {
+      if (row.unknown?.includes(key)) continue;
+      const problem = key === "priceMinor" && !value.trim() ? PRICE_REQUIRED : moneyProblem(value, currency, key !== "priceMinor");
+      if (problem) return `${label} for ${row.title}. ${problem}`;
+    }
+  }
+  return null;
+}
+
 export function variantGridRowToPayload(row: GridVariantRow, currency: string, hasCustomOptions: boolean): VariantGridPayload {
   const hasLocationLevels = Boolean(row.locationLevels && row.locationLevels.length > 0);
   return {
@@ -322,14 +345,14 @@ export function variantGridRowToPayload(row: GridVariantRow, currency: string, h
     options: hasCustomOptions
       ? row.selectedOptions
       : [{ name: "Title", value: row.title || "Default Title" }],
-    priceMinor: inputToMinor(row.price || "0", currency),
-    compareAtMinor: row.compareAt === "" ? null : inputToMinor(row.compareAt, currency),
-    costMinor: row.cost === "" ? null : inputToMinor(row.cost, currency),
+    priceMinor: minorUnits(row.price.trim(), currency),
+    compareAtMinor: minorUnits(row.compareAt.trim(), currency),
+    costMinor: minorUnits(row.cost.trim(), currency),
     sku: row.sku.trim() || null,
     barcode: row.barcode.trim() || null,
     inventoryTracked: row.tracked,
     weightGrams: row.weight === "" ? null : Number(row.weight),
-    inventoryPolicy: row.sellWhenOut ? "continue" : "deny",
+    inventoryPolicy: row.sellWhenOut === undefined ? undefined : row.sellWhenOut ? "continue" : "deny",
     ...(hasLocationLevels
       ? { locationStocks: changedLocationStocks(row) }
       : { onHand: row.onHand === "" ? null : Number(row.onHand) }),
@@ -432,16 +455,18 @@ export const setQty = (row: GridVariantRow, locationId: string, value: string): 
 
 /** `variants` of POST /products: each row as ProductVariantsBulkInput as the engine reads it, with `inventoryQuantities` for every location the shop has. */
 export function productCreateVariants(rows: readonly GridVariantRow[], currency: string, hasCustomOptions: boolean, locations: readonly { id: string }[]) {
+  const problem = variantPriceProblem(rows, currency);
+  if (problem) throw new Error(problem);
   return rows.map((row) => ({
     ...(hasCustomOptions ? { options: row.selectedOptions } : {}),
-    priceMinor: inputToMinor(row.price || "0", currency),
-    compareAtMinor: row.compareAt === "" ? null : inputToMinor(row.compareAt, currency),
-    costMinor: row.cost === "" ? null : inputToMinor(row.cost, currency),
+    priceMinor: minorUnits(row.price.trim(), currency),
+    compareAtMinor: minorUnits(row.compareAt.trim(), currency),
+    costMinor: minorUnits(row.cost.trim(), currency),
     sku: row.sku.trim() || null,
     barcode: row.barcode.trim() || null,
     weightGrams: row.weight === "" ? null : Number(row.weight),
     inventoryTracked: row.tracked,
-    inventoryPolicy: row.sellWhenOut ? "continue" : "deny",
+    inventoryPolicy: row.sellWhenOut === undefined ? undefined : row.sellWhenOut ? "continue" : "deny",
     ...(row.tracked ? { inventoryQuantities: locations.map((l) => ({ locationId: l.id, availableQuantity: Math.max(0, Math.trunc(Number(row.qty[l.id] || 0)) || 0) })) } : {}),
   }));
 }

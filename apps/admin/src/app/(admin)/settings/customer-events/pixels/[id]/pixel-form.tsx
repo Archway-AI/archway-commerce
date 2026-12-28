@@ -1,11 +1,14 @@
 "use client";
 
+import { eventLabel } from "../../event-label.ts";
+import { Disclosure, SidePanel } from "@archwayai/ui/ui";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { CheckCircle2, AlertTriangle, XCircle, Play } from "lucide-react";
+import { CheckCircle2, AlertTriangle, XCircle } from "lucide-react";
 import { callAdminApi } from "../../../../../../components/admin-api.ts";
 import { CheckboxRow, Field, RadioGroup, SaveNotice, SelectInput, TextInput, saveSettings, saveVersioned, useHeldVersions, useSettingsForm, type SaveOutcome } from "../../../../../../components/settings-kit.tsx";
-import { SectionCard } from "../../../../../../components/settings-screen.tsx";
+import { Pill, SectionCard } from "../../../../../../components/settings-screen.tsx";
+import { SettingsSelect } from "../../../../../../components/settings-select.tsx";
 import { SaveBar } from "../../../../../../components/save-bar.tsx";
 import { Button } from "../../../../../../components/ui/button.tsx";
 import type { CustomPixel } from "../../../../../../lib/settings-types.ts";
@@ -48,6 +51,14 @@ function body(v: Values) {
   };
 }
 
+function sampleLabel(event: string) {
+  return event === "checkout_completed" ? "Checkout completed" : eventLabel(event);
+}
+
+const samples = ["checkout_completed", "checkout_started", "payment_info_submitted", "product_added_to_cart", "page_viewed"];
+const eventNames = samples.map(value => ({ value, label: value }));
+const eventChoices = samples.map(value => ({ value, label: sampleLabel(value) }));
+
 export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm: boolean }) {
   const router = useRouter();
   const { held, onVersion } = useHeldVersions({ pixel: pixel?.version ?? 0 });
@@ -61,18 +72,24 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
       if (answer) router.replace(`/settings/customer-events/pixels/${answer}`);
       return outcome;
     }
-    return saveVersioned(`/custom-pixels/${pixel.id}`, "PATCH", { ...body(current), expectedVersion: held.pixel }, "pixel", onVersion);
+    clearTest();
+    const before = body(valuesOf(pixel));
+    const patch = Object.fromEntries(Object.entries(body(current)).filter(([field, value]) =>
+      JSON.stringify(value) !== JSON.stringify(before[field as keyof typeof before])));
+    return saveVersioned(`/custom-pixels/${pixel.id}`, "PATCH", { ...patch, expectedVersion: held.pixel }, "pixel", onVersion);
   });
   const v = form.values;
   const err = form.fieldErrors;
   const [action, setAction] = useState<SaveOutcome | null>(null);
   const [busy, setBusy] = useState(false);
+  const [testOpen, setTestOpen] = useState(false);
   const [testEvent, setTestEvent] = useState("checkout_completed");
   const [testDomain, setTestDomain] = useState("");
   const [testConsent, setTestConsent] = useState({ analytics: true, marketing: true, preferences: false, saleOfData: false });
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{
+    checkedAt: string;
     ok: boolean;
     wouldFire: boolean;
     eventName: string;
@@ -81,12 +98,28 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
     checks: { id: string; label: string; status: "pass" | "warn" | "fail"; detail: string }[];
   } | null>(null);
 
+  function clearTest() {
+    setTestResult(null);
+    setTestError(null);
+  }
+
+  function chooseEvent(event: string) {
+    setTestEvent(event);
+    clearTest();
+  }
+
+  function changeConsent(purpose: keyof typeof testConsent, granted: boolean) {
+    setTestConsent(current => ({ ...current, [purpose]: granted }));
+    clearTest();
+  }
+
   async function runPixelTest() {
-    if (!pixel) return;
+    if (!pixel || testing || busy || form.dirty) return;
+    setTestResult(null);
     setTesting(true);
     setTestError(null);
     try {
-      const res = await callAdminApi<NonNullable<typeof testResult>>(`/custom-pixels/${pixel.id}/test`, {
+      const res = await callAdminApi<Omit<NonNullable<typeof testResult>, "checkedAt">>(`/custom-pixels/${pixel.id}/test`, {
         method: "POST",
         body: {
           eventName: testEvent,
@@ -97,8 +130,10 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
       if (!res.ok || !res.data) {
         setTestError(res.error ?? "Could not run pixel test.");
       } else {
-        setTestResult(res.data);
+        setTestResult({ ...res.data, checkedAt: new Date().toLocaleTimeString("en-GB", { hour: "numeric", minute: "2-digit", hour12: false }) });
       }
+    } catch {
+      setTestError("The simulation could not be confirmed. Try again.");
     } finally {
       setTesting(false);
     }
@@ -116,37 +151,37 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
       }
       const outcome = await saveSettings(path, method, { expectedVersion: held.pixel });
       setAction(outcome);
-      if (outcome.kind === "saved") router.refresh();
+      if (outcome.kind === "saved") { clearTest(); router.refresh(); }
     } finally { setBusy(false); }
   };
 
   return (
     <div className="space-y-4">
-      <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action={["cm", "pixel", pixel ? "update" : "create"].join(".")} />
-      <SaveNotice outcome={form.outcome ?? action} onReload={form.reload} />
-
-      {pixel && (
-        <SectionCard
-          title={pixel.status === "connected" ? "Connected" : "Not connected"}
-          description={pixel.status === "connected" ? "This pixel runs on the checkout and thank-you pages." : "This pixel is saved and does not run. Connect it to start it on the checkout and thank-you pages."}
-          actions={
+      <SaveBar secondary={pixel && (
             <div className="flex gap-2">
+              <Button type="button" variant="secondary" disabled={busy || form.dirty} onClick={() => run(`/custom-pixels/${pixel.id}`, "DELETE")}>Delete</Button>
               {pixel.status === "connected"
                 ? <Button type="button" variant="secondary" disabled={busy || form.dirty} onClick={() => run(`/custom-pixels/${pixel.id}/disconnect`, "POST")}>Disconnect</Button>
-                : <Button type="button" disabled={busy || form.dirty} onClick={() => run(`/custom-pixels/${pixel.id}/connect`, "POST")}>Connect</Button>}
-              <Button type="button" variant="destructive" disabled={busy} onClick={() => run(`/custom-pixels/${pixel.id}`, "DELETE")}>Delete</Button>
+                : <Button type="button" variant="secondary" disabled={busy || form.dirty} onClick={() => run(`/custom-pixels/${pixel.id}/connect`, "POST")}>Connect</Button>}
             </div>
-          }
-        >
-          {form.dirty ? <p className="text-xs text-muted">Save your changes before you connect or disconnect.</p> : null}
-        </SectionCard>
-      )}
+          )} alwaysVisible dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action={["cm", "pixel", pixel ? "update" : "create"].join(".")} />
+      <SaveNotice outcome={form.outcome ?? action} onReload={form.reload} />
 
-      <SectionCard title="Pixel">
-        <div className="grid gap-3">
-          <Field id="pixel-name" label="Name" help="Shown only to you." error={err.name}>
+      <SectionCard title="Pixel" actions={pixel && (
+        pixel.status === "connected" ? <Pill tone="success">Connected</Pill> : <Pill>Not connected</Pill>
+      )}>
+        {pixel && form.dirty && <p className="text-xs text-muted">Save your changes before you connect or disconnect.</p>}
+        {pixel?.status === "disconnected" && <p className="text-xs text-muted">Connect this pixel to run it on checkout and thank-you pages.</p>}
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field id="pixel-name" label="Name" error={err.name}>
             <TextInput id="pixel-name" value={v.name} onChange={(x) => form.set("name", x)} error={err.name} />
           </Field>
+          {pixel && <Field id="pixel-type" label="Type">
+            <SettingsSelect id="pixel-type" disabled value={v.kind}>
+              <option value="custom">Custom code</option>
+              <option value="gtm">Google Tag Manager</option>
+            </SettingsSelect>
+          </Field>}
           {!pixel && (
             <RadioGroup name="pixel-kind" legend="Type" value={v.kind} onChange={(x) => form.set("kind", x)} options={[
               { value: "custom", label: "Custom code", help: "JavaScript you write, with Shopify's analytics, browser, init and customerPrivacy objects." },
@@ -154,49 +189,52 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
             ]} />
           )}
         </div>
-      </SectionCard>
-
-      {v.kind === "custom" ? (
-        <SectionCard title="Code" description='Runs in a sandbox on the checkout and thank-you pages. It cannot read the page, its payment form or its cookies. It may not contain "</script" or "<!--".'>
+        {v.kind === "custom" ? (
           <Field id="pixel-code" label="Code" error={err.code}>
-            <textarea id="pixel-code" value={v.code} rows={14} spellCheck={false} placeholder={EXAMPLE} onChange={(e) => form.set("code", e.target.value)} aria-invalid={err.code ? true : undefined}
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 font-mono text-xs text-fg" />
+            <textarea id="pixel-code" value={v.code} rows={Math.min(18, Math.max(3, v.code.split("\n").length))} spellCheck={false} placeholder={EXAMPLE} onChange={(e) => form.set("code", e.target.value)} aria-invalid={err.code ? true : undefined}
+              className="block min-h-[84px] max-h-96 w-full resize-none rounded-[var(--radius-sm)] bg-surface-strong [field-sizing:content] px-3.5 py-3 font-mono text-xs leading-5 text-fg" />
           </Field>
-        </SectionCard>
-      ) : (
-        <SectionCard title="Google Tag Manager" description="Your container loads inside the pixel's sandbox, after Consent Mode defaults that deny everything until the shopper answers. Tags that need custom HTML or custom JavaScript variables do not run there.">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field id="pixel-container" label="Container ID" help="Looks like GTM-XXXXXXX." error={err["gtm.containerId"] ?? err.gtm}>
-              <TextInput id="pixel-container" value={v.containerId} onChange={(x) => form.set("containerId", x)} error={err["gtm.containerId"]} placeholder="GTM-" />
-            </Field>
-            <Field id="pixel-server" label="Tagging server (optional)" help="The https address of your server-side tagging server, if you use one." error={err["gtm.serverUrl"]}>
-              <TextInput id="pixel-server" value={v.serverUrl} onChange={(x) => form.set("serverUrl", x)} error={err["gtm.serverUrl"]} placeholder="https://" />
-            </Field>
-          </div>
-          <div className="mt-3">
-            <CheckboxRow id="pixel-ga4" checked={v.emitGa4Events} onChange={(x) => form.set("emitGa4Events", x)} label="Also send GA4 ecommerce events" help="begin_checkout, add_shipping_info, add_payment_info and purchase, beside the checkout events." />
-          </div>
-        </SectionCard>
-      )}
-
-      <SectionCard title="Domains it may reach" description="The pixel can load scripts and images from these domains and send data to them, and to no other. One per line, such as connect.facebook.net. Wildcards, IP addresses and internal names are refused.">
-        <Field id="pixel-domains" label="Domains" error={err.allowedDomains}>
-          <textarea id="pixel-domains" value={v.allowedDomains} rows={4} spellCheck={false} onChange={(e) => form.set("allowedDomains", e.target.value)} aria-invalid={err.allowedDomains ? true : undefined}
-            className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 font-mono text-xs text-fg" />
+        ) : (
+          <SectionCard title="Google Tag Manager" description="Your container loads inside the pixel's sandbox, after Consent Mode defaults that deny everything until the shopper answers. Tags that need custom HTML or custom JavaScript variables do not run there.">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field id="pixel-container" label="Container ID" help="Looks like GTM-XXXXXXX." error={err["gtm.containerId"] ?? err.gtm}>
+                <TextInput id="pixel-container" value={v.containerId} onChange={(x) => form.set("containerId", x)} error={err["gtm.containerId"]} placeholder="GTM-" />
+              </Field>
+              <Field id="pixel-server" label="Tagging server (optional)" help="The https address of your server-side tagging server, if you use one." error={err["gtm.serverUrl"]}>
+                <TextInput id="pixel-server" value={v.serverUrl} onChange={(x) => form.set("serverUrl", x)} error={err["gtm.serverUrl"]} placeholder="https://" />
+              </Field>
+            </div>
+            <div className="mt-3">
+              <CheckboxRow id="pixel-ga4" checked={v.emitGa4Events} onChange={(x) => form.set("emitGa4Events", x)} label="Also send GA4 ecommerce events" help="begin_checkout, add_shipping_info, add_payment_info and purchase, beside the checkout events." />
+            </div>
+          </SectionCard>
+        )}
+        <Field id="pixel-domains" label="Domains it may reach" error={err.allowedDomains}>
+          <textarea id="pixel-domains" value={v.allowedDomains} rows={Math.max(1, Math.min(8, v.allowedDomains.split("\n").length))} spellCheck={false} onChange={(e) => form.set("allowedDomains", e.target.value)} aria-invalid={err.allowedDomains ? true : undefined}
+            className="block min-h-9 max-h-48 w-full resize-none [field-sizing:content] rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg" />
         </Field>
-        <div className="mt-3">
-          <Field id="pixel-cookies" label="Extra cookies (optional)" help="Cookie names beyond the common tracking cookies that the pixel's browser.cookie may read and set, one per line. A name ending in * covers every name that starts with it. Session, consent and payment cookies are never available." error={err.cookieNames}>
-            <textarea id="pixel-cookies" value={v.cookieNames} rows={2} spellCheck={false} onChange={(e) => form.set("cookieNames", e.target.value)} aria-invalid={err.cookieNames ? true : undefined}
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 font-mono text-xs text-fg" />
-          </Field>
-        </div>
+        <p className="text-xs text-muted">
+          The sandbox cannot read checkout pages, payment forms or their cookies. Only listed domains can receive data or supply scripts and images.
+          Enter one public domain per line. No wildcards, IP addresses or internal names.
+          {v.kind === "custom" && ' Code cannot contain "</script" or "<!--".'}
+        </p>
+        <Disclosure summary="For developers" openOnError>
+          <div className="space-y-3 text-xs text-muted">
+            <Field id="pixel-cookies" label="Extra cookies (optional)" help="Cookie names beyond the common tracking cookies that the pixel's browser.cookie may read and set, one per line. A name ending in * covers every name that starts with it. Session, consent and payment cookies are never available." error={err.cookieNames}>
+              <textarea id="pixel-cookies" value={v.cookieNames} rows={2} spellCheck={false} onChange={(e) => form.set("cookieNames", e.target.value)} aria-invalid={err.cookieNames ? true : undefined}
+                className="block min-h-9 max-h-48 w-full resize-none [field-sizing:content] rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg" />
+            </Field>
+          </div>
+        </Disclosure>
       </SectionCard>
 
-      <SectionCard title="Customer privacy" description="What a shopper must agree to before this pixel loads. Analytics consent is always needed, because the checkout makes no events without it.">
-        <RadioGroup name="pixel-permission" legend="Permission" value={v.permission} onChange={(x) => form.set("permission", x)} options={[
-          { value: "required", label: "Required", help: "The pixel loads once the shopper has agreed to analytics and to each purpose below." },
-          { value: "not_required", label: "Not required", help: "The pixel loads with analytics consent alone and never receives the shopper's contact details." },
-        ]} />
+      <SectionCard title="Customer privacy">
+        <div className="[&_legend]:sr-only">
+          <RadioGroup name="pixel-permission" legend="Permission" value={v.permission} onChange={(x) => form.set("permission", x)} options={[
+            { value: "required", label: "Required", help: "Loads after the shopper agrees to analytics and each purpose below." },
+            { value: "not_required", label: "Not required", help: "Loads with analytics consent alone and never gets the shopper’s contact details." },
+          ]} />
+        </div>
         {v.permission === "required" && (
           <div className="mt-3 space-y-2">
             <CheckboxRow id="pixel-marketing" checked={v.marketing} onChange={(x) => form.set("marketing", x)} label="Marketing" help="Also lets the pixel receive the shopper's email, phone and addresses." />
@@ -207,68 +245,85 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
       </SectionCard>
 
       {pixel && (
-        <SectionCard
-          title="Test pixel"
-          description="Simulate a storefront or checkout event against this saved pixel's syntax, privacy rules, and allowed domains."
-          actions={
-            <Button type="button" size="sm" variant="secondary" disabled={testing || form.dirty} onClick={() => void runPixelTest()} data-testid="run-pixel-test">
-              <Play className="mr-1.5 size-3.5" aria-hidden />
-              {testing ? "Testing..." : "Run test"}
-            </Button>
-          }
-        >
-          {form.dirty && <p className="mb-2 text-xs text-muted">Save your changes before testing.</p>}
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field id="test-pixel-event" label="Sample event">
-              <SelectInput
-                id="test-pixel-event"
-                value={testEvent}
-                onChange={setTestEvent}
-                options={[
-                  { value: "checkout_completed", label: "checkout_completed" },
-                  { value: "checkout_started", label: "checkout_started" },
-                  { value: "payment_info_submitted", label: "payment_info_submitted" },
-                  { value: "product_added_to_cart", label: "product_added_to_cart" },
-                  { value: "page_viewed", label: "page_viewed" },
-                ]}
-              />
-            </Field>
-            <Field id="test-pixel-domain" label="Test outbound domain (optional)">
-              <TextInput id="test-pixel-domain" value={testDomain} onChange={setTestDomain} placeholder="connect.facebook.net" />
-            </Field>
+        <SectionCard title="Test pixel">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 max-w-full items-center rounded-[var(--radius-sm)] border border-line-strong pl-3 text-[13px] text-dim [&_button]:border-0 [&_button]:text-[13px] [&_button]:font-medium">
+              <label className="shrink-0" htmlFor="sample-event">Example event</label>
+              <SelectInput id="sample-event" value={testEvent} options={eventNames} onChange={chooseEvent} />
+            </div>
+            <Button type="button" variant="secondary" disabled={testing || busy || form.dirty}
+              onClick={() => { setTestError(null); setTestOpen(true); }}>Test pixel</Button>
           </div>
-          <div className="mt-3 flex flex-wrap gap-4">
-            <CheckboxRow id="test-consent-analytics" checked={testConsent.analytics} onChange={(x) => setTestConsent((c) => ({ ...c, analytics: x }))} label="Analytics consent" />
-            <CheckboxRow id="test-consent-marketing" checked={testConsent.marketing} onChange={(x) => setTestConsent((c) => ({ ...c, marketing: x }))} label="Marketing consent" />
-            <CheckboxRow id="test-consent-preferences" checked={testConsent.preferences} onChange={(x) => setTestConsent((c) => ({ ...c, preferences: x }))} label="Preferences consent" />
-          </div>
-          {testError && <p role="alert" className="mt-3 text-xs text-danger">{testError}</p>}
-          {testResult && (
-            <div className="mt-3 space-y-2 rounded-[var(--radius-md)] border border-line bg-bg p-3 text-xs" data-testid="pixel-test-results">
-              <p className="font-semibold text-fg">
-                {testResult.wouldFire
-                  ? `Ready to fire on ${testResult.eventName}`
-                  : `Would not fire on ${testResult.eventName}`}
-              </p>
-              <ul className="space-y-1.5">
-                {testResult.checks.map((c) => (
-                  <li key={c.id} className="flex items-start gap-2">
-                    {c.status === "pass" ? (
-                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-fg" aria-hidden />
-                    ) : c.status === "warn" ? (
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden />
-                    ) : (
-                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-danger" aria-hidden />
-                    )}
-                    <div>
-                      <span className="font-medium text-fg">{c.label}: </span>
-                      <span className="text-muted">{c.detail}</span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+          {form.dirty && <p className="text-xs text-muted">Save your changes before testing.</p>}
+          {!form.dirty && testResult && (
+            <div className="flex items-center justify-between gap-3 text-[13px] text-muted" role="status">
+              <Pill tone={testResult.wouldFire ? "success" : "warning"}>
+                {`${testResult.wouldFire ? "Would fire" : "Would not fire"} on ${sampleLabel(testResult.eventName)}`}
+              </Pill>
+              <span>{testResult.checkedAt}</span>
             </div>
           )}
+          {testOpen && <SidePanel title="Test pixel" onClose={() => { if (!testing) setTestOpen(false); }}
+            footer={<div className="flex w-full justify-end gap-2">
+              <Button type="button" variant="secondary" disabled={testing} onClick={() => setTestOpen(false)}>Cancel</Button>
+              <Button type="button" disabled={testing || busy || form.dirty} onClick={() => void runPixelTest()} data-testid="run-pixel-test">{testing ? "Testing…" : "Test pixel"}</Button>
+            </div>}>
+            <fieldset disabled={testing}>
+              <div className="grid gap-4">
+                <Field id="test-pixel-event" label="Example event">
+                  <SelectInput id="test-pixel-event" value={testEvent} onChange={chooseEvent} options={eventChoices} />
+                </Field>
+                <Field id="test-pixel-domain" label="Domain">
+                  <TextInput id="test-pixel-domain" value={testDomain} onChange={value => { setTestDomain(value); clearTest(); }} placeholder="Optional" />
+                </Field>
+              </div>
+              <div className="mt-4 grid gap-4">
+                <CheckboxRow id="test-consent-analytics" checked={testConsent.analytics} onChange={(x) => changeConsent("analytics", x)} label="Analytics consent" />
+                <CheckboxRow id="test-consent-marketing" checked={testConsent.marketing} onChange={(x) => changeConsent("marketing", x)} label="Marketing consent" />
+                <CheckboxRow id="test-consent-preferences" checked={testConsent.preferences} onChange={(x) => changeConsent("preferences", x)} label="Preferences consent" />
+              </div>
+            </fieldset>
+            <p className="mt-4 text-xs text-muted">Simulation only. No live event is sent. Checks the saved pixel’s syntax, privacy rules and allowed domains.</p>
+            {testError && <p role="alert" className="mt-3 text-xs text-danger">{testError}</p>}
+            {testResult && (
+              <div className="mt-3 space-y-2 rounded-[var(--radius-md)] border border-line bg-bg p-3 text-[13px]" data-testid="pixel-test-results">
+                <p className="font-semibold text-fg">
+                  {testResult.wouldFire
+                    ? `Ready to fire on ${sampleLabel(testResult.eventName)}`
+                    : `Would not fire on ${sampleLabel(testResult.eventName)}`}
+                </p>
+                <ul className="space-y-1.5">
+                  {testResult.checks.map(c => {
+                    const event = sampleLabel(testResult.eventName);
+                    const label = c.id === "domain" ? "Domains it may reach" : c.id === "subscription" ? event : c.label;
+                    let detail = c.detail;
+                    if (c.id === "domain") {
+                      detail = c.status === "pass" ? `${testDomain.trim()} is allowed.` : `${testDomain.trim()} is blocked because it is not on the list.`;
+                    } else if (c.id === "subscription") {
+                      detail = c.status === "pass" ? "The pixel listens for this event."
+                        : testResult.subscribedEvents.length ? `The pixel listens for ${testResult.subscribedEvents.map(sampleLabel).join(", ")} instead.`
+                        : "No event subscription was found in the pixel code.";
+                    }
+                    return (
+                      <li key={c.id} className="flex items-start gap-2">
+                        {c.status === "pass" ? (
+                          <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-fg" aria-hidden />
+                        ) : c.status === "warn" ? (
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden />
+                        ) : (
+                          <XCircle className="mt-0.5 size-3.5 shrink-0 text-danger" aria-hidden />
+                        )}
+                        <div>
+                          <span className="font-medium text-fg">{label}: </span>
+                          <span className="text-muted">{detail}</span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+          </SidePanel>}
         </SectionCard>
       )}
     </div>

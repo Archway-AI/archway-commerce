@@ -13,9 +13,9 @@ afterEach(() => vi.unstubAllGlobals());
 const ids = (role: "owner" | "staff" | "agent", scopes?: string[]) => navForRole(role, scopes).flatMap((g) => g.items.flatMap((i) => [i.id, ...(i.children ?? []).map((c) => c.id)]));
 
 describe("Finance in the sidebar", () => {
-  it("shows an owner Finance with Payouts as its only child", () => {
+  it("shows an owner Finance with its three detail tabs", () => {
     const finance = navForRole("owner")[0]!.items.find((i) => i.id === "finance");
-    expect(finance?.children?.map((c) => c.label)).toEqual(["Payouts"]);
+    expect(finance?.children?.map((c) => c.label)).toEqual(["Payouts", "Transactions", "Chargebacks"]);
     expect(finance?.children?.[0]?.href).toBe("/finance/payouts");
   });
   it("hides it from staff and agents until /me reports the finance scope", () => {

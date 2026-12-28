@@ -152,3 +152,9 @@ export function returnTimelineEvents(returns: readonly ReturnView[]): ReturnEven
   }
   return events;
 }
+
+export function matchesReturn(item: ReturnView, query: string): boolean {
+  const term = query.trim().toLowerCase();
+  return [item.name, item.order?.name, item.order?.number, returnStatusWord(item.status), item.isExchange ? "Exchange" : "Return"]
+    .some(value => value != null && String(value).toLowerCase().includes(term));
+}

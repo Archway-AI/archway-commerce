@@ -24,43 +24,60 @@ export default async function DraftsPage({ searchParams }: { searchParams: Promi
     getShopTimezone(session),
   ]);
   let drafts = res.ok ? res.data.draftOrders : [];
+  const tags = [...new Set(drafts.flatMap(d => d.tags ?? []))];
+  if (params.tag) drafts = drafts.filter(d => d.tags?.includes(params.tag!));
   if (params.status) drafts = drafts.filter((d) => d.status === params.status);
   if (params.q) drafts = drafts.filter((d) => `${d.name} ${d.email ?? ""}`.toLowerCase().includes(params.q!.toLowerCase()));
 
-  const rows: IndexRow[] = drafts.map((d) => ({
-    id: d.id,
-    label: `draft ${d.name}`,
-    version: d.version,
-    cells: {
-      draft: <Link href={`/drafts/${d.id}`} prefetch={false} className="font-semibold hover:underline">{d.name}</Link>,
-      date: relativeDate(d.created, new Date(), timeZone),
-      customer: d.email ?? "No customer",
-      status: <PlainBadge label={d.status === "completed" ? "Completed" : "Open"} tone={d.status === "completed" ? "neutral" : "warning"} />,
-      items: d.lines.reduce((n, l) => n + l.quantity, 0),
-      tags: d.tags && d.tags.length > 0 ? d.tags.join(", ") : "",
-      total: formatMoney(d.totals.totalMinor, d.currency),
-    },
-  }));
+  const rows: IndexRow[] = drafts.map((d) => {
+    const quantity = d.lines.reduce((n, l) => n + l.quantity, 0);
+    const date = relativeDate(d.created, new Date(), timeZone);
+    return {
+      id: d.id,
+      label: `Draft ${d.name}`,
+      canDelete: d.status === "open",
+      version: d.version,
+      cells: {
+        draft: <><Link href={`/drafts/${d.id}`} prefetch={false} className="font-medium hover:underline">{d.name.startsWith("#") ? d.name : `#${d.name}`}</Link>
+          <span className="stock-phone text-[13px] text-muted"> · {date} · {quantity} {quantity === 1 ? "item" : "items"}</span></>,
+        date: <span className="text-[13px] text-muted">{date}</span>,
+        customer: d.email ?? "No customer",
+        status: <PlainBadge label={d.status === "completed" ? "Completed" : "Open"} tone={d.status === "completed" ? "neutral" : "warning"} />,
+        items: quantity,
+        tags: d.tags && d.tags.length > 0 ? d.tags.join(", ") : "",
+        total: formatMoney(d.totals.totalMinor, d.currency),
+      },
+    };
+  });
 
   return (
-    <Page title="Drafts" primary={{ label: "Create order", action: "cm.draft_order.create", href: "/drafts/new" }}>
+    <Page title="Orders" primary={{ label: "Create order", action: "cm.draft_order.create", href: "/drafts/new" }}>
       <IndexTable
         resource="drafts"
+        // The draft endpoint caps the list at 50 without a cursor.
+        truncated={res.ok && res.data.draftOrders.length >= 50}
         staffId={session.principal.id}
         columns={[
           { key: "draft", label: "Draft" },
           { key: "date", label: "Date" },
           { key: "customer", label: "Customer" },
           { key: "status", label: "Status" },
-          { key: "items", label: "Items" },
+          { key: "items", label: "Items", align: "right" },
           { key: "tags", label: "Tags", defaultHidden: true },
           { key: "total", label: "Total", align: "right" },
         ]}
         rows={rows}
-        filters={[{ key: "status", label: "Status", type: "select", options: [{ value: "open", label: "Open" }, { value: "completed", label: "Completed" }] }]}
+        filters={[
+          { key: "tag", label: "Tagged with", type: "text" },
+          { key: "status", label: "Status", type: "select", options: [{ value: "open", label: "Open" }, { value: "completed", label: "Completed" }] },
+        ]}
         params={params}
+        tabs={[
+          { key: "open", label: "Open", query: "status=open" },
+          { key: "completed", label: "Completed", query: "status=completed" },
+        ]}
         views={views}
-        availableTags={[...new Set(drafts.flatMap((d) => d.tags ?? []))]}
+        availableTags={tags}
         bulkActions={[
           {
             label: "Add tags",
@@ -87,7 +104,7 @@ export default async function DraftsPage({ searchParams }: { searchParams: Promi
             method: "DELETE",
             path: "/draft-orders/{id}?expectedVersion={version}",
             tone: "danger",
-            confirm: "Delete {n} draft order(s)?",
+            confirm: "Delete the selected open drafts? Existing orders are kept. This cannot be undone.",
             overflow: true,
           },
         ]}

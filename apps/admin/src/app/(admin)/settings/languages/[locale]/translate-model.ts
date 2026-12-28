@@ -38,7 +38,7 @@ export type Filter = (typeof FILTERS)[number]["value"];
 
 const FIELD_LABELS: Record<string, string> = {
   title: "Title", body_html: "Description", summary_html: "Summary",
-  meta_title: "SEO title", meta_description: "SEO description", body: "Content",
+  meta_title: "SEO title", meta_description: "Meta description", body: "Content",
 };
 
 export const fieldLabel = (key: string): string => FIELD_LABELS[key] ?? key.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());

@@ -14,10 +14,10 @@ const row = (over: Partial<Row>): Row => ({
 const render = (domains: Row[], isOwner = true) => renderToStaticMarkup(createElement(DomainManager, { domains, isOwner }));
 
 describe("Settings > Domains self-serve", () => {
-  it("offers an owner Connect existing domain, and for a waiting domain the TXT record, Verify connection and Remove", () => {
-    const html = render([row({})]);
-    for (const text of ["Connect existing domain", "_archway-verify.shop.example.com", "archway-verify=0123456789abcdef0123456789abcdef", "TXT",
-      "Verify connection", "Remove"]) expect(html).toContain(text);
+  it("offers an owner Connect domain, and for a waiting domain the TXT record, Check again and Remove", () => {
+    const html = render([row({})]) + renderToStaticMarkup(createElement(DomainManager, { domains: [], isOwner: true, connectOnly: true }));
+    for (const text of ["Connect domain", "_archway-verify.shop.example.com", "archway-verify=0123456789abcdef0123456789abcdef", "TXT",
+      "Check again", "Remove"]) expect(html).toContain(text);
   });
 
   it("lets an owner remove a connected domain but never offers it for the permanent or storefront domain", () => {
@@ -31,8 +31,8 @@ describe("Settings > Domains self-serve", () => {
     expect(render([row({ verified: true, status: "connected", records: [], challenge: null })], false)).toBe("");
     const staff = render([row({})], false);
     expect(staff).toContain("Only a store owner can connect, verify or remove a domain");
-    expect(staff).not.toContain("Verify connection");
-    expect(staff).not.toContain("Connect existing domain");
+    expect(staff).not.toContain("Check again");
+    expect(staff).not.toContain("Connect domain");
   });
 
   it("reads what an owner typed as a host name, and refuses what is not one", () => {

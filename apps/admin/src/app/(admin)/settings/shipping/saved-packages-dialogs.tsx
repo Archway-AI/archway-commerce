@@ -11,7 +11,7 @@ import {
 
 type DialogProps = { open: boolean; onOpenChange: (open: boolean) => void };
 const KIND_OPTIONS = PACKAGE_KINDS.map((value) => ({ value, label: PACKAGE_KIND_LABELS[value] }));
-const SIDES = [["lengthMm", "Length (mm)"], ["widthMm", "Width (mm)"], ["heightMm", "Height (mm)"]] as const;
+const SIDES = [["lengthMm", "Length"], ["widthMm", "Width"], ["heightMm", "Height"]] as const;
 
 export function PackageDialog({ open, onOpenChange, pkg }: DialogProps & { pkg?: PackageView | undefined }) {
   const id = useId();
@@ -28,6 +28,7 @@ export function PackageDialog({ open, onOpenChange, pkg }: DialogProps & { pkg?:
     const found = validatePackageForm(form);
     setErrors(found);
     if (Object.keys(found).length) return;
+    if (form.isDefault && !pkg?.isDefault && !window.confirm("Use this package for live carrier rates? It replaces any current default.")) return;
     if (pkg) return void write.run({ kind: "update", pkg, form });
     const request = JSON.stringify(packageBody(form));
     if (key.current?.request !== request) key.current = { request, key: crypto.randomUUID() };
@@ -35,26 +36,33 @@ export function PackageDialog({ open, onOpenChange, pkg }: DialogProps & { pkg?:
   }
 
   return (
-    <ActionDialog open={open} onOpenChange={onOpenChange} title={pkg ? "Edit package" : "Add package"} action={pkg ? "cm.package.update" : "cm.package.create"}
+    <ActionDialog open={open} onOpenChange={onOpenChange} title={pkg ? "Edit package" : "Add shipping package"} action={pkg ? "cm.package.update" : "cm.package.create"}
       submitLabel={pkg ? "Save" : "Add package"} busyLabel="Saving…" busy={write.busy} outcome={write.outcome} onReload={write.reload} onSubmit={submit}>
-      <Field id={`${id}-name`} label="Name" error={errorOf("name")}>
+      <Field id={`${id}-name`} label="Name" help="Up to 120 characters." error={errorOf("name")}>
         <TextInput id={`${id}-name`} value={form.name} placeholder="Small box" error={errorOf("name")} onChange={(v) => set("name", v.slice(0, PACKAGE_NAME_MAX + 1))} />
       </Field>
       <Field id={`${id}-kind`} label="Type">
         <SelectInput id={`${id}-kind`} value={form.kind} options={KIND_OPTIONS} onChange={(v) => set("kind", v as PackageKind)} />
       </Field>
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid gap-3">
         {SIDES.map(([field, label]) => (
           <Field key={field} id={`${id}-${field}`} label={label} error={errorOf(field)}>
-            <TextInput id={`${id}-${field}`} type="number" value={form[field]} error={errorOf(field)} onChange={(v) => set(field, v)} />
+            <div className="relative">
+              <TextInput id={`${id}-${field}`} type="number" value={form[field]} error={errorOf(field)} onChange={(v) => set(field, v)} />
+              <span className="pointer-events-none absolute inset-y-0 right-8 flex items-center text-xs text-muted">mm</span>
+            </div>
           </Field>
         ))}
       </div>
-      <Field id={`${id}-weight`} label="Empty weight (g)" help="What the package weighs with nothing in it. Added to the items' weight when rates are quoted." error={errorOf("emptyWeightGrams")}>
-        <TextInput id={`${id}-weight`} type="number" value={form.emptyWeightGrams} placeholder="0" error={errorOf("emptyWeightGrams")} onChange={(v) => set("emptyWeightGrams", v)} />
+      <Field id={`${id}-weight`} label="Empty weight" help="Optional, 0 to 100,000 grams. Added to the items' weight when rates are quoted." error={errorOf("emptyWeightGrams")}>
+        <div className="relative">
+          <TextInput id={`${id}-weight`} type="number" value={form.emptyWeightGrams} error={errorOf("emptyWeightGrams")} onChange={(v) => set("emptyWeightGrams", v)} />
+          <span className="pointer-events-none absolute inset-y-0 right-8 flex items-center text-xs text-muted">g</span>
+        </div>
       </Field>
       <CheckboxRow id={`${id}-default`} checked={form.isDefault} onChange={(v) => set("isDefault", v)} label="Use as the default package"
         help="Live carrier rates pack items in the default package. Another default package loses the mark." />
+      <p className="text-xs text-muted">Each side must be 1 to 5,000 mm.</p>
     </ActionDialog>
   );
 }
@@ -73,7 +81,7 @@ export function DeletePackageDialog({ open, onOpenChange, pkg }: DialogProps & {
 export function MakeDefaultDialog({ open, onOpenChange, pkg }: DialogProps & { pkg: PackageView }) {
   const write = useShippingWrite(() => onOpenChange(false), savedPackageAction);
   return (
-    <ActionDialog open={open} onOpenChange={onOpenChange} title="Set default package" action="cm.package.update" submitLabel="Set as default" busyLabel="Saving…"
+    <ActionDialog confirmation open={open} onOpenChange={onOpenChange} title="Set default package" action="cm.package.update" submitLabel="Set as default" busyLabel="Saving…"
       busy={write.busy} outcome={write.outcome} onReload={write.reload} onSubmit={() => void write.run({ kind: "make_default", pkg })}>
       <p className="text-sm">{`Use ${pkg.name} as the default package? The current default loses the mark.`}</p>
     </ActionDialog>

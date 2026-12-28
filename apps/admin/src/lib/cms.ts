@@ -80,3 +80,9 @@ export function contentWriteError(status: number, error: string | null, userErro
     : detail || "Could not save this change. Check the fields and try again.";
   return { kind: "error" as const, text };
 }
+
+export function updatedOn(timestamp: string | undefined, day: string) {
+  if (!day) return true;
+  if (!timestamp || !Number.isFinite(Date.parse(timestamp))) return false;
+  return new Date(timestamp).toISOString().slice(0, 10) === day;
+}

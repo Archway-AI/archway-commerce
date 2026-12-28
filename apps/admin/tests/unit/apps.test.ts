@@ -362,3 +362,16 @@ describe("GitHub source app helpers", () => {
     expect(breadcrumbsForPath("/settings/apps/install").at(-1)?.label).toBe("Install from GitHub");
   });
 });
+
+it("offers common permissions only when available and locks the implied view permission", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { ScopePicker } = await import("../../src/app/(admin)/settings/apps/scope-picker.tsx");
+  const out = renderToStaticMarkup(createElement(ScopePicker, {
+    compact: true, scopes: SCOPES.filter(s => s.handle.endsWith("_orders") && s.kind === "admin"),
+    value: ["write_orders"], onChange: () => {},
+  }));
+  expect(out).toMatch(/<button(?=[^>]*disabled)(?=[^>]*aria-checked="true")[^>]*aria-label="View orders"/);
+  expect(out).toContain("Edit orders");
+  expect(out).not.toContain("View customers");
+});

@@ -1,5 +1,5 @@
+import AppsPage from "../apps/page.tsx";
 import type { Metadata } from "next";
-import { SettingsFrame } from "../../../../components/settings-screen.tsx";
 import { bulkOperationRow } from "../../../../lib/bulk-operations.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { BulkOperationsTable } from "./bulk-operations-table.tsx";
@@ -15,8 +15,9 @@ export default async function BulkOperationsPage() {
   const rows = operations.map((op) => bulkOperationRow(op, session.principal.timezone));
 
   return (
-    <SettingsFrame title="Bulk operations" subtitle="Large exports and imports that apps ran on this store. Showing the latest runs, newest first.">
+    <>
+      <AppsPage />
       {error ? <div role="alert" className="banner banner-err">{error}</div> : <BulkOperationsTable rows={rows} />}
-    </SettingsFrame>
+    </>
   );
 }

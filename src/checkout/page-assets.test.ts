@@ -150,7 +150,7 @@ describe("checkout.js", () => {
     const discountListeners: Record<string, ((event: unknown) => void)[]> = {};
     const discountForm = element({ addEventListener: (name: string, fn: (event: unknown) => void) => { (discountListeners[name] ??= []).push(fn); } });
     const discountApply = element({ disabled: false });
-    const discountInput = element({ value: "" });
+    const discountInput = element({ value: "", focused: false, focus() { discountInput.focused = true; } });
     const discountError = element({ textContent: "" });
     const bySelector: Record<string, unknown> = { "#discount-form": discountForm, "#discount-apply": discountApply, "#f-discount": discountInput, "#e-discount": discountError, "#checkout-error": errorBox, "#stripe-retry": retry, "#stripe-loading": loading, "#pay": pay, "#checkout-form": form, "#f-country": countrySelect, "#f-marketing": marketingBox, "#delivery-fields": deliveryBox, ...(opts.email ? { "#f-email": element({ value: opts.email }) } : {}), ...(opts.fields?.email !== undefined ? { "#f-email": fields.email } : {}) };
     const addressSlot = element();
@@ -204,7 +204,11 @@ describe("checkout.js", () => {
     const clickRemove = (code: string) => { for (const fn of discountListeners.click ?? []) fn({ target: { dataset: { removeCode: code } } }); };
     /** The shopper presses Pay. */
     const submit = async () => { for (const fn of formListeners.submit ?? []) await (fn as (event: unknown) => unknown)({ preventDefault() {} }); };
-    return { log, win, stripe, root, addressSlot, expressBox, marketingBox, submit, pickRate, pickShipment, discountApply, typeDiscount, submitDiscount, clickRemove, discountError, changeCountry, changeMarketing, typeInto, fields, stripeScript: scripts[0], scripts, retry, loading, pay, finish, fail, clickRetry, flush, shown: () => shown, reloads: () => win.location.reloads };
+    const editPhone = (value: string, event: "input" | "focusout") => {
+      const target = Object.assign(fields.phone, { value, closest: () => true });
+      for (const fn of formListeners[event] ?? []) (fn as (event: unknown) => void)({ target });
+    };
+    return { editPhone, log, win, stripe, root, addressSlot, expressBox, marketingBox, submit, pickRate, pickShipment, discountApply, typeDiscount, discountInput, submitDiscount, clickRemove, discountError, changeCountry, changeMarketing, typeInto, fields, stripeScript: scripts[0], scripts, retry, loading, pay, finish, fail, clickRetry, flush, shown: () => shown, reloads: () => win.location.reloads };
   }
   // The deadlines the script starts are real timers in most tests. Clear them when the suite ends, so a 20 s deadline cannot fire after the
   // fake browser is gone.
@@ -963,6 +967,16 @@ describe("checkout.js", () => {
 
     const ready = (made: Created) => made.handlers.ready({ elementType: "address" });
 
+    test("a phone error locks Pay until the phone is corrected", async () => {
+      const page = await addressPage();
+      paymentReady();
+      assert.equal(page.pay.disabled, false);
+      page.editPhone("555", "focusout");
+      assert.equal(page.pay.disabled, true);
+      page.editPhone("+14165550100", "input");
+      assert.equal(page.pay.disabled, false);
+    });
+
     test("off: no address element is created, whatever Stripe.js offers", async () => {
       const sdk = fakeCheckout();
       await runScript({ stripeAtStart: true, root: { shipping: "1" }, fields: { ...ADDRESS_FIELDS }, countries: ["CA"], stripe: sdk.stripe });
@@ -1146,6 +1160,19 @@ describe("checkout.js", () => {
   });
 
   describe("the order summary's discount code box", () => {
+    test("a refused discount blocks payment until cleared, even when payment becomes ready later", async () => {
+      await withFetch({ status: 422, body: { error: "Expired" } }, async () => {
+        const page = await runScript({ stripeAtStart: true });
+        page.submitDiscount("EXPIRED");
+        await page.flush();
+        paymentReady();
+        assert.equal(page.pay.disabled, true);
+        page.typeDiscount("");
+        assert.equal(page.pay.disabled, false);
+        assert.equal(page.discountError.textContent, "");
+      });
+    });
+
     test("Apply is disabled when blank and while busy, then active again after a refusal", async () => {
       await withFetch({ status: 422, body: { error: "Expired" } }, async (posts) => {
         const page = await runScript({ stripeAtStart: false });
@@ -1194,10 +1221,11 @@ describe("checkout.js", () => {
 
     test("a refused code is said in the box and the page stays; any other failure gets a plain message", async () => {
       await withFetch({ status: 422, body: { error: "Enter a valid discount code" } }, async () => {
-        const { submitDiscount, flush, reloads, discountError } = await runScript({ stripeAtStart: false });
+        const { submitDiscount, flush, reloads, discountError, discountInput } = await runScript({ stripeAtStart: false });
         submitDiscount("NOPE");
         await flush();
         assert.equal(discountError.textContent, "Enter a valid discount code");
+        assert.equal(discountInput.focused, true);
         assert.equal(reloads(), 0);
       });
       await withFetch({ status: 404, body: { error: "Not found" } }, async () => {

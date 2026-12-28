@@ -1,3 +1,4 @@
+import { MetricStrip } from "@archwayai/ui/ui";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { PlainBadge } from "../../../components/badges.tsx";
@@ -71,14 +72,14 @@ export default async function AbandonedCheckoutsPage({
       },
       cells: {
         checkout: (
-          <RowLink href={`/abandoned-checkouts/${item.id}`}>{item.checkoutNumber}</RowLink>
+          <RowLink strong={false} href={`/abandoned-checkouts/${item.id}`}>{item.checkoutNumber}</RowLink>
         ),
-        date: <span className="whitespace-nowrap">{relativeDate(item.lastActivityAt, now, timeZone)}</span>,
+        date: <span className="whitespace-nowrap text-[13px] text-muted">{relativeDate(item.lastActivityAt, now, timeZone)}</span>,
         customer: (
           <div className="min-w-0">
-            <span className="block max-w-[220px] truncate" title={customerLabel}>{customerLabel}</span>
+            <span className="block break-words" title={customerLabel}>{customerLabel}</span>
             {item.customerName && item.buyerEmail && !item.customerRedacted && (
-              <span className="block max-w-[220px] truncate text-xs text-muted">{item.buyerEmail}</span>
+              <span className="block break-words text-xs text-muted">{item.buyerEmail}</span>
             )}
           </div>
         ),
@@ -106,7 +107,7 @@ export default async function AbandonedCheckoutsPage({
         checkoutStatus: <PlainBadge label={checkout.label} tone={checkout.tone} />,
         items: (
           <span className="whitespace-nowrap">
-            {item.itemCount} {item.itemCount === 1 ? "item" : "items"}
+            {item.itemCount}
           </span>
         ),
         total: <span className="whitespace-nowrap">{formatMoney(item.totalMinor, item.currency)}</span>,
@@ -125,46 +126,30 @@ export default async function AbandonedCheckoutsPage({
       title="Abandoned checkouts"
       secondary={[
         {
-          label: "Recovery email template",
+          label: "Recovery email", variant: "outline",
           action: "notifications.view",
           href: "/settings/notifications/abandoned_checkout",
         },
       ]}
     >
-      <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5" data-testid="abandoned-summary">
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Total tracked</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{counts.all}</div>
-        </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Not recovered</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{counts.notRecovered}</div>
-        </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Recovered</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{counts.recovered}</div>
-        </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Blocked</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{counts.blocked}</div>
-        </div>
-        <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3">
-          <div className="text-xs text-muted">Archived</div>
-          <div className="mt-1 text-lg font-semibold text-fg">{counts.archived}</div>
-        </div>
-      </div>
-
       <IndexTable
+        summary={res.ok && <MetricStrip label="Tracked checkouts" data-testid="abandoned-summary" className="max-sm:grid-cols-2! max-sm:[&>div:first-child]:col-span-2 max-sm:[&>div]:py-2! [&_dt]:text-[13px]! [&>div]:py-3" items={[
+        { label: "Total tracked", value: counts.all },
+        { label: "Not recovered", value: counts.notRecovered },
+        { label: "Recovered", value: counts.recovered },
+        { label: "Blocked", value: res.data.counts.blocked },
+        { label: "Archived", value: res.data.counts.archived },
+      ]} />}
         resource="abandoned_checkouts"
         staffId={session.principal.id}
         columns={[
           { key: "checkout", label: "Checkout", sortable: true },
           { key: "date", label: "Last activity", sortable: true },
           { key: "customer", label: "Customer", sortable: true },
-          { key: "emailStatus", label: "Email status" },
-          { key: "recoveryStatus", label: "Recovery status" },
+          { key: "emailStatus", label: "Email" },
+          { key: "recoveryStatus", label: "Recovery" },
           { key: "checkoutStatus", label: "Session" },
-          { key: "items", label: "Items" },
+          { key: "items", label: "Items", align: "right" },
           { key: "total", label: "Total", align: "right", sortable: true },
         ]}
         rows={rows}
@@ -247,7 +232,7 @@ export default async function AbandonedCheckoutsPage({
         views={views}
         prevHref={prevHref}
         nextHref={nextHref}
-        searchPlaceholder="Search by checkout, email, customer, or product"
+        searchPlaceholder="Search email, customer or product"
         empty={{
           icon: "orders",
           text: "Abandoned checkouts will appear here when customers start checkout and leave before completing payment.",

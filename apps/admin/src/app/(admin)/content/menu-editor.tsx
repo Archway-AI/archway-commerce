@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { callAdminApi, GovernedFeedback, type ActionFeedback } from "@/components/governed-notice.tsx";
 import { Page } from "@/components/page.tsx";
@@ -35,17 +35,7 @@ export function MenuEditor({ initial }: { initial: MenuDetail }) {
   const details = useRef<HTMLFormElement>(null);
   const dirty = editingItem || JSON.stringify(draft) !== JSON.stringify(saved);
 
-  useEffect(() => {
-    if (!dirty) return;
-    const navigation = (window as Window & { navigation?: EventTarget }).navigation;
-    function guardTraversal(event: Event) {
-      const nav = event as Event & { navigationType: string; destination: { sameDocument: boolean } };
-      if (nav.navigationType === "traverse" && nav.destination.sameDocument && nav.cancelable &&
-        !window.confirm("Leave this page? Changes you made are not saved.")) nav.preventDefault();
-    }
-    navigation?.addEventListener("navigate", guardTraversal);
-    return () => navigation?.removeEventListener("navigate", guardTraversal);
-  }, [dirty]);
+  const [reset, setReset] = useState(0);
 
   async function submit(method: "PATCH" | "DELETE") {
     if (busy) return;
@@ -66,7 +56,12 @@ export function MenuEditor({ initial }: { initial: MenuDetail }) {
     setBusy(true);
     try {
       const result = await callAdminApi<{ version: number }>(`/menus/${initial.id}`, {
-        method, body: method === "DELETE" ? { expectedVersion: version } : payload,
+        method, body: method === "DELETE" ? { expectedVersion: version } : {
+          expectedVersion: version,
+          ...(draft.title !== saved.title && { title: payload.title }),
+          ...(draft.handle !== saved.handle && { handle: payload.handle }),
+          ...(JSON.stringify(draft.items) !== JSON.stringify(saved.items) && { items: payload.items }),
+        },
       });
       if (result.pending) setFeedback({ kind: "pending", ...result.pending });
       else if (!result.ok) setFeedback({ kind: "error", message: result.error ?? "The engine refused this change." });
@@ -90,28 +85,31 @@ export function MenuEditor({ initial }: { initial: MenuDetail }) {
     }
   }
 
-  return <Page title={saved.title} breadcrumb={[{ label: "Menus", href: listPath }]} primary={
-    <Button type="button" variant="destructive-outline" size="sm" disabled={busy}
+  return <Page title={saved.title} breadcrumb={[{ label: "Content", href: listPath }]} primary={
+    <Button type="button" variant="secondary" size="sm" disabled={busy}
       data-archway-action="cm.menu.delete" onClick={() => setConfirmDelete(true)}>Delete menu</Button>
   }>
-    <SaveBar dirty={dirty} saving={busy} action="cm.menu.update" onSave={() => void submit("PATCH")}
-      onDiscard={() => { setDraft(saved); setFeedback(null); }} />
+    <SaveBar alwaysVisible disabled={editingItem} dirty={dirty} saving={busy} action="cm.menu.update" onSave={() => void submit("PATCH")}
+      onDiscard={() => { setReset(n => n + 1); setEditingItem(false); setDraft(saved); setFeedback(null); }} />
     <div className="space-y-4">
       <GovernedFeedback feedback={feedback} />
+      <p>When saved, shoppers see these links wherever this menu is used. Changing the handle can disconnect the menu from your theme.</p>
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <MenuTree key={reset} items={draft.items} disabled={busy} onEditingChange={setEditingItem}
+        onChange={items => setDraft(current => ({ ...current, items }))} />
       <Card title="Menu details">
         <form ref={details} onSubmit={event => { event.preventDefault(); if (dirty) void submit("PATCH"); }}
-          className="grid gap-4 sm:grid-cols-2">
-          <div><Label htmlFor="menu-title">Title</Label><Input id="menu-title" required maxLength={255}
+          className="grid gap-4">
+          <div><Label className="text-[13px]" htmlFor="menu-title">Title</Label><Input id="menu-title" required maxLength={255}
             disabled={busy} value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })} /></div>
           <div><Label htmlFor="menu-handle">Handle</Label><Input id="menu-handle" required maxLength={255}
             disabled={busy} value={draft.handle} onChange={event => setDraft({ ...draft, handle: event.target.value })} /></div>
         </form>
       </Card>
-      <MenuTree items={draft.items} disabled={busy} onEditingChange={setEditingItem}
-        onChange={items => setDraft(current => ({ ...current, items }))} />
+      </div>
     </div>
-    <ConfirmDialog open={confirmDelete} onOpenChange={setConfirmDelete} title="Delete menu?"
-      description={`“${saved.title}” and all its menu items will be removed from your store.`}
+    <ConfirmDialog open={confirmDelete} onOpenChange={setConfirmDelete} title={`Delete ${saved.title}?`}
+      description="Links in this menu will no longer appear where the store uses it. Deleting removes the menu and all its items."
       confirmLabel="Delete menu" danger busy={busy} onConfirm={() => void submit("DELETE")} />
   </Page>;
 }

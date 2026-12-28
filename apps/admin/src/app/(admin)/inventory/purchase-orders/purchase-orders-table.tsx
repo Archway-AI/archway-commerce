@@ -1,8 +1,9 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { DataTable, type Column } from "../../../../components/inv-ui/data-table.tsx";
 import { FormDialog } from "../../../../components/inv-ui/form-dialog.tsx";
 import { Money } from "../../../../components/inv-ui/money.tsx";
@@ -25,6 +26,7 @@ export type PurchaseOrderTableRow = {
   status: PurchaseOrderStatus;
   version: number;
   receivedQuantity: number;
+  outstanding: number | null;
   totalQuantity: number;
   expectedLabel: string;
   totalAmount: string;
@@ -46,7 +48,6 @@ export function PurchaseOrdersTable({
   const [confirmKind, setConfirmKind] = useState<BulkActionKind | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const rowIds = useMemo(() => new Set(rows.map((r) => r.id)), [rows]);
   const activeSelection = useMemo(() => {
@@ -63,9 +64,6 @@ export function PurchaseOrdersTable({
   const allSelected = rows.length > 0 && activeSelection.size === rows.length;
   const someSelected = activeSelection.size > 0 && !allSelected;
 
-  useEffect(() => {
-    if (selectAllRef.current) selectAllRef.current.indeterminate = someSelected;
-  }, [someSelected]);
 
   const eligibility = useMemo(
     () => purchaseOrderBulkEligibility(rows, activeSelection),
@@ -141,22 +139,20 @@ export function PurchaseOrdersTable({
       key: "select",
       width: "2.5rem",
       header: (
-        <input
-          ref={selectAllRef}
-          type="checkbox"
+        <SharedCheckbox
+
           aria-label="Select all purchase orders"
-          checked={allSelected}
-          onChange={toggleAll}
+          checked={someSelected ? "indeterminate" : allSelected}
+          onCheckedChange={toggleAll}
           disabled={rows.length === 0 || busy}
-          className="size-4 rounded border-line-strong align-middle"
+          className="size-4 rounded border-line-strong align-middle pointer-fine:opacity-0 hover:opacity-100 focus-visible:opacity-100 aria-checked:opacity-100"
         />
       ),
       cell: (po) => (
-        <input
-          type="checkbox"
+        <SharedCheckbox
           aria-label={`Select ${po.name}`}
           checked={activeSelection.has(po.id)}
-          onChange={() => toggleOne(po.id)}
+          onCheckedChange={() => toggleOne(po.id)}
           disabled={busy}
           className="size-4 rounded border-line-strong align-middle"
         />
@@ -171,6 +167,10 @@ export function PurchaseOrdersTable({
             {po.name}
           </Link>
           {po.referenceNumber ? <p className="text-xs text-muted">{po.referenceNumber}</p> : null}
+          <p className="text-xs text-muted sm:hidden">{po.supplierName}</p>
+          <p className="text-xs text-muted md:hidden">{po.destinationName}</p>
+          <p className="text-xs text-muted lg:hidden">Expected <span className="whitespace-nowrap">{po.expectedLabel}</span></p>
+          {po.status !== "DRAFT" && <p className="text-xs sm:hidden">Received {po.receivedQuantity} of {po.totalQuantity}</p>}
         </div>
       ),
     },
@@ -179,6 +179,7 @@ export function PurchaseOrdersTable({
     {
       key: "status",
       header: "Status",
+      className: "sm:min-w-32 text-[13px]",
       cell: (po) => <StatusBadge label={PO_STATUS[po.status].label} tone={PO_STATUS[po.status].tone} />,
     },
     {
@@ -188,14 +189,19 @@ export function PurchaseOrdersTable({
         po.status === "DRAFT" ? (
           <span className="text-muted">—</span>
         ) : (
-          `${po.receivedQuantity} of ${po.totalQuantity}`
+          <span className="inline-flex items-center gap-2 whitespace-nowrap text-[13px]">
+            {po.totalQuantity > 0 && <span className="h-1 w-16 overflow-hidden rounded-full bg-surface-strong" aria-hidden>
+              <span className="block h-full bg-fg" style={{ width: `${100 * po.receivedQuantity / po.totalQuantity}%` }} />
+            </span>}
+            {po.receivedQuantity} of {po.totalQuantity}
+          </span>
         ),
       className: "hidden sm:table-cell",
     },
     {
       key: "expected",
       header: "Expected arrival",
-      cell: (po) => <span className="whitespace-nowrap text-muted">{po.expectedLabel}</span>,
+      cell: (po) => <span className="whitespace-nowrap text-fg">{po.expectedLabel}</span>,
       className: "hidden lg:table-cell",
     },
     {
@@ -307,14 +313,17 @@ export function PurchaseOrdersTable({
 
       <FormDialog
         open={confirmKind === "close"}
-        title={`Close ${confirmTargetCount} ${confirmTargetCount === 1 ? "purchase order" : "purchase orders"}`}
+        title={confirmTargetCount === 1 ? `Close purchase order ${eligibility.closable[0]?.name}?` : `Close ${confirmTargetCount} purchase orders?`}
         onClose={() => { if (!busy) setConfirmKind(null); }}
         onSubmit={() => void runBulk("close")}
-        submitLabel="Close purchase orders"
+        submitLabel={confirmTargetCount === 1 ? "Close purchase order" : "Close purchase orders"}
         busy={busy}
       >
         <p className="text-sm text-muted">
-          Units that have not arrived stop counting as incoming stock. Units already received remain in stock. This
+          {confirmTargetCount > 1 && <span className="block break-words">{eligibility.closable.map(po => po.name).join(", ")}</span>}
+          {eligibility.closable.every(po => po.outstanding != null)
+            ? `This removes ${eligibility.closable.reduce((sum, po) => sum + po.outstanding!, 0)} outstanding units from incoming stock.`
+            : "Units that have not arrived stop counting as incoming stock."} Units already received remain in stock. This
           can&apos;t be undone.
         </p>
       </FormDialog>

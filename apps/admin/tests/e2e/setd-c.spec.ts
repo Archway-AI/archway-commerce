@@ -2,7 +2,7 @@
 // for structure (headings, columns, rows) and for what their row actions do. The app's own settings and the Languages table are saved and read back.
 // Each test works from the current data, so the spec passes when run again.
 import { expect, test, type Page } from "@playwright/test";
-import { loadFixture, signIn } from "./helpers.ts";
+import { chooseOption, loadFixture, signIn } from "./helpers.ts";
 
 const bar = (page: Page) => page.getByRole("region", { name: "Unsaved changes" });
 const h1 = (page: Page, name: string) => expect(page.getByRole("heading", { name, exact: true, level: 1 })).toBeVisible();
@@ -28,8 +28,8 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
   /** Creating an app needs the engine's app webhook key. A test setup without it says so in plain words, and the lifecycle tests skip. */
   async function createApp(page: Page, name: string): Promise<boolean> {
     await page.goto("/settings/apps/develop/new");
-    await h1(page, "Create an app");
-    await page.getByLabel("App name").fill(name);
+    await expect(page.getByRole("dialog", { name: "Create app" })).toBeVisible();
+    await page.locator("#app-title").fill(name);
     await page.getByRole("button", { name: "Create app" }).click();
     const made = page.waitForURL(/\/settings\/apps\/\d+$/).then(() => true);
     const refused = page.getByRole("alert").filter({ hasText: "Apps are not set up for this store yet" }).waitFor().then(() => false);
@@ -38,51 +38,56 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
 
   test("Apps: titled Apps, Develop apps in the header, then the empty state or an All / Installed / Uninstalled table", async ({ page }) => {
     await page.goto("/settings/apps");
-    await h1(page, "Apps");
+    await h1(page, "Apps and services");
     await expect(page).toHaveTitle(/Apps/);
     await expect(page.getByRole("heading", { name: "Apps and sales channels" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Develop apps" }).first()).toHaveAttribute("href", "/settings/apps/develop");
     await expect(page.getByText("No apps yet").or(page.getByRole("navigation", { name: "Apps view" }))).toBeVisible();
     if (await page.getByRole("navigation", { name: "Apps view" }).count()) {
-      await expect(page.getByRole("navigation", { name: "Apps view" }).getByRole("link")).toHaveText(["All", "Installed", "Uninstalled"]);
-      await headers(page, ["App", "Actions"]);
+      await expect(page.getByRole("navigation", { name: "Apps view" }).getByRole("link")).toHaveText(["All", "Installed", "Not installed"]);
+      await headers(page, ["App", "Status", "Actions"]);
     }
     await noSidewaysScroll(page);
   });
 
-  test("Apps: an installed app shows in the Installed view, its row menu uninstalls after a confirm, and it moves to Uninstalled", async ({ page }, info) => {
+  test("Apps: an installed app shows in the Installed view, its details require confirmation to uninstall, and it moves to Uninstalled", async ({ page }, info) => {
     const name = `Stock sync ${Date.now()}-${info.repeatEachIndex}`;
     test.skip(!(await createApp(page, name)), "This test setup has no app webhook key, so an app cannot be created.");
     await h1(page, name);
     await page.getByRole("button", { name: "Install app" }).click();
+    const review = page.getByRole("dialog", { name: "Review app install" });
+    await expect(review).toContainText(name);
+    await review.getByRole("button", { name: "Cancel" }).click();
+    await expect(review).toBeHidden();
+    await expect(page.getByText("App installed.")).toHaveCount(0);
+    await page.getByRole("button", { name: "Install app" }).click();
+    await review.getByRole("button", { name: "Install app" }).click();
     await expect(page.getByText("App installed.")).toBeVisible();
 
     await page.goto("/settings/apps");
     const views = page.getByRole("navigation", { name: "Apps view" });
-    await expect(views.getByRole("link")).toHaveText(["All", "Installed", "Uninstalled"]);
-    await headers(page, ["App", "Actions"]);
+    await expect(views.getByRole("link")).toHaveText(["All", "Installed", "Not installed"]);
+    await headers(page, ["App", "Status", "Actions"]);
     const row = page.getByRole("row").filter({ hasText: name });
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText("Custom app by");
+    await expect(row.getByRole("link", { name })).toHaveAttribute("title", /Custom app by/);
     await expect(row).toContainText("Installed");
     await views.getByRole("link", { name: "Installed", exact: true }).click();
     await expect(page).toHaveURL(/view=installed/);
     await expect(row).toHaveCount(1);
-    await row.getByRole("button", { name: `More actions for ${name}` }).click();
-    await expect(page.getByRole("menuitem")).toHaveText(["View details", "Uninstall"]);
-    await page.getByRole("menuitem", { name: "Uninstall" }).click();
+    await row.getByRole("link", { name }).click();
+    const remove = page.getByRole("button", { name: "Uninstall", exact: true });
+    await remove.click();
     const dialog = page.getByRole("alertdialog");
     await expect(dialog).toContainText(`Uninstall ${name}?`);
     await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(row).toHaveCount(1);
-    await row.getByRole("button", { name: `More actions for ${name}` }).click();
-    await page.getByRole("menuitem", { name: "Uninstall" }).click();
-    await page.getByRole("alertdialog").getByRole("button", { name: "Uninstall", exact: true }).click();
-    // The page reloads when the engine answers and the app's row leaves the Installed view. The answer is kept above the list, so it stays on screen
-    // whether or not other installed apps keep the table there.
-    await expect(row).toHaveCount(0);
+    await expect(remove).toBeVisible();
+    await remove.click();
+    await dialog.getByRole("button", { name: "Uninstall", exact: true }).click();
     await expect(page.getByText(`${name} was uninstalled.`)).toBeVisible();
-    await views.getByRole("link", { name: "Uninstalled" }).click();
+    await page.goto("/settings/apps?view=installed");
+    await expect(row).toHaveCount(0);
+    await views.getByRole("link", { name: "Not installed" }).click();
     await expect(row).toContainText("Not installed");
   });
 
@@ -91,7 +96,7 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     test.skip(!(await createApp(page, name)), "This test setup has no app webhook key, so an app cannot be created.");
     await page.getByRole("link", { name: "Configuration" }).click();
     await expect(bar(page)).toHaveCount(0);
-    const title = page.getByLabel("App name");
+    const title = page.locator("#app-title");
     await title.fill(`${name} edited`);
     await expect(bar(page)).toBeVisible();
     await bar(page).getByRole("button", { name: "Discard" }).click();
@@ -102,30 +107,35 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     await expect(page.getByText("App saved.")).toBeVisible();
     await expect(bar(page)).toHaveCount(0);
     await page.reload();
-    await expect(page.getByLabel("App name")).toHaveValue(`${name} edited`);
+    await expect(page.locator("#app-title")).toHaveValue(`${name} edited`);
     await h1(page, `${name} edited`);
-    await expect(page.getByRole("link", { name: "Apps", exact: true }).first()).toHaveAttribute("href", "/settings/apps");
+    await expect(page.getByRole("link", { name: "Apps and services", exact: true }).first()).toHaveAttribute("href", "/settings/apps");
   });
 
-  test("Develop apps: a back link to Apps, Create an app, and the empty state or a table of the apps made for this store", async ({ page }) => {
+  test("Develop apps lists custom apps and links back to the app list", async ({ page }) => {
     await page.goto("/settings/apps/develop");
-    await h1(page, "Develop apps");
-    await expect(page.getByRole("link", { name: "Apps", exact: true }).first()).toHaveAttribute("href", "/settings/apps");
-    await expect(page.getByRole("link", { name: "Create an app" }).first()).toBeVisible();
-    await expect(page.getByText("Build an app for your store").or(page.getByRole("columnheader").first())).toBeVisible();
-    if (await page.getByRole("columnheader").count()) await headers(page, ["App", "Status"]);
+    const panel = page.getByRole("dialog", { name: "Develop apps" });
+    await expect(panel).toBeVisible();
+    await expect(panel.getByRole("link", { name: "Done" })).toHaveAttribute("href", "/settings/apps");
+    await expect(panel.getByRole("link", { name: "Create app" })).toHaveAttribute("href", "/settings/apps/develop/new");
+    await expect(panel.getByText("Custom apps", { exact: true })).toBeVisible();
+    await expect(panel.getByText("No custom apps yet.").or(panel.getByRole("listitem").first())).toBeVisible();
+    if (await panel.getByRole("listitem").count()) await expect(panel.getByText("Open", { exact: true }).first()).toBeVisible();
   });
 
-  test("Sales channels: the Online Store row with a menu that opens Domains", async ({ page }) => {
+  test("Sales channels: the Online Store links to Preferences and Domains", async ({ page }) => {
     await page.goto("/settings/sales-channels");
-    await h1(page, "Sales channels");
-    await headers(page, ["App", "Actions"]);
-    const row = page.getByRole("row").filter({ hasText: "Online Store" });
-    await expect(row).toContainText("Storefront at ");
+    const panel = page.getByRole("dialog", { name: "Sales channels" });
+    await expect(panel).toBeVisible();
+    const row = panel.getByRole("listitem").filter({ hasText: "Online store" });
+    await panel.getByText("More", { exact: true }).click();
+    const store = panel.getByRole("region", { name: "Online Store", exact: true });
+    await expect(store.locator("p").first()).toHaveText(/\S+\.\S+/);
     await expect(page.getByText("not available yet")).toHaveCount(0);
-    await row.getByRole("button", { name: "More actions for Online Store" }).click();
-    await expect(page.getByRole("menuitem", { name: "View domains" })).toHaveAttribute("href", "/settings/domains");
-    await page.getByRole("menuitem", { name: "View domains" }).click();
+    await expect(row.getByRole("link", { name: "Preferences" })).toHaveAttribute("href", "/settings/sales-channels/preferences");
+    const domains = store.getByRole("link", { name: "View domains" });
+    await expect(domains).toHaveAttribute("href", "/settings/domains");
+    await domains.click();
     await expect(page).toHaveURL(/\/settings\/domains$/);
     await h1(page, "Domains");
   });
@@ -134,28 +144,25 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     await page.goto("/settings/domains");
     await h1(page, "Domains");
     const table = page.getByRole("region", { name: "Domains" }).getByRole("table");
-    await expect(table.getByRole("columnheader")).toHaveText(["Domain", "Status"]);
+    await expect(table.getByRole("columnheader")).toHaveText(["Domain", "Status", "Primary domain"]);
     await expect(table.getByRole("row").nth(1)).toBeVisible();
-    await expect(table.getByRole("row").filter({ hasText: "Primary" })).toHaveCount(1);
-    await expect(table.getByRole("row").filter({ hasText: "Store address" })).toHaveCount(1);
-    await expect(page.getByText("Primary domain", { exact: true })).toHaveCount(0);
-    await expect(table.getByText(/Connected|Needs DNS setup/).first()).toBeVisible();
-    await expect(page.getByRole("heading", { name: "DNS records to add" }).or(page.getByText("Your platform operator connects a domain"))).toBeVisible();
+    await expect(table.getByText("Primary", { exact: true }).filter({ visible: true })).toHaveCount(1);
+    await expect(page.getByRole("heading", { name: "Store address" })).toBeVisible();
+    await expect(table.getByText(/Connected|Waiting for DNS/).first()).toBeVisible();
+    await expect(table.getByRole("link").first()).toHaveAttribute("href", /^\/settings\/domains\//);
     await noSidewaysScroll(page);
   });
 
   test("Customer events: a Pixels / Status / Data table and no custom pixels card", async ({ page }) => {
     await page.goto("/settings/customer-events");
-    await h1(page, "Customer events");
-    await headers(page, ["Pixels", "Status", "Data"]);
+    await h1(page, "Events and pixels");
+    await expect(page.getByRole("region", { name: "Provider pixels" }).getByRole("columnheader")).toHaveText(["Pixels", "Status", "Data"]);
     const row = page.getByRole("row").filter({ hasText: "Archway pixel" });
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("Connected");
     await expect(row).toContainText("Needs analytics consent");
     await expect(row).toContainText("events in the last 7 days");
-    await expect(page.getByRole("heading", { name: "Custom pixels" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Events from the browser, last 7 days" })).toHaveCount(0);
-    await page.getByRole("button", { name: "About Pixels" }).click();
+    await expect(page.getByRole("heading", { name: "Browser events, last 7 days" })).toBeVisible();
     await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
     await noSidewaysScroll(page);
   });
@@ -164,7 +171,7 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     const language = ["Swahili", "Zulu"][info.repeatEachIndex % 2]!;
     await page.goto("/settings/languages");
     await h1(page, "Languages");
-    await headers(page, ["Language", "Status", "Markets", "Actions"]);
+    await headers(page, ["Language", "Markets", "Use", "Actions"]);
     await expect(page.getByRole("button", { name: "Add language" })).toBeVisible();
     await expect(bar(page)).toHaveCount(0);
     await expect(page.getByText("Default", { exact: true })).toHaveCount(1);
@@ -183,13 +190,13 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     await page.getByRole("button", { name: "Add language" }).click();
     const dialog = page.getByRole("dialog", { name: "Add language" });
     await expect(dialog.getByRole("button", { name: "Add", exact: true })).toBeDisabled();
-    await dialog.getByLabel("Language").selectOption({ label: language });
+    await chooseOption(page, dialog.getByLabel("Language"), language);
     for (const box of await dialog.getByRole("checkbox").all()) if (!(await box.isChecked())) await box.check();
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
     await expect(page.getByText(`${language} was added.`)).toBeVisible();
     await expect(bar(page)).toHaveCount(0);
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText(/Published|Unpublished/);
+    await expect(row).toContainText("Also shown");
     await expect(row).toContainText(/\d markets?/);
     await page.reload();
     await expect(row).toHaveCount(1);
@@ -213,7 +220,7 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     await page.goto("/settings/languages");
     await page.getByRole("button", { name: "Add language" }).click();
     const dialog = page.getByRole("dialog", { name: "Add language" });
-    await dialog.getByLabel("Language").selectOption({ label: "Maltese" });
+    await chooseOption(page, dialog.getByLabel("Language"), "Maltese");
     for (const box of await dialog.getByRole("checkbox").all()) if (!(await box.isChecked())) await box.check();
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
     await expect(page.getByText("Needs approval from an owner")).toBeVisible();

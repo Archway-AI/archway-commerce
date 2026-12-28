@@ -4,7 +4,6 @@ import { CsvImportDialogButton } from "../../../components/csv-import-dialog.tsx
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { ProductStatusBadge } from "../../../components/badges.tsx";
-import { MetricsStrip } from "../../../components/metrics-strip.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import { formatInt } from "../../../lib/format.ts";
 import { mediaPreviewUrl } from "../../../lib/media-list.ts";
@@ -18,17 +17,17 @@ import { savedViewsFor } from "../../../lib/views.ts";
 export const metadata: Metadata = { title: "Products" };
 export const dynamic = "force-dynamic";
 
-const RANGES = [{ key: "30d", label: "30 days" }, { key: "90d", label: "90 days" }];
 
-/** "59 in stock for 6 variants", "0 in stock" in the critical colour, or "Inventory not tracked". In stock is what can be sold: on hand minus what is committed and reserved. */
 function inventoryCell(variants: { onHand?: number | null; available?: number | null }[] | undefined) {
-  if (!variants || variants.length === 0) return "";
+  if (!variants || variants.length === 0) return "—";
   const { tracked, total } = stockTotal(variants);
-  if (tracked === 0) return <span className="text-muted">Inventory not tracked</span>;
-  const tail = variants.length > 1 ? ` for ${formatInt(variants.length)} variants` : "";
+  if (tracked === 0) return <span className="text-muted">Not counted</span>;
+  const available = variants.filter(v => typeof v.available === "number").length;
+  const units = available === tracked ? "ready to sell" : available === 0 ? "in stock" : "units (mixed inventory counts)";
+  const tail = variants.length > 1 ? ` for ${formatInt(tracked)} ${tracked === 1 ? "variant" : "variants"}` : "";
   return (
-    <span className="whitespace-nowrap tabular-nums">
-      <span className={total <= 0 ? "text-danger" : ""}>{formatInt(total)} in stock</span>
+    <span className="whitespace-normal wrap-anywhere tabular-nums">
+      <span className={total <= 0 ? "text-danger" : ""}>{formatInt(total)} {units}</span>
       {tail}
     </span>
   );
@@ -48,8 +47,13 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
 
   // The engine applies every filter (status, search, vendor, type and tag) across all pages, the same way its CSV export does.
   const items = loaded.items;
+  const complete = !loaded.error && !loaded.nextCursor && !params.cursor && !params.status;
+  const statusLabel = (status: string, label: string) => complete
+    ? `${label} ${items.filter(item => item.status === status).length}` : label;
 
   const rows: IndexRow[] = items.map((p) => {
+    const variants = p.variants ?? [];
+    const option = variants.length > 1 ? `${formatInt(variants.length)} variants` : variants[0]?.title;
     const categoryLabel = p.categoryName ?? p.categoryId ?? "";
     const categoryTitle = p.categoryFullName && p.categoryFullName !== categoryLabel ? p.categoryFullName : categoryLabel;
     return {
@@ -76,18 +80,20 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
             ) : (
               <span className="block size-7 shrink-0 rounded-[var(--radius-sm)] border border-line bg-surface-strong" aria-hidden />
             )}
-            <RowLink href={`/products/${p.id}`} strong={false}>{p.title}</RowLink>
+            <span className="min-w-0 wrap-anywhere"><RowLink href={`/products/${p.id}`} strong={false}>{p.title}</RowLink>
+            {option && option !== "Default Title" && <span className="block text-[13px] text-muted">{option}</span>}
+            {categoryLabel ? <span className="block text-xs text-muted" title={categoryTitle}>{categoryLabel}</span> : null}</span>
           </span>
         ),
-        status: <ProductStatusBadge status={p.status} />,
+        status: p.status === "active" ? <span className="text-sm text-muted">Active</span> : <ProductStatusBadge status={p.status} />,
         inventory: inventoryCell(p.variants),
         category: categoryLabel ? (
           <span className="block max-w-[220px] truncate" title={categoryTitle}>
             {categoryLabel}
           </span>
         ) : "",
-        channels: p.status === "active" ? "1" : "0",
-        catalogs: "0",
+        channels: "Unknown",
+        catalogs: "Unknown",
         type: p.productType ?? "",
         vendor: p.vendor ?? "",
       },
@@ -95,7 +101,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
   });
   const { prevHref, nextHref } = pageHrefs("/products", params, loaded.nextCursor);
   const bulkEdit = { label: "Bulk edit", action: "cm.product.bulk_edit", href: "/products/bulk" };
-  const setStatus = (label: string, status: string, tone?: "danger") => ({
+  const setStatus = (label: string, status: "active" | "draft" | "unlisted" | "archived", tone?: "danger") => ({
     label,
     action: "cm.product.bulk_status",
     kind: "batch" as const,
@@ -103,7 +109,12 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
     path: "/products/bulk-status",
     body: { status },
     ...(tone ? { tone } : {}),
-    ...(status === "archived" ? { confirm: "Archive {n} product(s)?" } : {}),
+    confirm: {
+      active: "Activate {n} selected products? They can appear in the store when published.",
+      draft: "Set {n} selected products to draft? Customers cannot buy them in the store.",
+      unlisted: "Unlisted products can only be found through their direct links.",
+      archived: "Archive {n} product(s)? They will no longer be available in the store.",
+    }[status],
   });
 
   return (
@@ -127,36 +138,26 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
       ]}
       primary={{ label: "Add product", action: "cm.product.create", href: "/products/new" }}
     >
-      <MetricsStrip
-        range={params.range ?? "30d"}
-        ranges={RANGES}
-        basePath="/products"
-        params={params}
-        metrics={[
-          { label: "Average sell-through rate", value: "No data", empty: true },
-          { label: "Products by days of inventory remaining", value: "No data", empty: true },
-          { label: "ABC product analysis", value: "No data", empty: true },
-        ]}
-      />
       <IndexTable
         resource="products"
         staffId={session.principal.id}
         columns={[
           { key: "title", label: "Product", sortable: true },
           { key: "status", label: "Status", sortable: true },
-          { key: "inventory", label: "Inventory" },
-          { key: "category", label: "Category", sortable: true },
+          { key: "inventory", label: "In stock" },
+          { key: "category", label: "Category", defaultHidden: true, sortable: true },
           { key: "channels", label: "Channels", align: "right", defaultHidden: true },
           { key: "catalogs", label: "Catalogs", align: "right", defaultHidden: true },
-          { key: "type", label: "Product type", sortable: true },
-          { key: "vendor", label: "Vendor", sortable: true },
+          { key: "type", label: "Type", sortable: true },
+          { key: "vendor", label: "Vendor", defaultHidden: true, sortable: true },
         ]}
         rows={rows}
+        allCount={complete ? items.length : undefined}
         tabs={[
-          { key: "active", label: "Active", query: "status=active" },
-          { key: "draft", label: "Draft", query: "status=draft" },
-          { key: "unlisted", label: "Unlisted", query: "status=unlisted" },
-          { key: "archived", label: "Archived", query: "status=archived" },
+          { key: "active", label: statusLabel("active", "Active"), query: "status=active" },
+          { key: "draft", label: statusLabel("draft", "Draft"), query: "status=draft" },
+          { key: "unlisted", label: statusLabel("unlisted", "Unlisted"), query: "status=unlisted" },
+          { key: "archived", label: statusLabel("archived", "Archived"), query: "status=archived" },
         ]}
         filters={[
           {
@@ -243,14 +244,14 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
             method: "DELETE",
             path: "/products/{id}?expectedVersion={version}",
             tone: "danger",
-            confirm: "Delete {n} product(s)? This cannot be undone.",
+            confirm: "The selected products will be deleted if eligible. This cannot be undone.",
             overflow: true,
           },
         ]}
         prevHref={prevHref}
         nextHref={nextHref}
         empty={{ icon: "products", text: "Add your first product to start selling.", actionLabel: "Add product", actionHref: "/products/new", actionName: "cm.product.create" }}
-        searchPlaceholder="Search and filter"
+        searchPlaceholder="Search products"
         error={loaded.error}
       />
     </Page>

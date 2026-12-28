@@ -3,6 +3,11 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { ENGINE, engine, idOf, loadFixture, SHOTS_DIR, signIn } from "./helpers.ts";
 
+async function choose(page: Page, field: string, option: string) {
+  await page.getByRole("combobox", { name: field, exact: true }).click();
+  await page.getByRole("option", { name: option, exact: true }).click();
+}
+
 async function captureModes(page: Page, slug: string, viewports: readonly (readonly [number, number])[] = [[1440, 900], [1280, 900]]) {
   mkdirSync(SHOTS_DIR, { recursive: true });
   await page.addStyleTag({ content: "nextjs-portal { display: none !important; }" }).catch(() => {});
@@ -56,7 +61,7 @@ test.describe("Collections and store settings", () => {
     await expect(page.getByRole("heading", { name: `TabTarget Smart ${tag}` })).toBeVisible();
 
     // Returning via breadcrumb keeps the exact filtered list
-    await page.getByRole("banner").getByRole("link", { name: "Collections", exact: true }).click();
+    await page.getByRole("main").getByRole("link", { name: "Collections", exact: true }).click();
     await expect(page).toHaveURL(/\/collections\?/);
     await expect(page).toHaveURL(/kind=smart/);
     await expect(page).toHaveURL(new RegExp(`q=${tag}`));
@@ -64,8 +69,8 @@ test.describe("Collections and store settings", () => {
     // Creating a new collection lands on its detail editor
     await page.getByRole("link", { name: "Create collection" }).first().click();
     await expect(page).toHaveURL(/\/collections\/new/);
-    await page.getByLabel("Title").fill(`Created Direct ${tag}`);
-    await page.getByRole("button", { name: "Save collection" }).click();
+    await page.getByLabel("Title", { exact: true }).fill(`Created Direct ${tag}`);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/collections\/[0-9a-f-]+/);
     await expect(page.getByRole("heading", { name: `Created Direct ${tag}` })).toBeVisible();
     await captureModes(page, "01-collections-created-editor");
@@ -102,15 +107,14 @@ test.describe("Collections and store settings", () => {
     await page.goto("/collections");
 
     // Search finds the 22nd collection (past page 1) immediately
-    const searchBox = page.getByPlaceholder("Search and filter");
+    const searchBox = page.getByPlaceholder("Search collections");
     await searchBox.fill(`Beacon Past Page One ${tag}`);
     await searchBox.press("Enter");
     await expect(page.getByRole("link", { name: `Zzz Beacon Past Page One ${tag}` })).toBeVisible();
 
     // Clear search and test reverse sort across pages
     await page.goto("/collections");
-    await page.getByRole("button", { name: "Sort" }).click();
-    await page.getByRole("menuitem", { name: /^Title/ }).click();
+    await page.getByRole("columnheader", { name: "Title" }).getByRole("button").click();
     await expect(page).toHaveURL(/sort=title_desc/);
 
     const readTitles = async () => page.locator("tbody tr td:nth-child(2) a").allTextContents();
@@ -132,7 +136,7 @@ test.describe("Collections and store settings", () => {
     expect(page1.at(-1)!.toLowerCase() >= page2[0]!.toLowerCase()).toBe(true);
 
     // Status tab (Scheduled) preserves sort
-    await page.getByRole("tab", { name: "Scheduled" }).click();
+    await page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: "Scheduled" }).click();
     await expect(page).toHaveURL(/status=scheduled/);
     await expect(page).toHaveURL(/sort=title_desc/);
     await expect(page.locator("tbody tr").first()).toContainText("Scheduled");
@@ -141,9 +145,9 @@ test.describe("Collections and store settings", () => {
     await page.getByRole("button", { name: "Save as view" }).click();
     await page.getByLabel("View name").fill(`Scheduled desc ${tag}`);
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByRole("tab", { name: `Scheduled desc ${tag}` })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: `Scheduled desc ${tag}` })).toBeVisible();
     await page.goto("/collections");
-    await page.getByRole("tab", { name: `Scheduled desc ${tag}` }).click();
+    await page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: `Scheduled desc ${tag}` }).click();
     await expect(page).toHaveURL(/status=scheduled/);
     await expect(page).toHaveURL(/sort=title_desc/);
   });
@@ -205,17 +209,17 @@ test.describe("Collections and store settings", () => {
     await page.getByRole("radio", { name: /Smart/ }).check();
     await expect(page.getByTestId("collection-source-scope")).toContainText("Single automatic rule source");
 
-    await page.getByLabel("Condition 1 column").selectOption("TAG");
+    await choose(page, "Condition 1 column", "Tag");
     await page.getByLabel("Condition 1 value").fill(`pf-${tag}`);
 
     await page.getByRole("button", { name: "Add another condition" }).click();
-    await page.getByLabel("Condition 2 column").selectOption("VARIANT_PRICE");
-    await page.getByLabel("Condition 2 relation").selectOption("GREATER_THAN");
+    await choose(page, "Condition 2 column", "Price");
+    await choose(page, "Condition 2 relation", "is greater than");
     await page.getByLabel("Condition 2 value").fill("25");
 
     await page.getByRole("button", { name: "Add another condition" }).click();
-    await page.getByLabel("Condition 3 column").selectOption("VARIANT_PRICE");
-    await page.getByLabel("Condition 3 relation").selectOption("LESS_THAN");
+    await choose(page, "Condition 3 column", "Price");
+    await choose(page, "Condition 3 relation", "is less than");
     await page.getByLabel("Condition 3 value").fill("50");
 
     const preview = page.getByTestId("collection-rules-preview");
@@ -226,11 +230,11 @@ test.describe("Collections and store settings", () => {
     await expect(preview).not.toContainText(`Bound Exact50 ${tag}`);
 
     // Filter preview by status = active -> shows only Active matching product
-    await page.getByLabel("Filter preview by product status").selectOption("active");
+    await choose(page, "Filter preview by product status", "Active");
     await expect(preview).toContainText("1 matching product");
     await expect(preview).toContainText(`Bound MidActive ${tag}`);
     await expect(preview).not.toContainText(`Bound MidDraft ${tag}`);
-    await page.getByLabel("Filter preview by product status").selectOption("");
+    await choose(page, "Filter preview by product status", "All statuses");
     await expect(preview).toContainText("2 matching products");
 
     await captureModes(page, "03-collection-rules-preview");
@@ -250,7 +254,7 @@ test.describe("Collections and store settings", () => {
 
     // Retry conditions after unrouting -> succeeds without losing unsaved rules
     await page.unroute(`**/api/inv/collections/${colId}/rules`);
-    await partialAlert.getByRole("button", { name: "Retry conditions" }).click();
+    await page.getByTestId("save-bar").getByRole("button", { name: "Try again" }).click();
     await expect(partialAlert).toHaveCount(0);
     await expect(page.getByText("Collection saved")).toBeVisible();
 
@@ -285,16 +289,17 @@ test.describe("Collections and store settings", () => {
     await page.getByRole("link", { name: /Shipping policy/ }).click();
     await expect(page).toHaveURL(/\/settings\/policies\/shipping_policy$/);
 
-    const saveBtn = page.locator("section").getByRole("button", { name: "Save", exact: true });
+    const saveBtn = page.getByRole("dialog").getByRole("button", { name: "Save", exact: true });
     await expect(saveBtn).toBeDisabled();
 
     // Edit via HTML toggle, then Cancel restores clean state
+    await page.getByRole("button", { name: "Formatting" }).click();
     await page.getByRole("button", { name: "Show HTML" }).click();
     const htmlBox = page.getByRole("textbox", { name: "Shipping policy text HTML" });
     await htmlBox.fill(`<p>Draft cancel test ${tag}</p>`);
     await expect(page.getByTestId("policy-publish-status")).toHaveText("Unsaved changes");
     await expect(saveBtn).toBeEnabled();
-    await page.locator("section").getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(saveBtn).toBeDisabled();
 
     // Overwrite protection: update out-of-band before saving in UI
@@ -310,12 +315,13 @@ test.describe("Collections and store settings", () => {
     await expect(overwriteWarn).toBeVisible();
     await captureModes(page, "04-settings-policy-editor");
 
-    await overwriteWarn.getByRole("button", { name: "Overwrite and save" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Overwrite and save" }).click();
     await expect(page.getByText("Saved", { exact: true })).toBeVisible();
     await expect(page.getByTestId("policy-publish-status")).toHaveText("Published");
 
     // Reload readback
     await page.reload();
+    await page.getByRole("button", { name: "Formatting" }).click();
     await page.getByRole("button", { name: "Show HTML" }).click();
     await expect(page.getByRole("textbox", { name: "Shipping policy text HTML" })).toHaveValue(`<p>Final shipping policy ${tag}</p>`);
 
@@ -335,19 +341,19 @@ test.describe("Collections and store settings", () => {
 
     await signIn(page, fx.keys.owner);
     await page.goto("/settings?section=shipping");
-    await expect(page.getByRole("heading", { name: "Shipping and delivery", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Shipping and locations", level: 1 })).toBeVisible();
 
-    // Check every subpage entry has a back link to Shipping and delivery
+    // Check every subpage entry has a back link to Shipping and locations
     for (const [linkName, expectedUrl] of [
       [/Pickup in store/, /\/settings\/shipping\/pickup$/],
-      [/Local delivery/, /\/settings\/local-delivery$/],
+      [/Local delivery/, /\/settings\/local-delivery#local-delivery$/],
       [/Packing slips/, /\/settings\/packing-slips$/],
       [/General profile/, /\/settings\/shipping\/profiles\/general$/],
     ] as const) {
       await page.goto("/settings?section=shipping");
       await page.locator("main").getByRole("link", { name: linkName }).click();
       await expect(page).toHaveURL(expectedUrl);
-      await expect(page.getByRole("banner").getByRole("link", { name: "Shipping and delivery", exact: true })).toHaveAttribute("href", "/settings?section=shipping");
+      await expect(page.getByRole("main").getByRole("link", { name: "Shipping and locations", exact: true })).toHaveAttribute("href", "/settings?section=shipping");
     }
 
     // Create a zone, reject a conflicting country zone, reject an inverted price rate, then save valid rate
@@ -369,12 +375,12 @@ test.describe("Collections and store settings", () => {
     await conflictDialog.getByRole("button", { name: "Cancel" }).click();
 
     // Add rate with inverted order price range -> rejected; valid range -> saved
-    const zoneCard = page.locator("div.rounded-\\[var\\(--radius-md\\)\\]", { hasText: `Zone Alpha ${tag}` }).first();
+    const zoneCard = page.getByRole("region", { name: `Zone Alpha ${tag}` });
     await zoneCard.getByRole("button", { name: "Add rate" }).click();
     const rDialog = page.getByRole("dialog", { name: "Add rate" });
     await rDialog.getByLabel("Rate name").fill(`Express ${tag}`);
     await rDialog.getByLabel(/Price \(/).fill("12.00");
-    await rDialog.getByLabel("Conditions").selectOption("price");
+    await choose(page, "Conditions", "Based on order price");
     await rDialog.getByLabel(/Minimum order price/).fill("100");
     await rDialog.getByLabel(/Maximum order price/).fill("50");
     await rDialog.getByRole("button", { name: "Add rate" }).click();
@@ -397,11 +403,12 @@ test.describe("Collections and store settings", () => {
     // Owner view
     await signIn(page, fx.keys.owner);
     await page.goto("/settings/general");
-    const usersNavLink = page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Users and permissions" });
+    const usersNavLink = page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "People and access" });
     await expect(usersNavLink).toHaveAttribute("href", "/users");
     await usersNavLink.click();
     await expect(page).toHaveURL(/\/users$/);
 
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
     await expect(page.getByTestId("store-scope-card")).toContainText("Archway Goods");
     await expect(page.getByTestId("store-scope-card")).toContainText("Olive Owner (Owner)");
     const staffTable = page.getByTestId("staff-table");
@@ -413,14 +420,14 @@ test.describe("Collections and store settings", () => {
     // Cross-link to API and agent keys (/keys)
     await page.getByRole("link", { name: "Manage API and agent keys" }).click();
     await expect(page).toHaveURL(/\/keys$/);
-    await expect(page.getByTestId("keys-scope-note")).toContainText("Users and permissions");
+    await expect(page.getByTestId("keys-scope-note")).toContainText("People and access");
     await expect(page.getByTestId("keys-table")).toContainText("Ops Bot");
     await captureModes(page, "06-api-keys-owner");
 
     // Staff view: no owner-only links in menu or API-access, informative denied notice on direct navigation
     await signIn(page, fx.keys.staff);
     await page.goto("/settings/general");
-    await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "Users and permissions" })).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Settings" }).getByRole("link", { name: "People and access" })).toHaveCount(0);
 
     await page.goto("/settings/archway/api-access");
     await expect(page.getByRole("link", { name: "Manage API and agent keys" })).toHaveCount(0);
@@ -434,8 +441,8 @@ test.describe("Collections and store settings", () => {
     await expect(denied).toContainText("Archway Goods");
     await captureModes(page, "06-users-denied-staff");
 
-    await denied.getByRole("link", { name: "Return to General settings" }).click();
-    await expect(page).toHaveURL(/\/settings\/general$/);
+    await denied.getByRole("link", { name: "Back to Commerce" }).click();
+    await expect(page).toHaveURL(new URL("/", page.url()).href);
   });
 
   test("7. Open 0.2.0 proofs: Webhooks native Event selector + Create/Send-test, Locations real keystroke-to-submit, 640px narrow Settings", async ({ page }) => {
@@ -446,20 +453,23 @@ test.describe("Collections and store settings", () => {
 
     // 7a. Webhooks: blank validation, native Event selector, Create, detail + Send test notification
     await page.goto("/settings/notifications/webhooks");
-    await page.getByRole("button", { name: "Create webhook" }).first().click();
-    const whDialog = page.getByRole("dialog", { name: "Create webhook" });
+    await page.getByRole("button", { name: "Add destination" }).first().click();
+    const whDialog = page.getByRole("dialog", { name: "New event destination" });
     // Blank required fields keep Create disabled (item 43); choosing an event alone does not enable it, the URL does.
-    const whSubmit = whDialog.getByRole("button", { name: "Create webhook" });
+    const whSubmit = whDialog.getByRole("button", { name: "Save" });
     await expect(whSubmit).toBeDisabled();
 
     const eventInput = whDialog.getByRole("combobox", { name: "Event" });
     await eventInput.click();
     await eventInput.fill("products/update");
     await eventInput.press("Enter");
+    await expect(eventInput).toHaveValue("Products update");
+    await whDialog.getByRole("button", { name: "Toggle event list" }).click();
     await expect(eventInput).toHaveValue("products/update");
+    await eventInput.press("Escape");
     await expect(whSubmit).toBeDisabled();
     const hookUrl = `https://example.com/hooks/adminparity2-${tag}`;
-    await whDialog.getByLabel("URL").fill(hookUrl);
+    await whDialog.getByLabel("Destination address").fill(hookUrl);
     await expect(whSubmit).toBeEnabled();
     await whSubmit.click();
     await expect(whDialog).toBeHidden();
@@ -484,7 +494,7 @@ test.describe("Collections and store settings", () => {
     const nameInput = locDialog.getByLabel("Location name");
     await nameInput.click();
     await nameInput.pressSequentially(locName);
-    await locDialog.getByLabel("Country/region").selectOption("US");
+    await choose(page, "Country/region", "United States");
     const fulfillCheckbox = locDialog.getByLabel("Fulfill online orders from this location");
     if (await fulfillCheckbox.isChecked()) await fulfillCheckbox.uncheck();
     await locDialog.getByRole("button", { name: "Save", exact: true }).click();
@@ -507,19 +517,20 @@ test.describe("Collections and store settings", () => {
     await captureModes(page, "07-settings-narrow-index", [[640, 900]]);
 
     await page.setViewportSize({ width: 640, height: 900 });
-    await settingsNav.getByRole("link", { name: "Locations", exact: true }).click();
-    await expect(page).toHaveURL(/\/settings\/locations$/);
+    await settingsNav.getByRole("link", { name: "Shipping and locations", exact: true }).click();
+    await expect(page).toHaveURL(/\/settings\/shipping$/);
     await expect(settingsNav).toBeHidden();
-    await expect(page.getByRole("heading", { name: "Locations", level: 1 })).toBeVisible();
-    const narrowBack = page.getByRole("banner").getByRole("link", { name: "Back to Settings", exact: true });
+    await expect(page.getByRole("heading", { name: "Shipping and locations", level: 1 })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Locations" })).toBeVisible();
+    const narrowBack = page.getByRole("link", { name: "Back to Settings", exact: true });
     await expect(narrowBack).toBeVisible();
-    await expect(narrowBack).toHaveAttribute("href", "/settings?selected=locations");
+    await expect(narrowBack).toHaveAttribute("href", "/settings?selected=shipping");
     await captureModes(page, "07-settings-narrow-locations", [[640, 900]]);
 
     await page.setViewportSize({ width: 640, height: 900 });
     await narrowBack.click();
-    await expect(page).toHaveURL(/\/settings\?selected=locations$/);
+    await expect(page).toHaveURL(/\/settings\?selected=shipping$/);
     await expect(settingsNav).toBeVisible();
-    await expect(settingsNav.getByRole("link", { name: "Locations", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(settingsNav.getByRole("link", { name: "Shipping and locations", exact: true })).toHaveAttribute("aria-current", "page");
   });
 });

@@ -6,9 +6,13 @@
 @import "@archwayai/ui/tailwind.css";
 @source "../../node_modules/@archwayai/ui/dist";
 
+:root { --commerce-dialog-scrim: rgb(18 14 10 / 31%); }
+:root[data-ds-mode="dark"] { --commerce-dialog-scrim: rgb(0 0 0 / 45%); }
+
 @theme inline {
+  --color-dialog-scrim: var(--commerce-dialog-scrim);
   --color-bg: var(--ds-background);
-  --color-surface: var(--ds-surface);
+  --color-surface: var(--ds-card);
   --color-surface-subtle: var(--ds-subtle);
   --color-surface-strong: var(--ds-surface-strong);
   --color-hover: var(--ds-hover);
@@ -57,29 +61,7 @@ h1[tabindex="-1"]:focus-visible {
   box-shadow: none;
 }
 
-/* Compact pill treatment for sidebar navigation counts (Orders, Approvals) matching Archway New v3 soft-tinted pills. */
-.aui-frame__item .aui-frame-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 1.375rem;
-  padding: 0.0625rem 0.4375rem;
-  border-radius: 9999px;
-  background: var(--ds-subtle);
-  border: 1px solid var(--ds-line);
-  font-size: 0.6875rem;
-  line-height: 1.125rem;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  color: var(--ds-muted);
-  white-space: nowrap;
-}
-.aui-frame__item[aria-current="page"] .aui-frame-count {
-  background: color-mix(in oklab, var(--ds-accent) 12%, var(--ds-card));
-  border-color: color-mix(in oklab, var(--ds-accent) 28%, transparent);
-  color: var(--ds-accent);
-  font-weight: 600;
-}
+
 
 @layer base {
   :where(th, td) {
@@ -98,9 +80,8 @@ h1[tabindex="-1"]:focus-visible {
     outline: 2px solid var(--ds-foreground);
     outline-offset: 2px;
   }
-  /* One height for every text-like field, the same as <Button>, SelectTrigger and NativeSelect. Zero specificity, so any h-* class still wins. */
   :where(input:not([type]), input:is([type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="password"], [type="number"], [type="date"], [type="time"], [type="datetime-local"])) {
-    height: 2rem;
+    height: 2.25rem;
   }
   /* The calendar glyph follows color-scheme (light or dark); only its affordance is ours. */
   input[type="date"]::-webkit-calendar-picker-indicator {
@@ -110,26 +91,25 @@ h1[tabindex="-1"]:focus-visible {
 
 @layer components {
   .banner {
-    border-radius: var(--ds-radius-md);
-    padding: 12px 14px;
-    font-size: 0.875rem;
+    position: relative;
+    padding: .25rem 0 .25rem 1rem;
+    color: var(--ds-foreground);
+    font-size: .875rem;
   }
-  .banner-info {
-    background: color-mix(in oklab, var(--ds-info) 10%, var(--ds-background));
-    color: var(--ds-info);
+  .banner::before {
+    content: "";
+    position: absolute;
+    left: .125rem;
+    top: .72rem;
+    width: .4rem;
+    height: .4rem;
+    border-radius: 50%;
+    background: var(--mark, currentColor);
   }
-  .banner-warn {
-    background: color-mix(in oklab, var(--ds-warning) 10%, var(--ds-background));
-    color: var(--ds-warning);
-  }
-  .banner-err {
-    background: color-mix(in oklab, var(--ds-danger) 9%, var(--ds-background));
-    color: var(--ds-danger);
-  }
-  .banner-ok {
-    background: color-mix(in oklab, var(--ds-success) 10%, var(--ds-background));
-    color: var(--ds-success);
-  }
+  .banner-info { --mark: var(--ds-info); }
+  .banner-warn { --mark: var(--ds-warning); }
+  .banner-err { --mark: var(--ds-danger); }
+  .banner-ok { --mark: var(--ds-success); }
   .tiptap-editor p {
     margin: 0 0 0.5rem;
   }
@@ -175,37 +155,113 @@ h1[tabindex="-1"]:focus-visible {
 }
 
 @layer components {
-  .cms-header, .cms-save, .cms-tools, .cms-format { @apply flex items-center gap-2; }
+  .cms-header, .cms-format { @apply flex items-center gap-2; }
   .cms-header { @apply mb-5 flex-wrap justify-end; }
   .cms-card, .cms-dialog { @apply rounded-lg border border-line bg-surface text-fg; }
   .cms-dialog { @apply shadow-sm; }
   .cms-panel, .cms-dialog { @apply space-y-4 p-4; }
   .cms h2 { @apply font-semibold; }
-  .cms-button, .cms-primary, .cms-tools button, .cms-tools select { @apply inline-flex min-h-8 items-center justify-center whitespace-nowrap rounded-sm border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover; }
+  .cms-button, .cms-primary { @apply inline-flex min-h-8 items-center justify-center whitespace-nowrap rounded-sm border border-line-strong bg-surface px-2.5 py-1 text-[13px] font-medium text-fg hover:bg-hover; }
   .cms-primary { @apply border-fg bg-fg text-bg hover:bg-fg/90; }
-  .cms-save { @apply sticky top-2 z-10 mb-4 justify-between rounded-lg border border-line-strong bg-surface-strong p-2 px-3 shadow-sm; }
-  .cms-tools { @apply p-2; }
-  .cms-field { @apply flex flex-col gap-1 font-medium; }
+  .cms-field { @apply flex flex-col gap-1.5 text-[13px] font-medium; }
   .cms-input, .cms-field input, .cms-field select, .cms-field textarea, .cms-search { @apply w-full rounded-sm border border-line-strong bg-bg px-2.5 py-1.5 text-sm font-normal text-fg; }
+  .cms-field .tiptap-editor { @apply text-sm font-normal; }
   .cms-field textarea, textarea.cms-input { @apply resize-y; }
   .cms-search { @apply flex h-8 min-w-0 flex-1 items-center gap-2 py-0 text-muted; }
   .cms-search input { @apply h-full w-full min-w-0 bg-transparent text-fg; }
-  .cms-format { @apply mt-1 rounded-t-sm border border-b-0 border-line-strong bg-surface-strong p-1.5; }
+  .cms-format { @apply mt-1 rounded-t-sm border border-b-0 border-line-strong bg-surface p-1.5; }
   .cms-format + textarea { @apply rounded-t-none; }
   .cms-format button, .cms li button { @apply rounded-sm p-1.5 hover:bg-hover; }
   .cms button:disabled, .cms select:disabled { @apply cursor-not-allowed opacity-40; }
   .cms-table { @apply w-full border-collapse text-left text-sm; }
   .cms-table th, .cms-table td { @apply border-t border-line px-3 py-2; }
-  .cms-table th { @apply bg-surface-strong text-xs font-medium text-muted; }
+  .cms-table th { @apply text-xs font-normal text-dim; }
   .cms-table th:first-child, .cms-table td:first-child { @apply w-8 pr-0; }
   .cms-table tbody tr { @apply hover:bg-hover; }
-  .cms-status { @apply inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium; }
-  .cms-status::before { content: ""; @apply size-1.5 rounded-full bg-current; }
-  .cms-status-published { @apply bg-success/15 text-success; }
-  .cms-status-draft { @apply bg-info/15 text-info; }
-  .cms-status-scheduled { @apply bg-warning/15 text-warning; }
   .cms-menu { @apply absolute right-0 z-10 mt-1 w-max rounded-md border border-line bg-surface p-2 shadow-md; }
   .cms-dialog { @apply fixed inset-0 m-auto w-full max-w-sm; }
   .cms-dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 }
 
+
+/* Use the order of the loaded page, including Back and saved views. */
+.commerce-index .aui-table__sort svg { display: none; }
+.commerce-index .aui-table__sort::after { content: "↕" / ""; }
+.commerce-index [aria-sort="ascending"] .aui-table__sort::after { content: "↑" / ""; }
+.commerce-index [aria-sort="descending"] .aui-table__sort::after { content: "↓" / ""; }
+
+.product-record :is(section, details, [aria-label="Sales channels"], [data-slot="select-field"] button, input:not([type="checkbox"]), textarea) {
+  background-color: var(--ds-card);
+}
+.product-record details > section {
+  border: 0;
+}
+.product-record [data-testid="variant-controls"] > [data-slot="select-field"] {
+  width: auto;
+  max-width: 100%;
+}
+
+.stock-phone { display: none; }
+@container aui-table (max-width: 55rem) {
+  .stock-phone { display: inline; }
+}
+
+/* Keep select-all available on touch, on pointer approach and in keyboard navigation. */
+@media (hover: hover) and (pointer: fine) {
+  .commerce-list .aui-table thead:not(:hover):not(:focus-within) [data-slot="checkbox"] {
+    opacity: 0;
+  }
+}
+.commerce-slips .aui-table tbody tr[data-selected] {
+  background: var(--ds-card);
+}
+
+@media (width < 40rem) {
+  .commerce-index:not([data-order-tools]) + .order-period-totals {
+    display: none;
+  }
+  .commerce-index [data-plain-orders] {
+    border: none;
+    border-radius: 0;
+  }
+  .commerce-index [data-plain-orders] :is(thead, .aui-table__footer) {
+    display: none;
+  }
+  .commerce-index [data-plain-orders] tbody tr {
+    padding-inline: 0;
+  }
+}
+
+thead th {
+  color: var(--ds-dim);
+  font-size: .75rem;
+  line-height: 1rem;
+  font-weight: 400;
+}
+.commerce-catalog-list .aui-table th {
+  font-weight: 500;
+}
+:is([role="alert"], [role="status"], .banner) > strong:first-of-type {
+  font-size: .875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+}
+.aui-table [data-align="right"] {
+  font-variant-numeric: tabular-nums;
+}
+
+:is(dialog, [role="dialog"], [role="alertdialog"]) dt {
+  color: var(--ds-muted);
+  font-size: .8125rem;
+  line-height: 1.125rem;
+  font-weight: 400;
+}
+
+/* Preserve focus and error borders on controls that use a stronger resting edge. */
+:is(button, a, input, select, [role="combobox"]):is(.border-line-strong, .border-ds-line-strong):not(:focus-visible, :hover, [aria-invalid="true"]) {
+  border-color: var(--ds-edge);
+}
+
+.strong-card-titles [data-slot="card-title"] {
+  font-weight: 600;
+}

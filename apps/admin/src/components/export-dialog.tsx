@@ -1,7 +1,9 @@
 "use client";
 
+import { SelectField } from "@archwayai/ui/ui";
 import { useState } from "react";
-import { Download } from "lucide-react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui/dropdown-menu.tsx";
+import { Download, MoreHorizontal } from "lucide-react";
 import { BUTTON_SECONDARY } from "./page.tsx";
 import { Button } from "./ui/button.tsx";
 import {
@@ -16,12 +18,14 @@ import { activeExportFilters, exportScopedHref, type ExportResource, type Export
 
 export function ExportDialogButton({
   resource,
+  phoneMenu = false,
   label = "Export",
   entityPlural,
   params,
   action,
 }: {
   resource: ExportResource;
+  phoneMenu?: boolean;
   label?: string;
   entityPlural: string;
   params: Record<string, string>;
@@ -37,7 +41,9 @@ export function ExportDialogButton({
 
   function triggerDownload() {
     const a = document.createElement("a");
-    a.href = href;
+    a.href = resource === "orders" && format === "spreadsheet"
+      ? href + (href.includes("?") ? "&" : "?") + "adminEncoding=utf8-bom"
+      : href;
     a.download = "";
     document.body.appendChild(a);
     a.click();
@@ -47,24 +53,59 @@ export function ExportDialogButton({
 
   return (
     <>
-      <button
+      {!phoneMenu && <button
         type="button"
         data-archway-action={action}
         onClick={() => setOpen(true)}
-        className={BUTTON_SECONDARY}
+        className={resource === "orders" ? `${BUTTON_SECONDARY} max-sm:hidden!` : BUTTON_SECONDARY}
       >
-        <Download className="mr-1.5 size-3.5" aria-hidden />
+        {resource !== "gift-cards" && resource !== "orders" && resource !== "customers" && resource !== "discounts" && resource !== "inventory" && resource !== "products" && <Download className="mr-1.5 size-3.5" aria-hidden />}
         {label}
-      </button>
+      </button>}
 
+      {phoneMenu && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" className={`${BUTTON_SECONDARY} sm:hidden!`} aria-label="More order actions">
+              <MoreHorizontal className="size-4" aria-hidden />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem data-archway-action={action} onSelect={() => setOpen(true)}>{label}</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-[30rem]">
           <DialogHeader>
             <DialogTitle>Export {entityPlural}</DialogTitle>
-            <DialogDescription>Choose which {entityPlural} and CSV format to download.</DialogDescription>
+            <DialogDescription>Choose which {entityPlural} to export and a CSV format.</DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 px-4 py-4 text-[13px]">
+          <div className="space-y-4 px-4 pt-4 text-[13px]">
+            {resource === "inventory" && (
+              <p>The CSV keeps its original headings. Available means Ready to sell, Committed means For orders,
+                Unavailable means Held at checkout and Incoming means On the way. On hand (current) is In stock
+                minus Set aside. The file omits units set aside.</p>
+            )}
+            {resource === "orders" ? <>
+              <div className="space-y-1">
+                <label className="text-[13px] font-medium" htmlFor="orders-export-scope">Orders to export</label>
+                <SelectField id="orders-export-scope" value={hasFilters ? scope : "all"}
+                  options={[...(hasFilters ? [{ value: "filtered", label: "Orders matching the current filters" }] : []),
+                    { value: "all", label: "All orders" }]}
+                  onValueChange={value => setScope(value === "filtered" ? "filtered" : "all")} />
+                {hasFilters && scope === "filtered" && <p className="text-xs text-muted [overflow-wrap:anywhere]">
+                  {filters.map(([key, value]) => key.replaceAll("_", " ") + " · " + value).join(", ")}
+                </p>}
+              </div>
+              <div className="space-y-1">
+                <label className="text-[13px] font-medium" htmlFor="orders-export-format">Format</label>
+                <SelectField id="orders-export-format" value={format}
+                  options={[{ value: "spreadsheet", label: "CSV for spreadsheets" }, { value: "plain", label: "Plain CSV" }]}
+                  onValueChange={value => setFormat(value === "plain" ? "plain" : "spreadsheet")} />
+              </div>
+            </> : <>
             <fieldset className="space-y-2">
               <legend className="text-xs font-semibold text-fg">Export</legend>
               {hasFilters && (
@@ -119,6 +160,7 @@ export function ExportDialogButton({
                 <span>Plain CSV file</span>
               </label>
             </fieldset>
+            </>}
           </div>
 
           <DialogFooter>

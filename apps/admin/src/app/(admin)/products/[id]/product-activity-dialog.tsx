@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { PlainBadge } from "../../../../components/badges.tsx";
 import { ModalDialog } from "../../../../components/modal-dialog.tsx";
-import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
+import { DialogFooter } from "@archwayai/ui/ui";
+import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { formatDateTime } from "../../../../lib/format.ts";
 import { activityRow, type ProductActivityEvent } from "../../../../lib/product-activity.ts";
 
@@ -29,7 +30,7 @@ async function readActivity(productId: string, signal?: AbortSignal): Promise<Lo
 
 /**
  * Show governed edits to the product and its variants, newest first.
- * A dialog over the editor, so closing it returns to the same editor state (unsaved edits included) and focus to More actions.
+ * A dialog over the editor, so closing it returns to the same editor state (unsaved edits included) and focus to Show activity.
  * The opener gives it a new key on each open, so every open starts from loading and reads the ledger again.
  */
 export function ProductActivityDialog({ productId, currency, open, onClose }: { productId: string; currency: string; open: boolean; onClose: () => void }) {
@@ -48,15 +49,12 @@ export function ProductActivityDialog({ productId, currency, open, onClose }: { 
   };
 
   return (
-    <ModalDialog open={open} onClose={onClose} title="Product activity" size="wide">
-      <p className="text-xs text-muted">Saved, failed and pending changes to this product and its variants, newest first. Changes discarded in the editor are never sent, so they are not listed.</p>
+    <ModalDialog open={open} onClose={onClose} title={load.state === "failed" ? "Activity could not load" : "Product activity"} size={load.state === "failed" ? "default" : "wide"}>
+      {load.state !== "failed" && <p className="text-xs text-muted">Saved, failed and pending changes, newest first.</p>}
       <div className="mt-3" aria-live="polite" aria-busy={load.state === "loading"}>
         {load.state === "loading" && <p className="py-6 text-center text-sm text-muted">Loading activity…</p>}
         {load.state === "failed" && (
-          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-line bg-surface-strong px-3 py-2 text-sm">
-            <span>{load.message}</span>
-            <button type="button" className={BUTTON_SECONDARY} onClick={retry}>Try again</button>
-          </div>
+          <p role="alert" className="text-sm text-muted">{load.message} Product changes and saves are still available.</p>
         )}
         {load.state === "loaded" && load.events.length === 0 && <p className="py-6 text-center text-sm text-muted">No activity recorded for this product yet.</p>}
         {load.state === "loaded" && load.events.length > 0 && (
@@ -93,9 +91,10 @@ export function ProductActivityDialog({ productId, currency, open, onClose }: { 
           </div>
         )}
       </div>
-      <div className="mt-4 flex justify-end">
+      <DialogFooter className="[--aui-dialog-pad:1.25rem]">
         <button type="button" className={BUTTON_SECONDARY} onClick={onClose}>Close</button>
-      </div>
+        {load.state === "failed" && <button type="button" className={BUTTON_PRIMARY} onClick={retry}>Try again</button>}
+      </DialogFooter>
     </ModalDialog>
   );
 }

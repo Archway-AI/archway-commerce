@@ -3,6 +3,10 @@
 import { expect, test } from "@playwright/test";
 import { loadFixture, menuColumn, shoot, signIn } from "./helpers.ts";
 
+function metric(main: import("@playwright/test").Locator, name: string) {
+  return main.locator('[data-slot="metric-strip"] > div, [aria-label="Fee breakdown"] > div').filter({ hasText: new RegExp("^" + name) });
+}
+
 test.describe("Finance on real engine data", () => {
   test("summary: balance, next payout, recent payouts, period totals and open disputes", async ({ page }) => {
     const fx = loadFixture();
@@ -10,33 +14,34 @@ test.describe("Finance on real engine data", () => {
     const main = page.getByRole("main");
     await page.goto("/finance");
     await expect(page.getByRole("heading", { name: "Finance" })).toBeVisible();
-    await expect(main.getByTestId("balance-available")).toHaveText("$123.45");
-    await expect(main.getByTestId("balance-pending")).toHaveText("$23.97");
-    await expect(main.getByTestId("next-payout")).toContainText("$123.45");
-    await expect(main.getByTestId("next-payout")).toContainText("In transit");
+    await expect(metric(main, "Available balance")).toContainText("$123.45");
+    await expect(metric(main, "Pending balance")).toContainText("$23.97");
+    await expect(metric(main, "Next payout")).toContainText("$123.45");
+    await expect(metric(main, "Next payout")).toContainText("In transit");
     await expect(main.getByTestId("open-disputes")).toContainText("1");
     const recent = main.getByTestId("recent-payouts");
     await expect(recent.getByRole("row")).toHaveCount(3);
     await expect(recent).toContainText("$38.39");
     await expect(recent).toContainText("Paid");
     // Period totals for the default 30 days.
-    await expect(main.getByTestId("total-charges")).toHaveText("$70.00");
-    await expect(main.getByTestId("total-refunds")).toContainText("$5.00");
-    await expect(main.getByTestId("total-fees")).toContainText("$2.64");
+    await expect(metric(main, "Charges").getByRole("definition").first()).toHaveText("$70.00");
+    await expect(metric(main, "Refunds")).toContainText("$5.00");
+    await expect(metric(main, "Fees")).toContainText("$2.64");
     await expect(main.getByTestId("finance-stale")).toHaveCount(0);
 
     // A shorter period still holds the charge from five days ago; a custom range that misses everything shows none.
     await page.getByRole("link", { name: "Last 7 days" }).click();
     await expect(page).toHaveURL(/range=7d/);
-    await expect(main.getByTestId("total-charges")).toHaveText("$70.00");
+    await expect(metric(main, "Charges").getByRole("definition").first()).toHaveText("$70.00");
     await page.goto("/finance?from=2020-01-01&to=2020-01-31");
     await expect(page.getByText("No payments in this period.")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "From" })).toHaveValue("2020-01-01");
 
-    // The menu: Finance with Payouts as its only child.
+    // Finance opens its views as tabs.
     const nav = menuColumn(page);
     await expect(nav.getByRole("link", { name: "Finance", exact: true })).toBeVisible();
     await expect(nav.getByRole("link", { name: "Payouts", exact: true })).toBeVisible();
+    await expect(main.getByRole("link", { name: "Payouts", exact: true })).toBeVisible();
     await expect(nav.getByRole("link", { name: "Transactions", exact: true })).toHaveCount(0);
     await expect(nav.getByRole("link", { name: "Chargebacks and inquiries" })).toHaveCount(0);
     await shoot(page, "finance-summary", "/finance");
@@ -47,24 +52,30 @@ test.describe("Finance on real engine data", () => {
     await signIn(page, fx.keys.owner);
     const main = page.getByRole("main");
     await page.goto("/finance/payouts");
-    await expect(main.getByTestId("payout-title")).toHaveText("Pending");
+    await expect(main.getByTestId("payout-title")).toHaveText("Pending balance transactions");
+    await expect(main.getByRole("link", { name: "View pending transactions" })).toHaveAttribute("href", "/finance/transactions?payoutId=none");
     await expect(main.getByTestId("payout-total")).toHaveText("$23.97");
-    await expect(page.getByText("Pending balances may change as payments, fees, refunds, or adjustments are processed")).toBeVisible();
-    await expect(main.getByTestId("transactions-table")).toContainText("#1002");
+    await expect(main.getByRole("region", { name: "Payout detail" }).getByText("Balances may change as payments settle.", { exact: true })).toBeVisible();
+    await expect(main.getByTestId("transactions-table")).toContainText("Order 1002");
     await expect(page.getByRole("link", { name: "View transactions" })).toHaveAttribute("href", "/finance/transactions");
     await expect(page.getByRole("link", { name: "Export", exact: true })).toHaveAttribute("href", /\/api\/admin\/finance\/payouts\/export\.csv/);
 
     // Select the paid payout from the list.
     const rows = main.getByTestId("payout-row");
     await expect(rows).toHaveCount(2);
-    await rows.filter({ hasText: "$38.39" }).click();
+    await expect(main.getByRole("columnheader", { name: "Fees", exact: true })).toBeVisible();
+    await expect(rows.filter({ hasText: "$38.39" }).getByRole("cell").nth(5)).toHaveText("−$1.61");
+    await rows.filter({ hasText: "$38.39" }).getByRole("link").click();
     await expect(page).toHaveURL(/\/finance\/payouts\/[^/?]+$/);
     await expect(main.getByTestId("payout-title")).toHaveText("Paid");
-    await expect(main.getByTestId("payout-total")).toHaveText("$38.39");
-    await expect(main.getByTestId("summary-charges")).toHaveText("$45.00");
-    await expect(main.getByTestId("summary-refunds")).toContainText("$5.00");
-    await expect(main.getByTestId("summary-fees")).toContainText("$1.61");
-    await expect(main.getByTestId("summary-net")).toHaveText("$38.39");
+    await expect(main.getByTestId("payout-summary")).toContainText("$38.39");
+    await expect(metric(main, "Charges").getByRole("definition").first()).toHaveText("$45.00");
+    await expect(metric(main, "Refunds")).toContainText("$5.00");
+    await main.getByText("More", { exact: true }).click();
+    await expect(metric(main, "Charge fees")).toContainText("$1.61");
+    await expect(metric(main, "Refund fees")).toContainText("$0.00");
+    await expect(metric(main, "Adjustment fees")).toContainText("$0.00");
+    await expect(metric(main, "Net").getByRole("definition").first()).toHaveText("$38.39");
     const payoutUrl = page.url();
 
     const table = main.getByTestId("transactions-table");
@@ -78,6 +89,7 @@ test.describe("Finance on real engine data", () => {
     await page.getByLabel("Search transactions").press("Enter");
     await expect(table.getByRole("row")).toHaveCount(2);
     await page.goto(payoutUrl);
+    await main.getByText("More", { exact: true }).click();
     await page.getByRole("tab", { name: "Today" }).click();
     await expect(main.getByTestId("payout-empty")).toBeVisible();
     await page.goto(payoutUrl);
@@ -95,10 +107,10 @@ test.describe("Finance on real engine data", () => {
     expect(listCsv).toContain("38.39");
 
     // Each transaction links to its order.
-    await table.getByRole("link", { name: "#1001" }).first().click();
+    await table.getByRole("link", { name: "Order 1001" }).first().click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]{36}$/);
     // Named exactly: once #1001 is fulfilled (adminfix1.spec does it) its fulfilment card has a heading "Fulfilled #1001-F1" too (as fe516fef did for fidelity).
-    await expect(page.getByRole("heading", { name: "#1001", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "1001", exact: true })).toBeVisible();
     await shoot(page, "finance-payouts-pending", "/finance/payouts");
     await shoot(page, "finance-payout-detail", new URL(payoutUrl).pathname);
   });
@@ -112,19 +124,19 @@ test.describe("Finance on real engine data", () => {
     for (const col of ["Date", "Type", "Order", "Payout date", "Charge", "Fee", "Net"]) await expect(table.getByRole("columnheader", { name: col, exact: true })).toBeVisible();
     await expect(table.getByRole("row")).toHaveCount(5); // header + 4
     await expect(table).toContainText("Chargeback");
-    await expect(table.getByRole("link", { name: "#1002" })).toBeVisible();
+    await expect(table.getByRole("link", { name: "Order 1002" })).toBeVisible();
 
     await page.goto("/finance/transactions?type=REFUND");
     await expect(table.getByRole("row")).toHaveCount(2);
     await expect(table.getByRole("row").nth(1)).toContainText("Refund");
-    await expect(table.getByRole("row").nth(1)).toContainText("#1001");
+    await expect(table.getByRole("row").nth(1)).toContainText("Order 1001");
     await expect(main.getByTestId("filter-chips")).toContainText("Type: Refund");
 
     // Date range and payout filters.
     await page.goto("/finance/transactions?from=2020-01-01&to=2020-01-31");
     await expect(main.getByTestId("index-empty")).toBeVisible();
     await page.goto("/finance/payouts");
-    await main.getByTestId("payout-row").filter({ hasText: "$38.39" }).click();
+    await main.getByTestId("payout-row").filter({ hasText: "$38.39" }).getByRole("link").click();
     await expect(page).toHaveURL(/\/finance\/payouts\/\d+$/);
     const payoutId = new URL(page.url()).pathname.split("/").pop()!;
     await page.goto(`/finance/transactions?payoutId=${payoutId}`);
@@ -145,7 +157,7 @@ test.describe("Finance on real engine data", () => {
     await page.goto("/finance/disputes?status=WON");
     await expect(main.getByTestId("index-empty")).toBeVisible();
     await page.goto("/finance/disputes?status=NEEDS_RESPONSE");
-    await table.getByRole("link", { name: "#1001" }).click();
+    await table.getByRole("link", { name: "1001", exact: true }).click();
 
     await expect(main.getByTestId("dispute-amount")).toHaveText("$45.00");
     await expect(main.getByTestId("dispute-status")).toHaveText("Needs response");
@@ -178,10 +190,10 @@ test.describe("Finance on real engine data", () => {
     await expect(page.getByRole("link", { name: "Finance", exact: true })).toHaveCount(0);
     for (const path of ["/finance", "/finance/payouts", "/finance/transactions", "/finance/disputes"]) {
       await page.goto(path);
-      await expect(main.getByTestId("finance-forbidden")).toContainText("You don't have permission to view finances");
+      await expect(main.getByTestId("finance-forbidden")).toContainText("Finance access required");
     }
     await page.goto(`/orders/${fx.plainOrder.number}`);
-    await expect(page.getByRole("heading", { name: `#${fx.plainOrder.number}`, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `${fx.plainOrder.number}`, exact: true })).toBeVisible();
     await expect(main.getByTestId("order-dispute")).toHaveCount(0);
     // The CSV proxy passes the engine's refusal on.
     const csv = await page.request.get("/api/admin/finance/payouts/export.csv");

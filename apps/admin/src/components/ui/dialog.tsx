@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
+import { DialogHeader as SharedDialogHeader, DialogDescription, DialogFooter, DialogTitle } from "@archwayai/ui/ui";
 import { X } from "lucide-react";
 import { cn } from "../../lib/cn.ts";
 import { Button } from "./button.tsx";
@@ -16,7 +17,7 @@ export function DialogOverlay({ className, ...props }: React.ComponentProps<type
   return (
     <DialogPrimitive.Overlay
       data-slot="dialog-overlay"
-      className={cn("fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px]", className)}
+      className={cn("fixed inset-0 z-50 bg-dialog-scrim", className)}
       {...props}
     />
   );
@@ -53,7 +54,7 @@ export function DialogContent({
         onOpenAutoFocus={noteOpener}
         onCloseAutoFocus={returnFocus}
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-lg)] border border-line bg-surface text-fg shadow-xl outline-none max-h-[85vh] overflow-y-auto",
+          "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-[30rem] -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-lg)] border border-line bg-surface text-fg shadow-xl outline-none max-h-[85vh] overflow-y-auto",
           className,
         )}
         {...props}
@@ -73,27 +74,20 @@ export function DialogContent({
 }
 
 export function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="dialog-header" className={cn("border-b border-line px-4 py-3 pr-10", className)} {...props} />;
+  return <SharedDialogHeader className={cn("pr-6", className)} {...props} />;
 }
 
-export function DialogTitle({ className, ...props }: React.ComponentProps<typeof DialogPrimitive.Title>) {
-  return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-sm font-semibold text-fg", className)} {...props} />;
-}
-
-export function DialogDescription({ className, ...props }: React.ComponentProps<typeof DialogPrimitive.Description>) {
-  return <DialogPrimitive.Description data-slot="dialog-description" className={cn("mt-1 text-xs text-muted", className)} {...props} />;
-}
-
-export function DialogFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="dialog-footer" className={cn("flex justify-end gap-2 border-t border-line px-4 py-3", className)} {...props} />;
-}
+export { DialogDescription, DialogFooter, DialogTitle };
 
 export function ConfirmDialog({
   open,
   onOpenChange,
   title,
   description,
+  children,
   confirmLabel,
+  cancelLabel = "Cancel",
+  size = "compact",
   danger = false,
   busy = false,
   onConfirm,
@@ -102,21 +96,25 @@ export function ConfirmDialog({
   onOpenChange: (open: boolean) => void;
   title: string;
   description: string;
+  children?: React.ReactNode;
   confirmLabel: string;
+  cancelLabel?: string;
+  size?: "compact" | "regular" | "wide";
   danger?: boolean | undefined;
   busy?: boolean | undefined;
   onConfirm: () => void;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-sm">
+      <DialogContent className={size === "wide" ? "max-w-[520px]" : size === "regular" ? "max-w-[480px]" : "max-w-sm"}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
+        {children}
         <DialogFooter>
           <Button type="button" variant="secondary" disabled={busy} onClick={() => onOpenChange(false)}>
-            Cancel
+            {cancelLabel}
           </Button>
           <Button type="button" variant={danger ? "destructive" : "default"} disabled={busy} onClick={onConfirm}>
             {busy ? "Working..." : confirmLabel}

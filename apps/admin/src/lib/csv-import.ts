@@ -1,4 +1,4 @@
-import { formatMoney, inputToMinor } from "./format.ts";
+import { formatMoney, minorUnits } from "./format.ts";
 
 export const MAX_CSV_BYTES = 2 * 1024 * 1024;
 export const MAX_CSV_ROWS = 500;
@@ -180,9 +180,7 @@ export function slugifyHandle(input: string): string {
 function parseNonNegativeMoneyMinor(raw: string, currency: string): number | null {
   const cleaned = raw.replace(/[$,\s]/g, "");
   if (!cleaned || !/^\d+(?:\.\d{1,4})?$/.test(cleaned)) return null;
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return inputToMinor(num, currency);
+  return minorUnits(cleaned, currency);
 }
 
 type DraftVariant = {
@@ -300,7 +298,7 @@ export function parseProductsCsv(rawText: string, currency = "USD"): ParsedCsvRe
     if (rawCompare !== "") {
       const parsedCompare = parseNonNegativeMoneyMinor(rawCompare, currency);
       if (parsedCompare === null) {
-        errors.push({ row: row.rowNumber, key: handle, message: `Invalid compare-at price "${rawCompare}".` });
+        errors.push({ row: row.rowNumber, key: handle, message: `Invalid before price "${rawCompare}".` });
         continue;
       }
       compareAtMinor = parsedCompare;

@@ -34,11 +34,10 @@ export function ProfileRow({ profile, canWrite }: { profile: ProfileView; canWri
 }
 
 export function ShippingProfilesCard({ profiles, canWrite }: { profiles: readonly ProfileView[] | null; canWrite: boolean }) {
-  const [adding, setAdding] = useState(false);
   return (
     <SectionCard id="shipping-profiles" title="Custom shipping profiles"
       description="Give some products their own zones and rates, such as fragile or oversized items. At checkout each profile in the cart is priced on its own."
-      actions={canWrite && profiles !== null ? <button type="button" onClick={() => setAdding(true)} className={secondaryButton}>Add shipping profile</button> : undefined}>
+      actions={canWrite && profiles !== null ? <AddShippingProfile /> : undefined}>
       {profiles === null ? (
         <p role="alert" className="text-xs text-muted">Shipping profiles could not be loaded, or your role cannot see them.</p>
       ) : profiles.length === 0 ? (
@@ -48,7 +47,16 @@ export function ShippingProfilesCard({ profiles, canWrite }: { profiles: readonl
           {profiles.map((profile) => <ProfileRow key={profile.id} profile={profile} canWrite={canWrite} />)}
         </ul>
       )}
-      {adding && <ProfileNameDialog open onOpenChange={setAdding} />}
     </SectionCard>
+  );
+}
+
+export function AddShippingProfile() {
+  const [adding, setAdding] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setAdding(true)} className={secondaryButton}>Add shipping profile</button>
+      {adding && <ProfileNameDialog open onOpenChange={setAdding} />}
+    </>
   );
 }

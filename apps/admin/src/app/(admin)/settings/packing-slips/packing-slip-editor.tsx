@@ -1,11 +1,17 @@
 "use client";
 
+import { Disclosure } from "@archwayai/ui/ui";
+import { requestLeave } from "../../../../components/save-bar.tsx";
+import type { OrderDetailResponse } from "../../../../lib/engine-types.ts";
+import { slipDestination } from "./preview.ts";
+import { EditorPanel } from "../../../../components/editor-panel.tsx";
+
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { unknownOutcomeMessage } from "../../../../lib/settings-write.ts";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { inputClass, primaryButton, secondaryButton } from "../../../../components/fulfillment-ui.tsx";
-import { Card, StatusBadge } from "../../../../components/ui.tsx";
+import { StatusBadge } from "../../../../components/ui.tsx";
 import type { PackingSlipTemplateView } from "../../../../lib/fulfillment-types.ts";
 
 const VARIABLES: [string, string][] = [
@@ -18,8 +24,35 @@ const VARIABLES: [string, string][] = [
   ["line_items: title, variant_title, sku, quantity", "What is left to pack"],
 ];
 
-export function PackingSlipEditor({ template, previewOrder }: { template: PackingSlipTemplateView; previewOrder: number | null }) {
+function OrderPreview({ detail }: { detail: OrderDetailResponse }) {
+  const destination = slipDestination(detail.order.shippingAddress);
+  return <>
+    <div className="rounded-[var(--radius-md)] border border-line text-[13px]">
+      <dl className="space-y-3 px-4 py-3">
+        {[["Order", detail.order.number], ["Ship to", destination.name], ["Address", destination.address]].map(([label, value]) =>
+          <div key={label} className="flex justify-between gap-3"><dt className="shrink-0 text-muted">{label}</dt><dd className="break-words text-right">{value}</dd></div>)}
+      </dl>
+      <ul className="space-y-3 border-t border-line px-4 py-3">
+        {detail.lines.filter(line => line.requiresShipping).map(line =>
+          <li key={line.id} className="flex justify-between gap-3"><span className="text-muted">{[line.productTitle, line.variantTitle].filter(Boolean).join(", ")}</span>{line.quantity}</li>)}
+      </ul>
+    </div>
+    <p className="text-xs text-muted">Order quantities are shown here. Print preview uses the saved template and groups items by packing location.</p>
+  </>;
+}
+
+export function PackingSlipEditor({ shopName, template, previewOrder }: { shopName: string; template: PackingSlipTemplateView; previewOrder: number | null }) {
   const router = useRouter();
+  const [detail, setDetail] = useState<OrderDetailResponse | null>(null);
+  const [problem, setProblem] = useState("");
+  async function preview() {
+    setBusy("preview");
+    setProblem("");
+    const result = await callAdminApi<OrderDetailResponse>("/orders/" + previewOrder).catch(() => null);
+    setBusy(null);
+    if (!result?.ok || !result.data) setProblem(result?.error || "The order could not be loaded.");
+    else setDetail(result.data);
+  }
   const [body, setBody] = useState(template.body);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -49,19 +82,32 @@ export function PackingSlipEditor({ template, previewOrder }: { template: Packin
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-3">
-      <div className="lg:col-span-2">
-        <Card title="Template" actions={<StatusBadge label={template.isDefault ? "Built-in template" : "Your template"} tone={template.isDefault ? "neutral" : "info"} />}>
-          <form onSubmit={save} className="space-y-3" aria-label="Packing slip template">
-            <GovernedFeedback feedback={feedback} />
-            <label htmlFor="slip-body" className="sr-only">
-              Liquid template
+    <EditorPanel title="Packing slip preview" back="/settings/shipping" dirty={dirty} busy={busy !== null}
+      footer={<div className="flex flex-wrap gap-2">
+        <button type="button" className={secondaryButton} disabled={busy !== null} onClick={() => requestLeave(() => router.push("/settings/shipping"))}>Close</button>
+        {previewOrder !== null && <a className={secondaryButton} href={`/api/packing-slips?orders=${previewOrder}`} target="_blank" rel="noreferrer">Print preview</a>}
+        <button type="submit" form="slip-template" className={primaryButton} disabled={!dirty || busy !== null}>
+          {busy === "save" ? "Saving…" : "Save template"}
+        </button>
+      </div>}>
+      <h3 className="text-sm font-medium">{shopName}</h3>
+      {problem && <p role="alert" className="text-sm text-danger">{problem}</p>}
+      {detail && detail.order.number === previewOrder ? <OrderPreview detail={detail} /> : previewOrder !== null && (
+        <button type="button" onClick={preview} disabled={busy !== null} className={secondaryButton}>
+          {busy === "preview" ? "Loading…" : problem ? "Try again" : `Preview with order #${previewOrder}`}
+        </button>
+      )}
+      <GovernedFeedback feedback={feedback} />
+      <p className="text-xs text-muted">Save the template before printing changes. Staff need owner approval. Only images from your files or inline images print. Links, scripts, forms and external styles are removed.</p>
+      <Disclosure summary="For developers" openOnError open={dirty || undefined}>
+        <div className="space-y-3">
+          <StatusBadge label={template.isDefault ? "Built-in template" : "Your template"} tone={template.isDefault ? "neutral" : "info"} />
+          <form id="slip-template" onSubmit={save} className="space-y-3" aria-label="Packing slip template">
+            <label htmlFor="slip-body" className="block text-xs font-medium">
+              Template
             </label>
-            <textarea id="slip-body" className={`${inputClass} min-h-[24rem] font-mono text-xs`} spellCheck={false} value={body} onChange={(e) => setBody(e.target.value)} />
+            <textarea id="slip-body" className={`${inputClass} min-h-16 w-full font-mono text-xs`} spellCheck={false} value={body} onChange={(e) => setBody(e.target.value)} />
             <div className="flex flex-wrap gap-2">
-              <button type="submit" className={primaryButton} disabled={!dirty || busy !== null}>
-                {busy === "save" ? "Saving…" : "Save template"}
-              </button>
               {dirty && (
                 <button type="button" className={secondaryButton} onClick={() => setBody(template.body)}>
                   Discard
@@ -71,21 +117,13 @@ export function PackingSlipEditor({ template, previewOrder }: { template: Packin
                 Load the built-in template
               </button>
               {!template.isDefault && (
-                <button type="button" className={secondaryButton} disabled={busy !== null} onClick={() => call("reset", () => callAdminApi("/packing-slip-template", { method: "DELETE" }), "Back to the built-in template.", () => setBody(template.defaultBody))}>
+                <button type="button" className={secondaryButton} disabled={busy !== null} onClick={() => window.confirm("Replace the saved packing slip and any unsaved edits with the built-in template?") && call("reset", () => callAdminApi("/packing-slip-template", { method: "DELETE" }), "Back to the built-in template.", () => setBody(template.defaultBody))}>
                   {busy === "reset" ? "Resetting…" : "Use the built-in template"}
                 </button>
               )}
-              {previewOrder !== null && (
-                <a className={secondaryButton} href={`/api/packing-slips?orders=${previewOrder}`} target="_blank" rel="noreferrer">
-                  Preview with order #{previewOrder}
-                </a>
-              )}
             </div>
-            <p className="text-xs text-muted">Save the template, then preview it. A template that does not render is refused with the reason. Only a person can save it, and staff need an owner to approve. A printed slip shows images from your own files or inline images only; links, scripts, forms and styles loaded from another site are removed.</p>
           </form>
-        </Card>
-      </div>
-      <Card title="What you can use">
+          <h3 className="text-sm font-medium">What you can use</h3>
         <dl className="space-y-3 text-xs">
           {VARIABLES.map(([name, what]) => (
             <div key={name}>
@@ -94,7 +132,8 @@ export function PackingSlipEditor({ template, previewOrder }: { template: Packin
             </div>
           ))}
         </dl>
-      </Card>
-    </div>
+        </div>
+      </Disclosure>
+    </EditorPanel>
   );
 }

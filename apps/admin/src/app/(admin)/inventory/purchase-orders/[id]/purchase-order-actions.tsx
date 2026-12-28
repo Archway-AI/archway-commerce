@@ -10,7 +10,7 @@ import { ProductCell } from "../../../../../components/inv-ui/product-thumb.tsx"
 import { btn, input } from "../../../../../components/inv-ui/styles.ts";
 import { useInvWrite } from "../../../../../components/inv-ui/use-invwrite.ts";
 import { invWrite } from "../../../../../lib/inv/client.ts";
-import { actionsFor, type PurchaseOrder } from "../../../../../lib/inv/po-types.ts";
+import { receiptProblem, actionsFor, type PurchaseOrder } from "../../../../../lib/inv/po-types.ts";
 
 export type ReceiveLine = { lineId: string; title: string; variant: string | null; sku: string | null; imageUrl: string | null; remaining: number };
 
@@ -41,19 +41,19 @@ export function PurchaseOrderActions({ purchaseOrder: po, destinationName }: { p
   return (
     <div className="flex flex-col items-end gap-2">
       <div className="flex flex-wrap items-center justify-end gap-2">
-        {can.edit && (
-          <Link href={`/inventory/purchase-orders/${po.id}/edit`} className={btn.secondary}>
-            Edit
-          </Link>
-        )}
         <InventoryActionsMenu
           actions={[
             ...(can.close ? [{ label: "Close purchase order", onSelect: () => setDialog("close") }] : []),
             ...(can.remove ? [{ label: "Delete draft", onSelect: () => setDialog("delete"), destructive: true }] : []),
           ]}
         />
+        {can.edit && (
+          <Link href={`/inventory/purchase-orders/${po.id}/edit`} className={btn.secondary}>
+            Edit
+          </Link>
+        )}
         {can.order && (
-          <button type="button" onClick={order} disabled={busy} className={btn.primary}>
+          <button type="button" onClick={order} disabled={busy} className={btn.secondary}>
             {busy ? "Working…" : "Mark as ordered"}
           </button>
         )}
@@ -137,14 +137,11 @@ function ReceiveDialog({
 
   const num = (v: string | undefined) => (v === undefined || v === "" ? 0 : Number(v));
 
+  const problem = lines.map(l => receiptProblem(num(accept[l.lineId]), num(reject[l.lineId]), l.remaining, l.title)).find(Boolean);
+
   async function submit() {
+    if (busy || problem) return;
     setLocal(null);
-    for (const l of lines) {
-      const a = num(accept[l.lineId]);
-      const r = num(reject[l.lineId]);
-      if (!Number.isInteger(a) || !Number.isInteger(r) || a < 0 || r < 0) return setLocal({ kind: "error", message: "Quantities must be whole numbers, zero or more." });
-      if (a + r > l.remaining) return setLocal({ kind: "error", message: `Only ${l.remaining} of ${l.title} ${l.remaining === 1 ? "unit is" : "units are"} still on order.` });
-    }
     // One call: a line split into good and rejected units appears twice, once per reason, so the receipt is applied whole or not at all.
     const lineItems = (["ACCEPTED", "REJECTED"] as const).flatMap((reason) =>
       lines.map((l) => ({ purchaseOrderLineItemId: l.lineId, quantity: num((reason === "ACCEPTED" ? accept : reject)[l.lineId]), reason })).filter((x) => x.quantity > 0));
@@ -165,26 +162,27 @@ function ReceiveDialog({
   }
 
   return (
-    <FormDialog open={open} title="Receive items" onClose={onClose} onSubmit={submit} submitLabel="Receive items" busy={busy} wide banner={<NoticeBanner notice={local} />}>
-      <p className="text-sm text-muted">Enter how many units arrived at {destinationName}. Units you leave out stay on order.</p>
-      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-        <table aria-label="Units to receive" className="w-full border-collapse text-left text-sm">
+    <FormDialog open={open} title="Receive items" onClose={onClose} onSubmit={submit} submitLabel="Receive items" busy={busy} submitDisabled={!!problem} wide banner={<><NoticeBanner notice={local} />{problem && <p role="alert" className="text-danger">{problem}</p>}</>}>
+      <p className="text-sm text-muted">Enter how many units arrived at {destinationName}. Accepted units enter stock. Rejected units leave incoming stock without entering available stock. Units you leave out stay on order.</p>
+      <div className="relative min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-md)] border border-line px-3 [contain:inline-size]">
+        <table aria-label="Units to receive" className="w-full border-collapse text-left text-sm max-sm:block max-sm:[&_tbody]:block">
           <thead>
-            <tr className="border-b border-line text-xs font-medium text-muted">
+            <tr className="whitespace-nowrap border-b border-line text-xs text-dim max-sm:sr-only">
               <th className="min-w-40 py-2 pr-3">Product</th>
               <th className="px-2 py-2 text-right">On order</th>
-              <th className="px-2 py-2 text-right">Accept</th>
+              <th className="whitespace-nowrap px-2 py-2 text-right">Accept</th>
               <th className="py-2 pl-2 text-right">Reject</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line">
             {lines.map((l) => (
-              <tr key={l.lineId}>
-                <td className="py-2 pr-3">
-                  <ProductCell url={l.imageUrl} title={l.title} variant={l.variant} sku={l.sku} />
+              <tr key={l.lineId} className="max-sm:grid max-sm:grid-cols-3 max-sm:pb-2">
+                <td className="py-2 pr-3 max-sm:col-span-3">
+                  <ProductCell url={l.imageUrl} title={l.title} variant={l.variant ?? l.sku} />
                 </td>
-                <td className="px-2 py-2 text-right tabular-nums">{l.remaining}</td>
+                <td className="px-2 py-2 text-right tabular-nums"><span className="block text-xs text-muted sm:hidden">On order</span>{l.remaining}</td>
                 <td className="px-2 py-2 text-right">
+                  <span className="block text-xs text-muted sm:hidden">Accept</span>
                   <input
                     type="number"
                     min={0}
@@ -192,10 +190,11 @@ function ReceiveDialog({
                     aria-label={`Accept ${l.title}${l.variant ? `, ${l.variant}` : ""}`}
                     value={accept[l.lineId] ?? ""}
                     onChange={(e) => setAccept((c) => ({ ...c, [l.lineId]: e.target.value }))}
-                    className={`${input} w-20 text-right tabular-nums`}
+                    className={`${input} w-full! sm:w-16! text-right tabular-nums`}
                   />
                 </td>
                 <td className="py-2 pl-2 text-right">
+                  <span className="block text-xs text-muted sm:hidden">Reject</span>
                   <input
                     type="number"
                     min={0}
@@ -203,7 +202,7 @@ function ReceiveDialog({
                     aria-label={`Reject ${l.title}${l.variant ? `, ${l.variant}` : ""}`}
                     value={reject[l.lineId] ?? ""}
                     onChange={(e) => setReject((c) => ({ ...c, [l.lineId]: e.target.value }))}
-                    className={`${input} w-20 text-right tabular-nums`}
+                    className={`${input} w-full! sm:w-16! text-right tabular-nums`}
                   />
                 </td>
               </tr>
@@ -211,7 +210,6 @@ function ReceiveDialog({
           </tbody>
         </table>
       </div>
-      <p className="text-xs text-muted">Accepted units are added to stock. Rejected units leave the order and are not added.</p>
     </FormDialog>
   );
 }

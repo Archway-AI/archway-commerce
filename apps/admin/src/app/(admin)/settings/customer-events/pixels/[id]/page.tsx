@@ -14,7 +14,7 @@ export default async function CustomPixelPage({ params }: { params: Promise<{ id
   const { id } = await params;
   const gate = await settingsSession("Custom pixel", { ownerOnly: true });
   if (gate.denied) return gate.denied;
-  const back = { href: "/settings/customer-events", label: "Customer events" };
+  const back = { href: "/settings/customer-events", label: "Events and pixels" };
   const res = await engineOrgFetch<CustomPixelsResponse>(gate.session, "/custom-pixels");
   if (!res.ok) return <SettingsFrame title="Custom pixel" back={back}><LoadError what="Custom pixels" /></SettingsFrame>;
   if (id === "new") {

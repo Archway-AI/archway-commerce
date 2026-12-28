@@ -1,11 +1,17 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { Checkbox as SharedCheckbox, SidePanel, Button } from "@archwayai/ui/ui";
+import Link from "next/link";
+import { SettingsMore } from "./settings-menu.tsx";
+import { SectionCard } from "../../../components/settings-screen.tsx";
+import { LeaveGuard, requestLeave, SaveBar } from "../../../components/save-bar.tsx";
+import { useConfirmedWrite } from "../../../components/use-confirmed-write.ts";
+import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { callAdminApi } from "../../../components/governed-notice.tsx";
+
 import { unknownOutcomeMessage } from "../../../lib/settings-write.ts";
 import type { ReturnPolicyResponse, ReturnPolicyView } from "../../../lib/engine-types.ts";
-import { fractionDigitsForCurrency, inputToMinor, minorToInput } from "../../../lib/format.ts";
+import { fractionDigitsForCurrency, moneyProblem, minorUnits, minorToInput } from "../../../lib/format.ts";
 
 export function ReturnPolicyForm({
   initialPolicy: opened,
@@ -14,6 +20,9 @@ export function ReturnPolicyForm({
   initialPolicy: ReturnPolicyView;
   currency: string;
 }) {
+  const [panel, setPanel] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  const write = useConfirmedWrite({ allowNoContent: true });
   const router = useRouter();
   const [initialPolicy, setInitialPolicy] = useState(opened);
   const [returnWindowDays, setReturnWindowDays] = useState(String(initialPolicy.returnWindowDays));
@@ -23,7 +32,7 @@ export function ReturnPolicyForm({
   const [shippingFee, setShippingFee] = useState(minorToInput(initialPolicy.returnShippingFeeMinor, currency));
   const [allowExchanges, setAllowExchanges] = useState(initialPolicy.allowExchanges);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ kind: "ok" | "approval" | "conflict" | "error"; message?: string } | null>(null);
+  const [status, setStatus] = useState<{ kind: "ok" | "approval" | "conflict" | "error"; message?: string; requestId?: string } | null>(null);
 
   const dirty =
     returnWindowDays !== String(initialPolicy.returnWindowDays) ||
@@ -46,6 +55,8 @@ export function ReturnPolicyForm({
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     setStatus(null);
+    const problem = freeReturnShipping ? null : moneyProblem(shippingFee, currency);
+    if (problem) return setStatus({ kind: "error", message: "Return shipping. " + problem });
     setBusy(true);
     const tags = finalSaleTags
       .split(",")
@@ -53,32 +64,35 @@ export function ReturnPolicyForm({
       .filter(Boolean);
 
     try {
-      const res = await callAdminApi<ReturnPolicyResponse>("/return-policy", {
+      const res = await write<ReturnPolicyResponse>("/return-policy", {
         method: "PUT",
-        body: {
+        body: { ...Object.fromEntries(Object.entries({
           returnWindowDays: Number(returnWindowDays),
           finalSaleTags: tags,
           restockingFeePercent: Number(restockingFeePercent),
           freeReturnShipping,
-          ...(freeReturnShipping ? {} : { returnShippingFeeMinor: inputToMinor(shippingFee, currency) }),
+          ...(freeReturnShipping ? {} : { returnShippingFeeMinor: minorUnits(shippingFee.trim(), currency) }),
           allowExchanges,
+        }).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(initialPolicy[key as keyof ReturnPolicyView]))),
           expectedVersion: initialPolicy.version,
         },
       });
       if (res.pending) {
-        setStatus({ kind: "approval" });
+        setStatus({ kind: "approval", requestId: res.pending.requestId, message: res.pending.notSent ?? "Your return rule changes have been submitted for review." });
       } else if (!res.ok) {
         if (res.status === 409 && /version/i.test(res.error ?? "")) {
           setStatus({ kind: "conflict" });
         } else {
           setStatus({ kind: "error", message: res.error ?? "Could not save return rules." });
         }
-      } else if (res.data?.returnPolicy) {
-        setInitialPolicy(res.data.returnPolicy);
-        resetForm(res.data.returnPolicy);
-        setStatus({ kind: "ok", message: "Return rules saved." });
       } else {
-        setStatus({ kind: "error", message: unknownOutcomeMessage(false) });
+        if (res.data?.returnPolicy) {
+          setInitialPolicy(res.data.returnPolicy);
+          resetForm(res.data.returnPolicy);
+        } else {
+          router.refresh();
+        }
+        setStatus({ kind: "ok", message: "Return rules saved." });
       }
     } catch {
       setStatus({ kind: "error", message: unknownOutcomeMessage(false) });
@@ -87,8 +101,8 @@ export function ReturnPolicyForm({
     }
   }
 
-  return (
-    <form onSubmit={handleSave} onChange={() => setStatus(null)} className="space-y-4">
+  const fields = (inPanel: boolean) => (
+    <form ref={inPanel === panel ? form : undefined} onSubmit={handleSave} onChange={() => setStatus(null)} className="space-y-4">
       {status?.kind === "ok" && (
         <div role="status" className="banner banner-ok text-xs font-medium text-fg">
           {status.message}
@@ -96,8 +110,9 @@ export function ReturnPolicyForm({
       )}
       {status?.kind === "approval" && (
         <div role="status" className="banner banner-warn text-xs">
-          <p className="font-medium text-fg">Needs approval from an owner</p>
-          <p className="mt-0.5 text-muted">Your return rule changes have been submitted for review.</p>
+          <p className="font-medium text-fg">Approval request</p>
+          <p className="mt-0.5 text-muted">{status.message}</p>
+          <Link className="underline" href={`/approvals/${status.requestId}`}>View approval request</Link>
         </div>
       )}
       {status?.kind === "conflict" && (
@@ -118,13 +133,13 @@ export function ReturnPolicyForm({
         </div>
       )}
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className={inPanel ? "grid gap-4" : "grid gap-4 sm:grid-cols-2"}>
         <div>
-          <label htmlFor="ret-window" className="mb-1 block text-xs font-medium text-fg">
-            Return window (days)
+          <label htmlFor={inPanel ? "panel-ret-window" : "ret-window"} className="mb-1.5 block text-[13px] font-medium text-fg">
+            Return window, days
           </label>
           <input
-            id="ret-window"
+            id={inPanel ? "panel-ret-window" : "ret-window"}
             type="number"
             required
             disabled={busy}
@@ -134,15 +149,26 @@ export function ReturnPolicyForm({
             onChange={(e) => setReturnWindowDays(e.target.value)}
             className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
           />
-          <p className="mt-1 text-xs text-muted">The window starts on fulfilment or the order date. Set it to 0 to close returns.</p>
+          <p className="mt-1 text-[13px] text-muted">0 closes returns. Enter 0–3,650 whole days.</p>
+        </div>
+        <div>
+          {inPanel ? <dl className="flex justify-between text-sm">
+            <dt className="text-[13px] text-muted">Starts on</dt>
+            <dd>Fulfillment date</dd>
+          </dl> : <label className="block text-[13px] font-medium">The window starts on
+            <select disabled className="mt-1.5 block h-9 w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 text-sm font-normal text-fg">
+              <option>Fulfillment date</option>
+            </select>
+          </label>}
+          <p className="mt-1 text-[13px] text-muted">Latest fulfillment, or the order date if unfulfilled.</p>
         </div>
 
-        <div>
-          <label htmlFor="ret-restock" className="mb-1 block text-xs font-medium text-fg">
+        <div className="col-span-full">
+          <label htmlFor={inPanel ? "panel-ret-restock" : "ret-restock"} className="mb-1.5 block text-[13px] font-medium text-fg">
             Restocking fee (%)
           </label>
           <input
-            id="ret-restock"
+            id={inPanel ? "panel-ret-restock" : "ret-restock"}
             type="number"
             required
             disabled={busy}
@@ -153,16 +179,16 @@ export function ReturnPolicyForm({
             onChange={(e) => setRestockingFeePercent(e.target.value)}
             className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
           />
-          <p className="mt-1 text-xs text-muted">Set to 0 for no restocking fee.</p>
+          <p className="mt-1 text-[13px] text-muted">0 means no fee. Enter 0–100%.</p>
         </div>
       </div>
 
       <div>
-        <label htmlFor="ret-tags" className="mb-1 block text-xs font-medium text-fg">
-          Final-sale product tags
+        <label htmlFor={inPanel ? "panel-ret-tags" : "ret-tags"} className="mb-1.5 block text-[13px] font-medium text-fg">
+          Final sale product tags
         </label>
         <input
-          id="ret-tags"
+          id={inPanel ? "panel-ret-tags" : "ret-tags"}
           disabled={busy}
           type="text"
           value={finalSaleTags}
@@ -170,27 +196,26 @@ export function ReturnPolicyForm({
           placeholder="final-sale, clearance"
           className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
         />
-        <p className="mt-1 text-xs text-muted">Comma-separated tags. Products with these tags or marked final sale cannot be returned.</p>
+        <p className="mt-1 text-[13px] text-muted">Products with these tags cannot be returned. Items marked final sale are also excluded.</p>
       </div>
 
-      <div className="space-y-2 border-t border-line pt-3">
+      <div className="space-y-3">
         <label className="flex items-center gap-2 text-sm text-fg">
-          <input
-            type="checkbox"
+          <SharedCheckbox
             disabled={busy}
             checked={freeReturnShipping}
-            onChange={(e) => setFreeReturnShipping(e.target.checked)}
+            onCheckedChange={selectedValue => setFreeReturnShipping(selectedValue === true)}
           />
           Offer free return shipping
         </label>
 
         {!freeReturnShipping && (
           <div className="max-w-xs pl-6">
-            <label htmlFor="ret-ship-fee" className="mb-1 block text-xs font-medium text-fg">
+            <label htmlFor={inPanel ? "panel-ret-ship-fee" : "ret-ship-fee"} className="mb-1.5 block text-[13px] font-medium text-fg">
               Flat return shipping fee ({currency})
             </label>
             <input
-              id="ret-ship-fee"
+              id={inPanel ? "panel-ret-ship-fee" : "ret-ship-fee"}
               type="number"
               required
               disabled={busy}
@@ -204,40 +229,48 @@ export function ReturnPolicyForm({
         )}
 
         <label className="flex items-center gap-2 text-sm text-fg">
-          <input
-            type="checkbox"
+          <SharedCheckbox
             disabled={busy}
             checked={allowExchanges}
-            onChange={(e) => setAllowExchanges(e.target.checked)}
+            onCheckedChange={selectedValue => setAllowExchanges(selectedValue === true)}
           />
-          Show exchange options in the customer returns portal
+          Show exchange options to customers
         </label>
-        <p className="text-xs text-muted">Exchange requests cannot be processed yet. Turn this off to offer refunds only.</p>
+        <p className="-mt-2 pl-6 text-[13px] text-muted">Exchange requests cannot be processed yet.</p>
       </div>
 
-      {/* Contextual save bar */}
-      {dirty && (
-        <div className="flex items-center justify-between rounded-[var(--radius-md)] border border-line-strong bg-surface-strong px-4 py-2.5">
-          <span className="text-xs font-medium text-fg">Unsaved changes</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => resetForm(initialPolicy)}
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-xs font-medium text-fg hover:bg-hover"
-            >
-              Discard
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-[var(--radius-sm)] bg-primary px-3.5 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-            >
-              {busy ? "Saving…" : "Save"}
-            </button>
-          </div>
-        </div>
-      )}
     </form>
+  );
+
+  function close() {
+    resetForm(initialPolicy);
+    setPanel(false);
+  }
+
+  return (
+    <>
+      <SettingsMore>
+        <button type="button" disabled={busy} onClick={() => setPanel(true)} className="py-2 text-sm hover:underline">
+          Edit return rules
+        </button>
+      </SettingsMore>
+      <SectionCard title="Return rules">
+        {fields(false)}
+      </SectionCard>
+      {panel ? (
+        <SidePanel title="Return rules" onClose={() => { if (!busy) requestLeave(close); }} footer={
+          <div className="flex w-full justify-end gap-2">
+            <Button variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
+            <Button disabled={!dirty || busy} onClick={() => form.current?.requestSubmit()} data-archway-action="cm.return_policy.set">{busy ? "Saving…" : "Save"}</Button>
+          </div>
+        }>
+          <LeaveGuard dirty={dirty} />
+          {fields(true)}
+        </SidePanel>
+      ) : (
+        <SaveBar alwaysVisible dirty={dirty} saving={busy} onSave={() => form.current?.requestSubmit()}
+          onDiscard={() => resetForm(initialPolicy)} action="cm.return_policy.set" />
+      )}
+    </>
   );
 }

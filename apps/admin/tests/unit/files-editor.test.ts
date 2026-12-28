@@ -4,9 +4,11 @@ import {
   computeCropRect,
   computeResizedDimensions,
   fileNameFromUrl,
+  copyFileText,
   filePreviewSrc,
   filterFiles,
   formatFileSize,
+  fileType,
   sortFiles,
   type AdminFileItem,
 } from "../../src/lib/files-editor.ts";
@@ -96,4 +98,17 @@ describe("files manager and image editor helpers", () => {
     expect(computeResizedDimensions(1600, 900, "height", 450, true)).toEqual({ width: 800, height: 450 });
     expect(computeResizedDimensions(1600, 900, "width", 800, false)).toEqual({ width: 800, height: 900 });
   });
+});
+
+it("only confirms file text copied after clipboard success", async () => {
+  expect(await copyFileText("address", undefined)).toBe(false);
+  expect(await copyFileText("address", { writeText: async () => { throw new Error("Denied"); } })).toBe(false);
+  expect(await copyFileText("address", { writeText: async () => {} })).toBe(true);
+});
+
+it("shows the actual file format or a known kind", () => {
+  expect(fileType({ mimeType: "image/jpeg", kind: "image" })).toBe("JPEG");
+  expect(fileType({ mimeType: "image/png", kind: "image" })).toBe("PNG");
+  expect(fileType({ mimeType: null, kind: "video" })).toBe("Video");
+  expect(fileType(undefined)).toBe("—");
 });

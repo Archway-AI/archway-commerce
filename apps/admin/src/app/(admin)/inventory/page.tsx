@@ -1,3 +1,4 @@
+import { redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
@@ -18,8 +19,9 @@ export const metadata: Metadata = { title: "Inventory" };
 export const dynamic = "force-dynamic";
 
 export default async function InventoryPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
-  const session = await requireServerSession();
   const params = flat(await searchParams);
+  if (!Object.keys(params).length) redirect("/inventory/levels");
+  const session = await requireServerSession();
   const [res, views] = await Promise.all([
     engineOrgFetch<InventoryListResponse>(session, `/inventory?${pagingQuery({ ...(params.cursor ? { cursor: params.cursor } : {}) }).toString()}`),
     savedViewsFor(session, "inventory"),
@@ -42,14 +44,16 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
         </span>
       ),
       sku: v.sku ?? "No SKU",
-      unavailable: v.tracked === false ? "" : formatInt(v.reserved ?? 0),
-      committed: v.tracked === false ? "" : formatInt(v.committed ?? 0),
+      unavailable: v.tracked === false ? "" : v.onHand == null || v.reserved == null || v.committed == null ? "Unknown"
+        : formatInt(v.onHand - v.available - v.committed - v.reserved),
+      reserved: v.tracked === false ? "" : v.reserved == null ? "Unknown" : formatInt(v.reserved),
+      committed: v.tracked === false ? "" : v.committed == null ? "Unknown" : formatInt(v.committed),
       available: v.tracked === false ? <span className="text-muted">Not tracked</span> : <span className={v.available <= 0 ? "text-danger" : ""}>{formatInt(v.available)}</span>,
-      onHand: v.tracked === false ? "" : formatInt(v.onHand ?? 0),
+      onHand: v.tracked === false ? "" : v.onHand == null ? "Unknown" : formatInt(v.onHand),
     },
   }));
   const { prevHref, nextHref } = pageHrefs("/inventory", params, res.ok ? res.data.pageInfo?.nextCursor ?? null : null);
-  const current = items.find((i) => i.variantId === selectedVariantId) ?? items[0];
+  const current = selectedVariantId ? items.find((i) => i.variantId === selectedVariantId) : items[0];
 
   return (
     <Page
@@ -71,10 +75,11 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
         columns={[
           { key: "product", label: "Product", sortable: true },
           { key: "sku", label: "SKU" },
-          { key: "unavailable", label: "Unavailable", align: "right" },
-          { key: "committed", label: "Committed", align: "right" },
-          { key: "available", label: "Available", align: "right", sortable: true },
-          { key: "onHand", label: "On hand", align: "right", sortable: true },
+          { key: "unavailable", label: "Set aside", align: "right" },
+          { key: "committed", label: "For orders", align: "right" },
+          { key: "reserved", label: "Held at checkout", align: "right" },
+          { key: "available", label: "Ready to sell", align: "right", sortable: true },
+          { key: "onHand", label: "In stock", align: "right", sortable: true },
         ]}
         rows={rows}
         params={params}
@@ -85,8 +90,8 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
         searchPlaceholder="Search and filter"
         error={res.ok ? undefined : res.error}
       />
-      <Card title="Adjust quantity" description="Set how many of a variant you have on hand." className="mt-3">
-        <StockAdjustForm defaultVariantId={current?.variantId ?? ""} options={items.map((i) => ({ id: i.variantId, version: i.version ?? 1, label: `${i.productTitle ?? "Product"}${i.variantTitle && i.variantTitle !== "Default Title" ? ` / ${i.variantTitle}` : ""}` }))} />
+      <Card title="Adjust quantity" description="Set the number of units in stock." className="mt-3">
+        {selectedVariantId && !current ? <p role="alert">This variant is unavailable on this page.</p> : <StockAdjustForm defaultVariantId={current?.variantId ?? ""} options={items.map((i) => ({ id: i.variantId, onHand: i.onHand ?? null, version: i.version ?? 1, label: `${i.productTitle ?? "Product"}${i.variantTitle && i.variantTitle !== "Default Title" ? ` / ${i.variantTitle}` : ""}` }))} />}
       </Card>
     </Page>
   );

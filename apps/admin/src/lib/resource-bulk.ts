@@ -1,4 +1,34 @@
+export type RawCustomerDetail = {
+  id: string;
+  redacted?: boolean;
+  version?: number;
+  email?: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  phone?: string | null;
+  tags?: string[];
+  taxExempt?: boolean;
+  note?: string | null;
+};
+
+export function customerBulkRow(c: RawCustomerDetail): CustomerBulkRow | null {
+  if (c.redacted || typeof c.version !== "number") return null;
+  return {
+    id: c.id,
+    version: c.version,
+    unknown: (["email", "firstName", "lastName", "phone", "tags", "taxExempt", "note"] as const).filter(key => c[key] === undefined),
+    email: c.email ?? "",
+    firstName: c.firstName ?? "",
+    lastName: c.lastName ?? "",
+    phone: c.phone ?? "",
+    tags: (c.tags ?? []).join(", "),
+    taxExempt: Boolean(c.taxExempt),
+    note: c.note ?? "",
+  };
+}
+
 export type CustomerBulkRow = {
+  unknown?: readonly string[];
   id: string;
   version: number;
   email: string;
@@ -38,6 +68,7 @@ export function customerRowPatch(
   const baseTags = parseTagsCsv(base.tags);
   const draftTags = parseTagsCsv(draft.tags);
   if (baseTags.join("\0") !== draftTags.join("\0")) patch.tags = draftTags;
+  for (const key of base.unknown ?? []) delete patch[key];
   return Object.keys(patch).length > 0 ? { expectedVersion: base.version, ...patch } : null;
 }
 

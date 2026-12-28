@@ -31,7 +31,7 @@ import { readAccountSettings } from "../shop/preferences.ts";
 import { resolveByOAuthClient } from "../shop/resolve.ts";
 import { clientOf, formBody, fromThisSite, oauthCredential, pageHeaders } from "./http.ts";
 import { renderLoginCode, sendLoginCode } from "./mail.ts";
-import { codePage, emailPage, messagePage } from "./pages.ts";
+import { codePage, invalidSignInPage, emailPage, messagePage } from "./pages.ts";
 import {
   checkLoginCode, consumeAuthCode, createAuthCode, issueLoginCode, issueTokens, normalizeEmail, refreshTokens, revokeSession, sessionOfToken, signInCustomer, TooManyCodes,
 } from "./store.ts";
@@ -121,7 +121,7 @@ export function oauthRoutes(db: Db, deps: CustomerDeps, limiter = makeLimiter): 
     pageHeaders(c);
     // A client is served only under its own shop's number, so the issuer in the response (RFC 9207) always names the client's shop.
     if (!client || !client.redirectUris.includes(redirectUri) || shopId !== shopNumber(client.orgId)) {
-      return c.html(messagePage("We could not start the sign-in", "This sign-in link is not valid. Go back to the shop and try again.", await shell(client?.orgId, shopId), { href: deps.storefrontUrl, text: "Back to the shop" }), 400);
+      return c.html(invalidSignInPage(await shell(client?.orgId, shopId)), 400);
     }
     // Settings > Customer accounts, "disabled": nobody signs in.
     if ((await readAccountSettings(db, client.orgId)).customerAccounts === "DISABLED") {
@@ -223,8 +223,7 @@ export function oauthRoutes(db: Db, deps: CustomerDeps, limiter = makeLimiter): 
     if (result !== "ok") {
       if (client) await fails.fail(client);
       if (result === "expired") {
-        const { em: _e, ...rest } = pending;
-        return c.html(emailPage(sealCtx(rest), page, { error: "That code has expired or was used up. Ask for a new one.", email }), 400);
+        return c.html(codePage(sealCtx(pending), email, page, { expired: true }), 400);
       }
       return c.html(codePage(sealCtx(pending), email, page, { error: "That code is not right. Check it and try again." }), 400);
     }

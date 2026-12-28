@@ -1,3 +1,4 @@
+import { chooseOption, moreSettingsLinks, openDisclosure, settingsLinks } from "./helpers.ts";
 // Platform settings use the real engine seeded by scripts/e2e-setx-engine.mjs.
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -10,7 +11,7 @@ const SHOTS = process.env.E2E_SHOTS_DIR ?? path.join(process.cwd(), "shots");
 async function signIn(page: Page, key: string) {
   await page.context().clearCookies();
   await page.goto("/sign-in");
-  await page.getByLabel("Staff key").fill(key);
+  await page.getByLabel("Staff sign-in key").fill(key);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/$/);
 }
@@ -55,13 +56,15 @@ test.describe("Archway Commerce settings", () => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings");
     const nav = page.getByRole("navigation", { name: "Settings", exact: true });
-    const storeLinks = ["General", "Users and permissions", "Plan", "Billing", "Payments", "Payouts", "Partner billing", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Sales channels", "Domains", "Customer events", "Notifications", "Metafields and metaobjects", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2
-    await expect(nav.getByRole("link")).toHaveText([
-      "Back to admin", ...storeLinks, ...PAGES.map(([, title]) => title), "Approvals", "Storefront filters",
-    ]);
-    const archway = nav.locator("#archway-commerce");
-    await expect(archway.getByRole("heading", { name: "Archway Commerce" })).toBeVisible();
-    for (const [id, title] of PAGES) await expect(archway.getByRole("link", { name: title, exact: true })).toHaveAttribute("href", `/settings/archway/${id}`);
+    await expect(nav.getByRole("heading", { level: 2 })).toHaveText(["Store", "Selling", "Messages and data", "Connect"]);
+    await expect(nav.getByRole("link")).toHaveText(["Commerce", ...settingsLinks]);
+    await openDisclosure(nav, "More");
+    await expect(nav.getByRole("link")).toHaveText(["Commerce", ...settingsLinks, "Metafields", ...moreSettingsLinks]);
+    const platform = nav.locator("details");
+    for (const [id, title] of PAGES) {
+      const name = id === "api-access" ? "Outside tools" : id === "data" ? "Data and imports" : title;
+      await expect(platform.getByRole("link", { name, exact: true })).toHaveAttribute("href", `/settings/archway/${id}`);
+    }
     await shoot(page, "index");
   });
 
@@ -69,7 +72,8 @@ test.describe("Archway Commerce settings", () => {
     test(`${title} opens directly and shows no secret`, async ({ page }) => {
       await signIn(page, fixture().keys.owner);
       await page.goto(`/settings/archway/${id}`);
-      await expect(page.getByRole("heading", { name: title, level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: id === "shipping-providers" ? "Shipping and locations" : title, level: 1 })).toBeVisible();
+      if (id === "shipping-providers") await expect(page.getByRole("region", { name: "Carrier tracking and 3PL accounts" })).toBeVisible();
       await nothingLeaks(page);
       await shoot(page, id);
     });
@@ -78,7 +82,8 @@ test.describe("Archway Commerce settings", () => {
   test("Payments shows capture settings and links to provider credentials", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/payments");
-    await expect(page.getByText(/Automatically at checkout/)).toBeVisible();
+    await openDisclosure(page.getByRole("main"), "More");
+    await expect(page.getByRole("button", { name: /^Payment capture/ })).toContainText("Automatically at checkout");
     await expect(page.getByLabel("Secret key")).toHaveCount(0);
     await page.getByRole("link", { name: "Manage payment provider credentials" }).click();
     await expect(page).toHaveURL(/\/settings\/archway\/payment-provider$/);
@@ -132,23 +137,34 @@ test.describe("Archway Commerce settings", () => {
     await expect(page.getByText("Not in use")).toHaveCount(0);
   });
 
+  test("a clean media connection links to backups and closes without saving", async ({ page }) => {
+    await signIn(page, fixture().keys.owner);
+    await page.goto("/settings/archway/media?connection=1");
+    const panel = page.getByRole("dialog", { name: "Storage and search" });
+    await expect(panel.getByRole("link", { name: "View backups" })).toHaveAttribute("href", "/settings/archway/data");
+    await expect(panel.getByRole("button", { name: "Save connection" })).toBeDisabled();
+    await panel.getByRole("button", { name: "Cancel" }).click();
+    await expect(panel).toBeHidden();
+  });
+
   test("Media: a choice saves through the save bar, and Test connection answers in plain words", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/archway/media");
     await page.getByRole("button", { name: "Test connection" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Connected" })).toBeVisible();
-    const storage = page.locator("select").first();
-    const current = await storage.inputValue();
-    const options = await storage.locator("option").evaluateAll((els) => els.map((e) => (e as HTMLOptionElement).value).filter(Boolean));
-    // The database outlives a run: pick a value other than the saved one, or the page has nothing to save the second time.
-    const choice = options.find((value) => value !== current) ?? options[0]!;
-    await storage.selectOption(choice);
+    const storage = page.getByRole("combobox", { name: "Storage", exact: true });
+    const current = await storage.innerText();
+    await storage.click();
+    const options = await page.getByRole("option").allInnerTexts();
+    const choice = options.find(value => value !== current && value !== "Not set")!;
+    expect(choice).toBeTruthy();
+    await page.getByRole("option", { name: choice, exact: true }).click();
     const bar = page.getByRole("region", { name: "Unsaved changes" });
     await expect(bar).toBeVisible();
     await bar.getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Saved" })).toBeVisible();
     await page.reload();
-    await expect(page.locator("select").first()).toHaveValue(choice);
+    await expect(storage).toHaveText(choice);
   });
 
   test("Email delivery shows log-only delivery for a store without an email service", async ({ page }) => {
@@ -209,7 +225,7 @@ test.describe("Archway Commerce settings", () => {
       await signIn(page, fixture().keys.owner);
       const smtp = kind === "smtp";
       await page.goto(`/settings/archway/${smtp ? "email" : "hosting"}`);
-      if (smtp) await page.getByLabel("Service", { exact: true }).selectOption("smtp");
+      if (smtp) await chooseOption(page, page.getByLabel("Service", { exact: true }), "SMTP (Amazon SES, Postmark, Mailgun or your own server)");
       const address = page.getByLabel(smtp ? "Host" : "Revalidation webhook URL", { exact: true });
       const label = smtp ? "Password" : "Deployment protection bypass";
       const save = async () => {

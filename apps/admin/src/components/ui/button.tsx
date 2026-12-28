@@ -1,5 +1,6 @@
 "use client";
 
+import { Button as SharedButton } from "@archwayai/ui/ui";
 import * as React from "react";
 import { cva, type VariantProps } from "class-variance-authority";
 import { Slot } from "radix-ui";
@@ -10,9 +11,9 @@ export const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary font-semibold text-on-primary hover:bg-primary-hover",
-        secondary: "border border-line-strong bg-surface text-fg hover:bg-hover",
-        outline: "border border-line-strong bg-bg text-fg hover:bg-hover",
+        default: "bg-primary text-on-primary hover:bg-primary-hover",
+        secondary: "border border-[var(--ds-edge)] bg-surface text-fg hover:bg-hover",
+        outline: "border border-[var(--ds-edge)] bg-bg text-fg hover:bg-hover",
         ghost: "text-fg hover:bg-hover",
         destructive: "bg-danger font-semibold text-white hover:bg-danger/90",
         "destructive-outline": "border border-danger/40 bg-surface text-danger hover:bg-danger/10",
@@ -38,6 +39,15 @@ export type ButtonProps = React.ComponentProps<"button"> &
   };
 
 export function Button({ className, variant, size, asChild = false, ...props }: ButtonProps) {
+  if (!asChild && variant !== "destructive-outline" && variant !== "link") {
+    return <SharedButton
+      variant={variant === "destructive" ? "danger" : variant == null || variant === "default" ? "primary" : variant === "ghost" ? "ghost" : "secondary"}
+      size={size === "lg" ? "md" : "sm"}
+      className={cn(size === "icon" && "size-8 p-0", className)}
+      type={props.type ?? "submit"}
+      {...props}
+    />;
+  }
   const Comp = asChild ? Slot.Root : "button";
   return <Comp data-slot="button" className={cn(buttonVariants({ variant, size, className }))} {...props} />;
 }

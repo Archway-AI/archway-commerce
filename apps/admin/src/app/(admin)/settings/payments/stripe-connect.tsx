@@ -1,9 +1,10 @@
 "use client";
 
+import { DisconnectDialog } from "./disconnect-dialog.tsx";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { dangerButton, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
-import { settingsWrite } from "../../../../lib/settings-write.ts";
+import { secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
+import { settingsWrite, type SettingsRetry } from "../../../../lib/settings-write.ts";
 import type { StripeConnectSummary } from "../../../../lib/engine-types.ts";
 
 type Start = { authorizeUrl: string; state: string; nonce: string; expiresAt: string };
@@ -20,9 +21,9 @@ export function callbackBody(raw: string | null, url: URL) {
 }
 
 export function StripeConnect({ summary, orgId }: { summary: StripeConnectSummary; orgId: string }) {
+  const [retry] = useState<SettingsRetry>({ current: null });
   const router = useRouter();
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState(false);
   const [message, setMessage] = useState("");
   const key = "stripe-connect/" + orgId;
   const standard = summary.authMode === "connect_standard";
@@ -40,19 +41,19 @@ export function StripeConnect({ summary, orgId }: { summary: StripeConnectSummar
         sessionStorage.removeItem(key);
         const body = callbackBody(raw, url);
         if (!body) return setMessage(restart);
-        const result = await settingsWrite(path + "complete", { body }, { current: null });
+        const result = await settingsWrite(path + "complete", { body }, retry);
         if (result.kind === "ok") router.refresh();
         else setMessage(result.kind === "error" ? result.message : restart);
       } catch { setMessage(restart); }
       finally { setBusy(false); }
     }
     void complete();
-  }, [key, router]);
+  }, [retry, key, router]);
 
   async function start(live: boolean) {
     setBusy(true);
     try {
-      const result = await settingsWrite<Start>(path + "start", { body: { live, returnOrigin: location.origin } }, { current: null });
+      const result = await settingsWrite<Start>(path + "start", { body: { live, returnOrigin: location.origin } }, retry);
       if (result.kind !== "ok") return setMessage(result.kind === "error" ? result.message : restart);
       const { authorizeUrl, state, nonce, expiresAt } = result.data;
       const url = new URL(authorizeUrl);
@@ -66,24 +67,12 @@ export function StripeConnect({ summary, orgId }: { summary: StripeConnectSummar
   async function verify() {
     setBusy(true);
     try {
-      const result = await settingsWrite<{ accepting: boolean }>(path + "verify", { body: { live: summary.live } }, { current: null });
+      const result = await settingsWrite<{ accepting: boolean }>(path + "verify", { body: { live: summary.live } }, retry);
       setMessage(result.kind === "ok" ? result.data.accepting ? "Stripe payments enabled." : "Stripe charges remain disabled."
         : result.kind === "error" ? result.message : restart);
       router.refresh();
     } catch { setMessage("Could not verify Stripe status. Try again."); }
     finally { setBusy(false); }
-  }
-
-  async function disconnect() {
-    setBusy(true);
-    try {
-      const result = await settingsWrite<{ warning: string }>(path + "disconnect", { body: { live: summary.live } }, { current: null });
-      setMessage(result.kind === "ok" ? result.data.warning : result.kind === "error" ? result.message : restart);
-      router.refresh();
-    } finally {
-      setConfirm(false);
-      setBusy(false);
-    }
   }
 
   if (!summary.enabled || summary.authMode === "byok") return null;
@@ -99,17 +88,45 @@ export function StripeConnect({ summary, orgId }: { summary: StripeConnectSummar
       </div>}
       <div className="flex flex-wrap items-center gap-2">
         {!active && [false, true].map(live => (live ? summary.liveEnabled : summary.testEnabled) && (!standard || live === summary.live)
-          ? <button key={String(live)} disabled={busy} className={primaryButton} onClick={() => start(live)}>
+          ? <button key={String(live)} disabled={busy} className={secondaryButton} onClick={() => start(live)}>
             {standard ? "Reconnect" : "Connect"} {live ? "live" : "test"} account
           </button> : null)}
         {active && available && summary.banner &&
-          <button disabled={busy} className={primaryButton} onClick={verify}>Re-verify Stripe status</button>}
-        {active && available && (confirm ? <>
-          <p>Disconnecting stops new payments. Pending authorizations, refunds and disputes may require renewed access.</p>
-          <button disabled={busy} className={dangerButton} onClick={disconnect}>Confirm disconnect</button>
-          <button disabled={busy} className={secondaryButton} onClick={() => setConfirm(false)}>Cancel</button>
-        </> : <button disabled={busy} className={secondaryButton} onClick={() => setConfirm(true)}>Disconnect Stripe</button>)}
+          <button disabled={busy} className={secondaryButton} onClick={verify}>Re-verify Stripe status</button>}
+        <StripeDisconnect summary={summary} disabled={busy} onBusy={setBusy} />
       </div>
     </SectionCard>
   );
+}
+
+export function StripeDisconnect({ summary, onBusy, disabled = false, label = "Disconnect Stripe" }: {
+  summary: StripeConnectSummary; disabled?: boolean; label?: string; onBusy?: (busy: boolean) => void;
+}) {
+  const router = useRouter();
+  const [retry] = useState<SettingsRetry>({ current: null });
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [message, setMessage] = useState("");
+  async function disconnect() {
+    setBusy(true);
+    onBusy?.(true);
+    try {
+      const result = await settingsWrite<{ warning: string }>(path + "disconnect", { body: { live: summary.live } }, retry);
+      setMessage(result.kind === "ok" ? result.data.warning : result.kind === "error" ? result.message : restart);
+      router.refresh();
+    } finally {
+      setConfirm(false);
+      setBusy(false);
+      onBusy?.(false);
+    }
+  }
+
+  const available = summary.live ? summary.liveEnabled : summary.testEnabled;
+  return <>
+    {message && <p role="status">{message}</p>}
+    {summary.enabled && summary.authMode === "connect_standard" && !summary.disconnected && available && <>
+      <button type="button" disabled={busy || disabled} className={secondaryButton} onClick={() => setConfirm(true)}>{label}</button>
+      <DisconnectDialog provider="Stripe" live={summary.live} open={confirm} onOpenChange={setConfirm} busy={busy} onConfirm={() => void disconnect()} />
+    </>}
+  </>;
 }

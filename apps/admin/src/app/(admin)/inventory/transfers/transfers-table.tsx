@@ -1,8 +1,9 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { DataTable, type Column } from "../../../../components/inv-ui/data-table.tsx";
 import { FormDialog } from "../../../../components/inv-ui/form-dialog.tsx";
 import { NoticeBanner, type Notice } from "../../../../components/inv-ui/notices.tsx";
@@ -43,7 +44,6 @@ export function TransfersTable({
   const [confirmKind, setConfirmKind] = useState<BulkActionKind | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const rowIds = useMemo(() => new Set(rows.map((r) => r.id)), [rows]);
   const activeSelection = useMemo(() => {
@@ -60,9 +60,6 @@ export function TransfersTable({
   const allSelected = rows.length > 0 && activeSelection.size === rows.length;
   const someSelected = activeSelection.size > 0 && !allSelected;
 
-  useEffect(() => {
-    if (selectAllRef.current) selectAllRef.current.indeterminate = someSelected;
-  }, [someSelected]);
 
   const eligibility = useMemo(
     () => transferBulkEligibility(rows, activeSelection),
@@ -138,22 +135,20 @@ export function TransfersTable({
       key: "select",
       width: "2.5rem",
       header: (
-        <input
-          ref={selectAllRef}
-          type="checkbox"
+        <SharedCheckbox
+
           aria-label="Select all transfers"
-          checked={allSelected}
-          onChange={toggleAll}
+          checked={someSelected ? "indeterminate" : allSelected}
+          onCheckedChange={toggleAll}
           disabled={rows.length === 0 || busy}
-          className="size-4 rounded border-line-strong align-middle"
+          className="size-4 rounded border-line-strong align-middle pointer-fine:opacity-0 hover:opacity-100 focus-visible:opacity-100 aria-checked:opacity-100"
         />
       ),
       cell: (t) => (
-        <input
-          type="checkbox"
+        <SharedCheckbox
           aria-label={`Select ${t.name}`}
           checked={activeSelection.has(t.id)}
-          onChange={() => toggleOne(t.id)}
+          onCheckedChange={() => toggleOne(t.id)}
           disabled={busy}
           className="size-4 rounded border-line-strong align-middle"
         />
@@ -168,6 +163,9 @@ export function TransfersTable({
             {t.name}
           </Link>
           {t.referenceName ? <p className="text-xs text-muted">{t.referenceName}</p> : null}
+          <p className="text-xs text-muted sm:hidden">{t.dateLabel}</p>
+          <p className="text-xs text-muted md:hidden">From {t.originName}</p>
+          <p className="text-xs text-muted sm:hidden">To {t.destinationName}</p>
         </div>
       ),
     },
@@ -175,13 +173,14 @@ export function TransfersTable({
       key: "date",
       header: "Date created",
       cell: (t) => <span className="whitespace-nowrap text-muted">{t.dateLabel}</span>,
-      className: "hidden sm:table-cell",
+      className: "hidden text-[13px] sm:table-cell",
     },
     { key: "origin", header: "Origin", cell: (t) => t.originName, className: "hidden md:table-cell" },
-    { key: "destination", header: "Destination", cell: (t) => t.destinationName },
+    { key: "destination", header: "Destination", className: "hidden sm:table-cell", cell: (t) => t.destinationName },
     {
       key: "status",
       header: "Status",
+      className: "text-[13px]",
       cell: (t) => <StatusBadge label={TRANSFER_STATUS[t.status].label} tone={TRANSFER_STATUS[t.status].tone} />,
     },
     {
@@ -293,14 +292,17 @@ export function TransfersTable({
 
       <FormDialog
         open={confirmKind === "cancel"}
-        title={`Cancel ${confirmTargetCount} ${confirmTargetCount === 1 ? "transfer" : "transfers"}`}
+        title={`Cancel ${confirmTargetCount} ${confirmTargetCount === 1 ? "transfer" : "transfers"}?`}
         onClose={() => { if (!busy) setConfirmKind(null); }}
         onSubmit={() => void runBulk("cancel")}
-        submitLabel="Cancel transfers"
+        submitLabel={confirmTargetCount === 1 ? "Cancel transfer" : "Cancel transfers"}
+        cancelLabel={confirmTargetCount === 1 ? "Keep transfer" : "Keep transfers"}
+        filled
         destructive
         busy={busy}
       >
         <p className="text-sm text-muted">
+          <span className="block break-words">{eligibility.cancelable.map(t => `Stop transfer ${t.name} from ${t.originName} to ${t.destinationName}.`).join(" ")}</span>
           Units that have not been received on in-transit transfers will return to their origin location. Draft
           transfers will be marked canceled. This can&apos;t be undone.
         </p>

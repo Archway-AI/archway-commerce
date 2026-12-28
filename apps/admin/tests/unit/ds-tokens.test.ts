@@ -58,7 +58,7 @@ describe("@archwayai/ui token coverage", () => {
     expect(missing).toEqual([]);
   });
 
-  it("uses the Archway app surface with its default light and dark teal tokens", () => {
+  it("uses the Archway app surface with its default light and dark ink tokens", () => {
     const layout = readFileSync(path.join(SRC_DIR, "app/layout.tsx"), "utf8");
     expect(layout).toContain('data-ds-surface="app"');
     expect(layout).toContain('data-ds-theme="archway"');
@@ -66,10 +66,10 @@ describe("@archwayai/ui token coverage", () => {
     expect(layout).not.toContain("data-ds-preset");
     const css = stripCssComments(readFileSync(path.join(UI_DIST_DIR, "styles.css"), "utf8"));
     const globals = stripCssComments(readFileSync(path.join(SRC_DIR, "app/globals.css"), "utf8"));
-    const light = css.split("[data-ds-theme='archway']")[1]?.split("}")[0];
-    expect(light).toContain("--ds-accent: #0f766e;");
-    expect(light).toContain("--ds-brand: #0f766e;");
-    expect(light).toContain("--ds-on-brand: #ffffff;");
+    const light = css.split("[data-ds-preset='teal'],")[1]?.split("}")[0];
+    expect(light).toContain("--ds-accent: var(--ds-foreground);");
+    expect(light).toContain("--ds-brand: var(--ds-foreground);");
+    expect(light).toContain("--ds-on-brand: var(--ds-on-ink);");
 
     // The package now provides Obsidian. Admin must not keep a duplicate palette.
     expect(globals).not.toMatch(/--ds-ground\s*:/);
@@ -89,9 +89,9 @@ describe("@archwayai/ui token coverage", () => {
       "--ds-hover": "#24242b",
       "--ds-muted": "#d4d4d8",
       "--ds-line-strong": "#70707a",
-      "--ds-accent": "#5eead4",
-      "--ds-brand": "#5eead4",
-      "--ds-on-brand": "#09090b",
+      "--ds-foreground": "#fafaf9",
+      "--ds-chart-teal": "#5eead4",
+      "--ds-on-ink": "#09090b",
     });
     expect(globals.match(/%23d4d4d8/g)).toHaveLength(2);
     expect(globals).toContain("--color-surface-subtle: var(--ds-subtle);");

@@ -381,7 +381,7 @@ describe("Settings > Checkout and Customer accounts take effect", () => {
     const guest = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }]);
     const refused = await w.app.request(`/checkout/${guest.token}?key=${guest.key}`);
     assert.equal(refused.status, 403);
-    assert.match(await refused.text(), /Sign in to your account to check out/);
+    assert.match(await refused.text(), /Sign in to check out.*disabled>Pay now/s);
     const [{ id: customerId }] = await w.db.insert(customers).values({ orgId: w.shop.orgId, id: randomUUIDv7(), legacyId: 9100n, email: "member@example.com" }).returning({ id: customers.id });
     const member = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }]);
     const sessionId = randomUUIDv7();

@@ -251,7 +251,17 @@ export function renderNotice(shopName: string, heading: string, paragraphs: stri
   const body = paragraphs.map(p => `<p>${esc(p)}</p>`).join("\n");
   const action = url && link ? `<p><a href="${esc(url)}">${esc(link.label)}</a></p>` : "";
   return {
-    subject, html: page(subject, shopName, `<h1>${esc(subject)}</h1>${body}${action}`),
+    subject,
+    html: `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(subject)}</title></head>
+<body style="margin:0;background:#ffffff;color:#211e1d;font:14px/1.45 Arial,Helvetica,sans-serif;overflow-wrap:anywhere">
+<div style="max-width:600px;margin:auto">
+<main style="padding:16px 16px 40px">
+<strong>${esc(shopName)}</strong>
+<h1 style="margin:10px 0;font-size:18px;line-height:1.3">${esc(subject)}</h1>${body}${action}
+</main>
+<footer style="border-top:1px solid #e8e8e8;padding:16px;font-weight:bold">${esc(shopName)}</footer>
+</div></body></html>`,
     text: [shopName, subject, ...paragraphs, ...(url && link ? [`${link.label}: ${url}`] : [])].join("\n\n"),
   };
 }

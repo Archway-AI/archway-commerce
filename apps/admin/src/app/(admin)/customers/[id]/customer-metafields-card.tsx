@@ -1,12 +1,18 @@
 "use client";
 
+import { SimpleSelect } from "../../../../components/ui/select.tsx";
+import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
+import { metafieldValueProblem } from "../../../../lib/metafield-value.ts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
-import { Card } from "../../../../components/ui.tsx";
+import { createPortal } from "react-dom";
+import { Disclosure } from "@archwayai/ui/ui";
+import { FieldFooter } from "./customer-actions.tsx";
 
 export type CustomerMetafieldItem = {
   id: string;
@@ -100,6 +106,7 @@ export function CustomerMetafieldsCard({
   canEdit: boolean;
 }) {
   const router = useRouter();
+  const footer = useContext(FieldFooter);
   const [rows, setRows] = useState<RowDraft[]>(() => buildInitialRows(definitions, values));
   const [removed, setRemoved] = useState<{ namespace: string; key: string }[]>([]);
   const [busy, setBusy] = useState(false);
@@ -140,7 +147,8 @@ export function CustomerMetafieldsCard({
     }
   }
 
-  async function save() {
+  const [confirm, setConfirm] = useState(false);
+  async function save(confirmed = false) {
     if (!canEdit || busy || !dirty) return;
     setBusy(true);
     setFeedback(null);
@@ -164,6 +172,11 @@ export function CustomerMetafieldsCard({
         if (row.value === "" && row.savedValue !== null) {
           toDelete.push({ ownerType: "CUSTOMER", ownerId: customerId, namespace: ns, key });
         } else if (row.value !== (row.savedValue ?? "") && row.value !== "") {
+          const problem = metafieldValueProblem(row.type, row.value);
+          if (problem) {
+            setFeedback({ kind: "error", message: `${row.label} · ${problem}` });
+            return;
+          }
           toSet.push({
             ownerType: "CUSTOMER",
             ownerId: customerId,
@@ -175,6 +188,10 @@ export function CustomerMetafieldsCard({
         }
       }
 
+      if (toDelete.length && !confirmed) {
+        setConfirm(true);
+        return;
+      }
       if (toSet.length > 0) {
         const res = await callAdminApi("/metafields", {
           method: "PUT",
@@ -220,21 +237,19 @@ export function CustomerMetafieldsCard({
       setRemoved([]);
       setFeedback({ kind: "ok", message: "Customer metafields saved." });
       router.refresh();
+    } catch {
+      setFeedback({ kind: "unknown", message: "Some changes may have been saved. Check the customer before trying again." });
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <Card
-      title="Metafields"
-      actions={
-        <Link href="/settings/custom-data/metafields/customers" className="text-xs font-medium text-fg underline underline-offset-4">
-          Manage definitions
-        </Link>
-      }
-    >
       <div className="space-y-3" data-testid="customer-metafields-card">
+        <LeaveGuard dirty={dirty} />
+        <ConfirmDialog open={confirm} onOpenChange={setConfirm} title="Delete saved customer fields?"
+          description={`This removes ${[...removed, ...rows.filter(r => r.savedValue !== null && !r.value)].map(r => r.namespace + "." + r.key).join(", ")} and submits your other field changes.`}
+          danger confirmLabel="Delete and save" onConfirm={() => { setConfirm(false); void save(true); }} />
         {rows.length === 0 ? (
           <p className="text-xs text-muted">
             No customer metafields yet. Define fields in Custom data or add a custom field below.
@@ -261,41 +276,22 @@ export function CustomerMetafieldsCard({
                       onChange={(e) => updateRow(row.id, { key: e.target.value })}
                       className={inputCls}
                     />
-                    <select
-                      aria-label="Metafield type"
-                      value={row.type}
-                      disabled={!canEdit || busy}
-                      onChange={(e) => updateRow(row.id, { type: e.target.value, value: e.target.value === "boolean" ? "true" : row.value })}
-                      className={inputCls}
-                    >
-                      {EDITABLE_TYPES.map((t) => (
-                        <option key={t.value} value={t.value}>{t.label}</option>
-                      ))}
-                    </select>
+                    <SimpleSelect ariaLabel="Metafield type" value={row.type} disabled={!canEdit || busy}
+                      onValueChange={type => updateRow(row.id, { type, value: type === "boolean" ? "true" : row.value })}
+                      options={[...EDITABLE_TYPES]} />
                   </div>
                 ) : (
                   <div className="text-xs font-medium text-fg">
-                    {row.label}{" "}
-                    <span className="font-mono text-[11px] font-normal text-muted">
-                      ({row.namespace}.{row.key})
-                    </span>
+                    {row.label === `${row.namespace}.${row.key}` ? row.key.replaceAll("_", " ") : row.label}
                   </div>
                 )}
 
                 <div className="flex items-start gap-2">
                   <div className="min-w-0 flex-1">
                     {row.type === "boolean" ? (
-                      <select
-                        aria-label={`${row.label} value`}
-                        value={row.value}
-                        disabled={!canEdit || busy}
-                        onChange={(e) => updateRow(row.id, { value: e.target.value })}
-                        className={inputCls}
-                      >
-                        <option value="">Not set</option>
-                        <option value="true">True</option>
-                        <option value="false">False</option>
-                      </select>
+                      <SimpleSelect ariaLabel={`${row.label} value`} value={row.value} disabled={!canEdit || busy}
+                        onValueChange={value => updateRow(row.id, { value })}
+                        options={[{ value: "", label: "Not set" }, { value: "true", label: "True" }, { value: "false", label: "False" }]} />
                     ) : row.type === "multi_line_text_field" ? (
                       <textarea
                         aria-label={`${row.label} value`}
@@ -334,22 +330,23 @@ export function CustomerMetafieldsCard({
           </ul>
         )}
 
-        {canEdit && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
-            <button type="button" onClick={addRow} disabled={busy} className={BUTTON_SECONDARY}>
-              <Plus className="mr-1 size-3.5" aria-hidden />
-              Add metafield
-            </button>
-            {dirty && (
-              <button type="button" onClick={() => void save()} disabled={busy} className={BUTTON_PRIMARY}>
-                {busy ? "Saving…" : "Save metafields"}
-              </button>
-            )}
+        <Disclosure summary="For developers" className="text-xs">
+          <ul className="space-y-1 font-mono wrap-anywhere">
+            {rows.filter(row => !row.isNew).map(row => <li key={row.id}>{row.label} · {row.namespace}.{row.key}</li>)}
+          </ul>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <Link href="/settings/custom-data/metafields/customers" className="underline">Manage definitions</Link>
+            {canEdit && <button type="button" onClick={addRow} disabled={busy} className={BUTTON_SECONDARY}>
+              <Plus className="mr-1 size-3.5" aria-hidden />Add metafield
+            </button>}
           </div>
+        </Disclosure>
+        {canEdit && footer && createPortal(
+          <button type="button" onClick={() => void save()} disabled={!dirty || busy} className={BUTTON_PRIMARY}>
+            {busy ? "Saving…" : "Save"}
+          </button>, footer,
         )}
-
         {feedback && <GovernedFeedback feedback={feedback} />}
       </div>
-    </Card>
   );
 }

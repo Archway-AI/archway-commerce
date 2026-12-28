@@ -4,8 +4,10 @@ import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
-import { SaveBar } from "../../../../components/save-bar.tsx";
-import { Card } from "../../../../components/ui.tsx";
+import { EditorPanel } from "../../../../components/editor-panel.tsx";
+import { requestLeave } from "../../../../components/save-bar.tsx";
+import { Button } from "@archwayai/ui/ui";
+
 import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
 import { SimpleSelect } from "../../../../components/ui/select.tsx";
 import type { FieldDefinitionView, MetaobjectDefinitionView } from "../../../../lib/custom-data.ts";
@@ -16,6 +18,7 @@ import {
   initialFieldDrafts,
   isListFieldType,
   referenceKindForType,
+  entryDisplayName,
   type MetaobjectEntryView,
 } from "../../../../lib/metaobjects.ts";
 import { ReferencePicker } from "../reference-picker.tsx";
@@ -207,7 +210,7 @@ export function MetaobjectEntryForm({
         return;
       }
     }
-    const payloadFields = buildMetaobjectFieldsPayload(definition.fieldDefinitions, fields);
+    const payloadFields = buildMetaobjectFieldsPayload(definition.fieldDefinitions.filter(fd => !entry || fields[fd.key] !== savedFields[fd.key]), fields);
     setBusy("save");
     try {
       if (mode === "create") {
@@ -229,8 +232,8 @@ export function MetaobjectEntryForm({
       } else if (entry) {
         const body: Record<string, unknown> = {
           expectedVersion: version,
-          fields: payloadFields,
-          status,
+          ...(Object.keys(payloadFields).length && { fields: payloadFields }),
+          ...(status !== savedStatus && { status }),
           ...(handle.trim() && handle.trim() !== savedHandle ? { handle: handle.trim() } : {}),
         };
         const res = await callAdminApi<MetaobjectEntryView>(`/metaobjects/${encodeURIComponent(entry.id)}`, {
@@ -284,26 +287,43 @@ export function MetaobjectEntryForm({
   }
 
   return (
-    <div className="space-y-4">
-      <SaveBar
-        dirty={dirty}
-        saving={busy === "save"}
-        onSave={() => void handleSave()}
-        onDiscard={handleDiscard}
-        action={mode === "create" ? "cm.metaobject.create" : "cm.metaobject.update"}
-      />
+    <EditorPanel title={entry ? `${definition.name} · ${entryDisplayName(entry, definition)}` : `Add ${definition.name} entry`}
+      back="/content/metaobjects" busy={busy !== null} dirty={dirty}
+      footer={<div className="flex gap-2">
+                  {mode === "edit" && (
+            <div className="mr-auto flex">
+              <button
+                type="button"
+                disabled={busy !== null}
+                data-archway-action="cm.metaobject.delete"
+                onClick={() => setConfirmDelete(true)}
+                className="text-sm text-danger"
+              >
+                {busy === "delete" ? "Deleting..." : "Delete entry"}
+              </button>
+            </div>
+          )}
+        <Button disabled={!!busy} variant="secondary" onClick={() => requestLeave(() => router.push("/content/metaobjects"))}>Cancel</Button>
+        <Button disabled={!dirty || !!busy} onClick={() => void handleSave()}
+          data-archway-action={mode === "create" ? "cm.metaobject.create" : "cm.metaobject.update"}>
+          {busy === "save" ? "Saving…" : "Save"}
+        </Button>
+      </div>}
+    >
       <GovernedFeedback feedback={feedback} />
+      {dirty && <button type="button" disabled={!!busy} onClick={handleDiscard} className="text-sm text-muted underline">Discard changes</button>}
       {conflict && (
         <div role="alert" className="banner banner-err flex items-center justify-between gap-3">
           <p className="font-medium">This entry changed since you opened it.</p>
-          <button type="button" onClick={() => router.refresh()} className={BUTTON_SECONDARY}>
+          <button type="button" onClick={() => requestLeave(() => window.location.reload())} className={BUTTON_SECONDARY}>
             Reload
           </button>
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-        <Card title="Fields" description={definition.description ?? undefined}>
+      <div className="space-y-4">
+        <section>
+          {definition.description && <p className="mb-2 text-sm text-muted">{definition.description}</p>}
           {definition.fieldDefinitions.length === 0 ? (
             <p className="text-sm text-muted">This definition has no fields yet.</p>
           ) : (
@@ -313,7 +333,7 @@ export function MetaobjectEntryForm({
                   <label htmlFor={`mo-field-${fd.key}`} className="flex items-center gap-1.5 text-xs font-medium text-fg">
                     <span>{fd.name}</span>
                     {fd.required && <span className="text-danger">*</span>}
-                    <span className="font-mono text-[11px] font-normal text-muted">
+                    <span className="sr-only">
                       {isListFieldType(fd.type) ? `list (${fd.key})` : fd.key}
                     </span>
                   </label>
@@ -327,10 +347,11 @@ export function MetaobjectEntryForm({
               ))}
             </div>
           )}
-        </Card>
+        </section>
 
         <div className="space-y-4">
-          <Card title="Status">
+          <section>
+            <h3 className="mb-2 text-sm font-medium">Status</h3>
             <SimpleSelect
               ariaLabel="Entry status"
               value={status}
@@ -345,11 +366,11 @@ export function MetaobjectEntryForm({
                 ? "Active entries are readable on the storefront."
                 : "This definition is admin-only and hidden from the storefront."}
             </p>
-          </Card>
+          </section>
 
-          <Card title="Handle">
+          <section>
             <label htmlFor="mo-handle" className="mb-1 block text-xs font-medium text-fg">
-              Unique handle
+              Web address
             </label>
             <input
               id="mo-handle"
@@ -357,24 +378,10 @@ export function MetaobjectEntryForm({
               value={handle}
               onChange={(e) => setHandle(e.target.value)}
               placeholder="auto-generated if blank"
-              className={`${inputCls} font-mono`}
+              className={inputCls}
             />
-            <p className="mt-1 text-xs text-muted">Used to reference this entry from templates and APIs.</p>
-          </Card>
+          </section>
 
-          {mode === "edit" && (
-            <div className="flex justify-end">
-              <button
-                type="button"
-                disabled={busy !== null}
-                data-archway-action="cm.metaobject.delete"
-                onClick={() => setConfirmDelete(true)}
-                className={`${BUTTON_SECONDARY} text-danger`}
-              >
-                {busy === "delete" ? "Deleting..." : "Delete entry"}
-              </button>
-            </div>
-          )}
         </div>
       </div>
 
@@ -388,6 +395,6 @@ export function MetaobjectEntryForm({
         busy={busy === "delete"}
         onConfirm={() => void handleDelete()}
       />
-    </div>
+    </EditorPanel>
   );
 }

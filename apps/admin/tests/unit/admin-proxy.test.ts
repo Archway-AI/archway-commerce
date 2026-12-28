@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { DELETE, GET, POST, PUT } from "../../src/app/api/admin/[...path]/route.ts";
+import { DELETE, GET, PATCH, POST, PUT } from "../../src/app/api/admin/[...path]/route.ts";
 
 vi.mock("../../src/lib/principal.ts", () => ({
   getServerSession: async () => ({ key: "test-key", principal: { orgId: "fixture-org" } }),
@@ -151,4 +151,14 @@ test.each([202, 409])("bulk edits forward the selected rows and preserve HTTP %i
   expect(new URL(url).pathname).toBe("/admin/v1/orgs/fixture-org/products/bulk-edit");
   expect(init.method).toBe("POST");
   expect(JSON.parse(String(init.body))).toEqual({ rows });
+});
+
+test("an engine 204 stays bodyless through the settings route", async () => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 204, headers: { "x-governance-request": "r" } }));
+  const response = await PATCH(new Request("https://admin.example.test/api/admin/shop", {
+    method: "PATCH", headers: { origin: "https://admin.example.test" }, body: "{}",
+  }), { params: Promise.resolve({ path: ["shop"] }) });
+  expect(response.status).toBe(204);
+  expect(response.body).toBeNull();
+  expect(response.headers.get("x-governance-request")).toBe("r");
 });

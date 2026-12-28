@@ -85,8 +85,20 @@ export type ParsedCodes = {
   overflow: number;
 };
 
+export function previewCodes(codes: readonly string[], taken: ReadonlySet<string>) {
+  const ready: string[] = [];
+  const check: string[] = [];
+  const alreadyThere: string[] = [];
+  for (const code of codes) {
+    if (taken.has(code)) alreadyThere.push(code);
+    else if (/\s/.test(code)) check.push(code);
+    else ready.push(code);
+  }
+  return { ready, check, alreadyThere };
+}
+
 const reasonFor = (code: string): string | null => {
-  if (/[^\x00-\x7F]/.test(code)) return "Codes can only contain ASCII characters.";
+  if (/[^\x00-\x7F]/.test(code)) return "Invalid characters. Use ASCII only.";
   if (code.length > MAX_STORED_CODE) return `Codes are at most ${MAX_STORED_CODE} characters.`;
   return null;
 };

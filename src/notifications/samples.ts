@@ -229,7 +229,11 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     location_name: "Queen West Flagship",
   };
 
+  const staffPath = handle === "staff_new_order" ? "/orders/1001" : handle === "staff_new_draft_order" ? "/drafts/sample"
+    : handle === "staff_order_dispute_update" ? "/finance/disputes/dp_sample_1001" : "";
   return {
+    ...(staffPath ? { admin_url: "https://admin.example" + staffPath } : {}),
+    ...(staffPath || handle === "staff_new_return_request" ? { can_reply: true } : {}),
     shop,
     order,
     currency,
@@ -262,7 +266,10 @@ export function sampleContextFor(handle: NotificationHandle, shopInfo: SampleSho
     gift_card: handle === "gift_card_receipt" ? giftCardPurchase : giftCard,
     checkout,
     draft_order: draftOrder,
-    return: returnObj,
+    return: handle === "staff_new_return_request" ? {
+      ...returnObj, review_url: "https://admin.example/returns/sample",
+      return_line_items: [{ title: "Serving bowl, moss", quantity: 1, reason: "DAMAGED", customer_note: "The rim is chipped." }],
+    } : returnObj,
     exchange,
     location,
     inventory_level: inventoryLevel,

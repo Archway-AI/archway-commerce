@@ -45,8 +45,8 @@ export function addressLine(address: Record<string, string | null> | undefined):
 /** The units a location holds, for the list: "42 units" or "No stock". */
 export function stockSummary(stock: LocationStock | undefined): string {
   if (!stock || (stock.onHand === 0 && stock.incoming === 0)) return "No stock";
-  const parts = [`${stock.onHand.toLocaleString("en-US")} on hand`];
-  if (stock.incoming > 0) parts.push(`${stock.incoming.toLocaleString("en-US")} incoming`);
+  const parts = [`${stock.onHand.toLocaleString("en-US")} in stock`];
+  if (stock.incoming > 0) parts.push(`${stock.incoming.toLocaleString("en-US")} on the way`);
   return parts.join(", ");
 }
 

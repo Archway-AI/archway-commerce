@@ -42,7 +42,7 @@ export function interpretApprovalExecution(
     : null;
   const summary = summarizeResultBody(isRefund ? result?.body : storedBody);
 
-  if (action === "reject") {
+  if (approval?.status === "rejected") {
     return {
       feedback: { kind: "ok", message: "Request rejected." },
       onceValues: [],
@@ -87,10 +87,17 @@ export function interpretApprovalExecution(
     };
   }
 
+  if (approval?.status !== "executed") {
+    return {
+      feedback: { kind: "unknown", message: "The result was not confirmed. Reload this request to check its status." },
+      onceValues: [], summaryRows: [], finished: false,
+    };
+  }
+
   return {
     feedback: {
       kind: "ok",
-      message: action === "approve" ? "Request approved and executed." : "Request finished.",
+      message: action === "approve" ? "Request approved and executed." : action === "reject" ? "Request already executed." : "Request finished.",
     },
     onceValues,
     summaryRows: summary.rows,

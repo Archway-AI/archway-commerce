@@ -16,7 +16,6 @@ const BASELINE: Record<string, { count: number; why: string }> = {
   "src/fulfillment/slip-html.ts": { count: 4, why: "the packing-slip template's own attribute escaper (fulfillment lane)" },
   "src/notifications/liquid.ts": { count: 7, why: "Liquid's unescape filter: a table of entities to decode" },
   "src/orders/pages.ts": { count: 1, why: "the literal heading text \"Returns & Exchanges\" in markup (orders: not this lane's to edit)" },
-  "src/customer/returns-portal.ts": { count: 1, why: "the literal heading text \"Returns & Exchanges\" in markup" },
   "src/customer/status.ts": { count: 1, why: "the literal heading text \"Returns & Exchanges\" in markup" },
   "src/customer/test-support.ts": { count: 1, why: "a test helper that decodes &amp; in a URL it reads back" },
   "scripts/pilot-store/catalogue.ts": { count: 1, why: "a pilot-store script that wraps fixture text in <p>" },

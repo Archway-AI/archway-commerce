@@ -3,6 +3,8 @@
 // Each saved address has a menu to edit it, make it the default or delete it.
 // The card header opens the Add address dialog.
 
+import { SidePanel } from "@archwayai/ui/ui";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
 import { useRouter } from "next/navigation";
 import { useState, useTransition, type FormEvent } from "react";
 import { Card } from "../../../../components/ui.tsx";
@@ -22,8 +24,6 @@ import {
   Badge,
   CheckboxField,
   ConfirmDialog,
-  Dialog,
-  DialogActions,
   ErrorList,
   KebabMenu,
   adminWrite,
@@ -36,7 +36,7 @@ const ADDRESS_KEYS = ["countryCode", "firstName", "lastName", "company", "addres
 
 type Done = { kind: "ok"; message: string } | { kind: "pending"; pending: { requestId: string; reason: string; level?: number } };
 
-export function AddressBook({ customerId, addresses }: { customerId: string; addresses: AddressRecord[] }) {
+export function AddressBook({ customerId, addresses, customerName }: { customerName?: string; customerId: string; addresses: AddressRecord[] }) {
   const router = useRouter();
   const [dialog, setDialog] = useState<{ address: AddressRecord | null } | null>(null);
   const [deleting, setDeleting] = useState<AddressRecord | null>(null);
@@ -45,6 +45,9 @@ export function AddressBook({ customerId, addresses }: { customerId: string; add
   const [busy, setBusy] = useState(false);
   const [refreshing, refresh] = useTransition();
   const working = busy || refreshing;
+  const primary = addresses.find(address => address.isDefault);
+  const single = addresses.length === 1 ? primary : undefined;
+  const recipient = [single?.firstName, single?.lastName].filter(Boolean).join(" ");
 
   function finish(done: Done) {
     setFeedback(done.kind === "ok" ? { kind: "ok", message: done.message } : { kind: "pending", ...done.pending });
@@ -80,16 +83,27 @@ export function AddressBook({ customerId, addresses }: { customerId: string; add
 
   return (
     <Card
-      title="Addresses"
+      title="Address"
+      className="[&_[data-slot=card-title]]:font-semibold! [&_[data-slot=card-header]]:border-0! [&_[data-slot=card-content]]:pt-0!"
       actions={
-        <button type="button" className={btnSecondary} onClick={() => setDialog({ address: null })} disabled={working}>
-          Add address
-        </button>
+        <div className="flex flex-wrap gap-3 text-[13px] font-medium">
+          {primary && <button type="button" onClick={() => setDialog({ address: primary })} disabled={working}>Edit</button>}
+          {single ? (
+            <KebabMenu label="Address actions" items={[
+              { label: "Add address", onSelect: () => setDialog({ address: null }), hidden: working },
+            ]} />
+          ) : <button type="button" onClick={() => setDialog({ address: null })} disabled={working}>Add address</button>}
+        </div>
       }
     >
       <div className="space-y-4">
         <GovernedFeedback feedback={feedback} />
-        {addresses.length === 0 ? (
+        {single ? (
+          <address className="text-[13px] not-italic wrap-anywhere">
+            {[recipient === customerName ? null : recipient, single.company,
+              ...formatAddressLines(single), single.phone].filter(Boolean).join(", ")}
+          </address>
+        ) : addresses.length === 0 ? (
           <p className="text-sm text-muted">This customer has no saved addresses.</p>
         ) : (
           <ul className="divide-y divide-line">
@@ -115,7 +129,7 @@ export function AddressBook({ customerId, addresses }: { customerId: string; add
                       { label: "Edit", onSelect: () => setDialog({ address: a }) },
                       { label: "Set as default address", onSelect: () => void setDefault(a), hidden: a.isDefault },
                       {
-                        label: "Delete",
+                        label: "Delete", hidden: a.isDefault,
                         danger: true,
                         onSelect: () => {
                           setDeleteErrors([]);
@@ -134,6 +148,7 @@ export function AddressBook({ customerId, addresses }: { customerId: string; add
       {dialog && (
         <AddressDialog
           customerId={customerId}
+          customerName={customerName}
           address={dialog.address}
           hasOthers={addresses.some((a) => a.id !== dialog.address?.id)}
           onClose={() => setDialog(null)}
@@ -161,6 +176,7 @@ export function AddressBook({ customerId, addresses }: { customerId: string; add
 }
 
 function AddressDialog({
+  customerName,
   customerId,
   address,
   hasOthers,
@@ -170,6 +186,7 @@ function AddressDialog({
   customerId: string;
   address: AddressRecord | null;
   hasOthers: boolean;
+  customerName: string | undefined;
   onClose: () => void;
   onDone: (done: Done) => void;
 }) {
@@ -214,23 +231,35 @@ function AddressDialog({
     }
   }
 
+  const [confirmClose, setConfirmClose] = useState(false);
+  const dirty = setAsDefault || JSON.stringify(values) !== JSON.stringify(address ? addressFromRecord(address) : emptyAddress());
+  function close() {
+    if (saving) return;
+    if (dirty) setConfirmClose(true);
+    else onClose();
+  }
   return (
-    <Dialog title={address ? "Edit address" : "Add address"} onClose={onClose}>
-      <form onSubmit={submit} noValidate className="space-y-4">
+    <>
+      <LeaveGuard dirty={dirty} />
+      <SidePanel title={address ? "Edit address" : customerName ? `Add address for ${customerName}` : "Add address"}
+        recordKey={address?.id ?? customerId} onClose={close} footer={
+          <div className="flex w-full justify-end gap-2">
+            <button type="button" className={btnSecondary} onClick={close} disabled={saving}>Cancel</button>
+            <button type="submit" form="customer-address" className={btnPrimary} disabled={saving}>{saving ? "Saving…" : address ? "Save" : "Add address"}</button>
+          </div>
+        }>
+      <form id="customer-address" onSubmit={submit} noValidate className="space-y-4">
+        {!address && !hasOthers && <p className="text-xs text-muted">The first address becomes the default.</p>}
+        {address?.isDefault && <p className="text-xs text-muted">Choose another default before deleting the default address.</p>}
         <ErrorList messages={general} />
         <AddressFields values={values} onChange={change} errors={errors} countries={countries} loaded={loaded} />
         {hasOthers && !address?.isDefault && (
-          <CheckboxField label="Set as the default address" checked={setAsDefault} onChange={setSetAsDefault} />
+          <CheckboxField label="Set as default" checked={setAsDefault} onChange={setSetAsDefault} />
         )}
-        <DialogActions>
-          <button type="button" className={btnSecondary} onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className={btnPrimary} disabled={saving}>
-            {saving ? "Saving…" : "Save"}
-          </button>
-        </DialogActions>
       </form>
-    </Dialog>
+      </SidePanel>
+      {confirmClose && <ConfirmDialog title="Discard address changes?" message="Your unsaved address changes will be lost."
+        confirmLabel="Discard changes" busyLabel="Discarding…" busy={false} danger errors={[]} onConfirm={onClose} onClose={() => setConfirmClose(false)} />}
+    </>
   );
 }

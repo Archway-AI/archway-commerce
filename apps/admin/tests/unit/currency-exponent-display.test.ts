@@ -66,3 +66,12 @@ describe("purchase order money", () => {
     expect(minorToInput(1234, "USD")).toBe("12.34");
   });
 });
+
+it("offers the return rules panel and explains the fixed start date and exchange limit", () => {
+  const html = renderToString(createElement(ReturnPolicyForm, { initialPolicy: policy("0"), currency: "USD" }));
+  expect(html).toMatch(/<summary[^>]*>.*?More.*?<button[^>]*>Edit return rules<\/button>.*?<\/details>/s);
+  expect(html).not.toContain('aria-label="Edit return rules"');
+  expect(html).toContain("The window starts on");
+  expect(html).toContain("order date if unfulfilled");
+  expect(html).toContain("Exchange requests cannot be processed yet");
+});

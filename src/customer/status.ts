@@ -11,7 +11,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
 import { customers, fulfillmentLines, fulfillments, orderDiscounts, orderLines, orders, refunds } from "../db/schema.ts";
-import { esc, formatMoney, logoHosts, page, summaryHtml } from "../checkout/pages.ts";
+import { esc, formatMoney, logoHosts, page, summaryParts } from "../checkout/pages.ts";
 import { downloadsHtml } from "../checkout/thanks-page.ts";
 import { buyerLinks } from "../digital/store.ts";
 import { imageHosts, loadLineImages, shopBrand } from "../checkout/checkout-page.ts";
@@ -32,7 +32,7 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const PAYMENT: Record<string, string> = {
   pending: "Payment is processing", authorized: "Payment authorized", paid: "Paid", partially_refunded: "Partly refunded", refunded: "Refunded", voided: "Payment voided",
 };
-const SHIPPING: Record<string, string> = { unfulfilled: "Not shipped yet", partial: "Partly shipped", fulfilled: "Shipped" };
+const SHIPPING: Record<string, string> = { unfulfilled: "Not shipped yet", partial: "Partly shipped", fulfilled: "On its way" };
 
 const safeUrl = (value: string | null): string | null => {
   if (!value) return null;
@@ -94,7 +94,7 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
     const cur = order.currency;
     const fm = (minor: bigint) => esc(formatMoney(minor, cur));
     const title = new Map(lines.map((l) => [l.id, `${l.productTitle}${l.variantTitle && l.variantTitle !== "Default Title" ? ` (${l.variantTitle})` : ""}`]));
-    const when = (d: Date) => d.toISOString().slice(0, 10);
+    const when = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
     const cancelled = order.status === "cancelled";
     const canRequestReturn = !cancelled && (order.financialStatus === "paid" || order.financialStatus === "partially_refunded");
     const grant = new URLSearchParams({ sig, exp });
@@ -121,45 +121,51 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
       const url = safeUrl(f.trackingUrl);
       const linked = (text: string) => (url && text ? `<a href="${esc(url)}" rel="noopener noreferrer">${text}</a>` : text);
       const company = f.trackingCompany ? esc(f.trackingCompany) : "";
-      const track = f.trackingNumber ? [company, linked(esc(f.trackingNumber))].filter(Boolean).join(" ") : linked(company);
+      const track = f.trackingNumber ? [company, linked(esc(f.trackingNumber))].filter(Boolean).join(" ") : linked(company || (url ? "Track shipment" : ""));
       return `<li class="shipment"><p class="shipment-state"><strong>${esc(f.status === "success" ? "Shipped" : f.status === "cancelled" ? "Cancelled" : "Preparing")}</strong></p>${items ? `<p class="shipment-items">${items}</p>` : ""}${track ? `<p class="tracking">${track}</p>` : ""}</li>`;
     }).join("")}</ul>`;
     const shipTo = addressLinesOf(order.shippingAddress);
-    const summary = summaryHtml({
+    const summary = summaryParts({
       currency: cur,
       lines: lines.map((l) => {
         const image = l.variantId ? images.get(l.variantId) : undefined;
         return { title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity, lineMinor: multiplyMinor(linePrice(order, l).unitMinor, BigInt(l.quantity)), imageUrl: image?.url, imageAlt: image?.alt ?? l.productTitle, attributes: l.attributes };
       }),
       ...shopperPrices(order), discountMinor: order.discountMinor, discountCodes: discounts.map((d) => d.code), taxMinor: order.taxMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
-    }).replace(' id="order-total" data-total', "");
+    }, "status");
+    const tracking = shipments.filter(f => f.status !== "cancelled").map(f => safeUrl(f.trackingUrl)).find(Boolean);
+    const updated = order.updatedAt.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC", timeZoneName: "short" });
 
-    // Laid out as the thank-you page (src/checkout/thanks-page.ts): the order on the left, its summary on the right, folded on a small screen.
     const blocks = await pageBlocks(db, {
       orgId, checkoutId: order.checkoutId, orderId: order.id, slots: ["order_status_after_details"],
     }, deps, deps.secret);
     const body = `<div class="layout thanks" id="status-root">
 <main id="main" class="form-col"><div class="thanks-col">
-<header class="thanks-head"><div><p class="eyebrow">Placed ${esc(when(order.placedAt))}</p><h1>Order ${esc(displayOrderName(order))}</h1></div></header>
-${box("status-h", "Order status", `<dl class="details">
-<div><dt>Payment</dt><dd data-testid="payment-status">${esc(cancelled ? "Cancelled" : PAYMENT[order.financialStatus] ?? order.financialStatus)}</dd></div>
-<div><dt>Shipping</dt><dd data-testid="fulfillment-status">${esc(cancelled ? "Cancelled" : SHIPPING[order.fulfillmentStatus] ?? order.fulfillmentStatus)}</dd></div>
-</dl><p><a href="${esc(receiptHref)}">Print receipt</a></p>${hasOtherReason(shopperFlag(order.attentionReason)) ? `<p role="status">We are reviewing this order and will email you if we need anything.</p>` : ""}`)}
+<h1>Order ${esc(displayOrderName(order))}</h1>
+${box("shipments-h", "Delivery", `
+${tracking && !cancelled ? `<a class="button" href="${esc(tracking)}" rel="noopener noreferrer">Track shipment</a>` : ""}
+<dl class="details">
+<div><dt>Status</dt><dd${!cancelled && order.fulfillmentStatus === "fulfilled" ? ' class="on-way"' : ""} data-testid="fulfillment-status">${esc(cancelled ? "Cancelled" : SHIPPING[order.fulfillmentStatus] ?? order.fulfillmentStatus)}</dd></div>
+<div><dt>Last update</dt><dd>${esc(updated)}</dd></div>
+</dl>`, "box shipments")}
+${hasOtherReason(shopperFlag(order.attentionReason)) ? `<p role="status">We are reviewing this order and will email you if we need anything.</p>` : ""}
 ${downloadsHtml(downloads, "status-downloads-h")}
-${box("shipments-h", "Shipments", shipmentsHtml, "box shipments")}
+<aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
+<div class="summary-body"><h2>Items</h2>${summary.items}</div>
+</aside>
+${box("status-h", "Order total", `<dl class="details"><div><dt data-testid="payment-status">${esc(cancelled ? "Cancelled" : PAYMENT[order.financialStatus] ?? order.financialStatus)}</dt><dd>${fm(order.totalMinor)}</dd></div></dl>${summary.totals}`)}
+${shipmentsHtml}
 ${refundRows.length ? box("refunds-h", "Refunds", `<ul class="plain-list" data-testid="refunds">${refundRows.map((r) => `<li>${fm(r.amountMinor)} on ${esc(when(r.createdAt))}</li>`).join("")}</ul>`) : ""}
 ${returnsHtml}
 ${shipTo.length ? box("address-h", "Shipping address", `<p>${shipTo.map(esc).join("<br>")}</p>`) : ""}
-${blocks.html.order_status_after_details ?? ""}<div class="thanks-foot">${canRequestReturn ? `<a class="button" data-testid="request-return-link" href="${esc(returnPortalHref)}">Request a return or exchange</a>` : ""}<a class="button primary" href="${esc(deps.storefrontUrl)}">Continue shopping</a></div>
+${blocks.html.order_status_after_details ?? ""}<p class="hint">Placed ${esc(when(order.placedAt))}</p>
+<div class="thanks-foot"><a class="button" href="${esc(receiptHref)}">Print receipt</a>${canRequestReturn ? `<a class="button" data-testid="request-return-link" href="${esc(returnPortalHref)}">Request a return or exchange</a>` : ""}<a class="button primary" href="${esc(deps.storefrontUrl)}">Continue shopping</a></div>
 </div></main>
-<aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
-<input type="checkbox" id="summary-check" class="summary-check sr-only"><label for="summary-check" class="summary-toggle"><span class="toggle-label"><span class="when-closed">Show order summary</span><span class="when-open">Hide order summary</span></span><strong>${fm(order.totalMinor)}</strong></label>
-<div class="summary-body"><h2 class="sr-only">Order summary</h2>${summary}</div>
-</aside>
+
 </div>`;
     // The shop's checkout theme: the policy pageHeaders set gains the theme logo's origin (its style-src already allows the style element).
     const theme = await shopThemeRender(db, orgId, deps);
-    const res = await c.html(page(`Order ${displayOrderName(order)}`, body, { ...brand, homeUrl: deps.storefrontUrl, bodyClass: "checkout", head: theme.style + blocks.style }));
+    const res = await c.html(page(`Order ${displayOrderName(order)}`, body, { ...brand, homeUrl: deps.storefrontUrl, shopNavigation: "guest", bodyClass: "checkout", head: theme.style + blocks.style }));
     res.headers.set("Content-Security-Policy", withThemeCsp(res.headers.get("Content-Security-Policy") ?? "", theme, blocks));
     return res;
   });

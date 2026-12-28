@@ -66,7 +66,7 @@ describe("structured email copy through the admin API", () => {
     await flush();
     const [mail] = mailTo("copy-buyer@example.test");
     assert.ok(mail, "the confirmation was sent");
-    assert.match(mail.html, /<h1 style="font-size:24px;margin:0 0 8px;">Your order is in good hands<\/h1>/);
+    assert.match(mail.html, /<h1 style="font-size:24px;font-weight:600;margin:0 0 8px;">Your order is in good hands<\/h1>/);
     assert.ok(mail.html.includes(`#${order.number} from Test shop is confirmed.`), mail.html.slice(0, 1600));
     assert.ok(mail.html.includes("Made with care &amp; shipped &lt;fast&gt;."));
     assert.ok(mail.html.includes("View your order confirmation page") || !mail.html.includes("See it here"), "the cleared label is the default again");

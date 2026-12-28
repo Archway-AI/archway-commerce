@@ -42,7 +42,7 @@ export const COLUMNS: Record<RuleColumn, ColumnSpec> = {
   VENDOR: { label: "Product vendor", relations: [...TEXT, ...SET], numeric: "none", offered: true },
   TAG: { label: "Product tag", relations: TEXT, numeric: "none", offered: true },
   VARIANT_PRICE: { label: "Price", relations: NUMBER, numeric: "unsigned", offered: true },
-  VARIANT_COMPARE_AT_PRICE: { label: "Compare-at price", relations: [...NUMBER, ...SET], numeric: "unsigned", offered: true },
+  VARIANT_COMPARE_AT_PRICE: { label: "Before price", relations: [...NUMBER, ...SET], numeric: "unsigned", offered: true },
   VARIANT_WEIGHT: { label: "Weight", relations: [...NUMBER, ...SET], numeric: "unsigned", offered: true },
   VARIANT_INVENTORY: { label: "Inventory stock", relations: NUMBER, numeric: "signed", offered: true },
   VARIANT_TITLE: { label: "Variant's title", relations: TEXT, numeric: "none", offered: true },

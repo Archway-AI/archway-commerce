@@ -138,7 +138,7 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
       assert.equal(res.status, 200);
       assert.ok(!/http-equiv/i.test(html));
       assert.match(html, /<script type="module" src="\/checkout-assets\/pending\.js"><\/script>/);
-      assert.match(html, /<noscript>[^]*href="\?session_id=cs_test[^"]*"[^]*<\/noscript>/);
+      assert.match(html, /href="\?session_id=cs_test[^"]*">Check again<\/a>/);
       assert.match(html, /id="pending-root" data-session-id="cs_test/);
       assert.match(html, /<p id="pending-text" role="status">/, "the text is a live region");
       const csp = res.headers.get("content-security-policy") ?? "";
@@ -237,7 +237,7 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
       await deliver(app, shop.orgId, completed(other, { paymentIntent: "pi_foreign" }));
       const html = (await thanks(other.sessionId)).html;
       assert.ok(!html.includes("ending in"), "a charge of another app or org on the same Stripe account is not this order's");
-      assert.match(html, /<dt>Payment method<\/dt><dd>CA\$15\.00<\/dd>/, "the amount alone when the method is not known");
+      assert.match(html, /<dt>Amount charged<\/dt><dd>CA\$15\.00<\/dd>/, "the amount alone when the method is not known");
 
       const bank = await paidOrder(app, { pi: "pi_bank", chargeDetails: { type: "us_bank_account" } });
       assert.match((await thanks(bank.sessionId)).html, /<dd>US bank account &middot; CA\$15\.00<\/dd>/);
@@ -322,6 +322,8 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
     test("free shipping says Free; a discount shows its codes", () => {
       const html = render(order({ shippingMethod: { title: "Pickup", amountMinor: "0" }, discountMinor: 100n, discountCodes: ["SAVE10"] }));
       assert.match(html, /Pickup &middot; Free/);
+      assert.match(render(order({ shippingMethod: { title: "Delivery" } })), /Delivery &middot; Not known/);
+      assert.match(html, /id="summary-check" checked/);
       assert.match(html, /<span class="code">SAVE10<\/span>/);
     });
 
@@ -429,8 +431,8 @@ describe("checkout.js after Pay", () => {
       "#express": el("express"), "#express-element": el("expressEl"), "#f-email": el("email", { value: "ada@example.com" }),
       // The Shipping row as the server rendered it.
       '[data-row="shipping"]': el("shippingRow", { textContent: "CA$5.00" }),
-      // The header's Return to cart link, as the server rendered it from urls.cartUrl.
-      ".site-header .back": el("back", { getAttribute: (k: string) => (k === "href" ? "https://shop.example/bag" : null) }),
+      // The Return to cart link, as the server rendered it from urls.cartUrl.
+      ".site-header .back, #checkout-root .back": el("back", { getAttribute: (k: string) => (k === "href" ? "https://shop.example/bag" : null) }),
     };
     const root = el("root", { dataset: { publishableKey: "pk_test_x", clientSecret: "cs_test_1_secret_y", shipping: "0", ...session, analytics: JSON.stringify({ token: "t", currencyCode: "CAD", subtotalPrice: { amount: "1" }, shippingLine: { price: { amount: "0" } }, totalTax: { amount: "0" }, totalPrice: { amount: "1" }, lineItems: [] }) } });
     const doc = {

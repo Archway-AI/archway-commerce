@@ -10,7 +10,7 @@ import type { AdminKit } from "../admin/kit.ts";
 import { assertKnownKeys, object, uuid, WriteError } from "../admin/input.ts";
 import { bindOrg, orgScope, withOrg } from "../db/org-scope.ts";
 import type { Db } from "../db/client.ts";
-import { digitalAssets, orders, variants } from "../db/schema.ts";
+import { digitalAssets, orders, shops, variants } from "../db/schema.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { actorFor, governedRoute, idempotencyKeyOf, respond } from "../governance/http.ts";
 import { recordDenied } from "../governance/ledger.ts";
@@ -23,6 +23,7 @@ import { makeLimiter } from "../orders/rate-limit.ts";
 import { clientOf } from "../customer/http.ts";
 import { MAX_DIGITAL_BYTES } from "../storage/port.ts";
 import type { MediaStoragePort } from "../storage/port.ts";
+import { downloadPage, GONE_STYLE, GONE_TEXT } from "./download-page.ts";
 import { assetView, attachmentHeader, claimDownload, downloadUrl, listAssets, listGrants, releaseDownload, safeFilename, servedType } from "./store.ts";
 
 export type DigitalDeps = { secret?: string; publicUrl: string };
@@ -184,33 +185,24 @@ export function registerDigitalRoutes(app: HonoApp, kit: AdminKit, storageFor: (
   app.post(`${org}/orders/:orderId/digital-grants/reissue`, write("cm.digital_grant.reissue", planGrant));
 }
 
-const GONE_PAGE = (title: string, text: string) =>
-  `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head><body><main><h1>${title}</h1><p>${text}</p></main></body></html>`;
-const GONE_TEXT: Record<string, [string, string]> = {
-  revoked: ["This download is no longer available", "The link was withdrawn. Contact the shop if you think this is a mistake."],
-  expired: ["This download link has expired", "Contact the shop and quote your order number to get a new link."],
-  exhausted: ["This download has reached its limit", "The file was downloaded as many times as the shop allows. Contact the shop for a new link."],
-  order: ["This download is not available for this order", "The order was cancelled, refunded or is under review. Contact the shop if you think this is a mistake."],
-};
-
 /** GET /downloads/:orgId/:grantId?sig=... : the buyer's download. Nothing is cached, framed or sniffed; every failure of the signature is the same 404. */
-export function digitalDownloadRoutes(db: Db, depsFor: () => DigitalDeps, storageFor: () => MediaStoragePort, limiter = makeLimiter): Hono {
+export function digitalDownloadRoutes(db: Db, depsFor: () => DigitalDeps & { storefrontUrl?: string }, storageFor: () => MediaStoragePort, limiter = makeLimiter): Hono {
   const app = new Hono();
   app.use("*", orgScope());
   const bad = limiter({ name: "digital-download", max: 30, windowMs: 10 * 60_000, now: () => Date.now() });
   const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const headers = {
     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
-    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+    "Content-Security-Policy": `default-src 'none'; style-src 'sha256-${createHash("sha256").update(GONE_STYLE).digest("base64")}'; frame-ancestors 'none'; sandbox`,
   };
-  const html = (c: import("hono").Context, status: 404 | 410 | 429 | 503, [title, text]: [string, string]) => c.html(GONE_PAGE(title, text), status, headers);
+  const html = (c: import("hono").Context, status: 404 | 410 | 429 | 503, [title, text]: [string, string]) => c.html(downloadPage(title, text), status, headers);
 
   app.get("/downloads/:orgId/:grantId", async (c) => {
     const orgId = c.req.param("orgId").toLowerCase();
     const grantId = c.req.param("grantId").toLowerCase();
     const client = clientOf(c);
     if (client && (await bad.retryAfterSeconds(client)) > 0) return html(c, 429, ["Too many attempts", "Wait a few minutes and try again."]);
-    const { secret } = depsFor();
+    const { secret, storefrontUrl } = depsFor();
     if (!secret) return html(c, 503, ["Downloads are not available", "This shop has not finished setting up downloads."]);
     const refuse = async () => {
       if (client) await bad.fail(client);
@@ -220,7 +212,10 @@ export function digitalDownloadRoutes(db: Db, depsFor: () => DigitalDeps, storag
     bindOrg(orgId);
     const claim = await claimDownload(db, orgId, grantId, secret, c.req.query("sig") ?? "");
     if (claim.kind === "not_found") return await refuse();
-    if (claim.kind === "gone") return html(c, 410, GONE_TEXT[claim.why]);
+    if (claim.kind === "gone") {
+      const [shop] = await db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId));
+      return c.html(downloadPage(...GONE_TEXT[claim.why], shop?.name, storefrontUrl), 410, headers);
+    }
     const storage = storageFor();
     let bytes: Uint8Array | null = null;
     try { bytes = (await storage.readPrivate?.(claim.asset.storageKey)) ?? null; } catch (error) { logger.error("digital.read_failed", error, { storage: storage.kind }); }

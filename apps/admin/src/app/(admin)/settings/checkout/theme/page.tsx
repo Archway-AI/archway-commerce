@@ -26,7 +26,7 @@ export default async function CheckoutThemePage({
     engineOrgFetch<ExchangeRatesResponse>(gate.session, "/exchange-rates?limit=100"),
   ]);
   return (
-    <SettingsFrame title="Customize checkout" back={{ href: "/settings/checkout", label: "Checkout" }}>
+    <SettingsFrame wide title="Customize checkout" back={{ href: "/settings/checkout", label: "Checkout" }}>
       {theme.ok ? (
         <ThemeForm
           data={theme.data}

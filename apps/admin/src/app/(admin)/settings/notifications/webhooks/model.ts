@@ -19,6 +19,7 @@ export type SubscriptionView = {
   endpoint: { callbackUrl: string };
   createdAt: string;
   updatedAt: string;
+  disabledAt?: string | null;
 };
 
 export type CatalogueTopic = { topic: string; enum: string; description: string; status: "emitted" | "reserved" };
@@ -143,7 +144,8 @@ export function validateForm(values: WebhookFormValues, mode: "create" | "edit")
     } catch {
       url = null;
     }
-    if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) errors.callbackUrl = "Enter a URL that starts with https://";
+    const local = url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if (!url || (url.protocol !== "https:" && !(local && url.protocol === "http:"))) errors.callbackUrl = "Enter a public HTTPS address.";
   }
   if (values.name.trim().length > 100) errors.name = "A name can have at most 100 characters.";
   const fields = parseFieldList(values.includeFields);
@@ -158,7 +160,7 @@ export const hasErrors = (errors: FormErrors): boolean => Object.keys(errors).le
 export function canSubmitWebhookForm(values: WebhookFormValues, mode: "create" | "edit"): boolean {
   if (!values.callbackUrl.trim()) return false;
   if (mode === "create" && !values.topic.trim()) return false;
-  return true;
+  return !validateForm(values, mode).callbackUrl;
 }
 
 // ---- operations and the engine requests they become -----------------------------------------------------------------------
@@ -284,4 +286,20 @@ export function countLabel(count: number, one: string, many: string): string {
 /** Filter text for a table cell: the first words, so a long expression does not break a narrow row. */
 export function shorten(text: string, max = 60): string {
   return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
+export function eventLabel(topic: string) {
+  const labels: Record<string, string> = {
+    "orders/create": "Order created", "orders/paid": "Order paid", "orders/cancelled": "Order cancelled",
+    "orders/updated": "Order updated", "customers/create": "Customer created", "products/create": "Product created",
+    "refunds/create": "Refund created", "fulfillments/create": "Fulfillment created",
+  };
+  return labels[topic] ?? topic.replaceAll(/[_/]/g, " ").replace(/^./, c => c.toUpperCase());
+}
+
+export function disabledNotice(at?: string | null): string | null {
+  if (!at) return null;
+  const date = new Date(at);
+  const day = date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  return `Turned off after repeated failures on ${day} at ${date.toISOString().slice(11, 16)} UTC.`;
 }

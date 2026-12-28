@@ -41,7 +41,7 @@ export function WebhookEndpoint({ view, provider, note }: { view: ProvidersView;
 function Secrets({ view, provider, canWrite }: { view: ProvidersView; provider: WebhookProvider; canWrite: boolean }) {
   return (
     <div className="divide-y divide-line">
-      {SECRETS[provider].map((spec) => <SecretField key={spec.name} spec={spec} isSet={view.secrets[spec.name] ?? false} ignored={view.ignored[spec.name]} canWrite={canWrite} />)}
+      {SECRETS[provider].map((spec) => <SecretField provider={provider} key={spec.name} spec={spec} isSet={view.secrets[spec.name] ?? false} ignored={view.ignored[spec.name]} canWrite={canWrite} />)}
     </div>
   );
 }
@@ -80,6 +80,7 @@ export function ProvidersCard({ view, canWrite }: { view: ProvidersView; canWrit
       {!canWrite && <p role="status" className="text-xs text-muted">You can see which providers are set up. Only a store owner or staff member can change them.</p>}
       <SaveNotice outcome={form.outcome} onReload={form.reload} />
 
+      <p className="text-sm">Live rate provider: {view.rateProvider ? TRACKING_LABELS[view.rateProvider] : "Not specified"}. Changing tracking does not change rate quotes.</p>
       <Provider title="Carrier tracking" description="Shipment tracking updates from ShipEngine or EasyPost, polled with your API key and pushed to the webhook URL.">
         <Field id="provider-tracking" label="Tracking provider" error={form.fieldErrors["shipping.trackingProvider"]}>
           {canWrite

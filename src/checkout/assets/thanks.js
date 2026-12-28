@@ -34,7 +34,7 @@ async function submitAction(button, data) {
     if (response.ok && result.saved) {
       if (block.dataset.survey) return surveySaved(block, button, status, result);
       block.reset();
-      status.textContent = "You’re signed up.";
+      status.textContent = "You’re signed up for texts.";
       return;
     }
     if (response.ok && result.status === "charged") {
@@ -49,8 +49,15 @@ async function submitAction(button, data) {
         return;
       }
     }
+    if (block.hasAttribute("data-sms") && response.status === 422) {
+      const phone = block.querySelector('[type="tel"]');
+      phone.setAttribute("aria-invalid", "true");
+      phone.focus();
+    }
     status.textContent = result.error || "Please try again.";
-  } catch { status.textContent = "Please try again."; }
+  } catch {
+    status.textContent = block.hasAttribute("data-sms") ? "Text signup could not be confirmed. Your order is unchanged." : "Please try again.";
+  }
   button.disabled = false;
 }
 for (const button of document.querySelectorAll("[data-offer]")) {
@@ -59,6 +66,7 @@ for (const button of document.querySelectorAll("[data-offer]")) {
     ? { proof: button.dataset.offer, idempotencyKey: (button.dataset.key ||= crypto.randomUUID()) } : { proof: button.dataset.offer }));
 }
 for (const form of document.querySelectorAll("form[data-sms]")) {
+  form.querySelector('[type="tel"]').addEventListener("input", event => event.target.removeAttribute("aria-invalid"));
   form.addEventListener("submit", event => {
     event.preventDefault();
     const button = form.querySelector("button");

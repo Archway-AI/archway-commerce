@@ -29,9 +29,9 @@ export function DataTable<T>({
     <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
       <table aria-label={label} className="w-full border-collapse text-left text-sm">
         <thead>
-          <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">
+          <tr className="border-b border-line text-xs text-muted">
             {columns.map((c) => (
-              <th key={c.key} scope="col" style={c.width ? { width: c.width } : undefined} className={`px-3 py-2 ${c.align === "right" ? "text-right" : ""} ${c.className ?? ""}`}>
+              <th key={c.key} scope="col" style={c.width ? { width: c.width } : undefined} className={`px-3 py-2.5 whitespace-nowrap font-normal ${c.align === "right" ? "text-right" : ""} ${c.className ?? ""}`}>
                 {c.header}
               </th>
             ))}
@@ -41,7 +41,7 @@ export function DataTable<T>({
           {rows.map((row) => (
             <tr key={rowKey(row)} className="hover:bg-hover/60">
               {columns.map((c) => (
-                <td key={c.key} className={`px-3 py-1.5 align-middle ${c.align === "right" ? "text-right tabular-nums" : ""} ${c.className ?? ""}`}>
+                <td key={c.key} className={`px-3 py-2.5 align-middle ${c.align === "right" ? "text-right tabular-nums" : ""} ${c.className ?? ""}`}>
                   {c.cell(row)}
                 </td>
               ))}

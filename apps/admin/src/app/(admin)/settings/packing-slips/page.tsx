@@ -12,7 +12,7 @@ export default async function PackingSlipSettingsPage() {
   const gate = await settingsSession("Packing slips");
   if (gate.denied) return gate.denied;
   const { session } = gate;
-  const back = { label: "Shipping and delivery", href: "/settings?section=shipping" };
+  const back = { label: "Shipping and locations", href: "/settings?section=shipping" };
   const [templateRes, ordersRes] = await Promise.all([
     engineOrgFetch<{ template: PackingSlipTemplateView }>(session, "/packing-slip-template"),
     engineOrgFetch<{ orders: { number: number }[] }>(session, "/orders?limit=1"),
@@ -24,7 +24,7 @@ export default async function PackingSlipSettingsPage() {
           Could not load the template: {templateRes.error}
         </div>
       ) : (
-        <PackingSlipEditor template={templateRes.data.template} previewOrder={ordersRes.ok ? (ordersRes.data.orders[0]?.number ?? null) : null} />
+        <PackingSlipEditor shopName={session.principal.orgName} template={templateRes.data.template} previewOrder={ordersRes.ok ? (ordersRes.data.orders[0]?.number ?? null) : null} />
       )}
     </SettingsFrame>
   );

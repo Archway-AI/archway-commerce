@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ReturnView } from "../../src/lib/engine-types.ts";
-import { canCancelReturn, estimateReturn, exchangeSummary, formatNetBalance, humanReason, percentOfMinor, returnStatusMeta, returnStatusWord, returnTimelineEvents } from "../../src/lib/returns.ts";
+import { matchesReturn, canCancelReturn, estimateReturn, exchangeSummary, formatNetBalance, humanReason, percentOfMinor, returnStatusMeta, returnStatusWord, returnTimelineEvents } from "../../src/lib/returns.ts";
 import type { LabelView } from "../../src/lib/shipping-labels.ts";
 
 const policy = { restockingFeePercent: 10, freeReturnShipping: false, effectiveReturnShippingFeeMinor: "500" };
@@ -153,4 +153,12 @@ describe("returnTimelineEvents", () => {
     const event = returnTimelineEvents([declined]).find((e) => e.label.endsWith("declined"));
     expect(event?.detail).toBe("Final sale item: Marked final sale");
   });
+});
+
+it("finds a return by name, order number or status without matching unrelated records", () => {
+  const item = ret({ order: { id: "order", legacyResourceId: "4", number: 485, name: "#485" } });
+  expect(matchesReturn(item, " r1001 ")).toBe(true);
+  expect(matchesReturn(item, "485")).toBe(true);
+  expect(matchesReturn(item, "requested")).toBe(true);
+  expect(matchesReturn(item, "open")).toBe(false);
 });

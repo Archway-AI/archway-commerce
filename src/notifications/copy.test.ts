@@ -66,7 +66,7 @@ test("each default notification names the copy it takes, and its default wording
 
 test("the copy replaces the heading, the opening line and the button label, and adds the closing line, escaped once", () => {
   const { html, text } = render("order_confirmation", COPY);
-  assert.match(html, /<h1 style="font-size:24px;margin:0 0 8px;">Your box of joy is confirmed &lt;3<\/h1>/);
+  assert.match(html, /<h1 style="font-size:24px;font-weight:600;margin:0 0 8px;">Your box of joy is confirmed &lt;3<\/h1>/);
   assert.match(html, /<p style="margin:0 0 16px;">Hi Alex, #1001 is on our workbench\.<\/p>/);
   assert.match(html, /">See your order<\/a>/);
   assert.ok(!html.includes("View your order confirmation page"));

@@ -1,6 +1,8 @@
 "use client";
 
 // One webhook: where it goes, how it is set up, and the log of what was sent to it, with a Retry for each delivery.
+import { SidePanel } from "@archwayai/ui/ui";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { RefreshCw, Send, Trash2 } from "lucide-react";
@@ -8,19 +10,19 @@ import { Card, EmptyState, StatusBadge } from "../../../../../components/ui.tsx"
 import { formatRelativeDate } from "../../../../../lib/apps.ts";
 import { BTN_DANGER } from "../../../../../components/form-styles.ts";
 import { ConfirmDialog, NoticeBanner, type Notice } from "../../apps/apps-ui.tsx";
-import { BUTTON_SECONDARY, Page } from "../../../../../components/page.tsx";
+import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../../../components/page.tsx";
 import { webhookAction } from "./actions.ts";
 import { WebhookFormDialog } from "./form-dialog.tsx";
-import { LIST_HREF, deliveryBadge, describeTest, plainDeliveryError, responseLabel, subscriptionNumber, topicNameOf } from "./model.ts";
+import { eventLabel, LIST_HREF, deliveryBadge, describeTest, plainDeliveryError, responseLabel, subscriptionNumber, topicNameOf } from "./model.ts";
 import type { CatalogueTopic, DeliveryView, SubscriptionView, TestResult } from "./model.ts";
-import { Cell, HeaderRow, ReadOnlyNotice, Row } from "./parts.tsx";
+import { Cell, DestinationNotice, HeaderRow, ReadOnlyNotice, Row } from "./parts.tsx";
 
 const COLUMNS = "xl:grid-cols-[minmax(8rem,1fr)_minmax(8rem,1fr)_6.5rem_5rem_4.5rem_minmax(8rem,2fr)_5rem]";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="min-w-0">
-      <dt className="text-xs text-muted">{label}</dt>
+      <dt className="text-[13px] font-medium">{label}</dt>
       <dd className="mt-0.5 break-words text-sm text-fg">{children}</dd>
     </div>
   );
@@ -50,6 +52,11 @@ export function WebhookDetailScreen({
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [retrying, setRetrying] = useState<string | null>(null);
+
+  const [summary, showSummary] = useState(false);
+  const failures = deliveries.filter(d => d.status === "failed");
+  const [eventId, setEventId] = useState<string | null>(null);
+  const current = deliveries.find(d => d.eventId === eventId);
 
   async function sendTest() {
     setTesting(true);
@@ -105,6 +112,7 @@ export function WebhookDetailScreen({
       />
       {!owner && <ReadOnlyNotice what="this webhook" />}
       <div className="mb-4">
+        <DestinationNotice at={subscription.disabledAt} />
         <NoticeBanner notice={notice} />
       </div>
 
@@ -127,10 +135,13 @@ export function WebhookDetailScreen({
           title="Delivery log"
           description="The latest 100 notifications sent to this URL. A test notification is sent at once and is not listed."
           actions={
+            <div className="flex flex-wrap gap-2">
+            <button type="button" className={BUTTON_SECONDARY} onClick={() => showSummary(true)}>View deliveries</button>
             <button type="button" className={BUTTON_SECONDARY} onClick={() => router.refresh()}>
               <RefreshCw className="size-3.5" aria-hidden />
               Refresh
             </button>
+            </div>
           }
           className="[&>div:last-child]:p-0"
         >
@@ -152,7 +163,9 @@ export function WebhookDetailScreen({
                 const when = formatRelativeDate(delivery.createdAt);
                 return (
                   <Row key={delivery.eventId} columns={COLUMNS}>
-                    <Cell label="Time">{when}</Cell>
+                    <Cell label="Time">
+                      <button type="button" className="underline" aria-label={`View delivery ${delivery.topic} at ${delivery.createdAt ?? when}`} onClick={() => setEventId(delivery.eventId)}>{when || "View delivery"}</button>
+                    </Cell>
                     <Cell label="Event" className="break-all">
                       {delivery.topic}
                     </Cell>
@@ -166,8 +179,8 @@ export function WebhookDetailScreen({
                     </Cell>
                     <Cell className="xl:text-right">
                       {owner && (
-                        <button type="button" className={BUTTON_SECONDARY} onClick={() => retry(delivery)} disabled={retrying === delivery.eventId} aria-label={`Retry ${delivery.topic} from ${when}`}>
-                          {retrying === delivery.eventId ? "Queuing…" : "Retry"}
+                        <button type="button" className={BUTTON_SECONDARY} onClick={() => retry(delivery)} disabled={retrying === delivery.eventId} aria-label={`Try again · ${delivery.topic} from ${when}`}>
+                          {retrying === delivery.eventId ? "Queuing…" : "Try again"}
                         </button>
                       )}
                     </Cell>
@@ -179,6 +192,63 @@ export function WebhookDetailScreen({
         </Card>
       </div>
 
+      {summary && <SidePanel title={`${eventLabel(topic)} deliveries`} onClose={() => showSummary(false)}
+        footer={<div className="flex flex-wrap gap-2">
+          <Link className={BUTTON_SECONDARY} href="/settings/archway/api-access?connection=1" prefetch={false}>API settings</Link>
+          <button type="button" className={BUTTON_SECONDARY} onClick={() => showSummary(false)}>Close</button>
+        </div>}>
+        <div className="space-y-4">
+          <DestinationNotice at={subscription.disabledAt} />
+          <p className="break-words text-sm">{subscription.endpoint.callbackUrl?.replace(/^https:\/\//, "")}</p>
+          {deliveriesError ? <p role="alert">{deliveriesError}</p> :
+            <div className="min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-md)] border border-line">
+              <table className="w-full text-left text-[13px]">
+                <thead className="text-xs text-dim"><tr>{["Date and time", "State", "Attempts"].map(label =>
+                  <th key={label} className="whitespace-nowrap px-4 py-3 font-normal last:text-right">{label}</th>)}</tr></thead>
+                <tbody>{deliveries.map(d => {
+                  const badge = deliveryBadge(d.status);
+                  const when = d.lastAttemptAt ?? d.createdAt;
+                  const error = plainDeliveryError(d.status, d.lastError);
+                  return <tr key={d.eventId} className="border-t border-line">
+                    <td className="px-4 py-3">{when ? (
+                      <time className="text-sm font-medium" dateTime={when}>
+                        {new Date(when).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}
+                        <span className="block text-[13px] font-normal text-muted">{new Date(when).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}</span>
+                      </time>
+                    ) : "—"}</td>
+                    <td className="py-3 pl-4">
+                      <button type="button" className="text-left" onClick={() => { showSummary(false); setEventId(d.eventId); }}><StatusBadge label={badge.label} tone={badge.tone} /></button>
+                      {error && <p className="text-[13px] text-muted">{error}</p>}
+                      {owner && failures.length === 1 && d === failures[0] && <button type="button" className={`${BUTTON_PRIMARY} mt-2`} disabled={retrying !== null}
+                        onClick={() => { showSummary(false); void retry(failures[0]!); }}>Try again</button>}
+                    </td>
+                    <td className="px-4 py-3 text-right">{d.attempts}</td>
+                  </tr>;
+                })}</tbody>
+              </table>
+              <p className="border-t border-line p-4 text-[13px] text-muted">{deliveries.length === 100 ? "Latest 100 deliveries" : `${deliveries.length} ${deliveries.length === 1 ? "delivery" : "deliveries"}`}</p>
+            </div>}
+        </div>
+      </SidePanel>}
+      {eventId && (
+        <SidePanel title="Delivery log" recordKey={eventId} onClose={() => setEventId(null)}
+          footer={owner && current && (
+            <button type="button" className={BUTTON_SECONDARY} disabled={retrying !== null} onClick={() => { setEventId(null); void retry(current); }}>
+              Try again
+            </button>
+          )}>
+          {current ? (
+            <dl className="space-y-3">
+              <Field label="Event">{current.topic}</Field>
+              <Field label="Destination">{subscription.endpoint.callbackUrl}</Field>
+              <Field label="Status">{deliveryBadge(current.status).label}</Field>
+              <Field label="Attempts">{current.attempts}</Field>
+              <Field label="Last response">{responseLabel(current.responseCode)}</Field>
+              <Field label="Last error">{plainDeliveryError(current.status, current.lastError) || "—"}</Field>
+            </dl>
+          ) : <p role="alert">{deliveriesError ?? "That delivery is no longer in the latest results."}</p>}
+        </SidePanel>
+      )}
       {editing && (
         <WebhookFormDialog
           mode="edit"

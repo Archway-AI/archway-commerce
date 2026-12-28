@@ -1,14 +1,20 @@
 "use client";
 
+import { MoneyInput } from "../../../../../components/ui/input.tsx";
+import { TriangleAlert } from "lucide-react";
+import { ProductThumb } from "../../../../../components/inv-ui/product-thumb.tsx";
+import { mediaPreviewUrl } from "../../../../../lib/media-list.ts";
+
 // Group refund lines by fulfillment status. Staff can refund shipping and add a private reason.
 // POST /orders/:id/refunds/suggest supplies the amounts per payment for the confirmation dialog.
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
 import { ReplacementCardDialog, type ReplacementCard } from "../../../../../components/replacement-card-dialog.tsx";
 import { Card } from "../../../../../components/ui.tsx";
 import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
-import { formatMoney, inputToMinor, minorToInput } from "../../../../../lib/format.ts";
+import { formatMoney, moneyProblem, minorUnits, minorToInput } from "../../../../../lib/format.ts";
 import type { Held } from "../../../../../lib/held-request.ts";
 import { extractReplacementGiftCard, replacementGiftCardId } from "../../../../../lib/shown-once.ts";
 import {
@@ -16,6 +22,8 @@ import {
   canConfirmRefund,
   gatewayLabel,
   isQuoteFresh,
+  refundAmountInput,
+  excessRefundNotice,
   refundBody,
   refundCards,
   restockLock,
@@ -23,31 +31,32 @@ import {
   type RefundFormLine,
   type RefundQuoteState,
 } from "../../../../../lib/refund-form.ts";
-import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
-import { FramePage } from "../../../../../components/frame-page.tsx";
+import { Button, Dialog, DialogContent, DialogTitle, DialogDescription, DialogFooter, SelectField } from "@archwayai/ui/ui";
+import { FramePage, TitleSlot } from "../../../../../components/frame-page.tsx";
 
 type Suggested = {
   suggestedRefund: {
     amountMinor: string; subtotalMinor: string; totalTaxMinor: string; maximumRefundableMinor: string;
     shipping: { amountMinor: string; maximumRefundableMinor: string };
-    suggestedTransactions: { gateway: string; amountMinor: string; maximumRefundableMinor: string }[];
+    suggestedTransactions: { parentTransactionId?: string | null; gateway: string; amountMinor: string; maximumRefundableMinor: string }[];
   };
 };
-type Tender = { gateway: string; input: string; maxMinor: number };
+type Tender = { id: string; gateway: string; input: string; maxMinor: number };
 /** The replacement gift card the refund funded, and whether the refund went through (then the page goes back to the order once it is dismissed). */
 type Delivery = { card: ReplacementCard; done: boolean };
 
-const field = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
-const button = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-sm font-medium text-fg hover:bg-hover disabled:opacity-50";
-const primary = "rounded-[var(--radius-sm)] bg-fg px-4 min-h-8 py-1 text-sm font-medium text-bg disabled:opacity-50";
+const field = "h-9 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
+const button = "rounded-[var(--radius-sm)] border border-line bg-surface px-3 min-h-8 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50";
+const primary = "rounded-[var(--radius-sm)] bg-fg px-4 min-h-8 py-1 text-[13px] font-medium text-bg disabled:opacity-50";
 const CARD_TITLE: Record<CardStatus, string> = { unfulfilled: "Unfulfilled", fulfilled: "Fulfilled" };
 
-export function RefundOrder({ orderId, orderNumber, currency, email, refundableMinor, lines, locations, itemsFenced = null, cancelled = false }: {
+export function RefundOrder({ editBalance = "0", orderId, orderNumber, currency, email, customerName, refundableMinor, lines, locations, itemsFenced = null, cancelled = false }: {
   /** The engine's refusal of item refunds on this order, shown in place of the items. */
   itemsFenced?: string | null;
+  editBalance?: string;
   /** The order was cancelled: its unshipped items were restocked then, so they are not offered for restock again. */
   cancelled?: boolean;
-  orderId: string; orderNumber: number; currency: string; email: string; refundableMinor: number; lines: RefundFormLine[];
+  orderId: string; orderNumber: number; currency: string; email: string; customerName?: string; refundableMinor: number; lines: RefundFormLine[];
   locations: { id: string; name: string }[];
 }) {
   const router = useRouter();
@@ -56,11 +65,12 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   const [restock, setRestock] = useState<Record<CardStatus, boolean>>({ unfulfilled: !cancelled, fulfilled: true });
   const [restockLocationId, setRestockLocationId] = useState("");
   const [refundShipping, setRefundShipping] = useState(false);
-  const [shippingInput, setShippingInput] = useState("");
+  const [shippingInput, setShippingInput] = useState<string | undefined>();
   const [reason, setReason] = useState("");
   const [notify, setNotify] = useState(true);
   const [suggested, setSuggested] = useState<Suggested["suggestedRefund"] | null>(null);
-  const [tenders, setTenders] = useState<Tender[]>([]);
+  const [tenders, setTenders] = useState<Tender[]>([{ id: "manual", gateway: "", input: "", maxMinor: refundableMinor }]);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [confirming, setConfirming] = useState(false);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
   const [quoteRetry, setQuoteRetry] = useState(0);
@@ -76,7 +86,8 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
 
   const picks = cards.flatMap((c) => c.lines.map((l) => ({ lineId: l.id, quantity: quantities[l.id] ?? 0, status: c.status, restock: restock[c.status] && !restockLock(c.status, cancelled) })));
   const picked = picks.filter((p) => p.quantity > 0);
-  const shippingMinor = refundShipping && shippingInput.trim() ? inputToMinor(shippingInput, currency) : 0;
+  const shippingError = refundShipping ? moneyProblem(shippingInput ?? "", currency) : null;
+  const shippingMinor = refundShipping ? minorUnits((shippingInput ?? "").trim(), currency) ?? 0 : 0;
   const key = JSON.stringify([picked.map((p) => [p.lineId, p.quantity]), refundShipping ? shippingMinor : null]);
   const [quote, setQuote] = useState<RefundQuoteState>(() => ({ status: "loading", key, nonce: 0 }));
 
@@ -88,6 +99,10 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
     quoteNonceRef.current = nonce;
     setQuote({ status: "loading", key, nonce });
     setConfirming(false);
+    if (shippingError) {
+      setQuote({ status: "error", key, nonce, message: shippingError });
+      return;
+    }
     const [items, shipping] = JSON.parse(key) as [[string, number][], number | null];
     callAdminApi<Suggested>(`/orders/${orderId}/refunds/suggest`, {
       method: "POST",
@@ -100,7 +115,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
           activeNonce: quoteNonceRef.current,
           responseNonce: nonce,
           key,
-          ok: Boolean(res.ok && res.data),
+          ok: Boolean(res.ok && res.data?.suggestedRefund?.shipping && Array.isArray(res.data.suggestedRefund.suggestedTransactions)),
           error: res.error,
         },
       );
@@ -112,41 +127,48 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
       const s = res.data!.suggestedRefund;
       setFeedback(null);
       setSuggested(s);
-      if (shipping === null && !shippingInput) setShippingInput(minorToInput(s.shipping.maximumRefundableMinor, currency));
-      setTenders(s.suggestedTransactions.length
-        ? s.suggestedTransactions.map((t) => ({ gateway: t.gateway, input: minorToInput(t.amountMinor, currency), maxMinor: Number(t.maximumRefundableMinor) }))
-        : [{ gateway: "", input: minorToInput(0, currency), maxMinor: refundableMinor }]);
+      if (shipping === null) setShippingInput(current => current ?? minorToInput(s.shipping.maximumRefundableMinor, currency));
+      const next = s.suggestedTransactions.length
+        ? s.suggestedTransactions.map((t, i) => ({
+            id: JSON.stringify([t.gateway, t.parentTransactionId ?? i]),
+            gateway: t.gateway,
+            input: minorToInput(t.amountMinor, currency),
+            maxMinor: Number(t.maximumRefundableMinor),
+          }))
+        : [{ id: "manual", gateway: "", input: minorToInput(0, currency), maxMinor: refundableMinor }];
+      setTenders(next);
+      // Only a single destination can inherit an unsplit draft.
+      const single = next.length === 1 ? next[0] : undefined;
+      if (single && single.gateway) setDrafts(current => {
+        if (current.manual === undefined || current[single.id] !== undefined) return current;
+        const { manual, ...rest } = current;
+        return { ...rest, [single.id]: manual };
+      });
+    }).catch(() => {
+      if (!live || nonce !== quoteNonceRef.current) return;
+      setQuote({ status: "error", key, nonce, message: "Could not load the refund quote." });
     });
     return () => { live = false; };
-    // shippingInput is only read to fill the field once; it must not ask again on every keystroke. refundableMinor is read for the fallback tender only:
+    // refundableMinor is read for the fallback tender only:
     // the re-read after an unknown outcome must not reset the amounts, so the same refund can be sent again under its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, orderId, currency, quoteRetry]);
-
-  useEffect(() => {
-    if (!confirming) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setConfirming(false);
-        confirmTriggerRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [confirming]);
+  }, [key, orderId, currency, quoteRetry, shippingError]);
 
   const quoteFresh = isQuoteFresh(quote, key);
   const recalculating = quote.status === "loading" || quote.key !== key;
   const quoteFailed = quote.status === "error" && quote.key === key;
-  const amounts = tenders.map((t) => ({ gateway: t.gateway, amountMinor: t.input.trim() ? inputToMinor(t.input, currency) : 0 }));
+  const inputs = tenders.map(t => refundAmountInput(t.input, drafts[t.id], quoteFresh));
+  const tenderError = quoteFresh ? inputs.map(input => moneyProblem(input, currency)).find(Boolean) : null;
+  const amounts = !quoteFresh || tenderError ? [] : tenders.map((t, i) => ({ gateway: t.gateway, amountMinor: minorUnits(inputs[i]!.trim(), currency)! }));
   const totalMinor = amounts.reduce((s, t) => s + (Number.isSafeInteger(t.amountMinor) ? t.amountMinor : 0), 0);
   const over = tenders.some((t, i) => (amounts[i]?.amountMinor ?? 0) > t.maxMinor);
+  const excess = excessRefundNotice(totalMinor, quoteFresh && suggested ? Number(suggested.amountMinor) : null, money, picked.length > 0 || refundShipping);
   const short = quoteFresh && suggested !== null && Number(suggested.amountMinor) > 0 && totalMinor < Number(suggested.amountMinor);
   const itemCount = picked.reduce((s, p) => s + p.quantity, 0);
-  const canRefund = canConfirmRefund({ busy, totalMinor, over, unsettled, quote, currentKey: key });
+  const canRefund = !shippingError && !tenderError && canConfirmRefund({ busy, totalMinor, over, unsettled, quote, currentKey: key });
 
   async function submit() {
-    if (!isQuoteFresh(quote, key)) {
+    if (!canRefund) {
       setConfirming(false);
       return;
     }
@@ -183,19 +205,21 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   }
 
   return (
-    <div>
-      <FramePage title="Refund" back={{ label: `Order #${orderNumber}`, href: `/orders/${orderId}` }} />
+    <div className="accent-fg [&_input]:bg-[var(--ds-card)]">
+      <FramePage title={`Refund order ${orderNumber}`} back={{ label: "Orders", href: "/orders" }} />
+      <TitleSlot><a className={button} href={`/orders/${orderId}`}>Cancel</a></TitleSlot>
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+      {Number(editBalance) > 0 && <p role="status" className="banner banner-warn">Refund due from edit · {money(editBalance)}. Check pending refunds and review the amount for each payment before confirming.</p>}
       {itemsFenced && <p role="status" data-testid="items-fenced" className="mt-2 rounded-[var(--radius-md)] border border-line bg-surface p-3 text-sm text-fg">{itemsFenced}</p>}
-      <div className="mt-4 grid gap-6 lg:grid-cols-3">
-        <div className="space-y-6 lg:col-span-2">
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(20rem,33%)]">
+        <div className="space-y-4 min-w-0">
           {cards.map((card) => (
-            <Card key={card.status} title={CARD_TITLE[card.status]}>
+            <Card flush key={card.status} title={CARD_TITLE[card.status]}>
               <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-                <table className="w-full border-collapse text-left text-sm">
+                <table className="w-full border-collapse [&_tr>:first-child]:pl-4 [&_tr>:last-child]:pr-4 text-left text-sm">
                   <thead>
-                    <tr className="border-b border-line text-xs text-muted">
-                      <th className="min-w-40 pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Price</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 text-right">Total</th>
+                    <tr className="text-xs text-dim [&_th]:font-normal">
+                      <th className="min-w-40 py-2 pr-4">Product</th><th className="py-2 pr-4 text-right">Price</th><th className="py-2 pr-4 text-right">Quantity</th><th className="py-2 text-right">Total</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
@@ -204,9 +228,15 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                       return (
                         <tr key={l.id}>
                           <td className="py-2.5 pr-4">
-                            <p className="font-medium text-fg">{l.productTitle}</p>
-                            {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
-                            {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
+                            <div className="flex items-center gap-2">
+                              {l.imageUrl && <ProductThumb url={mediaPreviewUrl(l.imageUrl)} alt={l.productTitle} size={36} />}
+                              <div>
+                                <p className="font-medium text-fg">{l.productTitle}</p>
+                                {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-[13px] text-muted">{l.variantTitle}</p>}
+                                {l.sku && <p className="font-mono text-[13px] text-muted">{l.sku}</p>}
+                                <p className="text-[13px] text-muted">{l.quantity} ordered</p>
+                              </div>
+                            </div>
                           </td>
                           <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
                           <td className="py-2.5 pr-4 text-right whitespace-nowrap">
@@ -214,7 +244,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                               type="number" min={0} max={l.max} value={q} aria-label={`Quantity of ${l.productTitle} to refund`} className={`${field} w-16 text-right`}
                               onChange={(e) => { const n = Math.trunc(Number(e.target.value)); setQuantities({ ...quantities, [l.id]: Number.isFinite(n) ? Math.min(l.max, Math.max(0, n)) : 0 }); }}
                             />
-                            <span className="ml-1 text-xs text-muted">/ {l.max}</span>
+                            <span className="ml-1 text-[13px] text-muted">/ {l.max}</span>
                           </td>
                           <td className="whitespace-nowrap py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
                         </tr>
@@ -223,21 +253,24 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                   </tbody>
                 </table>
               </div>
-              <label className="mt-3 flex items-center gap-2 text-sm text-fg">
-                <input
-                  type="checkbox" checked={restock[card.status] && !restockLock(card.status, cancelled)} disabled={restockLock(card.status, cancelled) !== null}
+              <label className="mx-4 my-3 flex items-center gap-2 text-sm text-fg">
+                <SharedCheckbox
+                  checked={restock[card.status] && !restockLock(card.status, cancelled)} disabled={restockLock(card.status, cancelled) !== null}
                   aria-describedby={restockLock(card.status, cancelled) ? `restock-locked-${card.status}` : undefined}
-                  onChange={(e) => setRestock({ ...restock, [card.status]: e.target.checked })}
+                  onCheckedChange={selectedValue => setRestock({ ...restock, [card.status]: selectedValue === true })}
                 />
                 Restock items
               </label>
-              {restockLock(card.status, cancelled) && <p id={`restock-locked-${card.status}`} className="mt-1 text-xs text-muted">{restockLock(card.status, cancelled)}</p>}
+              {restockLock(card.status, cancelled) && <p id={`restock-locked-${card.status}`} className="mx-4 mb-3 text-[13px] text-muted">{restockLock(card.status, cancelled)}</p>}
+              {card.status === "unfulfilled" && restock.unfulfilled && !cancelled && (
+                <p className="mx-4 mb-3 text-[13px] text-muted">Stock is released at the locations that reserved these items.</p>
+              )}
               {card.status === "fulfilled" && restock.fulfilled && locations.length > 0 && (
-                <label className="mt-2 block text-xs text-muted">Restock location
-                  <NativeSelect className={`${field} mt-1 block`} value={restockLocationId} onChange={(e) => setRestockLocationId(e.target.value)}>
-                    <option value="">Default location</option>
-                    {locations.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-                  </NativeSelect>
+                <label className="mx-4 mb-3 block text-[13px] text-muted">Restock location
+                  <SelectField aria-label="Restock location" value={restockLocationId || "default"}
+                    onValueChange={value => setRestockLocationId(value === "default" ? "" : value)}
+                    options={[{ value: "default", label: "Default location" }, ...locations.map(({ id, name }) => ({ value: id, label: name }))]} />
+
                 </label>
               )}
             </Card>
@@ -245,101 +278,121 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
 
           <Card title="Refund shipping">
             <label className="flex items-center gap-2 text-sm text-fg">
-              <input type="checkbox" checked={refundShipping} onChange={(e) => setRefundShipping(e.target.checked)} />
-              Shipping · {money(suggested?.shipping.maximumRefundableMinor ?? "0")} left to refund
+              <SharedCheckbox checked={refundShipping} onCheckedChange={selectedValue => setRefundShipping(selectedValue === true)} />
+              Shipping · {!quoteFresh ? "Not known" : `${money(suggested!.shipping.maximumRefundableMinor)} left to refund`}
             </label>
             {refundShipping && (
-              <label className="mt-2 block text-xs text-muted">Amount
-                <input inputMode="decimal" className={`${field} mt-1 block w-32`} value={shippingInput} onChange={(e) => setShippingInput(e.target.value)} />
+              <label className="mt-2 block text-[13px] text-muted">Amount
+                <MoneyInput currency={currency} className={`${field} mt-1 block w-32`} value={shippingInput ?? ""} placeholder="Not known yet" onChange={(e) => setShippingInput(e.target.value)} />
               </label>
             )}
           </Card>
 
           <Card title="Reason for refund">
             <input aria-label="Reason for refund" className={`${field} w-full`} value={reason} onChange={(e) => setReason(e.target.value)} />
-            <p className="mt-1 text-xs text-muted">Only you and other staff can see this reason.</p>
+            <p className="mt-1 text-[13px] text-muted">Only you and other staff can see this reason.</p>
           </Card>
         </div>
 
-        <div className="space-y-6">
+        <div className="space-y-4">
           <Card title="Summary">
             <div className="space-y-3 text-sm">
               {itemCount === 0 && shippingMinor === 0 ? <p className="text-muted">No items selected.</p> : (
-                <dl className="space-y-1.5">
-                  <div className="flex justify-between"><dt className="text-muted">Items subtotal ({itemCount} {itemCount === 1 ? "item" : "items"})</dt><dd className="tabular-nums">{money(suggested?.subtotalMinor ?? "0")}</dd></div>
-                  <div className="flex justify-between"><dt className="text-muted">Tax</dt><dd className="tabular-nums">{money(suggested?.totalTaxMinor ?? "0")}</dd></div>
-                  <div className="flex justify-between"><dt className="text-muted">Shipping</dt><dd className="tabular-nums">{money(suggested?.shipping.amountMinor ?? "0")}</dd></div>
-                  <div className="flex justify-between border-t border-line pt-2 font-medium text-fg"><dt>Refund total</dt><dd className="tabular-nums">{money(suggested?.amountMinor ?? "0")}</dd></div>
+                <dl className="space-y-2 text-[13px]">
+                  <div className="flex justify-between"><dt className="text-muted">Items, {itemCount}</dt><dd className="tabular-nums">{!quoteFresh ? "—" : money(suggested?.subtotalMinor ?? "0")}</dd></div>
+                  <div className="flex justify-between"><dt className="text-muted">Tax</dt><dd className="tabular-nums">{!quoteFresh ? "—" : money(suggested?.totalTaxMinor ?? "0")}</dd></div>
+                  <div className="flex justify-between"><dt className="text-muted">Shipping</dt><dd className="tabular-nums">{!quoteFresh ? "—" : money(suggested?.shipping.amountMinor ?? "0")}</dd></div>
+                  <div className="flex justify-between border-t border-line pt-2 text-sm font-medium text-fg [&_dd]:font-normal"><dt>Refund total</dt><dd className="tabular-nums">{!quoteFresh ? "—" : money(suggested?.amountMinor ?? "0")}</dd></div>
                 </dl>
               )}
-              <label className="block text-xs text-muted">Refund method
-                <NativeSelect className={`${field} mt-1 block w-full`} value="original" disabled aria-describedby="refund-method-note">
-                  <option value="original">Original payment</option>
-                </NativeSelect>
+            </div>
+          </Card>
+          <Card title="Refund to">
+            <div className="space-y-3 text-sm">
+              <label className="block text-[13px] font-medium text-fg">Refund method
+                <SelectField aria-label="Refund method" value="original" disabled className="disabled:opacity-100" aria-describedby="refund-method-note"
+                  options={[{ value: "original", label: "Original payment" }]} />
+
               </label>
-              <p id="refund-method-note" className="text-xs text-muted">Store credit is not offered: refunds go back to the payments the order was paid with.</p>
               <div className="space-y-2">
-                <p className="text-xs font-medium text-fg">Refund amount</p>
+                <p className="sr-only">Refund amount ({currency})</p>
                 {tenders.map((t, i) => (
-                  <label key={`${t.gateway}-${i}`} className="block text-xs text-muted">{t.gateway ? gatewayLabel(t.gateway) : "Refund amount"}
-                    <input
-                      inputMode="decimal" className={`${field} mt-1 block w-full`} value={t.input}
-                      onChange={(e) => setTenders(tenders.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))}
+                  <label key={t.id} className="block text-[13px] font-medium text-fg">{t.gateway ? gatewayLabel(t.gateway) : "Refund amount"}
+                    <MoneyInput currency={currency}
+                      className={`${field} mt-1.5 block w-full font-normal`} value={inputs[i] ?? ""}
+                      placeholder={quoteFresh ? undefined : "Not known yet"}
+                      onChange={e => setDrafts({ ...drafts, [t.id]: e.target.value })}
                     />
-                    <span className="mt-0.5 block">{money(t.maxMinor)} available for refund</span>
+                    <span className="mt-0.5 block font-normal text-muted">{quoteFresh ? `${money(t.maxMinor)} available for refund` : "Available for refund · Not known"}</span>
                   </label>
                 ))}
               </div>
               {recalculating && (
-                <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-xs text-muted">
+                <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-[13px] text-muted">
                   Recalculating refund quote for the current selection…
                 </p>
               )}
-              {quoteFailed && (
-                <div role="alert" data-testid="refund-quote-error" className="space-y-1.5 rounded-[var(--radius-md)] border border-danger/40 bg-danger/5 px-2.5 py-2 text-xs text-danger">
-                  <p>Refund quote could not be calculated. Confirmation is blocked until the quote updates.</p>
-                  <button type="button" className={button} onClick={() => setQuoteRetry((n) => n + 1)}>
-                    Retry quote
-                  </button>
-                </div>
-              )}
+              <p id="refund-method-note" className="text-[13px] text-muted">Store credit is not offered. Money goes back to the original payment methods.</p>
+              {shippingError && <p role="alert" className="text-danger">Shipping. {shippingError}</p>}
+              {tenderError && <p role="alert" className="text-danger">Refund amount. {tenderError}</p>}
+              {excess && <p role="status" className="text-xs text-warning">{excess}</p>}
               {short && <p role="status" className="text-xs text-warning">You are refunding less than the full value of the selected items.</p>}
               {over && <p role="alert" className="text-xs text-danger">An amount is more than is available for refund.</p>}
-              <label className="flex items-center gap-2 text-xs text-fg"><input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} /> Send a notification to {email}</label>
+              <label className="flex items-center gap-2 text-[13px] text-fg wrap-anywhere"><SharedCheckbox checked={notify} onCheckedChange={selectedValue => setNotify(selectedValue === true)} /> Send a notification to {email}</label>
+              {!quoteFailed && !recalculating && totalMinor === 0 && <p id="refund-missing" className="text-[13px] text-muted">
+                {itemsFenced ? "Enter a refund amount greater than zero." : "Choose a quantity or enter a refund amount greater than zero."}
+              </p>}
               <button
+                aria-describedby={!quoteFailed && !recalculating && totalMinor === 0 ? "refund-missing" : undefined}
                 ref={confirmTriggerRef}
                 type="button"
-                className={`${primary} w-full`}
+                className={quoteFailed ? `${button} flex opacity-50` : `${confirming || delivery ? button : primary} w-full`}
                 disabled={!canRefund}
                 data-archway-action="cm.payment.refund"
                 onClick={() => setConfirming(true)}
               >
-                {recalculating ? "Recalculating…" : `Refund ${money(totalMinor)}`}
+                {recalculating ? "Recalculating…" : quoteFailed ? "Refund" : `Refund ${money(totalMinor)}`}
               </button>
+              {!shippingError && quoteFailed && (
+                <div role="alert" data-testid="refund-quote-error" className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-subtle p-3 text-xs">
+                  <TriangleAlert size={14} aria-hidden />
+                  <strong className="mr-auto text-sm font-medium">Quote could not load</strong>
+                  <button type="button" className={button} onClick={() => setQuoteRetry((n) => n + 1)}>
+                    Try again
+                  </button>
+                </div>
+              )}
             </div>
           </Card>
         </div>
       </div>
 
-      {confirming && quoteFresh && (
-        <div role="dialog" aria-modal="true" aria-labelledby="confirm-refund-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="w-full max-w-sm rounded-[var(--radius-lg)] bg-surface p-5 shadow-lg">
-            <h2 id="confirm-refund-title" className="text-base font-semibold text-fg">Confirm refund</h2>
-            <p className="mt-2 text-sm text-muted">Refund {money(totalMinor)} to {tenders.filter((_, i) => (amounts[i]?.amountMinor ?? 0) > 0).map((t) => (t.gateway ? gatewayLabel(t.gateway) : "the original payment")).join(" and ")} for order #{orderNumber}.</p>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                className={button}
-                onClick={() => { setConfirming(false); confirmTriggerRef.current?.focus(); }}
-                disabled={busy}
-              >
-                Cancel
-              </button>
-              <button type="button" className={primary} onClick={submit} disabled={busy || !quoteFresh}>{busy ? "Refunding…" : `Refund ${money(totalMinor)}`}</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <Dialog open={confirming && quoteFresh} onOpenChange={setConfirming}>
+        <DialogContent onCloseAutoFocus={event => {
+          event.preventDefault();
+          confirmTriggerRef.current?.focus();
+        }}>
+          <DialogTitle>Confirm refund</DialogTitle>
+          <DialogDescription className="wrap-anywhere">
+            {excess && <span className="block text-warning">{excess}</span>}
+            Review the payment and email choice before sending the refund.
+          </DialogDescription>
+          <dl className="mt-3 text-sm px-4 [&_dt]:text-[13px] [&_dt]:text-muted">
+            <div className="flex justify-between gap-3 py-2"><dt>Order</dt><dd className="wrap-anywhere">{orderNumber}{customerName && ` · ${customerName}`}</dd></div>
+            {amounts.map(({ gateway, amountMinor }, i) => amountMinor > 0 && (
+              <div className="flex justify-between gap-3 py-2" key={i}>
+                <dt>{gateway ? gatewayLabel(gateway) : "Original payment"}</dt><dd>{money(amountMinor)}</dd>
+              </div>
+            ))}
+            <div className="flex justify-between gap-3 py-2"><dt>Notify</dt><dd className="wrap-anywhere">{notify && email ? email : "No customer email selected"}</dd></div>
+            {amounts.filter(t => t.amountMinor > 0).length > 1 && <div className="flex justify-between gap-3 py-2 font-medium"><dt>Refund total</dt><dd>{money(totalMinor)}</dd></div>}
+          </dl>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setConfirming(false)} disabled={busy}>Cancel</Button>
+            <Button variant="danger" onClick={submit} disabled={!canRefund}>{busy ? "Refunding…" : `Refund ${money(totalMinor)}`}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {delivery && <ReplacementCardDialog card={delivery.card} onDone={dismiss} />}
     </div>

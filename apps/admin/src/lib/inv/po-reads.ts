@@ -1,4 +1,3 @@
-// Server reads for the purchase order screens. A refused or missing read gives an empty list or null.
 import type { SessionData } from "../session.ts";
 import { invFetch } from "./engine.ts";
 import type { PurchaseOrder, PurchaseOrderStatus } from "./po-types.ts";
@@ -14,7 +13,7 @@ export async function getPurchaseOrders(
   if (query.q) params.set("q", query.q);
   if (query.after) params.set("after", query.after);
   const res = await invFetch<{ purchaseOrders: PurchaseOrder[]; pageInfo?: { nextCursor: string | null } }>(session, `/purchase-orders?${params.toString()}`);
-  if (!res.ok) return { purchaseOrders: [], nextCursor: null };
+  if (!res.ok) throw new Error("Could not load purchase orders.");
   return { purchaseOrders: res.data.purchaseOrders ?? [], nextCursor: res.data.pageInfo?.nextCursor ?? null };
 }
 

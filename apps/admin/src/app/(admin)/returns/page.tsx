@@ -6,7 +6,7 @@ import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import type { ReturnSummary } from "../../../lib/engine-types.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, flat } from "../../../lib/list-page.tsx";
-import { formatNetBalance, returnStatusWord } from "../../../lib/returns.ts";
+import { matchesReturn, formatNetBalance, returnStatusWord } from "../../../lib/returns.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { canWrite } from "../../../lib/staff-roles.ts";
 import { getShopTimezone } from "../../../lib/shop-timezone.ts";
@@ -26,23 +26,28 @@ export default async function ReturnsPage({ searchParams }: { searchParams: Prom
     savedViewsFor(session, "returns"),
     getShopTimezone(session),
   ]);
-  const rows: IndexRow[] = loaded.items.map((r) => ({
+  // The returns endpoint only filters by status. Search only complete lists,
+  // so an empty result never hides a match on another page.
+  const searchable = !params.cursor && !loaded.nextCursor;
+  const query = searchable ? params.q?.trim() : undefined;
+  const items = query ? loaded.items.filter(item => matchesReturn(item, query)) : loaded.items;
+  const rows: IndexRow[] = items.map((r) => ({
     id: r.id,
     label: r.name ?? "return",
     cells: {
-      return: <RowLink href={`/returns/${r.id}`}>{r.name ?? "Return"}</RowLink>,
-      order: r.order ? <RowLink href={`/orders/${r.order.number}`} strong={false}>#{r.order.number}</RowLink> : "",
-      type: <PlainBadge label={r.isExchange ? "Exchange" : "Return"} tone={r.isExchange ? "info" : "neutral"} />,
+      return: <RowLink strong={false} href={`/returns/${r.id}`}>{r.name ?? "Return"}</RowLink>,
+      order: r.order ? <RowLink href={`/orders/${r.order.number}`} strong={false}><span className="font-normal">{r.order.number}</span></RowLink> : "—",
+      type: r.isExchange ? "Exchange" : "Return",
       status: <PlainBadge label={returnStatusWord(r.status)} tone={r.status === "DECLINED" ? "critical" : r.status === "REQUESTED" ? "warning" : "neutral"} />,
-      requested: relativeDate(r.requestedAt, new Date(), timeZone),
-      items: r.totalQuantity ?? "",
+      requested: <span className="whitespace-nowrap text-[13px] text-muted">{relativeDate(r.requestedAt, new Date(), timeZone)}</span>,
+      items: r.totalQuantity ?? "—",
       balance: formatNetBalance(r),
     },
   }));
   const { prevHref, nextHref } = pageHrefs("/returns", params, loaded.nextCursor);
 
   return (
-    <Page title="Returns" secondary={[{ label: "Return rules", action: "cm.return_policy.set", href: "/settings/return-policy" }]}>
+    <Page title="Orders" secondary={[{ label: "Return rules", variant: "outline", action: "cm.return_policy.set", href: "/settings/return-policy" }]}>
       <IndexTable
         resource="returns"
         staffId={session.principal.id}
@@ -52,15 +57,22 @@ export default async function ReturnsPage({ searchParams }: { searchParams: Prom
           { key: "type", label: "Type" },
           { key: "status", label: "Status" },
           { key: "requested", label: "Requested" },
-          { key: "items", label: "Items" },
+          { key: "items", label: "Items", align: "right" },
           { key: "balance", label: "Balance", align: "right" },
         ]}
+        searchable={searchable}
         rows={rows}
         filters={[{ key: "status", label: "Status", type: "select", options: STATUSES.map((s) => ({ value: s, label: s[0]!.toUpperCase() + s.slice(1) })) }]}
         params={params}
+        tabs={[
+          { key: "requested", label: "Requested", query: "status=requested" },
+          { key: "open", label: "Open", query: "status=open" },
+          { key: "closed", label: "Closed", query: "status=closed" },
+          { key: "declined", label: "Declined", query: "status=declined" },
+        ]}
         views={views}
         bulkActions={canWrite(session.principal.role, session.principal.scopes, "write_orders") ? [
-          { label: "Approve returns", action: "cm.return.approve", method: "POST", path: "/returns/{id}/approve" },
+          { label: "Approve returns", action: "cm.return.approve", confirm: "Approving opens the return. If a request includes replacement items, their stock is reserved. Approval can notify customers. Receive items and settle balances separately.", method: "POST", path: "/returns/{id}/approve" },
           { label: "Decline returns", action: "cm.return.decline", method: "POST", path: "/returns/{id}/decline", body: { declineReason: "OTHER" }, tone: "danger", confirm: "Decline {n} return(s)?" },
         ] : []}
         prevHref={prevHref}

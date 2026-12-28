@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { ENGINE, loadFixture, signIn } from "./helpers.ts";
+import { customerTool, engine, ENGINE, loadFixture, signIn } from "./helpers.ts";
 
 // Browser in America/Chicago while the seeded shop is UTC: every clock time on the page must still match the shop's time zone.
 test.use({ timezoneId: "America/Chicago" });
@@ -46,12 +46,14 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
   const nestedGrids = await page.locator('[data-testid="detail-layout"] .lg\\:grid-cols-3').count();
   expect(nestedGrids).toBe(0);
 
+  await customerTool(page, "Marketing and tax");
   // 2. Email marketing appears once (only in Marketing and tax, never Mark subscribed / Mark unsubscribed).
   await expect(page.getByRole("button", { name: "Mark subscribed" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Mark unsubscribed" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Email marketing" })).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Update email consent", exact: true })).toHaveCount(1);
 
+  await page.getByRole("button", { name: "Done", exact: true }).click();
   // 3. Default address is not repeated in the Customer card.
   await expect(page.getByText("No address on file")).toHaveCount(0);
   await expect(page.getByText("Default address")).toHaveCount(0);
@@ -62,13 +64,20 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
   await expect(orderTimelineRow).toContainText("Placed order #1001 for $45.00");
   await expect(orderTimelineRow).not.toContainText("45.0 USD");
 
-  // 6. Last order placed and Timeline show the exact same shop-timezone clock time.
-  const lastOrderSection = page.locator("section", { has: page.getByRole("heading", { name: "Last order placed" }) });
-  const lastOrderText = await lastOrderSection.innerText();
-  const lastOrderMatch = /(\d{1,2}:\d{2}\s*[ap]m)/i.exec(lastOrderText);
-  expect(lastOrderMatch, `expected clock time in Last order placed: ${lastOrderText}`).not.toBeNull();
-  const timelineOrderTime = (await orderTimelineRow.locator("time").innerText()).trim();
-  expect(timelineOrderTime.toLowerCase()).toBe(lastOrderMatch![1]!.replace(/\s+/g, " ").toLowerCase());
+  // The seeded shop uses UTC even when the browser is in Chicago.
+  const clock = orderTimelineRow.locator("time");
+  const order = await engine(request, fx.keys.owner, fx.orgId, "get", `/orders/${fx.plainOrder.number}`);
+  expect(order.status).toBe(200);
+  const placed = new Date(order.json.order.placedAt);
+  expect(Date.parse((await clock.getAttribute("datetime"))!)).toBe(placed.getTime());
+  for (const event of await page.locator("ol li time[datetime]").all()) {
+    const at = new Date((await event.getAttribute("datetime"))!);
+    const expected = `${at.getUTCHours()}:${String(at.getUTCMinutes()).padStart(2, "0")}`;
+    await expect(event).toHaveAttribute("title", expected);
+    if (at.toISOString().slice(0, 10) === new Date().toISOString().slice(0, 10)) {
+      await expect(event).toHaveText(`Today, ${expected}`);
+    }
+  }
 
   // 7. Adjacent identical "Customer details updated" events collapse into a single row with a count.
   const updateRows = page.locator("ol li", { hasText: "Customer details updated" });
@@ -76,17 +85,20 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
   await expect(updateRows.first()).toContainText("Customer details updated (2 times)");
 
   // 8. Privacy requests card shows its state and existing actions.
-  const privacyCard = page.locator("section", { has: page.getByRole("heading", { name: "Privacy requests" }) });
+
+  await customerTool(page, "Privacy requests");
+  const privacyCard = page.locator('[data-slot="card"]', { has: page.getByRole("heading", { name: "Privacy requests" }) });
   await expect(privacyCard).toBeVisible();
   await expect(privacyCard.getByText("No privacy requests")).toBeVisible();
   await expect(privacyCard.getByRole("button", { name: "Record data request" })).toBeVisible();
-  await expect(privacyCard.getByRole("button", { name: "Redact customer" })).toBeVisible();
+  await expect(privacyCard.getByRole("button", { name: "Erase personal details" })).toBeVisible();
 
   // No UUIDs or cm.* codes leak into visible text.
   const bodyText = await page.locator("body").innerText();
   expect(bodyText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
   expect(bodyText).not.toMatch(/\bcm\.[a-z_]+\.[a-z_]+/);
 
+  await customerTool(page, "Marketing and tax");
   // 4. Exemption search box and every card input fit inside their cards at both 1440 px and 1024 px wide.
   const shotsDir = process.env.E2E_SHOTS_DIR;
   if (shotsDir) mkdirSync(shotsDir, { recursive: true });
@@ -95,14 +107,14 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
     await page.waitForTimeout(200);
     const layout = await page.evaluate(() => {
       const exemptionInput = document.querySelector<HTMLInputElement>('input[placeholder*="Search exemptions"]');
-      const exemptionCard = exemptionInput?.closest("section");
+      const exemptionCard = exemptionInput?.closest('section, [data-slot="card"]');
       const exemptionOverflow =
         exemptionInput && exemptionCard
           ? Math.round(exemptionInput.getBoundingClientRect().right - exemptionCard.getBoundingClientRect().right)
           : null;
       const overflowingInputs: string[] = [];
-      for (const el of document.querySelectorAll("section input, section textarea, section button")) {
-        const card = el.closest("section");
+      for (const el of document.querySelectorAll(':is(section, [data-slot="card"]) :is(input, textarea, button)')) {
+        const card = el.closest('section, [data-slot="card"]');
         if (!card) continue;
         const r = el.getBoundingClientRect();
         const cr = card.getBoundingClientRect();
@@ -164,6 +176,8 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
   await expect(page.getByRole("status").filter({ hasText: "The customer is now subscribed to marketing emails." })).toBeVisible();
   await expect(emailSection.getByText("Subscribed", { exact: true })).toBeVisible();
 
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await customerTool(page, "Privacy requests");
   await privacyCard.getByLabel("Audit reason").fill("Ticket #42");
   await privacyCard.getByRole("button", { name: "Record data request" }).click();
   await expect(privacyCard.getByText("Privacy data export recorded.")).toBeVisible();
@@ -182,11 +196,13 @@ test("CUSTUI2: staff sees read-only Privacy requests card without owner mutation
   const devBadge = page.getByRole("button", { name: "Collapse issues badge" });
   if (await devBadge.isVisible().catch(() => false)) await devBadge.click().catch(() => {});
 
-  const privacyCard = page.locator("section", { has: page.getByRole("heading", { name: "Privacy requests" }) });
+
+  await customerTool(page, "Privacy requests");
+  const privacyCard = page.locator('[data-slot="card"]', { has: page.getByRole("heading", { name: "Privacy requests" }) });
   await expect(privacyCard).toBeVisible();
   await expect(privacyCard.getByText("Only an owner can record a data request or redact personal data.")).toBeVisible();
   await expect(privacyCard.getByRole("button", { name: "Record data request" })).toHaveCount(0);
-  await expect(privacyCard.getByRole("button", { name: "Redact customer" })).toHaveCount(0);
+  await expect(privacyCard.getByRole("button", { name: "Erase personal details" })).toHaveCount(0);
   await expect(privacyCard.getByLabel("Audit reason")).toHaveCount(0);
 
   const shotsDir = process.env.E2E_SHOTS_DIR;
@@ -222,6 +238,7 @@ test("CUSTUI3: consent dialog starts unselected, sends no POST when Save is pres
   const devBadge = page.getByRole("button", { name: "Collapse issues badge" });
   if (await devBadge.isVisible().catch(() => false)) await devBadge.click().catch(() => {});
 
+  await customerTool(page, "Marketing and tax");
   const emailSection = page.getByRole("region", { name: "Email marketing" });
   await expect(emailSection.getByText("Not subscribed", { exact: true })).toBeVisible();
 

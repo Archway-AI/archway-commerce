@@ -143,8 +143,8 @@ export function requestActions(fo: Pick<FulfillmentOrderView, "id" | "requestSta
   const rs = fo.requestStatus ?? "unsubmitted";
   const open = fo.status === "open";
   const working = open || fo.status === "in_progress";
-  if (rs === "submitted") return ["accept", "reject"];
-  if (rs === "cancellation_requested") return ["accept_cancel", "reject_cancel"];
+  if (rs === "submitted") return open ? ["accept", "reject"] : [];
+  if (rs === "cancellation_requested") return working ? ["accept_cancel", "reject_cancel"] : [];
   // The engine cancels or closes open and in-progress fulfilment orders (services.ts requireWorking / closeFulfillmentOrder).
   if (rs === "accepted") return working ? ["request_cancel", "close"] : [];
   if (rs === "cancellation_rejected") return working ? ["close"] : [];

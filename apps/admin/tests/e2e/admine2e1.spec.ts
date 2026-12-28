@@ -32,7 +32,9 @@ test("index table: each column in Choose columns is a checkbox named by its colu
   await signIn(page, loadFixture().keys.owner);
   await page.goto("/discounts", { waitUntil: "networkidle" });
   const table = page.getByTestId("index-discounts");
-  await expect(table.getByRole("columnheader", { name: "Method" })).toBeVisible();
+  await expect(table.getByRole("columnheader", { name: "How it applies" })).toBeVisible();
+  await table.getByRole("button", { name: "Add filter" }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Selection, columns and sorting" }).click();
   await table.getByRole("button", { name: "Choose columns" }).click();
   const menu = page.getByRole("menu");
   const items = menu.getByRole("menuitemcheckbox");
@@ -44,8 +46,8 @@ test("index table: each column in Choose columns is a checkbox named by its colu
     // Named by a label of its own, so assistive tech and getByLabel find it by the column's name.
     await expect(menu.getByLabel(label, { exact: true })).toHaveAttribute("role", "menuitemcheckbox");
   }
-  await menu.getByLabel("Method", { exact: true }).click();
-  await expect(menu.getByLabel("Method", { exact: true })).toHaveAttribute("aria-checked", "false");
+  await menu.getByLabel("How it applies", { exact: true }).click();
+  await expect(menu.getByLabel("How it applies", { exact: true })).toHaveAttribute("aria-checked", "false");
   await page.keyboard.press("Escape");
-  await expect(table.getByRole("columnheader", { name: "Method" })).toHaveCount(0);
+  await expect(table.getByRole("columnheader", { name: "How it applies" })).toHaveCount(0);
 });

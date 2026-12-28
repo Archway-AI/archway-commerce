@@ -1,6 +1,9 @@
 #tip-form .methods { min-width: 0; }
-#tip-form legend { font-weight: 600; padding: 0; }
-#tip-form .discount-row { flex-wrap: wrap; margin: .75rem 0; }
-#tip-form .button { flex: 1 0 auto; padding: .5rem .75rem; }
-#tip-form .field { font-size: .9rem; gap: .5rem; }
-#tip-form .field input { font-size: 1rem; }
+#tip-form legend { font-weight: 500; padding: 0; }
+#tip-form .discount-row { display: inline-flex; flex-wrap: wrap; gap: .4rem; margin: .6rem .4rem .6rem 0; }
+#tip-form .no-tip { order: 1; }
+.custom-tip { display: inline-block; }
+.custom-tip[open] { display: contents; }
+.custom-tip summary { display: inline-block; border: 1px solid var(--line); border-radius: var(--radius); width: fit-content; }
+.custom-tip summary::before { display: none; }
+.custom-tip .field { margin-block: .6rem; gap: .5rem; font-size: .9rem; }

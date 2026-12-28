@@ -23,3 +23,9 @@ export function splitAccessRecords(records: readonly KeyRecord[]): SplitAccessRe
   const staffCount = activePeople.filter((r) => r.role === "staff").length;
   return { people, agents, activePeople, activeAgents, ownerCount, staffCount };
 }
+
+// The engine can return the same prefix for every credential in a store.
+export function keyDescription(key: KeyRecord): string {
+  const created = key.createdAt.slice(0, 19).replace("T", " ");
+  return (key.keyPrefix ? key.keyPrefix + " · " : "") + "Created " + created + (created.includes(" ") ? " UTC" : "");
+}

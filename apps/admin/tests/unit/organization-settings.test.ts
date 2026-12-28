@@ -66,7 +66,7 @@ function stubEngine(billingBody: unknown) {
 
 it.each([
   ["Partner expenses", PartnerBilling, "Loyalty Plus"],
-  ["Plan details", Plan, "40 orders"],
+  ["Plan details", Plan, "40 in all"],
   ["Current billing cycle", Billing, "Stripe"],
 ] as const)("shows %s from the engine's billing read, with no placeholder or payment control", async (section, page, expected) => {
   stubEngine(billing);
@@ -83,6 +83,7 @@ it("shows Next payout with the settlement balance and a link to the payout list"
   const html = renderToStaticMarkup(await Payouts());
   expect(html).toContain("Next payout");
   expect(html).toContain("/finance/payouts");
+  expect(html).toContain("No payouts yet");
   expect(html).toContain("Stripe can pay out to your bank account.");
   expect(html).not.toMatch(/not available yet/i);
 });
@@ -105,4 +106,15 @@ it("says the payout status could not be loaded when only the payments read fails
   expect(html).toContain("Next payout");
   expect(html).toContain("Payout status could not be loaded.");
   expect(html).not.toContain("is not reported for this payment setup");
+});
+
+it("distinguishes recent processing fees from all shipping charges", async () => {
+  stubEngine(billing);
+  const html = renderToStaticMarkup(await Plan());
+  expect(html).toContain("Stripe processing fees");
+  expect(html).toContain("Last 30 days, from 1 Nov");
+  expect(html).toContain("Platform fee");
+  expect(html).toContain("Shipping labels, all time");
+  expect(html).not.toContain("This billing cycle");
+  expect(html).toMatch(/href="\/finance"[^>]*>See each fee in Finance/);
 });

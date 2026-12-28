@@ -14,7 +14,8 @@
 // of exactly two paths). Parameters Archway has no use for (`payment`, `ref`, `storefront`, the rest of the shipping address) are ignored: the shopper
 // types an address in Archway's checkout. The legacy Online Store AJAX cart API (/cart.js, /cart/add.js, /cart/update.js, /cart/change.js, /cart/clear.js) is
 // not served and stays a 404: the Storefront API cart replaces it.
-import { sql } from "drizzle-orm";
+import { shops } from "../db/schema.ts";
+import { eq, sql } from "drizzle-orm";
 import { connectEnabled } from "../payments/stripe-connect-config.ts";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
@@ -30,7 +31,8 @@ import { fecRoutes } from "./fec.ts";
 import { resolveDeploymentShop } from "../shop/resolve.ts";
 import { settingsFromEnv } from "../shop/settings.ts";
 import { checkoutLink, checkoutOrigin } from "../checkout/origin.ts";
-import { claimLink, linkCartInput, linkState, releaseLink, SLUG } from "../checkout/links.ts";
+import { unavailableLinkPage } from "../checkout/pages.ts";
+import { type Unavailable, claimLink, linkCartInput, linkState, releaseLink, SLUG } from "../checkout/links.ts";
 
 export type HydrogenDeps = {
   /** Where shoppers reach this server (the checkout address is built on it). */
@@ -132,7 +134,15 @@ export function hydrogenRoutes(db: Db, deps: HydrogenDeps, limiter = makeLimiter
     if (wait) return throttled(c, wait);
     return (await toCheckout(c, orgId, input, "hydrogen.cart_permalink_failed")) || toStorefront(c);
   };
-  const unavailable = (c: Context, reason: string) => { noStore(c); return c.json({ error: "checkout_link_unavailable", reason }, 410); };
+  // Browser navigations can use the shop link. API callers and HEAD retain the JSON contract.
+  const unavailable = async (c: Context, reason: Unavailable | "missing", orgId?: string) => {
+    noStore(c);
+    if (c.req.method === "GET" && c.req.header("accept")?.split(",")[0]?.trim() === "text/html") {
+      const shop = orgId ? (await db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId)))[0] : null;
+      return c.html(unavailableLinkPage(reason, deps.storefrontUrl || "/", shop?.name), reason === "missing" ? 404 : 410);
+    }
+    return reason === "missing" ? buyNotFound(c) : c.json({ error: "checkout_link_unavailable", reason }, 410);
+  };
 
   app.get("/cart/:spec", permalink);
   app.on(["POST", "PUT", "PATCH", "DELETE"], "/cart/:spec", (c) => (PERMALINK.test(c.req.param("spec")) ? methodNotAllowed(c) : c.json({ error: "not found" }, 404)));
@@ -141,24 +151,27 @@ export function hydrogenRoutes(db: Db, deps: HydrogenDeps, limiter = makeLimiter
   app.get("/buy/:spec", async (c) => {
     const spec = c.req.param("spec");
     if (PERMALINK.test(spec)) return permalink(c);
-    if (!SLUG.test(spec)) return buyNotFound(c);
+    if (!SLUG.test(spec)) {
+      const browser = c.req.method === "GET" && c.req.header("accept")?.split(",")[0]?.trim() === "text/html";
+      return unavailable(c, "missing", browser && deps.orgId ? await shopOf(c) ?? undefined : undefined);
+    }
     const orgId = await shopOf(c);
-    if (!orgId) return buyNotFound(c);
+    if (!orgId) return unavailable(c, "missing");
     let link: Awaited<ReturnType<typeof claimLink>>;
     try {
       if (c.req.method === "HEAD") {
         const state = await linkState(db, orgId, spec);
-        if (state.kind === "missing") return buyNotFound(c);
-        if (state.kind === "unavailable") return unavailable(c, state.reason);
+        if (state.kind === "missing") return unavailable(c, "missing", orgId);
+        if (state.kind === "unavailable") return unavailable(c, state.reason, orgId);
         noStore(c);
         return c.body(null, 200);
       }
       link = await claimLink(db, orgId, spec);
       if (!link) {
         const state = await linkState(db, orgId, spec);
-        if (state.kind === "missing") return buyNotFound(c);
+        if (state.kind === "missing") return unavailable(c, "missing", orgId);
         // A use given back between the claim and this read leaves the link active: the claim still lost to the shopper who held it.
-        return unavailable(c, state.kind === "unavailable" ? state.reason : "exhausted");
+        return unavailable(c, state.kind === "unavailable" ? state.reason : "exhausted", orgId);
       }
     } catch (error) {
       // A lock timeout or a lost connection: no cart was made, so the shopper may try again in a moment.

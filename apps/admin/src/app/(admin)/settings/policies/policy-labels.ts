@@ -5,7 +5,7 @@ import type { PolicyType } from "../../../../lib/settings-form.ts";
  * The engine's own labels (lib/settings-form.ts) keep the older names for other screens.
  */
 export const WRITTEN_POLICIES: readonly { type: PolicyType; title: string; help: string }[] = [
-  { type: "REFUND_POLICY", title: "Return and refund policy", help: "Tell customers how returns and refunds work." },
+  { type: "REFUND_POLICY", title: "Refund policy", help: "Tell customers how returns and refunds work." },
   { type: "PRIVACY_POLICY", title: "Privacy policy", help: "Explain what customer data you collect and how you use it." },
   { type: "TERMS_OF_SERVICE", title: "Terms of service", help: "The rules for using your store." },
   { type: "SHIPPING_POLICY", title: "Shipping policy", help: "Delivery times, carriers and costs." },

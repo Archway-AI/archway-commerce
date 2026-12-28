@@ -4,7 +4,7 @@ import type { ShippingListResponse, ShopSettingsView } from "../../../../lib/eng
 import type { ManagedShippingView } from "../../../../lib/settings-types.ts";
 import type { SessionData } from "../../../../lib/session.ts";
 
-export type ShippingLocation = { id: string; name: string; active: boolean; fulfillsOnlineOrders: boolean; address: Partial<Record<"address1" | "address2" | "city" | "provinceCode" | "zip" | "countryCode", string | null>> };
+export type ShippingLocation = { id: string; name: string; isDefault?: boolean; active: boolean; fulfillsOnlineOrders: boolean; address: Partial<Record<"address1" | "address2" | "city" | "provinceCode" | "zip" | "countryCode", string | null>> };
 
 export async function loadShipping(session: SessionData) {
   const [shipping, shop, locations] = await Promise.all([

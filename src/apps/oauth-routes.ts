@@ -44,11 +44,13 @@ const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url")
 
 export { shopDomainOf };
 
-const describe = (handle: string) => {
-  const m = /^(read|write)_(.+)$/.exec(handle);
-  const what = (m?.[2] ?? handle).replace(/_/g, " ");
-  return m ? (m[1] === "read" ? `View ${what}` : `View and edit ${what}`) : what;
-};
+export function scopeRow(handle: string) {
+  const match = /^(read|write)_(.+)$/.exec(handle);
+  const what = (match?.[2] ?? handle).replace(/_/g, " ");
+  const area = what.charAt(0).toUpperCase() + what.slice(1);
+  const access = !match ? "Not known" : match[1] === "read" ? "View" : "View and edit";
+  return html`<dt>${area}${scopeDef(handle)?.support === "recorded" ? html` <span class="muted">(recorded, Archway has no feature behind it yet)</span>` : ""}</dt><dd>${access}</dd>`;
+}
 
 export function appOauthRoutes(db: Db, deps: AppOauthDeps, limiter = makeLimiter): Hono {
   const app = new Hono();
@@ -129,15 +131,21 @@ export function appOauthRoutes(db: Db, deps: AppOauthDeps, limiter = makeLimiter
     if (have && a.scopes.every((s) => have.grantedScopes.includes(s)) && (!a.perUser || await approvedByPerson(a.app.orgId, have.id, person.id))) return backToApp(c, a, person.id);
     const fresh = a.scopes.filter((s) => !have?.grantedScopes.includes(s));
     const field = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
-    return page(c, layout(`Install ${a.app.title}`, html`<div class="card" style="max-width:32rem;margin:3rem auto">
-<h1>${have ? `Update ${a.app.title}` : `Install ${a.app.title}`}</h1>
-<p class="muted">${a.app.developerName ? `By ${a.app.developerName}. ` : ""}This app wants access to ${a.shop}${have ? " (more than it has now)" : ""}.</p>
-<ul>${fresh.map((s) => html`<li>${describe(s)}${scopeDef(s)?.support === "recorded" ? html` <span class="muted">(recorded; Archway has no feature behind it yet)</span>` : ""}</li>`)}</ul>
+    const title = have ? `Update ${a.app.title}?` : `Let ${a.app.title} connect?`;
+    return page(c, layout(title, html`<style>
+.standalone main:has(.access-request) { align-self: start; margin-top: clamp(0rem, 16vh - 1.5rem, 8rem); }
+.access-request h1 { line-height: 1.875rem; }
+.access-request .muted { font-size: .8125rem; line-height: 1.125rem; }
+</style><div class="access-request">
+<h1>${title}</h1>
+<p>${a.app.developerName ? `By ${a.app.developerName}. ` : ""}${a.app.title} asks for access to ${a.shop}${have && fresh.length ? " (more than it has now)" : ""}.</p>
+${fresh.length ? html`<section class="card"><h2>${have ? "Additional access" : "Requested access"}</h2>
+<dl>${fresh.map(scopeRow)}</dl></section>` : ""}
 ${a.perUser ? html`<p class="muted">The app also asks to act as you for the next 24 hours, with your own permissions.</p>` : ""}
-<form method="post" action="/admin/oauth/authorize" style="display:flex;gap:.75rem">
+<form method="post" action="/admin/oauth/authorize" style="display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1rem">
 ${field("client_id", a.app.clientId)}${field("scope", a.scopes.join(","))}${field("redirect_uri", a.redirectUri)}${field("state", a.state)}${field("shop", a.shop)}${field("per_user", a.perUser ? "1" : "0")}
-<button type="submit" name="decision" value="install">${have ? "Update app" : "Install app"}</button>
-<button class="plain" type="submit" name="decision" value="cancel">Cancel</button></form></div>`, { signedIn: true, shop: a.shop }), 200, [new URL(a.redirectUri).origin]);
+<button class="plain" type="submit" name="decision" value="cancel">Cancel</button>
+<button type="submit" name="decision" value="install">${have ? "Update app" : "Allow access"}</button></form></div>`, { signedIn: true, standalone: true }), 200, [new URL(a.redirectUri).origin]);
   });
 
   app.post("/admin/oauth/authorize", async (c) => {

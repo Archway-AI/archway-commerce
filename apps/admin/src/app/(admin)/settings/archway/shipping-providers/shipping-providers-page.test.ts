@@ -4,6 +4,9 @@ import { renderToStaticMarkup as html } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { read, session } = vi.hoisted(() => ({ read: vi.fn(), session: vi.fn() }));
+vi.mock("../../shipping/shipping-page.tsx", () => ({
+  ShippingAndDelivery: ({ providers }: { providers: unknown }) => providers,
+}));
 vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }) }));
 vi.mock("../../../../../lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../../../../lib/principal.ts", () => ({ requireServerSession: session }));

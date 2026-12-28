@@ -1,16 +1,33 @@
 import { describe, expect, it } from "vitest";
 import {
-  canViewFinance, gidTail, pickCurrency, safeExternalUrl, sumMoney,
+  payoutBreakdown, canViewFinance, gidTail, pickCurrency, safeExternalUrl, sumMoney,
   groupByWeek, inTab, localDay, parseTab, weekLabel, weekStart,
-  awaitsEvidence, disputeReasonLabel, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2, isNegative, parseDay, payoutStatus,
-  resolveFinanceRange, transactionTypeLabel, transactionTypeTone, DISPUTE_STATUSES, PAYOUT_STATUSES, TRANSACTION_TYPES,
+  awaitsEvidence, disputeReasonLabel, disputeStatus, disputeTypeLabel, evidenceDueText, formatFeeEffect, formatMoneyV2, isNegative, parseDay, payoutStatus,
+  transactionHref, resolveFinanceRange, transactionTypeLabel, transactionTypeTone, DISPUTE_STATUSES, PAYOUT_STATUSES, TRANSACTION_TYPES,
 } from "../../src/lib/finance.ts";
 
 describe("money", () => {
+  it("does not present missing payout components as six known zeros", () => {
+    const zero = { amount: "0.00", currencyCode: "USD" };
+    const net = { ...zero, amount: "123.45" };
+    const summary = { chargesGross: zero, refundsGross: zero, adjustmentsGross: zero, chargesFee: zero, refundsFee: zero, adjustmentsFee: zero };
+    expect(payoutBreakdown({ summary, net })).toBeNull();
+    expect(payoutBreakdown({ summary, net: zero })).toEqual(summary);
+    expect(payoutBreakdown({ summary: { ...summary, chargesGross: net }, net })?.chargesGross).toEqual(net);
+  });
+
+  it("shows the effect of collected fees and returned fees on net", () => {
+    expect(formatFeeEffect({ amount: "3.00", currencyCode: "USD" })).toBe("−$3.00");
+    expect(formatFeeEffect({ amount: "-3.00", currencyCode: "USD" })).toBe("$3.00");
+    expect(formatFeeEffect({ amount: "0.00", currencyCode: "USD" })).toBe("$0.00");
+    expect(formatFeeEffect(undefined)).toBe("—");
+  });
   it("formats MoneyV2 in the currency's own scale, negatives included", () => {
     expect(formatMoneyV2({ amount: "12.50", currencyCode: "USD" })).toBe("$12.50");
     expect(formatMoneyV2({ amount: "-4.00", currencyCode: "USD" })).toBe("-$4.00");
     expect(formatMoneyV2({ amount: "500", currencyCode: "JPY" })).toBe("¥500");
+    for (const amount of ["", " ", "invalid", "0.001", "1e3"]) expect(formatMoneyV2({ amount, currencyCode: "USD" })).toBe("—");
+    expect(formatMoneyV2({ amount: "9007199254740993.01", currencyCode: "USD" })).toBe("$9,007,199,254,740,993.01");
     expect(formatMoneyV2(null)).toBe("—");
     expect(isNegative({ amount: "-0.01", currencyCode: "USD" })).toBe(true);
     expect(isNegative({ amount: "0.00", currencyCode: "USD" })).toBe(false);
@@ -20,7 +37,7 @@ describe("money", () => {
 describe("status labels and tones", () => {
   it("maps every payout status the contract lists, and falls back for an unknown one", () => {
     expect(PAYOUT_STATUSES).toEqual(["SCHEDULED", "IN_TRANSIT", "PAID", "FAILED", "CANCELED"]);
-    expect(payoutStatus("IN_TRANSIT")).toEqual({ label: "In transit", tone: "info" });
+    expect(payoutStatus("IN_TRANSIT")).toEqual({ label: "In transit", tone: "warning" });
     expect(payoutStatus("PAID").tone).toBe("success");
     expect(payoutStatus("FAILED").tone).toBe("danger");
     expect(payoutStatus("ON_HOLD")).toEqual({ label: "On hold", tone: "neutral" });
@@ -129,6 +146,7 @@ describe("ids, sums and links", () => {
     const usd = (amount: string) => ({ amount, currencyCode: "USD" });
     expect(sumMoney([usd("0.10"), usd("0.20"), usd("-0.05")])).toEqual(usd("0.25"));
     expect(sumMoney([{ amount: "500", currencyCode: "JPY" }, { amount: "20", currencyCode: "JPY" }])).toEqual({ amount: "520", currencyCode: "JPY" });
+    expect(sumMoney([usd("1"), { amount: "2", currencyCode: "EUR" }])).toBeNull();
     expect(sumMoney([])).toBeNull();
     expect(pickCurrency([{ amount: "1", currencyCode: "EUR" }, usd("2")], "usd")).toEqual(usd("2"));
     expect(pickCurrency([{ amount: "1", currencyCode: "EUR" }], "USD")?.currencyCode).toBe("EUR");
@@ -150,4 +168,10 @@ describe("who is shown finance", () => {
     expect(canViewFinance({ role: "staff", scopes: ["customer_pii"] })).toBe(false);
     expect(canViewFinance({ role: "agent", scopes: ["finance"] })).toBe(true);
   });
+});
+
+it("changes only the chosen transaction filter and starts at the first page", () => {
+  const current = { type: "CHARGE", from: "2026-12-01", cursor: "later", payoutId: "2" };
+  expect(transactionHref(current, { payoutId: "none" })).toBe("/finance/transactions?type=CHARGE&from=2026-12-01&payoutId=none");
+  expect(transactionHref(current, { from: "", to: "" })).toBe("/finance/transactions?type=CHARGE&payoutId=2");
 });

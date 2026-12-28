@@ -1,44 +1,17 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { expect, test, type Page } from "@playwright/test";
-import { loadFixture, menuColumn, openSettings, SHOTS_DIR, signIn } from "./helpers.ts";
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { chooseOption, moreSettingsLinks, settingsLinks, openDisclosure, loadFixture, menuColumn, openSettings, SHOTS_DIR, signIn } from "./helpers.ts";
 
-const pages = [
-  ["General", "General"],
-  ["Users and permissions", "Users and permissions"],
-  ["Plan", "Plan"],
-  ["Billing", "Billing"],
-  ["Payments", "Payments"],
-  ["Payouts", "Payouts"],
-  ["Partner billing", "Partner billing"],
-  ["Checkout", "Checkout"],
-  ["Customer accounts", "Customer accounts"],
-  ["Shipping and delivery", "Shipping and delivery"],
-  ["Taxes and duties", "Taxes and duties"],
-  ["Locations", "Locations"],
-  ["Apps", "Apps"],
-  ["Sales channels", "Sales channels"],
-  ["Domains", "Domains"],
-  ["Customer events", "Customer events"],
-  ["Notifications", "Notifications"],
-  ["Metafields and metaobjects", "Metafields and metaobjects"],
-  ["Languages", "Languages"],
-  ["Customer privacy", "Customer privacy"],
-  // 824725d2: the settings registry lists Return rules.
-  ["Return rules", "Return rules"],
-  ["Policies", "Policies"],
-  ["Media", "Media"],
-  ["Shipping providers", "Shipping providers"],
-  ["Email delivery", "Email delivery"],
-  ["Payment provider credentials", "Payment provider credentials"],
-  ["Hosting and URLs", "Hosting and URLs"],
-  ["Server-side events", "Server-side events"],
-  ["Agentic commerce", "Agentic commerce"],
-  ["API and MCP access", "API and MCP access"],
-  ["Data", "Data"],
-  ["Approvals", "Approvals"],
-  ["Storefront filters", "Storefront filters"],
-] as const;
+const titles: Record<string, string> = {
+  Billing: "Plan and billing",
+  "Partner billing": "Plan and billing",
+  "Bulk operations": "Apps and services",
+  "Shipping providers": "Shipping and locations",
+  "Outside tools": "API and MCP access",
+  "Data and imports": "Data",
+  "Storefront filters": "Search",
+};
 
 const pageContent: Partial<Record<string, string>> = {
   Payouts: "Next payout",
@@ -46,14 +19,30 @@ const pageContent: Partial<Record<string, string>> = {
   Plan: "Plan details",
   Billing: "Current billing cycle",
   Locations: "Warehouse",
-  "Sales channels": "Online Store",
+  "Sales channels": "Online store",
   Languages: "French",
   "Customer privacy": "Privacy policy",
 };
 
+const languageRow = (page: Page, name: string) => page.getByRole("table").getByRole("row").filter({
+  has: page.getByRole("button", { name: `More actions for ${name}`, exact: true }),
+});
+
 const menu = (page: Page) => page.getByRole("navigation", { name: "Settings", exact: true });
-const back = (page: Page, name: string) => page.getByRole("link", { name: `Back to ${name}`, exact: true });
+const back = (page: Page, name: string) => name === "admin"
+  ? (page.viewportSize()?.width === 390 ? page.getByRole("main") : menu(page)).getByRole("link", { name: "Commerce", exact: true })
+  : page.getByRole("link", { name: `Back to ${name}`, exact: true });
 const link = (page: Page, name: string) => menu(page).getByRole("link", { name, exact: true });
+
+async function tabTo(page: Page, target: Locator) {
+  await expect(target).toBeVisible();
+  const stops = await page.locator("a, button, input, summary, [tabindex]").count();
+  for (let i = 0; i <= stops; i++) {
+    if (await target.evaluate(node => node === document.activeElement)) return;
+    await page.keyboard.press("Tab");
+  }
+  await expect(target).toBeFocused();
+}
 
 async function settingsScreenshot(page: Page, filename: string) {
   mkdirSync(SHOTS_DIR, { recursive: true });
@@ -65,7 +54,7 @@ test.use({ trace: "off" });
 for (const width of [1440, 390]) {
   test.describe(`Settings navigation at ${width}px`, () => {
     // The way back is the first link of the left column. On a phone it is in the title bar, outside the list.
-    const first = width === 390 ? [] : ["Back to admin"];
+    const first = width === 390 ? [] : ["Commerce"];
     test.use({ viewport: { width, height: width === 390 ? 844 : 900 } });
     test.beforeEach(async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
@@ -76,16 +65,17 @@ for (const width of [1440, 390]) {
       await page.goto("/settings");
       const nav = menu(page);
       await expect(nav).toBeVisible();
-      // One list under the store's name holds General, Users and permissions, Plan, Billing, Payments, Payouts and Partner billing, with no Organization group.
       await expect(nav.getByRole("link", { name: "Organization", exact: true })).toHaveCount(0);
       await expect(nav.getByText("ArchwayAI", { exact: true })).toHaveCount(0);
-      await expect(nav.getByText(/\bstores?\b/i)).toHaveCount(0);
-      await expect(nav.getByText("Archway Commerce", { exact: true })).toBeVisible();
-      const store = nav.getByRole("region", { name: "Archway Goods", exact: true }).filter({ has: page.getByRole("link", { name: "General", exact: true }) });
-      await expect(store.getByRole("heading", { level: 2, name: "Archway Goods", exact: true })).toBeVisible();
-      await expect(store.getByRole("link", { name: "Users and permissions", exact: true })).toBeVisible();
-      await expect(nav.getByText(/^(shop\.archwaygoods\.example|archway-goods\.myshopify\.com)$/)).toBeVisible();
-      await expect(nav.getByRole("link")).toHaveText([...first, ...pages.map(([label]) => label)]);
+      await expect(nav.getByRole("heading", { level: 2 })).toHaveText(["Store", "Selling", "Messages and data", "Connect"]);
+      const store = nav.getByRole("region", { name: "Store", exact: true });
+      await expect(store.getByRole("link")).toHaveText(settingsLinks.slice(0, 5));
+      await expect(nav.getByRole("link")).toHaveText([...first, ...settingsLinks]);
+      await openDisclosure(nav, "More");
+      await expect(nav.getByRole("searchbox", { name: "Search settings" })).toHaveAttribute("title", "Archway Goods");
+      await expect(nav.getByRole("link")).toHaveText([...first, ...settingsLinks, "Metafields", ...moreSettingsLinks]);
+      await expect(link(page, "Metafields")).toHaveAttribute("href", "/settings/custom-data/metafields/shop");
+      await nav.locator("summary").click();
       if (width === 390) {
         await expect(page.getByRole("heading", { name: "General", level: 1 })).toHaveCount(0);
       } else {
@@ -97,61 +87,82 @@ for (const width of [1440, 390]) {
       await settingsScreenshot(page, `settings-navigation-${width}.png`);
 
       let lastBackHref = "";
-      for (const [label, title] of pages) {
+      for (const label of [...settingsLinks, ...moreSettingsLinks]) {
+        if (moreSettingsLinks.includes(label)) await openDisclosure(nav, "More");
+        const title = titles[label] ?? label;
         const row = link(page, label);
         const box = await row.boundingBox();
-        expect(box?.height, label).toBeGreaterThanOrEqual(44);
+        if (width === 390) expect(box?.height, label).toBeGreaterThanOrEqual(44);
+        else expect(box?.height, label).toBe(36);
         await row.click();
         await expect(page.getByRole("heading", { name: title, exact: true }).first()).toBeVisible();
-        const content = pageContent[label];
+        if (label === "Bulk operations") {
+          await expect(page).toHaveURL(/\/settings\/bulk-operations$/);
+          await expect(page.getByText("No bulk operations yet", { exact: true })).toBeVisible();
+        }
+        if (label === "Domains") await expect(page.getByRole("link", { name: "shop.archwaygoods.example", exact: true })).toBeVisible();
+        if (label === "Storefront filters") await expect(page.getByRole("region", { name: "Filters on collection and search pages" })).toBeVisible();
+        const content = pageContent[label === "Plan and billing" ? "Plan" : label];
         if (content) {
-          await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
+          if (label === "Languages") await expect(languageRow(page, content).getByRole("cell").first()).toContainText(content);
+          else await expect(page.getByText(content, { exact: true }).first()).toBeVisible();
           await expect(page.locator(".banner-err")).toHaveCount(0);
           expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
           await settingsScreenshot(page, `settings-${label.toLowerCase().replaceAll(" ", "-")}-${width}.png`);
         }
+        if (label === "Approvals") {
+          await expect(page).toHaveURL(/\/approvals$/);
+          await page.goBack();
+          await expect(nav).toBeVisible();
+          continue;
+        }
+        const panel = label === "Sales channels";
+        if (panel) {
+          const dialog = page.getByRole("dialog", { name: title });
+          await dialog.getByRole("button", { name: "Done" }).click();
+          await expect(dialog).toBeHidden();
+        }
         if (width === 390) {
           await expect(nav).toBeHidden();
           if (label === "General") await settingsScreenshot(page, "settings-detail-390.png");
-          if (label === "Return rules") {
-            // Return rules also opens from Returns, and its way back leads there.
-            await expect(back(page, "Settings")).toHaveCount(0);
-            await page.goto("/settings?selected=return-policy");
-          } else {
-            // The way back names the open page a moment after its heading shows.
-            await expect(back(page, "Settings")).not.toHaveAttribute("href", lastBackHref);
-            lastBackHref = (await back(page, "Settings").getAttribute("href")) ?? "";
-            await back(page, "Settings").click();
-          }
+          // The title bar updates its destination after the heading changes.
+          if (panel) await expect(back(page, "Settings")).toHaveAttribute("href", "/settings?selected=apps");
+          else await expect(back(page, "Settings")).not.toHaveAttribute("href", lastBackHref);
+          lastBackHref = (await back(page, "Settings").getAttribute("href")) ?? "";
+          await back(page, "Settings").click();
           await expect(nav).toBeVisible();
         }
-        await expect(nav.locator('a[aria-current="page"]')).toHaveText(label);
+        await expect(nav.locator('a[aria-current="page"]')).toHaveText(panel ? "Apps and services" : label === "Storefront filters" ? "Search" : label);
       }
     });
 
     test("filters by keyboard and returns to the preceding admin page", async ({ page }) => {
       await page.goto("/orders?status=open#order-list");
       await openSettings(page);
-      if (width === 1440) {
-        // The list reaches the column a moment after the title bar.
-        await expect(menu(page).getByRole("searchbox", { name: "Search settings" })).toBeVisible();
-        await back(page, "admin").focus();
-        await page.keyboard.press("Tab");
-      } else await menu(page).getByRole("searchbox", { name: "Search settings" }).focus();
+      const more = menu(page).locator("summary");
+      await tabTo(page, more);
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Tab");
       const search = menu(page).getByRole("searchbox", { name: "Search settings" });
       await expect(search).toBeFocused();
-      await search.fill("PaYm");
+      await page.keyboard.type("PaYm");
       await expect(menu(page).getByRole("link")).toHaveText([...first, "Payments", "Payment provider credentials"]);
       await page.keyboard.press("Tab");
       await expect(menu(page).getByRole("button", { name: "Clear settings search" })).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(link(page, "Payments")).toBeFocused();
-      await link(page, "Payments").click();
+      await page.keyboard.press("Tab");
+      await expect(link(page, "Payment provider credentials")).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(link(page, "Payments")).toBeFocused();
+      await page.keyboard.press("Enter");
       await expect(page.getByRole("heading", { name: "Payments", level: 1 })).toBeVisible();
       if (width === 1440) {
+        await more.click();
         await expect(search).toHaveValue("");
         await search.fill("checkout");
       }
+      await openDisclosure(page.getByRole("main"), "More");
       await page.getByRole("link", { name: "Manage payment provider credentials" }).click();
       await expect(page.getByRole("heading", { name: "Payment provider credentials", level: 1 })).toBeVisible();
       if (width === 390) await back(page, "Settings").click();
@@ -159,7 +170,8 @@ for (const width of [1440, 390]) {
       await link(page, "Approvals").click();
       await expect(page.getByRole("heading", { name: "Approvals", level: 1 })).toBeVisible();
       await page.reload();
-      if (width === 390) await back(page, "Settings").click();
+      await expect(page.getByRole("heading", { name: "Approvals", level: 1 })).toBeVisible();
+      await page.goBack();
       await expect(back(page, "admin")).toHaveAttribute("href", "/orders?status=open#order-list");
       await back(page, "admin").click();
       await expect(page).toHaveURL(/\/orders\?status=open#order-list$/);
@@ -178,6 +190,7 @@ for (const width of [1440, 390]) {
 
     test("Escape clears Search settings and keeps focus in the box", async ({ page }) => {
       await page.goto("/settings");
+      await menu(page).getByText("More", { exact: true }).click();
       const search = menu(page).getByRole("searchbox", { name: "Search settings" });
       await search.fill("pay");
       await expect(menu(page).getByRole("link")).toHaveText([...first, "Payments", "Payouts", "Payment provider credentials"]);
@@ -185,7 +198,7 @@ for (const width of [1440, 390]) {
       await search.dispatchEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
       await expect(search).toHaveValue("");
       await expect(search).toBeFocused();
-      await expect(menu(page).getByRole("link")).toHaveText([...first, ...pages.map(([label]) => label)]);
+      await expect(menu(page).getByRole("link")).toHaveText([...first, ...settingsLinks, "Metafields", ...moreSettingsLinks]);
       await search.fill("pay");
       await page.keyboard.press("Escape");
       await expect(search).toHaveValue("");
@@ -195,14 +208,15 @@ for (const width of [1440, 390]) {
     if (width === 390) {
       test("choosing an item or the back control by keyboard puts focus on the heading that opens", async ({ page }) => {
         await page.goto("/settings");
-        await link(page, "Payments").focus();
+        await tabTo(page, link(page, "Payments"));
         await page.keyboard.press("Enter");
         await expect(page.getByRole("heading", { name: "Payments", level: 1 })).toBeFocused();
-        await back(page, "Settings").focus();
+        await tabTo(page, back(page, "Settings"));
         await page.keyboard.press("Enter");
         await expect(menu(page)).toBeVisible();
         await expect(page.getByRole("heading", { name: "Settings", level: 1 })).toBeFocused();
-        await link(page, "Approvals").focus();
+        await openDisclosure(menu(page), "More");
+        await tabTo(page, link(page, "Approvals"));
         await page.keyboard.press("Enter");
         await expect(page.getByRole("heading", { name: "Approvals", level: 1 })).toBeFocused();
       });
@@ -211,9 +225,10 @@ for (const width of [1440, 390]) {
     test("opens a nested Webhooks link with Notifications selected", async ({ context }) => {
       const page = await context.newPage();
       await page.goto("/settings/notifications/webhooks");
-      await expect(page.getByRole("heading", { name: "Webhooks", level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Notifications", level: 1 })).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Webhooks" })).toHaveAttribute("aria-selected", "true");
       if (width === 390) {
-        await page.getByRole("banner").getByRole("link", { name: "Notifications", exact: true }).click();
+        await page.getByRole("tab", { name: "Customer emails", exact: true }).click();
         await back(page, "Settings").click();
         await expect(menu(page)).toBeVisible();
       } else {
@@ -228,16 +243,18 @@ for (const width of [1440, 390]) {
 test("staff see Approvals and store settings while access management requires an owner", async ({ page }) => {
   await signIn(page, loadFixture().keys.staff);
   await page.goto("/settings");
-  await expect(menu(page).getByRole("heading", { name: "Archway Goods", exact: true })).toBeVisible();
+  await openDisclosure(menu(page), "More");
+  await expect(menu(page).getByRole("searchbox")).toHaveAttribute("title", "Archway Goods");
   await expect(link(page, "Approvals")).toBeVisible();
   await expect(link(page, "General")).toBeVisible();
   await expect(link(page, "Organization")).toHaveCount(0);
-  await expect(link(page, "Users and permissions")).toHaveCount(0);
+  await expect(link(page, "People and access")).toHaveCount(0);
   for (const name of ["Locations", "Languages", "Sales channels", "Customer privacy"]) {
     await expect(link(page, name)).toBeVisible();
   }
   for (const name of ["Payouts", "Partner billing", "Plan", "Billing"]) {
-    await expect(link(page, name)).toHaveCount(0);
+    await openDisclosure(menu(page), "More");
+    await expect(link(page, name === "Plan" ? "Plan and billing" : name)).toHaveCount(0);
     await page.goto(`/settings/${name.toLowerCase().replaceAll(" ", "-")}`);
     await expect(page.getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
   }
@@ -262,7 +279,7 @@ test("location changes persist and deactivation leaves the location in the list"
   await page.getByRole("button", { name: "Add location" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Location name").fill("   ");
-  await dialog.getByLabel("Country/region").selectOption("CA");
+  await chooseOption(page, dialog.getByLabel("Country/region"), "Canada");
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog.getByText(/Give a location name/).first()).toBeVisible();
   await dialog.getByLabel("Location name").fill(name);
@@ -278,23 +295,19 @@ test("location changes persist and deactivation leaves the location in the list"
   await expect(dialog.getByText("Location added.")).toBeVisible();
   await dialog.getByRole("button", { name: "Done" }).click();
 
-  // A location is a row that opens its own page, where the address is a summary row with an editor and the save bar saves it.
   const row = page.getByRole("link", { name: new RegExp(name) });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("Ottawa");
   await row.click();
   await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible();
-  await page.getByRole("button", { name: /^Address/ }).click();
-  const address = page.getByRole("dialog", { name: "Edit address" });
-  await address.getByLabel("City").fill("Montreal");
-  await address.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByLabel("City")).toHaveValue("Ottawa");
+  await page.getByLabel("City").fill("Montreal");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByRole("button", { name: /^Address/ })).toContainText("Montreal");
+  await expect(page.getByLabel("City")).toHaveValue("Montreal");
 
-  await page.getByRole("button", { name: "More actions" }).click();
-  await page.getByRole("menuitem", { name: "Deactivate location" }).click();
+  await page.getByRole("button", { name: "Deactivate", exact: true }).click();
   await dialog.getByRole("button", { name: "Deactivate", exact: true }).click();
   await expect(dialog.getByText("Location deactivated.")).toBeVisible();
   await dialog.getByRole("link", { name: "Done" }).click();
@@ -307,11 +320,13 @@ test("location changes persist and deactivation leaves the location in the list"
 test("market language changes persist for an owner and wait for approval for staff", async ({ page }) => {
   // The test database outlives a run, so each save adds a language the list does not have yet. The picker lists only the languages the page does not
   // show, so the two used here come from it, not from a fixed list that a few runs would use up.
-  const language = (name: string) => page.getByRole("table").getByRole("row").filter({ has: page.getByText(name, { exact: true }) });
+  const language = (name: string) => languageRow(page, name);
   const unused = async () => {
     await page.getByRole("button", { name: "Add language" }).click();
     const dialog = page.getByRole("dialog", { name: "Add language" });
-    const labels = (await dialog.getByLabel("Language").locator("option").allInnerTexts()).filter((label) => label && label !== "Select a language");
+    await dialog.getByLabel("Language").click();
+    const labels = (await page.getByRole("option").allInnerTexts()).filter((label) => label && label !== "Select a language");
+    await page.keyboard.press("Escape");
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
     expect(labels.length, "languages the picker still offers").toBeGreaterThanOrEqual(2);
@@ -320,7 +335,7 @@ test("market language changes persist for an owner and wait for approval for sta
   async function addLanguage(name: string) {
     await page.getByRole("button", { name: "Add language" }).click();
     const dialog = page.getByRole("dialog", { name: "Add language" });
-    await dialog.getByLabel("Language").selectOption({ label: name });
+    await chooseOption(page, dialog.getByLabel("Language"), name);
     await dialog.getByRole("group", { name: "Markets" }).getByRole("checkbox").first().check();
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
   }
@@ -356,5 +371,5 @@ test("an unknown Settings section answers 404, a known one 200", async ({ page }
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(["404"]);
   const known = await page.goto("/settings?section=shipping");
   expect(known?.status()).toBe(200);
-  await expect(page.getByRole("heading", { name: "Shipping and delivery", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Shipping and locations", level: 1 })).toBeVisible();
 });

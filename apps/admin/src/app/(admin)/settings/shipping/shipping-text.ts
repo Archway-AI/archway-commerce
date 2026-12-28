@@ -1,5 +1,5 @@
 // Plain words for shipping zones and rates. Pure, so the server page and the client dialogs say the same thing.
-import { formatMoney } from "../../../../lib/format.ts";
+import { formatMoney, formatShippingRate } from "../../../../lib/format.ts";
 import type { ShippingRateView } from "../../../../lib/engine-types.ts";
 
 /** "United States, Canada +3 more": the first two countries, then how many are left. A "*" zone is the rest of the world. */
@@ -23,4 +23,4 @@ export function rateCondition(rate: ShippingRateView, currency: string): string 
   return rate.freeOverMinor ? `${text}. Free over ${formatMoney(rate.freeOverMinor, currency)}` : text;
 }
 
-export const ratePrice = (rate: ShippingRateView, currency: string): string => (rate.amountMinor === "0" ? "Free" : formatMoney(rate.amountMinor, currency));
+export const ratePrice = (rate: ShippingRateView, currency: string): string => formatShippingRate(rate.amountMinor, currency);

@@ -1,9 +1,14 @@
 "use client";
 
+import { expandDetails } from "../../../components/expand-details.ts";
+import { DateField, MoneyInput } from "../../../components/ui/input.tsx";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
+import { Disclosure } from "@archwayai/ui/ui";
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
-import { Card } from "../../../components/ui.tsx";
+import { SidePanel } from "@archwayai/ui/ui";
+import { LeaveGuard, requestLeave } from "../../../components/save-bar.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
@@ -30,14 +35,17 @@ export function SubscriptionContractActions({
   contractId,
   status,
   principalName,
+  confirmCancel,
+  setConfirmCancel,
 }: {
   contractId: string;
   status: string;
   principalName: string;
+  confirmCancel: boolean;
+  setConfirmCancel: (open: boolean) => void;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState<string | null>(null);
-  const [confirmCancel, setConfirmCancel] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
   async function runAction(action: "pause" | "resume" | "skip" | "cancel") {
@@ -65,31 +73,22 @@ export function SubscriptionContractActions({
       <GovernedFeedback feedback={feedback} />
       <div className="flex flex-wrap gap-2">
         {status === "active" && (
-          <>
-            <button data-archway-action="cm.subscription.pause"
-              type="button"
-              disabled={busy !== null}
-              onClick={() => runAction("pause")}
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-            >
-              {busy === "pause" ? "Pausing…" : "Pause"}
-            </button>
-            <button data-archway-action="cm.subscription.skip"
-              type="button"
-              disabled={busy !== null}
-              onClick={() => runAction("skip")}
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-            >
-              {busy === "skip" ? "Skipping…" : "Skip next cycle"}
-            </button>
-          </>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button" disabled={busy !== null} className="px-2 text-[13px] font-medium">Pause or skip</button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent>
+              <DropdownMenuItem data-archway-action="cm.subscription.pause" onSelect={() => runAction("pause")}>Pause</DropdownMenuItem>
+              <DropdownMenuItem data-archway-action="cm.subscription.skip" onSelect={() => runAction("skip")}>Skip next cycle</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
         {status === "paused" && (
           <button data-archway-action="cm.subscription.resume"
             type="button"
             disabled={busy !== null}
             onClick={() => runAction("resume")}
-            className="rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
+            className="rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
           >
             {busy === "resume" ? "Resuming…" : "Resume"}
           </button>
@@ -100,7 +99,7 @@ export function SubscriptionContractActions({
             disabled={busy !== null}
             aria-haspopup="dialog"
             onClick={() => setConfirmCancel(true)}
-            className="rounded-[var(--radius-sm)] border border-danger/40 bg-surface px-3 min-h-8 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
+            className="rounded-[var(--radius-sm)] border border-line bg-surface px-3 min-h-8 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50"
           >
             {busy === "cancel" ? "Cancelling…" : "Cancel subscription"}
           </button>
@@ -127,7 +126,7 @@ export function SubscriptionContractActions({
 }
 
 const FIELD = "w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg";
-const LABEL = "mb-1 block text-xs font-medium text-fg";
+const LABEL = "mb-1.5 block text-[13px] font-medium text-fg";
 
 /** The group a save is for: its id, the version the page read, and the plan the form holds. Absent while creating a group. */
 export type SellingPlanGroupEdit = { id: string; version: number; planId: string; initial: GroupForm };
@@ -136,7 +135,15 @@ export type SellingPlanGroupEdit = { id: string; version: number; planId: string
  * One form for every selling plan category. A subscription asks for an interval, a discount and a trial; a pre-order or try-before-you-buy plan asks
  * for the deposit taken at checkout, when the rest is charged and when the order ships. lib/selling-plan-form.ts turns what is typed into the body.
  */
-export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: string; edit?: SellingPlanGroupEdit; onSaved?: () => void }) {
+export function NewPlanButton({ currency }: { currency: string }) {
+  const [open, setOpen] = useState(false);
+  return <div className="flex justify-end">
+    {!open && <Button onClick={() => setOpen(true)}>New selling plan group</Button>}
+    {open && <SellingPlanGroupForm currency={currency} onClose={() => setOpen(false)} />}
+  </div>;
+}
+
+export function SellingPlanGroupForm({ currency, edit, onClose }: { currency: string; edit?: SellingPlanGroupEdit; onClose?: () => void }) {
   const router = useRouter();
   const [form, setForm] = useState<GroupForm>(() => edit?.initial ?? blankGroup());
   const [busy, setBusy] = useState(false);
@@ -145,6 +152,22 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
   const deferred = isDeferredCategory(plan.category);
 
   const setPlan = (patch: Partial<PlanForm>) => setForm((f) => ({ ...f, plan: { ...f.plan, ...patch } }));
+  const optionField = (
+    <div>
+      <label htmlFor={`spg-option-${edit?.id ?? "new"}`} className={LABEL}>
+        Option shown to customer
+      </label>
+      <input
+        id={`spg-option-${edit?.id ?? "new"}`}
+        type="text"
+        aria-label="Option shown to customer"
+        value={plan.option}
+        onChange={(e) => setPlan({ option: e.target.value })}
+        placeholder={plan.name}
+        className={FIELD}
+      />
+    </div>
+  );
   // Switching category starts that category's defaults over, and keeps a plan name the merchant typed themselves.
   const chooseCategory = (category: PlanCategory) =>
     setForm((f) => {
@@ -170,7 +193,7 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
       else {
         if (!edit) setForm(blankGroup(plan.category));
         setFeedback({ kind: "ok", message: edit ? "Selling plan group saved." : "Selling plan group created." });
-        onSaved?.();
+        if (edit) onClose?.();
         router.refresh();
       }
     } finally {
@@ -178,10 +201,13 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
     }
   }
 
-  return (
-    <form onSubmit={handleSubmit} className="space-y-3">
+  const dirty = JSON.stringify(edit?.initial ?? blankGroup(plan.category)) !== JSON.stringify(form)
+    || (!edit && plan.category !== blankGroup().plan.category && feedback?.kind !== "ok");
+  const close = () => { if (!busy && onClose) requestLeave(onClose); };
+  const fields = (
+    <form id="selling-plan" onSubmit={handleSubmit} className="space-y-3">
       <GovernedFeedback feedback={feedback} />
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid gap-3">
         <div>
           <label htmlFor={`spg-name-${edit?.id ?? "new"}`} className={LABEL}>Group name</label>
           <input
@@ -193,30 +219,6 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
             onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
             placeholder="Subscribe & Save"
             className={FIELD}
-          />
-        </div>
-        <div>
-          <label htmlFor={`spg-app-${edit?.id ?? "new"}`} className={LABEL}>
-            App name <span className="font-normal text-muted">(optional)</span>
-          </label>
-          <input
-            id={`spg-app-${edit?.id ?? "new"}`}
-            type="text"
-            aria-label="App name"
-            value={form.appName}
-            onChange={(e) => setForm((f) => ({ ...f, appName: e.target.value }))}
-            placeholder="archway-subscriptions"
-            className={`${FIELD} font-mono`}
-          />
-        </div>
-        <div>
-          <label htmlFor={`spg-category-${edit?.id ?? "new"}`} className={LABEL}>Plan type</label>
-          <SimpleSelect
-            id={`spg-category-${edit?.id ?? "new"}`}
-            ariaLabel="Plan type"
-            value={plan.category}
-            onValueChange={(v) => chooseCategory(v as PlanCategory)}
-            options={PLAN_CATEGORIES.map((c) => ({ value: c, label: CATEGORY_LABEL[c] }))}
           />
         </div>
         <div>
@@ -232,60 +234,42 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
           />
         </div>
         <div>
-          <label htmlFor={`spg-option-${edit?.id ?? "new"}`} className={LABEL}>
-            Option shown to the customer <span className="font-normal text-muted">(optional)</span>
-          </label>
-          <input
-            id={`spg-option-${edit?.id ?? "new"}`}
-            type="text"
-            aria-label="Option shown to the customer"
-            value={plan.option}
-            onChange={(e) => setPlan({ option: e.target.value })}
-            placeholder={plan.name}
-            className={FIELD}
+          <label htmlFor={`spg-category-${edit?.id ?? "new"}`} className={LABEL}>Type</label>
+          <SimpleSelect
+            id={`spg-category-${edit?.id ?? "new"}`}
+            ariaLabel="Type"
+            value={plan.category}
+            onValueChange={(v) => chooseCategory(v as PlanCategory)}
+            options={PLAN_CATEGORIES.map((c) => ({ value: c, label: CATEGORY_LABEL[c] }))}
           />
         </div>
-
+        {!deferred && optionField}
         {!deferred && (
           <>
             <div>
-              <label htmlFor={`spg-interval-${edit?.id ?? "new"}`} className={LABEL}>Interval</label>
+              <label htmlFor={`spg-interval-${edit?.id ?? "new"}`} className={LABEL}>Billing interval</label>
               <SimpleSelect
                 id={`spg-interval-${edit?.id ?? "new"}`}
-                ariaLabel="Interval"
+                ariaLabel="Billing interval"
                 value={plan.interval}
                 onValueChange={(v) => setPlan({ interval: v as PlanForm["interval"] })}
                 options={[
-                  { value: "WEEK", label: "Weekly" },
-                  { value: "MONTH", label: "Monthly" },
-                  { value: "YEAR", label: "Yearly" },
+                  { value: "WEEK", label: "Every week" },
+                  { value: "MONTH", label: "Every month" },
+                  { value: "YEAR", label: "Every year" },
                 ]}
               />
             </div>
             <div>
-              <label htmlFor={`spg-discount-${edit?.id ?? "new"}`} className={LABEL}>Discount %</label>
+              <label htmlFor={`spg-discount-${edit?.id ?? "new"}`} className={LABEL}>Discount (%)</label>
               <input
                 id={`spg-discount-${edit?.id ?? "new"}`}
                 type="number"
                 min={0}
                 max={100}
-                aria-label="Discount %"
+                aria-label="Discount (%)"
                 value={plan.discountPercent}
                 onChange={(e) => setPlan({ discountPercent: e.target.value })}
-                className={`${FIELD} tabular-nums`}
-              />
-            </div>
-            <div>
-              <label htmlFor={`spg-trial-${edit?.id ?? "new"}`} className={LABEL}>
-                Trial days <span className="font-normal text-muted">(optional)</span>
-              </label>
-              <input
-                id={`spg-trial-${edit?.id ?? "new"}`}
-                type="number"
-                min={0}
-                aria-label="Trial days"
-                value={plan.trialDays}
-                onChange={(e) => setPlan({ trialDays: e.target.value })}
                 className={`${FIELD} tabular-nums`}
               />
             </div>
@@ -294,50 +278,6 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
 
         {deferred && (
           <>
-            <div>
-              <label htmlFor={`spg-balance-${edit?.id ?? "new"}`} className={LABEL}>Remaining balance</label>
-              <SimpleSelect
-                id={`spg-balance-${edit?.id ?? "new"}`}
-                ariaLabel="Remaining balance"
-                value={plan.remainder}
-                onValueChange={(v) => setPlan({ remainder: v as PlanForm["remainder"] })}
-                options={[
-                  { value: "NO_REMAINING_BALANCE", label: "No remaining balance" },
-                  { value: "EXACT_TIME", label: "Charged on a date" },
-                  { value: "TIME_AFTER_CHECKOUT", label: "Charged days after checkout" },
-                ]}
-              />
-            </div>
-            {plan.remainder === "EXACT_TIME" && (
-              <div>
-                <label htmlFor={`spg-balance-date-${edit?.id ?? "new"}`} className={LABEL}>Balance charged on</label>
-                <input
-                  id={`spg-balance-date-${edit?.id ?? "new"}`}
-                  type="date"
-                  required
-                  aria-label="Balance charged on"
-                  value={plan.remainderDate}
-                  onChange={(e) => setPlan({ remainderDate: e.target.value })}
-                  className={FIELD}
-                />
-              </div>
-            )}
-            {plan.remainder === "TIME_AFTER_CHECKOUT" && (
-              <div>
-                <label htmlFor={`spg-balance-days-${edit?.id ?? "new"}`} className={LABEL}>Days after checkout</label>
-                <input
-                  id={`spg-balance-days-${edit?.id ?? "new"}`}
-                  type="number"
-                  min={1}
-                  max={MAX_AFTER_DAYS}
-                  required
-                  aria-label="Days after checkout"
-                  value={plan.remainderDays}
-                  onChange={(e) => setPlan({ remainderDays: e.target.value })}
-                  className={`${FIELD} tabular-nums`}
-                />
-              </div>
-            )}
             {plan.remainder === "NO_REMAINING_BALANCE" ? (
               <p className="self-end text-xs text-muted sm:col-span-2">The customer pays the whole price at checkout.</p>
             ) : (
@@ -357,14 +297,14 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
                 </div>
                 {plan.depositKind === "PERCENTAGE" ? (
                   <div>
-                    <label htmlFor={`spg-deposit-percent-${edit?.id ?? "new"}`} className={LABEL}>Deposit %</label>
+                    <label htmlFor={`spg-deposit-percent-${edit?.id ?? "new"}`} className={LABEL}>Deposit (%)</label>
                     <input
                       id={`spg-deposit-percent-${edit?.id ?? "new"}`}
                       type="number"
                       min={0}
                       max={100}
                       step="0.01"
-                      aria-label="Deposit %"
+                      aria-label="Deposit (%)"
                       value={plan.depositPercent}
                       onChange={(e) => setPlan({ depositPercent: e.target.value })}
                       className={`${FIELD} tabular-nums`}
@@ -373,10 +313,9 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
                 ) : (
                   <div>
                     <label htmlFor={`spg-deposit-amount-${edit?.id ?? "new"}`} className={LABEL}>Deposit amount ({currency})</label>
-                    <input
+                    <MoneyInput currency={currency}
                       id={`spg-deposit-amount-${edit?.id ?? "new"}`}
                       type="text"
-                      inputMode="decimal"
                       aria-label="Deposit amount"
                       value={plan.depositAmount}
                       onChange={(e) => setPlan({ depositAmount: e.target.value })}
@@ -386,6 +325,52 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
                 )}
               </>
             )}
+            <div>
+              <label htmlFor={`spg-balance-${edit?.id ?? "new"}`} className={LABEL}>Balance due</label>
+              <div className="flex items-center gap-2">
+                {plan.remainder === "TIME_AFTER_CHECKOUT" && (
+                  <input
+                    id={`spg-balance-days-${edit?.id ?? "new"}`}
+                    type="number"
+                    min={1}
+                    max={MAX_AFTER_DAYS}
+                    required
+                    aria-label="Days after checkout"
+                    value={plan.remainderDays}
+                    onChange={(e) => setPlan({ remainderDays: e.target.value })}
+                    className={`${FIELD} max-w-20 tabular-nums`}
+                  />
+                )}
+                <SimpleSelect
+                  id={`spg-balance-${edit?.id ?? "new"}`}
+                  ariaLabel="Balance due"
+                  value={plan.remainder}
+                  onValueChange={(v) => setPlan({ remainder: v as PlanForm["remainder"] })}
+                  options={[
+                    { value: "NO_REMAINING_BALANCE", label: "No remaining balance" },
+                    { value: "EXACT_TIME", label: "Charged on a date" },
+                    { value: "TIME_AFTER_CHECKOUT", label: plan.remainder === "TIME_AFTER_CHECKOUT" ? "days after checkout" : "Charged days after checkout" },
+                  ]}
+                />
+              </div>
+              {plan.remainder === "TIME_AFTER_CHECKOUT" && (
+                <p className="mt-1 text-xs text-muted">1–{MAX_AFTER_DAYS} days after checkout</p>
+              )}
+            </div>
+            {plan.remainder === "EXACT_TIME" && (
+              <div>
+                <label htmlFor={`spg-balance-date-${edit?.id ?? "new"}`} className={LABEL}>Balance charged on</label>
+                <DateField
+                  id={`spg-balance-date-${edit?.id ?? "new"}`}
+                  required
+                  aria-label="Balance charged on"
+                  value={plan.remainderDate}
+                  onChange={(e) => setPlan({ remainderDate: e.target.value })}
+                  className={FIELD}
+                />
+              </div>
+            )}
+
             <div>
               <label htmlFor={`spg-fulfillment-${edit?.id ?? "new"}`} className={LABEL}>Fulfillment</label>
               <SimpleSelect
@@ -403,9 +388,8 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
             {plan.fulfillment === "EXACT_TIME" && (
               <div>
                 <label htmlFor={`spg-fulfillment-date-${edit?.id ?? "new"}`} className={LABEL}>Ships on</label>
-                <input
+                <DateField
                   id={`spg-fulfillment-date-${edit?.id ?? "new"}`}
-                  type="date"
                   required
                   aria-label="Ships on"
                   value={plan.fulfillmentDate}
@@ -416,28 +400,72 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
             )}
           </>
         )}
+        <Disclosure summary="More" openOnError open={Boolean(edit && (edit.initial.appName || (!isDeferredCategory(edit.initial.plan.category) && edit.initial.plan.trialDays)))}
+          ref={expandDetails(feedback?.kind === "error")} className="space-y-3">
+
+          {deferred && optionField}
+          <div>
+            <label htmlFor={`spg-app-${edit?.id ?? "new"}`} className={LABEL}>
+              App name <span className="font-normal text-muted">(optional)</span>
+            </label>
+            <input
+              id={`spg-app-${edit?.id ?? "new"}`}
+              type="text"
+              aria-label="App name"
+              value={form.appName}
+              onChange={(e) => setForm((f) => ({ ...f, appName: e.target.value }))}
+              placeholder="archway-subscriptions"
+              className={`${FIELD} font-mono`}
+            />
+          </div>
+          {!deferred && (
+            <div>
+              <label htmlFor={`spg-trial-${edit?.id ?? "new"}`} className={LABEL}>
+                Trial days <span className="font-normal text-muted">(optional)</span>
+              </label>
+              <input
+                id={`spg-trial-${edit?.id ?? "new"}`}
+                type="number"
+                min={0}
+                aria-label="Trial days"
+                value={plan.trialDays}
+                onChange={(e) => setPlan({ trialDays: e.target.value })}
+                className={`${FIELD} tabular-nums`}
+              />
+            </div>
+          )}
+        </Disclosure>
       </div>
-      <div className="flex items-center gap-2">
+    </form>
+  );
+  const actions = (
+      <div className="flex w-full flex-row-reverse items-center gap-2">
         <button
-          type="submit"
+          form="selling-plan" type="submit"
           data-archway-action={edit ? "cm.selling_plan_group.update" : "cm.selling_plan_group.create"}
           disabled={busy}
-          className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
+          className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
         >
-          {busy ? (edit ? "Saving…" : "Creating…") : edit ? "Save selling plan group" : "Create selling plan group"}
+          {busy ? (edit ? "Saving…" : "Creating…") : "Save plan"}
         </button>
-        {edit && onSaved && (
+        {onClose && (
           <button
             type="button"
             disabled={busy}
-            onClick={onSaved}
-            className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
+            onClick={close}
+            className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50"
           >
             Cancel
           </button>
         )}
       </div>
-    </form>
+  );
+  if (!onClose) return <>{fields}{actions}</>;
+  return (
+    <SidePanel title={edit ? "Edit selling plan group" : plan.category === "PRE_ORDER" ? "Preorder plan" : "New selling plan group"} onClose={close} footer={actions}>
+      <LeaveGuard dirty={dirty} />
+      {fields}
+    </SidePanel>
   );
 }
 
@@ -448,22 +476,12 @@ export function SellingPlanGroupCard({ group, currency, timeZone }: { group: Sel
   const day = (iso: string) => formatDateShort(iso, timeZone);
 
   return (
-    <Card
-      title={group.name}
-      description={`${group.appName ? `${group.appName} · ` : ""}v${group.version}`}
-      actions={
-        plan ? (
-          <button
-            type="button"
-            onClick={() => setEditing((on) => !on)}
-            aria-expanded={editing}
-            className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
-          >
-            {editing ? "Close" : "Edit"}
-          </button>
-        ) : undefined
-      }
-    >
+    <tr className="border-t border-line"><td className="p-3">
+      {plan ? <button type="button" className="font-medium hover:underline" aria-haspopup="dialog"
+        onClick={() => setEditing(true)}>{group.name}</button> : group.name}
+      <details className="mt-1 text-xs text-muted">
+        <summary>Plan details</summary>
+        {group.appName}
       <ul className="space-y-1 text-xs text-muted">
         {group.plans.map((p) => (
           <li key={p.id}>
@@ -474,15 +492,16 @@ export function SellingPlanGroupCard({ group, currency, timeZone }: { group: Sel
       {!plan && group.plans.length > 1 && (
         <p className="mt-2 text-xs text-muted">A group with several plans is changed through the API.</p>
       )}
+      </details>
       {editing && plan && (
         <div className="mt-3 border-t border-line pt-3">
           <SellingPlanGroupForm
             currency={currency}
             edit={{ id: group.id, version: group.version, planId: plan.id, initial: groupFormFrom(group, plan, currency) }}
-            onSaved={() => setEditing(false)}
+            onClose={() => setEditing(false)}
           />
         </div>
       )}
-    </Card>
+    </td></tr>
   );
 }

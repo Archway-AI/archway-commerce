@@ -12,7 +12,7 @@ export type SettingsWriteResult<T> =
   | { kind: "error"; message: string; userErrors: UserError[] };
 
 type Body = Record<string, unknown> | null;
-export type SettingsRetry = { current: { request: string; key: string } | null };
+export type SettingsRetry = { current: { request: string; key: string; uncertain?: boolean } | null };
 
 /** The engine may have run the write when its answer is lost, late, broken or "still running", so the message never says the change failed. */
 export const unknownOutcomeMessage = (retryable: boolean): string => retryable
@@ -23,7 +23,7 @@ const unknownOutcome = (retryable: boolean): SettingsWriteResult<never> => ({ ki
 
 /** An answer that does not say whether the engine applied the write. The retry key must survive it (lesson 37). */
 const isUnknownOutcome = (status: number, body: Body) =>
-  !body || status >= 500 || status === 408 || (status === 409 && body.error === "in_progress") || (status === 202 && body.status !== "pending_approval");
+  !body || status >= 500 || status === 408 || (status === 409 && body.error === "in_progress");
 
 /** Turns what the engine answered into one of the four results. Pure, so a test can feed it the engine's real bodies. */
 export function interpretResponse<T>(status: number, body: Body): SettingsWriteResult<T> {
@@ -35,6 +35,19 @@ export function interpretResponse<T>(status: number, body: Body): SettingsWriteR
   const message = userErrors[0]?.message ?? (typeof body?.error === "string" ? body.error : `That change was not saved (${status}).`);
   if (status === 409 && /version|changed since|stale/i.test(message)) return { kind: "conflict", message: "This item changed since you opened it." };
   return { kind: "error", message, userErrors };
+}
+
+// Only No Content explicitly acknowledges a write without a JSON answer.
+export async function settingsAnswer(res: Response): Promise<Body> {
+  const refused = res.status >= 400 && res.status < 500 && res.status !== 408
+    ? { error: `The request was refused (${res.status}).` } : null;
+  try {
+    if (res.status === 204) return {};
+    const body: unknown = await res.json();
+    return body && typeof body === "object" && !Array.isArray(body) ? body as Body : refused;
+  } catch {
+    return refused;
+  }
 }
 
 export async function settingsWrite<T = Record<string, unknown>>(
@@ -51,20 +64,24 @@ export async function settingsWrite<T = Record<string, unknown>>(
     if (retry.current?.request !== request) retry.current = { request, key: crypto.randomUUID() };
     headers["idempotency-key"] = retry.current.key;
   }
+  const unknown = () => {
+    if (retry?.current && retry.current.key === headers["idempotency-key"]) retry.current.uncertain = true;
+    return unknownOutcome(Boolean(retry));
+  };
   let res: Response;
   try {
     res = await fetch(`/api/admin${normalized}`, {
-      method, headers, ...(payload !== undefined ? { body: payload } : {}),
+      method, headers, signal: AbortSignal.timeout(60000), ...(payload !== undefined ? { body: payload } : {}),
     });
   } catch {
-    return unknownOutcome(Boolean(retry));
+    return unknown();
   }
-  const body = (await res.json().catch(() => null)) as Body;
+  const body = await settingsAnswer(res);
+  if (isUnknownOutcome(res.status, body) || !body || (res.status === 202 && body.status !== "pending_approval")) return unknown();
   if (retry) {
-    if (isUnknownOutcome(res.status, body)) return unknownOutcome(true);
+    if (!res.ok && retry.current?.uncertain) return unknown();
     if (retry.current?.key === headers["idempotency-key"]) retry.current = null;
-  } else if (res.status === 409 && body?.error === "in_progress") {
-    return unknownOutcome(false);
+
   }
   return interpretResponse<T>(res.status, body);
 }

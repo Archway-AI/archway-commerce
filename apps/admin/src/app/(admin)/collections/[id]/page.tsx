@@ -1,3 +1,4 @@
+import { storefrontHost } from "../../checkout-links/link-info.tsx";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Layers } from "lucide-react";
@@ -22,7 +23,7 @@ export default async function CollectionPage({
   const session = await requireServerSession();
   const { id } = await params;
   const backHref = safeCollectionsReturnHref(flat(await searchParams).returnTo);
-  const collection = await getCollection(session, id);
+  const [collection, host] = await Promise.all([getCollection(session, id), storefrontHost(session)]);
   if (!collection) {
     return (
       <PageFrame title="Collection not found" back={{ href: backHref, label: "Collections" }}>
@@ -37,5 +38,5 @@ export default async function CollectionPage({
       </PageFrame>
     );
   }
-  return <CollectionEditor collection={collection} backHref={backHref} />;
+  return <CollectionEditor collection={collection} storeHost={host} backHref={backHref} />;
 }

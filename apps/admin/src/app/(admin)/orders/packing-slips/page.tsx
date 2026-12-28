@@ -1,8 +1,7 @@
 import type { Metadata } from "next";
-import Link from "next/link";
-import { PageHeader } from "../../../../components/ui.tsx";
+import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { OrderListResponse } from "../../../../lib/engine-types.ts";
+import type { OrderListResponse, OrderPeriodSummaryResponse } from "../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { PrintPicker } from "./print-picker.tsx";
 
@@ -20,17 +19,15 @@ export default async function PrintPackingSlipsPage({
     .split(",")
     .map((v) => Number(v.trim()))
     .filter((n) => Number.isInteger(n) && n > 0);
-  const res = await engineOrgFetch<OrderListResponse>(session, "/orders?limit=50&status=open&fulfillment_status=unfulfilled");
+  const [res, summary] = await Promise.all([
+    engineOrgFetch<OrderListResponse>(session, "/orders?limit=50&status=open&fulfillment_status=unfulfilled"),
+    engineOrgFetch<Pick<OrderPeriodSummaryResponse, "openUnfulfilledCount">>(session, "/orders/summary?fields=open_unfulfilled"),
+  ]);
   return (
-    <div className="space-y-6">
-      <PageHeader
+    <div className="space-y-2">
+      <Page
         title="Print packing slips"
-        description="Choose orders. One printable page opens with a slip for each order and location."
-        actions={
-          <Link href="/orders" className="inline-flex min-h-8 items-center justify-center rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-sm font-medium text-fg hover:bg-hover">
-            Back to orders
-          </Link>
-        }
+        breadcrumb={[{ label: "Orders", href: "/orders" }]}
       />
       {!res.ok ? (
         <div role="alert" className="banner banner-err">
@@ -38,7 +35,9 @@ export default async function PrintPackingSlipsPage({
         </div>
       ) : (
         <PrintPicker
-          orders={res.data.orders.map((o) => ({ number: o.number, email: o.email, created: o.created, lineCount: o.lineCount, paymentStatus: o.financialStatus }))}
+          orders={res.data.orders.map((o) => ({ number: o.number, customerName: o.customerName, email: o.email, itemCount: o.itemCount, created: o.created, lineCount: o.lineCount, paymentStatus: o.financialStatus }))}
+          total={summary.ok ? summary.data.openUnfulfilledCount : undefined}
+          hasNextPage={res.data.pageInfo.hasNextPage}
           initialSelected={initialSelected}
         />
       )}

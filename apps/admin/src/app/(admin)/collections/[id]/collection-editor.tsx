@@ -1,13 +1,17 @@
 "use client";
 
+import { Input as SharedInput } from "@archwayai/ui/ui";
 import Link from "next/link";
-import { ImageIcon, RefreshCw, Upload } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { ContextualSaveBar } from "../../../../components/inv-ui/contextual-save-bar.tsx";
+import { Popover, PopoverContent, PopoverTrigger } from "../../../../components/ui/popover.tsx";
+import { SaveBar } from "../../../../components/save-bar.tsx";
+import { FormDialog } from "../../../../components/inv-ui/form-dialog.tsx";
 import { NoticeBanner } from "../../../../components/inv-ui/notices.tsx";
 import { PageFrame } from "../../../../components/inv-ui/page-frame.tsx";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
+import { catalogLink } from "@/lib/catalog-link.ts";
 import { StatusBadge } from "../../../../components/inv-ui/status-badge.tsx";
 import { btn, card, input, label } from "../../../../components/inv-ui/styles.ts";
 import { useInvWrite } from "../../../../components/inv-ui/use-invwrite.ts";
@@ -30,7 +34,7 @@ import { plural } from "../../../../lib/inv/format.ts";
 import { CollectionProductsCard } from "./collection-products-card.tsx";
 import { ConditionsCard } from "./conditions-card.tsx";
 import { PRODUCT_STATUS_TONE, ProductPicker, productStatusLabel } from "./product-picker.tsx";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SimpleSelect } from "../../../../components/ui/select.tsx";
 
 const SORT_OPTIONS: { value: CollectionSortOrder; label: string }[] = [
   { value: "manual", label: "Manually" },
@@ -72,10 +76,13 @@ function formatPriceRange(p: PreviewProduct): string {
   return `${formatMoney(p.minPriceMinor, p.currency)} – ${formatMoney(p.maxPriceMinor, p.currency)}`;
 }
 
-export function CollectionEditor({ collection, backHref = "/collections" }: { collection: CollectionView; backHref?: string }) {
+export function CollectionEditor({ collection, storeHost, backHref = "/collections" }: { collection: CollectionView; storeHost?: string | null; backHref?: string }) {
   const router = useRouter();
   const { run, busy, notice, setNotice } = useInvWrite();
   const incoming = useMemo(() => draftFromCollection(collection), [collection]);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [formatting, setFormatting] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
   const [lastIncoming, setLastIncoming] = useState<CollectionDraft>(incoming);
   const [base, setBase] = useState<CollectionDraft>(incoming);
   const [draft, setDraft] = useState<CollectionDraft>(incoming);
@@ -95,6 +102,7 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
   const [uploadingImage, setUploadingImage] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const imageFileRef = useRef<HTMLInputElement | null>(null);
+  const [deleteVersion, setDeleteVersion] = useState<number | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const version = useRef(collection.version);
@@ -133,7 +141,7 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
   }, []);
 
   useEffect(() => {
-    if (!builtPreviewRules) {
+    if (!builtPreviewRules || (!rulesChanged && !showPreview)) {
       previewSeqRef.current += 1;
       // Clearing preview when switching to manual or when draft conditions are incomplete.
       // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -144,7 +152,7 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
       void runPreview(builtPreviewRules, previewStatus);
     }, 150);
     return () => clearTimeout(timer);
-  }, [builtPreviewRules, previewStatus, runPreview]);
+  }, [builtPreviewRules, previewStatus, runPreview, rulesChanged, showPreview]);
 
   const discard = () => {
     setDraft(saved);
@@ -163,6 +171,10 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
   };
 
   const save = useCallback(async () => {
+    if (draft.publishDate && !fromPublishDateInput(draft.publishDate)) {
+      setNotice({ kind: "error", message: "Enter a UTC date and time as YYYY-MM-DD HH:MM." });
+      return;
+    }
     setProblems({});
     let ruleSet: ReturnType<typeof rowsToRuleSet> | null = null;
     if (rulesChanged && draft.type === "smart") {
@@ -288,44 +300,69 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
       ? "Save to make this a manual collection. Then you can add and remove products yourself."
       : rulesChanged
         ? "Preview above reflects your unsaved conditions. Click Save to update the saved collection membership."
-        : "These products are added automatically from the conditions above."
+        : undefined
     : draft.type === "smart"
-      ? "Preview above reflects your draft conditions. Save to switch to a smart collection — products that do not match are removed."
+      ? "The preview uses unsaved conditions. This list is still manual. Saving switches to Smart and removes products that do not match."
       : !manualSort
         ? "Products are sorted automatically. Set the sort order to Manually to move them."
         : undefined;
   const existing = useMemo(() => new Set(collection.products.map((p) => p.id)), [collection.products]);
+  const storeHref = collectionChannelSummary(fromPublishDateInput(saved.publishDate)).status === "published"
+    ? catalogLink(storeHost, "collections", saved.handle) : null;
   const saveScopeNote = collectionSaveScopeNote({ savedSmart, partialFailure: partialFailure !== null });
 
   return (
-    <PageFrame title={collection.title} back={{ href: backHref, label: "Collections" }}>
+    <PageFrame title={collection.title} back={{ href: backHref, label: "Collections" }}
+      actions={<>
+        {storeHref && <a href={storeHref} target="_blank" rel="noopener noreferrer" className={btn.secondary}>See in store</a>}
+        <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+          <PopoverTrigger asChild>
+            <button type="button" className={btn.secondary}>More <ChevronDown className="size-4" aria-hidden /></button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="grid gap-3 text-left text-sm">
+            <button type="button" className="text-left" onClick={() => { setFormatting(!formatting); setMoreOpen(false); }}>{formatting ? "Hide formatting" : "Format description"}</button>
+            {draft.type === "smart" && !rulesChanged && (
+              <button type="button" className="text-left" onClick={() => { setShowPreview(!showPreview); setMoreOpen(false); }}>
+                {showPreview ? "Hide matching products preview" : "Preview matching products"}
+              </button>
+            )}
+            <button type="button" className="text-left text-danger disabled:opacity-50" data-archway-action="cm.collection.delete"
+              disabled={busy || uploadingImage || dirty || !!partialFailure}
+              onClick={() => { setMoreOpen(false); setDeleteVersion(version.current); }}>Delete collection</button>
+          </PopoverContent>
+        </Popover>
+      </>}>
+      <FormDialog open={deleteVersion !== null} title={`Delete ${collection.title}?`} destructive filled
+        submitLabel="Delete collection" busy={busy} onClose={() => setDeleteVersion(null)}
+        onSubmit={async () => {
+          if (busy || deleteVersion === null || dirty || partialFailure || uploadingImage) return;
+          const result = await run(`/collections/${encodeURIComponent(collection.id)}?expectedVersion=${deleteVersion}`, { method: "DELETE" });
+          setDeleteVersion(null);
+          if (result.kind === "ok") router.replace(backHref);
+        }}>
+        <p className="text-muted">This permanently deletes the collection. Products in this collection stay in the store. This cannot be undone.</p>
+      </FormDialog>
       <div className="space-y-4">
-        {dirty && (
-          <ContextualSaveBar
-            message={partialFailure ? "Conditions not saved" : "Unsaved changes"}
+        <SaveBar alwaysVisible dirty={dirty} action="cm.collection.update"
             note={saveScopeNote}
-            saveLabel={partialFailure ? "Retry conditions" : "Save"}
+            saveLabel={partialFailure ? "Try again" : "Save"}
             onDiscard={discard}
             onSave={() => void save()}
-            busy={busy}
-          />
-        )}
+            saving={busy}
+        />
         {partialFailure ? (
           <div
             role="alert"
             data-testid="collection-partial-failure"
-            className="flex flex-wrap items-start justify-between gap-3 rounded-[var(--radius-md)] border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger"
+            className="flex flex-wrap items-start justify-between gap-3 banner banner-err text-sm text-danger"
           >
             <div className="min-w-0 flex-1 space-y-1">
               <p className="font-medium">Collection details were saved, but updating the conditions failed.</p>
               <p className="text-xs">
-                {partialFailure.error} Your unsaved conditions are preserved below. Retry saves only the conditions; Discard reverts only the unsaved conditions and keeps your saved details.
+                {partialFailure.error} Your unsaved conditions are preserved below. Try again saves only the conditions. Discard reverts only the unsaved conditions and keeps your saved details.
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap gap-2">
-              <button type="button" onClick={() => void save()} disabled={busy} className={btn.primary}>
-                Retry conditions
-              </button>
               <button type="button" onClick={reloadFromServer} disabled={busy} className={btn.secondary}>
                 Reload
               </button>
@@ -337,6 +374,7 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
           <div className="min-w-0 space-y-4">
             <section className={`${card} space-y-3 p-4`} aria-label="Collection details">
+              <h3 className="-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium text-fg">Collection</h3>
               <div>
                 <label htmlFor="collection-title" className={label}>
                   Title
@@ -347,7 +385,7 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                 <label htmlFor="collection-description" className={label}>
                   Description
                 </label>
-                <div className="mt-1">
+                <div className={formatting ? "mt-1" : "mt-1 [&_[role=toolbar]]:hidden [&_.tiptap-editor]:min-h-20"}>
                   <RichTextEditor
                     id="collection-description"
                     value={draft.description}
@@ -370,11 +408,11 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                 onMatchAll={(all) => set("matchAll", all)}
               />
 
-              {draft.type === "smart" && (
+              {draft.type === "smart" && (rulesChanged || showPreview || preview.kind === "error") && (
                 <div data-testid="collection-rules-preview" className="border-b border-line bg-surface-strong/20">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                     <div>
-                      <h3 className="text-sm font-semibold text-fg">
+                      <h3 className="-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium text-fg">
                         {rulesChanged ? "Matching products preview (unsaved)" : "Matching products preview"}
                       </h3>
                       <p className="text-xs text-muted">
@@ -391,19 +429,12 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                       <label htmlFor="preview-status-filter" className="sr-only">
                         Filter preview by product status
                       </label>
-                      <NativeSelect
+                      <SimpleSelect
                         id="preview-status-filter"
-                        aria-label="Filter preview by product status"
+                        ariaLabel="Filter preview by product status"
                         value={previewStatus}
-                        onChange={(e) => setPreviewStatus(e.target.value)}
-                        className={`${input} !w-auto min-w-[9rem]`}
-                      >
-                        {PREVIEW_STATUS_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </NativeSelect>
+                        onValueChange={(value) => setPreviewStatus(value)}
+                        className={`${input} !w-auto min-w-[9rem]`} options={PREVIEW_STATUS_OPTIONS} />
                       <button
                         type="button"
                         disabled={!builtPreviewRules || preview.kind === "loading"}
@@ -416,11 +447,11 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                     </div>
                   </div>
                   {preview.kind === "error" ? (
-                    <div role="alert" className="mx-4 mb-3 flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
+                    <div role="alert" className="mx-4 mb-3 flex items-center justify-between gap-2 banner banner-err text-xs text-danger">
                       <span>{preview.message}</span>
                       {builtPreviewRules ? (
                         <button type="button" onClick={() => void runPreview(builtPreviewRules, previewStatus)} className="font-medium underline underline-offset-2">
-                          Retry preview
+                          Try again
                         </button>
                       ) : null}
                     </div>
@@ -443,24 +474,16 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-3 border-b border-line px-4 py-3">
-                <label htmlFor="collection-sort" className="text-sm font-medium text-fg">
-                  Sort
-                </label>
-                <NativeSelect
-                  id="collection-sort"
-                  value={draft.sortOrder}
-                  onChange={(e) => set("sortOrder", e.target.value as CollectionSortOrder)}
-                  className={`${input} !w-auto min-w-[12rem]`}
-                >
-                  {SORT_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </div>
+            </section>
+
+            <section className={card}>
               <CollectionProductsCard
+                sort={<div className="flex items-center gap-2">
+                  <label htmlFor="collection-sort" className="sr-only">Sort</label>
+                  <SimpleSelect id="collection-sort" value={draft.sortOrder}
+                    onValueChange={(value) => set("sortOrder", value as CollectionSortOrder)}
+                    className={`${input} !w-auto`} options={SORT_OPTIONS.map(option => option.value === draft.sortOrder ? { ...option, label: "Sort  " + option.label } : option)} />
+                </div>}
                 products={collection.products}
                 total={collection.productsCount}
                 smart={savedSmart}
@@ -476,13 +499,8 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
               />
             </section>
 
-            <section className={`${card} space-y-3 p-4`} aria-label="Search engine listing">
-              <h3 className="text-sm font-semibold text-fg">Search engine listing</h3>
-              <div className="rounded-[var(--radius-md)] border border-line bg-surface-strong/40 p-3">
-                <p className="truncate text-sm font-medium text-info">{draft.seoTitle.trim() || draft.title || "Collection"}</p>
-                <p className="truncate text-xs text-muted">/collections/{draft.handle}</p>
-                <p className="mt-0.5 line-clamp-2 text-xs text-muted">{draft.seoDescription.trim() || "Add a description to see how it looks in search results."}</p>
-              </div>
+            <section className={`${card} space-y-3 p-4`} aria-label="Search results">
+              <h3 className="-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium text-fg">Search results</h3>
               <div>
                 <label htmlFor="seo-title" className={label}>
                   Page title
@@ -493,11 +511,11 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                 <label htmlFor="seo-description" className={label}>
                   Meta description
                 </label>
-                <textarea id="seo-description" value={draft.seoDescription} onChange={(e) => set("seoDescription", e.target.value)} rows={3} className={input} />
+                <textarea id="seo-description" placeholder="Add a description to see how it looks in search results." value={draft.seoDescription} onChange={(e) => set("seoDescription", e.target.value)} rows={2} className={input} />
               </div>
               <div>
                 <label htmlFor="seo-handle" className={label}>
-                  URL handle
+                  Web address
                 </label>
                 <input id="seo-handle" value={draft.handle} onChange={(e) => set("handle", e.target.value)} className={input} />
               </div>
@@ -506,39 +524,31 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
 
           <aside className="space-y-4">
             <section className={`${card} space-y-3 p-4`} aria-label="Publishing">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-fg">Publishing</h3>
-                <StatusBadge
-                  label={channelInfo.label}
-                  tone={channelInfo.status === "scheduled" ? "info" : "success"}
-                />
-              </div>
-              <div className="rounded-[var(--radius-md)] border border-line bg-surface-strong/30 px-3 py-2 text-xs">
-                <div className="font-medium text-fg">Sales channels</div>
-                <div className="mt-1 flex items-center justify-between text-muted">
-                  <span>{channelInfo.channel}</span>
-                  <span>{channelInfo.status === "scheduled" ? "Scheduled" : "Active"}</span>
-                </div>
+              <h3 className="-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium text-fg">Publishing</h3>
+              <div className="flex items-center justify-between gap-2 text-sm">
+                Online store
+                <StatusBadge label={channelInfo.status === "scheduled" ? "Scheduled" : "Active"}
+                  tone={channelInfo.status === "scheduled" ? "info" : "success"} />
               </div>
               <div>
                 <label htmlFor="collection-publish-date" className={label}>
-                  Schedule availability (UTC)
+                  Publish date (UTC)
                 </label>
-                <input
+                <SharedInput
                   id="collection-publish-date"
-                  type="datetime-local"
-                  value={draft.publishDate}
-                  onChange={(e) => set("publishDate", e.target.value)}
+                  placeholder="Publish immediately"
+                  value={draft.publishDate.replace("T", " ")}
+                  onChange={(e) => set("publishDate", e.target.value.replace(" ", "T"))}
                   className={input}
                 />
-                <p className="mt-1 text-xs text-muted">
-                  Leave empty to publish immediately. Set a future date to hide until then.
+                <p className="mt-1 text-[13px] text-dim">
+                  Set a later date to hide the collection until then.
                 </p>
                 {draft.publishDate ? (
                   <button
                     type="button"
                     onClick={() => set("publishDate", "")}
-                    className="mt-1.5 text-xs font-medium text-fg underline underline-offset-4"
+                    className="mt-1.5 text-sm font-normal text-dim underline underline-offset-4"
                   >
                     Publish immediately
                   </button>
@@ -547,8 +557,21 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
             </section>
 
             <section className={`${card} p-4`} aria-label="Collection image">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-fg">Image</h3>
+              <h3 className="-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium text-fg">Image</h3>
+              {uploadError ? (
+                <div role="alert" className="mb-2 banner banner-err text-xs text-danger">
+                  {uploadError}
+                </div>
+              ) : null}
+              {imagePreviewUrl ? (
+                <figure>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={imagePreviewUrl} alt={draft.imageAlt} className="w-full rounded-[var(--radius-md)] border border-line object-cover" />
+                </figure>
+              ) : null}
+              <label htmlFor="collection-image-alt" className={`${label} mt-3`}>Alt text</label>
+              <input id="collection-image-alt" value={draft.imageAlt} onChange={(e) => set("imageAlt", e.target.value)} className={input} />
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 <input
                   ref={imageFileRef}
                   type="file"
@@ -563,25 +586,12 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                   onClick={() => imageFileRef.current?.click()}
                   className={btn.secondary}
                 >
-                  <Upload className="size-3.5" aria-hidden />
                   {uploadingImage ? "Uploading…" : "Upload image"}
                 </button>
-              </div>
-              {uploadError ? (
-                <div role="alert" className="mb-2 rounded-[var(--radius-sm)] border border-danger/30 bg-danger-soft px-2.5 py-1.5 text-xs text-danger">
-                  {uploadError}
-                </div>
+              {draft.imageUrl ? (
+                <button type="button" onClick={() => setDraft((d) => ({ ...d, imageUrl: "", imageAlt: "" }))} className="mt-2 text-[13px] font-medium text-muted">Remove image</button>
               ) : null}
-              {imagePreviewUrl ? (
-                <figure>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={imagePreviewUrl} alt={draft.imageAlt} className="w-full rounded-[var(--radius-md)] border border-line object-cover" />
-                </figure>
-              ) : (
-                <div className="flex h-28 items-center justify-center rounded-[var(--radius-md)] border border-dashed border-line-strong text-dim">
-                  <ImageIcon className="size-6" aria-hidden />
-                </div>
-              )}
+              </div>
               <label htmlFor="collection-image-url" className={`${label} mt-3`}>Image address</label>
               <input id="collection-image-url" value={draft.imageUrl} onChange={(e) => set("imageUrl", e.target.value)} placeholder="https://" className={input} />
               {draft.imageUrl.trim() && !draft.imageUrl.trim().startsWith("https://") ? (
@@ -589,21 +599,11 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
                   Collection images require an <code>https://</code> address when saving (configure HTTPS media storage or enter an <code>https://</code> URL).
                 </p>
               ) : null}
-              <label htmlFor="collection-image-alt" className={`${label} mt-3`}>Alt text</label>
-              <input id="collection-image-alt" value={draft.imageAlt} onChange={(e) => set("imageAlt", e.target.value)} className={input} />
-              {draft.imageUrl ? (
-                <button type="button" onClick={() => setDraft((d) => ({ ...d, imageUrl: "", imageAlt: "" }))} className="mt-2 text-xs font-medium text-danger underline underline-offset-4">Remove image</button>
-              ) : null}
             </section>
 
             <section className={`${card} space-y-1.5 p-4`} aria-label="Theme template">
-              <h3 className="text-sm font-semibold text-fg">Theme template</h3>
-              <div className="rounded-[var(--radius-md)] border border-line bg-surface-strong/30 px-3 py-2 text-xs text-fg">
-                Default collection
-              </div>
-              <p className="text-xs text-muted">
-                Custom collection template suffixes are not enabled on this store; the storefront renders the default collection template.
-              </p>
+              <h3 className="-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium text-fg">Theme template</h3>
+              <select aria-label="Theme template" className={input} disabled><option>Default collection</option></select>
             </section>
           </aside>
         </div>

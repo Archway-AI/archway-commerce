@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ExternalLink, PackageCheck, RefreshCw } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { DetailLayout } from "../../../../components/detail.tsx";
 import { PlainBadge } from "../../../../components/badges.tsx";
 import { Page } from "../../../../components/page.tsx";
@@ -9,7 +9,7 @@ import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ReturnView } from "../../../../lib/engine-types.ts";
 import { formatMoney } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
-import { longDateTime } from "../../../../lib/relative.ts";
+import { shortDateTime } from "../../../../lib/relative.ts";
 import { canCancelReturn, humanReason, returnStatusMeta } from "../../../../lib/returns.ts";
 import { canWrite } from "../../../../lib/staff-roles.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
@@ -23,10 +23,10 @@ export const dynamic = "force-dynamic";
 
 type TimelineItem = { at: string; title: string; detail: string };
 
-const card = "rounded-[var(--radius-lg)] border border-line bg-surface p-3";
-const cardTitle = "text-[13px] font-semibold text-fg";
+const card = "rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] px-4 py-3 [&>h2]:-mx-4 [&>h2]:mb-3 [&>h2]:border-b [&>h2]:border-line [&>h2]:px-4 [&>h2]:pb-3 [&>h2]:text-sm [&>h2]:font-medium";
+const cardTitle = "text-sm font-medium text-fg";
 const row = "flex items-baseline justify-between gap-3";
-const chip = "rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-xs font-normal text-fg";
+const chip = "text-xs font-normal text-muted";
 
 export default async function ReturnDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const session = await requireServerSession();
@@ -96,12 +96,12 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
       title={ret.name}
       breadcrumb={[{ label: "Returns", href: "/returns" }]}
       badges={
-        <span className="flex flex-wrap items-center gap-1.5">
-          <PlainBadge label={status.label} tone={status.tone} />
-          {ret.isExchange && <PlainBadge label="Exchange" tone="info" />}
+        <span className="flex flex-wrap items-center gap-1.5 [&>span]:text-[13px]! [&>span]:font-normal!">
+          <PlainBadge label={ret.status === "REQUESTED" ? "Requested" : ret.status === "OPEN" ? "Open" : status.label} tone={status.tone} />
+          {ret.isExchange && ret.status !== "OPEN" && <PlainBadge label="Exchange" tone="info" />}
         </span>
       }
-      subtitle={`Requested ${longDateTime(ret.requestedAt, timeZone)} from ${ret.source === "customer_portal" ? "the customer portal" : "admin"} for order ${ret.order.name}`}
+      subtitle={`Requested ${shortDateTime(ret.requestedAt, timeZone)} from ${ret.source === "customer_portal" ? "the customer portal" : "admin"} for order ${ret.order.name}`}
       primary={mayWrite && (
         <ReturnActions returnData={ret} canCancel={canCancelReturn(ret, prepaid?.labels ?? [])} balanceDueMinor={collectable.toString()} refundableMinor={refundable.toString()} />
       )}
@@ -117,48 +117,53 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
             )}
 
             <section className={card} aria-label="Return items">
-              <h2 className={cardTitle}>Return items ({ret.totalQuantity})</h2>
-              <ul className="mt-2 divide-y divide-line">
-                {ret.returnLineItems.map((item) => (
-                  <li key={item.id} className="flex flex-wrap items-start justify-between gap-3 py-2.5 text-[13px] first:pt-0 last:pb-0">
-                    <div className="min-w-0">
-                      <p className="font-medium text-fg">
-                        {item.lineItem?.title ?? "Order item"}
-                        {item.lineItem?.variantTitle && item.lineItem.variantTitle !== "Default Title" && <span className={`ml-1.5 ${chip}`}>{item.lineItem.variantTitle}</span>}
-                      </p>
-                      {item.lineItem?.sku && <p className="mt-0.5 text-xs text-muted">SKU: {item.lineItem.sku}</p>}
-                      <p className="mt-1 text-xs text-muted">
-                        Reason: <span className="text-fg">{humanReason(item.returnReason)}</span>
-                        {item.customerNote ? ` · “${item.customerNote}”` : ""}
-                      </p>
-                      {!canceled && item.restockingFee && Number(item.restockingFee.amountMinor) > 0 && (
-                        <p className="mt-0.5 text-xs text-muted">Restocking fee ({item.restockingFee.percentage}%): {money(item.restockingFee.amountMinor)}</p>
-                      )}
-                    </div>
-                    <div className="text-right text-xs">
-                      <p className="font-medium text-fg">Qty {item.quantity}</p>
-                      <p className="text-muted">{item.processedQuantity} received · {item.restockedQuantity} restocked</p>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              <h2 className={cardTitle}>Return items</h2>
+              <div className="-mx-3 mt-2">
+              <div className="min-w-0 max-w-full overflow-x-auto">
+                <table className="w-full text-left text-sm [&_tr>:first-child]:pl-4 [&_tr>:last-child]:pr-4">
+                  <thead className="text-xs text-dim [&_th]:font-normal"><tr>
+                    <th scope="col" className="py-2 sm:w-1/2">Product</th><th scope="col" className="sm:w-1/4">Reason</th>
+                    <th scope="col" className="text-right">Quantity</th><th scope="col" className="text-right">Value</th>
+                  </tr></thead>
+                  <tbody>{ret.returnLineItems.map(item => {
+                    const price = item.lineItem?.unitPriceMinor;
+                    return (
+                      <tr key={item.id} className="border-t border-line">
+                        <td className="py-3 pr-2 wrap-anywhere">
+                          <p className="font-medium">{item.lineItem?.title ?? "Order item"}</p>
+                          {item.lineItem?.variantTitle && item.lineItem.variantTitle !== "Default Title" && <span className={chip}>{item.lineItem.variantTitle}</span>}
+                          {item.lineItem?.sku && <p className="text-xs text-muted">SKU: {item.lineItem.sku}</p>}
+                          {item.customerNote && <p className="text-xs text-muted">{item.customerNote}</p>}
+                          {!canceled && item.restockingFee && Number(item.restockingFee.amountMinor) > 0 && <p className="text-xs text-muted">Restocking fee ({item.restockingFee.percentage}%): {money(item.restockingFee.amountMinor)}</p>}
+                        </td>
+                        <td className="pr-2">{humanReason(item.returnReason)}</td>
+                        <td className="text-right">{item.quantity}
+                          {ret.status !== "REQUESTED" && <p className="text-xs text-muted">{item.processedQuantity} received · {item.restockedQuantity} restocked</p>}
+                        </td>
+                        <td className="pl-2 text-right" title={price == null ? undefined : `${money(price)} each`}>{price == null ? "—" : money(BigInt(price) * BigInt(item.quantity))}</td>
+                      </tr>
+                    );
+                  })}</tbody>
+                </table>
+              </div>
+              </div>
+
             </section>
 
             {ret.isExchange && (
-              <section className={card} aria-label="Exchange items">
+              <section className={card} aria-label="Replacement items">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h2 className={cardTitle}>Exchange items</h2>
-                    <p className="mt-0.5 text-xs text-muted">Replacement items reserve stock when the return is approved and ship on a new fulfillment.</p>
+                    <h2 className={cardTitle}>Replacement items</h2>
+                    {ret.status === "REQUESTED" && <p className="mt-0.5 text-xs text-muted">Replacement items reserve stock when the return is approved and ship on a new fulfillment.</p>}
                   </div>
                   <Link href={`/orders/${ret.order.number}`} className="text-xs font-medium text-fg hover:underline">Fulfill on order {ret.order.name}</Link>
                 </div>
                 <ul className="mt-2 divide-y divide-line">
                   {ret.exchangeLineItems.map((ex) => (
-                    <li key={ex.id} className="flex flex-wrap items-start justify-between gap-3 py-2.5 text-[13px] first:pt-0 last:pb-0">
+                    <li key={ex.id} className="flex flex-wrap items-start justify-between gap-3 py-2.5 text-sm first:pt-0 last:pb-0">
                       <div>
                         <p className="flex items-center gap-1.5 font-medium text-fg">
-                          <RefreshCw className="size-3.5 text-muted" aria-hidden="true" />
                           {ex.title}
                           {ex.variantTitle && ex.variantTitle !== "Default Title" && <span className={chip}>{ex.variantTitle}</span>}
                         </p>
@@ -167,7 +172,6 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
                           <PlainBadge label={ex.stockReservedAt ? "Stock reserved" : "Awaiting approval"} tone={ex.stockReservedAt ? "success" : "warning"} />
                           {ex.fulfillmentOrderStatus && (
                             <span className="inline-flex items-center gap-1 text-muted">
-                              <PackageCheck className="size-3.5" aria-hidden="true" />
                               Fulfillment: {ex.fulfillmentOrderStatus.replace(/_/g, " ")}
                             </span>
                           )}
@@ -185,7 +189,7 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
             )}
 
             {labelsRead.ok && prepaid ? (
-              <ReturnLabelCard orderId={ret.order.id} returnId={ret.id} labels={prepaid.labels} data={{ providerConfigured: labelsRead.data.providerConfigured, packages: labelsRead.data.packages }} currency={cur} timeZone={timeZone} canBuy={mayBuyLabel && prepaid.canBuy} />
+              <div className="[&_h2]:text-sm! [&_h2]:font-medium! [&_[data-testid=label-provider-hint]]:mt-4 [&_[data-testid=label-provider-hint]]:mb-4"><ReturnLabelCard orderId={ret.order.id} returnId={ret.id} labels={prepaid.labels} data={{ providerConfigured: labelsRead.data.providerConfigured, packages: labelsRead.data.packages }} currency={cur} timeZone={timeZone} canBuy={mayBuyLabel && prepaid.canBuy} /></div>
             ) : (
               <section className={card} aria-label="Return shipping label">
                 <h2 className={cardTitle}>Return shipping label</h2>
@@ -193,17 +197,36 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
               </section>
             )}
 
+            <section className={card} aria-label="Timeline">
+              <h2 className="mb-2 text-sm font-medium text-fg">Timeline</h2>
+              <ol className="space-y-2.5 border-l border-line pl-4">
+                {timeline.map((entry, idx) => (
+                  <li key={`${entry.at}-${idx}`} className="relative flex items-start justify-between gap-3 text-sm">
+                    <span className="absolute -left-[19px] top-1.5 size-1.5 rounded-full bg-muted" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-fg">{entry.title}</p>
+                      <p className="text-xs text-muted">{entry.detail}</p>
+                    </div>
+                    <span className="shrink-0 text-xs text-muted">{shortDateTime(entry.at, timeZone)}</span>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          </>
+        }
+        aside={
+          <>
             <section className={card} aria-label="Summary">
               <h2 className={`${cardTitle} mb-2`}>Summary</h2>
               {canceled ? (
-                <p className="text-[13px]">No refund or payment is due for this canceled return.</p>
+                <p className="text-sm">No refund or payment is due for this canceled return.</p>
               ) : (
                 <dl className="space-y-1.5 text-[13px]">
-                  <div className={row}><dt className="text-muted">Return items value</dt><dd>{money(ret.financialSummary.returnValueMinor)}</dd></div>
+                  <div className={row}><dt className="text-muted">{ret.isExchange ? "Return items" : "Return items value"}</dt><dd>{money(ret.financialSummary.returnValueMinor)}</dd></div>
                   {BigInt(ret.financialSummary.restockingFeeMinor) > 0n && <div className={row}><dt className="text-muted">Restocking fee</dt><dd>-{money(ret.financialSummary.restockingFeeMinor)}</dd></div>}
                   {BigInt(ret.financialSummary.returnShippingFeeMinor) > 0n && <div className={row}><dt className="text-muted">Return shipping fee</dt><dd>-{money(ret.financialSummary.returnShippingFeeMinor)}</dd></div>}
-                  {ret.isExchange && <div className={row}><dt className="text-muted">Exchange items subtotal</dt><dd>{money(ret.financialSummary.exchangeTotalMinor)}</dd></div>}
-                  <div className={`${row} border-t border-line pt-2 font-semibold`}>
+                  {ret.isExchange && <div className={row}><dt className="text-muted">Replacement items</dt><dd>{money(ret.financialSummary.exchangeTotalMinor)}</dd></div>}
+                  <div className={`${row} ${ret.isExchange ? "" : "border-t border-line pt-2 text-sm font-medium"}`}>
                     <dt>{net > 0n ? "Balance to collect" : net < 0n ? "Estimated refund" : "Net difference"}</dt>
                     <dd>{net === 0n ? "Even exchange" : money(net > 0n ? net : -net)}</dd>
                   </div>
@@ -216,7 +239,7 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
                   <ul className="space-y-2 text-xs">
                     {ret.settlements.map((s) => (
                       <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-line px-3 py-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <PlainBadge label={s.status} tone={s.status === "succeeded" ? "success" : s.status === "pending" ? "warning" : "critical"} />
                           <span className="font-medium text-fg">{s.direction === "charge" ? "Exchange charge" : "Refund"} · {formatMoney(s.amountMinor, s.currency)}</span>
                           <span className="text-muted">({s.method.replace(/_/g, " ")})</span>
@@ -233,38 +256,18 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
               )}
             </section>
 
-            <section aria-label="Timeline">
-              <h2 className="mb-2 text-[13px] font-semibold text-fg">Timeline</h2>
-              <ol className="space-y-2.5 border-l border-line pl-4">
-                {timeline.map((entry, idx) => (
-                  <li key={`${entry.at}-${idx}`} className="relative flex items-start justify-between gap-3 text-[13px]">
-                    <span className="absolute -left-[21px] top-1.5 size-2 rounded-full bg-fg" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <p className="text-fg">{entry.title}</p>
-                      <p className="text-xs text-muted">{entry.detail}</p>
-                    </div>
-                    <span className="shrink-0 text-xs text-muted">{longDateTime(entry.at, timeZone)}</span>
-                  </li>
-                ))}
-              </ol>
-            </section>
-          </>
-        }
-        aside={
-          <>
             <div className={card}>
               <h2 className={`${cardTitle} mb-1.5`}>Order</h2>
-              <p className="text-[13px]"><Link href={`/orders/${ret.order.number}`} className="font-medium text-fg hover:underline">Order {ret.order.name}</Link></p>
-              <p className="text-xs text-muted">Currency: {cur}</p>
+              <p className="flex justify-between text-[13px] text-muted">{ret.order.number}<Link href={`/orders/${ret.order.number}`} className="font-medium text-fg underline">Open order</Link></p>
             </div>
             <div className={card}>
               <h2 className={`${cardTitle} mb-1.5`}>Customer</h2>
-              <p className="text-[13px] font-medium text-fg">{ret.order.email ?? "No email"}</p>
+              <p className="text-sm font-medium text-fg wrap-anywhere">{ret.order.email ?? "No email"}</p>
               <p className="text-xs text-muted">Requested by {ret.source === "customer_portal" ? "the customer" : ret.requestedBy}</p>
             </div>
             <div className={card}>
               <h2 className={`${cardTitle} mb-1.5`}>Notes</h2>
-              <p className="text-[13px] text-fg">{ret.note || <span className="text-xs text-muted">No notes</span>}</p>
+              <p className="text-sm text-fg">{ret.note || <span className="text-[13px] text-muted">No notes</span>}</p>
             </div>
           </>
         }

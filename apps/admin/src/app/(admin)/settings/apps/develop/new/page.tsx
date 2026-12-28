@@ -1,3 +1,4 @@
+import AppsPage from "../../page.tsx";
 import type { Metadata } from "next";
 import { engineOrgFetch } from "../../../../../../lib/engine.ts";
 import type { ScopesResponse } from "../../../../../../lib/engine-types.ts";
@@ -28,13 +29,14 @@ export default async function NewAppPage() {
   const scopes = scopesRes.ok ? scopesRes.data.scopes : [];
 
   return (
-    <SettingsFrame title="Create an app" back={BACK}>
+    <>
+      <AppsPage />
       {!scopesRes.ok && (
         <div role="alert" className="banner banner-err">
           The list of access options could not be loaded. Reload the page to try again.
         </div>
       )}
       <AppForm mode="create" scopes={scopes} defaultDeveloper={orgName} />
-    </SettingsFrame>
+    </>
   );
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { useId, useRef, useState } from "react";
 import { Field, inputClass, NoticeBanner } from "../../../../components/settings-screen.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
@@ -43,7 +44,7 @@ function AddLocationForm({ retry, defaultCountry, close }: { retry: SettingsRetr
         if (busy || finished) return;
         void run("/locations", { method: "POST", body }, "Location added.");
       }}>
-        <div className="space-y-3 p-4">
+        <div className="space-y-3">
           {notice && <NoticeBanner notice={notice} />}
           {!finished && (
             <fieldset disabled={busy} className="space-y-3">
@@ -58,7 +59,7 @@ function AddLocationForm({ retry, defaultCountry, close }: { retry: SettingsRetr
                 onChange={(key, value) => setValues({ ...values, address: { ...values.address, [key]: value } })}
               />
               <label className="flex min-h-11 items-center gap-2 text-sm">
-                <input type="checkbox" checked={values.fulfillsOnlineOrders} onChange={(e) => setValues({ ...values, fulfillsOnlineOrders: e.target.checked })} />
+                <SharedCheckbox checked={values.fulfillsOnlineOrders} onCheckedChange={selectedValue => setValues({ ...values, fulfillsOnlineOrders: selectedValue === true })} />
                 Fulfill online orders from this location
               </label>
             </fieldset>

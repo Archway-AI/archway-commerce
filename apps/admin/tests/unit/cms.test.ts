@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SectionRichText } from "../../src/app/(admin)/content/section-rich-text.tsx";
 import { expect, test } from "vitest";
-import { contentStatus, contentWriteError, relativeUpdate, type ContentRecord } from "../../src/lib/cms.ts";
+import { updatedOn, contentStatus, contentWriteError, relativeUpdate, type ContentRecord } from "../../src/lib/cms.ts";
 
 const clock = Date.parse("2026-12-07T12:00:00Z");
 const page: ContentRecord = { id: "page", title: "Shipping", handle: "shipping", version: 1 };
@@ -33,4 +33,11 @@ test("stored rich text with unknown children still exposes its editable text", (
   ] });
   const html = renderToStaticMarkup(createElement(SectionRichText, { name: "Body", raw, required: true, onChange() {} }));
   expect(html).toContain(">Kept</textarea>");
+});
+
+test("updated day follows UTC even if the timestamp includes a local offset", () => {
+  expect(updatedOn("2026-12-07T22:30:00-05:00", "2026-12-08")).toBe(true);
+  expect(updatedOn("2026-12-07T22:30:00-05:00", "2026-12-07")).toBe(false);
+  expect(updatedOn(undefined, "2026-12-07")).toBe(false);
+  expect(updatedOn(undefined, "")).toBe(true);
 });

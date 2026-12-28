@@ -31,7 +31,7 @@ export default async function EditPurchaseOrderPage({ params }: { params: Promis
     unitCost: l.unitCost.amount,
   }));
   return (
-    <PageFrame title={`Edit ${po.name}`} back={{ href: `/inventory/purchase-orders/${id}`, label: po.name }}>
+    <PageFrame title={`Edit draft ${po.name}`} back={{ href: "/inventory/purchase-orders", label: "Purchase orders" }}>
       <PurchaseOrderForm mode="edit" purchaseOrder={po} shopCurrency={shop.currencyCode} locations={locations.map((l) => ({ id: l.id, name: l.name }))} initialLines={lines} />
     </PageFrame>
   );

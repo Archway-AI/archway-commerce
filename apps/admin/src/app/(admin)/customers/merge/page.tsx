@@ -1,7 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
-import { ArrowLeft } from "lucide-react";
-import { PageHeader } from "../../../../components/ui.tsx";
+import { Page } from "../../../../components/page.tsx";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { MergeClient } from "./merge-client.tsx";
 
@@ -22,17 +20,7 @@ export default async function MergeCustomersPage({ searchParams }: { searchParam
 
   return (
     <div>
-      <Link
-        href="/customers"
-        className="mb-3 inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-fg"
-      >
-        <ArrowLeft className="size-3.5" aria-hidden="true" />
-        Customers
-      </Link>
-      <PageHeader
-        title="Merge customers"
-        description="Combine two customer records into one. The customer you keep takes over the other one's history."
-      />
+      <Page title="Merge customers" breadcrumb={[{ label: "Customers", href: "/customers" }]} />
       <MergeClient initialOneId={initialOneId} initialTwoId={initialTwoId} />
     </div>
   );

@@ -5,7 +5,7 @@ export type AppsView = "all" | "installed" | "uninstalled";
 export const APPS_VIEWS: readonly { id: AppsView; label: string }[] = [
   { id: "all", label: "All" },
   { id: "installed", label: "Installed" },
-  { id: "uninstalled", label: "Uninstalled" },
+  { id: "uninstalled", label: "Not installed" },
 ];
 
 export function parseView(value: string | undefined): AppsView {
@@ -15,13 +15,13 @@ export function parseView(value: string | undefined): AppsView {
 /** Filter the apps table by All, Installed or Uninstalled. */
 export function AppsViewTabs({ active }: { active: AppsView }) {
   return (
-    <nav aria-label="Apps view" className="flex gap-1 border-b border-line px-2">
+    <nav aria-label="Apps view" className="flex flex-wrap gap-1">
       {APPS_VIEWS.map((view) => (
         <Link
           key={view.id}
           href={view.id === "all" ? "/settings/apps" : `/settings/apps?view=${view.id}`}
           aria-current={active === view.id ? "page" : undefined}
-          className={`-mb-px border-b-2 px-3 py-2 text-sm font-medium ${active === view.id ? "border-primary text-fg" : "border-transparent text-muted hover:text-fg"}`}
+          className={`rounded-md px-3 py-1 text-[13px] leading-5 ${active === view.id ? "bg-surface-strong font-medium text-fg" : "text-muted hover:text-fg"}`}
         >
           {view.label}
         </Link>

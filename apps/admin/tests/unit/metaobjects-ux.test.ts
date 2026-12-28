@@ -3,6 +3,7 @@ import type { MetaobjectDefinitionView } from "../../src/lib/custom-data.ts";
 import {
   buildMetaobjectFieldsPayload,
   entryDisplayName,
+  entryChangeLabel,
   fieldInputKind,
   filterMetaobjectEntries,
   initialFieldDrafts,
@@ -147,4 +148,13 @@ describe("metaobjects UX helpers", () => {
       hero: null,
     });
   });
+});
+
+it("distinguishes publishing from activation and keeps unresolved changes distinct", () => {
+  expect(entryChangeLabel("active", "saved", true)).toBe("Published");
+  expect(entryChangeLabel("active", "saved", false)).toBe("Set active");
+  expect(entryChangeLabel("active", "failed", true)).toBe("Could not publish");
+  expect(entryChangeLabel("active", "pending", true)).toBe("Awaiting approval");
+  expect(entryChangeLabel("active", "unknown", true)).toBe("Not confirmed");
+  expect(entryChangeLabel("draft", "failed", true)).toBe("Could not set draft");
 });

@@ -6,10 +6,11 @@ import type { RoutedShop } from "../shop/resolve.ts";
 import type { Db } from "../db/client.ts";
 import { shops } from "../db/schema.ts";
 import { esc, logoHosts, page, safeLogoUrl, siteHeader, summaryHtml, formatMoney } from "./pages.ts";
+import { customTipLimit } from "./tip.ts";
 import { storedExponent } from "../money/currencies.ts";
 import { assetUrl, STRIPE_ENTRY } from "./asset-names.ts";
 import type { PaymentProviderId } from "./asset-names.ts";
-import { addressFormat, countryName, deliveryFieldsHtml, formatKeyOf, requiredAttr } from "./address-format.ts";
+import { addressFormat, countryName, deliveryFieldsHtml, phoneField, formatKeyOf, requiredAttr } from "./address-format.ts";
 import type { Brand, SummaryLine } from "./pages.ts";
 import { checkoutAnalytics, checkoutCatalog } from "./analytics-data.ts";
 import type { PageShop } from "./page-data.ts";
@@ -437,16 +438,18 @@ export function checkoutPage({ checkout: c, clientSecret, sessionId, publishable
   // A pre-order charges its deposit now and its balance later (src/subscriptions/deferred.ts): what is due is the total less that balance.
   const balance = deferredBalance(c.lines);
   const payNow = subtractMinor(subtractMinor(trial?.totalMinor ?? c.totalMinor, tenderMinor), balance?.remainingMinor ?? 0n);
-  const payLabel = trial ? (payNow > 0n ? "Start trial and pay" : "Start free trial") : offer ? "Subscribe and pay" : "Pay now";
+  const payLabel = trial ? (payNow > 0n ? "Start trial and pay" : "Start free trial") : offer ? "Subscribe and pay" : c.storeCreditMinor ? "Pay" : "Pay now";
   const hasTender = tenderMinor > 0n;
-  const providerAddress = usesFrozenDeliveryAddress(c.landedCostMode, client?.provider) && c.shipping && c.deliveryAddress ? c.deliveryAddress : null;
-  const collectAddress = c.shipping && !((hasTender || providerAddress) && c.deliveryAddress);
+  const providerAddress = (hasTender || usesFrozenDeliveryAddress(c.landedCostMode, client?.provider)) && c.shipping && c.deliveryAddress ? c.deliveryAddress : null;
+  const collectAddress = c.shipping && !providerAddress;
   const addressElement = hasAddressElement(c, addressAutocomplete);
   const layout = theme?.layout;
   const compact = layout?.headerLayout === "inline" || layout?.colorScheme === "dark";
+  const returnToCart = cartUrl ?? `${storefrontUrl}/cart`;
+  const cartLinkStyle = layout?.cartLinkStyle ?? "text";
   const shell = {
-    shopName: context.shopName, logoUrl: context.logoUrl, homeUrl: storefrontUrl,
-    cartUrl: cartUrl ?? `${storefrontUrl}/cart`, layout,
+    shopName: context.shopName, logoUrl: context.logoUrl, homeUrl: storefrontUrl, shopNavigation: "guest" as const,
+    cartUrl: cartLinkStyle === "icon" ? returnToCart : undefined, layout,
   };
   const header = layout?.headerLayout === "inline" ? siteHeader(shell) : "";
   const summary = summaryHtml({
@@ -456,7 +459,7 @@ export function checkoutPage({ checkout: c, clientSecret, sessionId, publishable
     storeCredit: c.storeCreditAvailableMinor && c.storeCreditAvailableMinor > 0n ? { availableMinor: c.storeCreditAvailableMinor, applied: Boolean(c.useStoreCredit) } : undefined,
     totalMinor: payNow,
     // Tax follows the delivery address on a page that asks for one: until the Session has it, the figure is an estimate.
-    checkout: { estimatedTax: Boolean(collectAddress), compact, subscription: Boolean(offer),
+    checkout: { estimatedTax: Boolean(collectAddress), hasShippingRate: !trial && Boolean(c.offer?.options.length || c.offer?.shipments?.length), compact, subscription: Boolean(offer),
       ...(balance && balance.remainingMinor > 0n ? { deferred: { remainingMinor: balance.remainingMinor, due: balanceDue(balance.terms) } } : {}) },
   });
   const total = esc(formatMoney(payNow, c.currency));
@@ -477,7 +480,11 @@ export function checkoutPage({ checkout: c, clientSecret, sessionId, publishable
   const checked = acceptsMarketing ?? (destination.list.length > 0 && preselect.includes(destination.first));
   const marketing = preselect.length ? ` data-marketing-countries="${esc(preselect.join(" "))}"` : "";
   const delivery = providerAddress
-    ? `<section class="step"><h2>Delivery</h2><p>${esc([providerAddress.address1, providerAddress.address2, providerAddress.city, providerAddress.provinceCode, providerAddress.zip, providerAddress.countryCode].filter(Boolean).join(", "))}</p></section>`
+    ? `<section class="step"><h2>Delivery</h2>
+<label class="field">Address<input readonly value="${esc([providerAddress.address1, providerAddress.address2].filter(Boolean).join(", ") || "Not known")}"></label>
+<div class="row row-2"><label class="field">City<input readonly value="${esc([providerAddress.city, providerAddress.provinceCode].filter(Boolean).join(", ") || "Not known")}"></label>
+<label class="field">Postal code<input readonly value="${esc(providerAddress.zip || "Not known")}"></label></div>
+<label class="field">Country<select disabled><option selected>${esc(countryName(providerAddress.countryCode))}</option></select></label></section>`
     : collectAddress ? `
 ${deliverySection(c, destination, addressElement, compact)}
 ${c.offer?.shipments?.length ? shipmentMethods(c) : hasTender ? "" : c.mode === "subscription" ? subscriptionMethods(c) : `<section class="step" id="shipping-method" data-archway-slot="shipping-method" aria-labelledby="method-h"><h2 id="method-h">Shipping method</h2>
@@ -490,12 +497,14 @@ ${c.offer?.shipments?.length ? shipmentMethods(c) : hasTender ? "" : c.mode === 
     : c.landedCostMode === "dap" ? `<p>Duties and taxes will be collected on delivery.${c.landedCostEstimateMinor != null ? ` Estimated at ${esc(formatMoney(c.landedCostEstimateMinor, c.currency))}.` : ""}</p>` : "";
   const tipping = c.tipping;
   const digits = tipping?.tippingEnabled ? storedExponent(c.currency) : 0;
+  const maxTip = tipping?.tippingEnabled && tipping.tippingCustomEnabled
+    ? customTipLimit(tipping, subtractMinor(c.subtotalMinor, c.discountMinor)) : 0n;
   const tipForm = tipping?.tippingEnabled ? `<form class="step" id="tip-form" method="post">
-<fieldset class="methods"><legend>${esc(tipping.tippingLabel ?? "Add a tip")}</legend>
-<div class="discount-row"><button class="button secondary" formnovalidate name="bps" value="0">No tip</button>
+<fieldset class="methods"><legend${tipping.tippingLabel ? "" : ' class="sr-only"'}>${esc(tipping.tippingLabel ?? "Add a tip")}</legend>
+<div class="discount-row"><button class="button secondary no-tip" formnovalidate name="bps" value="0">No tip</button>
 ${tipping.tippingPresets.map(bps => `<button class="button secondary" formnovalidate name="bps" value="${bps}">${bps / 100}%</button>`).join("")}</div>
-${tipping.tippingCustomEnabled ? `<label class="field">Custom tip (${esc(c.currency)}, up to ${tipping.tippingMaxBps / 100}%)<input name="amount" inputmode="decimal" data-digits="${digits}" pattern="[0-9]+${digits ? `([.,][0-9]{1,${digits}})?` : ""}" maxlength="16" required><input type="hidden" name="minor"></label>
-<button class="button secondary" name="bps" value="custom">Apply tip</button>` : ""}</fieldset></form>` : "";
+${tipping.tippingCustomEnabled ? `<details class="custom-tip"><summary>Custom tip</summary><label class="field">Custom tip (${esc(c.currency)}, up to ${esc(formatMoney(maxTip, c.currency))})<input name="amount" inputmode="decimal" data-limit="${maxTip}" aria-describedby="tip-error" data-maximum="${esc(formatMoney(maxTip, c.currency))}" data-digits="${digits}" pattern="[0-9]+${digits ? `([.,][0-9]{1,${digits}})?` : ""}" maxlength="16" required><input type="hidden" name="minor"></label><p class="field-error" id="tip-error" role="alert"></p>
+<button class="button secondary" name="bps" value="custom">Apply tip</button></details>` : ""}</fieldset></form>` : "";
   const appearance = theme?.style ? ` data-stripe-appearance="${esc(JSON.stringify(theme.stripeAppearance))}"` : "";
   const visible = (placement: "ACCELERATED_CHECKOUT" | "PAYMENT_METHOD") =>
     c.paymentMethods?.filter(method => method.placements?.includes(placement)).map(method => method.key).join(",");
@@ -505,22 +514,25 @@ ${tipping.tippingCustomEnabled ? `<label class="field">Custom tip (${esc(c.curre
     : !client || client.provider === "stripe" ? ` data-express-wallets="${esc(visible("ACCELERATED_CHECKOUT") ?? "")}"` : "";
   const body = `<div class="layout${compact ? " compact" : ""}" id="checkout-root"${methodOrder}${c.landedCostMode === "ddp" ? ` data-ddp="1"` : ""}${appearance}${marketing}${fakeStripe ? ` data-stripe-src="${ASSET_PATH}/fake-stripe.js"` : ""}${stripeAccount ? ` data-stripe-account="${esc(stripeAccount)}"` : ""} data-publishable-key="${esc(publishableKey)}" data-client-secret="${esc(clientSecret)}" data-session-id="${esc(sessionId)}"${c.successUrl ? ` data-success-url="${esc(c.successUrl)}"` : ""}${clientAttributes(client)}${fraudDevice ? ` data-fraud-session="${esc(fraudDevice.sessionId)}"` : ""} data-gift-card="${hasTender ? "1" : "0"}"${c.mode === "subscription" ? ` data-subscription="1"` : ""} data-shipping="${collectAddress ? "1" : "0"}" data-phone="${esc(c.shippingPhone)}" data-currency="${esc(c.currency)}" data-analytics="${esc(JSON.stringify(analytics))}"${assumeConsent ? ` data-assume-consent="1"` : ""}${consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${addressElement ? ` data-address-autocomplete="1"` : ""}${withPixels ? ` data-pixels="${esc(JSON.stringify(withPixels))}"` : ""}>
 ${header}<main id="main" class="form-col">
-${tipForm}<form id="checkout-form" novalidate aria-label="Checkout">
+<h1>Checkout</h1>
+<form id="checkout-form" novalidate aria-label="Checkout">
 ${blocks?.html.before_express_checkout ?? ""}<section class="step" id="express" data-archway-slot="express-pay" aria-labelledby="express-h" hidden><h2 id="express-h"${compact ? "" : ` class="sr-only"`}>Express checkout</h2>${offer ? `<p class="renewal">${offer.terms}</p>` : ""}<div id="express-element" class="slot"></div><p class="or"><span>${compact ? "OR" : "or pay another way"}</span></p></section>
-${contactSection(c.buyerEmail, checked, c.formSettings?.emailMarketingLabel, compact, emailMarketingEnabled)}${delivery}${duties}
-<section class="step" data-archway-slot="payment" aria-labelledby="payment-h"><h2 id="payment-h">Payment</h2><p class="hint">All transactions are secure and encrypted.</p><div id="payment-element" class="slot"></div></section>
+${contactSection(c.buyerEmail, checked, c.formSettings?.emailMarketingLabel, compact, emailMarketingEnabled, collectAddress ? phoneField(c.shippingPhone, c.deliveryAddress?.countryCode?.toUpperCase() === destination.first ? c.deliveryAddress.phone : null, compact) : "")}${delivery}${duties}
+</form>
+<aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
+<div class="summary-body" id="summary-body"><h2>Order summary</h2>${summary}${tipForm}${blocks?.html.after_order_summary ?? ""}</div>
+</aside>
+<section class="payment-card"><div class="step" data-archway-slot="payment" aria-labelledby="payment-h"><h2 id="payment-h">Payment</h2><p class="hint">All transactions are secure and encrypted.</p><div id="payment-element" class="slot"></div></div>
 <p id="stripe-loading" class="hint" role="status">Loading secure payment form&hellip;</p>
 <div id="checkout-error" class="error" role="alert" aria-live="assertive" tabindex="-1"></div>
 <button type="button" id="stripe-retry" class="button retry" hidden>Try again</button>
-${blocks?.html.before_pay_button ?? ""}${offer ? `<p id="renewal-terms" class="renewal">${offer.terms}</p>` : ""}<button type="submit" id="pay" class="button primary" disabled${offer ? ` aria-describedby="renewal-terms${policyNotice ? " pay-policies" : ""}"` : policyNotice ? ' aria-describedby="pay-policies"' : ""}><span class="label">${payLabel}</span><span class="spinner" aria-hidden="true"></span><span class="amount" data-total>${total}</span></button>${policyNotice}
+${blocks?.html.before_pay_button ?? ""}${offer ? `<p id="renewal-terms" class="renewal">${offer.terms}</p>` : ""}<button type="submit" id="pay" class="button primary" disabled form="checkout-form"${offer ? ` aria-describedby="renewal-terms${policyNotice ? " pay-policies" : ""}"` : policyNotice ? ' aria-describedby="pay-policies"' : ""}><span class="label">${payLabel}</span><span class="spinner" aria-hidden="true"></span><span class="amount" data-total>${total}</span></button>${policyNotice}</section>
 <p id="pay-status" class="sr-only" role="status" aria-live="polite" tabindex="-1"></p>
-</form>${policies}
+${policies}
+${cartLinkStyle === "text" ? `<a class="back" href="${esc(returnToCart)}">Return to cart</a>` : ""}
 <div id="pay-overlay" class="pay-overlay" hidden aria-hidden="true"><div class="pay-overlay-card"><span class="spinner-lg"></span><p id="pay-overlay-text">Processing payment&hellip;</p></div></div>
 </main>
-<aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
-<button type="button" class="summary-toggle" id="summary-toggle" aria-expanded="false" aria-controls="summary-body"><span class="toggle-label">Show order summary</span><strong data-total>${total}</strong></button>
-<div class="summary-body" id="summary-body">${summary}${blocks?.html.after_order_summary ?? ""}</div>
-</aside>
+
 </div>`;
   const bundled = client?.provider === "stripe";
   const script = bundled ? `${ASSET_PATH}/${STRIPE_ENTRY.file}` : assetUrl("checkout.js");
@@ -536,9 +548,9 @@ ${blocks?.html.before_pay_button ?? ""}${offer ? `<p id="renewal-terms" class="r
 }
 
 /** Contact: the email, an ordinary field of this page. checkout.js hands it to the Checkout Session (actions.updateEmail) once it is valid. */
-function contactSection(email: string | null, acceptsMarketing: boolean, label = "Email me with news and offers", compact = false, showMarketing = true): string {
+function contactSection(email: string | null, acceptsMarketing: boolean, label = "Email me with news and offers", compact = false, showMarketing = true, phone = ""): string {
   return `<section class="step" data-archway-slot="contact" aria-labelledby="contact-h"><h2 id="contact-h">Contact</h2>
-<div class="field field-email"><label for="f-email">Email</label><input type="email" id="f-email" name="email"${compact ? ` placeholder=" "` : ""} autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" required aria-required="true" value="${esc(email ?? "")}"><span class="field-error" id="e-email" role="alert"></span></div>${showMarketing ? `\n<div class="check"><input type="checkbox" id="f-marketing" name="marketing"${acceptsMarketing ? " checked" : ""}><label for="f-marketing">${esc(label)}</label></div>` : ""}
+<div class="field field-email"><label for="f-email">Email</label><input type="email" id="f-email" name="email"${compact ? ` placeholder=" "` : ""} autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" required aria-required="true" value="${esc(email ?? "")}"><span class="field-error" id="e-email" role="alert"></span></div>${phone}${showMarketing ? `\n<div class="check"><input type="checkbox" id="f-marketing" name="marketing"${acceptsMarketing ? " checked" : ""}><label for="f-marketing">${esc(label)}</label></div>` : ""}
 </section>`;
 }
 
@@ -550,7 +562,7 @@ function contactSection(email: string | null, acceptsMarketing: boolean, label =
 function subscriptionMethods(c: Created): string {
   const options = c.offer?.options ?? [];
   if (!options.length) return "";
-  const radios = options.map((o, i) => `<label class="method"><input type="radio" name="shipping-method" value="${esc(o.id)}"${i === 0 ? " checked" : ""}><span class="method-name">${esc(o.title)}</span><span class="method-price">${esc(formatMoney(BigInt(o.amountMinor), c.currency))}</span></label>`).join("");
+  const radios = options.map((o, i) => `<label class="method"><input type="radio" name="shipping-method" value="${esc(o.id)}"${i === 0 ? " checked" : ""}><span class="method-name">${esc(o.title)}</span><span class="method-price">${o.amountMinor === "0" ? "Free" : esc(formatMoney(BigInt(o.amountMinor), c.currency))}</span></label>`).join("");
   return `<section class="step" id="shipping-method" data-archway-slot="shipping-method" aria-labelledby="method-h"><h2 id="method-h">Shipping method</h2>
 <fieldset class="methods"><legend class="sr-only">Shipping method</legend><div id="shipping-options">${radios}</div></fieldset></section>`;
 }
@@ -565,7 +577,7 @@ function shipmentMethods(c: Created): string {
   const titles = new Map(c.lines.map((l) => [l.lineId, l.productTitle]));
   const groups = shipments.map((m) => {
     const items = shipments.length > 1 ? `<p class="hint">${esc(m.lineIds.map((id) => titles.get(id) ?? "").filter(Boolean).join(", "))}</p>` : "";
-    const radios = m.options.map((o) => `<label class="method"><input type="radio" name="shipment-${esc(m.groupKey)}" data-group="${esc(m.groupKey)}" value="${esc(o.id)}"${o.id === m.selectedRateId ? " checked" : ""}><span class="method-name">${esc(o.title)}</span><span class="method-price">${esc(formatMoney(BigInt(o.amountMinor), c.currency))}</span></label>`).join("");
+    const radios = m.options.map((o) => `<label class="method"><input type="radio" name="shipment-${esc(m.groupKey)}" data-group="${esc(m.groupKey)}" value="${esc(o.id)}"${o.id === m.selectedRateId ? " checked" : ""}><span class="method-name">${esc(o.title)}</span><span class="method-price">${o.amountMinor === "0" ? "Free" : esc(formatMoney(BigInt(o.amountMinor), c.currency))}</span></label>`).join("");
     return `<fieldset class="methods shipment"><legend${shipments.length > 1 ? "" : ` class="sr-only"`}>${esc(m.title)}</legend>${items}${radios}</fieldset>`;
   }).join("");
   // A split cart can still be picked up or delivered locally instead: the session holds those beside the shipments' one rate, and checkout.js
@@ -591,13 +603,13 @@ function deliverySection(c: Created, { list, first }: ReturnType<typeof delivery
   const keys = [...new Set(list.map(formatKeyOf))];
   const templates = keys.map((key) => {
     const sample = list.find((code) => formatKeyOf(code) === key)!;
-    return `<template id="format-${esc(key)}" data-required="${esc(requiredAttr(sample, c.shippingPhone, c.formSettings))}">${deliveryFieldsHtml(sample, { phone: c.shippingPhone, settings: c.formSettings, compact })}</template>`;
+    return `<template id="format-${esc(key)}" data-required="${esc(requiredAttr(sample, c.shippingPhone, c.formSettings))}">${deliveryFieldsHtml(sample, { phone: "DONT_INCLUDE", settings: c.formSettings, compact })}</template>`;
   }).join("");
   const values = address && wanted === first ? { firstName: address.firstName, lastName: address.lastName, company: address.company, address1: address.address1, address2: address.address2, city: address.city, province: address.provinceCode, postalCode: address.zip, phone: address.phone } : {};
   // The Address Element's slot (checkout.addressAutocomplete). checkout.js fills the fields below from it; they stay, as the fallback and as what is sent.
   const slot = addressElement ? `\n<div id="address-element" class="slot address-slot" data-archway-slot="address-autocomplete"></div>` : "";
   return `<section class="step" data-archway-slot="delivery" aria-labelledby="delivery-h"><h2 id="delivery-h">Delivery</h2>${slot}
-<div class="field field-country"><label for="f-country">Country/region</label><select id="f-country" name="country" autocomplete="country" required aria-required="true">${options}</select></div>
-<div id="delivery-fields" data-format="${esc(addressFormat(first).key)}" data-required="${esc(requiredAttr(first, c.shippingPhone, c.formSettings))}">${deliveryFieldsHtml(first, { values, phone: c.shippingPhone, settings: c.formSettings, compact })}</div>${templates}
+<div id="delivery-fields" data-format="${esc(addressFormat(first).key)}" data-required="${esc(requiredAttr(first, c.shippingPhone, c.formSettings))}">${deliveryFieldsHtml(first, { values, phone: "DONT_INCLUDE", settings: c.formSettings, compact })}</div>${templates}
+<div class="field field-country"><label for="f-country">Country</label><select id="f-country" name="country" autocomplete="country" required aria-required="true">${options}</select></div>
 </section>`;
 }

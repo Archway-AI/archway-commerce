@@ -1,3 +1,5 @@
+import { engineOrgFetch } from "../../../../lib/engine.ts";
+import type { ProductListResponse } from "../../../../lib/engine-types.ts";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Page } from "../../../../components/page.tsx";
@@ -10,9 +12,10 @@ export const dynamic = "force-dynamic";
 export default async function NewCheckoutLinkPage() {
   const session = await requireServerSession();
   if (session.principal.role === "agent") notFound();
+  const catalog = await engineOrgFetch<ProductListResponse>(session, "/products?first=100");
   return (
-    <Page title="Create checkout link" breadcrumb={[{ label: "Checkout links", href: "/checkout-links" }]}>
-      <LinkForm mode="create" />
+    <Page title="New checkout link" breadcrumb={[{ label: "Checkout links", href: "/checkout-links" }]}>
+      <div className="max-w-3xl"><LinkForm products={catalog.ok ? catalog.data.products : []} next={catalog.ok ? catalog.data.pageInfo.nextCursor : null} unavailable={!catalog.ok} mode="create" /></div>
     </Page>
   );
 }

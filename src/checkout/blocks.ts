@@ -334,9 +334,11 @@ export const surveyStyle = `
 .block-survey :is(input[type=text],input[type=date],textarea){display:block;width:100%;padding:.75rem;font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:var(--radius)}
 .block-survey .survey-scale{display:flex;flex-wrap:wrap;gap:.25rem}
 .block-survey .survey-scale label{display:grid;justify-items:center;min-width:2rem;gap:.25rem}
-.block-survey button{min-height:44px;padding:.65rem 1rem;cursor:pointer;background:var(--accent);color:var(--accent-ink);border:0;border-radius:var(--radius);font:inherit;font-weight:600}
+.block-survey [role=status]:empty{display:none}
+.block-survey [role=status]{margin:0 0 .75rem}
+.block-survey button{width:100%;min-height:44px;padding:.65rem 1rem;cursor:pointer;background:var(--accent);color:var(--accent-ink);border:0;border-radius:var(--radius);font:inherit;font-size:13px;font-weight:500}
 .block-survey button:disabled{cursor:default;opacity:.65}
-.block-survey code{display:inline-block;padding:.25rem .5rem;border:1px dashed var(--accent);border-radius:var(--radius);user-select:all}`;
+.block-survey code{display:block;width:fit-content;max-width:100%;margin-top:.5rem;padding:.25rem .5rem;border:1px dashed var(--accent);border-radius:var(--radius);user-select:all}`;
 
 function surveyInputs(block: Extract<Selected, { type: "survey_card" }>) {
   switch (block.questionType) {
@@ -348,7 +350,7 @@ function surveyInputs(block: Extract<Selected, { type: "survey_card" }>) {
       const options = block.options!.map(({ key, label }) => choice(key, label));
       if (block.otherLabel) {
         options.push(choice("other", block.otherLabel),
-          `<input type="text" name="otherText" aria-label="${esc(block.otherLabel)} (optional)" maxlength="280">`);
+          `<label>${esc(block.otherLabel)} (optional)<input type="text" name="otherText" maxlength="280"></label>`);
       }
       return options.join("");
     }
@@ -379,7 +381,7 @@ export function renderCheckoutBlocks(selected: Selected[], slot: BlockSlot, poli
         const limit = block.questionType === "multi_response" ? ` data-max-selections="${block.maxSelections ?? 21}"` : "";
         markup.push(`<form ${attr} class="box block-survey" data-survey="${esc(action.proof)}" data-question-type="${block.questionType}"${limit} method="post">
 <fieldset><legend>${esc(block.prompt)}</legend>${surveyInputs(block)}</fieldset>
-<button type="submit">${esc(block.submitLabel)}</button><p role="status"></p><div data-survey-followup hidden></div></form>`);
+<p role="status"></p><button type="submit">${esc(block.submitLabel)}</button><div data-survey-followup hidden></div></form>`);
         break;
       }
       case "upsell_offer": {
@@ -400,9 +402,10 @@ export function renderCheckoutBlocks(selected: Selected[], slot: BlockSlot, poli
         const action = actions?.get(block.id)?.[0];
         if (action && slot === "thank_you_after_details") {
           markup.push(`<form ${attr} class="box block-sms" data-sms="${action.proof}" method="post"><h2>${esc(block.heading)}</h2>
-<label>Mobile number (${esc(block.defaultCountry)})<input type="tel" autocomplete="tel" maxlength="24" required placeholder="${esc(block.placeholder)}"></label>
+<label>Mobile number<input type="tel" autocomplete="tel" maxlength="24" required placeholder="${esc(block.placeholder)}"></label><p role="status"></p>
+<span class="hint">Include your country code. Default country: ${esc(block.defaultCountry)}.</span>
 <label><input type="checkbox" required> ${esc(block.consentCopy)}</label>
-<button type="submit">${esc(block.ctaLabel)}</button><p role="status"></p></form>`);
+<button type="submit">${esc(block.ctaLabel)}</button></form>`);
         }
         break;
       }

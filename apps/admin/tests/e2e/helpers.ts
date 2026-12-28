@@ -26,7 +26,7 @@ export const loadFixture = (): Fixture => JSON.parse(readFileSync(FIXTURE_FILE, 
 export async function signIn(page: Page, key: string) {
   await page.context().clearCookies();
   await page.goto("/sign-in");
-  await page.getByLabel("Staff key").fill(key);
+  await page.getByLabel("Staff sign-in key").fill(key);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
@@ -37,8 +37,8 @@ export const onPhone = (page: Page) => (page.viewportSize()?.width ?? 1280) < 76
 export const menuColumn = (page: Page) => page.getByRole("navigation", { name: "Commerce", exact: true });
 export async function openSettings(page: Page) {
   if (onPhone(page)) {
-    await page.getByRole("button", { name: / menu$/ }).click();
-    await page.getByRole("menuitem", { name: "Store settings", exact: true }).click();
+    await page.getByRole("button", { name: "Open menu", exact: true }).click();
+    await page.getByRole("link", { name: "Store settings", exact: true }).click();
   } else await menuColumn(page).getByRole("link", { name: "Store settings", exact: true }).click();
 }
 
@@ -158,3 +158,67 @@ export async function holdRefresh(page: Page, pathname: string) {
 export const conflict = (page: Page) => page.getByRole("alert").filter({ hasText: "This page changed since you opened it" });
 /** Two animation frames: React has applied what just landed. */
 export const frames = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+
+export async function openDisclosure(scope: Page | import("@playwright/test").Locator, name: string) {
+  const summary = scope.locator("summary").getByText(name, { exact: true });
+  const fold = summary.locator("xpath=ancestor::details[1]");
+  if (!(await fold.evaluate(node => (node as HTMLDetailsElement).open))) await summary.click();
+  await expect(fold).toHaveJSProperty("open", true);
+}
+
+export async function taxService(page: Page) {
+  await page.getByRole("button", { name: /^(Stripe Tax|None)$/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Tax service" });
+  const stripe = dialog.getByRole("radio", { name: /Stripe Tax/ });
+  const none = dialog.getByRole("radio", { name: /None/ });
+  return {
+    stripe, none,
+    async save(enabled: boolean) {
+      const option = enabled ? stripe : none;
+      await option.check();
+      await expect(option).toBeChecked();
+      await dialog.getByRole("button", { name: "Save" }).click();
+      await expect(dialog).toBeHidden();
+    },
+    async cancel() {
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(dialog).toBeHidden();
+    },
+  };
+}
+
+export async function customerTool(page: Page, name: string) {
+  await page.getByRole("button", { name: "More actions", exact: true }).click();
+  await page.getByRole("menuitem", { name, exact: true }).click();
+}
+
+export async function chooseOption(page: Page, field: import("@playwright/test").Locator, label: string) {
+  await field.click();
+  await page.getByRole("option", { name: label, exact: true }).click();
+  await expect(field).toHaveText(label);
+}
+
+export async function openCurrencyFormats(page: Page) {
+  await page.getByRole("link", { name: "Currency formatting", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Currency formatting" });
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+export async function cancelCurrencyFormats(page: Page) {
+  await page.getByRole("dialog", { name: "Currency formatting" }).getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("dialog", { name: "Leave without saving?" }).getByRole("button", { name: "Leave", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Currency formatting" })).toHaveCount(0);
+}
+
+export const settingsLinks = [
+  "General", "People and access", "Plan and billing", "Domains", "Languages",
+  "Payments", "Checkout", "Customer accounts", "Shipping and locations", "Taxes", "Returns and policies",
+  "Notifications", "Customer privacy", "Custom fields", "Search",
+  "Apps and services", "Events and pixels", "Import from Shopify",
+];
+export const moreSettingsLinks = [
+  "Billing", "Payouts", "Partner billing", "Locations", "Bulk operations", "Sales channels", "Policies",
+  "Media", "Shipping providers", "Email delivery", "Payment provider credentials", "Hosting and URLs",
+  "Server-side events", "Agentic commerce", "Outside tools", "Data and imports", "Approvals", "Storefront filters",
+];

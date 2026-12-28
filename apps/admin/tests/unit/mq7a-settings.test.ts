@@ -44,17 +44,21 @@ describe("Settings layout and navigation", () => {
       const dir = p.slice(0, p.lastIndexOf("/"));
       const text = readdirSync(join(SETTINGS_DIR, dir)).filter((f) => f.endsWith(".tsx")).map((f) => read(`${dir}/${f}`)).join("\n");
       // SettingsFrame links back to the parent page.
-      expect(text, p).toMatch(/<Page\b|<SettingsFrame\b|<PageFrame\b/);
+      // Routed panels delegate the title to the parent screen.
+      expect(text, p).toMatch(/<(Page|SettingsFrame|PageFrame|AppsPage|GeneralPage|ShippingAndDelivery)\b/);
       expect(text, p).not.toMatch(/set2-ui|BackToSettings|settings-links/);
     }
   });
 
-  it("each form names its governed action in the shared save bar", () => {
-    const forms = { general: "cm.shop.update", policies: "cm.policy.set", checkout: "cm.checkout.settings_update", "customer-accounts": "cm.customer_account.settings_update" };
+  it("each form names its governed action in the shared save bar or policy panel", () => {
+    const forms = { general: "cm.shop.update",  checkout: "cm.checkout.settings_update", "customer-accounts": "cm.customer_account.settings_update" };
+    const policy = read("policies/[type]/policy-editor.tsx");
+    expect(policy).toContain('import { EditorPanel } from "../../../../../components/editor-panel.tsx";');
+    expect(policy).toContain('data-archway-action="cm.policy.set"');
     for (const [dir, action] of Object.entries(forms)) {
       const form = readdirSync(join(SETTINGS_DIR, dir)).find((f) => f.endsWith("-form.tsx"))!;
       const text = read(`${dir}/${form}`);
-      expect(text, dir).toContain('import { SaveBar } from "../../../../components/save-bar.tsx";');
+      expect(text, dir).toContain(`import { ${dir === "general" ? "LeaveGuard, " : ""}SaveBar } from "../../../../components/save-bar.tsx";`);
       expect(text, dir).toContain(`action="${action}"`);
     }
     expect(readFileSync(join(import.meta.dirname, "../../src/components/settings-kit.tsx"), "utf8")).not.toMatch(/export function (SaveBar|BackToSettings)/);
@@ -105,7 +109,7 @@ describe("Staff navigation and access", () => {
     const owner = new Set(hrefs("owner"));
     const staff = new Set(hrefs("staff"));
     // Finance needs an owner or a key with the finance scope (src/finance/routes.ts), so a plain staff key does not see it.
-    expect([...owner].filter((h) => !staff.has(h))).toEqual(["/finance", "/finance/payouts"]);
+    expect([...owner].filter((h) => !staff.has(h))).toEqual(["/finance", "/finance/payouts", "/finance/transactions", "/finance/disputes"]);
   });
 
   it("people enter Settings through the gear in the primary navigation", () => {
@@ -115,4 +119,14 @@ describe("Staff navigation and access", () => {
       expect(hrefs(role)).not.toContain("/approvals");
     }
   });
+});
+
+it("shows policy conflicts as warnings with reload and explicit overwrite choices", () => {
+  const editor = read("policies/[type]/policy-editor.tsx");
+  expect(editor).toMatch(/Overwrite and save[\s\S]*role="alert"\s+data-testid="policy-overwrite-warning"[^>]+bg-warning[\s\S]*Reload latest/);
+});
+
+it("opens the unsaved product change list on validation and batch errors", () => {
+  const bulk = read("../products/bulk/bulk-editor.tsx");
+  expect(bulk).toMatch(/<details open=\{action\.feedback\?\.kind === "error" \|\| Boolean\(error\)\}[^>]*>[\s\S]*?<ChangeList [^>]*\/>\s*<\/details>/);
 });

@@ -1,11 +1,13 @@
 "use client";
 
-import { Switch } from "../../../../components/inv-ui/switch.tsx";
-import { card, input, label } from "../../../../components/inv-ui/styles.ts";
+import { Checkbox, Disclosure } from "@archwayai/ui/ui";
+import { input, label } from "../../../../components/inv-ui/styles.ts";
 import type { ProductVariantView } from "../../../../lib/inv/catalog.ts";
 import { taxCodeProblem } from "../../../../lib/inv/tax-code.ts";
-import { hasRealVariant } from "../../../../lib/inv/format.ts";
-import type { VariantDraft } from "../../../../lib/inv/product-cards.ts";
+
+import { SimpleSelect } from "../../../../components/ui/select.tsx";
+import { countryOptions } from "../../../../lib/general-form.ts";
+import { customsProblem, type CustomsDraft, type VariantDraft } from "../../../../lib/inv/product-cards.ts";
 
 /** Tax and shipping per variant, and the product-wide gift card flag. */
 export function TaxShippingCard({
@@ -13,29 +15,76 @@ export function TaxShippingCard({
   drafts,
   isGiftCard,
   onGiftCard,
+  renderWeight,
+  taxCodeKnown = true,
   taxCode,
   onTaxCode,
   onChange,
 }: {
   variants: ProductVariantView[];
-  drafts: Record<string, VariantDraft>;
+  drafts: Record<string, CustomsDraft & Pick<VariantDraft, "taxable" | "requiresShipping">>;
   isGiftCard: boolean;
   onGiftCard: (on: boolean) => void;
+  renderWeight?: (id: string) => React.ReactNode;
+  taxCodeKnown?: boolean;
   taxCode: string;
   onTaxCode: (value: string) => void;
-  onChange: (variantId: string, patch: Partial<VariantDraft>) => void;
+  onChange: (variantId: string, patch: Partial<CustomsDraft & VariantDraft>) => void;
 }) {
   const taxCodeError = taxCodeProblem(taxCode);
-  const multi = variants.length > 1 || variants.some((v) => hasRealVariant(v.title));
+  const countries = countryOptions("");
+  const multi = variants.length > 1;
   return (
-    <section className={`${card} divide-y divide-line`} aria-label="Tax and shipping">
-      <h3 className="px-4 py-3 text-sm font-semibold text-fg">Tax and shipping</h3>
-      <div className="px-4 py-4">
-        <Switch label="This product is a gift card" help="Buying it issues a gift card code to the customer." checked={isGiftCard} onChange={onGiftCard} />
+    <section className="divide-y divide-line" aria-label="Tax and shipping">
+
+      {variants.map((v) => {
+        const d = drafts[v.id];
+        if (!d) return null;
+        const of = multi ? ` (${v.title})` : "";
+        return (
+          <div key={v.id} className="space-y-3 py-4">
+            {multi && <p className="text-sm font-medium text-fg">{v.title}</p>}
+            {d.requiresShipping === undefined ? <p>Physical product · Not known</p> : <label className="flex items-center gap-2 text-sm">
+              <Checkbox aria-label={`This is a physical product${of}`} checked={d.requiresShipping}
+                onCheckedChange={on => onChange(v.id, { requiresShipping: on === true })} /> Physical product
+            </label>}
+            {renderWeight?.(v.id)}
+            {v.countryOfOrigin === undefined ? <p>Country of origin · Not known</p> :
+              <div className="grid gap-1">
+                <span className={label}>Country of origin</span>
+                <SimpleSelect className="h-9 text-sm font-normal" ariaLabel={`Country of origin${of}`} value={d.countryOfOrigin}
+                  options={countries} onValueChange={countryOfOrigin => onChange(v.id, { countryOfOrigin })} />
+              </div>}
+            {d.taxable === undefined ? <p>Charge tax · Not known</p> : <label className="flex items-center gap-2 text-sm">
+              <Checkbox aria-label={`Charge tax on this product${of}`} checked={d.taxable}
+                onCheckedChange={on => onChange(v.id, { taxable: on === true })} /> Charge tax
+            </label>}
+          </div>
+        );
+      })}
+      <div className="py-4">
+        {isGiftCard === undefined ? "Gift card status · Not known" : <label className="flex items-center gap-2 text-sm">
+          <Checkbox checked={isGiftCard} onCheckedChange={on => onGiftCard(on === true)} /> This product is a gift card
+        </label>}
+        {isGiftCard && <p className="text-sm text-muted">Buying it issues a gift card code to the customer.</p>}
       </div>
-      <div className="px-4 py-4">
+      <Disclosure summary="For developers" open openOnError className="py-4">
+        {variants.map(v => {
+          const d = drafts[v.id];
+          if (!d) return null;
+          const problem = customsProblem(d.hsCode);
+          return <label key={v.id} className="mb-3 grid gap-1 text-[13px] font-medium [&_input]:font-normal">
+            Customs code{multi ? ` (${v.title})` : ""}
+            <input value={d.hsCode} className={input} disabled={v.hsCode === undefined}
+              placeholder={v.hsCode === undefined ? "Not known" : undefined}
+              aria-invalid={!!problem} onChange={e => onChange(v.id, { hsCode: e.target.value })} />
+            {problem && <span role="alert" className="text-xs text-danger">{problem}</span>}
+          </label>;
+        })}
         <label htmlFor="product-tax-code" className={label}>Tax code</label>
         <input
+          disabled={!taxCodeKnown}
+          placeholder={taxCodeKnown ? undefined : "Not known"}
           id="product-tax-code"
           type="text"
           className={input}
@@ -51,25 +100,7 @@ export function TaxShippingCard({
           Leave empty to use the provider&apos;s default. Examples: Stripe Tax txcd_99999999, Avalara P0000000, Anrok product ID.
         </p>
         {taxCodeError && <p role="alert" className="mt-1 text-xs text-danger">{taxCodeError}</p>}
-      </div>
-      {variants.map((v) => {
-        const d = drafts[v.id];
-        if (!d) return null;
-        const of = multi ? ` (${v.title})` : "";
-        return (
-          <div key={v.id} className="space-y-3 px-4 py-4">
-            {multi && <p className="text-sm font-medium text-fg">{v.title}</p>}
-            <Switch label="Charge tax on this product" ariaLabel={`Charge tax on this product${of}`} checked={d.taxable} onChange={(on) => onChange(v.id, { taxable: on })} />
-            <Switch
-              label="This is a physical product"
-              ariaLabel={`This is a physical product${of}`}
-              help="Turn this off for products that are not shipped, like a download or a service."
-              checked={d.requiresShipping}
-              onChange={(on) => onChange(v.id, { requiresShipping: on })}
-            />
-          </div>
-        );
-      })}
+      </Disclosure>
     </section>
   );
 }

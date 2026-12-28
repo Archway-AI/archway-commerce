@@ -239,7 +239,7 @@ describe("order and refund emails", () => {
       assert.equal(await committed(), before, "stock is back");
       const result = await deliverEmails(t.db, readyDeps(transport));
       assert.deepEqual([result.claimed, result.sent, result.skipped], [3, 2, 1], "the waiting confirmation is skipped; the refund and cancellation notices go out");
-      assert.deepEqual(transport.sent.map(s => s.message.subject).sort(), [`Order #${order.number} cancelled`, `Refund for order #${order.number}`]);
+      assert.deepEqual(transport.sent.map(s => s.message.subject).sort(), [`Order #${order.number} was canceled`, `Refund for order #${order.number}`]);
       await noViolations();
     });
 
