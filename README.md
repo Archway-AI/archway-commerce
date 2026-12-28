@@ -32,7 +32,7 @@ Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Gro
 
 This estimate has not yet been validated with full-stack cold and warm timings. See [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing).
 
-Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run these commands from the repository root. The seed script loads the public demo catalog from `mock.shop`.
+Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run these commands from the repository root. The seed script loads the public demo catalog from `mock.shop`. The runtime proof commits a product in each of two temporary shops, checks tenant isolation and removes those shops.
 
 > **Tip (faster start with prebuilt GHCR images):** Once pulling from `ghcr.io/archway-ai/archway-commerce`, you can replace `docker compose` below with `docker compose -f docker-compose.prebuilt.yml` and skip the `build` step. See [self-hosting with prebuilt images](docs/self-hosting.md#run-with-prebuilt-images-ghcr).
 
@@ -55,6 +55,7 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
    docker compose run --rm --no-deps db-init
    docker compose run --rm --no-deps app node scripts/seed-mockshop.ts
    docker compose up -d --wait
+   docker compose exec -T app node scripts/runtime-proof.ts
    ```
 
 3. Mint an interactive owner key for the demo shop (the key is printed once — copy the `cmk_...` line):

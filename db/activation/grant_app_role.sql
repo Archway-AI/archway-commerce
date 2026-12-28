@@ -30,7 +30,7 @@ GRANT SELECT ON base.cm__order_money_entries_v, base.cm__finance_payouts_v,
   base.cm__finance_balance_transactions_v, base.cm__payment_acceptance_v TO :"app_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__customer_segments TO :"app_role";
 -- A platform app is disabled, never deleted (db/0846): no serving login deletes the catalogue.
-REVOKE DELETE ON base.cm__platform_apps FROM :"app_role";
+REVOKE DELETE, TRUNCATE ON base.cm__platform_apps FROM :"app_role";
 -- A Console binding is revoked, never deleted (db/0849), and a shop's destroyed data encryption key stays as an auditable tombstone (db/0850).
 REVOKE DELETE, TRUNCATE ON base.cm__console_bindings, base.cm__shop_keys FROM :"app_role";
 -- A managed shipping account is disconnected, never deleted, and the label ledger is append-only (db/0870).
@@ -44,7 +44,7 @@ REVOKE DELETE, TRUNCATE ON base.cm__privacy_settings FROM :"app_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__abandoned_checkout_ops TO :"app_role";
 -- Market catalog exclusions and tax overrides (db/0872).
 GRANT SELECT, INSERT, DELETE ON TABLE base.cm__market_catalog_exclusions TO :"app_role";
-REVOKE UPDATE ON TABLE base.cm__market_catalog_exclusions FROM :"app_role";
+REVOKE UPDATE, TRUNCATE ON TABLE base.cm__market_catalog_exclusions FROM :"app_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE base.cm__tax_overrides TO :"app_role";
 -- Store credit checkout holds (db/0873).
 GRANT SELECT, INSERT, UPDATE ON TABLE base.cm__store_credit_holds TO :"app_role";

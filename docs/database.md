@@ -4,9 +4,10 @@ Archway Commerce runs on **PostgreSQL 18** with all tables, views, sequences, co
 
 ## Namespace and Multi-Tenant Key Architecture
 
-- **Schema & table prefix:** Every Commerce table uses the `base.cm__*` naming convention (core tables from `db/0001_core.sql` onward, installed module tables under `base.cm__mod_<module>_*`, and the migration ledger `base.cm__schema_migrations`).
+- **Schema & table prefix:** Commerce module tables use the `base.cm__*` naming convention (core tables from `db/0001_core.sql` onward, installed module tables under `base.cm__mod_<module>_*`, and the migration ledger `base.cm__schema_migrations`).
 - **Tenant-leading composite keys:** Tenant-scoped tables carry `org_id uuid NOT NULL` as the leading key column in primary keys, unique constraints, and composite foreign keys (`PRIMARY KEY (org_id, id)` and `FOREIGN KEY (org_id, <ref_id>) REFERENCES base.cm__<target> (org_id, id)`). Leading `org_id` guarantees tenant-local index locality and prevents cross-tenant foreign-key references even where PostgreSQL referential integrity checks bypass row-level security.
 - **Explicit non-tenant exceptions (no RLS):**
+  - `base.orgs` — standalone global organization directory owned by the migrator. The runtime login has `SELECT, INSERT, UPDATE, DELETE`.
   - `base.cm__shops` — shop directory used for pre-org authentication, platform listing, and cron enumeration.
   - `base.cm__schema_migrations` — global SHA-256 migration ledger.
   - `base.cm__reconcile_schedule` and `base.cm__shop_cron_schedule` — cross-shop cron rotation tables read and written by unbound dispatchers.
@@ -80,8 +81,8 @@ At startup, when `ARCHWAY_REQUIRE_TENANT_RLS=1` (enabled by default in `docker-c
 `scripts/db-bootstrap-runtime.ts` (invoked automatically by the Compose `db-init` service) and `db/activation/grant_app_role.sql` enforce the following effective grant matrix:
 
 - **Revoked from `PUBLIC`:** `ALL ON DATABASE`, `CREATE ON SCHEMA public`, `ALL ON SCHEMA base`, `ALL ON ALL TABLES IN SCHEMA base`, `ALL ON ALL SEQUENCES IN SCHEMA base`, and `EXECUTE` on all 19 `SECURITY DEFINER` `base.cm_preorg_*` and system functions (`db/activation/revoke_public_lookups.sql`).
-- **Database, schema, and sequences (`commerce_app`):** `CONNECT` on the database, `USAGE` on schema `base`, and `USAGE, SELECT` on all sequences in schema `base`.
-- **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, and `base.cm__finance_balance_transactions_v`, and `base.cm__payment_acceptance_v` (all `security_invoker = true`).
+- **Database, schema, and sequences (`commerce_app`):** Bootstrap explicitly revokes `TEMP` from the runtime role on each run. The role has only `CONNECT` on the database, `USAGE` on schema `base`, and `USAGE, SELECT` on all sequences in schema `base`.
+- **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, `base.cm__finance_balance_transactions_v`, and `base.cm__payment_acceptance_v` (all `security_invoker = true`).
 - **Functions (`commerce_app`):** `EXECUTE` on `base.archway_org_id()`, `base.cm_ledger_total_minor`, `base.cm_count_discount_code_use`, `base.cm_lock_discount_code_uses`, and all 19 `SECURITY DEFINER` pre-org and system lookups listed in `db/activation/grant_app_role.sql`.
 - **Tables (`commerce_app`):** `SELECT, INSERT, UPDATE, DELETE` on tenant operational tables, tightened with explicit table-level revocations:
   - **Read-only (`SELECT` only):** `base.cm__schema_migrations`.
@@ -92,7 +93,12 @@ At startup, when `ARCHWAY_REQUIRE_TENANT_RLS=1` (enabled by default in `docker-c
 
 ## Privilege catalog and startup timing
 
-`db/privileges.json` records the PostgreSQL 18 bootstrap catalog after installed loyalty migrations and role setup. It includes owners, ACLs, effective runtime rights, RLS flags, routine paths, column grants, and creator defaults. Run `DATABASE_URL=... pnpm db:privileges:check` to compare a disposable bootstrap; `pnpm db:privileges:write` regenerates the file. Review the diff. The check also applies independent restrictions before comparing the file.
+`db/privileges.json` records the PostgreSQL 18 bootstrap catalog after installed loyalty migrations and role setup. It includes owners, ACLs, effective runtime rights, RLS flags, routine paths, column grants, and creator defaults. The installed profile has no global or schema-specific entries in `pg_default_acl`. The reader expands direct grants, including column grants and grant options, and checks effective database, schema, table, column, sequence and routine privileges separately.
+For an existing installation, set `DATABASE_URL` to the exact target including its user. The URL user identifies the expected owner. Set `ARCHWAY_DB_APP_USER` to the configured runtime login (default `commerce_app`). Run `pnpm db:privileges:check`. It validates the baseline before connecting and compares the supplied database in a single repeatable-read, read-only transaction. It requires PG18 and catalog visibility. An audit login can supply the expected owner with `pnpm db:privileges:check --migrator owner_name`.
+
+For a new isolated CI service, set `DATABASE_URL` to the owner URL for an empty database and provide `ARCHWAY_DB_APP_PASSWORD` through the environment. Run `pnpm db:privileges:setup --expect-db commerce_ci --expect-host 127.0.0.1` with the actual database and host, then run the read-only check. Setup runs the runtime bootstrap, including login reconciliation. Use a dedicated service for the configured login.
+
+To regenerate, run `pnpm db:privileges:write` as a PG18 cluster administrator. It reserves a disposable database and role, bootstraps them, verifies the grant matrix and policies against the activation rules and `db/schema.sql`, then removes the fixtures. Review the diff in `db/privileges.json`.
 
 A database-only fresh bootstrap took 13.388 seconds on 2026-12-28, measured with `performance.now()` around `bootstrapRuntimeDatabase` after creating an empty database, including migrations, loyalty, role setup and activation. The checkout was based on `9849096a5a9d76ae3edd39341f7db37e753a9abe` with this change in progress. The machine was an 8-vCPU Linux 6.12 x86_64 workbench running PostgreSQL 18.7 locally. Other database tests ran concurrently. This is one observation, not a full-stack benchmark; it excludes database creation, seed, build, network pulls and service readiness.
 

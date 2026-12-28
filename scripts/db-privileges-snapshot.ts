@@ -1,113 +1,216 @@
-// Canonical security catalog for a freshly bootstrapped PostgreSQL 18 database.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { parseArgs } from "node:util";
 import { readFileSync, writeFileSync } from "node:fs";
 import pg from "pg";
-import { bootstrapRuntimeDatabase } from "./db-bootstrap-runtime.ts";
-import { firstDiffSummary } from "./db-schema-snapshot.ts";
+import { inventory } from "../src/db/tenant-rls-catalog-test-support.ts";
+import { requirePostgres18 } from "./db-bootstrap-runtime.ts";
+import { withFixture } from "./lib/privilege-fixture.ts";
+import {
+  assertSecurityContract, columnRights, sequenceRights, sortAcl, tableRights, validateShape,
+  type Manifest,
+} from "./lib/privilege-contract.ts";
 
 const path = new URL("../db/privileges.json", import.meta.url);
 
-/** Capture using the caller's transaction so rollback-only drift probes see their own changes. */
-export async function capturePrivileges(client: pg.Client, appRole: string): Promise<string> {
-  const version = await client.query("SELECT current_setting('server_version_num')::int AS n, current_user AS owner");
-  if (Math.floor(version.rows[0].n / 10000) !== 18) throw new Error("PostgreSQL 18 is required");
-  const owner = version.rows[0].owner as string;
-  const queries: Record<string, string> = {
-    role: `SELECT rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolreplication, rolinherit FROM pg_roles WHERE rolname = $1`,
-    memberships: `SELECT m.rolname AS member, r.rolname AS role, g.rolname AS grantor, a.admin_option, a.inherit_option, a.set_option FROM pg_auth_members a JOIN pg_roles m ON m.oid=a.member JOIN pg_roles r ON r.oid=a.roleid JOIN pg_roles g ON g.oid=a.grantor WHERE m.rolname=$1 ORDER BY 1,2,3`,
-    database: `SELECT pg_get_userbyid(datdba) AS owner, datacl IS NULL AS acl_null, COALESCE((SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(x.grantor), CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END, x.privilege_type, x.is_grantable) ORDER BY 1) FROM aclexplode(coalesce(datacl,acldefault('d',datdba))) x),'[]') AS acl, has_database_privilege($1,oid,'CONNECT') AS connect, has_database_privilege($1,oid,'CREATE') AS create, has_database_privilege($1,oid,'TEMP') AS temp FROM pg_database WHERE datname=current_database()`,
-    schemas: `SELECT nspname, pg_get_userbyid(nspowner) AS owner, nspacl IS NULL AS acl_null, COALESCE((SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(x.grantor), CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END, x.privilege_type, x.is_grantable) ORDER BY 1) FROM aclexplode(coalesce(nspacl,acldefault('n',nspowner))) x),'[]') AS acl, has_schema_privilege($1,oid,'USAGE') AS usage, has_schema_privilege($1,oid,'CREATE') AS create FROM pg_namespace WHERE nspname IN ('base','public') ORDER BY nspname COLLATE "C"`,
-    relations: `SELECT c.relname, c.relkind, pg_get_userbyid(c.relowner) AS owner, c.relrowsecurity, c.relforcerowsecurity, c.reloptions, c.relacl IS NULL AS acl_null, COALESCE((SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(x.grantor), CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END, x.privilege_type, x.is_grantable) ORDER BY 1) FROM aclexplode(coalesce(c.relacl,acldefault(CASE WHEN c.relkind='S' THEN 's'::"char" ELSE 'r'::"char" END,c.relowner))) x),'[]') AS acl, CASE WHEN c.relkind='S' THEN ARRAY[has_sequence_privilege($1,c.oid,'USAGE'),has_sequence_privilege($1,c.oid,'SELECT'),has_sequence_privilege($1,c.oid,'UPDATE')] ELSE ARRAY[has_table_privilege($1,c.oid,'SELECT'),has_table_privilege($1,c.oid,'INSERT'),has_table_privilege($1,c.oid,'UPDATE'),has_table_privilege($1,c.oid,'DELETE'),has_table_privilege($1,c.oid,'TRUNCATE'),has_table_privilege($1,c.oid,'REFERENCES'),has_table_privilege($1,c.oid,'TRIGGER'),has_table_privilege($1,c.oid,'MAINTAIN')] END AS effective FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='base' AND c.relkind IN ('r','p','v','m','S','f') AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') ORDER BY c.relname COLLATE "C"`,
-    columns: `SELECT c.relname, a.attname, a.attacl IS NULL AS acl_null, COALESCE((SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(x.grantor), CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END, x.privilege_type, x.is_grantable) ORDER BY 1) FROM aclexplode(a.attacl) x),'[]') AS acl FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='base' AND a.attnum>0 AND NOT a.attisdropped AND a.attacl IS NOT NULL ORDER BY c.relname COLLATE "C",a.attname COLLATE "C"`,
-    routines: `SELECT p.proname, p.prokind, pg_get_function_identity_arguments(p.oid) AS arguments, pg_get_userbyid(p.proowner) AS owner, p.prosecdef, p.proconfig, p.proacl IS NULL AS acl_null, COALESCE((SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(x.grantor), CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END, x.privilege_type, x.is_grantable) ORDER BY 1) FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) x),'[]') AS acl, has_function_privilege($1,p.oid,'EXECUTE') AS app_execute, has_function_privilege('public',p.oid,'EXECUTE') AS public_execute FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='base' AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e') ORDER BY p.proname COLLATE "C",pg_get_function_identity_arguments(p.oid) COLLATE "C"`,
-    defaults: `SELECT pg_get_userbyid(d.defaclrole) AS creator, n.nspname AS schema, d.defaclobjtype AS kind, COALESCE((SELECT jsonb_agg(jsonb_build_array(pg_get_userbyid(x.grantor), CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END, x.privilege_type, x.is_grantable) ORDER BY 1) FROM aclexplode(d.defaclacl) x),'[]') AS acl FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid=d.defaclnamespace ORDER BY 1,2,3`,
-  };
-  const result: Record<string, unknown> = { version: 1 };
-  for (const [key, query] of Object.entries(queries)) {
-    const params = query.includes('$1') ? [appRole] : [];
-    result[key] = (await client.query(query, params)).rows;
-  }
-  // Normalize only the two known identities, never inferred from an inventoried object.
-  const normalize = (value: unknown): unknown => typeof value === 'string' ? value === appRole ? 'commerce_app' : value === owner ? 'migrator' : value : Array.isArray(value) ? value.map(normalize) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k,v]) => [k, normalize(v)])) : value;
-  const normalized = normalize(result) as Record<string, any>;
-  assertSecurityContract(normalized);
-  return JSON.stringify(normalized, null, 2) + "\n";
+function applicationObject(catalog: string, alias: string) {
+  return `NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='${catalog}'::regclass
+    AND d.objid=${alias}.oid AND d.deptype='e')`;
+}
+const namespaces = `SELECT oid,nspname,nspowner,nspacl FROM pg_namespace ns
+  WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND ${applicationObject("pg_namespace", "ns")}`;
+const relations = `WITH objects AS (
+  SELECT c.*, n.nspname AS schema FROM pg_class c JOIN (${namespaces}) n ON n.oid=c.relnamespace
+  WHERE c.relkind IN ('r','p','v','m','S','f') AND ${applicationObject("pg_class", "c")}
+)`;
+
+function acl(field: string, fallback?: string) {
+  const source = fallback ? `coalesce(${field},${fallback})` : field;
+  return `${field} IS NULL AS acl_null, (SELECT coalesce(json_agg(
+    json_build_array(x.grantor,x.grantee,x.privilege_type,x.is_grantable)), '[]'::json)
+    FROM aclexplode(${source}) x) AS acl`;
 }
 
-// These rules are independent of the generated snapshot and also apply on --write.
-export function assertSecurityContract(s: Record<string, any>): void {
-  const role = s.role[0];
-  assert.ok(role?.rolcanlogin && !role.rolsuper && !role.rolbypassrls && !role.rolcreatedb && !role.rolcreaterole && !role.rolreplication && !role.rolinherit, 'runtime role flags');
-  assert.equal(s.memberships.length, 0, 'runtime memberships');
-  const db = s.database[0];
-  assert.ok(db.owner === 'migrator' && db.connect && !db.create && !db.temp && !db.acl.some((a: any[]) => a[1] === 'PUBLIC'), 'database privileges');
-  const base = s.schemas.find((x: any) => x.nspname === 'base');
-  assert.ok(base?.owner === 'migrator' && base.usage && !base.create && !base.acl.some((a: any[]) => a[1] === 'PUBLIC'), 'base schema privileges');
-  assert.equal(s.defaults.length, 0, 'creator defaults');
-  const relation = (name: string) => { const r = s.relations.find((x: any) => x.relname === name); assert.ok(r, `missing ${name}`); return r; };
-  const exempt = new Set(['orgs','cm__shops','cm__schema_migrations','cm__reconcile_schedule','cm__shop_cron_schedule']);
-  for (const r of s.relations) {
-    if (['r','p'].includes(r.relkind)) assert.equal(r.relrowsecurity && r.relforcerowsecurity, !exempt.has(r.relname), `RLS ${r.relname}`);
-    assert.equal(r.owner, 'migrator', `owner of ${r.relname}`);
-    if (r.relkind === 'S') assert.deepEqual(r.effective, [true,true,false], `sequence ${r.relname}`);
-  }
-  for (const name of ['cm__order_money_entries_v','cm__finance_payouts_v','cm__finance_balance_transactions_v','cm__payment_acceptance_v']) assert.deepEqual(relation(name).effective, [true,false,false,false,false,false,false,false], `view ${name}`);
-  for (const name of ['cm__market_catalog_exclusions','cm__cart_transforms']) assert.deepEqual(relation(name).effective, [true,true,false,true,false,false,false,false], name);
-  for (const name of ['cm__shipping_label_ledger','cm__order_shipping_lines','cm__return_dispositions','cm__reverse_delivery_lines','cm__subscription_cycle_batches','cm__reverse_deliveries']) assert.deepEqual(relation(name).effective, [true,true,false,false,false,false,false,false], name);
-  for (const name of ['cm__platform_apps','cm__console_bindings','cm__shop_keys','cm__shipping_accounts','cm__privacy_settings','cm__store_credit_holds','cm__digital_download_grants','cm__payment_customizations','cm__cart_validations','cm__delivery_customizations']) assert.deepEqual(relation(name).effective, [true,true,true,false,false,false,false,false], name);
-  assert.deepEqual(relation('cm__schema_migrations').effective, [true,false,false,false,false,false,false,false]);
-  const restricted = new Set(['cm__market_catalog_exclusions','cm__cart_transforms','cm__shipping_label_ledger','cm__order_shipping_lines','cm__return_dispositions','cm__reverse_delivery_lines','cm__subscription_cycle_batches','cm__reverse_deliveries','cm__platform_apps','cm__console_bindings','cm__shop_keys','cm__shipping_accounts','cm__privacy_settings','cm__store_credit_holds','cm__digital_download_grants','cm__payment_customizations','cm__cart_validations','cm__delivery_customizations','cm__schema_migrations']);
-  for (const r of s.relations.filter((x: any) => ['r','p'].includes(x.relkind) && !restricted.has(x.relname))) assert.deepEqual(r.effective, [true,true,true,true,false,false,false,false], `table ${r.relname}`);
-  for (const r of s.relations) assert.ok(!r.acl.some((a: any[]) => a[1] === 'commerce_app' && a[3]), `grant option ${r.relname}`);
-  assert.ok(relation('orgs'));
-  const allowedColumns = ['cm__subscription_cycle_batches.refused_keys', ...['tracking_number','tracking_url','tracking_company','label_url','label_created_at','label_updated_at','updated_at','version'].map(x => `cm__reverse_deliveries.${x}`)].sort();
-  assert.deepEqual(s.columns.map((x: any) => `${x.relname}.${x.attname}`).sort(), allowedColumns, 'column grant inventory');
-  for (const c of s.columns) assert.deepEqual(c.acl, [['migrator','commerce_app','UPDATE',false]], `column grant ${c.relname}.${c.attname}`);
-  const definers = s.routines.filter((r: any) => r.prosecdef);
-  assert.deepEqual(definers.map((r: any) => r.proname).sort(), 'cm_gov_outcome_claim cm_ops_health cm_preorg_app_client_org cm_preorg_app_token_org cm_preorg_cart_orgs cm_preorg_checkout_handle_orgs cm_preorg_checkout_session_orgs cm_preorg_console_binding cm_preorg_customer_client_org cm_preorg_customer_token_org cm_preorg_domain cm_preorg_domain_owner cm_preorg_gov_key_org cm_preorg_paypal_merchant cm_preorg_shipping_account_org cm_preorg_storefront_token cm_preorg_storefront_token_catalog cm_preorg_stripe_connect_account cm_reconcile_shop_order'.split(' ').sort(), 'definer inventory');
-  for (const r of definers) {
-    const path = ['cm_preorg_console_binding','cm_preorg_paypal_merchant','cm_preorg_stripe_connect_account'].includes(r.proname) ? 'search_path=pg_catalog, base, pg_temp' : r.proname === 'cm_preorg_shipping_account_org' ? 'search_path=pg_catalog' : 'search_path=pg_catalog, pg_temp';
-    assert.ok(r.owner === 'migrator' && r.app_execute && !r.public_execute && JSON.stringify(r.proconfig) === JSON.stringify([path]), `definer ${r.proname}`);
-  }
-  const helper = s.routines.find((r: any) => r.proname === 'archway_org_id' && r.arguments === '');
-  assert.ok(helper && !helper.prosecdef && helper.public_execute, 'invoker helper');
+function effective(kind: string, rights: string[]) {
+  const target = kind === "column" ? "c.oid,a.attnum" : "c.oid";
+  return `ARRAY[${rights.map(p => `has_${kind}_privilege($1::oid,${target},'${p}')`).join(", ")}]`;
 }
 
-export async function generatePrivileges(url: string): Promise<string> {
-  const suffix = `${process.pid}_${randomBytes(5).toString('hex')}`;
-  const db = `priv_${suffix}`;
-  const role = `priv_app_${suffix}`;
-  const target = new URL(url); target.pathname = '/postgres';
-  const admin = new pg.Client({ connectionString: target.href });
-  await admin.connect();
+const queries = {
+  role: `SELECT oid AS rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole,
+    rolreplication, rolinherit FROM pg_roles WHERE oid=$1`,
+  memberships: `SELECT member, roleid AS role, grantor, admin_option, inherit_option, set_option
+    FROM pg_auth_members WHERE member=$1`,
+  access: `SELECT oid AS role, pg_has_role($1::oid,oid,'MEMBER') AS member_access,
+    pg_has_role($1::oid,oid,'USAGE') AS usable, pg_has_role($1::oid,oid,'SET') AS assumable
+    FROM pg_roles WHERE oid<>$1 AND (pg_has_role($1::oid,oid,'MEMBER')
+      OR pg_has_role($1::oid,oid,'USAGE') OR pg_has_role($1::oid,oid,'SET'))`,
+  database: `SELECT datdba AS owner, ${acl("datacl", "acldefault('d',datdba)")},
+    has_database_privilege($1::oid,oid,'CONNECT') AS connect,
+    has_database_privilege($1::oid,oid,'CREATE') AS create,
+    has_database_privilege($1::oid,oid,'TEMP') AS temp
+    FROM pg_database WHERE datname=current_database()`,
+  schemas: `SELECT nspname, nspowner AS owner, ${acl("nspacl", "acldefault('n',nspowner)")},
+    has_schema_privilege($1::oid,oid,'USAGE') AS usage, has_schema_privilege($1::oid,oid,'CREATE') AS create
+    FROM (${namespaces}) n ORDER BY nspname COLLATE "C"`,
+  relations: `${relations} SELECT schema, relname, relkind, relowner AS owner,
+    relrowsecurity, relforcerowsecurity, reloptions,
+    (SELECT count(*)::int FROM pg_policy WHERE polrelid=c.oid) AS policy_count,
+    ${acl("relacl", "acldefault(CASE WHEN relkind='S' THEN 's'::\"char\" ELSE 'r'::\"char\" END,relowner)")},
+    CASE WHEN relkind='S' THEN ${effective("sequence", sequenceRights)}
+      ELSE ${effective("table", tableRights)} END AS effective
+    FROM objects c ORDER BY schema COLLATE "C",relname COLLATE "C"`,
+  columns: `${relations} SELECT schema, relname, attname, ${acl("attacl")},
+    ${effective("column", columnRights)} AS effective
+    FROM objects c JOIN pg_attribute a ON a.attrelid=c.oid
+    WHERE relkind <> 'S' AND attnum>0 AND NOT attisdropped
+    ORDER BY schema COLLATE "C",relname COLLATE "C",attname COLLATE "C"`,
+  routines: `SELECT nspname AS schema, proname, prokind, pg_get_function_identity_arguments(p.oid) AS arguments,
+    proowner AS owner, prosecdef, proconfig, ${acl("proacl", "acldefault('f',proowner)")},
+    has_function_privilege($1::oid,p.oid,'EXECUTE') AS app_execute,
+    has_function_privilege(0::oid,p.oid,'EXECUTE') AS public_execute
+    FROM pg_proc p JOIN (${namespaces}) n ON n.oid=p.pronamespace
+    WHERE ${applicationObject("pg_proc", "p")}
+    ORDER BY nspname COLLATE "C",proname COLLATE "C", prokind, pg_get_function_identity_arguments(p.oid) COLLATE "C"`,
+  defaults: `SELECT defaclrole AS creator, n.nspname AS schema, defaclobjtype AS kind, ${acl("defaclacl")}
+    FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid=d.defaclnamespace
+    ORDER BY nspname COLLATE "C",defaclobjtype`,
+};
+
+export function objectName(section: string, row: pg.QueryResultRow) {
+  switch (section) {
+    case "schemas": return row.nspname;
+    case "relations": return row.schema + "." + row.relname;
+    case "columns": return row.schema + "." + row.relname + "." + row.attname;
+    case "routines": return row.schema + "." + row.proname + "(" + row.arguments + ")";
+    case "policies": return "policy." + row.name;
+    case "defaults": return "defaults." + row.creator + "." + (row.schema ?? "*") + "." + row.kind;
+    default: return section;
+  }
+}
+
+export function renderRoles(row: pg.QueryResultRow, aliases: Map<number, string>, object: string) {
+  function identity(oid: number, field: string) {
+    const alias = aliases.get(Number(oid));
+    if (!alias) throw new Error(`${object}.${field}: unexpected role (${typeof oid})`);
+    return alias;
+  }
+  for (const key of ["owner", "rolname", "member", "role", "grantor", "creator"]) {
+    if (Object.hasOwn(row, key)) row[key] = identity(row[key], key);
+  }
+  if (row.acl) {
+    row.acl = sortAcl(row.acl.map(([from, to, right, option]: [number, number, string, boolean]) =>
+      [identity(from, "grantor"), Number(to) === 0 ? "PUBLIC" : identity(to, "grantee"), right, option]));
+  }
+}
+
+export async function capture(client: pg.Client, app: string, owner: string): Promise<Manifest> {
+  await requirePostgres18(client);
+  const { rows: [ids] } = await client.query(`SELECT
+    (SELECT oid FROM pg_roles WHERE rolname=$1) AS app,
+    (SELECT oid FROM pg_roles WHERE rolname=$2) AS migrator,
+    'pg_database_owner'::regrole::oid AS special`, [app, owner]);
+  const aliases = new Map<number, string>([[ids.app, "commerce_app"], [ids.migrator, "migrator"], [ids.special, "pg_database_owner"]]);
+  assert.ok(ids.app && ids.migrator && aliases.size === 3, "expected distinct runtime and migration roles");
+  const data: Record<string, unknown> = { version: 2 };
+  for (const [section, sql] of Object.entries(queries)) {
+    const { rows } = await client.query(sql, sql.includes("$1") ? [ids.app] : []);
+    for (const row of rows) {
+      renderRoles(row, aliases, objectName(section, row));
+      row.reloptions?.sort();
+    }
+    data[section] = rows;
+  }
+  const policies = await inventory(client);
+  for (const table of policies) {
+    for (const policy of table.policies) {
+      assert.deepEqual(policy.roles, ["0"], table.name + "." + policy.name + ".roles");
+      policy.roles = ["PUBLIC"];
+    }
+  }
+  data.policies = policies.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  validateShape(data);
+  return data;
+}
+
+export function serialize(s: Manifest) {
+  return "{\n" + Object.entries(s).map(([key, value]) =>
+    `  "${key}": ${Array.isArray(value) && value.length ? "[\n    " + value.map(row => JSON.stringify(row)).join(",\n    ") + "\n  ]" : JSON.stringify(value)}`
+  ).join(",\n") + "\n}\n";
+}
+
+export function differences(expected: Manifest, actual: Manifest) {
+  const changes: { object: string; field: string; expected: unknown; actual: unknown }[] = [];
+  for (const key of Object.keys(expected) as (keyof Manifest)[]) {
+    const before = expected[key];
+    const after = actual[key];
+    if (!Array.isArray(before) || !Array.isArray(after)) continue;
+    const index = (rows: pg.QueryResultRow[]) => new Map(rows.map(row => [objectName(key, row), row]));
+    const left = index(before as pg.QueryResultRow[]);
+    const right = index(after as pg.QueryResultRow[]);
+    for (const object of new Set([...left.keys(), ...right.keys()])) {
+      const a = left.get(object) ?? {};
+      const b = right.get(object) ?? {};
+      for (const field of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        if (JSON.stringify(a[field]) !== JSON.stringify(b[field])) {
+          changes.push({ object, field, expected: a[field] ?? null, actual: b[field] ?? null });
+          if (changes.length === 8) return changes;
+        }
+      }
+    }
+  }
+  return changes;
+}
+
+export function compare(expected: string, actual: Manifest) {
+  const baseline: unknown = JSON.parse(expected);
+  validateShape(baseline);
+  validateShape(actual);
+  if (expected !== serialize(actual)) {
+    throw new Error("Privilege drift: " + JSON.stringify(differences(baseline, actual)).slice(0, 2400));
+  }
+  assertSecurityContract(actual);
+}
+
+export async function snapshot(client: pg.Client, app: string, owner: string, expected?: string) {
+  await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
-    await admin.query(`CREATE DATABASE ${admin.escapeIdentifier(db)}`);
-    target.pathname = `/${db}`;
-    await bootstrapRuntimeDatabase({ url: target.href, appUser: role, appPassword: randomBytes(24).toString('hex') });
-    const client = new pg.Client({ connectionString: target.href });
-    await client.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      const result = await capturePrivileges(client, role);
-      await client.query('COMMIT');
-      return result;
-    } finally { await client.end(); }
+    const result = await capture(client, app, owner);
+    if (expected !== undefined) compare(expected, result);
+    else assertSecurityContract(result);
+    return serialize(result);
   } finally {
-    await admin.query(`DROP DATABASE IF EXISTS ${admin.escapeIdentifier(db)} WITH (FORCE)`);
-    await admin.query(`DROP ROLE IF EXISTS ${admin.escapeIdentifier(role)}`);
-    await admin.end();
+    await client.query("ROLLBACK");
   }
+}
+
+export function migrator(url: string) {
+  const role = decodeURIComponent(new URL(url).username);
+  assert.ok(role, "Supply a URL user");
+  return role;
 }
 
 if (import.meta.main) {
   const mode = process.argv[2];
-  if (!['--write','--check'].includes(mode) || !process.env.DATABASE_URL) throw new Error('Set DATABASE_URL and pass --write or --check');
-  const actual = await generatePrivileges(process.env.DATABASE_URL);
-  if (mode === '--write') { writeFileSync(path, actual); console.log('wrote db/privileges.json'); }
-  else {
-    const expected = readFileSync(path, 'utf8');
-    if (expected !== actual) throw new Error(`Privilege drift: ${firstDiffSummary(expected, actual)}`);
-    console.log('db/privileges.json matches PostgreSQL 18');
-  }
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("Set DATABASE_URL");
+  if (mode === "--write") {
+    const result = await withFixture(url, (client, target, app) => snapshot(client, app, migrator(target)));
+    writeFileSync(path, result);
+    console.log("wrote db/privileges.json");
+  } else if (mode === "--check") {
+    const expected = readFileSync(path, "utf8");
+    const baseline: unknown = JSON.parse(expected);
+    validateShape(baseline);
+    assertSecurityContract(baseline);
+    assert.ok(expected === serialize(baseline), "Invalid baseline serialization");
+    const { values } = parseArgs({ args: process.argv.slice(3), options: { migrator: { type: "string" } } });
+    const client = new pg.Client({ connectionString: url });
+    try {
+      await client.connect();
+      await snapshot(client, process.env.ARCHWAY_DB_APP_USER || "commerce_app", values.migrator ?? migrator(url), expected);
+      console.log("db/privileges.json matches PostgreSQL 18");
+    } finally {
+      await client.end();
+    }
+  } else throw new Error("Pass --check or --write");
 }

@@ -44,15 +44,21 @@ export function validateAppRoleName(name: string): string {
   return name;
 }
 
+export async function requirePostgres18(client: Pick<pg.Client, "query">): Promise<void> {
+  const { rows } = await client.query("SELECT current_setting('server_version_num')::int AS n");
+  if (Math.floor(rows[0].n / 10000) !== 18) throw new Error("PostgreSQL 18 is required");
+}
+
 /** Runs migrations, forces tenant RLS, provisions the least-privilege runtime role, and revokes PUBLIC access. */
 export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log = () => {} }: BootstrapOptions): Promise<BootstrapReport> {
   const role = validateAppRoleName(appUser);
   if (!appPassword) throw new Error("ARCHWAY_DB_APP_PASSWORD must be set to a non-empty password");
 
   const client = new pg.Client({ connectionString: url });
-  await client.connect();
   client.on("notice", () => {});
   try {
+    await client.connect();
+    await requirePostgres18(client);
     // 1. Apply all core and installed module migrations through the SHA-256 ledger.
     const report = await migrate(client, loadCommerceMigrations(), { log });
 
@@ -90,29 +96,44 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
     // 4. Revoke unintended PUBLIC access and grant scoped database, schema, table, and sequence access.
     const { rows: [dbRow] } = await client.query<{ db: string }>("SELECT current_database() AS db");
     const dbIdent = client.escapeIdentifier(dbRow.db);
+    // Standalone activation owns its transaction. Bootstrap uses only its body so
+    // a failed narrowing statement also rolls back all broad grants.
+    const grants = splitStatements(appRoleGrant(role));
+    if (!/\bBEGIN;$/i.test(grants.shift() ?? "") || grants.pop() !== "COMMIT;") {
+      throw new Error("Expected grant_app_role.sql to wrap grants in one transaction");
+    }
     await client.query("BEGIN");
     try {
       await client.query(`REVOKE ALL ON DATABASE ${dbIdent} FROM PUBLIC`);
-      await client.query(`REVOKE TEMP ON DATABASE ${dbIdent} FROM ${ident}`);
+      await client.query(`REVOKE CREATE, TEMP, CONNECT ON DATABASE ${dbIdent} FROM ${ident}`);
       await client.query(`GRANT CONNECT ON DATABASE ${dbIdent} TO ${ident}`);
       await client.query("REVOKE CREATE ON SCHEMA public FROM PUBLIC");
       await client.query("REVOKE ALL ON SCHEMA base FROM PUBLIC");
       await client.query("REVOKE ALL ON ALL TABLES IN SCHEMA base FROM PUBLIC");
       await client.query("REVOKE ALL ON ALL SEQUENCES IN SCHEMA base FROM PUBLIC");
+      // Reset direct rights, including grant options and column privileges, before replay.
+      await client.query(`REVOKE ALL ON SCHEMA public, base FROM ${ident}`);
+      await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA base FROM ${ident}`);
+      await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA base FROM ${ident}`);
+      const routines = await client.query(`
+        SELECT p.oid::regprocedure AS signature FROM pg_proc p
+        WHERE p.pronamespace='base'::regnamespace AND EXISTS (
+          SELECT FROM aclexplode(p.proacl) a WHERE a.grantee=$1::regrole
+        )`, [role]);
+      for (const { signature } of routines.rows) {
+        await client.query(`REVOKE ALL ON ROUTINE ${signature} FROM ${ident}`);
+      }
       await client.query(`GRANT USAGE ON SCHEMA base TO ${ident}`);
       await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA base TO ${ident}`);
       // The migration ledger is read-only for the runtime role (used by tenant export manifests).
       await client.query(`REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE base.cm__schema_migrations FROM ${ident}`);
       await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA base TO ${ident}`);
+      // 5. Apply explicit EXECUTE grants and narrow table and view writes before committing.
+      await client.query(grants.join("\n"));
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;
-    }
-
-    // 5. Apply explicit function EXECUTE grants, view SELECT grants, and narrow table revocations.
-    for (const statement of splitStatements(appRoleGrant(role))) {
-      await client.query(statement);
     }
 
     // 6. Revoke PUBLIC EXECUTE on every SECURITY DEFINER pre-org and system lookup function.
@@ -177,7 +198,7 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
       rlsTables: forcedTables.length,
     };
   } finally {
-    await client.end().catch(() => {});
+    await client.end();
   }
 }
 
