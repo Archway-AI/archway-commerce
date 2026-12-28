@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { costsInCartOrder, priceCart, type PriceDiscount } from "./pricing.ts";
+import { costsInCartOrder } from "../pricing/engine.ts";
+import { priceCart, type PriceDiscount } from "./pricing.ts";
 
 const lines = [
   { id: "a", quantity: 2, unitMinor: 1001n },

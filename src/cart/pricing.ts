@@ -141,7 +141,6 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
     giftCards: context.giftCards,
   });
 
-  response.lines = costsInCartOrder(lines, response.lines);
   const keys = response.discounts.map((d) => (d.method === "automatic" ? automaticKey(d.id!) : d.code!));
   const idToKey = new Map(response.discounts.flatMap((d, i) => (d.id ? [[d.id, keys[i]] as const] : [])));
 
@@ -198,25 +197,3 @@ export function priceCart(lines: readonly PriceLine[], discounts: readonly Price
 }
 
 export type CartPricing = ReturnType<typeof priceCart>;
-
-// Every consumer, including transforms and quotes, pairs prices with the input lines.
-// Reuse an ordered result, or restore the order by ID before any amounts are used.
-export function costsInCartOrder<T extends { id: string }>(lines: readonly { id: string }[], costs: T[]): T[] {
-  if (lines.length !== costs.length) throw new Error("Pricing returned a different number of cart lines");
-  const seen = new Set<string>();
-  let ordered = true;
-  for (let i = 0; i < lines.length; i++) {
-    const id = lines[i].id;
-    if (seen.has(id)) throw new Error("Pricing results do not match the cart lines");
-    seen.add(id);
-    if (costs[i].id !== id) ordered = false;
-  }
-  if (ordered) return costs;
-
-  const byId = new Map(costs.map(cost => [cost.id, cost]));
-  return lines.map(({ id }) => {
-    const cost = byId.get(id);
-    if (!cost) throw new Error("Pricing results do not match the cart lines");
-    return cost;
-  });
-}

@@ -352,6 +352,28 @@ function cartAnswer(request: EngineRequest): CartAnswer {
   }
 }
 
+// Every consumer, including transforms and quotes, pairs prices with the input lines.
+// Reuse an ordered result, or restore the order by ID before any amounts are used.
+export function costsInCartOrder<T extends { id: string }>(lines: readonly { id: string }[], costs: T[]): T[] {
+  if (lines.length !== costs.length) throw new Error("Pricing returned a different number of cart lines");
+  const seen = new Set<string>();
+  let ordered = true;
+  for (let i = 0; i < lines.length; i++) {
+    const id = lines[i].id;
+    if (seen.has(id)) throw new Error("Pricing results do not match the cart lines");
+    seen.add(id);
+    if (costs[i].id !== id) ordered = false;
+  }
+  if (ordered) return costs;
+
+  const byId = new Map(costs.map(cost => [cost.id, cost]));
+  return lines.map(({ id }) => {
+    const cost = byId.get(id);
+    if (!cost) throw new Error("Pricing results do not match the cart lines");
+    return cost;
+  });
+}
+
 /** Runs the engine. Throws PricingError when the engine refuses the request. */
 export function priceRequest(request: EngineRequest): EngineResponse {
   const [engineVersion, currency, totals, giftCards, lines, discounts, shipping, tax] = cartAnswer(request);
@@ -362,11 +384,11 @@ export function priceRequest(request: EngineRequest): EngineResponse {
     ...(net === null || deliveryNet === null ? {} : { subtotalNetMinor: BigInt(net), shippingNetMinor: BigInt(deliveryNet) }),
     taxMinor: BigInt(taxDue), totalMinor: BigInt(total), giftCardMinor: BigInt(giftCard), payableMinor: BigInt(payable),
     giftCards: fromWire(giftCards) as EngineResponse["giftCards"],
-    lines: lines.map(([id, quantity, unit, list, compare, saleApplied, subtotal, total, allocations]) => ({
+    lines: costsInCartOrder(request.lines, lines.map(([id, quantity, unit, list, compare, saleApplied, subtotal, total, allocations]) => ({
       id, quantity, unitMinor: BigInt(unit), listMinor: BigInt(list), compareAtMinor: compare === null ? null : BigInt(compare),
       saleApplied, subtotalMinor: BigInt(subtotal), totalMinor: BigInt(total),
       allocations: allocations.map(([discountId, amount]) => ({ discountId, amountMinor: BigInt(amount) })),
-    })),
+    }))),
     discounts: discounts.map(([id, code, title, method, kind, discountClass, applicable, reason, amount, shippingAmount, basisPoints, valueAmount]) => ({
       id, code, title, method, kind, class: discountClass, applicable, reason, amountMinor: BigInt(amount),
       shippingAmountMinor: BigInt(shippingAmount), basisPoints, valueAmountMinor: valueAmount === null ? null : BigInt(valueAmount),
