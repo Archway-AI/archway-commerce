@@ -1,6 +1,6 @@
 // Shopify Admin GraphQL GID, money, and handle helpers. Pure functions, no database or HTTP dependencies.
 import { createHash } from "node:crypto";
-import { fractionDigits, gid, inboundGid, money } from "../format.ts";
+import { fractionDigits, gid, inboundGid, legacyIdFromString, money } from "../format.ts";
 import { orderShopMoney } from "../money/shopify.ts";
 export { isMarketOrder } from "../money/shopify.ts";
 
@@ -31,11 +31,7 @@ export function isNumericId(value: string): boolean {
   return DIGITS_RE.test(value);
 }
 
-export function legacyIdFromString(value: string): bigint | null {
-  if (!/^(?:0|-?[1-9]\d{0,18})$/.test(value)) return null;
-  const id = BigInt(value);
-  return id >= -9223372036854775808n && id <= 9223372036854775807n ? id : null;
-}
+export { legacyIdFromString };
 
 /** Matches either a numeric legacy id or a UUID inside a GID of the expected Shopify type. */
 export function parseTypedGid(value: string | null | undefined, expectedType: string): { kind: "legacy"; legacyId: bigint } | { kind: "uuid"; id: string } | null {

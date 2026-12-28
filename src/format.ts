@@ -1,6 +1,12 @@
 // Shopify wire formats: gids, cursors, Decimal money strings, timestamps, plain text from HTML.
 import { storedExponent } from "./money/currencies.ts";
 
+export function legacyIdFromString(value: string): bigint | null {
+  if (!/^(?:0|-?[1-9]\d{0,18})$/.test(value)) return null;
+  const id = BigInt(value);
+  return id >= -9223372036854775808n && id <= 9223372036854775807n ? id : null;
+}
+
 export function gid(type: string, legacyId: string | number | bigint): string {
   return `gid://shopify/${type}/${legacyId}`;
 }

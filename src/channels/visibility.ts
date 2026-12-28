@@ -23,3 +23,7 @@ export const excludedFromChannel = (handle: string, p: ProductKey, honorEnabled 
     or (not ch.auto_publish and not exists (select 1 from base.cm__channel_publications cp where cp.org_id = ch.org_id and cp.channel_id = ch.id
       and cp.resource_type = ${resource} and cp.resource_id = ${p.id} and cp.published))))`;
 };
+
+export const visibleOnlineProduct = (t: { status: AnyColumn; publishedAt: AnyColumn; orgId?: AnyColumn; id?: AnyColumn }, direct = false) =>
+  sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())${
+    t.orgId && t.id ? sql` and not ${excludedFromChannel("online_store", { orgId: t.orgId, id: t.id })}` : sql``}`;
