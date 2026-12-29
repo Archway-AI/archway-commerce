@@ -9,10 +9,12 @@ import { marketOfCountry, unpackMarkets, type Market } from "../markets/store.ts
 import { storefrontTokenShops } from "../db/preorg.ts";
 import * as cm from "../db/schema.ts";
 import { articleBlogJoin, editorialQuery, publicArticle, publicBlog, publicPage } from "./editorial-query.ts";
-import { productBatch, VARIANT_AVAILABLE, variantAvailable, type ProductBatch } from "./batch.ts";
-import { excludedFromChannel } from "../channels/visibility.ts";
+import { productBatch, VARIANT_AVAILABLE, variantAvailable, variantSellable, type ProductBatch } from "./batch.ts";
+import { excludedFromChannel, visibleOnlineProduct as visible } from "../channels/visibility.ts";
 import { categoryIdOf } from "./taxonomy.ts";
-import { gid, toMinor } from "../format.ts";
+import { standardTemplate } from "../content/standard-metafields.ts";
+import { referencedGids } from "../content/values.ts";
+import { gid, legacyIdFromString, parseGid, toMinor } from "../format.ts";
 export { categoryIdOf } from "./taxonomy.ts";
 
 // ---- domain types -------------------------------------------------------------------------
@@ -123,13 +125,15 @@ export const liveFrom = (publishedAt: AnyColumn) => sql`(${publishedAt} is null 
 
 const visibleCollection = sql`${liveFrom(cm.collections.publishedAt)} and not ${excludedFromChannel("online_store", cm.collections, false, "collection")}`;
 
-export const visible = (t: { status: AnyColumn; publishedAt: AnyColumn; orgId?: AnyColumn; id?: AnyColumn }, direct = false) =>
-  sql`${direct ? sql`${t.status} in ('active', 'unlisted')` : sql`${t.status} = 'active'`} and (${t.publishedAt} is null or ${t.publishedAt} <= now())${
-    t.orgId && t.id ? sql` and not ${excludedFromChannel("online_store", { orgId: t.orgId, id: t.id })}` : sql``}`;
+export { visible };
+
+// All plans that join listing children as c must price and count the same published variants.
+export const visibleListingChild = visible(alias(cm.products, "c"));
 
 export { VARIANT_AVAILABLE };
 
 const byIds = productBatch<string[]>("products_by_id", sql`${visible(p, true)} and p.id = any($2::uuid[])`);
+const byRecommendationIds = productBatch<string[]>("recommendations_by_id", sql`${visible(p)} and p.id = any($2::uuid[])`);
 const byHandles = productBatch<string[]>("products_by_handle", sql`${visible(p, true)} and p.handle = any($2::text[])`);
 const byLegacyIds = productBatch<string[]>("products_by_legacy_id", sql`${visible(p, true)} and p.legacy_id = any($2::bigint[])`);
 const byFamily = productBatch<string>("listing_family", sql`${visible(p)} and
@@ -142,7 +146,7 @@ const byFamily = productBatch<string>("listing_family", sql`${visible(p)} and
  * ran a sequential scan of the shop's variants for every product (load/README.md, "Fixes").
  */
 export const LISTED_VARIANT =
-  sql`v.product_id = any (array(select p.id union all select c.id from base.cm__products c where c.org_id = p.org_id and c.combined_listing_parent_id = p.id))`;
+  sql`v.product_id = any (array(select p.id union all select c.id from base.cm__products c where c.org_id = p.org_id and c.combined_listing_parent_id = p.id and ${visibleListingChild}))`;
 
 /**
  * True when some variant a listing shows (alias `v`, see LISTED_VARIANT) satisfies `cond`. `joins` adds tables after `base.cm__variants v`.
@@ -158,7 +162,8 @@ export const LISTED_VARIANT =
 export const listedVariantExists = (orgId: string, cond: SQL, joins: SQL = sql``): SQL => sql`(
   exists (select 1 from base.cm__variants v ${joins} where v.org_id = ${orgId} and v.org_id = p.org_id and v.product_id = p.id and ${cond})
   or exists (select 1 from base.cm__variants v join base.cm__products lc on lc.org_id = v.org_id and lc.id = v.product_id ${joins}
-    where lc.org_id = ${orgId} and lc.org_id = p.org_id and lc.combined_listing_parent_id = p.id and lc.combined_listing_parent_id is not null and v.org_id = ${orgId} and v.org_id = p.org_id and ${cond}))`;
+    where lc.org_id = ${orgId} and lc.org_id = p.org_id and lc.combined_listing_parent_id = p.id and lc.combined_listing_parent_id is not null
+      and ${visible(alias(cm.products, "lc"))} and v.org_id = ${orgId} and v.org_id = p.org_id and ${cond}))`;
 
 // A search word matches as a word prefix in the full-text column, or anywhere inside the product's text
 // ("shirt" finds "sweatshirt", as the recorded storefront does).
@@ -433,6 +438,25 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
 
 // ---- the port -----------------------------------------------------------------------------
 
+const relatedProducts = standardTemplate("14")!;
+const relatedDisplay = standardTemplate("15")!;
+const complementaryProducts = standardTemplate("17")!;
+const recommendationLimit = 10;
+
+function recommendationId(value: string): bigint | null {
+  const parsed = parseGid(value);
+  return parsed?.type === "Product" ? legacyIdFromString(parsed.id) : null;
+}
+
+function recommendationIds(value: string): bigint[] {
+  const ids = new Set<bigint>();
+  for (const reference of referencedGids("list.product_reference", value)) {
+    const id = recommendationId(reference);
+    if (id !== null) ids.add(id);
+  }
+  return [...ids];
+}
+
 /** `ownReads` is told how many product lists are about to be read by a statement of their own, and may throw to refuse them. */
 export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: number) => void, country?: string | null) {
   let shopCache: Promise<Shop> | undefined;
@@ -507,10 +531,10 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     }));
   }
 
-  async function products(by: { handles?: string[]; legacyIds?: string[]; ids?: string[] }): Promise<(Product | null)[]> {
+  async function products(by: { handles?: string[]; legacyIds?: string[]; ids?: string[] }, listedOnly = false): Promise<(Product | null)[]> {
     const wanted = by.handles ?? by.legacyIds ?? by.ids ?? [];
     if (!wanted.length) return [];
-    const read = by.handles ? byHandles : by.legacyIds ? byLegacyIds : byIds;
+    const read = by.handles ? byHandles : by.legacyIds ? byLegacyIds : listedOnly ? byRecommendationIds : byIds;
     const hydrated = hydrate((await read(db, orgId, wanted, !markets))[0]);
     const byKey = new Map(hydrated.map((x) => [by.handles ? x.handle : by.legacyIds ? x.legacyId : x.id, x]));
     return wanted.map((w) => byKey.get(w) ?? null);
@@ -625,12 +649,14 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
           from (select u.id, ${orgId}::uuid as org_id from u limit ${FEW_TO_PRICE}) p where (select how from how) = 'few'
         union all
         select l.id, coalesce(min(m.price), 0) from (select s.id, s.id as listed from (select id from u limit ${SOME_TO_PRICE}) s union all
-            select s.id, c.id from (select id from u limit ${SOME_TO_PRICE}) s join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = s.id) l
+            select s.id, c.id from (select id from u limit ${SOME_TO_PRICE}) s join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = s.id
+              and ${visibleListingChild}) l
           left join lateral (select min(v.price_minor) as price from base.cm__variants v where v.org_id = ${orgId} and v.product_id = l.listed) m on true
           where (select how from how) = 'some' group by l.id
         union all
         select l.id, coalesce(min(v.price_minor), 0) from (select u.id, u.id as listed from u union all
-            select u.id, c.id from u join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = u.id) l
+            select u.id, c.id from u join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = u.id
+              and ${visibleListingChild}) l
           left join base.cm__variants v on v.org_id = ${orgId} and v.product_id = l.listed
           where (select how from how) = 'many' group by l.id)`;
     const ctes = [...parts.flatMap((part) => part.ctes ?? []), ...(priced.length ? [prices] : [])];
@@ -769,22 +795,55 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return { body, ctes: priced ? [sql`${sql.raw(`s${n}`)} as materialized (${priced})`] : [], priced: priced ? [`s${n}`] : undefined };
   }
 
-  // Stored recommendations for a product and intent, in their stored order. Hidden products are left out.
-  async function recommendations(productId: string, intent: "related" | "complementary"): Promise<ProductRef[]> {
-    const rec = cm.productRecommendations;
-    const rows = await db.select({ id: p.id, legacyId: p.legacyId }).from(rec)
-      .innerJoin(p, and(eq(p.orgId, rec.orgId), eq(p.id, rec.recommendedProductId)))
-      .where(and(eq(rec.orgId, orgId), eq(rec.productId, productId), eq(rec.intent, intent), visible(p)))
-      .orderBy(asc(rec.position));
-    if (rows.length || intent !== "related") return rows.map((r) => ({ id: r.id, legacyId: String(r.legacyId) }));
-    // Nothing stored: Shopify still answers RELATED. The products that share the most collections with this one come first, newest first among equals.
-    const related = await db.execute<{ id: string; legacy_id: string }>(sql`
-      select p.id, p.legacy_id from base.cm__collection_products cp
-        join base.cm__collection_products cp2 on cp2.org_id = cp.org_id and cp2.collection_id = cp.collection_id and cp2.product_id <> cp.product_id
-        join base.cm__products p on p.org_id = cp2.org_id and p.id = cp2.product_id
-      where cp.org_id = ${orgId} and cp.product_id = ${productId} and ${visible(p)}
-      group by p.id, p.legacy_id order by count(*) desc, p.legacy_id desc limit 10`);
-    return related.rows.map((r) => ({ id: r.id, legacyId: String(r.legacy_id) }));
+  // Read activation and source together. A deleted definition can leave old, unstructured
+  // values behind. Only the linked standard definitions control recommendations.
+  async function recommendations(source: { productId?: string; productHandle?: string }, intent: "related" | "complementary") {
+    const legacy = source.productId != null ? recommendationId(source.productId) : null;
+    if (legacy === null && (source.productId != null || !source.productHandle)) return null;
+    const selector = legacy !== null ? sql`p.legacy_id = ${legacy}` : sql`p.handle = ${source.productHandle}`;
+    const related = intent === "related";
+    const list = related ? relatedProducts : complementaryProducts;
+    const keys = related ? [list.key, relatedDisplay.key] : [list.key];
+    const settings = await db.execute<{ id: string; template: string | null; value: string | null }>(sql`
+      select p.id, d.standard_template_id as template, m.value
+      from base.cm__products p
+      left join base.cm__metafield_definitions d on d.org_id = p.org_id and d.owner_type = 'PRODUCT'
+        and d.namespace = ${list.namespace} and d.key = any(${sql.param(keys)}::text[]) and d.standard_template_id is not null
+      left join base.cm__metafields m on m.org_id = p.org_id and m.owner_type = d.owner_type and m.owner_id = p.id
+        and m.namespace = d.namespace and m.key = d.key and m.type = d.type
+      where p.org_id = ${orgId} and ${selector} and ${visible(p, true)}`);
+    if (!settings.rows.length) return null;
+    const productId = settings.rows[0].id;
+    const manual = settings.rows.find(row => row.template === list.id)?.value;
+    const display = settings.rows.find(row => row.template === relatedDisplay.id)?.value;
+    const stock = related ? variantAvailable(orgId) : sql`${variantSellable(orgId)} > 0`;
+    const eligible = sql`p.org_id = ${orgId} and p.id <> ${productId} and ${visible(p)}
+      and not p.is_gift_card and ${listedVariantExists(orgId, sql`v.price_minor > 0 and ${stock}`)}`;
+
+    // An explicit list (including an empty one) replaces the older curated rows.
+    const candidates = manual != null
+      ? sql`unnest(${sql.param(recommendationIds(manual))}::bigint[]) with ordinality rec(legacy_id, position)
+          join base.cm__products p on p.legacy_id = rec.legacy_id`
+      : sql`base.cm__product_recommendations rec join base.cm__products p
+          on p.org_id = rec.org_id and p.id = rec.recommended_product_id
+          and rec.org_id = ${orgId} and rec.product_id = ${productId} and rec.intent = ${intent}`;
+    const curated = await db.execute<{ id: string }>(sql`
+      select p.id from ${candidates} where ${eligible} order by rec.position, p.legacy_id limit ${recommendationLimit}`);
+    const ids = curated.rows.map(row => row.id);
+    const onlyManual = display === "only manual" || (display == null && manual == null && ids.length > 0);
+    if (related && !onlyManual && ids.length < recommendationLimit) {
+      const automatic = await db.execute<{ id: string }>(sql`
+        select p.id from base.cm__collection_products cp
+          join base.cm__collection_products cp2 on cp2.org_id = cp.org_id and cp2.collection_id = cp.collection_id
+          join base.cm__products p on p.org_id = cp2.org_id and p.id = cp2.product_id
+        where cp.org_id = ${orgId} and cp.product_id = ${productId} and ${eligible}
+          and p.id <> all(${sql.param(ids)}::uuid[])
+          and not exists (select 1 from base.cm__products child
+            where child.org_id = ${orgId} and child.combined_listing_parent_id = p.id)
+        group by p.id, p.legacy_id order by count(*) desc, p.legacy_id desc limit ${recommendationLimit - ids.length}`);
+      ids.push(...automatic.rows.map(row => row.id));
+    }
+    return (await products({ ids }, true)).filter((row): row is Product => row !== null);
   }
 
   async function productCollections(productId: string): Promise<Collection[]> {

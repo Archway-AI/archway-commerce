@@ -35,6 +35,8 @@ For a product, variant, collection or order, read `metafield(namespace: "custom"
 
 ## Storefront and checkout
 
+- `productRecommendations` accepts a product ID or handle and returns up to ten results. Activate the standard product recommendation metafields to set a manual order. For `RELATED`, choose `only manual` to keep just that list or `ahead` to fill remaining places from shared collections. `COMPLEMENTARY` requires available stock and uses the merchant’s selections. Archway uses collection overlap for automatic ranking. Results can differ from Shopify’s personalized recommendations.
+
 - [Pickup locations](local-pickup.md) expose availability and pickup estimates for stores that opt in. Choosing a delivery option and reserving stock are separate steps.
 - `cartBillingAddressUpdate` requires the cart key. Pass an address with its country, or null to clear it. This leaves delivery and tax destinations unchanged. The provider’s address takes precedence on the order. Fallback requires the reserved cart revision and matching buyer emails. Changing the buyer clears the old billing address.
 - The four `cartDeliveryAddresses` mutations support one selected destination. Replacing it invalidates the previous address ID. Read the cart again after replacing a destination or changing fields that affect rates. Existing carts retain their previous address IDs until replacement.
