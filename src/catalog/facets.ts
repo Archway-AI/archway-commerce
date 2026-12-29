@@ -11,7 +11,7 @@ import type { SQL } from "drizzle-orm";
 import type { Queryable } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import { decimal, gid } from "../format.ts";
-import { LISTED_VARIANT, filterGroups, priceBound, priceRange, searchConditions, visible, p } from "./port.ts";
+import { LISTED_VARIANT, filterGroups, priceBound, priceRange, searchConditions, visible, visibleListingChild, p } from "./port.ts";
 import type { ProductListQuery } from "./port.ts";
 
 export type FilterSetting = { key: string; label: string | null; position: number };
@@ -120,7 +120,7 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
       select v.id from base.cm__variants v where v.org_id = ${orgId} and v.product_id = p.id
       union all select cv.id from base.cm__products c
         cross join lateral (select v.id from base.cm__variants v where v.org_id = ${orgId} and v.product_id = c.id offset 0) cv
-        where c.org_id = ${orgId} and c.combined_listing_parent_id = p.id
+        where c.org_id = ${orgId} and c.combined_listing_parent_id = p.id and ${visibleListingChild}
     ) v
     where ${W})`;
   const orNull = (v: string) => (v.length ? v : null);
@@ -145,6 +145,7 @@ export async function computeFilters(db: Queryable, orgId: string, currency: str
         union all select c.combined_listing_parent_id, ${variantCols} from base.cm__products c
           join base.cm__variants v on v.org_id = ${orgId} and v.product_id = c.id
           where c.org_id = ${orgId} and c.combined_listing_parent_id is not null and c.combined_listing_parent_id in (select id from matched)
+            and ${visibleListingChild}
       ), counted as materialized (
         select distinct id from listed where not always
       ), active_locs as materialized (

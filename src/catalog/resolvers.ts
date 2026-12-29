@@ -769,15 +769,8 @@ const QueryRoot = {
   },
   productByHandle: (_r: unknown, a: any, ctx: Ctx) => loaders(ctx).productByHandle(a.handle),
   products: (_r: unknown, a: any, ctx: Ctx) => productConnection(ctx, a, { ...parseProductQuery(a.query), sortKey: a.sortKey ?? "ID", reverse: a.reverse }),
-  productRecommendations: async (_r: unknown, a: any, ctx: Ctx) => {
-    const port = catalog(ctx);
-    let id: string | undefined;
-    if (a.productId) { const g = parseGid(a.productId); id = (await port.products({ legacyIds: g ? [g.id] : [] }))[0]?.id; }
-    else if (a.productHandle) id = (await port.products({ handles: [a.productHandle] }))[0]?.id;
-    if (!id) return null;
-    const refs = await port.recommendations(id, a.intent === "COMPLEMENTARY" ? "complementary" : "related");
-    return (await port.products({ ids: refs.map((r) => r.id) })).filter(Boolean);
-  },
+  productRecommendations: (_r: unknown, a: { productId?: string; productHandle?: string; intent?: string }, ctx: Ctx) =>
+    catalog(ctx).recommendations(a, a.intent === "COMPLEMENTARY" ? "complementary" : "related"),
   productTags: async (_r: unknown, a: any, ctx: Ctx) => {
     const all = (await catalog(ctx).distinctProductValues("tags")).map((v) => ({ legacyId: v, value: v }));
     return listConnection("Tag", all, { first: a.first }, (x) => x.value);
