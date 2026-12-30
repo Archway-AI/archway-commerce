@@ -107,7 +107,7 @@ export type AdminShellClientProps = {
   accountName: string;
   accountEmail?: string | undefined;
   storeName: string;
-  storeAction: { label: string; href: string };
+  storeAction: { label: string; href: string } | null;
   nav: readonly AdminNavGroup[];
   commands?: ShellProps["commands"];
   signOutAction: string;
@@ -347,7 +347,7 @@ function AdminShellFrame({
             ...(accountEmail ? { email: accountEmail } : {}),
             theme,
             items: [
-              { ...storeAction, icon: "store" },
+              ...(storeAction ? [{ ...storeAction, icon: "store" as const }] : []),
               { label: "Sign out", icon: "arrow", onSelect: () => requestLeave(() => signOutForm.current?.requestSubmit()) },
             ],
           }}

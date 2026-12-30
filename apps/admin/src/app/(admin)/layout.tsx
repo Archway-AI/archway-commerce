@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import { AdminShell } from "../../components/admin-shell.tsx";
 import { HeldScope } from "../../components/held-scope.tsx";
 import { SessionTabs } from "../../components/session-tabs.tsx";
-import { consoleSwitcherUrl } from "../../lib/console-login.ts";
 import { engineOrgFetch } from "../../lib/engine.ts";
 import type { ApprovalsListResponse, OrderPeriodSummaryResponse } from "../../lib/engine-types.ts";
 import { commandsForRole, navForRole } from "../../lib/nav.ts";
@@ -39,7 +38,7 @@ export default async function AdminGroupLayout({ children }: { children: ReactNo
       organizationName={principal.organizationName ?? principal.orgName}
       role={principal.role}
       storeName={principal.orgName}
-      storeAction={storeSwitcherAction(principal.role, principal.via, consoleSwitcherUrl())}
+      storeAction={storeSwitcherAction(principal.role, principal.via)}
       nav={navForRole(principal.role, principal.scopes)}
       commands={commandsForRole(principal.role)}
       signOutAction="/api/auth/sign-out"

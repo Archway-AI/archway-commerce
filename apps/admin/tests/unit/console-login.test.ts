@@ -240,9 +240,18 @@ it("starts only with a trusted callback URL, a client ID and a session secret", 
 });
 
 it("uses the Console switcher only for Console sessions with an enabled, validated URL", () => {
-  expect(storeSwitcherAction("staff", "console", consoleSwitcherUrl())).toEqual({ label: "Switch store in Console", href: issuer + "/stores" });
-  expect(storeSwitcherAction("owner", undefined, consoleSwitcherUrl())).toEqual({ label: "Organization & stores", href: "/settings/organization" });
-  expect(storeSwitcherAction("staff", "console", undefined)).toEqual({ label: "Switch store key", href: "/sign-in" });
+  expect(storeSwitcherAction("staff", "console")).toEqual({ label: "Switch store in Console", href: issuer + "/stores" });
+  expect(storeSwitcherAction("owner")).toEqual({ label: "Store settings", href: "/settings/general" });
+  expect(storeSwitcherAction("staff")).toBeNull();
+  vi.stubEnv("CONSOLE_SWITCHER_URL", undefined);
+  for (const role of ["owner", "staff"] as const) {
+    expect(storeSwitcherAction(role, "console")).toEqual({
+      label: "Switch store in Console",
+      href: issuer + "/stores?app=commerce-admin",
+    });
+  }
+  vi.stubEnv("CONSOLE_OIDC_ISSUER", "");
+  expect(storeSwitcherAction("staff", "console")).toBeNull();
   for (const raw of ["http://other.test", "//other.test", "https://example.test/a/../b", issuer + "?hint=1", issuer + "#fragment"]) {
     vi.stubEnv("CONSOLE_SWITCHER_URL", raw);
     expect(() => consoleSwitcherUrl()).toThrow();
@@ -285,7 +294,7 @@ it.each(["false", "TRUE", undefined])("keeps standalone sign-in unchanged while 
   vi.stubEnv("CONSOLE_OIDC_ISSUER", "");
   vi.stubEnv("CONSOLE_SWITCHER_URL", "bad");
   expect(consoleSwitcherUrl()).toBeUndefined();
-  expect(storeSwitcherAction("staff", "console", issuer)).toEqual({ label: "Switch store key", href: "/sign-in" });
+  expect(storeSwitcherAction("staff", "console")).toBeNull();
   expect((await begin()).status).toBe(404);
   expect((await finish("", "")).status).toBe(404);
   expect(vi.mocked(fetch).mock.calls.length).toBe(0);
@@ -299,7 +308,7 @@ it.each(["false", "TRUE", undefined])("keeps standalone sign-in unchanged while 
   expect(result.status).toBe(200);
   const data = unsealSession(result.cookies.get(SESSION_COOKIE_NAME)!.value)!;
   expect(data.key === key && !("via" in data.principal)).toBe(true);
-  expect(storeSwitcherAction(data.principal.role, data.principal.via, issuer)).toEqual({ label: "Switch store key", href: "/sign-in" });
+  expect(storeSwitcherAction(data.principal.role, data.principal.via)).toBeNull();
 });
 
 describe("when Console opens Commerce for a store", () => {
