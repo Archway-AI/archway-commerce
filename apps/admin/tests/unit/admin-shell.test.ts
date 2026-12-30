@@ -63,7 +63,7 @@ function firstPaint(pathname: string, { role = "owner", ...over }: Partial<Admin
     consoleSession: null,
     accountName: "Sam Staff",
     storeName: "Archway Goods",
-    storeAction: { label: "Store settings", href: "/settings/general" },
+    storeAction: { label: "General settings", href: "/settings/general" },
     nav: navForRole(role),
     signOutAction: "/sign-out",
     children: null,

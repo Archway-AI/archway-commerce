@@ -241,7 +241,7 @@ it("starts only with a trusted callback URL, a client ID and a session secret", 
 
 it("uses the Console switcher only for Console sessions with an enabled, validated URL", () => {
   expect(storeSwitcherAction("staff", "console")).toEqual({ label: "Switch store in Console", href: issuer + "/stores" });
-  expect(storeSwitcherAction("owner")).toEqual({ label: "Store settings", href: "/settings/general" });
+  expect(storeSwitcherAction("owner")).toEqual({ label: "General settings", href: "/settings/general" });
   expect(storeSwitcherAction("staff")).toBeNull();
   vi.stubEnv("CONSOLE_SWITCHER_URL", undefined);
   for (const role of ["owner", "staff"] as const) {

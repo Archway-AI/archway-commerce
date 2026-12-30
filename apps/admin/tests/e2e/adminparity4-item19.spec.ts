@@ -32,12 +32,14 @@ test.describe("ADMINPARITY4 Item 19: Admin shell navigation, search and drawer",
     await expect(searchDialog).toBeHidden();
     await expect(search).toBeFocused();
 
-    // 2. The account menu leads to the organization and its stores.
+    // 2. A standalone owner can open General settings from the account menu.
     const account = page.getByRole("button", { name: /^Account/ });
     await account.click();
-    await expect(page.getByRole("menuitem", { name: "Organization & stores" })).toBeVisible();
+    const settings = page.getByRole("menuitem", { name: "General settings", exact: true });
+    await expect(settings).toBeVisible();
+    await expect(settings).toHaveAttribute("href", "/settings/general");
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("menuitem", { name: "Organization & stores" })).toBeHidden();
+    await expect(settings).toBeHidden();
     await expect(account).toBeFocused();
 
     // 3. An open entry lists its pages below the title.
