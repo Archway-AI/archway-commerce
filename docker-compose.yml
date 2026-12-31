@@ -1,3 +1,7 @@
+x-engine: &engine
+  build: .
+  image: archway-commerce:local
+
 services:
   db:
     image: postgres:18
@@ -17,8 +21,7 @@ services:
   # One-shot migrator & least-privilege bootstrapper. Runs as the database owner to apply migrations,
   # force tenant RLS, provision the NOSUPERUSER NOBYPASSRLS runtime login, and revoke PUBLIC access.
   db-init:
-    image: archway-commerce:local # built by app
-    pull_policy: never
+    <<: *engine
     restart: "no"
     command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
     depends_on:
@@ -32,8 +35,7 @@ services:
       disable: true
 
   app:
-    build: .
-    image: archway-commerce:local
+    <<: *engine
     restart: unless-stopped
     depends_on:
       db:
@@ -114,14 +116,14 @@ services:
 
   # Calls the job routes in vercel.json on schedule. It exits with a message when CRON_SECRET is empty, and the other services keep running.
   cron:
-    image: archway-commerce:local # built by app
-    pull_policy: never
+    <<: *engine
     command: ["node", "scripts/docker-cron.ts"]
-    restart: unless-stopped
+    restart: on-failure
     depends_on:
       app:
         condition: service_healthy
     environment:
+      NODE_ENV: "${NODE_ENV:-}"
       COMMERCE_API_URL: "http://app:4318"
       CRON_SECRET: "${CRON_SECRET:-}"
       CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"

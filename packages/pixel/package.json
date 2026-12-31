@@ -2,6 +2,13 @@
   "name": "@archway-ai/pixel",
   "version": "0.1.0",
   "private": true,
+  "homepage": "https://github.com/Archway-AI/archway-commerce#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-commerce.git",
+    "directory": "packages/pixel"
+  },
+  "engines": { "node": ">=26.0.0" },
   "license": "Apache-2.0",
   "type": "module",
   "description": "Archway's storefront analytics pixel: Shopify's customer-events API (analytics.subscribe) and event payload shapes, consent-aware, an event_id on every event",

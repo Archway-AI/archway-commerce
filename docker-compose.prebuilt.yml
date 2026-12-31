@@ -113,11 +113,12 @@ services:
   cron:
     image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.6}}"
     command: ["node", "scripts/docker-cron.ts"]
-    restart: unless-stopped
+    restart: on-failure
     depends_on:
       app:
         condition: service_healthy
     environment:
+      NODE_ENV: "${NODE_ENV:-}"
       COMMERCE_API_URL: "http://app:4318"
       CRON_SECRET: "${CRON_SECRET:-}"
       CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"

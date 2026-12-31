@@ -2,7 +2,7 @@
 // as Vercel Cron does, so that file stays the only list of jobs.
 // Usage: node scripts/docker-cron.ts           run until SIGTERM or SIGINT
 //        node scripts/docker-cron.ts --once    call every route once now, whatever its schedule; exit 1 unless every call succeeds (optional delivery 503 not_configured is skipped as ok)
-// Env: CRON_SECRET (required), COMMERCE_API_URL (default http://app:4318), CRON_TIMEOUT_MS (default 55000, held to 1000..240000).
+// Env: CRON_SECRET (required in production or with --once), COMMERCE_API_URL (default http://app:4318), CRON_TIMEOUT_MS (default 55000, held to 1000..240000).
 // The log holds routes, statuses and durations. It never holds the secret, a response body or an error's text, which can quote either.
 import { readFileSync } from "node:fs";
 
@@ -208,11 +208,16 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
 
 async function main(args: readonly string[]): Promise<void> {
   if (args.some((arg) => arg !== "--once")) throw new Error("Usage: node scripts/docker-cron.ts [--once]");
+  const once = args.includes("--once");
+  if (!once && process.env.NODE_ENV !== "production" && !process.env.CRON_SECRET) {
+    writeLog("info", { event: "cron.disabled", message: "CRON_SECRET is unset; cron runner disabled in non-production" });
+    return;
+  }
   const config = readCronConfig(process.env);
   const routes = parseCronRoutes(readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
   const scheduler = createCronScheduler(config, routes);
 
-  if (args.includes("--once")) {
+  if (once) {
     const results = await scheduler.runAll();
     process.exitCode = results.every(({ ok }) => ok) ? 0 : 1;
     return;

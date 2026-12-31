@@ -119,9 +119,25 @@ describe("configuration", () => {
     }
   });
 
-  for (const [name, env] of [["unset", {}], ["empty", { CRON_SECRET: "" }], ["blank", { CRON_SECRET: "  " }]] as const) {
-    test(`exits 1 when CRON_SECRET is ${name}`, async (t) => {
+  for (const [name, env] of [["unset", {}], ["empty", { NODE_ENV: "development", CRON_SECRET: "" }]] as const) {
+    test(`disables local cron when CRON_SECRET is ${name}`, async (t) => {
       const { code, stdout, stderr } = await launch(t, [], env).closed;
+      assert.equal(code, 0, stderr);
+      assert.equal(stderr, "");
+      assert.deepEqual(JSON.parse(stdout), {
+        event: "cron.disabled",
+        message: "CRON_SECRET is unset; cron runner disabled in non-production",
+      });
+    });
+  }
+
+  for (const [name, args, env] of [
+    ["empty in production", [], { NODE_ENV: "production", CRON_SECRET: "" }],
+    ["empty with --once", ["--once"], { CRON_SECRET: "" }],
+    ["blank", [], { CRON_SECRET: "  " }],
+  ] as const) {
+    test(`exits 1 when CRON_SECRET is ${name}`, async (t) => {
+      const { code, stdout, stderr } = await launch(t, [...args], env).closed;
       assert.equal(code, 1);
       assert.equal(stdout, "");
       assert.match(stderr, /^docker-cron: CRON_SECRET is not set/);
