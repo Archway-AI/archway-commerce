@@ -66,6 +66,9 @@ describe("theme mapper queries and customer account routes", () => {
       assert.doesNotMatch(spec.note, deadStorefrontOps, `${tpl} note must not recommend unsupported Storefront mutations`);
     }
 
+    assert.equal(ROUTES["customers/account"]!.customerAccountQuery, "CustomerAccountPage");
+    assert.equal(ROUTES["customers/addresses"]!.customerAccountQuery, "CustomerAddressesPage");
+    assert.equal(ROUTES["customers/order"]!.customerAccountQuery, "CustomerOrderPage");
     assert.match(ROUTES["customers/account"]!.note!, new RegExp(`/:shopId/account/customer/api/${API_VERSION}/graphql`));
     assert.match(ROUTES["customers/account"]!.note!, /OIDC \+ PKCE/);
     assert.match(ROUTES["customers/account"]!.note!, /\bcustomerUpdate\b/);
@@ -85,9 +88,32 @@ describe("theme mapper queries and customer account routes", () => {
     };
     const plan = buildPlan(scan, { target: "nextjs" });
     assert.deepEqual(plan.queries, {}, "no dead Storefront customer query should be emitted");
+    assert.deepEqual(plan.customerAccountQueries, CUSTOMER_ACCOUNT_QUERIES, "used Customer Account queries must be wired into the plan");
     const files = Object.fromEntries(scaffoldFiles(plan).map((f) => [f.path, f.content]));
+    const parsedPlan = JSON.parse(files["theme-migration-plan.json"]!);
+    assert.deepEqual(parsedPlan.customerAccountQueries, CUSTOMER_ACCOUNT_QUERIES);
     assert.doesNotMatch(files["lib/queries.ts"]!, /customerAccessToken/);
+    for (const [name, query] of Object.entries(CUSTOMER_ACCOUNT_QUERIES)) {
+      assert.ok(files["lib/queries.ts"]!.includes(`export const ${name} =`), `lib/queries.ts should export ${name}`);
+      assert.ok(files["THEME_MIGRATION.md"]!.includes(`### ${name}`), `THEME_MIGRATION.md should document ${name}`);
+      assert.ok(files["THEME_MIGRATION.md"]!.includes(query), `THEME_MIGRATION.md should include ${name} query body`);
+    }
+    assert.match(files["THEME_MIGRATION.md"]!, /## Customer Account queries/);
     assert.doesNotMatch(files["THEME_MIGRATION.md"]!, deadStorefrontOps);
     assert.match(files["THEME_MIGRATION.md"]!, /Customer Account API/);
+    assert.doesNotMatch(files["app/account/page.tsx"]!, /\bstorefrontQuery\b/);
+    assert.match(files["app/account/page.tsx"]!, /CustomerAccountPage.*Customer Account API/);
+
+    const storefrontOnly = buildPlan({
+      files: [
+        { dir: "layout", path: "layout/theme.liquid", text: "{{ content_for_layout }}" },
+        { dir: "templates", path: "templates/index.liquid", text: "<h1>Home</h1>" },
+      ],
+      diagnostics: [],
+    }, { target: "nextjs" });
+    assert.deepEqual(storefrontOnly.customerAccountQueries, {});
+    const storefrontFiles = Object.fromEntries(scaffoldFiles(storefrontOnly).map((f) => [f.path, f.content]));
+    assert.doesNotMatch(storefrontFiles["lib/queries.ts"]!, /CustomerAccountPage/);
+    assert.doesNotMatch(storefrontFiles["THEME_MIGRATION.md"]!, /## Customer Account queries/);
   });
 });

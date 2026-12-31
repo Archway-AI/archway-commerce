@@ -23,6 +23,7 @@ services:
   admin:
     environment:
       NODE_ENV: "production"
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
       ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:?Set ADMIN_SESSION_SECRET in .env}"
       ADMIN_COOKIE_INSECURE: "0"
       ADMIN_BASE_URL: "${ADMIN_BASE_URL:?Set canonical HTTPS ADMIN_BASE_URL in .env}"

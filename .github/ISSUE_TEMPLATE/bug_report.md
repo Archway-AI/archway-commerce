@@ -3,7 +3,7 @@ name: Bug report
 about: Report a reproducible problem with Archway Commerce
 ---
 
-For security issues, follow the [security policy](../security/policy).
+For security issues, follow the [security policy](https://github.com/Archway-AI/archway-commerce/security/policy).
 
 ## Version and environment
 

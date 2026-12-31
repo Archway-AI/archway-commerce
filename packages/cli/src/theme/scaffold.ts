@@ -126,7 +126,8 @@ export function guide(plan: ThemePlan): string {
 
   out.push("## Route map", "");
   out.push(table(["Template", "Source", "Route", "Starter file", "Query", "Readiness"], plan.routes.map((r) => [
-    code(r.template), cite(r.source), r.path ? `\`${r.path}\`` : "none", r.file ? `\`${r.file}\`` : r.alternate ? "alternate" : "none", r.query ?? "none", r.readiness,
+    code(r.template), cite(r.source), r.path ? `\`${r.path}\`` : "none", r.file ? `\`${r.file}\`` : r.alternate ? "alternate" : "none",
+    r.query ?? (r.customerAccountQuery ? `${r.customerAccountQuery} (Customer Account)` : "none"), r.readiness,
   ])));
 
   out.push("## Section mapping", "");
@@ -165,6 +166,7 @@ export function guide(plan: ThemePlan): string {
     out.push(`- Source: ${cite(r.source)}`);
     out.push(`- Route: ${r.path ? `\`${r.path}\`` : "none"}${r.file ? ` in \`${r.file}\`` : ""}`);
     if (r.query) out.push(`- Query: \`${r.query}\``);
+    if (r.customerAccountQuery) out.push(`- Customer Account query: \`${r.customerAccountQuery}\``);
     out.push(`- Template component: \`components/templates/${r.slug}.tsx\``);
     if (r.sections.length) out.push(`- Sections in order: ${r.sections.map((x) => `${code(x.id)} (${code(x.type)})${x.disabled ? " disabled" : ""}`).join(", ")}`);
     if (r.objects.length) out.push(`- Liquid objects read: ${codeList(r.objects)}`);
@@ -192,6 +194,11 @@ export function guide(plan: ThemePlan): string {
 
   out.push("## Storefront queries", "");
   for (const [name, query] of Object.entries(plan.queries)) out.push(`### ${name}`, "", "```graphql", query, "```", "");
+  if (Object.keys(plan.customerAccountQueries).length) {
+    out.push("## Customer Account queries", "");
+    out.push(`Send these queries to \`POST <ARCHWAY_API_BASE_URL>/:shopId/account/customer/api/${plan.storefront.apiVersion}/graphql\` with a Customer Account OIDC + PKCE access token.`, "");
+    for (const [name, query] of Object.entries(plan.customerAccountQueries)) out.push(`### ${name}`, "", "```graphql", query, "```", "");
+  }
 
   out.push("## Diagnostics", "");
   if (!plan.diagnostics.length) out.push("_None._");
@@ -258,6 +265,11 @@ export async function storefrontQuery<T = unknown>(query: string, variables: Rec
 function queriesLib(plan: ThemePlan): string {
   const lines = ["// Storefront GraphQL documents for each route, checked against the Archway Storefront schema by the generator's tests.", ""];
   for (const [name, query] of Object.entries(plan.queries)) lines.push(`export const ${name} = ${tsLiteral(query)};`, "");
+  const customerQueries = Object.entries(plan.customerAccountQueries);
+  if (customerQueries.length) {
+    lines.push(`// Customer Account GraphQL documents for POST /:shopId/account/customer/api/${plan.storefront.apiVersion}/graphql (OIDC + PKCE access token).`, "");
+    for (const [name, query] of customerQueries) lines.push(`export const ${name} = ${tsLiteral(query)};`, "");
+  }
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
@@ -348,7 +360,9 @@ function routeFile(plan: ThemePlan, route: RoutePlan): string {
     : [];
   const sessionNote = route.query && !server
     ? `// ${route.query} in lib/queries.ts needs ${serverVars.map(([k]) => k).join(", ")} from the visitor's session: load it client-side or from a cookie.\n`
-    : "";
+    : route.customerAccountQuery
+      ? `// ${route.customerAccountQuery} in lib/queries.ts targets the Customer Account API (POST /:shopId/account/customer/api/${plan.storefront.apiVersion}/graphql) with an OIDC + PKCE access token.\n`
+      : "";
   const params = serverVars.filter(([, v]) => v.from === "param");
   const searches = serverVars.filter(([, v]) => v.from === "search");
 

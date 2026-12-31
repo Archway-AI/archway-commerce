@@ -61,6 +61,7 @@ export type RouteSpec = {
   nextjs: string;
   hydrogen: string;
   query: string | null;
+  customerAccountQuery?: string | null;
   variables: Record<string, VariableSource>;
   readiness: Readiness;
   note?: string;
@@ -74,11 +75,11 @@ export const ROUTES: Record<string, RouteSpec> = {
   blog: { path: "/blogs/[handle]", nextjs: "app/blogs/[handle]/page.tsx", hydrogen: "app/routes/blogs.$handle._index.tsx", query: "BlogPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
   cart: { path: "/cart", nextjs: "app/cart/page.tsx", hydrogen: "app/routes/cart.tsx", query: "CartPage", variables: { id: { from: "session", name: "cartId" } }, readiness: "auto_mapped", note: "Load the cart with the id your storefront stores after cartCreate" },
   collection: { path: "/collections/[handle]", nextjs: "app/collections/[handle]/page.tsx", hydrogen: "app/routes/collections.$handle.tsx", query: "CollectionPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
-  "customers/account": { path: "/account", nextjs: "app/account/page.tsx", hydrogen: "app/routes/account._index.tsx", query: null, variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (OIDC + PKCE sign-in and POST /:shopId/account/customer/api/${API_VERSION}/graphql) with the customer query and customerUpdate mutation` },
+  "customers/account": { path: "/account", nextjs: "app/account/page.tsx", hydrogen: "app/routes/account._index.tsx", query: null, customerAccountQuery: "CustomerAccountPage", variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (OIDC + PKCE sign-in and POST /:shopId/account/customer/api/${API_VERSION}/graphql) with the customer query and customerUpdate mutation` },
   "customers/activate_account": { path: "/account/activate", nextjs: "app/account/activate/page.tsx", hydrogen: "app/routes/account.activate.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Archway uses passwordless OIDC + PKCE sign-in via the Customer Account API instead of Storefront account activation" },
-  "customers/addresses": { path: "/account/addresses", nextjs: "app/account/addresses/page.tsx", hydrogen: "app/routes/account.addresses.tsx", query: null, variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (POST /:shopId/account/customer/api/${API_VERSION}/graphql) with customer { addresses } and customerAddressCreate, customerAddressUpdate, and customerAddressDelete mutations` },
+  "customers/addresses": { path: "/account/addresses", nextjs: "app/account/addresses/page.tsx", hydrogen: "app/routes/account.addresses.tsx", query: null, customerAccountQuery: "CustomerAddressesPage", variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (POST /:shopId/account/customer/api/${API_VERSION}/graphql) with customer { addresses } and customerAddressCreate, customerAddressUpdate, and customerAddressDelete mutations` },
   "customers/login": { path: "/account/login", nextjs: "app/account/login/page.tsx", hydrogen: "app/routes/account.login.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Use the Customer Account API OIDC + PKCE sign-in flow (discover endpoints from /.well-known/openid-configuration and /.well-known/customer-account-api)" },
-  "customers/order": { path: "/account/orders/[id]", nextjs: "app/account/orders/[id]/page.tsx", hydrogen: "app/routes/account.orders.$id.tsx", query: null, variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (POST /:shopId/account/customer/api/${API_VERSION}/graphql) with the order(id:) query` },
+  "customers/order": { path: "/account/orders/[id]", nextjs: "app/account/orders/[id]/page.tsx", hydrogen: "app/routes/account.orders.$id.tsx", query: null, customerAccountQuery: "CustomerOrderPage", variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (POST /:shopId/account/customer/api/${API_VERSION}/graphql) with the order(id:) query` },
   "customers/register": { path: "/account/register", nextjs: "app/account/register/page.tsx", hydrogen: "app/routes/account.register.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Archway provisions accounts during passwordless Customer Account API OIDC + PKCE sign-in; update profile fields with customerUpdate" },
   "customers/reset_password": { path: "/account/reset", nextjs: "app/account/reset/page.tsx", hydrogen: "app/routes/account.reset.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Archway uses passwordless Customer Account API OIDC + PKCE sign-in (email code verification), so no password reset flow is needed" },
   index: { path: "/", nextjs: "app/page.tsx", hydrogen: "app/routes/_index.tsx", query: "IndexPage", variables: {}, readiness: "auto_mapped" },
@@ -169,6 +170,7 @@ export type RoutePlan = {
   path: string | null;
   file: string | null;
   query: string | null;
+  customerAccountQuery: string | null;
   sections: SectionInstance[];
   objects: string[];
   readiness: Readiness;
@@ -191,6 +193,7 @@ export type ThemePlan = {
   snippets: SnippetPlan[];
   layouts: LayoutPlan[];
   queries: Record<string, string>;
+  customerAccountQueries: Record<string, string>;
   manualReview: ManualItem[];
   diagnostics: Diagnostic[];
 };
@@ -544,7 +547,8 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     if (primary) primaryFiles.add(target);
     routes.push({
       template, slug, type, format, source: { path: file.path, line: 1 }, alternate, path: spec?.path ?? null, file: primary ? target : null,
-      query: spec?.query ?? null, sections: sections.filter((s) => s.type !== "apps" && !s.type.startsWith("shopify://apps/")),
+      query: spec?.query ?? null, customerAccountQuery: spec?.customerAccountQuery ?? null,
+      sections: sections.filter((s) => s.type !== "apps" && !s.type.startsWith("shopify://apps/")),
       objects: analysis?.objects.map((o) => o.path) ?? [], readiness, reasons: [...new Set(reasons)],
     });
   }
@@ -577,6 +581,7 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
 
   const tokens = designTokens(files, diagnostics);
   const usedQueries = [...new Set(routes.flatMap((r) => (r.query ? [r.query] : [])))].sort(cmp);
+  const usedCustomerAccountQueries = [...new Set(routes.flatMap((r) => (r.customerAccountQuery ? [r.customerAccountQuery] : [])))].sort(cmp);
   const sections = [...sectionByType.values()].sort((a, b) => cmp(a.type, b.type));
   routes.sort((a, b) => cmp(a.template, b.template));
   const counted = [...routes, ...sections];
@@ -601,6 +606,7 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     checkoutThemeHints: checkoutHints(tokens),
     routes, sections, snippets, layouts,
     queries: Object.fromEntries(usedQueries.map((q) => [q, STOREFRONT_QUERIES[q]!])),
+    customerAccountQueries: Object.fromEntries(usedCustomerAccountQueries.map((q) => [q, CUSTOMER_ACCOUNT_QUERIES[q]!])),
     manualReview: sortedManual,
     diagnostics,
   };

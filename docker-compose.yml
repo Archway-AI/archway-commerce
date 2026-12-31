@@ -17,8 +17,8 @@ services:
   # One-shot migrator & least-privilege bootstrapper. Runs as the database owner to apply migrations,
   # force tenant RLS, provision the NOSUPERUSER NOBYPASSRLS runtime login, and revoke PUBLIC access.
   db-init:
-    build: .
-    image: archway-commerce:local
+    image: archway-commerce:local # built by app
+    pull_policy: never
     restart: "no"
     command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
     depends_on:
