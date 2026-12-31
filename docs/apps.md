@@ -174,9 +174,9 @@ All four routes live under `/admin/v1/orgs/:orgId` and require a real shop owner
 Use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) and the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit (or `npx @archwayai/app-cli` once published on npm)
-pnpm --filter @archwayai/app-cli exec archway-app init my-app --template function
-pnpm --filter @archwayai/app-cli exec archway-app validate ./my-app
-pnpm --filter @archwayai/app-cli exec archway-app plan ./my-app
+# From a clone of Archway-AI/archway-growth-kit
+pnpm install --frozen-lockfile && pnpm --filter @archwayai/app-cli... build && pnpm --filter @archwayai/app-cli exec archway-app init my-archway-app --template function
+pnpm --filter @archwayai/app-cli exec archway-app validate ./my-archway-app
+pnpm --filter @archwayai/app-cli exec archway-app plan ./my-archway-app
 ```
 

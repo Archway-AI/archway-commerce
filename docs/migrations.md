@@ -6,7 +6,7 @@ Make every new migration safe to run again after later migrations. Guard replace
 
 ## Check a migration before review
 
-From the repository root, run `node scripts/check-migration-order.ts origin/m1/v1`. Substitute the ref you plan to merge into. The command checks the files in your working tree, including untracked SQL. It rejects duplicate numbers and new numbers at or below the base maximum. Pull request CI runs the same check against the base commit.
+From the repository root, run `node scripts/check-migration-order.ts origin/main`. Substitute the ref you plan to merge into. The command checks the files in your working tree, including untracked SQL. It rejects duplicate numbers and new numbers at or below the base maximum. Pull request CI runs the same check against the base commit.
 
 Set `DATABASE_URL` to a local PostgreSQL test connection with permission to create databases. Run the focused checks from the repository root.
 
@@ -113,9 +113,9 @@ Destruction also revokes saved payment methods and clears payment method referen
 
 Apply `0805_subscription_draft_delivery_method.sql` after `0804` and before deploying the draft reader and writer. Existing drafts keep a null `delivery_method` and leave shipping unchanged on commit. The nullable column can stay in place on application rollback. The release also adds the contract's `deliveryMethod` to `contractBaseDigest`, so a draft opened before the deploy whose commit lost its reply fails closed with `STALE_CONTRACT` on retry; open a new draft.
 
-## Tenant row-level security (not yet active)
+## Tenant row-level security
 
-Local resets and test templates apply `db/activation/tenant_rls.sql` after the core and loyalty migrations. It forces row-level security on tenant tables in `base` with an `org_id` UUID column. Hosted databases get these policies when a future numbered migration runs the same SQL after the loyalty migrations.
+Forced tenant row-level security is active by default on Docker Compose (`db-init` via `scripts/db-bootstrap-runtime.ts`), local resets, and test templates. `db/activation/tenant_rls.sql` runs after the core and loyalty migrations and forces row-level security (`base.archway_org_id()`) on tenant tables in `base` with an `org_id` UUID column. On managed PostgreSQL installations that do not run `db-init`, apply the activation scripts below as the migration role (see [Database Architecture](database.md#tenant-row-level-security-and-basearchway_org_id)).
 
 After `0801`, apply `0802` and then `0803` before resuming writers. Both migrations check whether `base.cm__products` already forces tenant RLS. They leave inactive installations unchanged. On active installations they enable and force RLS and add any missing `tenant_org` policies.
 
@@ -126,7 +126,7 @@ Both migrations set a five-second lock timeout. `0803` first requests exclusive 
 
 Apply migrations through `0843` before using the current activation scripts. Migration `0840` copies EXECUTE grants from the Stripe session lookup to the checkout handle lookup, including when PUBLIC has already lost access.
 
-On a disposable database after migrations, use the migration role and its direct connection. Follow the [runbook](RUNBOOK.md#tenant-row-level-security-not-yet-active) in this order.
+On a disposable database after migrations, use the migration role and its direct connection. Follow the [runbook](RUNBOOK.md#tenant-row-level-security) in this order.
 
 1. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f db/activation/tenant_rls.sql`. If a `NOWAIT` lock fails, use the runbook's retry loop in a quiet window.
 2. Set `APP_LOGIN` to each login the app and its jobs use. Include every old and new login, in any order. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -v app_role="$APP_LOGIN" -f db/activation/grant_app_role.sql` for each one. This step grants EXECUTE on the lookup functions and SELECT on the three security-invoker views from `0842`. Repeat it for existing logins after the upgrade. The views use the caller’s underlying table grants and tenant policies.

@@ -676,9 +676,9 @@ After a run, the ledger lists every file in `db/`: at the time of this note that
 
 The first run with `--dry-run` prints what it would adopt and apply, and changes nothing. The second prints `target ok`, then one `applied <file>` line per file (`adopted` for the two files of a database that was built before the ledger), then the seed output if you passed `--seed`. There is no `--no-seed` flag: the script does not seed by default, and an unknown flag is an error. Run it with the direct connection only. Never point it at a database you did not create for this app.
 
-#### Tenant row-level security (not yet active)
+#### Tenant row-level security
 
-Local resets and test templates apply `db/activation/tenant_rls.sql` after the core and loyalty migrations. The file forces row-level security on eligible tenant tables. Hosted databases get the policies when a future numbered migration runs the same SQL after the loyalty migrations.
+Forced tenant row-level security is active by default on Docker Compose (`db-init`), local resets, and test templates via `db/activation/tenant_rls.sql`. On managed PostgreSQL installations that do not run `db-init`, apply the activation scripts below after the core and loyalty migrations.
 
 For a disposable database, set `DATABASE_URL_UNPOOLED` to its direct connection after migrations. Run the activation file in a quiet window. It takes locks with `NOWAIT` and rolls back the whole transaction on failure. This loop reruns the same file on SQLSTATE `55P03`. The file is safe to repeat.
 

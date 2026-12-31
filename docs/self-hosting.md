@@ -12,7 +12,7 @@ Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on
 
 ## Run the demo
 
-Follow the [quickstart](../README.md#quickstart-estimated-5-minutes) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
+Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
 
 | Compose setting | Purpose |
 | --- | --- |
@@ -130,7 +130,7 @@ Each `v*` release tag publishes multi-arch (`linux/amd64` and `linux/arm64`) ima
 
 ### Run with prebuilt images (GHCR)
 
-To run the stack without building from source, use [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart-estimated-5-minutes). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
+To run the stack without building from source, use `./scripts/quickstart.sh --prebuilt` or [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
 
 ```sh
 docker compose -f docker-compose.prebuilt.yml pull app admin
