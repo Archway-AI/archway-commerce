@@ -3,10 +3,13 @@
 // The bundle is NDJSON: a header line with the manifest, then for each table a `{"table","rows"}` line followed by its rows exactly as exported.
 // A snapshot is downloaded only through the signed route (src/ops/backups-routes.ts); nothing here names a public URL.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGzip, gunzipSync } from "node:zlib";
 import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
 import { WriteError } from "../admin/input.ts";
 import { mac, safeEqual } from "../customer/crypto.ts";
@@ -113,11 +116,24 @@ export function parseSchedule(body: Record<string, unknown>): { enabled: boolean
 async function bundleExport(dir: string): Promise<{ bundle: Buffer; manifestBytes: Buffer; manifest: Manifest }> {
   const manifestBytes = await readFile(join(dir, "manifest.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8")) as Manifest;
-  const parts: Buffer[] = [Buffer.from(JSON.stringify({ format: BACKUP_BUNDLE_FORMAT, export: EXPORT_FORMAT, manifest }) + "\n")];
-  for (const t of manifest.tables) {
-    parts.push(Buffer.from(JSON.stringify({ table: t.name, rows: t.rowCount, sha256: t.sha256 }) + "\n"), await readFile(join(dir, t.file)));
+  async function* ndjsonChunks(): AsyncGenerator<Buffer | string> {
+    yield JSON.stringify({ format: BACKUP_BUNDLE_FORMAT, export: EXPORT_FORMAT, manifest }) + "\n";
+    for (const t of manifest.tables) {
+      yield JSON.stringify({ table: t.name, rows: t.rowCount, sha256: t.sha256 }) + "\n";
+      for await (const chunk of createReadStream(join(dir, t.file))) {
+        yield chunk as Buffer;
+      }
+    }
   }
-  return { bundle: gzipSync(Buffer.concat(parts), { level: 6 }), manifestBytes, manifest };
+  const compressed: Buffer[] = [];
+  const sink = new Writable({
+    write(chunk, _encoding, callback) {
+      compressed.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      callback();
+    },
+  });
+  await pipeline(Readable.from(ndjsonChunks()), createGzip({ level: 6 }), sink);
+  return { bundle: Buffer.concat(compressed), manifestBytes, manifest };
 }
 
 /** Runs the export for a pending snapshot and stores it. Idempotent: only the call that claims the pending row does the work. Never throws for an export failure: the row says `failed`. */

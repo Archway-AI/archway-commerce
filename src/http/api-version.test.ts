@@ -2,19 +2,20 @@
 // X-Shopify-API-Version: 2026-10), rejection of older/invalid versions, and the narrow Hydrogen
 // consentManagement shim on POST /api/unstable/graphql.json.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { adminDepsFromEnv } from "../admin/routes.ts";
 import { FakeStripe, fakeDeps, seedShop, testDatabase } from "../checkout/test-support.ts";
 import { customerApp, newClient, signIn, SHOP_ID } from "../customer/test-support.ts";
-import { shopPolicies, shops } from "../db/schema.ts";
+import { shopPolicies, shopSecrets, shopSettingsRows, shops } from "../db/schema.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
 import { createKey } from "../governance/keys.ts";
 import { setLogSink } from "../ops/log.ts";
 import { createApp, createShopApp } from "../server.ts";
+import { sealSecret } from "../shop/secrets.ts";
 import { outboxDepsFromEnv } from "../webhooks/outbox.ts";
-import { API_VERSION, SUPPORTED_API_VERSIONS, isSupportedApiVersion } from "./api-version.ts";
+import { API_VERSION, SUPPORTED_API_VERSIONS, isSupportedApiVersion, publicApiVersions } from "./api-version.ts";
 
 const TOKEN = "api-version-storefront-token";
 const ADMIN_TOKEN = "api-version-admin-token";
@@ -58,6 +59,10 @@ describe("rolling Shopify API version compatibility window", () => {
   test("exports canonical 2026-10 and rolling 2026-01..2026-10 window", () => {
     assert.equal(API_VERSION, "2026-10");
     assert.deepEqual([...SUPPORTED_API_VERSIONS], supportedVersions);
+    assert.deepEqual(
+      publicApiVersions(),
+      supportedVersions.map((handle) => ({ handle, displayName: handle, supported: true })),
+    );
     for (const v of supportedVersions) assert.equal(isSupportedApiVersion(v), true, v);
     for (const v of refusedVersions) assert.equal(isSupportedApiVersion(v), false, v);
     assert.equal(isSupportedApiVersion(""), false);
@@ -302,6 +307,147 @@ describe("Hydrogen unstable consentManagement shim", () => {
         assert.equal(res.status, 404, `${label}: ${query}`);
         assertUnsupported(await res.json() as never, "unstable");
       }
+    }
+  });
+
+  test("rejects exponential diamond fragment DAGs, deep/wide expansions, and duplicate aliased policy body amplification", async () => {
+    const multi = await createShopApp(t.db, { env: {} });
+    // 20-level binary diamond expands to 2^20 leaves without a field/depth budget
+    const diamondFragments: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      diamondFragments.push(`fragment F${i} on QueryRoot { ...F${i + 1} ...F${i + 1} }`);
+    }
+    diamondFragments.push("fragment F20 on QueryRoot { consentManagement { customerAccountUrl } }");
+    const diamondQuery = `query { ...F0 }\n${diamondFragments.join("\n")}`;
+
+    const started = performance.now();
+    const diamondRes = await multi.request("http://127.0.0.1:4318/api/unstable/graphql.json", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: diamondQuery }),
+    });
+    const elapsed = performance.now() - started;
+    assert.equal(diamondRes.status, 404);
+    assert.ok(elapsed < 500, `diamond fragment rejection took ${elapsed.toFixed(1)}ms`);
+
+    // Duplicate aliased policy body amplification must be rejected
+    const aliasedBody = `
+      query {
+        consentManagement { customerAccountUrl }
+        shop {
+          privacyPolicy { b1: body b2: body }
+        }
+      }
+    `;
+    const aliasedRes = await multi.request("http://127.0.0.1:4318/api/unstable/graphql.json", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-shopify-storefront-access-token": TOKEN },
+      body: JSON.stringify({ query: aliasedBody }),
+    });
+    assert.equal(aliasedRes.status, 404);
+
+    // Oversized policy body (> 256 KiB) is refused with MAX_RESPONSE_SIZE_EXCEEDED
+    await t.db.insert(shopPolicies).values({
+      orgId: shopOrgId,
+      kind: "terms_of_service",
+      legacyId: 4002n,
+      title: "Terms",
+      handle: "terms-of-service",
+      bodyHtml: "x".repeat(270 * 1024),
+    }).onConflictDoNothing();
+    const bigRes = await multi.request("http://127.0.0.1:4318/api/unstable/graphql.json", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-shopify-storefront-access-token": TOKEN },
+      body: JSON.stringify({
+        query: "{ consentManagement { customerAccountUrl } shop { termsOfService { body } } }",
+      }),
+    });
+    assert.equal(bigRes.status, 200);
+    const bigBody = await bigRes.json() as { errors?: { extensions?: { code?: string } }[] };
+    assert.equal(bigBody.errors?.[0]?.extensions?.code, "MAX_RESPONSE_SIZE_EXCEEDED");
+  });
+
+  test("returns real customerAccountUrl when configured, enforces tenant rate limiting, allows GET CORS on /api/privacy-settings, and guards non-object variables", async () => {
+    const oldSecretsKey = process.env.ARCHWAY_SECRETS_KEY;
+    process.env.ARCHWAY_SECRETS_KEY = randomBytes(32).toString("base64");
+    try {
+      await t.db.insert(shopSettingsRows).values({
+        orgId: shopOrgId,
+        settings: { "urls.publicUrl": "https://api.consent.example" },
+      }).onConflictDoUpdate({
+        target: shopSettingsRows.orgId,
+        set: { settings: { "urls.publicUrl": "https://api.consent.example" } },
+      });
+      const { ref: _ref, ...sealed } = sealSecret(shopOrgId, "customer.secret", "s".repeat(40), randomUUID());
+      await t.db.insert(shopSecrets).values({ orgId: shopOrgId, ...sealed }).onConflictDoUpdate({
+        target: [shopSecrets.orgId, shopSecrets.name],
+        set: { ciphertext: sealed.ciphertext, keyId: sealed.keyId },
+      });
+      await t.pool.query("insert into base.cm__domains(org_id, host, verified) values ($1, 'consent.example.test', true) on conflict do nothing", [shopOrgId]);
+
+      const multi = await createShopApp(t.db, {
+        env: { ARCHWAY_TENANT_RATE_LIMIT_RPM: "2", ARCHWAY_TENANT_RATE_LIMIT_BURST: "2" },
+      });
+
+      // Authenticated Storefront request returns the configured customerAccountUrl
+      const authed = await multi.request("http://127.0.0.1:4318/api/unstable/graphql.json", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-shopify-storefront-access-token": TOKEN },
+        body: JSON.stringify({ query: "{ consentManagement { customerAccountUrl } shop { customerAccountUrl } }" }),
+      });
+      assert.equal(authed.status, 200);
+      assert.deepEqual(await authed.json(), {
+        data: {
+          consentManagement: { customerAccountUrl: "https://api.consent.example/account" },
+          shop: { customerAccountUrl: "https://api.consent.example/account" },
+        },
+      });
+
+      // Tokenless verified-host request also returns real customerAccountUrl and counts toward tenant rate limit
+      const byHost = await multi.request("https://consent.example.test/api/unstable/graphql.json", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "{ consentManagement { customerAccountUrl } }" }),
+      });
+      assert.equal(byHost.status, 200);
+      assert.deepEqual(await byHost.json(), {
+        data: { consentManagement: { customerAccountUrl: "https://api.consent.example/account" } },
+      });
+
+      // Third request for the same shop within burst=2 is throttled with 429
+      const limited = await multi.request("https://consent.example.test/api/unstable/graphql.json", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "{ consentManagement { customerAccountUrl } }" }),
+      });
+      assert.equal(limited.status, 429);
+
+      // CORS preflight for GET /api/privacy-settings allows GET in both createApp and createShopApp
+      const single = await createApp(t.db, fakeDeps(new FakeStripe()));
+      for (const [label, app] of [["createApp", single], ["createShopApp", multi]] as const) {
+        const preflight = await app.request("/api/privacy-settings", {
+          method: "OPTIONS",
+          headers: { origin: "https://storefront.example", "access-control-request-method": "GET" },
+        });
+        assert.equal(preflight.status, 204, label);
+        assert.match(preflight.headers.get("access-control-allow-methods") ?? "", /\bGET\b/, label);
+      }
+
+      // Non-object / array variables on /api/2026-10/graphql.json are treated as {} instead of crashing
+      for (const badVars of [[], "not-an-object", 42, true]) {
+        const res = await single.request("/api/2026-10/graphql.json", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-shopify-storefront-access-token": TOKEN },
+          body: JSON.stringify({ query: "{ shop { name } }", variables: badVars }),
+        });
+        assert.equal(res.status, 200, JSON.stringify(badVars));
+        const body = await res.json() as { data?: { shop?: { name: string } }; errors?: unknown[] };
+        assert.equal(body.errors, undefined, JSON.stringify(badVars));
+        assert.ok(body.data?.shop?.name);
+      }
+    } finally {
+      if (oldSecretsKey === undefined) delete process.env.ARCHWAY_SECRETS_KEY;
+      else process.env.ARCHWAY_SECRETS_KEY = oldSecretsKey;
     }
   });
 });

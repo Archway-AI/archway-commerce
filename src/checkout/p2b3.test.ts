@@ -373,7 +373,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   });
 
   test("routing rules: a store without a default account is usable only while an active checkout rule targets a usable account in the same mode", async () => {
-    const s = await makeShop();
+    const s = await makeShop({ ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     await s.secret("stripe.secretKey", "sk_test_rule" + randomBytes(4).toString("hex"));
     await s.patch({
       stripe: { publishableKey: "pk_test_ruleabcdefgh" },

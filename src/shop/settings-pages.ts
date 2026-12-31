@@ -11,6 +11,7 @@ import type { Db } from "../db/client.ts";
 import { agentCheckouts, shops, shopSecrets, shopSettingsRows, ucpPlatforms } from "../db/schema.ts";
 import { emailDepsFromEnv, requireReady } from "../email/config.ts";
 import { isLocalDeployment } from "../ops/deployment.ts";
+import { areExperimentalAdaptersEnabled } from "../payments/experimental.ts";
 import { mediaStorageStatus } from "../storage/config.ts";
 import { DESTINATION_FIELDS, secretDestination } from "./admin.ts";
 import { braintreeWallet, PAYMENT_NAMES, primaryProvider, providerReadiness, taxReadiness } from "./payments-admin.ts";
@@ -69,6 +70,7 @@ const STATUS: Partial<Record<string, (db: Db, orgId: string, s: ShopSettings, en
     // Presence and mode of each provider, and the routing new checkouts follow: never a key, a merchant account, a client key or a prefix.
     const providers = Object.fromEntries(Object.entries(ready).map(([id, r]) => [id, { configured: r.configured, mode: r.configured ? (r.live ? "live" : "test") : null, livePaymentsAllowed: r.livePaymentsAllowed, usable: r.usable, problems: r.problems }]));
     return {
+      experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
       mode: providers.stripe.mode, livePaymentsAllowed: ready.stripe.livePaymentsAllowed,
       routing: { primary: primaryProvider(s), wallet: braintreeWallet(s) ? "braintree" : "none" },
       landedCostProvider: active.landedCostProvider ?? "none",
@@ -161,5 +163,5 @@ export async function readSettingsPage(db: Db, orgId: string, id: string, env: N
 
 export function registerSettingsPages(app: Hono, kit: AdminKit): void {
   app.get(`${kit.org}/settings-pages`, kit.read(async () => settingsIndex()));
-  app.get(`${kit.org}/settings-pages/:page`, kit.read((db, orgId, c) => readSettingsPage(db, orgId, c.req.param("page") ?? "")));
+  app.get(`${kit.org}/settings-pages/:page`, kit.read((db, orgId, c) => readSettingsPage(db, orgId, c.req.param("page") ?? "", kit.connectEnv)));
 }

@@ -20,7 +20,8 @@ export const SUPPORTED_API_VERSIONS: ReadonlySet<string> = new Set([
 
 export const isSupportedApiVersion = (version: string): boolean => SUPPORTED_API_VERSIONS.has(version);
 
-export const publicApiVersions = () => [{ handle: API_VERSION, displayName: API_VERSION, supported: true }];
+export const publicApiVersions = () =>
+  [...SUPPORTED_API_VERSIONS].map((handle) => ({ handle, displayName: handle, supported: true }));
 
 /**
  * Validates the `:version` path segment against `SUPPORTED_API_VERSIONS`.

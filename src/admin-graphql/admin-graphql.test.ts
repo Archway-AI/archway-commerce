@@ -177,7 +177,12 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       }`);
       assert.equal(first.errors, undefined, JSON.stringify(first.errors));
       const data = first.data;
-      assert.deepEqual(data.publicApiVersions, [{ handle: "2026-10", supported: true }]);
+      assert.deepEqual(data.publicApiVersions, [
+        { handle: "2026-01", supported: true },
+        { handle: "2026-04", supported: true },
+        { handle: "2026-07", supported: true },
+        { handle: "2026-10", supported: true },
+      ]);
       const [a] = data.productVariants.nodes;
       assert.equal(a.sku, "TEE-A");
       assert.deepEqual(a.barcodes.nodes, [{ value: "1234567890" }]);

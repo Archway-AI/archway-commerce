@@ -205,26 +205,23 @@ test("webhooks use the shop URL and id, and tax readiness covers active and inac
     adyen: "https://shop.example/webhooks/payments/adyen/" + shop.orgId,
   });
   assert.equal(status.taxProviders.anrok.usable, true);
-  for (const provider of ["avalara", "anrok", "stripe_tax", "built_in_rates"]) {
+  for (const provider of ["avalara", "anrok", "stripe_tax"]) {
     await shop.patch({ tax: { provider } });
     const { tax } = await shop.status();
     assert.equal(tax.provider, provider);
-    assert.equal(tax.mode, provider === "built_in_rates" ? null : "test");
+    assert.equal(tax.mode, "test");
     assert.equal(tax.liveAllowed, false);
     if (provider === "avalara" || provider === "anrok") {
       const parity = await shop.call("/tax");
       assert.equal(parity.status, 200);
       assert.equal((await parity.json()).activeTaxProvider, provider);
     }
-    if (provider === "built_in_rates") {
-      assert.equal(tax.usable, false);
-      assert.ok(tax.problems.length);
-    } else {
-      assert.equal(tax.configured, true);
-      assert.equal(tax.usable, true);
-      assert.deepEqual(tax.problems, []);
-    }
+    assert.equal(tax.configured, true);
+    assert.equal(tax.usable, true);
+    assert.deepEqual(tax.problems, []);
   }
+  const unimplementedTax = await shop.call("/settings", { tax: { provider: "built_in_rates" } });
+  assert.equal(unimplementedTax.status, 422);
 });
 
 test("staff and owners share five checks per shop per ten minutes, with no allowance consumed by agents", async () => {
@@ -505,7 +502,7 @@ test("Braintree 3DS policy defaults off and the card detail follows the shop and
     assert.equal((await loadShopSettings(fixture.db, shop.orgId)).braintree.threeDSecure, threeDSecure);
     assert.match(await detail({}), /missing or invalid/);
     assert.match(await detail({ ARCHWAY_3DS_CHALLENGE_ORIGIN: "https://verify.test/path" }), /missing or invalid/);
-    assert.match(await detail(env), /ARCHWAY_3DS_CHALLENGE_ORIGIN is valid.*V-W4-3DS1/);
+    assert.match(await detail(env), /ARCHWAY_3DS_CHALLENGE_ORIGIN is valid.*unavailable in this release/);
   }
   assert.equal((await shop.call("/settings", { braintree: { threeDSecure: "optional" } })).status, 400);
 });

@@ -14,7 +14,7 @@ import { shopCurrency } from "./currency.ts";
 import { bindFraudAccount } from "../fraud/accounts.ts";
 import { bindLandedCostAccount } from "../landed-cost/accounts.ts";
 import { registerTaxAccount } from "../payments/accounts.ts";
-import { assertExperimentalSettingsAllowed } from "../payments/experimental.ts";
+import { assertExperimentalSecretAllowed, assertExperimentalSettingsAllowed, withExperimentalEnv } from "../payments/experimental.ts";
 import { anrokAccountRef } from "../tax/anrok-adapter.ts";
 import { avalaraAccountRef } from "../tax/avalara-adapter.ts";
 import { openSecret, proposalReferences, sealSecret, sealSecretWithDek } from "./secrets.ts";
@@ -219,14 +219,16 @@ const textOnly = (settings: Record<string, unknown>) => Object.fromEntries(Objec
 export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
   const path = kit.org + "/settings";
   app.get(path, kit.read(publicSettings));
-  app.patch(path, kit.write("cm.shop.settings_update", async (_org, body) => {
+  const patchSettings = kit.write("cm.shop.settings_update", async (_org, body) => {
     assertExperimentalSettingsAllowed(settingsPatch(body), kit.connectEnv);
     return { settings: body };
-  }));
-  app.post(path + "/secrets", kit.write("cm.shop.secret_set", async (orgId, body, c) => {
+  });
+  app.patch(path, (c) => withExperimentalEnv(kit.connectEnv, () => patchSettings(c)));
+  const setSecret = kit.write("cm.shop.secret_set", async (orgId, body, c) => {
     if (typeof body.name !== "string" || !SECRET_FIELDS.has(body.name)) throw new UserError(400, "Unknown secret name", { field: "name" });
     const name = body.name;
     refuseManagedKey(name);
+    assertExperimentalSecretAllowed(name, kit.connectEnv);
     const moving = body.destinationSettings !== undefined;
     const confirmed = moving ? proposedDestination(name, body.destinationSettings) : body.destination;
     const value = validateValue(name, body.value);
@@ -262,7 +264,8 @@ export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
     if (DESTINATION_FIELDS[name]) params.destination = confirmed;
     if (moving) { params.previousDestination = body.destination; params.destinationSettings = body.destinationSettings; }
     return params;
-  }));
+  });
+  app.post(path + "/secrets", (c) => withExperimentalEnv(kit.connectEnv, () => setSecret(c)));
 }
 
 /** Called under lockSettings. A credential change selects a principal, never
@@ -308,8 +311,9 @@ async function requireManagedAccount(tx: Tx, orgId: string, current: Record<stri
   if (!account) throw new UserError(409, "Enable Archway Shipping in Settings > Shipping and delivery first", { field, code: "ARCHWAY_SHIPPING_NOT_ENABLED" });
 }
 
-export async function applySettings(tx: Tx, orgId: string, body: Record<string, unknown>) {
+export async function applySettings(tx: Tx, orgId: string, body: Record<string, unknown>, env?: NodeJS.ProcessEnv) {
   const settings = settingsPatch(body);
+  assertExperimentalSettingsAllowed(settings, env);
   const current = await lockSettings(tx, orgId);
   // The whole stored row is written back, entries that are not text included: a PATCH changes what it names and nothing else.
   const next = { ...current } as Record<string, string>;
@@ -355,10 +359,11 @@ export async function applySettings(tx: Tx, orgId: string, body: Record<string, 
   return { updated: Object.keys(settings) };
 }
 
-export async function applySecret(tx: Tx, orgId: string, params: Params) {
+export async function applySecret(tx: Tx, orgId: string, params: Params, env?: NodeJS.ProcessEnv) {
   const { name, ref, destination: confirmed, destinationSettings, previousDestination } = params;
   if (typeof name !== "string" || !SECRET_FIELDS.has(name)) throw new UserError(400, "Unknown secret name", { field: "name" });
   refuseManagedKey(name);
+  assertExperimentalSecretAllowed(name, env);
   if (typeof ref !== "string") throw new UserError(400, "Missing credential reference");
   const current = await lockSettings(tx, orgId);
   await lockSecretWrite(tx, orgId);
@@ -369,7 +374,7 @@ export async function applySecret(tx: Tx, orgId: string, params: Params) {
   const [proposal] = await tx.select().from(shopSecretProposals).where(and(eq(shopSecretProposals.orgId, orgId), eq(shopSecretProposals.ref, ref), eq(shopSecretProposals.name, name)));
   if (!proposal) throw new UserError(409, "Secret proposal is unavailable");
   // Read the sealed replacement first. A move revokes every old credential and proposal under the shop lock.
-  const updated = destinationSettings === undefined ? undefined : await applySettings(tx, orgId, object(destinationSettings, "destinationSettings"));
+  const updated = destinationSettings === undefined ? undefined : await applySettings(tx, orgId, object(destinationSettings, "destinationSettings"), env);
   const { ciphertext, keyId } = proposal;
   await tx.insert(shopSecrets).values({ orgId, name, ciphertext, keyId }).onConflictDoUpdate({ target: [shopSecrets.orgId, shopSecrets.name], set: { ciphertext, keyId } });
   await tx.delete(shopSecretProposals).where(and(eq(shopSecretProposals.orgId, orgId), eq(shopSecretProposals.ref, ref)));
