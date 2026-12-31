@@ -19,28 +19,6 @@ Options:
 EOF
 }
 
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --prebuilt)
-      COMPOSE_FILE="docker-compose.prebuilt.yml"
-      PREBUILT=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      usage >&2
-      exit 2
-      ;;
-  esac
-done
-
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
-
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "Missing required command: $1" >&2
@@ -60,15 +38,49 @@ read_env_value() {
         if (eq == 0) next
         lhs = substr($0, 1, eq - 1)
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+        sub(/^export[[:space:]]+/, "", lhs)
         if (lhs != k) next
         v = substr($0, eq + 1)
         sub(/\r$/, "", v)
-        if (length(v) >= 2) {
-          first = substr(v, 1, 1)
-          last_ch = substr(v, length(v), 1)
-          if ((first == "\"" && last_ch == "\"") || (first == sq && last_ch == sq)) {
-            v = substr(v, 2, length(v) - 2)
+        sub(/^[[:space:]]+/, "", v)
+        first = substr(v, 1, 1)
+        if (first == sq) {
+          rest = substr(v, 2)
+          close_idx = index(rest, sq)
+          if (close_idx > 0) {
+            after = substr(rest, close_idx + 1)
+            if (after ~ /^[[:space:]]*(#.*)?$/) {
+              v = substr(rest, 1, close_idx - 1)
+            }
           }
+        } else if (first == "\"") {
+          escaped = 0
+          close_idx = 0
+          out = ""
+          for (i = 2; i <= length(v); i++) {
+            ch = substr(v, i, 1)
+            if (escaped) {
+              if (ch == "\"" || ch == "\\") out = out ch
+              else out = out "\\" ch
+              escaped = 0
+            } else if (ch == "\\") {
+              escaped = 1
+            } else if (ch == "\"") {
+              close_idx = i
+              break
+            } else {
+              out = out ch
+            }
+          }
+          if (close_idx > 0) {
+            after = substr(v, close_idx + 1)
+            if (after ~ /^[[:space:]]*(#.*)?$/) {
+              v = out
+            }
+          }
+        } else {
+          sub(/(^|[[:space:]]+)#.*$/, "", v)
+          sub(/[[:space:]]+$/, "", v)
         }
         found = v
       }
@@ -118,63 +130,86 @@ ensure_env_file() {
   echo "Created .env with random local secrets (mode 600)."
 }
 
-require_cmd docker
-if ! docker compose version >/dev/null 2>&1; then
-  echo "Docker Compose v2 is required (docker compose)." >&2
-  exit 1
-fi
-if ! docker info >/dev/null 2>&1; then
-  echo "Docker daemon is not running. Start Docker and rerun ./scripts/quickstart.sh." >&2
-  exit 1
-fi
+main() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --prebuilt)
+        COMPOSE_FILE="docker-compose.prebuilt.yml"
+        PREBUILT=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "Unknown option: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
 
-ensure_env_file
+  REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+  cd "$REPO_ROOT"
 
-commerce_port="${COMMERCE_PORT:-$(read_env_value COMMERCE_PORT 4318)}"
-admin_port="${ADMIN_PORT:-$(read_env_value ADMIN_PORT 3713)}"
-app_user="${POSTGRES_APP_USER:-$(read_env_value POSTGRES_APP_USER commerce_app)}"
+  require_cmd docker
+  if ! docker compose version >/dev/null 2>&1; then
+    echo "Docker Compose v2 is required (docker compose)." >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "Docker daemon is not running. Start Docker and rerun ./scripts/quickstart.sh." >&2
+    exit 1
+  fi
 
-compose_cmd=(docker compose -f "$COMPOSE_FILE")
+  ensure_env_file
 
-if [ "$PREBUILT" -eq 1 ]; then
-  echo "Pulling prebuilt images (${COMPOSE_FILE})..."
-  "${compose_cmd[@]}" pull
-else
-  echo "Building engine and admin images (${COMPOSE_FILE})..."
-  "${compose_cmd[@]}" build app admin
-fi
+  commerce_port="${COMMERCE_PORT:-$(read_env_value COMMERCE_PORT 4318)}"
+  admin_port="${ADMIN_PORT:-$(read_env_value ADMIN_PORT 3713)}"
+  app_user="${POSTGRES_APP_USER:-$(read_env_value POSTGRES_APP_USER commerce_app)}"
 
-echo "Starting services and bootstrapping PostgreSQL 18 with forced tenant RLS..."
-"${compose_cmd[@]}" up -d --wait
+  compose_cmd=(docker compose -f "$COMPOSE_FILE")
 
-echo "Seeding the demo shop from mock.shop..."
-"${compose_cmd[@]}" exec -T app node scripts/seed-mockshop.ts
+  if [ "$PREBUILT" -eq 1 ]; then
+    echo "Pulling prebuilt images (${COMPOSE_FILE})..."
+    "${compose_cmd[@]}" pull
+  else
+    echo "Building engine and admin images (${COMPOSE_FILE})..."
+    "${compose_cmd[@]}" build app admin
+  fi
 
-echo "Verifying least-privilege runtime role and tenant isolation..."
-"${compose_cmd[@]}" exec -T -e "ARCHWAY_DB_APP_USER=${app_user}" app node scripts/runtime-proof.ts
+  echo "Starting services and bootstrapping PostgreSQL 18 with forced tenant RLS..."
+  "${compose_cmd[@]}" up -d --wait
 
-echo "Minting demo owner key..."
-key_output="$("${compose_cmd[@]}" exec -T app node scripts/gov-keys.ts create \
-  --org "$DEMO_ORG_ID" \
-  --kind person \
-  --role owner \
-  --display "Demo Owner")"
-owner_key="$(printf '%s\n' "$key_output" | awk '$1 == "key" { print $2 }')"
-if [ -z "$owner_key" ]; then
-  echo "Failed to read demo owner key from scripts/gov-keys.ts." >&2
-  exit 1
-fi
+  echo "Seeding the demo shop from mock.shop..."
+  "${compose_cmd[@]}" exec -T app node scripts/seed-mockshop.ts
 
-if command -v curl >/dev/null 2>&1; then
-  curl -fsS "http://127.0.0.1:${commerce_port}/health" >/dev/null
-fi
+  echo "Verifying least-privilege runtime role and tenant isolation..."
+  "${compose_cmd[@]}" exec -T -e "ARCHWAY_DB_APP_USER=${app_user}" app node scripts/runtime-proof.ts
 
-stop_cmd="docker compose down"
-if [ "$PREBUILT" -eq 1 ]; then
-  stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
-fi
+  echo "Minting demo owner key..."
+  key_output="$("${compose_cmd[@]}" exec -T app node scripts/gov-keys.ts create \
+    --org "$DEMO_ORG_ID" \
+    --kind person \
+    --role owner \
+    --display "Demo Owner")"
+  owner_key="$(printf '%s\n' "$key_output" | awk '$1 == "key" { print $2 }')"
+  if [ -z "$owner_key" ]; then
+    echo "Failed to read demo owner key from scripts/gov-keys.ts." >&2
+    exit 1
+  fi
 
-cat <<EOF
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS "http://127.0.0.1:${commerce_port}/health" >/dev/null
+  fi
+
+  stop_cmd="docker compose down"
+  if [ "$PREBUILT" -eq 1 ]; then
+    stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
+  fi
+
+  cat <<EOF
 
 Archway Commerce is running.
 
@@ -189,3 +224,8 @@ The key is printed once and stored only as a SHA-256 hash.
 
 Stop the stack: ${stop_cmd}
 EOF
+}
+
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+  main "$@"
+fi

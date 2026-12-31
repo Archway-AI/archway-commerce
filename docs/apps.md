@@ -130,7 +130,7 @@ A subscription app makes and manages its selling plan groups with Shopify's oper
 
 ## GitHub-repo apps (`archway.app.v1`)
 
-In addition to Shopify OAuth apps, a shop owner can install, upgrade, and uninstall apps directly from a GitHub repository or HTTPS manifest URL — with no centralized marketplace or partner review required (`db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-resolver.ts`, `src/apps/source-install.ts`).
+In addition to Shopify OAuth apps, a shop owner can install, upgrade, and uninstall apps directly from a GitHub repository or HTTPS manifest URL, with no centralized marketplace or partner review required (`db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-resolver.ts`, `src/apps/source-install.ts`).
 
 ### Supported source specifiers
 
@@ -175,8 +175,10 @@ Use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree
 
 ```sh
 # From a clone of Archway-AI/archway-growth-kit
-pnpm install --frozen-lockfile && pnpm --filter @archwayai/app-cli... build && pnpm --filter @archwayai/app-cli exec archway-app init my-archway-app --template function
-pnpm --filter @archwayai/app-cli exec archway-app validate ./my-archway-app
-pnpm --filter @archwayai/app-cli exec archway-app plan ./my-archway-app
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter @archwayai/app-cli... build
+node packages/app-cli/dist/cli.js init my-archway-app --template function
+node packages/app-cli/dist/cli.js validate ./my-archway-app
+node packages/app-cli/dist/cli.js plan ./my-archway-app
 ```
 

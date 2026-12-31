@@ -26,6 +26,7 @@ on:
       - scripts/db-bootstrap-runtime.ts
       - scripts/docker-cron.ts
       - scripts/gov-keys.ts
+      - scripts/quickstart.sh
       - scripts/seed-mockshop.ts
       - src/db/app-role-grant.ts
       - src/db/org-scope.ts
@@ -53,7 +54,7 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   compose:

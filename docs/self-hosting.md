@@ -33,12 +33,11 @@ The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images use `no
 
 ### Add the new services to an existing `.env`
 
-An `.env` from an earlier quickstart needs `POSTGRES_APP_PASSWORD`, `CRON_SECRET`, and `ADMIN_SESSION_SECRET`. Add any missing values once, rebuild, run `db-init` (which applies new migrations, activates forced tenant RLS, and provisions `commerce_app`), and start the stack.
+An `.env` from an earlier quickstart needs `POSTGRES_APP_PASSWORD`, `CRON_SECRET`, and `ADMIN_SESSION_SECRET`. Add any missing values once, rebuild the images, and start the stack so `db-init` runs once to apply new migrations, activate forced tenant RLS, and provision `commerce_app`.
 
 ```sh
 printf 'POSTGRES_APP_PASSWORD=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" >> .env
-docker compose build
-docker compose run --rm --no-deps db-init
+docker compose build app admin
 docker compose up -d --wait
 ```
 
@@ -126,22 +125,20 @@ Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Kee
 
 ## Published images
 
-Each `v*` release tag publishes multi-arch (`linux/amd64` and `linux/arm64`) images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.6` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
+Release tags from `v0.1.0-beta.6` onward publish multi-arch (`linux/amd64` and `linux/arm64`) images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.6` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
 
 ### Run with prebuilt images (GHCR)
 
 To run the stack without building from source, use `./scripts/quickstart.sh --prebuilt` or [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
 
 ```sh
-docker compose -f docker-compose.prebuilt.yml pull app admin
-docker compose -f docker-compose.prebuilt.yml up -d --wait db
-docker compose -f docker-compose.prebuilt.yml run --rm --no-deps db-init
-docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node scripts/seed-mockshop.ts
-docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node scripts/gov-keys.ts create \
+docker compose -f docker-compose.prebuilt.yml pull
+docker compose -f docker-compose.prebuilt.yml up -d --wait
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/seed-mockshop.ts
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/gov-keys.ts create \
   --org 00000000-0000-4000-8000-000000000001 \
   --kind person --role owner --display "Demo Owner"
-docker compose -f docker-compose.prebuilt.yml up -d --wait
-docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
 ```
 
 The default [`docker-compose.yml`](../docker-compose.yml) builds from your local checkout and does not pull these images.
