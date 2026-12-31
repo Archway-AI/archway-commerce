@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { parse as parseGraphql, visit } from "graphql";
 import { parse as parseToml } from "smol-toml";
 
@@ -30,7 +33,12 @@ export type CheckOptions = {
   skipSelf?: boolean;
   /** SHA-256 hex digests of lowercase identifiers that must not appear. Defaults to BLOCKED_PRIVATE_TOKEN_HASHES. */
   blockedTokenHashes?: ReadonlySet<string>;
+  /** Blocked-token results already computed for these paths (by scanBlockedTokens), so the check does not scan them again. */
+  blockedTokenScan?: ReadonlyMap<string, BlockedTokenHit | null>;
 };
+
+/** Where a file names a blocked private identifier: the digest prefixes found and the first line that has one. */
+export type BlockedTokenHit = { digests: string[]; line: number };
 
 const DEFAULT_ALLOW_DIR = fileURLToPath(new URL("./oss-hygiene/", import.meta.url));
 const SELF_FILES = new Set(["scripts/oss-hygiene.ts", "scripts/oss-hygiene.test.ts"]);
@@ -173,13 +181,7 @@ function isBinaryPath(filePath: string): boolean {
   return BINARY_EXTENSIONS.has(filePath.slice(dot).toLowerCase());
 }
 
-function hasNullByte(buf: Buffer): boolean {
-  const limit = Math.min(buf.length, 8192);
-  for (let i = 0; i < limit; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
-}
+const hasNullByte = (buf: Buffer): boolean => buf.subarray(0, 8192).includes(0);
 
 export function emptyAllowLists(): AllowLists {
   return {
@@ -229,31 +231,46 @@ export function loadAllowLists(dir = DEFAULT_ALLOW_DIR): AllowLists {
   };
 }
 
-export function readTrackedFiles(rootDir: string): RepoFile[] {
+function trackedPaths(rootDir: string): string[] {
   const raw = execFileSync("git", ["ls-files", "-z"], {
     cwd: rootDir,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
   });
-  const paths = raw.split("\0").filter((entry) => entry.length > 0);
-  const files: RepoFile[] = [];
-  for (const relPath of paths) {
-    if (isBinaryPath(relPath)) {
-      files.push({ path: relPath });
-      continue;
-    }
+  return raw.split("\0").filter((entry) => entry.length > 0);
+}
+
+const repoFile = (path: string, buf: Buffer | null): RepoFile =>
+  buf === null || hasNullByte(buf) ? { path } : { path, text: buf.toString("utf8") };
+
+export function readTrackedFiles(rootDir: string): RepoFile[] {
+  return trackedPaths(rootDir).map((relPath) => {
     const absPath = join(rootDir, relPath);
-    if (!existsSync(absPath)) {
-      files.push({ path: relPath });
-      continue;
+    return repoFile(relPath, isBinaryPath(relPath) || !existsSync(absPath) ? null : readFileSync(absPath));
+  });
+}
+
+/** readTrackedFiles with up to `concurrency` reads in flight. Same files, same order. */
+export async function readTrackedFilesConcurrently(rootDir: string, concurrency = 64): Promise<RepoFile[]> {
+  const paths = trackedPaths(rootDir);
+  const files = new Array<RepoFile>(paths.length);
+  let next = 0;
+  const reader = async (): Promise<void> => {
+    while (next < paths.length) {
+      const index = next++;
+      const relPath = paths[index];
+      let buf: Buffer | null = null;
+      if (!isBinaryPath(relPath)) {
+        try {
+          buf = await readFile(join(rootDir, relPath));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      files[index] = repoFile(relPath, buf);
     }
-    const buf = readFileSync(absPath);
-    if (hasNullByte(buf)) {
-      files.push({ path: relPath });
-      continue;
-    }
-    files.push({ path: relPath, text: buf.toString("utf8") });
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, reader));
   return files;
 }
 
@@ -318,7 +335,7 @@ export function hashIdentifierToken(token: string): string {
   const key = token.toLowerCase();
   let digest = tokenHashes.get(key);
   if (digest === undefined) {
-    digest = createHash("sha256").update(key, "utf8").digest("hex");
+    digest = hash("sha256", key, "hex");
     tokenHashes.set(key, digest);
   }
   return digest;
@@ -329,24 +346,24 @@ const COMPOUND_SPAN = /[a-z0-9]+(?:[._-][a-z0-9]+)*/gi;
 const ESCAPE_BEFORE_WORD = /%[0-9a-f]{2}|\\(?:u[0-9a-f]{4}|x[0-9a-f]{2}|[bfnrtv])/gi;
 const MAX_TOKEN_PARTS = 4;
 
-function addSpanTokens(span: string, tokens: Set<string>): void {
+function addSpanTokens(span: string, add: (token: string) => void): void {
   const lower = span.toLowerCase();
-  tokens.add(lower);
+  add(lower);
 
   const labels = lower.split(".");
   for (let i = 0; i < labels.length; i++) {
-    tokens.add(labels[i]);
-    if (i + 1 < labels.length) tokens.add(`${labels[i]}.${labels[i + 1]}`);
+    add(labels[i]);
+    if (i + 1 < labels.length) add(`${labels[i]}.${labels[i + 1]}`);
   }
 
   // Every run of one to four parts, with the separators it was written with: "ops-example-host-01" yields "example-host".
   const parts = lower.split(/([._-])/);
   for (let start = 0; start < parts.length; start += 2) {
     let run = parts[start];
-    tokens.add(run);
+    add(run);
     for (let n = 1; n < MAX_TOKEN_PARTS && start + 2 * n < parts.length; n++) {
       run += parts[start + 2 * n - 1] + parts[start + 2 * n];
-      tokens.add(run);
+      add(run);
     }
   }
 
@@ -356,20 +373,35 @@ function addSpanTokens(span: string, tokens: Set<string>): void {
     const words = part.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/);
     for (let start = 0; start < words.length; start++) {
       for (let n = 1; n <= MAX_TOKEN_PARTS && start + n <= words.length; n++) {
-        tokens.add(words.slice(start, start + n).join("").toLowerCase());
+        add(words.slice(start, start + n).join("").toLowerCase());
       }
     }
   }
 }
 
-function identifierSpans(text: string): Set<string> {
-  const spans = new Set(text.match(COMPOUND_SPAN));
-  ESCAPE_BEFORE_WORD.lastIndex = 0;
-  if (ESCAPE_BEFORE_WORD.test(text)) {
-    ESCAPE_BEFORE_WORD.lastIndex = 0;
-    for (const span of text.replace(ESCAPE_BEFORE_WORD, " ").match(COMPOUND_SPAN) ?? []) spans.add(span);
+/** A character COMPOUND_SPAN can match: a letter, a digit or a separator. Any other character ends every span. */
+function isSpanChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 46 || code === 95;
+}
+
+/**
+ * Calls `visit` with each compound span of `text`, and with each span the text would have if every escape were a space.
+ * Every escape starts with a character that ends spans (% or a backslash), so a space in its place changes only the run of span characters after it.
+ * Matching that run alone gives the same spans as matching the whole rewritten text, without copying it.
+ */
+function forEachSpan(text: string, visit: (span: string) => void): void {
+  const spans = new RegExp(COMPOUND_SPAN);
+  for (let m = spans.exec(text); m !== null; m = spans.exec(text)) visit(m[0]);
+  const escapes = new RegExp(ESCAPE_BEFORE_WORD);
+  for (let m = escapes.exec(text); m !== null; m = escapes.exec(text)) {
+    const start = m.index + m[0].length;
+    let end = start;
+    while (end < text.length && isSpanChar(text.charCodeAt(end))) end++;
+    if (end === start) continue;
+    const run = text.slice(start, end);
+    spans.lastIndex = 0;
+    for (let r = spans.exec(run); r !== null; r = spans.exec(run)) visit(r[0]);
   }
-  return spans;
 }
 
 /**
@@ -378,22 +410,82 @@ function identifierSpans(text: string): Set<string> {
  */
 export function extractIdentifierTokens(text: string): Set<string> {
   const tokens = new Set<string>();
-  for (const span of identifierSpans(text)) addSpanTokens(span, tokens);
+  const add = (token: string) => tokens.add(token);
+  forEachSpan(text, (span) => addSpanTokens(span, add));
   return tokens;
 }
 
-/** Digest prefixes of the blocked tokens in `text`. `clean` carries the spans already found harmless from file to file. */
-function blockedTokenDigests(text: string, blocked: ReadonlySet<string>, clean: Set<string>): string[] {
+/** Spans and tokens already found harmless, carried from file to file. Only valid for one blocklist. */
+type CleanCache = { spans: Set<string>; tokens: Set<string> };
+const newCleanCache = (): CleanCache => ({ spans: new Set(), tokens: new Set() });
+
+/** Digest prefixes of the blocked tokens in `text`. */
+function blockedTokenDigests(text: string, blocked: ReadonlySet<string>, clean: CleanCache): string[] {
   const hits = new Set<string>();
-  for (const span of identifierSpans(text)) {
-    if (clean.has(span)) continue;
-    const tokens = new Set<string>();
-    addSpanTokens(span, tokens);
-    const found = [...tokens].map(hashIdentifierToken).filter((digest) => blocked.has(digest));
-    if (found.length === 0) clean.add(span);
-    for (const digest of found) hits.add(digest.slice(0, 12));
-  }
+  let found = false;
+  const check = (token: string) => {
+    if (clean.tokens.has(token)) return;
+    // Tokens are lowercase already, so this is hashIdentifierToken without the second lowercasing and the process-wide map.
+    const digest = hash("sha256", token, "hex");
+    if (blocked.has(digest)) {
+      found = true;
+      hits.add(digest.slice(0, 12));
+    } else {
+      clean.tokens.add(token);
+    }
+  };
+  forEachSpan(text, (span) => {
+    if (clean.spans.has(span)) return;
+    found = false;
+    addSpanTokens(span, check);
+    if (!found) clean.spans.add(span);
+  });
   return [...hits];
+}
+
+/** Where `text` names a blocked token, or null when it names none. */
+function blockedTokenHit(text: string, blocked: ReadonlySet<string>, clean: CleanCache): BlockedTokenHit | null {
+  const digests = blockedTokenDigests(text, blocked, clean);
+  if (digests.length === 0) return null;
+  const line = text.split("\n").findIndex((l) => blockedTokenDigests(l, blocked, clean).length > 0);
+  return { digests, line: line + 1 };
+}
+
+const scansBlockedTokens = (file: RepoFile): file is Required<RepoFile> => file.text !== undefined && !APPLIED_MIGRATION.test(file.path);
+
+/** Below this many bytes of text, starting workers costs more than it saves. */
+const PARALLEL_SCAN_MIN_BYTES = 4 * 1024 * 1024;
+
+/**
+ * The blocked-token result for every file checkOssHygiene scans for them, computed on worker threads when there is enough text.
+ * Pass it to checkOssHygiene as `blockedTokenScan`; the violations are the same as without it.
+ */
+export async function scanBlockedTokens(
+  files: readonly RepoFile[],
+  blocked: ReadonlySet<string> = BLOCKED_PRIVATE_TOKEN_HASHES,
+  { workers = Math.min(6, Math.max(1, availableParallelism() - 1)), minParallelBytes = PARALLEL_SCAN_MIN_BYTES } = {},
+): Promise<Map<string, BlockedTokenHit | null>> {
+  const scanned = files.filter(scansBlockedTokens);
+  const bytes = scanned.reduce((sum, f) => sum + f.text.length, 0);
+  if (workers <= 1 || bytes < minParallelBytes) {
+    const clean = newCleanCache();
+    return new Map(scanned.map((f) => [f.path, blockedTokenHit(f.text, blocked, clean)]));
+  }
+  // Largest first onto the lightest shard, so the shards finish together.
+  const shards = Array.from({ length: workers }, () => ({ bytes: 0, files: [] as [string, string][] }));
+  for (const f of [...scanned].sort((a, b) => b.text.length - a.text.length)) {
+    const shard = shards.reduce((min, s) => (s.bytes < min.bytes ? s : min));
+    shard.bytes += f.text.length;
+    shard.files.push([f.path, f.text]);
+  }
+  const results = await Promise.all(shards.map((shard) => new Promise<[string, BlockedTokenHit | null][]>((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), { workerData: { blockedTokenScan: { files: shard.files, blocked: [...blocked] } } });
+    let result: [string, BlockedTokenHit | null][] | null = null;
+    worker.once("message", (message: [string, BlockedTokenHit | null][]) => { result = message; });
+    worker.once("error", reject);
+    worker.once("exit", (code) => (result !== null && code === 0 ? resolve(result) : reject(new Error(`blocked-token scan worker exited with code ${code} and no result`))));
+  })));
+  return new Map(results.flat());
 }
 
 export function findSchemaDescriptions(node: unknown, path = "$"): string[] {
@@ -450,7 +542,7 @@ export function checkOssHygiene(
 ): HygieneViolation[] {
   const skipSelf = options.skipSelf === true;
   const blockedTokenHashes = options.blockedTokenHashes ?? BLOCKED_PRIVATE_TOKEN_HASHES;
-  const cleanSpans = new Set<string>();
+  const clean = newCleanCache();
   const violations: HygieneViolation[] = [];
   const migrationTexts = files.filter((f) => APPLIED_MIGRATION.test(f.path) && f.text !== undefined).map((f) => f.text as string);
 
@@ -518,16 +610,15 @@ export function checkOssHygiene(
     }
 
     // Runs before the skipSelf exit: this script and its test must not name a private identifier either.
-    if (!APPLIED_MIGRATION.test(file.path)) {
-      const digests = blockedTokenDigests(file.text, blockedTokenHashes, cleanSpans);
-      if (digests.length > 0) {
-        const lines = file.text.split("\n");
-        const line = lines.findIndex((l) => blockedTokenDigests(l, blockedTokenHashes, cleanSpans).length > 0);
+    if (scansBlockedTokens(file)) {
+      const scan = options.blockedTokenScan;
+      const hit = scan?.has(file.path) ? scan.get(file.path) ?? null : blockedTokenHit(file.text, blockedTokenHashes, clean);
+      if (hit) {
         // The detail names the line and the digest, not the identifier, because CI logs can be public.
         violations.push({
           rule: "oracle-leak",
           path: file.path,
-          detail: `contains blocked private identifier(s), first on line ${line + 1}: sha256 ${digests.join(", ")}`,
+          detail: `contains blocked private identifier(s), first on line ${hit.line}: sha256 ${hit.digests.join(", ")}`,
         });
       }
     }
@@ -621,9 +712,24 @@ export function findStaleAllowEntries(
   return stale;
 }
 
-if (import.meta.main) {
+const scanJob = isMainThread ? undefined : (workerData as { blockedTokenScan?: { files: [string, string][]; blocked: string[] } } | null)?.blockedTokenScan;
+if (scanJob) {
+  const blocked = new Set(scanJob.blocked);
+  const clean = newCleanCache();
+  parentPort?.postMessage(scanJob.files.map(([path, text]) => [path, blockedTokenHit(text, blocked, clean)]));
+}
+
+// import.meta.main is also true in a worker started from this file.
+if (import.meta.main && isMainThread) {
   const root = fileURLToPath(new URL("../", import.meta.url));
-  const violations = checkOssHygiene(readTrackedFiles(root), loadAllowLists(), { skipSelf: true });
+  const files = await readTrackedFilesConcurrently(root);
+  const allowLists = loadAllowLists();
+  // The other rules run here while the workers scan for blocked tokens. A file with a hit means one more pass, in the same order as always.
+  const scanning = scanBlockedTokens(files);
+  const noHits = new Map(files.map((f) => [f.path, null]));
+  let violations = checkOssHygiene(files, allowLists, { skipSelf: true, blockedTokenScan: noHits });
+  const scan = await scanning;
+  if ([...scan.values()].some((hit) => hit !== null)) violations = checkOssHygiene(files, allowLists, { skipSelf: true, blockedTokenScan: scan });
   for (const v of violations) console.error(`[${v.rule}] ${v.path}: ${v.detail}`);
   console.log(`oss-hygiene: ${violations.length} violation(s)`);
   process.exit(violations.length > 0 ? 1 : 0);

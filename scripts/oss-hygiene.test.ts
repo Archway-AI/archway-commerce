@@ -20,7 +20,9 @@ import {
   loadAllowLists,
   parseAllowList,
   readTrackedFiles,
+  readTrackedFilesConcurrently,
   type RepoFile,
+  scanBlockedTokens,
 } from "./oss-hygiene.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -334,6 +336,51 @@ describe("oss hygiene guard: synthetic self-tests", () => {
     }
   });
 
+  test("finds the same tokens as matching the text with every escape rewritten to a space", () => {
+    // The spans of the text, plus the spans of a copy with each escape replaced by a space; each span alone yields its own tokens.
+    const reference = (text: string) => {
+      const span = /[a-z0-9]+(?:[._-][a-z0-9]+)*/gi;
+      const spans = new Set([...(text.match(span) ?? []), ...(text.replace(/%[0-9a-f]{2}|\\(?:u[0-9a-f]{4}|x[0-9a-f]{2}|[bfnrtv])/gi, " ").match(span) ?? [])]);
+      return new Set([...spans].flatMap((s) => [...extractIdentifierTokens(s)]));
+    };
+    const fixed = [
+      "%2F%2Fname", "%2f.name-x", "a%2Fb%2", "\\\\nname", "\\u00e9Name\\x2fhost", "\\tab\\n\\r\\v.x", "%2F-%2F_", "x%41%42y", "end\\",
+      "\\u12g4word", "%zzname", "foo%2Fbar.baz%2Fqux-quux_Corge",
+    ];
+    for (const text of fixed) assert.deepEqual([...extractIdentifierTokens(text)].sort(), [...reference(text)].sort(), text);
+    // Deterministic pseudo-random strings over the characters that matter.
+    const alphabet = "aZb09._-%\\nutxF2f /";
+    let seed = 7;
+    const rand = (n: number) => (seed = (seed * 1103515245 + 12345) % 2 ** 31) % n;
+    for (let i = 0; i < 2000; i++) {
+      const text = Array.from({ length: 1 + rand(24) }, () => alphabet[rand(alphabet.length)]).join("");
+      assert.deepEqual([...extractIdentifierTokens(text)].sort(), [...reference(text)].sort(), JSON.stringify(text));
+    }
+  });
+
+  test("a scan on worker threads reports what the check finds on its own", async () => {
+    const blocked = ["synthetic-private-cloud", "examplebrand", "xq7cloud9"];
+    const blockedTokenHashes = new Set(blocked.map(hashIdentifierToken));
+    const files: RepoFile[] = [
+      ...CLEAN_FILES,
+      { path: "docs/a.md", text: "fine\nsee https%3A%2F%2Fsynthetic-private-cloud%2Fx\n" },
+      { path: "src/b.ts", text: 'const a = "line\\nxq7cloud9";\n' },
+      { path: "src/c.ts", text: "sendExampleBrandEmail();\n" },
+      { path: "src/d.ts", text: "synthetic-private private-cloud\n" },
+      { path: "db/0001_x.sql", text: "-- synthetic-private-cloud\n" },
+      { path: "src/admin-graphql/schema.graphql", text: '"""prose"""\ntype Query { a: Int }\n' },
+      { path: "assets/logo.png" },
+    ];
+    const alone = checkOssHygiene(files, emptyAllowLists(), { blockedTokenHashes });
+    assert.deepEqual(alone.map((v) => `${v.rule} ${v.path}`), [
+      "oracle-leak docs/a.md", "oracle-leak src/b.ts", "oracle-leak src/c.ts", "schema-description src/admin-graphql/schema.graphql",
+    ]);
+    for (const workers of [1, 3]) {
+      const blockedTokenScan = await scanBlockedTokens(files, blockedTokenHashes, { workers, minParallelBytes: 0 });
+      assert.deepEqual(checkOssHygiene(files, emptyAllowLists(), { blockedTokenHashes, blockedTokenScan }), alone, `workers=${workers}`);
+    }
+  });
+
   test("a blocked token does not match a longer word, a part of itself or another separator", () => {
     const blockedTokenHashes = new Set(["ab12cd-9", "synthetic-private-cloud"].map(hashIdentifierToken));
     const text = "ab12cd ab12cd-90 xab12cd-9 synthetic-private private-cloud synthetic.private.cloud";
@@ -447,6 +494,10 @@ describe("oss hygiene guard: synthetic self-tests", () => {
 });
 
 describe("oss hygiene guard: repository state", () => {
+  test("concurrent reads return the same files in the same order", async () => {
+    assert.deepEqual(await readTrackedFilesConcurrently(REPO_ROOT), readTrackedFiles(REPO_ROOT));
+  });
+
   test("tracked repository files satisfy OSS hygiene rules and allow-lists", () => {
     const files = readTrackedFiles(REPO_ROOT);
     const allowlists = loadAllowLists();

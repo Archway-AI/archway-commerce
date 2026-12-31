@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, mock, test } from "node:test";
@@ -44,8 +44,13 @@ export function cases(a: bigint, b: bigint, row: Row, minor: number, count: numb
   const passSqlVersion = sql\`\${orders.version} + 1\`;
   const passSqlStar = sql\`select count(*), t.* from t where a_minor > 0 -- a - b_minor\`;
   db.query("update o set paid_minor = paid_minor + $1 where id = $2", [1, 2]);
+  const passLiteralMath = 60 * 1000;
+  const flagScaleLiteral = 10 ** 2;
+  const passTemplateConcat = \`id-\` + amount;
+  const flagCastString = ("1" as unknown as bigint) + a;
+  const flagToNumberMinorName = Number(minor);
   return [flagBigint, flagBigintCompound, flagNumberOfBigint, flagNumberOfColumn, flagRoundOfNumber, flagMinorName, flagCamelName, passCount,
-    passQuantity, flagToNumberAlone, flagToNumberField, passToNumberOfQuantity, passToNumberOfId, flagScale, passConcat, passConcatName, flagSqlCamel, flagSqlExchange, flagSqlSnake, passSqlVersion, passSqlStar, flagNegateBigint, flagNegateField, flagNegateParen, passNegateLiteral, passNegateCount, passNegateNumber, flagSqlNegate, flagSqlTimesMinusOne, passSqlNegateLiteral];
+    passQuantity, flagToNumberAlone, flagToNumberField, passToNumberOfQuantity, passToNumberOfId, flagScale, passConcat, passConcatName, flagSqlCamel, flagSqlExchange, flagSqlSnake, passSqlVersion, passSqlStar, flagNegateBigint, flagNegateField, flagNegateParen, passNegateLiteral, passNegateCount, passNegateNumber, flagSqlNegate, flagSqlTimesMinusOne, passSqlNegateLiteral, passLiteralMath, flagScaleLiteral, passTemplateConcat, flagCastString, flagToNumberMinorName];
 }
 `;
 
@@ -121,8 +126,16 @@ describe("check-money-arithmetic: what it finds", () => {
     assert.deepEqual(flagged("a_minor > -1"), []);
   });
 
+  test("cases decided without the type checker are judged as before", () => {
+    assert.deepEqual(flagged("60 * 1000"), [], "numeric literals on both sides");
+    assert.deepEqual(flagged("10 ** 2").map((f) => f.rule), ["scale"], "a power of ten stays listed even between literals");
+    assert.deepEqual(flagged("`id-` + amount"), [], "a template literal operand is concatenation");
+    assert.deepEqual(flagged('("1" as unknown as bigint) + a').map((f) => f.rule), ["bigint"], "a cast string literal is judged by its type");
+    assert.deepEqual(flagged("Number(minor)").map((f) => f.rule), ["to-number"], "a minor-unit name converted to a number");
+  });
+
   test("finds nothing else in the cases file", () => {
-    assert.equal(findings.filter((f) => f.file === "src/cases.ts").length, 19, "ten in TypeScript, four in SQL, three negations in TypeScript and two in SQL");
+    assert.equal(findings.filter((f) => f.file === "src/cases.ts").length, 22, "thirteen in TypeScript, four in SQL, three negations in TypeScript and two in SQL");
   });
 });
 
@@ -193,6 +206,7 @@ export const bump = (amount: bigint) => sql\`\${orders.capturedMinor} ${op} \${a
     mkdirSync(join(proj, "db"));
     mkdirSync(join(proj, "scripts"));
     writeFileSync(join(proj, "tsconfig.ci.json"), JSON.stringify({ compilerOptions: { target: "es2022", module: "nodenext", strict: true, noEmit: true, types: [] }, include: ["src"] }));
+    writeFileSync(join(proj, "tsconfig.money.json"), JSON.stringify({ extends: "./tsconfig.ci.json" }));
     writeFileSync(join(proj, "src/sum.ts"), SUM);
     writeFileSync(join(proj, "src/edit.ts"), EDIT("+"));
     writeFileSync(join(proj, "src/other.ts"), "export const diff = (a: bigint, b: bigint) => a - b;\n");
@@ -255,5 +269,83 @@ export const bump = (amount: bigint) => sql\`\${orders.capturedMinor} ${op} \${a
     assert.equal(call("--init").code, 1, "the per-file count rose in total.ts; moving a file takes --force");
     assert.equal(call("--init", "--force").code, 0);
     assert.equal(call().code, 0);
+  });
+});
+
+// The cache: used only when every input is byte for byte the same, and never written from a scan that may have raced an edit.
+describe("check-money-arithmetic: the cache", () => {
+  let proj = "";
+  const cachePath = () => join(proj, "node_modules/.cache/archway-money-arithmetic.json");
+  const call = (...argv: string[]) => {
+    const err = mock.method(console, "error", () => {});
+    const log = mock.method(console, "log", () => {});
+    try {
+      return run(proj, argv);
+    } finally {
+      err.mock.restore();
+      log.mock.restore();
+    }
+  };
+  /** Dates every file a minute back, as if the last edit were long before the scan. */
+  const age = () => {
+    const past = new Date(Date.now() - 60_000);
+    for (const rel of readdirSync(proj, { recursive: true, encoding: "utf8" })) utimesSync(join(proj, rel), past, past);
+  };
+  const tamper = () => {
+    const entry = JSON.parse(readFileSync(cachePath(), "utf8"));
+    entry.findings.push({ file: "src/sum.ts", line: 1, rule: "bigint", snippet: "only in the cache" });
+    writeFileSync(cachePath(), JSON.stringify(entry));
+  };
+
+  before(() => {
+    proj = mkdtempSync(join(tmpdir(), "money-arithmetic-cache-"));
+    mkdirSync(join(proj, "src"), { recursive: true });
+    mkdirSync(join(proj, "lib"));
+    mkdirSync(join(proj, "db"));
+    mkdirSync(join(proj, "scripts"));
+    writeFileSync(join(proj, "tsconfig.ci.json"), JSON.stringify({
+      compilerOptions: { target: "es2022", module: "nodenext", strict: true, noEmit: true, allowImportingTsExtensions: true, types: [] }, include: ["src"],
+    }));
+    writeFileSync(join(proj, "tsconfig.money.json"), JSON.stringify({ extends: "./tsconfig.ci.json" }));
+    writeFileSync(join(proj, "lib/k.ts"), "export const k: bigint = 1n;\n");
+    writeFileSync(join(proj, "src/sum.ts"), 'import { k } from "../lib/k.ts";\nexport const t = k + k;\n');
+    assert.equal(call("--init"), 0);
+    age();
+  });
+  after(() => rmSync(proj, { recursive: true, force: true }));
+
+  test("a run writes the cache and the next run reads it, unless --no-cache", () => {
+    assert.equal(call(), 0);
+    assert.ok(existsSync(cachePath()));
+    tamper();
+    assert.equal(call(), 1, "the matching cache is what the check reads");
+    assert.equal(call("--no-cache"), 0);
+  });
+
+  test("an edit to a file the program imports from outside src/ misses the cache", () => {
+    assert.equal(call("--no-cache"), 0);
+    tamper();
+    writeFileSync(join(proj, "lib/k.ts"), "export const k: number = 1;\n");
+    age();
+    assert.equal(call(), 1, "k + k is no longer bigint arithmetic: the baseline must be lowered");
+    writeFileSync(join(proj, "lib/k.ts"), "export const k: bigint = 1n;\n");
+    age();
+    assert.equal(call(), 0);
+  });
+
+  test("a new file under src/ misses the cache", () => {
+    assert.equal(call(), 0);
+    writeFileSync(join(proj, "src/more.ts"), "export const more = (a: bigint) => a * 2n;\n");
+    age();
+    assert.equal(call(), 1);
+    rmSync(join(proj, "src/more.ts"));
+    assert.equal(call(), 0);
+  });
+
+  test("a scan that starts right after an edit is not cached", () => {
+    rmSync(cachePath());
+    writeFileSync(join(proj, "src/sum.ts"), 'import { k } from "../lib/k.ts";\nexport const t = k + k;\n');
+    assert.equal(call(), 0);
+    assert.equal(existsSync(cachePath()), false);
   });
 });

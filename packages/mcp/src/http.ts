@@ -36,7 +36,9 @@ function mayEnter(headers: IncomingMessage["headers"], allowed: ReadonlySet<stri
   const host = hostName(headers.host);
   if (!host || !allowed.has(host)) return false;
   if (headers.origin === undefined) return true; // not a browser: no page is involved
-  try { return allowed.has(new URL(headers.origin).hostname.toLowerCase()); } catch { return false; } // "null" and anything unparsable
+  let origin: URL;
+  try { origin = new URL(headers.origin); } catch { return false; } // "null" and anything unparsable
+  return (origin.protocol === "http:" || origin.protocol === "https:") && allowed.has(origin.hostname.toLowerCase());
 }
 
 /** A browser client (MCP Inspector) on an allowed origin may call /mcp: what it sends and what it may read back. */
@@ -49,12 +51,29 @@ const CORS = {
 
 const same = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
 
-async function readJson(req: IncomingMessage, max = 4_000_000): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) { size += (chunk as Buffer).length; if (size > max) throw new Error("body too large"); chunks.push(chunk as Buffer); }
-  const text = Buffer.concat(chunks).toString("utf8");
-  return text ? JSON.parse(text) : undefined;
+const MAX_BODY = 4_000_000;
+
+class BodyTooLarge extends Error {}
+
+/** The JSON body, refused as soon as Content-Length or the bytes received pass the cap. Nothing past the cap is kept. */
+function readJson(req: IncomingMessage): Promise<unknown> {
+  if (Number(req.headers["content-length"]) > MAX_BODY) return Promise.reject(new BodyTooLarge());
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const onData = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= MAX_BODY) return void chunks.push(chunk);
+      req.off("data", onData);
+      reject(new BodyTooLarge());
+    };
+    req.on("data", onData);
+    req.on("error", reject);
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      try { resolve(text ? JSON.parse(text) : undefined); } catch (e) { reject(e); }
+    });
+  });
 }
 
 export function startHttp(running: Running, o: HttpOptions): Promise<{ server: HttpServer; port: number }> {
@@ -62,6 +81,8 @@ export function startHttp(running: Running, o: HttpOptions): Promise<{ server: H
   const allowed = allowedNames(o);
   const server = httpServer(async (req, res) => {
     const fail = (status: number, message: string, headers: Record<string, string> = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null })); };
+    res.setHeader("x-content-type-options", "nosniff");
+    res.setHeader("cache-control", "no-store");
     try {
       if (!mayEnter(req.headers, allowed)) return fail(403, "this Host or Origin is not allowed");
       if (req.headers.origin) {
@@ -78,13 +99,22 @@ export function startHttp(running: Running, o: HttpOptions): Promise<{ server: H
         if (!given || !same(given, o.token)) return fail(401, "unauthorized", { "www-authenticate": "Bearer" });
       }
       if (req.method !== "POST") return fail(405, "this server is stateless: POST JSON-RPC to /mcp", { allow: "POST, OPTIONS" });
+      const body = await readJson(req);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       const mcp = createServer(running);
       res.on("close", () => { void transport.close(); void mcp.close(); });
       await mcp.connect(transport);
-      await transport.handleRequest(req, res, await readJson(req));
+      await transport.handleRequest(req, res, body);
     } catch (e) {
-      if (!res.headersSent) fail(e instanceof SyntaxError ? 400 : 500, e instanceof SyntaxError ? "the body is not JSON" : "internal error");
+      if (res.headersSent) return;
+      if (e instanceof BodyTooLarge) {
+        // Discard what the client is still sending so it reads the 413 instead of a reset. Node would close the socket under an unread body
+        // (connection: close), so say keep-alive; a request still unfinished a second later loses its connection.
+        req.resume();
+        res.on("finish", () => setTimeout(() => req.destroy(), 1_000).unref());
+        return fail(413, `the body is over ${MAX_BODY} bytes`, { connection: "keep-alive" });
+      }
+      fail(e instanceof SyntaxError ? 400 : 500, e instanceof SyntaxError ? "the body is not JSON" : "internal error");
     }
   });
   return new Promise((resolve, reject) => {

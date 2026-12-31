@@ -25,8 +25,10 @@
 //                                                            to its file (a snippet added, changed or moved in from another file) or any
 //                                                            file's count for a rule grew, unless --force; in effect it accepts removals only
 //        node scripts/check-money-arithmetic.ts --init --force   the only way to admit new arithmetic; moves dbAfter to the newest migration
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+//        --no-cache                                       scans the TypeScript even when the cache in node_modules/.cache matches every input
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SyntaxKind } from "typescript/unstable/ast";
 import type { Expression, Node, SourceFile } from "typescript/unstable/ast";
@@ -52,6 +54,7 @@ export const MONEY_NAME = /(?:^|_)minor$|[a-z0-9]Minor$|^cents$|[a-z0-9]Cents$/;
 /** A bigint name that says it is not an amount (Shopify legacy ids, sizes): its conversion to a number is not listed. */
 const NOT_MONEY_NAME = /(?:^id|[a-z0-9]Id|_id|[a-z0-9]Bytes|_bytes)$/;
 const TO_NUMBER = new Set(["Number", "parseInt", "parseFloat", "Math.round", "Math.floor", "Math.ceil", "Math.trunc", "Math.abs"]);
+const MATH_TO_NUMBER = new Set(["round", "floor", "ceil", "trunc", "abs"]);
 /** Files the check leaves alone, with the reason. */
 const ALLOWED = [{ prefix: "src/money/", why: "the money module is where money arithmetic belongs" }];
 const ALLOWED_DB = { pattern: /ledger/, why: "ledger SQL (LEDGER-DESIGN section 8)" };
@@ -75,10 +78,24 @@ function nameOf(e: Expression): string | null {
 }
 const moneyNamed = (e: Expression) => MONEY_NAME.test(nameOf(e) ?? "");
 
+/** Whether `callee` is written as one of TO_NUMBER. Only an identifier or a Math property access can be, so others skip getText. */
+function toNumberCallee(callee: Expression, sf: SourceFile): boolean {
+  if (isIdentifier(callee) ? !TO_NUMBER.has(callee.text) : !(isPropertyAccessExpression(callee) && MATH_TO_NUMBER.has(callee.name.text))) return false;
+  return TO_NUMBER.has(callee.getText(sf));
+}
+
+/** Parentheses keep an expression's type, unlike the casts strip() also removes. */
+function unparen(e: Expression): Expression {
+  while (isParenthesizedExpression(e)) e = e.expression;
+  return e;
+}
+/** An operand whose type is a string whatever surrounds it: arithmetic with it is concatenation. */
+const stringOperand = (e: Expression) => { const u = unparen(e); return isStringLiteral(u) || isNoSubstitutionTemplateLiteral(u) || isTemplateExpression(u); };
+
 /** Whether `node` is (inside conversions and parentheses) an operand of arithmetic, which the arithmetic rules judge. */
 function inArithmetic(node: Node, sf: SourceFile): boolean {
   let up = node.parent;
-  while (up && (isParenthesizedExpression(up) || isAsExpression(up) || isNonNullExpression(up) || (isCallExpression(up) && TO_NUMBER.has(up.expression.getText(sf))))) up = up.parent;
+  while (up && (isParenthesizedExpression(up) || isAsExpression(up) || isNonNullExpression(up) || (isCallExpression(up) && toNumberCallee(up.expression, sf)))) up = up.parent;
   return !!up && isBinaryExpression(up) && ARITHMETIC.has(up.operatorToken.kind);
 }
 
@@ -86,7 +103,7 @@ function inArithmetic(node: Node, sf: SourceFile): boolean {
 function converted(e: Expression, sf: SourceFile): Expression | null {
   const s = strip(e);
   if (isPrefixUnaryExpression(s) && s.operator === SyntaxKind.PlusToken) return s.operand as Expression;
-  if (isCallExpression(s) && s.arguments.length && TO_NUMBER.has(s.expression.getText(sf))) return s.arguments[0];
+  if (isCallExpression(s) && s.arguments.length && toNumberCallee(s.expression, sf)) return s.arguments[0];
   return null;
 }
 
@@ -192,12 +209,20 @@ const has = (t: Type | undefined, flags: number) => !!t && ((t.flags & flags) !=
 const bigintLike = (t: Type | undefined) => has(t, TypeFlags.BigIntLike);
 const stringLike = (t: Type | undefined) => has(t, TypeFlags.StringLike);
 
-function scanFile(sf: SourceFile, file: string, typesOf: (nodes: Expression[]) => (Type | undefined)[]): { findings: Finding[]; unreadable: string[] } {
+/**
+ * Walks one file and returns the expressions whose types its verdicts need, and the function that turns those types into findings.
+ * The scan asks the type checker about every file's expressions in one call.
+ * A case whose verdict cannot depend on a type asks for none: string literal operands (concatenation), a numeric literal on both sides,
+ * a conversion of a name that says minor units (always listed) or says id or size (never listed), and a minor-unit name in SQL.
+ */
+function scanFile(sf: SourceFile, file: string): { needs: Expression[]; finish: (types: (Type | undefined)[]) => { findings: Finding[]; unreadable: string[] } } {
   const pending: Pending[] = [];
   const sqlTexts: { node: Node; parts: (string | Expression)[] }[] = [];
 
   const visit = (node: Node): void => {
-    if (isBinaryExpression(node) && ARITHMETIC.has(node.operatorToken.kind)) {
+    const numericLiterals = isBinaryExpression(node) && node.operatorToken.kind !== SyntaxKind.AsteriskAsteriskToken
+      && isNumericLiteral(unparen(node.left)) && isNumericLiteral(unparen(node.right));
+    if (isBinaryExpression(node) && ARITHMETIC.has(node.operatorToken.kind) && !stringOperand(node.left) && !stringOperand(node.right) && !numericLiterals) {
       const sides = [node.left, node.right];
       const inner = sides.map((s) => converted(s, sf));
       const needs = [...sides, ...inner.filter((x): x is Expression => x !== null)];
@@ -229,7 +254,9 @@ function scanFile(sf: SourceFile, file: string, typesOf: (nodes: Expression[]) =
     }
     const conv = isCallExpression(node) || isPrefixUnaryExpression(node) ? converted(node as Expression, sf) : null;
     if (conv && !inArithmetic(node, sf)) {
-      pending.push({ node, needs: [conv], judge: ([t]) => moneyNamed(conv) || (bigintLike(t) && !NOT_MONEY_NAME.test(nameOf(conv) ?? "")) ? { rule: "to-number", snippet: collapse(node.getText(sf)) } : null });
+      const toNumber = () => ({ rule: "to-number" as const, snippet: collapse(node.getText(sf)) });
+      if (moneyNamed(conv)) pending.push({ node, needs: [], judge: toNumber });
+      else if (!NOT_MONEY_NAME.test(nameOf(conv) ?? "")) pending.push({ node, needs: [conv], judge: ([t]) => (bigintLike(t) ? toNumber() : null) });
     }
     if (isTaggedTemplateExpression(node) && /(?:^|\.)sql$/.test(node.tag.getText(sf))) sqlTexts.push({ node, parts: templateParts(node.template) });
     if (isCallExpression(node) && isPropertyAccessExpression(node.expression) && node.expression.name.text === "query" && node.arguments.length) {
@@ -240,39 +267,38 @@ function scanFile(sf: SourceFile, file: string, typesOf: (nodes: Expression[]) =
   };
   sf.forEachChild(visit);
 
-  // One round trip for every type the file needs.
-  const spans = sqlTexts.flatMap((s) => s.parts.filter((p): p is Expression => typeof p !== "string"));
-  const all = [...pending.flatMap((p) => p.needs), ...spans];
-  const types = all.length ? typesOf(all) : [];
-  const unreadable: string[] = [];
-  const findings: Finding[] = [];
-  const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
-  let k = 0;
-  for (const p of pending) {
-    const ts = types.slice(k, k + p.needs.length);
-    k += p.needs.length;
-    if (ts.slice(0, 2).some((t) => t === undefined)) { unreadable.push(`${file}:${lineOf(p.node.getStart(sf))}`); continue; }
-    const verdict = p.judge(ts);
-    if (verdict) findings.push({ file, line: lineOf(p.node.getStart(sf)), ...verdict });
-  }
-  for (const s of sqlTexts) {
-    const money = new Set<number>();
-    let text = "";
-    const shown: string[] = [];
-    for (const part of s.parts) {
-      if (typeof part === "string") { text += part; continue; }
-      const t = types[k++];
-      const n = shown.length;
-      shown.push(`\${${collapse(part.getText(sf))}}`);
-      if (moneyNamed(part) || bigintLike(t)) money.add(n);
-      text += `§${n}§`;
+  const spans = sqlTexts.flatMap((s) => s.parts.filter((p): p is Expression => typeof p !== "string" && !moneyNamed(p)));
+  const needs = [...pending.flatMap((p) => p.needs), ...spans];
+  return { needs, finish: (types) => {
+    const unreadable: string[] = [];
+    const findings: Finding[] = [];
+    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+    let k = 0;
+    for (const p of pending) {
+      const ts = types.slice(k, k + p.needs.length);
+      k += p.needs.length;
+      if (ts.slice(0, 2).some((t) => t === undefined)) { unreadable.push(`${file}:${lineOf(p.node.getStart(sf))}`); continue; }
+      const verdict = p.judge(ts);
+      if (verdict) findings.push({ file, line: lineOf(p.node.getStart(sf)), ...verdict });
     }
-    for (const hit of sqlArithmetic(text, money)) {
-      findings.push({ file, line: lineOf(s.node.getStart(sf)) + (text.slice(0, hit.at).match(/\n/g)?.length ?? 0), rule: hit.rule,
-        snippet: collapse(hit.text.replace(/§(\d+)§/g, (_, n) => shown[Number(n)])) });
+    for (const s of sqlTexts) {
+      const money = new Set<number>();
+      let text = "";
+      const shown: string[] = [];
+      for (const part of s.parts) {
+        if (typeof part === "string") { text += part; continue; }
+        const n = shown.length;
+        shown.push(`\${${collapse(part.getText(sf))}}`);
+        if (moneyNamed(part) || bigintLike(types[k++])) money.add(n);
+        text += `§${n}§`;
+      }
+      for (const hit of sqlArithmetic(text, money)) {
+        findings.push({ file, line: lineOf(s.node.getStart(sf)) + (text.slice(0, hit.at).match(/\n/g)?.length ?? 0), rule: hit.rule,
+          snippet: collapse(hit.text.replace(/§(\d+)§/g, (_, n) => shown[Number(n)])) });
+      }
     }
-  }
-  return { findings, unreadable };
+    return { findings, unreadable };
+  } };
 }
 
 function templateParts(t: Expression): (string | Expression)[] {
@@ -283,28 +309,113 @@ function templateParts(t: Expression): (string | Expression)[] {
 
 /** Every finding in the TypeScript of `root` (the project `tsconfig`) and in its db/*.sql files numbered after `dbAfter`. */
 export function scan(root: string, opts: { tsconfig: string; dbAfter: string | null }): Finding[] {
+  return withMigrations(root, scanTypeScript(root, opts.tsconfig).findings, opts.dbAfter);
+}
+
+function withMigrations(root: string, findings: Finding[], dbAfter: string | null): Finding[] {
+  const all = dbAfter === null ? [...findings] : [...findings, ...scanMigrations(root, dbAfter)];
+  return all.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+}
+
+/** The TypeScript findings, and the files of the program under `root` outside node_modules (what the findings were read from). */
+function scanTypeScript(root: string, tsconfig: string): { findings: Finding[]; inputs: string[] } {
   const api = new API({ cwd: root });
   try {
-    const project = api.updateSnapshot({ openProjects: [join(root, opts.tsconfig)] }).getProjects()[0];
-    if (!project) throw new Error(`could not load ${opts.tsconfig}`);
+    const project = api.updateSnapshot({ openProjects: [join(root, tsconfig)] }).getProjects()[0];
+    if (!project) throw new Error(`could not load ${tsconfig}`);
     const findings: Finding[] = [];
     const unreadable: string[] = [];
-    const files = project.program.getSourceFileNames().map((f) => ({ f, rel: relative(root, f) }))
+    const names = project.program.getSourceFileNames();
+    const files = names.map((f) => ({ f, rel: relative(root, f) }))
       .filter(({ rel }) => rel.startsWith("src/") && rel.endsWith(".ts") && !isTest(rel) && !ALLOWED.some((a) => rel.startsWith(a.prefix)));
     if (!files.length) throw new Error("no source files under src/: the project did not load");
+    const scanned: ReturnType<typeof scanFile>[] = [];
     for (const { f, rel } of files) {
       const sf = project.program.getSourceFile(f);
       if (!sf) { unreadable.push(rel); continue; }
-      const out = scanFile(sf, rel, (nodes) => project.checker.getTypeAtLocation(nodes));
+      scanned.push(scanFile(sf, rel));
+    }
+    // One round trip for every type the scan needs.
+    const all = scanned.flatMap((s) => s.needs);
+    const types = all.length ? project.checker.getTypeAtLocation(all) : [];
+    let k = 0;
+    for (const s of scanned) {
+      const out = s.finish(types.slice(k, k += s.needs.length));
       findings.push(...out.findings);
       unreadable.push(...out.unreadable);
     }
     if (unreadable.length) throw new Error(`the type checker could not read ${unreadable.length} expression(s), e.g. ${unreadable.slice(0, 5).join(", ")}`);
-    if (opts.dbAfter !== null) findings.push(...scanMigrations(root, opts.dbAfter));
-    return findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+    const inputs = names.filter((f) => isAbsolute(f)).map((f) => relative(root, f).split(sep).join("/"))
+      .filter((rel) => !rel.startsWith("../") && !rel.split("/").includes("node_modules"));
+    return { findings, inputs };
   } finally {
     api.close();
   }
+}
+
+// ---- the cache -------------------------------------------------------------------------------------------------------------------------
+//
+// The TypeScript findings are a function of the bytes of the program's files, its compiler options and the compiler, and this script.
+// The key hashes all of them: the tsconfig chain, pnpm-lock.yaml (the compiler, @types and every dependency), this script and the baseline,
+// every non-test .ts file under src/ (the tsconfig's roots, so a new file changes the key), and every other file the last scan's program read
+// (test support, packages/, scripts/lib/ and JSON that src/ imports). Migrations are scanned on every run and are not cached.
+
+const MONEY_TSCONFIG = "tsconfig.money.json";
+const CACHE_PATH = "node_modules/.cache/archway-money-arithmetic.json";
+const CACHE_KEYED = ["tsconfig.json", "tsconfig.ci.json", MONEY_TSCONFIG, "pnpm-lock.yaml", "scripts/check-money-arithmetic.ts", "scripts/money-arithmetic-baseline.json"];
+/** A file changed this close to the start of a scan may have changed during it (some file systems keep mtimes to the second). */
+const MTIME_SLACK_MS = 2000;
+
+type CacheEntry = { key: string; inputs: string[]; findings: Finding[] };
+
+const nonTestSources = (root: string): string[] => existsSync(join(root, "src"))
+  ? readdirSync(join(root, "src"), { recursive: true, encoding: "utf8" }).map((p) => `src/${p.split(sep).join("/")}`).filter((p) => p.endsWith(".ts") && !isTest(p))
+  : [];
+
+const keyedFiles = (root: string, inputs: readonly string[]) => [...new Set([...CACHE_KEYED, ...nonTestSources(root), ...inputs])].sort();
+
+function inputKey(root: string, files: readonly string[]): string {
+  const hash = createHash("sha256").update(`${MONEY_TSCONFIG}\0`);
+  for (const rel of files) {
+    let bytes: Buffer | null = null;
+    try { bytes = readFileSync(join(root, rel)); } catch { /* a missing file is part of the key */ }
+    hash.update(`${rel}\0${bytes === null ? -1 : bytes.length}\0`);
+    if (bytes) hash.update(bytes);
+  }
+  return hash.digest("hex");
+}
+
+function readCache(path: string): CacheEntry | null {
+  try {
+    const entry = JSON.parse(readFileSync(path, "utf8")) as CacheEntry;
+    return typeof entry.key === "string" && Array.isArray(entry.inputs) && Array.isArray(entry.findings) ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Writes the entry unless a keyed file changed or vanished since `started`: then the scan may have read other bytes than the key would. */
+function writeCache(root: string, started: number, scanned: { findings: Finding[]; inputs: string[] }): void {
+  const files = keyedFiles(root, scanned.inputs);
+  const mtime = (rel: string) => { try { return statSync(join(root, rel)).mtimeMs; } catch { return null; } };
+  if (scanned.inputs.some((rel) => mtime(rel) === null) || files.some((rel) => (mtime(rel) ?? 0) >= started - MTIME_SLACK_MS)) return;
+  const entry: CacheEntry = { key: inputKey(root, files), ...scanned };
+  const path = join(root, CACHE_PATH);
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(`${path}.${process.pid}`, JSON.stringify(entry));
+    renameSync(`${path}.${process.pid}`, path);
+  } catch { /* the cache only saves time */ }
+}
+
+/** scan() on tsconfig.money.json, with the TypeScript findings from the cache when every input is byte for byte what they were read from. */
+function scanWithCache(root: string, dbAfter: string | null, useCache: boolean): Finding[] {
+  const entry = useCache ? readCache(join(root, CACHE_PATH)) : null;
+  if (entry && entry.key === inputKey(root, keyedFiles(root, entry.inputs))) return withMigrations(root, entry.findings, dbAfter);
+  const started = Date.now();
+  const scanned = scanTypeScript(root, MONEY_TSCONFIG);
+  writeCache(root, started, scanned);
+  return withMigrations(root, scanned.findings, dbAfter);
 }
 
 export const migrationFiles = (root: string) => existsSync(join(root, "db")) ? readdirSync(join(root, "db")).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort() : [];
@@ -372,6 +483,7 @@ export function lower(baseline: Baseline["findings"], findings: Finding[]): Base
 /** The command line against the project at `root`: the exit code. */
 export function run(root: string, argv: string[]): number {
   const path = join(root, "scripts/money-arithmetic-baseline.json");
+  const useCache = !argv.includes("--no-cache");
   const write = (b: Baseline) => writeFileSync(path, `${JSON.stringify(b, null, 1)}\n`);
   if (argv.includes("--init")) {
     const force = argv.includes("--force");
@@ -379,7 +491,7 @@ export function run(root: string, argv: string[]): number {
     // With a baseline, --init scans what the baseline covers and keeps its dbAfter: a migration added since stays checked, and arithmetic in it
     // is a rise. Only --force moves dbAfter to the newest migration.
     const dbAfter = old && !force ? old.dbAfter : migrationFiles(root).at(-1) ?? "";
-    const findings = scan(root, { tsconfig: "tsconfig.ci.json", dbAfter });
+    const findings = scanWithCache(root, dbAfter, useCache);
     // A plain --init only writes down removals (and keeps the baseline as it is otherwise): it must not let new arithmetic in unseen, nor swap one
     // piece for another, in the same file or across files. Anything else takes --force.
     if (old && !force) {
@@ -399,7 +511,7 @@ export function run(root: string, argv: string[]): number {
   }
   if (!existsSync(path)) { console.error("check-money-arithmetic: no baseline; run with --init"); return 2; }
   const baseline: Baseline = JSON.parse(readFileSync(path, "utf8"));
-  const findings = scan(root, { tsconfig: "tsconfig.ci.json", dbAfter: baseline.dbAfter });
+  const findings = scanWithCache(root, baseline.dbAfter, useCache);
   const { added, lowered } = compare(baseline.findings, findings);
   for (const f of added) console.error(`${f.file}:${f.line}  ${f.rule}  ${f.snippet}`);
   if (added.length) console.error(`check-money-arithmetic: ${added.length} new piece(s) of money arithmetic outside src/money/. Use the money module (src/money/) instead.`);
