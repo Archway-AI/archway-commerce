@@ -51,7 +51,7 @@ import { ordersCutoff } from "../apps/guard.ts";
 import {
   files, govRequests, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
   inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations,
-  productOptions, productOptionValues, products, refundLines, refunds, shops, variantOptionValues, variants,
+  productOptions, productOptionValues, products, refundLines, refundPlans, refunds, returnDispositions, returnLines, returns, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
 import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
 import { findFulfillmentOrderNode } from "./fulfillment-services.ts";
@@ -67,9 +67,9 @@ import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal,
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { displayOrderName } from "../orders/name.ts";
-import { marketRefundLedger, refundGroups, refundHistoryAt, refundParts, refundPlansOf, refundRequestIds, refundTransactions, returnRefundsOf } from "../orders/shopify-refunds.ts";
+import { marketRefundLedger, refundGroups, refundHistoryAt, refundParts, refundRequestIds, refundTransactions } from "../orders/shopify-refunds.ts";
 import type { RefundGroup } from "../orders/shopify-refunds.ts";
-import { defaultLocationId, lineStates, orderedQuantity } from "../orders/state.ts";
+import { ACTIVE_FULFILLMENT, orderLineColumns, orderedQuantity } from "../orders/state.ts";
 import type { LineState } from "../orders/state.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { resolveAbandonedCheckoutNode } from "./abandoned-checkouts.ts";
@@ -79,7 +79,7 @@ import { countResult, customerPage, orderPage, productPage, resourceCount, varia
 import { planGroupFields } from "./selling-plan-groups.ts";
 import type { CountArgs, SearchPageArgs } from "./connections.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { once } from "./context.ts";
+import { batched, once } from "./context.ts";
 import { adminGid, derivedLegacyId, inventoryLevelGid, isMarketOrder, narrowDerivedId, moneyBag, orderMoney, parseAdminGid, parseInventoryLevelGid, parseTypedGid } from "./gids.ts";
 import { orderStatusLink } from "../customer/crypto.ts";
 import type { OrderMoney } from "./gids.ts";
@@ -426,19 +426,32 @@ export function inventoryLevelNode(ctx: AdminGraphqlCtx, level: InventoryLevelRo
   };
 }
 
+function loadVariantInventoryLevels(ctx: AdminGraphqlCtx, variantId: string): Promise<{ level: InventoryLevelRow; loc: LocationRow }[]> {
+  return batched<{ level: InventoryLevelRow; loc: LocationRow }[]>(ctx, "variant-inv-levels", variantId, async (variantIds) => {
+    const [rows, locMap] = await Promise.all([
+      ctx.db.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, ctx.orgId), inArray(inventoryLevels.variantId, variantIds))),
+      loadLocationMap(ctx),
+    ]);
+    const grouped = new Map<string, { level: InventoryLevelRow; loc: LocationRow }[]>();
+    for (const level of rows) {
+      const loc = locMap.get(level.locationId);
+      if (!loc) continue;
+      let list = grouped.get(level.variantId);
+      if (!list) grouped.set(level.variantId, (list = []));
+      list.push({ level, loc });
+    }
+    for (const list of grouped.values()) {
+      list.sort((a, b) => Number(b.loc.isDefault) - Number(a.loc.isDefault) || a.loc.id.localeCompare(b.loc.id));
+    }
+    return grouped;
+  }).then((rows) => rows ?? []);
+}
+
 export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
   const loadProduct = () => loadProductById(ctx, v.productId);
   const loadLevels = async (includeInactive?: boolean | null) => {
-    const rows = await ctx.db.select({ level: inventoryLevels, loc: locations })
-      .from(inventoryLevels)
-      .innerJoin(locations, and(eq(locations.orgId, inventoryLevels.orgId), eq(locations.id, inventoryLevels.locationId)))
-      .where(and(
-        eq(inventoryLevels.orgId, ctx.orgId),
-        eq(inventoryLevels.variantId, v.id),
-        includeInactive ? undefined : eq(locations.active, true),
-      ))
-      .orderBy(desc(locations.isDefault), asc(locations.id));
-    return rows;
+    const rows = await loadVariantInventoryLevels(ctx, v.id);
+    return includeInactive ? rows : rows.filter(({ loc }) => loc.active);
   };
   return {
     __typename: "InventoryItem",
@@ -497,9 +510,9 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
     inventoryLevel: async ({ locationId, includeInactive }: { locationId: string; includeInactive?: boolean | null }) => {
       const loc = await findLocationByGid(ctx, locationId);
       if (!loc || (!includeInactive && !loc.active)) return null;
-      const [level] = await ctx.db.select().from(inventoryLevels)
-        .where(and(eq(inventoryLevels.orgId, ctx.orgId), eq(inventoryLevels.variantId, v.id), eq(inventoryLevels.locationId, loc.id)));
-      return level ? inventoryLevelNode(ctx, level, v, loc) : null;
+      const rows = await loadVariantInventoryLevels(ctx, v.id);
+      const match = rows.find((r) => r.level.locationId === loc.id);
+      return match ? inventoryLevelNode(ctx, match.level, v, loc) : null;
     },
   };
 }
@@ -507,35 +520,136 @@ export function inventoryItemNode(ctx: AdminGraphqlCtx, v: VariantRow) {
 // ---- Products & Variants & Collections ------------------------------------------------------
 
 export async function loadProductById(ctx: AdminGraphqlCtx, id: string): Promise<ProductRow | null> {
-  return once(ctx, `product:${id}`, async () => {
-    const [row] = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), eq(products.id, id)));
-    return row ?? null;
-  });
+  return (await batched<ProductRow>(ctx, "product", id, async (ids) => {
+    const rows = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), inArray(products.id, ids)));
+    return new Map(rows.map((r) => [r.id, r]));
+  })) ?? null;
+}
+
+function loadVariantById(ctx: AdminGraphqlCtx, id: string): Promise<VariantRow | null> {
+  return batched<VariantRow>(ctx, "variant", id, async (ids) => {
+    const rows = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), inArray(variants.id, ids)));
+    return new Map(rows.map((r) => [r.id, r]));
+  }).then((row) => row ?? null);
+}
+
+function loadMediaById(ctx: AdminGraphqlCtx, id: string): Promise<MediaRow | null> {
+  return batched<MediaRow>(ctx, "media-by-id", id, async (ids) => {
+    const rows = await ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), inArray(media.id, ids)));
+    return new Map(rows.map((r) => [r.id, r]));
+  }).then((row) => row ?? null);
+}
+
+function loadProductVariants(ctx: AdminGraphqlCtx, productId: string): Promise<VariantRow[]> {
+  return batched<VariantRow[]>(ctx, "product-variants", productId, async (ids) => {
+    const rows = await ctx.db.select().from(variants)
+      .where(and(eq(variants.orgId, ctx.orgId), inArray(variants.productId, ids)))
+      .orderBy(asc(variants.position));
+    return Map.groupBy(rows, (r) => r.productId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadProductMedia(ctx: AdminGraphqlCtx, productId: string): Promise<MediaRow[]> {
+  return batched<MediaRow[]>(ctx, "product-media", productId, async (ids) => {
+    const rows = await ctx.db.select().from(media)
+      .where(and(eq(media.orgId, ctx.orgId), inArray(media.productId, ids)))
+      .orderBy(asc(media.position));
+    return Map.groupBy(rows, (r) => r.productId ?? "");
+  }).then((rows) => rows ?? []);
+}
+
+type ProductOptionEntry = {
+  option: typeof productOptions.$inferSelect;
+  values: { id: string; legacyId: bigint; optionId: string; name: string; hasVariants: boolean }[];
+};
+
+function loadProductOptions(ctx: AdminGraphqlCtx, productId: string): Promise<ProductOptionEntry[]> {
+  return batched<ProductOptionEntry[]>(ctx, "product-options", productId, async (ids) => {
+    const opts = await ctx.db.select().from(productOptions)
+      .where(and(eq(productOptions.orgId, ctx.orgId), inArray(productOptions.productId, ids)))
+      .orderBy(asc(productOptions.position));
+    if (!opts.length) return new Map();
+    const vals = await ctx.db.select({
+      id: productOptionValues.id, legacyId: productOptionValues.legacyId,
+      optionId: productOptionValues.optionId, name: productOptionValues.name,
+      hasVariants: sql<boolean>`exists (
+        select 1 from ${variantOptionValues}
+        where ${variantOptionValues.orgId} = ${ctx.orgId}
+          and ${variantOptionValues.optionValueId} = ${productOptionValues.id}
+      )`,
+    }).from(productOptionValues)
+      .where(and(eq(productOptionValues.orgId, ctx.orgId), inArray(productOptionValues.optionId, opts.map((o) => o.id))))
+      .orderBy(asc(productOptionValues.position));
+    const valsByOption = Map.groupBy(vals, (v) => v.optionId);
+    const entriesByProduct = new Map<string, ProductOptionEntry[]>();
+    for (const option of opts) {
+      let list = entriesByProduct.get(option.productId);
+      if (!list) entriesByProduct.set(option.productId, (list = []));
+      list.push({ option, values: valsByOption.get(option.id) ?? [] });
+    }
+    return entriesByProduct;
+  }).then((rows) => rows ?? []);
+}
+
+function loadProductCollections(ctx: AdminGraphqlCtx, productId: string): Promise<CollectionRow[]> {
+  return batched<CollectionRow[]>(ctx, "product-collections", productId, async (ids) => {
+    const rows = await ctx.db.select({ productId: collectionProducts.productId, collection: collections })
+      .from(collectionProducts)
+      .innerJoin(collections, and(eq(collections.orgId, collectionProducts.orgId), eq(collections.id, collectionProducts.collectionId)))
+      .where(and(eq(collectionProducts.orgId, ctx.orgId), inArray(collectionProducts.productId, ids)))
+      .orderBy(asc(collections.legacyId));
+    const grouped = new Map<string, CollectionRow[]>();
+    for (const row of rows) {
+      let list = grouped.get(row.productId);
+      if (!list) grouped.set(row.productId, (list = []));
+      list.push(row.collection);
+    }
+    return grouped;
+  }).then((rows) => rows ?? []);
+}
+
+type SelectedOptionRow = { variantId: string; name: string; value: string; optionValueLegacyId: bigint; pos: number };
+
+function loadVariantSelectedOptions(ctx: AdminGraphqlCtx, variantId: string): Promise<SelectedOptionRow[]> {
+  return batched<SelectedOptionRow[]>(ctx, "variant-selected-options", variantId, async (ids) => {
+    const rows = await ctx.db.select({
+      variantId: variantOptionValues.variantId,
+      name: productOptions.name,
+      value: productOptionValues.name,
+      optionValueLegacyId: productOptionValues.legacyId,
+      pos: productOptions.position,
+    })
+      .from(variantOptionValues)
+      .innerJoin(productOptions, and(eq(productOptions.orgId, variantOptionValues.orgId), eq(productOptions.id, variantOptionValues.optionId)))
+      .innerJoin(productOptionValues, and(eq(productOptionValues.orgId, variantOptionValues.orgId), eq(productOptionValues.id, variantOptionValues.optionValueId)))
+      .where(and(eq(variantOptionValues.orgId, ctx.orgId), inArray(variantOptionValues.variantId, ids)))
+      .orderBy(asc(productOptions.position));
+    return Map.groupBy(rows, (r) => r.variantId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadVariantInventoryTotal(ctx: AdminGraphqlCtx, variantId: string): Promise<number> {
+  return batched<number>(ctx, "variant-inv-total", variantId, async (ids) => {
+    const rows = await ctx.db.select({
+      variantId: inventoryLevels.variantId,
+      available: sql<number>`coalesce(sum(${inventoryLevels.onHand} - ${inventoryLevels.committed} - ${inventoryLevels.reserved}), 0)::int`,
+    })
+      .from(inventoryLevels)
+      .where(and(eq(inventoryLevels.orgId, ctx.orgId), inArray(inventoryLevels.variantId, ids)))
+      .groupBy(inventoryLevels.variantId);
+    return new Map(rows.map((r) => [r.variantId, r.available]));
+  }).then((qty) => qty ?? 0);
 }
 
 async function loadVariantInventoryTotals(ctx: AdminGraphqlCtx, variantIds: string[]): Promise<Map<string, number>> {
   if (!variantIds.length) return new Map();
-  const rows = await ctx.db.select({
-    variantId: inventoryLevels.variantId,
-    available: sql<number>`coalesce(sum(${inventoryLevels.onHand} - ${inventoryLevels.committed} - ${inventoryLevels.reserved}), 0)::int`,
-  })
-    .from(inventoryLevels)
-    .where(and(eq(inventoryLevels.orgId, ctx.orgId), inArray(inventoryLevels.variantId, variantIds)))
-    .groupBy(inventoryLevels.variantId);
-  return new Map(rows.map((r) => [r.variantId, r.available]));
+  const entries = await Promise.all(variantIds.map(async (id) => [id, await loadVariantInventoryTotal(ctx, id)] as const));
+  return new Map(entries);
 }
 
 export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: ProductRow, preloadedQty?: number) {
-  const getQty = async () => {
-    if (preloadedQty !== undefined) return preloadedQty;
-    const totals = await loadVariantInventoryTotals(ctx, [v.id]);
-    return totals.get(v.id) ?? 0;
-  };
-  const getMediaRow = async () => {
-    if (!v.mediaId) return null;
-    const [m] = await ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), eq(media.id, v.mediaId)));
-    return m ?? null;
-  };
+  const getQty = async () => preloadedQty !== undefined ? preloadedQty : loadVariantInventoryTotal(ctx, v.id);
+  const getMediaRow = async () => (v.mediaId ? loadMediaById(ctx, v.mediaId) : null);
   return {
     __typename: "ProductVariant",
     contextualPricing: variantPricing(ctx, product, v),
@@ -561,17 +675,7 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
     inventoryQuantity: getQty,
     availableForSale: async () => v.inventoryPolicy === "continue" || !v.inventoryTracked || ((await onlineStock(ctx, v.id))?.sellable ?? 0) > 0,
     selectedOptions: async () => {
-      const rows = await ctx.db.select({
-        name: productOptions.name,
-        value: productOptionValues.name,
-        optionValueLegacyId: productOptionValues.legacyId,
-        pos: productOptions.position,
-      })
-        .from(variantOptionValues)
-        .innerJoin(productOptions, and(eq(productOptions.orgId, variantOptionValues.orgId), eq(productOptions.id, variantOptionValues.optionId)))
-        .innerJoin(productOptionValues, and(eq(productOptionValues.orgId, variantOptionValues.orgId), eq(productOptionValues.id, variantOptionValues.optionValueId)))
-        .where(and(eq(variantOptionValues.orgId, ctx.orgId), eq(variantOptionValues.variantId, v.id)))
-        .orderBy(asc(productOptions.position));
+      const rows = await loadVariantSelectedOptions(ctx, v.id);
       return rows.map((r) => ({
         name: r.name,
         value: r.value,
@@ -599,12 +703,8 @@ export function variantNode(ctx: AdminGraphqlCtx, v: VariantRow, product: Produc
 }
 
 export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
-  const loadVariants = () => once(ctx, `product-variants:${p.id}`, () =>
-    ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.productId, p.id))).orderBy(asc(variants.position)),
-  );
-  const loadMedia = () => once(ctx, `product-media:${p.id}`, () =>
-    ctx.db.select().from(media).where(and(eq(media.orgId, ctx.orgId), eq(media.productId, p.id))).orderBy(asc(media.position)),
-  );
+  const loadVariants = () => loadProductVariants(ctx, p.id);
+  const loadMedia = () => loadProductMedia(ctx, p.id);
 
   return {
     __typename: "Product",
@@ -654,49 +754,33 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
     publishedAt: p.publishedAt ? iso(p.publishedAt) : null,
     seo: { title: p.seoTitle ?? null, description: p.seoDescription ?? null },
     options: async ({ first }: { first?: number | null }) => {
-      const opts = await ctx.db.select().from(productOptions)
-        .where(and(eq(productOptions.orgId, ctx.orgId), eq(productOptions.productId, p.id)))
-        .orderBy(asc(productOptions.position));
-      const sliced = first != null ? opts.slice(0, Math.max(0, first)) : opts;
-      if (!sliced.length) return [];
-      const vals = await ctx.db.select({
-        id: productOptionValues.id, legacyId: productOptionValues.legacyId,
-        optionId: productOptionValues.optionId, name: productOptionValues.name,
-        hasVariants: sql<boolean>`exists (
-          select 1 from ${variantOptionValues}
-          where ${variantOptionValues.orgId} = ${ctx.orgId}
-            and ${variantOptionValues.optionValueId} = ${productOptionValues.id}
-        )`,
-      }).from(productOptionValues)
-        .where(and(eq(productOptionValues.orgId, ctx.orgId), inArray(productOptionValues.optionId, sliced.map((o) => o.id))))
-        .orderBy(asc(productOptionValues.position));
-      return sliced.map((o, index) => {
-        const ovs = vals.filter((v) => v.optionId === o.id);
-        return {
-          __typename: "ProductOption",
-          id: adminGid("ProductOption", o.legacyId),
-          name: o.name,
-          position: index + 1,
-          values: ovs.map((v) => v.name),
-          optionValues: ovs.map((v) => ({
-            __typename: "ProductOptionValue",
-            id: adminGid("ProductOptionValue", v.legacyId),
-            name: v.name,
-            hasVariants: v.hasVariants,
-          })),
-        };
-      });
+      const entries = await loadProductOptions(ctx, p.id);
+      const sliced = first != null ? entries.slice(0, Math.max(0, first)) : entries;
+      return sliced.map(({ option: o, values: ovs }, index) => ({
+        __typename: "ProductOption",
+        id: adminGid("ProductOption", o.legacyId),
+        name: o.name,
+        position: index + 1,
+        values: ovs.map((v) => v.name),
+        optionValues: ovs.map((v) => ({
+          __typename: "ProductOptionValue",
+          id: adminGid("ProductOptionValue", v.legacyId),
+          name: v.name,
+          hasVariants: v.hasVariants,
+        })),
+      }));
     },
     variants: async (args: PageArgs & { sortKey?: string | null }) => {
       const vs = [...await loadVariants()];
-      const totals = await loadVariantInventoryTotals(ctx, vs.map((v) => v.id));
+      let totals: Map<string, number> | undefined;
       if (args.sortKey === "TITLE" || args.sortKey === "FULL_TITLE" || args.sortKey === "NAME") vs.sort((a, b) => a.title.localeCompare(b.title));
       else if (args.sortKey === "SKU") vs.sort((a, b) => (a.sku ?? "").localeCompare(b.sku ?? ""));
       else if (args.sortKey === "ID") vs.sort((a, b) => (a.legacyId < b.legacyId ? -1 : a.legacyId > b.legacyId ? 1 : 0));
       else if (args.sortKey === "INVENTORY_QUANTITY" || args.sortKey === "INVENTORY_LEVELS_AVAILABLE") {
-        vs.sort((a, b) => (totals.get(a.id) ?? 0) - (totals.get(b.id) ?? 0));
+        totals = await loadVariantInventoryTotals(ctx, vs.map((v) => v.id));
+        vs.sort((a, b) => (totals!.get(a.id) ?? 0) - (totals!.get(b.id) ?? 0));
       }
-      return paginate("ProductVariant", vs, (v) => String(v.legacyId), args, (v) => variantNode(ctx, v, p, totals.get(v.id) ?? 0));
+      return paginate("ProductVariant", vs, (v) => String(v.legacyId), args, (v) => variantNode(ctx, v, p, totals ? (totals.get(v.id) ?? 0) : undefined));
     },
     variantsCount: async () => ({ count: (await loadVariants()).length, precision: "EXACT" }),
     media: async (args: PageArgs & { sortKey?: string | null; query?: string | null }) => {
@@ -723,12 +807,8 @@ export function productNode(ctx: AdminGraphqlCtx, p: ProductRow) {
       return rows[0] ? mediaNode(rows[0], p.createdAt) : null;
     },
     collections: async (args: PageArgs & { sortKey?: string | null; query?: string | null }) => {
-      const rows = await ctx.db.select({ collection: collections })
-        .from(collectionProducts)
-        .innerJoin(collections, and(eq(collections.orgId, collectionProducts.orgId), eq(collections.id, collectionProducts.collectionId)))
-        .where(and(eq(collectionProducts.orgId, ctx.orgId), eq(collectionProducts.productId, p.id)))
-        .orderBy(asc(collections.legacyId));
-      const filtered = filterAndSortCollections(rows.map((r) => r.collection), args.query, args.sortKey);
+      const rows = await loadProductCollections(ctx, p.id);
+      const filtered = filterAndSortCollections(rows, args.query, args.sortKey);
       return paginate("Collection", filtered, (c) => String(c.legacyId), args, (c) => collectionNode(ctx, c));
     },
     totalInventory: async () => {
@@ -895,10 +975,7 @@ function lineItemNode(ctx: AdminGraphqlCtx, order: OrderRow, state: LineState, m
   const name = l.variantTitle && l.variantTitle !== "Default Title" ? `${l.productTitle} - ${l.variantTitle}` : l.productTitle;
   const groupId = orderLineGroupId(l);
   const variantId = l.variantId;
-  const loadVariant = () => variantId === null ? Promise.resolve(undefined) : once(ctx, `order-line-variant:${variantId}`, async () => {
-    const [variant] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.id, variantId)));
-    return variant;
-  });
+  const loadVariant = () => variantId === null ? Promise.resolve(null) : loadVariantById(ctx, variantId);
   return {
     __typename: "LineItem",
     id: adminGid("LineItem", l.id),
@@ -1161,25 +1238,108 @@ function loadOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
   return receipt ? loadMoneyHistory(ctx, order, receipt).then(history => history.txRows) : allOrderTransactions(ctx, order);
 }
 
-function allOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow) {
-  return once(ctx, `order-tx:${order.id}`, async () =>
-    ctx.db.select().from(paymentTransactions)
-      .where(and(eq(paymentTransactions.orgId, ctx.orgId), eq(paymentTransactions.orderId, order.id)))
-      .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id)),
-  );
+function allOrderTransactions(ctx: AdminGraphqlCtx, order: OrderRow): Promise<TransactionRow[]> {
+  return batched<TransactionRow[]>(ctx, "order-tx", order.id, async (orderIds) => {
+    const rows = await ctx.db.select().from(paymentTransactions)
+      .where(and(eq(paymentTransactions.orgId, ctx.orgId), inArray(paymentTransactions.orderId, orderIds)))
+      .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
+    return Map.groupBy(rows, (r) => r.orderId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadOrderRefundList(ctx: AdminGraphqlCtx, orderId: string) {
+  return batched<(typeof refunds.$inferSelect)[]>(ctx, "order-refunds-rows", orderId, async (orderIds) => {
+    const rows = await ctx.db.select().from(refunds)
+      .where(and(eq(refunds.orgId, ctx.orgId), inArray(refunds.orderId, orderIds)))
+      .orderBy(asc(refunds.createdAt), asc(refunds.id));
+    return Map.groupBy(rows, (r) => r.orderId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadOrderRefundLines(ctx: AdminGraphqlCtx, orderId: string) {
+  return batched<(typeof refundLines.$inferSelect)[]>(ctx, "order-refund-lines", orderId, async (orderIds) => {
+    const rows = await ctx.db.select().from(refundLines)
+      .where(and(eq(refundLines.orgId, ctx.orgId), inArray(refundLines.orderId, orderIds)))
+      .orderBy(asc(refundLines.orderLineId));
+    return Map.groupBy(rows, (r) => r.orderId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadOrderRefundPlans(ctx: AdminGraphqlCtx, orderId: string) {
+  return batched<{ requestId: string; result: Record<string, unknown> }[]>(ctx, "order-refund-plans", orderId, async (orderIds) => {
+    const rows = await ctx.db.select({ orderId: refundPlans.orderId, requestId: refundPlans.requestId, result: refundPlans.result })
+      .from(refundPlans)
+      .where(and(eq(refundPlans.orgId, ctx.orgId), inArray(refundPlans.orderId, orderIds)));
+    const grouped = new Map<string, { requestId: string; result: Record<string, unknown> }[]>();
+    for (const r of rows) {
+      let list = grouped.get(r.orderId);
+      if (!list) grouped.set(r.orderId, (list = []));
+      list.push({ requestId: r.requestId, result: r.result });
+    }
+    return grouped;
+  }).then((rows) => rows ?? []);
+}
+
+type ReturnRefundEntry = { requestId: string; requestedMinor: bigint; lines: Record<string, string>; returnedQuantity: Map<string, number> };
+
+function loadOrderReturnRefunds(
+  ctx: AdminGraphqlCtx,
+  orderId: string,
+  rows: (typeof refunds.$inferSelect)[],
+  plans: { requestId: string }[],
+): Promise<{ links: Map<string, string>; allocations: ReturnRefundEntry[] }> {
+  const ids = [...new Set([...plans.map((p) => p.requestId), ...rows.flatMap((r) => (r.baseRefundRequestId ? [r.baseRefundRequestId] : []))])];
+  if (!ids.length) return Promise.resolve({ links: new Map(), allocations: [] });
+  return batched<{ links: Map<string, string>; allocations: ReturnRefundEntry[] }>(ctx, "order-return-refunds", orderId, async (orderIds) => {
+    const requests = await ctx.db.select({
+      orderId: returns.orderId, id: govRequests.id, returnId: returns.id, params: govRequests.params, lines: govRequests.returnLineAmounts,
+    }).from(govRequests)
+      .innerJoin(returns, and(
+        eq(returns.orgId, govRequests.orgId),
+        inArray(returns.orderId, orderIds),
+        sql`${returns.id}::text = ${govRequests.params} ->> 'returnId'`,
+      ))
+      .where(and(eq(govRequests.orgId, ctx.orgId), eq(govRequests.action, "cm.payment.refund")));
+    const byOrder = new Map<string, { links: Map<string, string>; found: { id: string; returnId: string; requestedMinor: bigint; lines: Record<string, string> }[] }>();
+    const returnIds: string[] = [];
+    for (const r of requests) {
+      let bucket = byOrder.get(r.orderId);
+      if (!bucket) byOrder.set(r.orderId, (bucket = { links: new Map(), found: [] }));
+      bucket.links.set(r.id, r.returnId);
+      const params = r.params as { amountMinor?: unknown };
+      if (typeof params.amountMinor === "number" && r.lines && Object.keys(r.lines).length) {
+        bucket.found.push({ id: r.id, returnId: r.returnId, requestedMinor: BigInt(params.amountMinor), lines: r.lines });
+        returnIds.push(r.returnId);
+      }
+    }
+    const returned = returnIds.length
+      ? await ctx.db.select({ returnId: returnLines.returnId, orderLineId: returnLines.orderLineId, quantity: returnLines.quantity })
+        .from(returnLines)
+        .where(and(eq(returnLines.orgId, ctx.orgId), inArray(returnLines.orderId, orderIds), inArray(returnLines.returnId, [...new Set(returnIds)])))
+      : [];
+    const returnedByReturn = Map.groupBy(returned, (l) => l.returnId);
+    const out = new Map<string, { links: Map<string, string>; allocations: ReturnRefundEntry[] }>();
+    for (const [oid, bucket] of byOrder) {
+      const allocations = bucket.found.map((f) => {
+        const returnedQuantity = new Map<string, number>();
+        for (const l of returnedByReturn.get(f.returnId) ?? []) {
+          returnedQuantity.set(l.orderLineId, (returnedQuantity.get(l.orderLineId) ?? 0) + l.quantity);
+        }
+        return { requestId: f.id, requestedMinor: f.requestedMinor, lines: f.lines, returnedQuantity };
+      });
+      out.set(oid, { links: bucket.links, allocations });
+    }
+    return out;
+  }).then((entry) => entry ?? { links: new Map(), allocations: [] });
 }
 
 function loadRefundRows(ctx: AdminGraphqlCtx, order: OrderRow) {
   return once(ctx, `order-refunds:${order.id}`, async () => {
-    const rows = await ctx.db.select().from(refunds)
-      .where(and(eq(refunds.orgId, ctx.orgId), eq(refunds.orderId, order.id)))
-      .orderBy(asc(refunds.createdAt), asc(refunds.id));
-    const lines = rows.length
-      ? await ctx.db.select().from(refundLines)
-        .where(and(eq(refundLines.orgId, ctx.orgId), eq(refundLines.orderId, order.id), inArray(refundLines.refundId, rows.map((r) => r.id))))
-        .orderBy(asc(refundLines.orderLineId))
-      : [];
-    return { rows, lines };
+    const rows = await loadOrderRefundList(ctx, order.id);
+    if (!rows.length) return { rows, lines: [] as (typeof refundLines.$inferSelect)[] };
+    const refundIds = new Set(rows.map((r) => r.id));
+    const allLines = await loadOrderRefundLines(ctx, order.id);
+    return { rows, lines: allLines.filter((l) => refundIds.has(l.refundId)) };
   });
 }
 
@@ -1205,11 +1365,45 @@ function loadMoneyHistory(ctx: AdminGraphqlCtx, order: OrderRow, receipt?: Retur
 // The mutation, the order and direct node reads must all project the same group.
 async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt: ReturnMoneyReceipt | undefined = orderReceipt(ctx, order)) {
   return once(ctx, `refund-groups:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    if (!receipt) {
+      const { rows, lines } = await loadRefundRows(ctx, order);
+      if (!rows.length) {
+        return {
+          groups: [] as RefundGroup[],
+          byReturn: new Map<string, RefundGroup[]>(),
+          txRows: [] as TransactionRow[],
+          shop: undefined,
+          node: () => null as unknown as ReturnType<typeof refundNode>,
+        };
+      }
+      const [txRows, states, plans] = await Promise.all([
+        allOrderTransactions(ctx, order), loadOrderStates(ctx, order), loadOrderRefundPlans(ctx, order.id),
+      ]);
+      const groups = refundGroups(rows, lines, plans, txRows);
+      const { links, allocations: returns } = await loadOrderReturnRefunds(ctx, order.id, rows, plans);
+      const lineMap = new Map(states.map((s) => [s.line.id, s]));
+      const shopPrices = await loadShopLineMoney(ctx, order);
+      const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows);
+      const byReturn = new Map<string, RefundGroup[]>();
+      const linked = new Map<string, string>();
+      for (const group of groups) {
+        const id = refundRequestIds(group).map(requestId => links.get(requestId)).find(Boolean);
+        if (!id) continue;
+        linked.set(group.key, id);
+        const list = byReturn.get(id) ?? [];
+        list.push(group);
+        byReturn.set(id, list);
+      }
+      return { groups, byReturn, txRows, shop: ledger?.shop, node: (group: RefundGroup) => {
+        const parts = ledger?.parts.get(group.key) ?? refundParts(order, group, lines, states, returns);
+        return refundNode(ctx, group, linked.get(group.key), order, parts, lineMap, txRows, shopPrices, ledger?.shop);
+      } };
+    }
     const [{ rows, lines, txRows }, states, plans] = await Promise.all([
-      loadMoneyHistory(ctx, order, receipt), loadOrderStates(ctx, order), refundPlansOf(ctx, order.id),
+      loadMoneyHistory(ctx, order, receipt), loadOrderStates(ctx, order), loadOrderRefundPlans(ctx, order.id),
     ]);
     const groups = refundGroups(rows, lines, plans, txRows);
-    const { links, allocations: returns } = await returnRefundsOf(ctx, order.id, rows, plans);
+    const { links, allocations: returns } = await loadOrderReturnRefunds(ctx, order.id, rows, plans);
     const lineMap = new Map(states.map((s) => [s.line.id, s]));
     const shopPrices = await loadShopLineMoney(ctx, order);
     const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows);
@@ -1219,9 +1413,9 @@ async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt: 
       const id = refundRequestIds(group).map(requestId => links.get(requestId)).find(Boolean);
       if (!id) continue;
       linked.set(group.key, id);
-      const refunds = byReturn.get(id) ?? [];
-      refunds.push(group);
-      byReturn.set(id, refunds);
+      const list = byReturn.get(id) ?? [];
+      list.push(group);
+      byReturn.set(id, list);
     }
     return { groups, byReturn, txRows, shop: ledger?.shop, node: (group: RefundGroup) => {
       const parts = ledger?.parts.get(group.key) ?? refundParts(order, group, lines, states, returns);
@@ -1251,8 +1445,72 @@ export async function findRefundNode(ctx: AdminGraphqlCtx, order: OrderRow, id: 
   return group ? node(group) : null;
 }
 
-const loadOrderStates = (ctx: AdminGraphqlCtx, order: OrderRow) =>
-  once(ctx, `order-states:${order.id}`, () => lineStates(ctx.db, ctx.orgId, order.id));
+const loadOrderStates = (ctx: AdminGraphqlCtx, order: OrderRow): Promise<LineState[]> =>
+  batched<LineState[]>(ctx, "order-states", order.id, async (orderIds) => {
+    const lines = await ctx.db.select(orderLineColumns).from(orderLines)
+      .where(and(eq(orderLines.orgId, ctx.orgId), inArray(orderLines.orderId, orderIds)))
+      .orderBy(asc(orderLines.shopifyLinePosition), asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
+    if (!lines.length) return new Map();
+    const applied = sql`exists (select 1 from ${refundPlans} where ${refundPlans.orgId} = ${refundLines.orgId}
+      and ${refundPlans.requestId} = ${refundLines.refundId} and ${refundPlans.restocked})`;
+    const nonRestocked = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.dispositionType} <> 'RESTOCKED')`;
+    const resolved = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.resolvesDispositionId} is not null)`;
+    const [done, claims, disposed] = await Promise.all([
+      ctx.db.select({ orderLineId: fulfillmentLines.orderLineId, quantity: sql<number>`sum(${fulfillmentLines.quantity})::int` })
+        .from(fulfillmentLines)
+        .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
+        .where(and(eq(fulfillmentLines.orgId, ctx.orgId), inArray(fulfillmentLines.orderId, orderIds), inArray(fulfillments.status, [...ACTIVE_FULFILLMENT])))
+        .groupBy(fulfillmentLines.orderLineId),
+      ctx.db.select({
+        orderLineId: refundLines.orderLineId,
+        cancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL'), 0)::int`,
+        confirmedCancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL' and ${refunds.status} <> 'pending'), 0)::int`,
+        returned: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'RETURN'), 0)::int`,
+        noRestock: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'NO_RESTOCK' and ${refunds.status} <> 'failed'), 0)::int`,
+        refunded: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refunds.status} <> 'failed'), 0)::int`,
+      }).from(refundLines)
+        .innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
+        .where(and(eq(refundLines.orgId, ctx.orgId), inArray(refundLines.orderId, orderIds),
+          inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
+          sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
+        .groupBy(refundLines.orderLineId),
+      ctx.db.select({
+        id: returnLines.id, orderLineId: returnLines.orderLineId,
+        quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(${nonRestocked}, 0) - coalesce(${resolved}, 0))::int`,
+      }).from(returnLines).leftJoin(returnDispositions, and(
+        eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
+      )).where(and(eq(returnLines.orgId, ctx.orgId), inArray(returnLines.orderId, orderIds)))
+        .groupBy(returnLines.orgId, returnLines.id),
+    ]);
+    const byLine = new Map(done.map((d) => [d.orderLineId, d.quantity]));
+    const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
+    const disposedByLine = new Map<string, number>();
+    for (const row of disposed) disposedByLine.set(row.orderLineId, (disposedByLine.get(row.orderLineId) ?? 0) + row.quantity);
+    const grouped = new Map<string, LineState[]>();
+    for (const line of lines) {
+      const ordered = orderedQuantity(line);
+      const fulfilled = byLine.get(line.id) ?? 0;
+      const claim = claimsByLine.get(line.id);
+      const cancelledByRefund = claim?.cancelled ?? 0;
+      const confirmedCancelled = claim?.confirmedCancelled ?? 0;
+      const returnedByRefund = claim?.returned ?? 0;
+      const noRestockRefunded = claim?.noRestock ?? 0;
+      const refunded = claim?.refunded ?? 0;
+      const currentQuantity = Math.max(0, ordered - refunded);
+      const returnable = Math.max(0, fulfilled - returnedByRefund - (disposedByLine.get(line.id) ?? 0));
+      const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);
+      const nonFulfillableQuantity = Math.min(Math.max(0, ordered - fulfilled), cancelledByRefund);
+      const refundableQuantity = Math.max(0, ordered - refunded);
+      let list = grouped.get(line.orderId);
+      if (!list) grouped.set(line.orderId, (list = []));
+      list.push({
+        line, ordered, fulfilled, cancelledByRefund, confirmedCancelled,
+        returnedByRefund, noRestockRefunded, refunded, currentQuantity,
+        returnable, remaining, nonFulfillableQuantity, refundableQuantity,
+      });
+    }
+    return grouped;
+  }).then((states) => states ?? []);
 
 /**
  * One kind of row of every order whose resolvers ask for it in the same turn, read in one statement: a page of orders reads its rows once, not
@@ -1295,15 +1553,32 @@ const loadImportedRefunds = (ctx: AdminGraphqlCtx, order: OrderRow) => Promise.a
 const loadShopLineMoney = (ctx: AdminGraphqlCtx, order: OrderRow) =>
   once(ctx, `order-shop-lines:${order.id}`, async () => shopOrderLines(order, (await loadOrderStates(ctx, order)).map((s) => s.line)));
 
+function loadOrderFulfillmentRows(ctx: AdminGraphqlCtx, orderId: string): Promise<FulfillmentRow[]> {
+  return batched<FulfillmentRow[]>(ctx, "order-fulfillments-rows", orderId, async (orderIds) => {
+    const rows = await ctx.db.select().from(fulfillments)
+      .where(and(eq(fulfillments.orgId, ctx.orgId), inArray(fulfillments.orderId, orderIds)))
+      .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id));
+    return Map.groupBy(rows, (r) => r.orderId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadOrderFulfillmentLines(ctx: AdminGraphqlCtx, orderId: string) {
+  return batched<(typeof fulfillmentLines.$inferSelect)[]>(ctx, "order-fulfillment-lines", orderId, async (orderIds) => {
+    const rows = await ctx.db.select().from(fulfillmentLines)
+      .where(and(eq(fulfillmentLines.orgId, ctx.orgId), inArray(fulfillmentLines.orderId, orderIds)))
+      .orderBy(asc(fulfillmentLines.orderLineId));
+    return Map.groupBy(rows, (r) => r.orderId);
+  }).then((rows) => rows ?? []);
+}
+
 function loadOrderFulfillments(ctx: AdminGraphqlCtx, order: OrderRow) {
   return once(ctx, `order-fulfillments:${order.id}`, async () => {
-    const [rows, lines, states, prices] = await Promise.all([
-      ctx.db.select().from(fulfillments)
-        .where(and(eq(fulfillments.orgId, ctx.orgId), eq(fulfillments.orderId, order.id)))
-        .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id)),
-      ctx.db.select().from(fulfillmentLines)
-        .where(and(eq(fulfillmentLines.orgId, ctx.orgId), eq(fulfillmentLines.orderId, order.id)))
-        .orderBy(asc(fulfillmentLines.orderLineId)),
+    const rows = await loadOrderFulfillmentRows(ctx, order.id);
+    if (!rows.length) {
+      return { rows, node: () => null as unknown as ReturnType<typeof fulfillmentNode> };
+    }
+    const [lines, states, prices] = await Promise.all([
+      loadOrderFulfillmentLines(ctx, order.id),
       loadOrderStates(ctx, order),
       loadShopLineMoney(ctx, order),
     ]);
@@ -1312,6 +1587,56 @@ function loadOrderFulfillments(ctx: AdminGraphqlCtx, order: OrderRow) {
     return { rows, node: (f: FulfillmentRow, idx: number) =>
       fulfillmentNode(ctx, f, order, idx, lines.filter((l) => l.fulfillmentId === f.id), lineMap, prices, amounts) };
   });
+}
+
+function loadCustomerById(ctx: AdminGraphqlCtx, id: string): Promise<CustomerRow | null> {
+  return batched<CustomerRow>(ctx, "customer-by-id", id, async (ids) => {
+    const rows = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), inArray(customers.id, ids)));
+    return new Map(rows.map((r) => [r.id, r]));
+  }).then((row) => row ?? null);
+}
+
+function loadOrderEdits(ctx: AdminGraphqlCtx, orderId: string) {
+  return batched<{ priceDifferenceMinor: bigint; taxDifferenceMinor: bigint }[]>(ctx, "order-edits", orderId, async (orderIds) => {
+    const rows = await ctx.db.select({
+      orderId: orderEdits.orderId,
+      priceDifferenceMinor: orderEdits.priceDifferenceMinor,
+      taxDifferenceMinor: orderEdits.taxDifferenceMinor,
+    }).from(orderEdits).where(and(eq(orderEdits.orgId, ctx.orgId), inArray(orderEdits.orderId, orderIds)));
+    const grouped = new Map<string, { priceDifferenceMinor: bigint; taxDifferenceMinor: bigint }[]>();
+    for (const r of rows) {
+      let list = grouped.get(r.orderId);
+      if (!list) grouped.set(r.orderId, (list = []));
+      list.push({ priceDifferenceMinor: r.priceDifferenceMinor, taxDifferenceMinor: r.taxDifferenceMinor });
+    }
+    return grouped;
+  }).then((rows) => rows ?? []);
+}
+
+function loadOrderDiscounts(ctx: AdminGraphqlCtx, orderId: string) {
+  return batched<{ code: string }[]>(ctx, "order-discounts", orderId, async (orderIds) => {
+    const rows = await ctx.db.select({ orderId: orderDiscounts.orderId, code: orderDiscounts.code })
+      .from(orderDiscounts)
+      .where(and(eq(orderDiscounts.orgId, ctx.orgId), inArray(orderDiscounts.orderId, orderIds)))
+      .orderBy(asc(orderDiscounts.code));
+    const grouped = new Map<string, { code: string }[]>();
+    for (const r of rows) {
+      let list = grouped.get(r.orderId);
+      if (!list) grouped.set(r.orderId, (list = []));
+      list.push({ code: r.code });
+    }
+    return grouped;
+  }).then((rows) => rows ?? []);
+}
+
+function loadOrderFulfillmentOrders(ctx: AdminGraphqlCtx, orderId: string): Promise<FulfillmentOrderRow[]> {
+  const location = shipmentLocationScope(ctx, fulfillmentOrders.locationId);
+  return batched<FulfillmentOrderRow[]>(ctx, "order-fulfillment-orders", orderId, async (orderIds) => {
+    const rows = await ctx.db.select().from(fulfillmentOrders)
+      .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), inArray(fulfillmentOrders.orderId, orderIds), location))
+      .orderBy(asc(fulfillmentOrders.createdAt), asc(fulfillmentOrders.id));
+    return Map.groupBy(rows, (r) => r.orderId);
+  }).then((rows) => rows ?? []);
 }
 
 export async function loadFulfillmentNode(ctx: AdminGraphqlCtx, order: OrderRow, id: string) {
@@ -1339,15 +1664,8 @@ export function orderNode(ctx: ReturnContext, order: OrderRow) {
   };
   const loadStates = () => loadOrderStates(ctx, o);
   const loadRefunds = () => receipt ? loadMoneyHistory(ctx, o, receipt) : loadRefundRows(ctx, o);
-  const loadEdits = () => once(ctx, `order-edits:${o.id}`, async () =>
-    ctx.db.select({ priceDifferenceMinor: orderEdits.priceDifferenceMinor, taxDifferenceMinor: orderEdits.taxDifferenceMinor }).from(orderEdits)
-      .where(and(eq(orderEdits.orgId, ctx.orgId), eq(orderEdits.orderId, o.id))),
-  );
-  const loadDiscounts = () => once(ctx, `order-discounts:${o.id}`, async () =>
-    ctx.db.select({ code: orderDiscounts.code }).from(orderDiscounts)
-      .where(and(eq(orderDiscounts.orgId, ctx.orgId), eq(orderDiscounts.orderId, o.id)))
-      .orderBy(asc(orderDiscounts.code)),
-  );
+  const loadEdits = () => loadOrderEdits(ctx, o.id);
+  const loadDiscounts = () => loadOrderDiscounts(ctx, o.id);
 
   const shipped = shopifyFulfillment(o);
   const fulfillmentStatus = shipped === "partial" ? "PARTIALLY_FULFILLED" : shipped.toUpperCase();
@@ -1435,7 +1753,7 @@ export function orderNode(ctx: ReturnContext, order: OrderRow) {
     unpaid: o.financialStatus === "pending" || o.financialStatus === "authorized",
     customer: async () => {
       if (!o.customerId) return null;
-      const [c] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), eq(customers.id, o.customerId)));
+      const c = await loadCustomerById(ctx, o.customerId);
       return c ? customerNode(ctx, c) : null;
     },
     lineItems: async (args: PageArgs) => {
@@ -1466,16 +1784,15 @@ export function orderNode(ctx: ReturnContext, order: OrderRow) {
     },
     fulfillmentOrders: async (args: PageArgs) => {
       const location = shipmentLocationScope(ctx, fulfillmentOrders.locationId);
-      const fos = await ctx.db.select().from(fulfillmentOrders)
-        .where(and(eq(fulfillmentOrders.orgId, ctx.orgId), eq(fulfillmentOrders.orderId, o.id), location))
-        .orderBy(asc(fulfillmentOrders.createdAt), asc(fulfillmentOrders.id));
+      const fos = await loadOrderFulfillmentOrders(ctx, o.id);
       const items: FulfillmentOrderProjection[] = fos.map((fo) => ({
         ...fo, storedId: fo.id, id: adminGid("FulfillmentOrder", fo.legacyId),
       }));
       if (!items.length && !location && o.status !== "cancelled") {
+        const defaultLoc = (await loadAllLocations(ctx)).find((l) => l.active)?.id ?? null;
         items.push({
           id: adminGid("FulfillmentOrder", o.legacyId), status: o.fulfillmentStatus === "fulfilled" ? "closed" : "open",
-          locationId: await defaultLocationId(ctx.db, ctx.orgId).catch(() => null), createdAt: o.createdAt, updatedAt: o.updatedAt,
+          locationId: defaultLoc, createdAt: o.createdAt, updatedAt: o.updatedAt,
         });
       }
       return paginate("FulfillmentOrder", items, (fo) => fo.id, args, (fo) => fulfillmentOrderNode(ctx, o, fo));
@@ -1568,7 +1885,7 @@ export function fulfillmentOrderNode(ctx: AdminGraphqlCtx, order: OrderRow, fo: 
           lineItem: lineItemNode(ctx, order, state, orderMoney(order), shopPrices.get(line.id)),
           variant: async () => {
             if (!line.variantId) return null;
-            const [v] = await ctx.db.select().from(variants).where(and(eq(variants.orgId, ctx.orgId), eq(variants.id, line.variantId)));
+            const v = await loadVariantById(ctx, line.variantId);
             if (!v) return null;
             const p = await loadProductById(ctx, v.productId);
             return p ? variantNode(ctx, v, p) : null;
@@ -1581,21 +1898,44 @@ export function fulfillmentOrderNode(ctx: AdminGraphqlCtx, order: OrderRow, fo: 
 
 // ---- Customers ------------------------------------------------------------------------------
 
+type CustomerOrderStats = { ordersCount: number; spentMinor: bigint; latestCurrency: string | null };
+
+function loadCustomerAddresses(ctx: AdminGraphqlCtx, customerId: string): Promise<AddressRow[]> {
+  return batched<AddressRow[]>(ctx, "customer-addresses", customerId, async (customerIds) => {
+    const rows = await ctx.db.select().from(customerAddresses)
+      .where(and(eq(customerAddresses.orgId, ctx.orgId), inArray(customerAddresses.customerId, customerIds)))
+      .orderBy(desc(customerAddresses.isDefault), asc(customerAddresses.legacyId));
+    return Map.groupBy(rows, (r) => r.customerId);
+  }).then((rows) => rows ?? []);
+}
+
+function loadCustomerOrderStats(ctx: AdminGraphqlCtx, customerId: string): Promise<CustomerOrderStats> {
+  const since = ordersCutoff(ctx.credential);
+  return batched<CustomerOrderStats>(ctx, "customer-order-stats", customerId, async (customerIds) => {
+    const paidFilter = sql`filter (where ${orders.financialStatus} in ('paid', 'partially_refunded', 'refunded') and ${orders.capturedMinor} > ${orders.refundedMinor})`;
+    const rows = await ctx.db.select({
+      customerId: orders.customerId,
+      ordersCount: sql<number>`count(*)::int`,
+      paidCapturedMinor: sql<string>`coalesce(sum(${orders.capturedMinor}) ${paidFilter}, 0)::text`,
+      paidRefundedMinor: sql<string>`coalesce(sum(${orders.refundedMinor}) ${paidFilter}, 0)::text`,
+      latestCurrency: sql<string | null>`(array_agg(trim(${orders.currency}) order by ${orders.createdAt} desc, ${orders.number} desc))[1]`,
+    }).from(orders)
+      .where(and(eq(orders.orgId, ctx.orgId), inArray(orders.customerId, customerIds), since ? gte(orders.createdAt, since) : undefined))
+      .groupBy(orders.customerId);
+    return new Map(rows.flatMap((r) => r.customerId
+      ? [[r.customerId, {
+          ordersCount: r.ordersCount,
+          spentMinor: positiveMinor(subtractMinor(BigInt(r.paidCapturedMinor), BigInt(r.paidRefundedMinor))),
+          latestCurrency: r.latestCurrency,
+        }]]
+      : []));
+  }).then((stats) => stats ?? { ordersCount: 0, spentMinor: 0n, latestCurrency: null });
+}
+
 export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
   const hasPersonalData = c.redactedAt === null;
-  const loadAddresses = () => once(ctx, `customer-addresses:${c.id}`, () =>
-    hasPersonalData
-      ? ctx.db.select().from(customerAddresses)
-        .where(and(eq(customerAddresses.orgId, ctx.orgId), eq(customerAddresses.customerId, c.id)))
-        .orderBy(desc(customerAddresses.isDefault), asc(customerAddresses.legacyId))
-      : Promise.resolve([] as AddressRow[]),
-  );
-  const since = ordersCutoff(ctx.credential);
-  const loadOrders = () => once(ctx, `customer-orders:${c.id}`, () =>
-    ctx.db.select().from(orders)
-      .where(and(eq(orders.orgId, ctx.orgId), eq(orders.customerId, c.id), since ? gte(orders.createdAt, since) : undefined))
-      .orderBy(desc(orders.createdAt), desc(orders.number)),
-  );
+  const loadAddresses = () => (hasPersonalData ? loadCustomerAddresses(ctx, c.id) : Promise.resolve([] as AddressRow[]));
+  const loadStats = () => loadCustomerOrderStats(ctx, c.id);
   const marketingState = c.redactedAt ? "REDACTED" : c.acceptsMarketing ? "SUBSCRIBED" : "NOT_SUBSCRIBED";
 
   return {
@@ -1637,18 +1977,11 @@ export function customerNode(ctx: AdminGraphqlCtx, c: CustomerRow) {
       return paginate("MailingAddress", addrs, (a) => String(a.legacyId), args, addressRowNode);
     },
     orders: (args: SearchPageArgs) => orderPage(ctx, args, (order) => orderNode(ctx, order), c.id),
-    numberOfOrders: async () => String((await loadOrders()).length),
+    numberOfOrders: async () => String((await loadStats()).ordersCount),
     amountSpent: async () => {
-      const list = await loadOrders();
-      const currency = list[0]?.currency.trim() ?? await shopCurrency(ctx);
-      let spent = 0n;
-      for (const o of list) {
-        if (o.financialStatus === "paid" || o.financialStatus === "partially_refunded" || o.financialStatus === "refunded") {
-          const net = o.capturedMinor - o.refundedMinor;
-          if (net > 0n) spent += net;
-        }
-      }
-      return money(spent, currency);
+      const stats = await loadStats();
+      const currency = stats.latestCurrency ?? await shopCurrency(ctx);
+      return money(stats.spentMinor, currency);
     },
   };
 }
@@ -1927,13 +2260,10 @@ export const queryResolvers: Record<string, (parent: unknown, args: any, ctx: Ad
     const page = await variantPage(ctx, args);
     if (!page.nodes.length) return page;
     const ids = [...new Set(page.nodes.map((v) => v.productId))];
-    const [parents, totals] = await Promise.all([
-      ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), inArray(products.id, ids))),
-      loadVariantInventoryTotals(ctx, page.nodes.map((v) => v.id)),
-    ]);
+    const parents = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), inArray(products.id, ids)));
     const byId = new Map(parents.map((p) => [p.id, p]));
     const edges = page.edges.map(({ cursor, node: v }) => ({
-      cursor, node: variantNode(ctx, v, byId.get(v.productId)!, totals.get(v.id) ?? 0),
+      cursor, node: variantNode(ctx, v, byId.get(v.productId)!),
     }));
     return { edges, nodes: edges.map((edge) => edge.node), pageInfo: page.pageInfo };
   },

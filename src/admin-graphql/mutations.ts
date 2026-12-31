@@ -31,7 +31,7 @@ import { activationInput, inventoryItemInput, ADJUST_REASONS, QUANTITY_NAMES } f
 import { manualAmount } from "../orders/manual-payment.ts";
 import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
 import type { RefundLineItemInput } from "../orders/refund.ts";
-import { lineStates } from "../orders/state.ts";
+import { defaultLocationId, lineStates } from "../orders/state.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
 import {
@@ -567,6 +567,38 @@ function mergeTags(current: readonly string[], incoming: readonly string[], mode
   return out;
 }
 
+async function syncProductCollections(
+  ctx: AdminGraphqlCtx,
+  productId: string,
+  rawIds: unknown,
+  add: boolean,
+  errors: GenericUserError[],
+): Promise<void> {
+  const gids = Array.isArray(rawIds) ? rawIds as string[] : [];
+  const fieldName = add ? "collectionsToJoin" : "collectionsToLeave";
+  const prefix = add ? "join" : "leave";
+  const seen = new Set<string>();
+  for (const [i, colGid] of gids.entries()) {
+    const col = await findCollectionByGid(ctx, colGid);
+    if (!col) {
+      errors.push({ field: ["product", fieldName, String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" });
+      continue;
+    }
+    if (seen.has(col.id)) continue;
+    seen.add(col.id);
+    const keySuffix = `${prefix}:${i}`;
+    const prior = await findPriorGovRequest(ctx, "cm.collection.update", keySuffix);
+    const replay = prior && prior.id === col.id && prior.productId === productId && prior.add === add;
+    const params: Params = replay ? prior : { id: col.id, productId, expectedVersion: col.version, add };
+    const cRes = await runGoverned(ctx, "cm.collection.update", params, {
+      field: ["product", fieldName, String(i)],
+      keySuffix,
+    });
+    if (!cRes.ok) errors.push(...cRes.userErrors);
+    else ctx.memo.clear();
+  }
+}
+
 // ---- Mutation resolvers ---------------------------------------------------------------------
 
 type StockLocation = { locationId: string; ledgerDocumentUri?: string | null; changeFromQuantity?: number | null };
@@ -798,11 +830,10 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (metafieldErrors.length) return { product: null, shop, userErrors: metafieldErrors };
 
     body.title = title;
-    if (normalizedOptions.length > 0) {
-      // Seed the standalone default variant so cm.product_options.edit replaces its synthetic Title option
-      // with the requested productOptions and binds the initial variant to each option's first value.
-      body.variants = [{ priceMinor: 0 }];
-    }
+    // Always seed the standalone default variant (Shopify always creates a default variant on productCreate;
+    // when productOptions is provided, cm.product_options.edit replaces its synthetic Title option and binds
+    // the initial variant to each option's first value).
+    body.variants = [{ priceMinor: 0 }];
     const prior = await findPriorGovRequest(ctx, "cm.product.create");
     const priorBody = prior?.body as Record<string, unknown> | undefined;
     if (!body.handle) {
@@ -849,18 +880,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (!mRes.ok) errors.push(...mRes.userErrors);
     }
 
-    const toJoin = Array.isArray(input.collectionsToJoin) ? input.collectionsToJoin as string[] : [];
-    for (const [i, colGid] of toJoin.entries()) {
-      const col = await findCollectionByGid(ctx, colGid);
-      if (!col) {
-        errors.push({ field: ["product", "collectionsToJoin", String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" });
-        continue;
-      }
-      const cRes = await runGoverned(ctx, "cm.collection.update", {
-        id: col.id, productId: created.id, expectedVersion: col.version, add: true,
-      }, { field: ["product", "collectionsToJoin", String(i)], keySuffix: `join:${i}` });
-      if (!cRes.ok) errors.push(...cRes.userErrors);
-    }
+    await syncProductCollections(ctx, created.id, input.collectionsToJoin, true, errors);
 
     if (preparedMetafields.length > 0) {
       const { body: mfBody } = governedMetafieldParams(ctx.orgId, {
@@ -957,20 +977,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (!mRes.ok) errors.push(...mRes.userErrors);
     }
 
-    const joinIds = Array.isArray(input.collectionsToJoin) ? input.collectionsToJoin as string[] : [];
-    for (const [i, colGid] of joinIds.entries()) {
-      const col = await findCollectionByGid(ctx, colGid);
-      if (!col) { errors.push({ field: ["product", "collectionsToJoin", String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" }); continue; }
-      const cRes = await runGoverned(ctx, "cm.collection.update", { id: col.id, productId: current.id, expectedVersion: col.version, add: true }, { field: ["product", "collectionsToJoin", String(i)], keySuffix: `join:${i}` });
-      if (!cRes.ok) errors.push(...cRes.userErrors);
-    }
-    const leaveIds = Array.isArray(input.collectionsToLeave) ? input.collectionsToLeave as string[] : [];
-    for (const [i, colGid] of leaveIds.entries()) {
-      const col = await findCollectionByGid(ctx, colGid);
-      if (!col) { errors.push({ field: ["product", "collectionsToLeave", String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" }); continue; }
-      const cRes = await runGoverned(ctx, "cm.collection.update", { id: col.id, productId: current.id, expectedVersion: col.version, add: false }, { field: ["product", "collectionsToLeave", String(i)], keySuffix: `leave:${i}` });
-      if (!cRes.ok) errors.push(...cRes.userErrors);
-    }
+    await syncProductCollections(ctx, current.id, input.collectionsToJoin, true, errors);
+    await syncProductCollections(ctx, current.id, input.collectionsToLeave, false, errors);
 
     if (preparedMetafields.length > 0) {
       const { body: mfBody } = governedMetafieldParams(ctx.orgId, {
@@ -1402,7 +1410,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (!order) {
       return { order: null, userErrors: [{ field: ["input", "id"], message: "Order not found", code: "NOT_FOUND" }] };
     }
-    const unsupported = Object.keys(input).filter((key) => !["id", "note", "tags", "shippingAddress"].includes(key));
+    const unsupported = Object.keys(input).filter((key) => !["id", "note", "tags", "shippingAddress"].includes(key) && input[key] != null);
     if (unsupported.length) {
       return { order: null, userErrors: unsupported.map((key) => ({
         field: ["input", key], message: `orderUpdate does not support ${key}.`, code: "INVALID",
@@ -1680,11 +1688,12 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       const foCond = parsedFo.kind === "legacy" ? eq(fulfillmentOrders.legacyId, parsedFo.legacyId) : eq(fulfillmentOrders.id, parsedFo.id);
       const [fo] = await ctx.db.select().from(fulfillmentOrders).where(and(eq(fulfillmentOrders.orgId, ctx.orgId), foCond));
       let orderId: string | null = fo?.orderId ?? null;
-      if (fo) targetLocationId ??= fo.locationId;
+      let groupLocationId: string | undefined = fo?.locationId;
       if (!orderId && parsedFo.kind === "legacy") {
         // Untouched orders expose a synthetic open FulfillmentOrder keyed by the order's legacyId.
         const [ord] = await ctx.db.select({ id: orders.id }).from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.legacyId, parsedFo.legacyId)));
         orderId = ord?.id ?? null;
+        if (orderId) groupLocationId = await defaultLocationId(ctx.db, ctx.orgId).catch(() => undefined);
       }
       if (orderId) {
         // An app without read_all_orders does not reach orders older than 60 days, here either.
@@ -1701,6 +1710,10 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         return { fulfillment: null, userErrors: [{ field: ["fulfillment", "lineItemsByFulfillmentOrder", String(gi)], message: "All fulfillment orders in one fulfillmentCreate call must belong to the same order", code: "INVALID" }] };
       }
       targetOrderId = orderId;
+      if (targetLocationId !== undefined && groupLocationId !== undefined && targetLocationId !== groupLocationId) {
+        return { fulfillment: null, userErrors: [{ field: ["fulfillment", "lineItemsByFulfillmentOrder", String(gi)], message: "All fulfillment orders in one fulfillmentCreate call must belong to the same location", code: "INVALID" }] };
+      }
+      targetLocationId ??= groupLocationId;
 
       if (Array.isArray(g.fulfillmentOrderLineItems) && g.fulfillmentOrderLineItems.length === 0) {
         return {

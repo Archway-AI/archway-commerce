@@ -23,8 +23,10 @@ type View = ReturnType<typeof presentMarket> & {
   createdAt: string;
   rate?: ReturnType<typeof presentMarketRate>;
 };
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
-const currencyNames = new Intl.DisplayNames(["en"], { type: "currency" });
+let regionDisplayNames: Intl.DisplayNames | undefined;
+const regionNames = () => (regionDisplayNames ??= new Intl.DisplayNames(["en"], { type: "region" }));
+let currencyDisplayNames: Intl.DisplayNames | undefined;
+const currencyNames = () => (currencyDisplayNames ??= new Intl.DisplayNames(["en"], { type: "currency" }));
 
 function regionNode(ctx: AdminGraphqlCtx, code: string, currency: ReturnType<typeof baseCurrency>) {
   const id = adminGid("MarketRegionCountry", derivedLegacyId(`${ctx.orgId}:${code}`));
@@ -33,7 +35,7 @@ function regionNode(ctx: AdminGraphqlCtx, code: string, currency: ReturnType<typ
       new Map((await countryRows(ctx)).map(row => [row.country.trim(), row.createdAt?.toISOString()])));
     return dates.get(code) ?? currency.createdAt;
   };
-  return { __typename: "MarketRegionCountry", id, code, name: regionNames.of(code), currency, createdAt };
+  return { __typename: "MarketRegionCountry", id, code, name: regionNames().of(code), currency, createdAt };
 }
 
 async function shop(ctx: AdminGraphqlCtx) {
@@ -56,7 +58,7 @@ function baseCurrency(ctx: AdminGraphqlCtx, market: View) {
     createdAt: market.createdAt,
     enabled: market.status === "ACTIVE",
     currencyCode: currency,
-    currencyName: () => currencyNames.of(currency),
+    currencyName: () => currencyNames().of(currency),
     manualRate: async () => (await rate())?.manualRate ?? null,
     rateUpdatedAt: async () => (await rate())?.rateUpdatedAt ?? null,
   };
@@ -160,7 +162,7 @@ async function regionIndex(ctx: AdminGraphqlCtx) {
     if (!available.has(fallback)) {
       const node = regionNode(ctx, home, {
         createdAt: store.createdAt.toISOString(), enabled: true, currencyCode: store.currency.trim(),
-        currencyName: () => currencyNames.of(store.currency.trim()), manualRate: async () => null, rateUpdatedAt: async () => null,
+        currencyName: () => currencyNames().of(store.currency.trim()), manualRate: async () => null, rateUpdatedAt: async () => null,
       });
       nodes.set(node.id, node);
       available.set(home, node);

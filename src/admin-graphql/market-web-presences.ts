@@ -26,7 +26,8 @@ type WebPresence = {
   markets: (args: PageArgs) => Connection<ReturnType<typeof readMarketNode>>;
 };
 
-const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
+let languageDisplayNames: Intl.DisplayNames | undefined;
+const languageNames = () => (languageDisplayNames ??= new Intl.DisplayNames(["en"], { type: "language" }));
 
 // A public API host isn't necessarily a storefront. Only publish actual storefront links.
 function storefrontRoot(ctx: AdminGraphqlCtx) {
@@ -59,7 +60,7 @@ function presenceIndex(ctx: AdminGraphqlCtx) {
     function localeFor(code: string, enabled: boolean) {
       let locale = locales.get(code);
       if (!locale) {
-        locale = { locale: code, name: languageNames.of(code) ?? code, primary: code === primary, published: false, marketWebPresences: [] };
+        locale = { locale: code, name: languageNames().of(code) ?? code, primary: code === primary, published: false, marketWebPresences: [] };
         locales.set(code, locale);
       }
       locale.published ||= enabled;

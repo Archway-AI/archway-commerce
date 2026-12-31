@@ -15,7 +15,8 @@ import { countResult, type CountArgs } from "./connections.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
 import { once } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { runGoverned } from "./mutations.ts";
+import { adminGid, parseTypedGid } from "./gids.ts";
+import { findPriorGovRequest, runGoverned } from "./mutations.ts";
 import { paginate } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
 import { shopNode } from "./queries.ts";
@@ -190,15 +191,34 @@ export const appMutationResolvers: Record<string, Resolver> = {
 
   webhookSubscriptionDelete: async (_p, { id }: { id: string }, ctx) => {
     const app = ctx.credential.app;
+    const action = app ? "cm.app.webhook_unsubscribe" : "cm.webhook.unsubscribe";
+    const prior = await findPriorGovRequest(ctx, action);
+    if (prior && (!app || prior.installationId === app.installationId)) {
+      const parsed = parseTypedGid(id, "WebhookSubscription");
+      const trimmed = id.trim();
+      const matchesPrior = prior.webhookId === id
+        || prior.deletedId === id
+        || (parsed?.kind === "uuid" && prior.id === parsed.id)
+        || (parsed?.kind === "legacy" && prior.deletedId === adminGid("WebhookSubscription", parsed.legacyId))
+        || (typeof prior.id === "string" && prior.id.toLowerCase() === trimmed.toLowerCase())
+        || (/^\d+$/.test(trimmed) && prior.deletedId === adminGid("WebhookSubscription", trimmed));
+      if (matchesPrior) {
+        const ran = await runGoverned(ctx, action, prior, { field: ["id"] });
+        if (!ran.ok) return { deletedWebhookSubscriptionId: null, userErrors: ran.userErrors };
+        return { deletedWebhookSubscriptionId: (ran.result.body as { deletedWebhookSubscriptionId: string }).deletedWebhookSubscriptionId, userErrors: [] };
+      }
+    }
     const row = await findVisibleSubscription(ctx.db, ctx.orgId, id, app?.installationId);
     if (!row) {
       return { deletedWebhookSubscriptionId: null, userErrors: [{ field: ["id"], message: "Webhook subscription does not exist", code: "NOT_FOUND" }] };
     }
-    const ran = app
-      ? await runGoverned(ctx, "cm.app.webhook_unsubscribe", { installationId: app.installationId, id: row.id }, { field: ["id"] })
-      : await runGoverned(ctx, "cm.webhook.unsubscribe", { id: row.id }, { field: ["id"] });
+    const deletedId = adminGid("WebhookSubscription", row.legacyId);
+    const params = app
+      ? { installationId: app.installationId, id: row.id, webhookId: id, deletedId }
+      : { id: row.id, webhookId: id, deletedId };
+    const ran = await runGoverned(ctx, action, params, { field: ["id"] });
     if (!ran.ok) return { deletedWebhookSubscriptionId: null, userErrors: ran.userErrors };
-    return { deletedWebhookSubscriptionId: row ? (ran.result.body as { deletedWebhookSubscriptionId: string }).deletedWebhookSubscriptionId : null, userErrors: [] };
+    return { deletedWebhookSubscriptionId: (ran.result.body as { deletedWebhookSubscriptionId: string }).deletedWebhookSubscriptionId, userErrors: [] };
   },
 
   appUninstall: async (_p, _a, ctx) => {

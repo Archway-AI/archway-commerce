@@ -117,10 +117,10 @@ const oneOf = <const T extends string>(...choices: T[]): Read<T> => (value, fiel
 
 const joinPath = (prefix: string | undefined, key: string) => (prefix ? `${prefix}.${key}` : key);
 
-/** Rejects any key in `input` not listed in `allowed` (ignoring `undefined` entries). */
+/** Rejects any key in `input` not listed in `allowed` (ignoring `undefined` and `null` entries). */
 export function assertKnownKeys(input: Input, allowed: Iterable<string>, prefix?: string): void {
   const known = new Set(allowed);
-  const unknown = Object.keys(input).filter((key) => input[key] !== undefined && !known.has(key));
+  const unknown = Object.keys(input).filter((key) => input[key] != null && !known.has(key));
   if (!unknown.length) return;
   const entries: UserErrorEntry[] = unknown.map((key) => {
     const path = joinPath(prefix, key);

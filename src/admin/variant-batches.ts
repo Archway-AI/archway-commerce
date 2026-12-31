@@ -2,7 +2,7 @@
 // the standalone variant and moving a subset depend on variants the caller did not name.
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { Queryable, Tx } from "../db/client.ts";
-import { media, products, shops, variants } from "../db/schema.ts";
+import { media, productOptions, products, shops, variants } from "../db/schema.ts";
 import type { Params } from "../governance/port.ts";
 import { lockProduct, requireVersion } from "./catalog.ts";
 import { object, readers, userError, uuid, variantInput, WriteError } from "./input.ts";
@@ -66,6 +66,14 @@ export async function bulkCreateVariants(tx: Tx, orgId: string, params: Params) 
   if (replaceId) {
     if (rows.length !== 1 || rows[0].id !== replaceId) throw new WriteError(409, "Standalone variant has changed");
     await removeUnreferenced(tx, orgId, productId, [replaceId]);
+    if (rows[0].title === "Default Title") {
+      const existing = await tx.select({ id: productOptions.id, name: productOptions.name }).from(productOptions)
+        .where(and(eq(productOptions.orgId, orgId), eq(productOptions.productId, productId)));
+      const incoming = items[0]?.options ?? [];
+      if (existing.length === 1 && existing[0].name === "Title" && (incoming.length !== 1 || incoming[0].name !== "Title")) {
+        await tx.delete(productOptions).where(and(eq(productOptions.orgId, orgId), eq(productOptions.id, existing[0].id)));
+      }
+    }
   }
   const variantIds: string[] = [];
   for (const [i, item] of items.entries()) {
