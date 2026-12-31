@@ -36,10 +36,10 @@ export function AppsTable({ rows, active, empty }: {
     <section aria-label="Apps" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <AppsViewTabs active={active} />
-        <label className="flex w-full items-center gap-2 rounded-md border border-line bg-surface px-3 py-1.5 focus-within:ring-2 sm:w-60">
+        <label className="flex w-full items-center gap-2 rounded-md border border-line bg-surface px-3 py-1.5 focus-within:ring-2 sm:w-60 md:h-8 md:py-0">
           <Search className="size-4 text-muted" aria-hidden />
           <input type="search" aria-label="Search apps" placeholder="Search apps" value={query}
-            onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 border-0! bg-transparent! p-0! text-[13px] shadow-none! outline-none" />
+            onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 border-0! bg-transparent! p-0! text-[13px] shadow-none! outline-none md:h-full" />
         </label>
       </div>
       <div className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
