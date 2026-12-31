@@ -59,6 +59,7 @@ const CART_CUSTOMER_QUERY = `
               id
               name
               orderNumber
+              statusUrl
               currencyCode
               financialStatus
               fulfillmentStatus
@@ -284,6 +285,7 @@ describe("Cart.buyerIdentity.customer real profile fields (tags, numberOfOrders,
 
     const o2 = c.orders.nodes[0];
     assert.equal(o2.id, gid("Order", 5002n));
+    assert.ok(o2.statusUrl.endsWith("/account/orders/1002"), `expected statusUrl to use order number, got ${o2.statusUrl}`);
     assert.equal(o2.financialStatus, "PARTIALLY_REFUNDED");
     assert.equal(o2.fulfillmentStatus, "UNFULFILLED");
     assert.deepEqual(o2.totalPrice, { amount: "11.0", currencyCode: "CAD" });
@@ -292,6 +294,7 @@ describe("Cart.buyerIdentity.customer real profile fields (tags, numberOfOrders,
 
     const o1 = c.orders.nodes[1];
     assert.equal(o1.id, gid("Order", 5001n));
+    assert.ok(o1.statusUrl.endsWith("/account/orders/1001"), `expected statusUrl to use order number, got ${o1.statusUrl}`);
     assert.equal(o1.financialStatus, "PAID");
     assert.equal(o1.fulfillmentStatus, "FULFILLED");
     assert.deepEqual(o1.subtotalPrice, { amount: "18.0", currencyCode: "CAD" });

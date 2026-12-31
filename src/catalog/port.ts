@@ -1130,7 +1130,8 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
       if (m[0] === "AND") continue;
       if (m[0] === "-" || m[0] === "NOT") { negateNext = !negateNext; continue; }
       if (++terms > MAX_SEARCH_WORDS) break;
-      const [, field, quoted, single, bare] = m;
+      const [, rawField, quoted, single, bare] = m;
+      const field = rawField?.toLowerCase();
       const value = (quoted ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
       const negated = negateNext;
       negateNext = false;

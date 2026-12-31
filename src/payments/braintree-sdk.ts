@@ -214,7 +214,9 @@ async function createSdkGateway(c: BraintreeCredentials, timeoutMs: number, sign
   return gateway;
 }
 
-export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: AbortSignal): braintree.BraintreeGateway {
+export type LazyBraintreeSdk = Pick<braintree.BraintreeGateway, "webhookNotification" | "settlementBatchSummary">;
+
+export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: AbortSignal): LazyBraintreeSdk {
   if (!["sandbox", "production"].includes(c.environment)) rejectProvider("configuration");
   signal?.throwIfAborted();
   let gatewayPromise: Promise<braintree.BraintreeGateway> | undefined;
@@ -227,7 +229,7 @@ export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: 
       generate: async (request: { settlementDate: string; groupByCustomField?: string }) =>
         (await getGateway()).settlementBatchSummary.generate(request),
     },
-  } as unknown as braintree.BraintreeGateway;
+  } as LazyBraintreeSdk;
 }
 
 function project(row: braintree.Transaction): Transaction {

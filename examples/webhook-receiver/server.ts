@@ -5,11 +5,9 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage } from "node:http";
 
-const SECRET = process.env.ARCHWAY_WEBHOOK_SECRET;
 const PORT = Number(process.env.PORT ?? 8787);
 const MAX_BODY = 1_000_000;
 const REMEMBERED = 10_000;
-if (!SECRET) throw new Error("Set ARCHWAY_WEBHOOK_SECRET: GET /admin/v1/orgs/<orgId>/webhooks/signing-secret with an owner key, or the app's client secret");
 
 class TooLarge extends Error {}
 
@@ -42,24 +40,40 @@ function firstTime(id: string): boolean {
   return true;
 }
 
-const server = createServer(async (req, res) => {
-  if (req.method !== "POST") return void res.writeHead(405, { allow: "POST" }).end();
-  let body: Buffer;
-  try { body = await rawBody(req); } catch (e) {
-    if (e instanceof TooLarge) return void res.writeHead(413).end();
-    throw e;
-  }
-  if (!verified(body, req.headers["x-shopify-hmac-sha256"] as string | undefined, SECRET)) return void res.writeHead(401).end();
-  const id = req.headers["x-shopify-webhook-id"] as string | undefined;
-  const topic = req.headers["x-shopify-topic"];
-  if (!id) return void res.writeHead(400).end();
-  if (!firstTime(id)) {
-    console.log(`repeat  ${topic}  ${id}`);
-    return void res.writeHead(200).end();
-  }
-  const payload = JSON.parse(body.toString("utf8")) as { id?: unknown };
-  console.log(`handled ${topic}  ${id}  ${req.headers["x-shopify-shop-domain"] ?? ""}  payload id ${String(payload.id ?? "-")}`);
-  res.writeHead(200).end();
-});
+export function createWebhookServer(secret: string) {
+  return createServer(async (req, res) => {
+    try {
+      if (req.method !== "POST") return void res.writeHead(405, { allow: "POST" }).end();
+      let body: Buffer;
+      try { body = await rawBody(req); } catch (e) {
+        if (e instanceof TooLarge) return void res.writeHead(413).end();
+        return void res.writeHead(400).end();
+      }
+      if (!verified(body, req.headers["x-shopify-hmac-sha256"] as string | undefined, secret)) return void res.writeHead(401).end();
+      const id = req.headers["x-shopify-webhook-id"] as string | undefined;
+      const topic = req.headers["x-shopify-topic"];
+      if (!id) return void res.writeHead(400).end();
+      let payload: { id?: unknown };
+      try {
+        payload = JSON.parse(body.toString("utf8")) as { id?: unknown };
+      } catch {
+        return void res.writeHead(400).end();
+      }
+      if (!firstTime(id)) {
+        console.log(`repeat  ${topic}  ${id}`);
+        return void res.writeHead(200).end();
+      }
+      console.log(`handled ${topic}  ${id}  ${req.headers["x-shopify-shop-domain"] ?? ""}  payload id ${String(payload.id ?? "-")}`);
+      res.writeHead(200).end();
+    } catch {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    }
+  });
+}
 
-server.listen(PORT, "127.0.0.1", () => console.log(`Listening on http://127.0.0.1:${PORT}/ for signed webhooks`));
+if (import.meta.main) {
+  const secret = process.env.ARCHWAY_WEBHOOK_SECRET;
+  if (!secret) throw new Error("Set ARCHWAY_WEBHOOK_SECRET: GET /admin/v1/orgs/<orgId>/webhooks/signing-secret with an owner key, or the app's client secret");
+  createWebhookServer(secret).listen(PORT, "127.0.0.1", () => console.log(`Listening on http://127.0.0.1:${PORT}/ for signed webhooks`));
+}

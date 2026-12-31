@@ -234,7 +234,6 @@ async function handlePaymentState(db: Db, deps: CheckoutDeps, checkout: HandleCh
   const provider = checkout.paymentProvider;
   if (provider !== "braintree" && provider !== "paypal") return "processing";
   const now = new Date();
-  // An unsubmitted checkout (version 1 with no provider payment recorded) is still open or expired unpaid, never "processing".
   if (checkout.version <= 1 && !checkout.providerPaymentId) {
     return checkout.expiresAt <= now ? "not_completed" : "open";
   }

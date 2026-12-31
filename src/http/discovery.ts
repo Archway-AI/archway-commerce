@@ -45,59 +45,8 @@ export function discoveryPayload(env: NodeJS.ProcessEnv = process.env): Discover
   };
 }
 
-/**
- * RFC 9110 Accept negotiation for GET /: returns true only when the client explicitly
- * accepts `text/html` with quality > 0 and at least as high as its JSON preference.
- */
-export function prefersHtml(accept: string | undefined): boolean {
-  if (!accept) return false;
-  let htmlQ = -1;
-  let htmlIdx = Number.POSITIVE_INFINITY;
-  let jsonExactQ = -1;
-  let jsonExactIdx = Number.POSITIVE_INFINITY;
-  let jsonTypeQ = -1;
-  let jsonTypeIdx = Number.POSITIVE_INFINITY;
-  let anyQ = -1;
-  let anyIdx = Number.POSITIVE_INFINITY;
-
-  const parts = accept.split(",");
-  for (let i = 0; i < parts.length; i++) {
-    const raw = parts[i]!.trim();
-    if (!raw) continue;
-    const segments = raw.split(";");
-    const type = segments[0]!.trim().toLowerCase();
-    if (!type) continue;
-    let q = 1;
-    let invalid = false;
-    for (let j = 1; j < segments.length; j++) {
-      const [k, v] = segments[j]!.split("=").map((s) => s.trim());
-      if (k?.toLowerCase() === "q") {
-        const parsed = Number(v);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-          invalid = true;
-          break;
-        }
-        q = parsed;
-      }
-    }
-    if (invalid) continue;
-    if (type === "text/html") {
-      if (q > htmlQ) { htmlQ = q; htmlIdx = i; }
-    } else if (type === "application/json") {
-      if (q > jsonExactQ) { jsonExactQ = q; jsonExactIdx = i; }
-    } else if (type === "application/*") {
-      if (q > jsonTypeQ) { jsonTypeQ = q; jsonTypeIdx = i; }
-    } else if (type === "*/*") {
-      if (q > anyQ) { anyQ = q; anyIdx = i; }
-    }
-  }
-
-  if (htmlQ <= 0) return false;
-  const jsonQ = jsonExactQ >= 0 ? jsonExactQ : jsonTypeQ >= 0 ? jsonTypeQ : anyQ >= 0 ? anyQ : 0;
-  const jsonIdx = jsonExactQ >= 0 ? jsonExactIdx : jsonTypeQ >= 0 ? jsonTypeIdx : anyIdx;
-  if (htmlQ !== jsonQ) return htmlQ > jsonQ;
-  return htmlIdx < jsonIdx;
-}
+import { prefersHtml } from "./content-negotiation.ts";
+export { prefersHtml };
 
 function landingHtml(payload: DiscoveryPayload, nonce: string): string {
   const rows: [string, string, boolean][] = [

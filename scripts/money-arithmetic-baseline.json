@@ -55,7 +55,6 @@
    "negate: -minor": 1
   },
   "src/admin-graphql/mutations.ts": {
-   "to-number: Number(minor)": 2,
    "to-number: Number(row.priceMinor)": 1
   },
   "src/admin-graphql/queries.ts": {

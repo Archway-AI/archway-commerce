@@ -75,12 +75,9 @@ function checkInlineAllow(
   return false;
 }
 
-// Zero-false-negative prefilter before invoking @babel/parser on a test file:
-// A file can only import/export/require a *.test* module if an import/from/require (or unicode-escaped
-// require identifier) is followed by a string or template literal containing `.test` or a backslash escape
-// (e.g. `\u002e`, `\x2e`, `\.`, line continuations).
+// Prefilter before @babel/parser: catches import/export/require (including TS generics and unicode-escaped require) referencing .test or escapes.
 const MAY_HAVE_TEST_IMPORT =
-  /(?:(?:^|[^\w$])(?:from|import|require)\b|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})[\w$]*)(?:[\s(]|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:"[^"\\\r\n]*(?:\.test|\\)|'[^'\\\r\n]*(?:\.test|\\)|`[^`\\]*(?:\.test|\\))/;
+  /(?:(?:^|[^\w$])(?:from|import|require)\b|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})[\w$]*)(?:[\s(]|<[^>\r\n]*>|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:"[^"\\\r\n]*(?:\.test|\\)|'[^'\\\r\n]*(?:\.test|\\)|`[^`\\]*(?:\.test|\\))/;
 
 function checkTestImports(file: string, source: string): GuardrailFinding[] {
   if (!MAY_HAVE_TEST_IMPORT.test(source)) return [];

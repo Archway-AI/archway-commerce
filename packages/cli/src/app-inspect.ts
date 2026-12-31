@@ -23,7 +23,8 @@ export async function inspectSource(o: InspectOptions): Promise<Inspection> {
   }
   const body = (await res.json().catch(() => null)) as (Inspection & { error?: string; message?: string }) | null;
   if (!res.ok) throw new Error(`the engine answered ${res.status}${body?.error ?? body?.message ? `: ${body.error ?? body.message}` : ""}`);
-  return body!;
+  if (!body || typeof body !== "object") throw new Error(`the engine answered ${res.status} with non-JSON body`);
+  return body;
 }
 
 export function formatInspection(i: Inspection): string {

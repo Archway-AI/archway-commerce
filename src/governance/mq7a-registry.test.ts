@@ -479,10 +479,13 @@ describe("Governance registry: actions, policy, manifest, executors, routes and 
       "POST /admin/v1/orgs/:x/config/apply",
       "GET /admin/v1/orgs/:x/storefront-token",
       "POST /admin/v1/orgs/:x/storefront-token/rotate",
-      "DELETE /admin/v1/orgs/:x/functions/:x"]) {
+      "DELETE /admin/v1/orgs/:x/functions/:x",
+      "GET /",
+      "GET /ready",
+      "GET /playground"]) {
       assert.ok(declared.has(route), route);
     }
-    assert.equal(declared.size, 836);
+    assert.equal(declared.size, 839);
     const missing = Object.entries(ACTION_ENTRIES).filter(([, e]) => {
       const path = actionPath(e.path).replace(/\{\w+\}/g, ":x");
       // A route parameter matches any one segment: the Admin GraphQL route is /admin/api/:version/graphql.json, its entries name 2026-10.

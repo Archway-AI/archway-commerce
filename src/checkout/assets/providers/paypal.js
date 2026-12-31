@@ -24,6 +24,8 @@ export function createAdapter(options) {
       taken = false;
       pay.hidden = true;
     };
+    const onSubmitAborted = () => { if (approved && !taken) reset(); };
+    pay.form?.addEventListener?.("checkout-submit-aborted", onSubmitAborted);
     const hasInvalid = () => Boolean(pay.form?.querySelector?.('[aria-invalid="true"]')) || pay.form?.checkValidity?.() === false;
     return {
       async ready() {
@@ -52,7 +54,8 @@ export function createAdapter(options) {
               clearTimeout(pendingTimer);
               pendingTimer = setTimeout(() => {
                 pendingTimer = undefined;
-                if (seq === approvalSeq && approved && !taken && (hasInvalid() || (pay.form?.getAttribute && pay.form.getAttribute("aria-busy") !== "true"))) {
+                if (seq === approvalSeq && approved && !taken && pay.form?.dataset?.submitting !== "1" &&
+                    (hasInvalid() || (pay.form?.getAttribute && pay.form.getAttribute("aria-busy") !== "true"))) {
                   reset();
                 }
               }, 0);
@@ -86,6 +89,7 @@ export function createAdapter(options) {
       reset,
       destroy() {
         closed = true;
+        pay.form?.removeEventListener?.("checkout-submit-aborted", onSubmitAborted);
         clearTimeout(pendingTimer);
         pendingTimer = undefined;
         approved = false;

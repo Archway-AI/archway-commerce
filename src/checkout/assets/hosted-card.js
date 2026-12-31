@@ -97,7 +97,7 @@ export function hostedCard(provider, install, { root, hooks = {}, loadError, req
         return "pending";
       } catch (error) {
         if (generation === epoch) fields?.reset?.();
-        if (error?.declined) throw error;
+        if (error?.message === stale || error?.declined) throw error;
         throw new Error("Payment could not be confirmed. Check your order status before trying again.");
       } finally { if (generation === epoch) confirming = false; }
     },

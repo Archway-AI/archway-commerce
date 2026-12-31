@@ -20,11 +20,11 @@ import { resolveDeploymentShop, routedShopOf } from "../shop/resolve.ts";
 import { expandSettings } from "../shop/settings.ts";
 import { createCatalogPort } from "./port.ts";
 import { escapeHtml } from "../http/html.ts";
+import { negotiateEncoding } from "../http/content-negotiation.ts";
 import type { SitemapItem, SitemapType } from "./port.ts";
 
 const gzipAsync = promisify(gzip);
 const brotliAsync = promisify(brotliCompress);
-/** Minimum uncompressed XML length before negotiating gzip/br compression. */
 const COMPRESS_MIN_BYTES = 1024;
 
 /** The protocol's ceiling for one sitemap file. */
@@ -72,27 +72,6 @@ function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
   return false;
 }
 
-function pickEncoding(acceptEncoding: string | undefined): "br" | "gzip" | null {
-  if (!acceptEncoding) return null;
-  let brQ = 0;
-  let gzipQ = 0;
-  for (const part of acceptEncoding.split(",")) {
-    const [rawName, ...params] = part.trim().split(";");
-    const name = rawName?.trim().toLowerCase();
-    if (name !== "br" && name !== "gzip") continue;
-    let q = 1;
-    for (const p of params) {
-      const m = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(p);
-      if (m) q = Number(m[1]);
-    }
-    if (!Number.isFinite(q) || q <= 0) continue;
-    if (name === "br" && q > brQ) brQ = q;
-    if (name === "gzip" && q > gzipQ) gzipQ = q;
-  }
-  if (brQ === 0 && gzipQ === 0) return null;
-  return brQ >= gzipQ ? "br" : "gzip";
-}
-
 export function sitemapRoutes(db: Db, opts: { limit?: number; orgId?: string } = {}): Hono {
   const limit = opts.limit ?? SITEMAP_URL_LIMIT;
   const app = new Hono();
@@ -104,7 +83,7 @@ export function sitemapRoutes(db: Db, opts: { limit?: number; orgId?: string } =
     c.header("Vary", "Accept-Encoding");
     if (etagMatches(c.req.header("if-none-match"), etag)) return c.body(null, 304);
     c.header("Content-Type", "application/xml; charset=utf-8");
-    const encoding = Buffer.byteLength(body) >= COMPRESS_MIN_BYTES ? pickEncoding(c.req.header("accept-encoding")) : null;
+    const encoding = Buffer.byteLength(body) >= COMPRESS_MIN_BYTES ? negotiateEncoding(c.req.header("accept-encoding")) : undefined;
     if (encoding === "br") {
       const compressed = await brotliAsync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
       c.header("Content-Encoding", "br");
@@ -131,7 +110,6 @@ export function sitemapRoutes(db: Db, opts: { limit?: number; orgId?: string } =
     const offset = (pageNumber - 1) * limit;
     const types = KINDS[kind].types;
     if (types.length === 1) return port.sitemapItems(types[0], { limit, offset });
-    // `blogs` lists every published BLOG first, followed by every published ARTICLE.
     const blogs = await port.sitemapItems("BLOG", { limit, offset });
     if (blogs.length >= limit) return blogs;
     if (blogs.length > 0 || offset === 0) {

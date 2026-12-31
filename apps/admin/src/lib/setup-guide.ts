@@ -103,7 +103,7 @@ const OPTIONAL_SPECS: readonly (OptionalSetupLink & { scope?: ResourceScope; set
   { id: "taxes", label: "Set up taxes", href: "/settings/taxes", action: "settings.taxes.open", scope: "write_settings", settingsPage: true },
   { id: "discount", label: "Create a discount", href: "/discounts/new", action: "cm.discount.create", scope: "write_discounts" },
   { id: "page", label: "Add a page", href: "/content/pages", action: "cm.page.create", scope: "write_content" },
-  { id: "people", label: "Invite people", href: "/users", action: "cm.keys.mint", ownerOnly: true },
+  { id: "people", label: "Invite people", href: "/users", action: "cm.key.mint", ownerOnly: true },
   { id: "storefront-token", label: "Get a Storefront API token", href: "/settings/archway/api-access", action: "cm.shop.rotate_storefront_token", ownerOnly: true },
   { id: "api-keys", label: "Create an API or MCP key", href: "/keys", action: "cm.key.mint", ownerOnly: true },
 ];

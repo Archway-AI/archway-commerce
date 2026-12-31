@@ -2,7 +2,7 @@
 // Every mutation delegates to an EXISTING governed action (no second write path).
 // Pending approvals return Shopify-shaped userErrors with code PENDING_APPROVAL plus extensions.governance and x-governance-request.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { userError, variantInput, WriteError } from "../admin/input.ts";
 import { optionEditSnapshot } from "../admin/option-edits.ts";
 import { productMediaRows } from "../admin/variant-batches.ts";
@@ -416,6 +416,37 @@ async function prepareProductMetafields(
   const entries: PreparedProductMetafield[] = [];
   const seen = new Set<string>();
 
+  const legacyIds: bigint[] = [];
+  const uuids: string[] = [];
+  const parsedIds = new Map<number, ReturnType<typeof parseTypedGid>>();
+  if (productId) {
+    for (const [i, item] of inputs.entries()) {
+      if (item.id == null) continue;
+      const parsed = parseTypedGid(item.id, "Metafield");
+      parsedIds.set(i, parsed);
+      if (parsed?.kind === "legacy") legacyIds.push(parsed.legacyId);
+      else if (parsed?.kind === "uuid") uuids.push(parsed.id);
+    }
+  }
+  const existingByLegacy = new Map<bigint, typeof metafields.$inferSelect>();
+  const existingByUuid = new Map<string, typeof metafields.$inferSelect>();
+  if (productId && (legacyIds.length || uuids.length)) {
+    const conds = [
+      legacyIds.length ? inArray(metafields.legacyId, legacyIds) : undefined,
+      uuids.length ? inArray(metafields.id, uuids) : undefined,
+    ].filter((c): c is NonNullable<typeof c> => Boolean(c));
+    const existingRows = await ctx.db.select().from(metafields).where(and(
+      eq(metafields.orgId, ctx.orgId),
+      eq(metafields.ownerType, "PRODUCT"),
+      eq(metafields.ownerId, productId),
+      conds.length === 1 ? conds[0] : or(...conds),
+    ));
+    for (const row of existingRows) {
+      existingByLegacy.set(row.legacyId, row);
+      existingByUuid.set(row.id, row);
+    }
+  }
+
   for (const [i, item] of inputs.entries()) {
     const base = ["product", "metafields", String(i)];
     let namespace = item.namespace ?? undefined;
@@ -427,18 +458,12 @@ async function prepareProductMetafields(
         errors.push({ field: [...base, "id"], message: "Metafield id cannot be specified when creating a product", code: "INVALID" });
         continue;
       }
-      const parsed = parseTypedGid(item.id, "Metafield");
+      const parsed = parsedIds.get(i);
       if (!parsed) {
         errors.push({ field: [...base, "id"], message: "Invalid metafield id", code: "INVALID" });
         continue;
       }
-      const cond = parsed.kind === "legacy" ? eq(metafields.legacyId, parsed.legacyId) : eq(metafields.id, parsed.id);
-      const [existing] = await ctx.db.select().from(metafields).where(and(
-        eq(metafields.orgId, ctx.orgId),
-        eq(metafields.ownerType, "PRODUCT"),
-        eq(metafields.ownerId, productId),
-        cond,
-      ));
+      const existing = parsed.kind === "legacy" ? existingByLegacy.get(parsed.legacyId) : existingByUuid.get(parsed.id);
       if (!existing) {
         errors.push({ field: [...base, "id"], message: "Metafield not found on this product", code: "NOT_FOUND" });
         continue;
@@ -456,11 +481,13 @@ async function prepareProductMetafields(
       if (type === undefined) type = existing.type;
     }
 
-    if (!namespace?.trim()) {
+    const trimmedNamespace = namespace?.trim();
+    if (!trimmedNamespace) {
       errors.push({ field: [...base, "namespace"], message: "An explicit namespace is required", code: "BLANK" });
       continue;
     }
-    if (!key?.trim()) {
+    const trimmedKey = key?.trim();
+    if (!trimmedKey) {
       errors.push({ field: [...base, "key"], message: "Metafield key is required", code: "BLANK" });
       continue;
     }
@@ -468,13 +495,13 @@ async function prepareProductMetafields(
       errors.push({ field: [...base, "value"], message: "Metafield value is required", code: "BLANK" });
       continue;
     }
-    const dedupe = `${namespace}|${key}`;
+    const dedupe = `${trimmedNamespace}|${trimmedKey}`;
     if (seen.has(dedupe)) {
       errors.push({ field: base, message: "The same metafield appears twice", code: "INVALID" });
       continue;
     }
     seen.add(dedupe);
-    entries.push({ ownerType: "PRODUCT", namespace, key, value: item.value, ...(type !== undefined ? { type } : {}) });
+    entries.push({ ownerType: "PRODUCT", namespace: trimmedNamespace, key: trimmedKey, value: item.value, ...(type !== undefined ? { type } : {}) });
   }
 
   if (errors.length) return { entries: [], errors };
@@ -1027,7 +1054,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       let bad = false;
 
       for (const key of UNSUPPORTED_VARIANT_BULK_FIELDS) {
-        if (item[key] !== undefined && item[key] !== null) {
+        const present = key === "published" ? item[key] !== undefined && item[key] !== null : isNonDefaultValue(item[key]);
+        if (present) {
           errors.push({
             field: [...baseField, key],
             message: `productVariantsBulkUpdate does not support ${key}`,
@@ -1042,7 +1070,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         const minor = parseMoneyToMinor(item.price, variantCurrency);
         if (minor === null || minor > BigInt(Number.MAX_SAFE_INTEGER)) { errors.push({ field: [...baseField, "price"], message: "Price must be a valid decimal money amount", code: "INVALID_VALUE" }); bad = true; }
         else if (minor < 0n) { errors.push({ field: [...baseField, "price"], message: "Price cannot be negative", code: "NEGATIVE_PRICE_VALUE" }); bad = true; }
-        else body.priceMinor = Number(minor);
+        else body.priceMinor = minorAsNumber(minor);
       }
       if (item.compareAtPrice !== undefined) {
         if (item.compareAtPrice === null) body.compareAtMinor = null;
@@ -1050,7 +1078,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
           const minor = parseMoneyToMinor(item.compareAtPrice, variantCurrency);
           if (minor === null || minor > BigInt(Number.MAX_SAFE_INTEGER)) { errors.push({ field: [...baseField, "compareAtPrice"], message: "Compare-at price must be a valid decimal money amount", code: "INVALID_VALUE" }); bad = true; }
           else if (minor < 0n) { errors.push({ field: [...baseField, "compareAtPrice"], message: "Compare-at price cannot be negative", code: "NEGATIVE_PRICE_VALUE" }); bad = true; }
-          else body.compareAtMinor = Number(minor);
+          else body.compareAtMinor = minorAsNumber(minor);
         }
       }
       if (item.taxable !== undefined && item.taxable !== null) body.taxable = item.taxable;

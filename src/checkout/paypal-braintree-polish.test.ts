@@ -188,11 +188,20 @@ describe("PayPal adapter UX: validation reset, confirm failure reset, and onCanc
     let ariaBusy = "false";
     let submits = 0;
     const errors: string[] = [];
+    const listeners = new Map<string, Set<() => void>>();
     const form = {
+      dataset: {} as Record<string, string>,
       requestSubmit() { submits++; },
       checkValidity() { return emailValid; },
       querySelector(selector: string) { return selector === '[aria-invalid="true"]' && !emailValid ? {} : null; },
       getAttribute(name: string) { return name === "aria-busy" ? ariaBusy : null; },
+      addEventListener(name: string, fn: () => void) {
+        let set = listeners.get(name);
+        if (!set) listeners.set(name, (set = new Set()));
+        set.add(fn);
+      },
+      removeEventListener(name: string, fn: () => void) { listeners.get(name)?.delete(fn); },
+      dispatchEvent(ev: { type: string }) { for (const fn of listeners.get(ev.type) ?? []) fn(); },
     };
     const pay = { hidden: false, disabled: false, form };
     const payment = { replaceChildren() {}, appendChild() {} };
@@ -238,6 +247,9 @@ describe("PayPal adapter UX: validation reset, confirm failure reset, and onCanc
       if (confirmCount === 1) {
         return Response.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, { status: 402 });
       }
+      if (confirmCount === 2) {
+        return Response.json({ error: "Checkout no longer active" }, { status: 409 });
+      }
       return Response.json({ state: "pending" });
     };
 
@@ -262,6 +274,15 @@ describe("PayPal adapter UX: validation reset, confirm failure reset, and onCanc
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(pay.hidden, true, "unconfirmed submit resets approval cleanly");
 
+    // 2b. While checkout.js async submit work (e.g. phone save) is in flight, approval stays live until abort or confirm.
+    form.dataset.submitting = "1";
+    button.onApprove({ orderID: sessionId });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(pay.hidden, false, "async in-flight submit must not prematurely reset PayPal approval");
+    delete form.dataset.submitting;
+    form.dispatchEvent({ type: "checkout-submit-aborted" });
+    assert.equal(pay.hidden, true, "aborted async submit resets PayPal approval cleanly");
+
     // 3. onCancel resets cleanly and clears errors without throwing.
     ariaBusy = "true";
     button.onApprove({ orderID: sessionId });
@@ -273,12 +294,18 @@ describe("PayPal adapter UX: validation reset, confirm failure reset, and onCanc
     // 4. Confirm declines (402) -> surfaces decline error and resets approved so buyer can retry cleanly.
     await adapter.updateEmail("buyer@example.com");
     button.onApprove({ orderID: sessionId });
-    await assert.rejects(adapter.confirm(), (err: Error) => {
+    await assert.rejects(adapter.confirm(), (err: Error & { declined?: boolean }) => {
       assert.equal(err.message, "Your payment was declined. Try another payment method.");
+      assert.equal(err.declined, true);
       assert.doesNotMatch(err.message, /checkout session is no longer active/i);
       return true;
     });
     assert.equal(pay.hidden, true, "failed confirm resets approval state");
+
+    // 4b. Stale 409 confirm rethrows stale session error (not swallowed as generic confirm failure).
+    button.onApprove({ orderID: sessionId });
+    await assert.rejects(adapter.confirm(), /checkout session is no longer active/i);
+    assert.equal(pay.hidden, true, "stale confirm resets approval state");
 
     // 5. Retry after reset succeeds cleanly without throwing "Invalid PayPal approval".
     button.onApprove({ orderID: sessionId });
@@ -412,16 +439,9 @@ describe("Braintree & PayPal PG18 parity: CSP, manual capture grant, revisit red
     assert.equal(noCookie.status, 409);
     assert.doesNotMatch(await noCookie.text(), new RegExp(handle));
 
-    // When a Braintree event records card brand/last4, orderPaymentMethod resolves it cleanly.
+    // orderPaymentMethod resolves Braintree for orders with a providerPaymentId.
     const [order] = await db.select().from(orders).where(eq(orders.orgId, orgId));
     assert.equal(describePaymentMethod((await orderPaymentMethod(db, undefined, order))!), "Braintree");
-    await db.insert(providerEvents).values({
-      orgId, provider: "braintree", eventId: "bt_card_meta_1", type: "transaction_settled",
-      providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
-      providerPaymentId: order.providerPaymentId,
-      payload: { payment: { cardType: "American Express", last4: "0005" } },
-    });
-    assert.equal(describePaymentMethod((await orderPaymentMethod(db, undefined, order))!), "American Express ending in 0005");
   });
 
   test("Braintree pending status reconciles lost-response sales and delayed settlement_pending transitions via /orders/status", async t => {

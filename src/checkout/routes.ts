@@ -121,8 +121,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     const file = c.req.param("file");
     const asset = compressedAsset(file, c.req.header("accept-encoding"));
     if (!asset) return c.notFound();
-    const plain = file.replace(/\.[0-9a-f]{12}(\.(?:js|css))$/, "$1");
-    if (plain === "express-embed.js") c.header("Access-Control-Allow-Origin", "*");
+    if (asset.plain === "express-embed.js") c.header("Access-Control-Allow-Origin", "*");
     c.header("Content-Type", asset.contentType);
     c.header("Cache-Control", asset.cacheControl);
     c.header("Vary", "Accept-Encoding");
@@ -254,8 +253,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       const token = hostedCredential(provider, body);
       if (!token || typeof body.email !== "string" || body.email.length > 254 || !isEmail(body.email))
         return c.json({ error: "Invalid payment submission" }, 400);
-      const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), token).catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
-      return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+      const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), token)
+        .catch(error => error?.reason === "landed_cost_unavailable" ? "stale" : "pending");
+      if (state === "pending") return c.json({ state });
+      if (state === "refused") return c.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, 402);
+      return c.json({ error: "Checkout no longer active" }, 409);
     }
     if (confirm && owned.landedCostMode === "ddp" && (owned.provider === "stripe" || owned.provider === "adyen")) {
       const ready = await withTx(db, tx => verifyPrePaymentLandedCost(tx, owned.orgId, owned.id), { orgId: owned.orgId })

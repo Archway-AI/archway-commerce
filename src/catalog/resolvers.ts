@@ -19,6 +19,8 @@ import { readFiles, readMetaobjects } from "../content/data.ts";
 import { readMenus } from "../content/menus.ts";
 import { FILE_TYPE, fileNode, menuNode, metaobjectNode } from "../content/resolvers.ts";
 import { shopSettings } from "../shop/settings.ts";
+import { areExperimentalAdaptersEnabled, effectiveExperimentalEnv } from "../payments/experimental.ts";
+import { isLivePaymentsAllowed } from "../payments/port.ts";
 import { sanitizeHtml } from "../admin/sanitize.ts";
 import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
 import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
@@ -550,9 +552,8 @@ const displayNamesCache = new Map<string, Intl.DisplayNames>();
 const displayResultCache = new Map<string, string>();
 const currencySymbolCache = new Map<string, string>();
 
-function lruGet<V>(cache: Map<string, V>, key: string, max: number): V | undefined {
+function cacheGet<V>(cache: Map<string, V>, key: string, max: number): V | undefined {
   const hit = cache.get(key);
-  // Avoid Map delete+insert overhead on hot hits while the cache is below capacity; promote only when near eviction.
   if (hit !== undefined && cache.size >= max) {
     cache.delete(key);
     cache.set(key, hit);
@@ -560,7 +561,7 @@ function lruGet<V>(cache: Map<string, V>, key: string, max: number): V | undefin
   return hit;
 }
 
-function lruSet<V>(cache: Map<string, V>, key: string, value: V, max: number): void {
+function cacheSet<V>(cache: Map<string, V>, key: string, value: V, max: number): void {
   if (cache.size >= max && !cache.has(key)) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
@@ -570,14 +571,14 @@ function lruSet<V>(cache: Map<string, V>, key: string, value: V, max: number): v
 
 export function displayName(type: "region" | "language" | "currency", code: string, locale = "en"): string {
   const resultKey = `${locale}:${type}:${code}`;
-  const cached = lruGet(displayResultCache, resultKey, MAX_DISPLAY_RESULTS);
+  const cached = cacheGet(displayResultCache, resultKey, MAX_DISPLAY_RESULTS);
   if (cached !== undefined) return cached;
   const formatterKey = `${locale}:${type}`;
-  let formatter = lruGet(displayNamesCache, formatterKey, MAX_DISPLAY_NAMES);
+  let formatter = cacheGet(displayNamesCache, formatterKey, MAX_DISPLAY_NAMES);
   if (!formatter) {
     try {
       formatter = new Intl.DisplayNames([locale], { type });
-      lruSet(displayNamesCache, formatterKey, formatter, MAX_DISPLAY_NAMES);
+      cacheSet(displayNamesCache, formatterKey, formatter, MAX_DISPLAY_NAMES);
     } catch {
       return code;
     }
@@ -588,12 +589,12 @@ export function displayName(type: "region" | "language" | "currency", code: stri
   } catch {
     name = code;
   }
-  lruSet(displayResultCache, resultKey, name, MAX_DISPLAY_RESULTS);
+  cacheSet(displayResultCache, resultKey, name, MAX_DISPLAY_RESULTS);
   return name;
 }
 
 export function currencySymbol(currency: string): string {
-  const cached = lruGet(currencySymbolCache, currency, MAX_CURRENCY_SYMBOLS);
+  const cached = cacheGet(currencySymbolCache, currency, MAX_CURRENCY_SYMBOLS);
   if (cached !== undefined) return cached;
   let symbol: string;
   try {
@@ -602,7 +603,7 @@ export function currencySymbol(currency: string): string {
   } catch {
     symbol = currency;
   }
-  lruSet(currencySymbolCache, currency, symbol, MAX_CURRENCY_SYMBOLS);
+  cacheSet(currencySymbolCache, currency, symbol, MAX_CURRENCY_SYMBOLS);
   return symbol;
 }
 
@@ -617,39 +618,40 @@ async function resolvePaymentMethods(ctx: Ctx): Promise<{ acceptedCardBrands: st
     return typeof v === "string" && v.trim() ? v.trim() : undefined;
   };
   const secrets = new Set(db.secretNames);
+  const env = effectiveExperimentalEnv();
+  const experimental = areExperimentalAdaptersEnabled(env);
   const hasAccount = (provider: string, authMode?: string) =>
     db.accounts.some((a) => a.provider === provider && (!authMode || a.authMode === authMode));
 
   const stripeConnect = hasAccount("stripe", "connect_standard");
   const hasStripe = Boolean(inMem.stripe.secretKey?.trim()) || secrets.has("stripe.secretKey") || hasAccount("stripe");
   const btEnv = inMem.braintree.environment ?? strSetting("braintree.environment");
-  const hasBraintree = Boolean(
-    inMem.braintree.merchantId && inMem.braintree.merchantAccountId && inMem.braintree.publicKey && inMem.braintree.privateKey
-    && (inMem.braintree.environment === "sandbox" || inMem.braintree.environment === "production"),
+  const btAllowed = btEnv === "sandbox" || (btEnv === "production" && isLivePaymentsAllowed("braintree", env));
+  const hasBraintree = (btAllowed && (Boolean(
+    inMem.braintree.merchantId && inMem.braintree.merchantAccountId && inMem.braintree.publicKey && inMem.braintree.privateKey,
   ) || Boolean(
     strSetting("braintree.merchantId") && strSetting("braintree.merchantAccountId")
-    && (btEnv === "sandbox" || btEnv === "production")
-    && (secrets.has("braintree.privateKey") || strSetting("braintree.publicKey")),
-  ) || hasAccount("braintree");
+    && secrets.has("braintree.privateKey") && Boolean(strSetting("braintree.publicKey")),
+  ))) || hasAccount("braintree");
   const ppEnv = inMem.paypal.environment ?? strSetting("paypal.environment");
-  const hasPayPal = Boolean(
-    inMem.paypal.clientId && inMem.paypal.clientSecret && inMem.paypal.merchantId && inMem.paypal.webhookId
-    && (inMem.paypal.environment === "sandbox" || inMem.paypal.environment === "production"),
+  const ppAllowed = ppEnv === "sandbox" || (ppEnv === "production" && isLivePaymentsAllowed("paypal", env));
+  const hasPayPal = (ppAllowed && (Boolean(
+    inMem.paypal.clientId && inMem.paypal.clientSecret && inMem.paypal.merchantId && inMem.paypal.webhookId,
   ) || Boolean(
-    strSetting("paypal.clientId") && (ppEnv === "sandbox" || ppEnv === "production") && secrets.has("paypal.clientSecret"),
-  ) || hasAccount("paypal");
-  const hasAdyen = Boolean(
-    inMem.adyen.merchantAccount && inMem.adyen.clientKey && inMem.adyen.apiKey && inMem.adyen.hmacKey
-    && (inMem.adyen.environment === "test" || inMem.adyen.environment === "live"),
-  ) || hasAccount("adyen");
-  const hasNmi = Boolean(
-    inMem.nmi.securityKey && inMem.nmi.tokenizationKey && inMem.nmi.webhookSigningKey
-    && (inMem.nmi.environment === "sandbox" || inMem.nmi.environment === "production"),
-  ) || hasAccount("nmi");
-  const hasAuthorizeNet = Boolean(
-    inMem.authorizenet.apiLoginId && inMem.authorizenet.transactionKey && inMem.authorizenet.clientKey && inMem.authorizenet.signatureKey
-    && (inMem.authorizenet.environment === "sandbox" || inMem.authorizenet.environment === "production"),
-  ) || hasAccount("authorizenet");
+    strSetting("paypal.clientId") && secrets.has("paypal.clientSecret"),
+  ))) || hasAccount("paypal");
+  const adyenAllowed = inMem.adyen.environment === "test" || (inMem.adyen.environment === "live" && isLivePaymentsAllowed("adyen", env));
+  const hasAdyen = experimental && (Boolean(
+    adyenAllowed && inMem.adyen.merchantAccount && inMem.adyen.clientKey && inMem.adyen.apiKey && inMem.adyen.hmacKey,
+  ) || hasAccount("adyen"));
+  const nmiAllowed = inMem.nmi.environment === "sandbox" || (inMem.nmi.environment === "production" && isLivePaymentsAllowed("nmi", env));
+  const hasNmi = experimental && (Boolean(
+    nmiAllowed && inMem.nmi.securityKey && inMem.nmi.tokenizationKey && inMem.nmi.webhookSigningKey,
+  ) || hasAccount("nmi"));
+  const authNetAllowed = inMem.authorizenet.environment === "sandbox" || (inMem.authorizenet.environment === "production" && isLivePaymentsAllowed("authorizenet", env));
+  const hasAuthorizeNet = experimental && (Boolean(
+    authNetAllowed && inMem.authorizenet.apiLoginId && inMem.authorizenet.transactionKey && inMem.authorizenet.clientKey && inMem.authorizenet.signatureKey,
+  ) || hasAccount("authorizenet"));
 
   const explicitPrimary = inMem.payments.primary ?? strSetting("payments.primary") ?? db.defaultProvider;
   const primary = explicitPrimary ?? (

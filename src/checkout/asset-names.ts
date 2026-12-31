@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { negotiateEncoding } from "../http/content-negotiation.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 
 const read = (file: string) => readFileSync(new URL(`./assets/${file}`, import.meta.url), "utf8");
@@ -145,71 +146,39 @@ function compressedEntry(cacheKey: string, text: string): CompressedEntry {
   return entry;
 }
 
-function negotiateEncoding(acceptEncoding: string | undefined): "br" | "gzip" | undefined {
-  if (!acceptEncoding) return undefined;
-  let brQ = -1;
-  let gzipQ = -1;
-  for (const part of acceptEncoding.split(",")) {
-    const segments = part.trim().split(";");
-    const token = segments[0]?.trim().toLowerCase();
-    if (token !== "br" && token !== "gzip") continue;
-    let q = 1;
-    let invalid = false;
-    for (let i = 1; i < segments.length; i++) {
-      const [k, v] = segments[i]!.split("=").map((s) => s.trim());
-      if (k?.toLowerCase() === "q") {
-        const parsed = Number(v);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-          invalid = true;
-          break;
-        }
-        q = parsed;
-      }
-    }
-    if (invalid) continue;
-    if (token === "br" && q > brQ) brQ = q;
-    else if (token === "gzip" && q > gzipQ) gzipQ = q;
-  }
-  if (brQ <= 0 && gzipQ <= 0) return undefined;
-  if (brQ >= gzipQ && brQ > 0) return "br";
-  return gzipQ > 0 ? "gzip" : undefined;
-}
-
-/**
- * Resolves a plain or content-hashed checkout asset and returns lazily pre-compressed bytes
- * (brotli or gzip, cached once in memory for zero per-request CPU) along with its Content-Type
- * and Cache-Control header value. Returns null when the asset name is unknown.
- */
 export function compressedAsset(
   name: string,
   acceptEncoding: string | undefined,
-): { body: Uint8Array<ArrayBuffer>; encoding?: "br" | "gzip"; contentType: string; cacheControl: string } | null {
+): { plain: AssetName; body: Uint8Array<ArrayBuffer>; encoding?: "br" | "gzip"; contentType: string; cacheControl: string } | null {
   let cacheKey: string;
+  let plain: AssetName;
   let asset: { type: string; body: string };
   let cacheControl: string;
 
   if (name === STRIPE_ENTRY.file) {
     cacheKey = `__stripe__:${STRIPE_ENTRY.file}`;
+    plain = "checkout.js";
     asset = STRIPE_ENTRY;
     cacheControl = IMMUTABLE_CACHE;
   } else {
     const hashed = /^(.+)\.[0-9a-f]{12}\.(js|css)$/.exec(name);
-    const plain = hashed ? `${hashed[1]}.${hashed[2]}` : name;
-    if (hashed && !HASHED.includes(plain as HashedAsset)) return null;
-    const found = Object.hasOwn(ASSETS, plain) ? ASSETS[plain as AssetName] : undefined;
+    const resolved = hashed ? `${hashed[1]}.${hashed[2]}` : name;
+    if (hashed && !HASHED.includes(resolved as HashedAsset)) return null;
+    const found = Object.hasOwn(ASSETS, resolved) ? ASSETS[resolved as AssetName] : undefined;
     if (!found) return null;
-    cacheKey = plain;
+    cacheKey = resolved;
+    plain = resolved as AssetName;
     asset = found;
-    cacheControl = hashed && isCurrentHash(plain as HashedAsset, name) ? IMMUTABLE_CACHE : SHORT_CACHE;
+    cacheControl = hashed && isCurrentHash(resolved as HashedAsset, name) ? IMMUTABLE_CACHE : SHORT_CACHE;
   }
 
   const entry = compressedEntry(cacheKey, asset.body);
   const preferred = negotiateEncoding(acceptEncoding);
   if (preferred === "br" && entry.br.byteLength < entry.raw.byteLength) {
-    return { body: entry.br, encoding: "br", contentType: asset.type, cacheControl };
+    return { plain, body: entry.br, encoding: "br", contentType: asset.type, cacheControl };
   }
   if (preferred === "gzip" && entry.gzip.byteLength < entry.raw.byteLength) {
-    return { body: entry.gzip, encoding: "gzip", contentType: asset.type, cacheControl };
+    return { plain, body: entry.gzip, encoding: "gzip", contentType: asset.type, cacheControl };
   }
-  return { body: entry.raw, contentType: asset.type, cacheControl };
+  return { plain, body: entry.raw, contentType: asset.type, cacheControl };
 }

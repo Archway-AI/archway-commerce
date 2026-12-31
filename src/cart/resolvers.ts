@@ -372,79 +372,93 @@ const mailingAddress = (address: DeliveryAddress) => ({
   ...cartDeliveryAddress(address), country: countryName(address.countryCode), countryCodeV2: address.countryCode, province: address.provinceCode ?? null,
 });
 
-function customerMailingAddress(row: typeof customerAddresses.$inferSelect) {
-  const code = row.countryCode.trim();
-  const country = countryName(code);
-  const name = [row.firstName, row.lastName].filter(Boolean).join(" ") || null;
-  const locality = [row.city, [row.zoneCode, row.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+function presentMailingAddress(input: {
+  id: string;
+  address1: string | null;
+  address2: string | null;
+  city: string | null;
+  company: string | null;
+  countryCode: string | null;
+  country?: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  name?: string | null;
+  phone: string | null;
+  province?: string | null;
+  provinceCode: string | null;
+  zip: string | null;
+}) {
+  const code = input.countryCode?.trim() || null;
+  const country = input.country ?? (code ? countryName(code) : null);
+  const name = input.name ?? ([input.firstName, input.lastName].filter(Boolean).join(" ") || null);
+  const provinceCode = input.provinceCode ?? null;
+  const province = input.province ?? provinceCode;
+  const locality = [input.city, [provinceCode ?? province, input.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
   return {
     __typename: "MailingAddress",
-    id: gid("MailingAddress", row.legacyId),
-    address1: row.address1,
-    address2: row.address2,
-    city: row.city,
-    company: row.company,
+    id: input.id,
+    address1: input.address1,
+    address2: input.address2,
+    city: input.city,
+    company: input.company,
     country,
     countryCode: code,
     countryCodeV2: code,
-    firstName: row.firstName,
-    lastName: row.lastName,
+    firstName: input.firstName,
+    lastName: input.lastName,
     latitude: null,
     longitude: null,
     name,
-    phone: row.phone,
-    province: row.zoneCode,
-    provinceCode: row.zoneCode,
-    zip: row.zip,
-    formattedArea: [row.city, row.zoneCode, country].filter(Boolean).join(", ") || null,
+    phone: input.phone,
+    province,
+    provinceCode,
+    zip: input.zip,
+    formattedArea: [input.city, provinceCode ?? province, country].filter(Boolean).join(", ") || null,
     formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
       args.withName ? name : null,
-      args.withCompany === false ? null : row.company,
-      row.address1,
-      row.address2,
+      args.withCompany === false ? null : input.company,
+      input.address1,
+      input.address2,
       locality,
       country,
     ].filter((line): line is string => Boolean(line)),
   };
 }
 
+function customerMailingAddress(row: typeof customerAddresses.$inferSelect) {
+  return presentMailingAddress({
+    id: gid("MailingAddress", row.legacyId),
+    address1: row.address1,
+    address2: row.address2,
+    city: row.city,
+    company: row.company,
+    countryCode: row.countryCode,
+    firstName: row.firstName,
+    lastName: row.lastName,
+    phone: row.phone,
+    provinceCode: row.zoneCode,
+    zip: row.zip,
+  });
+}
+
 function orderMailingAddress(orderLegacyId: bigint, kind: "ShippingAddress" | "BillingAddress", address: OrderMailingAddress | null, fallbackPhone: string | null) {
   if (!address) return null;
-  const code = address.countryCode?.trim() || null;
-  const country = address.country ?? (code ? countryName(code) : null);
-  const name = address.name ?? ([address.firstName, address.lastName].filter(Boolean).join(" ") || null);
-  const provinceCode = address.provinceCode ?? null;
-  const province = address.province ?? provinceCode;
-  const locality = [address.city, [provinceCode ?? province, address.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
-  return {
-    __typename: "MailingAddress",
+  return presentMailingAddress({
     id: `gid://shopify/${kind}/${orderLegacyId}`,
     address1: address.address1,
     address2: address.address2,
     city: address.city,
     company: address.company,
-    country,
-    countryCode: code,
-    countryCodeV2: code,
+    countryCode: address.countryCode ?? null,
+    country: address.country,
     firstName: address.firstName,
     lastName: address.lastName,
-    latitude: null,
-    longitude: null,
-    name,
+    name: address.name,
     phone: address.phone ?? fallbackPhone,
-    province,
-    provinceCode,
+    province: address.province,
+    provinceCode: address.provinceCode ?? null,
     zip: address.zip,
-    formattedArea: [address.city, provinceCode ?? province, country].filter(Boolean).join(", ") || null,
-    formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
-      args.withName ? name : null,
-      args.withCompany === false ? null : address.company,
-      address.address1,
-      address.address2,
-      locality,
-      country,
-    ].filter((line): line is string => Boolean(line)),
-  };
+  });
 }
 
 type OrderRow = typeof orders.$inferSelect;
@@ -507,7 +521,7 @@ function customerOrderNode(ctx: Ctx, order: OrderRow) {
     customAttributes: order.attributes,
     customerLocale: null,
     customerUrl: null,
-    statusUrl: `${origin}/account/orders/${order.legacyId}`,
+    statusUrl: `${origin}/account/orders/${order.number}`,
     originalTotalPrice: totalPrice,
     currentTotalPrice: money(currentTotalMinor, c),
     currentSubtotalPrice: subtotalPrice,

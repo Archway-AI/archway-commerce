@@ -107,46 +107,6 @@ function remember(key: string, method: PaymentMethod | null): PaymentMethod | nu
   return method;
 }
 
-type StoredMethodPayload = {
-  payment_method_details?: ChargeDetails["payment_method_details"];
-  method?: string | null;
-  cardType?: string | null;
-  brand?: string | null;
-  last4?: string | null;
-  payment?: { method?: string | null; cardType?: string | null; brand?: string | null; last4?: string | null } | null;
-};
-
-async function loadBraintreePaymentMethod(
-  db: Db,
-  orgId: string,
-  paymentId: string,
-  route?: Partial<Pick<OrderRow, "providerAccountId" | "merchantAccountId">>,
-): Promise<PaymentMethod | null> {
-  const [row] = await db.select({ payload: providerEvents.payload }).from(providerEvents).where(and(
-    eq(providerEvents.orgId, orgId),
-    eq(providerEvents.provider, "braintree"),
-    eq(providerEvents.providerPaymentId, paymentId),
-    route?.providerAccountId ? eq(providerEvents.providerAccountId, route.providerAccountId) : undefined,
-    route?.merchantAccountId ? eq(providerEvents.merchantAccountId, route.merchantAccountId) : undefined,
-  )).orderBy(desc(providerEvents.receivedAt)).limit(1);
-  const data = (row?.payload && typeof row.payload === "object" ? row.payload : null) as StoredMethodPayload | null;
-  if (!data) return null;
-  if (data.payment_method_details) return methodOf({ payment_method_details: data.payment_method_details });
-  const source = data.payment && typeof data.payment === "object" ? data.payment : data;
-  const method = typeof source.method === "string" ? source.method.trim().toLowerCase() : "";
-  if (method === "paypal" || method === "venmo") return { type: method };
-  const brand = typeof source.brand === "string" ? source.brand.trim().toLowerCase()
-    : typeof source.cardType === "string" ? source.cardType.trim().toLowerCase() : "";
-  const last4 = typeof source.last4 === "string" && /^\d{4}$/.test(source.last4.trim()) ? source.last4.trim() : undefined;
-  if (brand || last4) return { type: "card", ...(brand ? { brand } : {}), ...(last4 ? { last4 } : {}) };
-  return null;
-}
-
-/**
- * The method a paid order was paid with: the stored charge, else one read of Stripe. A subscription's first order has no payment intent of its
- * own (Stripe takes its payment through the first invoice), so its intent is the invoice's paid payment's. Null when Stripe does not answer in
- * time, has no succeeded charge, or its charge names another org: the page then shows the amount alone.
- */
 export async function orderPaymentMethod(db: Db, stripe: StripePort | undefined, order:
   Pick<OrderRow, "id" | "orgId" | "stripePaymentIntentId" | "stripeInvoiceId"> &
   Partial<Pick<OrderRow, "paymentProvider" | "providerAccountId" | "merchantAccountId" | "providerPaymentId" | "providerInvoiceId">>,
@@ -154,9 +114,7 @@ export async function orderPaymentMethod(db: Db, stripe: StripePort | undefined,
   if (order.paymentProvider && order.paymentProvider !== "stripe") {
     if (!order.providerPaymentId) return null;
     if (order.paymentProvider === "paypal") return { type: "paypal" };
-    if (order.paymentProvider === "braintree") {
-      return (await loadBraintreePaymentMethod(db, order.orgId, order.providerPaymentId, order)) ?? { type: "braintree" };
-    }
+    if (order.paymentProvider === "braintree") return { type: "braintree" };
     return null;
   }
   // Legacy billing can attach an invoice after placement while clearing the original intent.

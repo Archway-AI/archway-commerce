@@ -247,7 +247,7 @@ export function stripeTaxRegistrations(
         hasMore: list.has_more,
       };
     }),
-    addRegistration: (input, idempotencyKey, options) => {
+    addRegistration: async (input, idempotencyKey, options) => {
       const country = input.country.trim().toUpperCase();
       const countryOptions = buildCountryOptions(input) as unknown as Stripe.Tax.RegistrationCreateParams.CountryOptions;
       return wrap(async (stripe) => {
