@@ -65,7 +65,7 @@ This repository is a pnpm workspace (`pnpm-workspace.yaml`). Core packages ship 
 | --- | --- | --- | --- |
 | [apps/admin](CONTRIBUTING.md#run-the-admin-app) | `@archway-ai/commerce-admin` | Core OSS | Next.js merchant admin app ([Console SSO guide](apps/admin/CONSOLE.md)) |
 | [apps/operator](apps/operator/README.md) | `@archway-ai/operator` | Optional companion | Single-shop Eve AI store operator that calls `@archway-ai/mcp` |
-| [packages/cli](packages/cli/README.md) | `@archway/commerce-cli` | Core OSS | `archway` CLI. `archway doctor` checks a local install, `archway app inspect` dry-runs a GitHub-repo app install, and the offline `shopify adapt` and `shopify migrate-theme` (`--target nextjs\|hydrogen\|astro`) port Shopify apps and themes. MCP client configs come from `./scripts/quickstart.sh --mcp`. |
+| [packages/cli](packages/cli/README.md) | `@archway/commerce-cli` | Core OSS | `archway` CLI. `archway doctor` checks a local install, `archway app inspect` dry-runs a GitHub-repo app install, `archway mcp config` prints ready-to-paste MCP client configs, and the offline `shopify adapt` and `shopify migrate-theme` (`--target nextjs\|hydrogen\|astro`) port Shopify apps and themes. |
 | [packages/pixel](packages/pixel/README.md) | `@archway-ai/pixel` | Core OSS | Consent-aware storefront customer-events pixel client (`POST /api/collect`) |
 | [packages/sdk](packages/sdk/README.md) | `@archway/commerce-sdk` | Core OSS | TypeScript SDK for authoring in-process Commerce modules (`defineModule`, `defineAction`) |
 | [packages/mcp](packages/mcp/README.md) | `@archway-ai/mcp` | Optional companion | MCP server exposing governed shop actions and reads over stdio or Streamable HTTP. `--toolsets core` trims about 360 tools to fewer than 45. |
@@ -145,12 +145,12 @@ Measured database bootstrap timings live in [database timing and privilege check
 | --- | --- |
 | Discover every endpoint | Open `http://127.0.0.1:4318/` (`GET /` returns JSON to `curl`, HTML to a browser) |
 | Query in the browser | Open `http://127.0.0.1:4318/playground` and query Storefront or Admin GraphQL. It is on outside production. |
-| Check the install | `pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret pnpm doctor` |
+| Check the install | `pnpm install --frozen-lockfile && pnpm doctor --demo` |
 | Create a cart and a checkout | `node examples/storefront-graphql/cart-checkout.ts` |
 | Write through Admin GraphQL | `ARCHWAY_OWNER_KEY=<cmk_...> node examples/admin-graphql/products-orders.ts` |
-| Give an agent the shop | `./scripts/quickstart.sh --mcp`, then paste the printed `claude mcp add` command or JSON block |
+| Give an agent the shop | `./scripts/quickstart.sh --mcp` (or `pnpm archway mcp config`), then paste the printed `claude mcp add` command or JSON block |
 
-`pnpm doctor` checks Node, `.env`, the engine's `/health` and `/ready`, the admin app and a Storefront query. Against a Docker Compose `.env` its `.env` check fails on `DATABASE_URL`, because Compose sets that inside the containers. Only an engine run on the host needs it, so the other checks are the ones to read. The [examples](examples/README.md) directory has runnable starters for Storefront GraphQL, Admin GraphQL, Shopify's own `@shopify/admin-api-client`, a signed webhook receiver, MCP client configs and a loyalty module. The MCP server lists about 360 tools by default. `--toolsets core` keeps fewer than 45 for catalog, inventory, orders, customers, metrics and approvals, which fits the tool limits of Cursor and OpenAI agents ([examples/mcp](examples/mcp/README.md)).
+`pnpm doctor` checks Node, `.env` (in either Docker Compose or host `DATABASE_URL` mode), the engine's `/health`, `/ready`, and `/playground`, the admin app, and (with `--demo` or `ARCHWAY_STOREFRONT_TOKEN`) a live Storefront GraphQL query. The [examples](examples/README.md) directory has runnable starters for Storefront GraphQL, Admin GraphQL, Shopify's own `@shopify/admin-api-client`, a signed webhook receiver, MCP client configs and a loyalty module. The MCP server lists about 360 tools by default. `--toolsets core` keeps fewer than 45 for catalog, inventory, orders, customers, metrics and approvals, which fits the tool limits of Cursor and OpenAI agents ([examples/mcp](examples/mcp/README.md)).
 
 ## Install your first GitHub-repo app in 60 seconds
 

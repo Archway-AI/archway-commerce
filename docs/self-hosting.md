@@ -29,7 +29,7 @@ Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up
 
 The quickstart runs `docker compose exec -T app node scripts/runtime-proof.ts` after startup. If you change `POSTGRES_APP_USER`, pass the expected login to the proof with `docker compose exec -T -e ARCHWAY_DB_APP_USER=your_login app node scripts/runtime-proof.ts`.
 
-The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images use `node:26-bookworm-slim` and install the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
+The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images build on `node:26-bookworm-slim`, run on `node:26-alpine`, and install the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
 
 ### Add the new services to an existing `.env`
 
@@ -124,7 +124,7 @@ Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass d
 | `ARCHWAY_WEBHOOK_KEY` | 32-byte hex key used to encrypt outbound app webhook secrets and enable OAuth/GitHub apps. |
 | `ARCHWAY_CUSTOMER_SECRET` | 32-byte hex secret signing Customer Account tokens, order status links, and digital download links. |
 | `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. Required on a live deployment. A non-production stack may leave it empty to turn scheduling off. |
-| `ARCHWAY_ENABLE_PLAYGROUND` | Set to `1` to serve `GET /playground` with `NODE_ENV=production`. Any other value leaves it off in production. Outside production the playground is always on. The Compose files do not forward it, so set it on `app` with a Compose override. |
+| `ARCHWAY_ENABLE_PLAYGROUND` | Set to `1` to serve `GET /playground` with `NODE_ENV=production`. Any other value leaves it off in production. Outside production the playground is always on. Both `docker-compose.yml` and `docker-compose.prebuilt.yml` forward this variable from `.env` to `app`. |
 | `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example), passed through a Compose override. |
 | `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. It defaults to the loopback address. |
 | `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |

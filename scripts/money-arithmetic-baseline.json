@@ -60,9 +60,7 @@
   "src/admin-graphql/queries.ts": {
    "bigint: unit * BigInt(ordered)": 1,
    "bigint: discountedTotal / BigInt(ordered)": 1,
-   "bigint: unit * BigInt(l.quantity)": 1,
-   "bigint: o.capturedMinor - o.refundedMinor": 1,
-   "bigint: spent += net": 1
+   "bigint: unit * BigInt(l.quantity)": 1
   },
   "src/admin-graphql/search.ts": {
    "to-number: Number(actual)": 1

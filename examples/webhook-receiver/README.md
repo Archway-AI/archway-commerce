@@ -28,7 +28,7 @@ Pick the setup that matches where the engine runs.
 
 **Engine on the host** (`node src/server.ts`, see [docs/RUNBOOK.md](../../docs/RUNBOOK.md)). Start it with `ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` and subscribe `http://127.0.0.1:8787/`.
 
-**Engine in Docker Compose** (`./scripts/quickstart.sh`). Inside the `app` container `127.0.0.1` is the container itself, so subscribe `http://host.docker.internal:8787/` instead. `docker-compose.yml` does not pass `ARCHWAY_WEBHOOKS_ALLOW_HTTP` to the engine, so add a `docker-compose.override.yml` beside it:
+**Engine in Docker Compose** (`./scripts/quickstart.sh`). Inside the `app` container `127.0.0.1` is the container itself, so subscribe `http://host.docker.internal:8787/` instead. `docker-compose.yml` forwards `ARCHWAY_WEBHOOKS_ALLOW_HTTP` from `.env`, so set `ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` in `.env` and apply it with `docker compose up -d --wait`. On Linux (where `host.docker.internal` is not mapped automatically) or when using `docker-compose.prebuilt.yml`, add a `docker-compose.override.yml` beside it:
 
 ```yaml
 services:
