@@ -992,4 +992,123 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(approvedUpgrade.json.approval.status, "failed");
     assert.equal(approvedUpgrade.json.approval.outcome.code, "SOURCE_CHANGED");
   });
+
+  test("immediate install and upgrade fetch each GitHub URL once, and upgrade-source { ref } replays without hitting GitHub or conflicting", async (t) => {
+    const sha1 = "d1".repeat(20);
+    const sha2 = "d2".repeat(20);
+    const sha3 = "d3".repeat(20);
+    let activeMainSha = sha2;
+    const fetchedUrls: string[] = [];
+
+    const m1 = { ...makeManifestV1(), slug: "single-fetch-app", name: "Single Fetch App", version: "1.0.0" };
+    const m2 = { ...m1, version: "1.1.0" };
+    const m3 = { ...m1, version: "1.2.0" };
+    const put = (sha: string, manifest: object) => ({
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/archway-app.json`]: JSON.stringify(manifest),
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/dist/vip.wasm`]: SAMPLE_WASM,
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/functions/input.graphql`]: SAMPLE_QUERY,
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/blocks/vip.json`]: BLOCK_V1,
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/pixels/vip.js`]: PIXEL_V1,
+    });
+    const table: Record<string, string | Uint8Array> = {
+      "https://api.github.com/repos/northwind/single-fetch/commits/v1": JSON.stringify({ sha: sha1 }),
+      ...put(sha1, m1),
+      ...put(sha2, m2),
+      ...put(sha3, m3),
+    };
+    const countingFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetchedUrls.push(url);
+      if (url === "https://api.github.com/repos/northwind/single-fetch/commits/main") {
+        return new Response(JSON.stringify({ sha: activeMainSha }), { status: 200 });
+      }
+      const body = table[url];
+      if (body === undefined) return new Response("Not Found", { status: 404 });
+      return new Response(typeof body === "string" ? body : new Uint8Array(body), { status: 200 });
+    }) as typeof fetch;
+
+    const shop = await mockShop("source_single_fetch", { events: { ...config, fetch: countingFetch } });
+    t.after(() => shop.dropAll());
+
+    // 1. Immediate install-source fetches each remote URL exactly once (no planner+executor double fetch)
+    fetchedUrls.length = 0;
+    const installed = await shop.ok("POST", "/apps/install-source", { source: "northwind/single-fetch@v1" }, 201);
+    const appId = installed.app.id as string;
+    const countsInstall = new Map<string, number>();
+    for (const u of fetchedUrls) countsInstall.set(u, (countsInstall.get(u) ?? 0) + 1);
+    assert.equal(countsInstall.get("https://api.github.com/repos/northwind/single-fetch/commits/v1"), 1, "commit lookup fetched once on install");
+    assert.equal(countsInstall.get(`https://raw.githubusercontent.com/northwind/single-fetch/${sha1}/archway-app.json`), 1, "manifest fetched once on install");
+    assert.equal(countsInstall.get(`https://raw.githubusercontent.com/northwind/single-fetch/${sha1}/dist/vip.wasm`), 1, "wasm fetched once on install");
+
+    // 2. Immediate upgrade-source with { ref: "main" } fetches each remote URL once
+    const replayKey = "idem-ref-upgrade-main";
+    fetchedUrls.length = 0;
+    const up1 = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/${appId}/upgrade-source`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "idempotency-key": replayKey },
+      body: JSON.stringify({ ref: "main" }),
+    });
+    assert.equal(up1.status, 200, await up1.clone().text());
+    const upgraded = await up1.json();
+    assert.equal(upgraded.app.source.pinnedSha, sha2);
+    const countsUpgrade = new Map<string, number>();
+    for (const u of fetchedUrls) countsUpgrade.set(u, (countsUpgrade.get(u) ?? 0) + 1);
+    assert.equal(countsUpgrade.get("https://api.github.com/repos/northwind/single-fetch/commits/main"), 1, "commit lookup fetched once on upgrade");
+    assert.equal(countsUpgrade.get(`https://raw.githubusercontent.com/northwind/single-fetch/${sha2}/archway-app.json`), 1, "manifest fetched once on upgrade");
+
+    // 3. Advance `main` to sha3 and replay { ref: "main" } with the same Idempotency-Key:
+    //    must replay the first 200 response with ZERO GitHub fetches and no idempotency_conflict!
+    activeMainSha = sha3;
+    fetchedUrls.length = 0;
+    const upReplay = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/${appId}/upgrade-source`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "idempotency-key": replayKey },
+      body: JSON.stringify({ ref: "main" }),
+    });
+    assert.equal(upReplay.status, 200, await upReplay.clone().text());
+    const replayed = await upReplay.json();
+    assert.equal(replayed.app.source.pinnedSha, sha2);
+    assert.equal(fetchedUrls.length, 0, "replayed { ref } upgrade must not hit GitHub");
+
+    // 4. Reusing the same Idempotency-Key with a different ref must NOT replay and must fail with 409 idempotency_conflict
+    const conflict = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/${appId}/upgrade-source`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "idempotency-key": replayKey },
+      body: JSON.stringify({ ref: "v1" }),
+    });
+    assert.equal(conflict.status, 409);
+  });
+
+  test("inspect-source returns 413 on oversized bodies and 429 GITHUB_RATE_LIMITED on GitHub rate limits", async (t) => {
+    const resetEpoch = 1_800_000_000;
+    const rateLimitedFetch: typeof fetch = (async () =>
+      new Response("rate limit", {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetEpoch) },
+      })) as typeof fetch;
+
+    const shop = await mockShop("source_bounds_rl", { events: { ...config, fetch: rateLimitedFetch } });
+    t.after(() => shop.dropAll());
+
+    const limitedInspect = await shop.admin("POST", "/apps/inspect-source", { source: "northwind/vip-app@main" });
+    assert.equal(limitedInspect.status, 429);
+    assert.equal(limitedInspect.json.userErrors?.[0]?.code, "GITHUB_RATE_LIMITED");
+    assert.match(limitedInspect.json.error, /owner\/repo@<sha>/);
+
+    const limitedInstall = await shop.admin("POST", "/apps/install-source", { source: "northwind/vip-app@main" });
+    assert.equal(limitedInstall.status, 429);
+    assert.equal(limitedInstall.json.userErrors?.[0]?.code, "GITHUB_RATE_LIMITED");
+
+    // Oversized body over 10 MiB returns 413 without buffering the full stream
+    const oversized = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/inspect-source`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "content-type": "application/json",
+        "content-length": String(11 * 1024 * 1024),
+      },
+      body: JSON.stringify({ source: "northwind/vip-app@main" }),
+    });
+    assert.equal(oversized.status, 413);
+  });
 });

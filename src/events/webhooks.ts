@@ -21,7 +21,6 @@ import { createHash, createHmac, randomUUIDv7 } from "node:crypto";
 import { isIP } from "node:net";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import { waitUntil } from "@vercel/functions";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { WriteError } from "../admin/input.ts";
 import type { UserErrorEntry } from "../admin/input.ts";
@@ -38,6 +37,7 @@ import { appClientSecretOf } from "../apps/secrets.ts";
 import { inboundGid, gid } from "../format.ts";
 import { redactPersonal, redactWebhookPayload, walkWebhook } from "../governance/pii.ts";
 import { logger } from "../ops/log.ts";
+import { waitUntil } from "../ops/vercel.ts";
 import { outboxConfigFromEnv, parseWebhookShadowSinkUrl, printableHeader, resolveWebhookShadowSinkBase, rewriteForWebhookShadowSink, signBody } from "../webhooks/outbox.ts";
 import { drainCoalesced } from "../webhooks/coalesce.ts";
 import { pickDue } from "../webhooks/claim.ts";
@@ -338,9 +338,11 @@ export function subscriptionPatch(topic: string, input: Record<string, unknown>,
     else if (input.personalData && !mayTurnOnPersonalData) throw new SubscriptionInvalid(403, [userError(["webhookSubscription", "personalData"], "Only a person may turn on personal data for a subscription", "ACCESS_DENIED")]);
     else patch.personalData = input.personalData;
   }
-  if (input.callbackUrl !== undefined) {
-    const checked = checkCallbackUrl(input.callbackUrl, config.allowInsecure);
-    if ("problem" in checked) errors.push(userError(["webhookSubscription", "callbackUrl"], checked.problem)); else patch.callbackUrl = checked.url;
+  if (input.uri !== undefined || input.callbackUrl !== undefined) {
+    const destinationField = input.uri !== undefined ? "uri" : "callbackUrl";
+    const checked = checkCallbackUrl(input[destinationField], config.allowInsecure);
+    if ("problem" in checked) errors.push(userError(["webhookSubscription", destinationField], checked.problem.replace("callbackUrl", destinationField)));
+    else patch.callbackUrl = checked.url;
   }
   if (input.format !== undefined && input.format !== "JSON") errors.push(userError(["webhookSubscription", "format"], "format must be JSON"));
   if (input.includeFields !== undefined) patch.includeFields = stringList(input.includeFields, "includeFields", errors);
@@ -376,7 +378,7 @@ export function subscriptionPatch(topic: string, input: Record<string, unknown>,
  * visible to that app alone, so nothing is hidden from it and the refusal does not apply. Every route that changes a subscription calls this, and so does `updateSubscription` (a request
  * held before the route refused it, and approved later, is stopped here). `change` is the patch, or the fields a caller sent.
  */
-export function refuseDestinationChange(row: Pick<Row, "personalData" | "filter" | "installationId">, change: { callbackUrl?: unknown; filter?: unknown; includeFields?: unknown }, readsPersonalData: boolean): void {
+export function refuseDestinationChange(row: Pick<Row, "personalData" | "filter" | "installationId">, change: { callbackUrl?: unknown; uri?: unknown; filter?: unknown; includeFields?: unknown }, readsPersonalData: boolean): void {
   if (readsPersonalData) return;
   if (!row.personalData) {
     // The subscription is not sent personal data, so its address and filter may change; but a reader who may not see the filter is not told what it holds either, and the includeFields check
@@ -386,7 +388,7 @@ export function refuseDestinationChange(row: Pick<Row, "personalData" | "filter"
     }
     return;
   }
-  const touched = [change.callbackUrl !== undefined && "address", change.filter !== undefined && "filter", change.includeFields !== undefined && row.filter !== null && "includeFields"].filter(Boolean);
+  const touched = [(change.uri !== undefined || change.callbackUrl !== undefined) && "address", change.filter !== undefined && "filter", change.includeFields !== undefined && row.filter !== null && "includeFields"].filter(Boolean);
   if (!touched.length) return;
   throw new SubscriptionInvalid(403, [userError(["webhookSubscription"], "This subscription is sent customers' personal data, so changing its address or its filter needs the customer_pii scope", "ACCESS_DENIED")]);
 }
@@ -599,7 +601,13 @@ async function bodyFor(db: Db, row: Claimed, shopDomain: string, editorial: Edit
       ...(scheduled ? { published_at: fields.publishedAt?.toISOString() } : {}),
     } : { id };
   }
-  const resource = await renderPayload({ db, orgId: row.org_id, topic: row.topic, shopDomain, metafieldNamespaces: row.metafield_namespaces, metafields: row.metafield_identifiers, at: new Date(row.created_at), memo }, payload);
+  const withholdPersonalMetafields = !row.personal_data && (isOrderResourceTopic(row.topic) || row.topic.startsWith("customers/"));
+  const resource = await renderPayload({
+    db, orgId: row.org_id, topic: row.topic, shopDomain,
+    metafieldNamespaces: withholdPersonalMetafields ? [] : row.metafield_namespaces,
+    metafields: withholdPersonalMetafields ? [] : row.metafield_identifiers,
+    at: new Date(row.created_at), memo,
+  }, payload);
   // A subscription whose maker may not read customers' personal data is sent the body with those fields emptied. This comes before the filter, so a filter on an email cannot
   // tell such a subscriber which events carry it.
   const rendered = row.personal_data ? resource : redactWebhookPayload(row.topic, resource, hasRenderer(row.topic));
@@ -1435,7 +1443,7 @@ export function deliverWebhooksInBackground(db: Db, config: EventsConfig | undef
   if (pending.has(job)) return;
   pending.add(job);
   void job.finally(() => pending.delete(job));
-  if (process.env.VERCEL) waitUntil(job);
+  waitUntil(job);
 }
 /** Waits for every background delivery started so far (tests). */
 export async function settleWebhookDeliveries(): Promise<void> {

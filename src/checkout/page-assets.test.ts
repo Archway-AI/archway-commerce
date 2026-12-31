@@ -770,7 +770,9 @@ describe("checkout.js", () => {
       const { db } = database;
       const app = testApp(db, fakeDeps(new FakeStripe(), { shippingCountries: ["US", "CA"] }));
       t.mock.method(globalThis, "fetch", (path: string, init: RequestInit) =>
-        path.startsWith("/orders/status?") ? Response.json({ state: "ready" }) : app.request(path, init));
+        path.startsWith("/orders/status?")
+          ? Response.json({ state: "ready" })
+          : app.request(path, { ...init, headers: { origin: "http://localhost", ...(init?.headers as Record<string, string>) } }));
 
       for (const [shown, delivered, subscribed] of [["CA", "US", false], ["US", "US", true], ["US", "CA", false]] as const) {
         await t.test(`page ${shown}, wallet ${delivered}`, async () => {

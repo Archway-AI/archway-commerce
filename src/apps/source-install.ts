@@ -1,5 +1,6 @@
 // Transactional inspect, SHA-pinned install, and capability-diff upgrade for `archway.app.v1`
 // GitHub-repo & HTTPS source apps in Archway Commerce.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
@@ -788,6 +789,65 @@ export async function upgradeAppFromSource(
     diffHash: expectedDiffHash,
     accessToken: installed.token?.token,
   };
+}
+
+type SourcePinCacheEntry = { resolved: ResolvedAppSource; expiresAt: number };
+const SOURCE_CACHE_TTL_MS = 30_000;
+const sourceCacheStorage = new AsyncLocalStorage<Map<string, SourcePinCacheEntry>>();
+
+function sourcePinCacheKey(
+  source: string,
+  expectedSha?: string,
+  expectedManifestSha256?: string,
+  expectedArtifactSha256?: string,
+): string {
+  return JSON.stringify([
+    source,
+    expectedSha?.toLowerCase() ?? null,
+    expectedManifestSha256?.toLowerCase() ?? null,
+    expectedArtifactSha256?.toLowerCase() ?? null,
+  ]);
+}
+
+/** Scopes a short-lived resolved source cache to a single immediate HTTP request so delayed approvals always re-fetch. */
+export async function withRequestSourceCache<T>(fn: () => Promise<T>): Promise<T> {
+  const store = new Map<string, SourcePinCacheEntry>();
+  return sourceCacheStorage.run(store, async () => {
+    try {
+      return await fn();
+    } finally {
+      store.clear();
+    }
+  });
+}
+
+export function cacheResolvedSource(
+  source: string,
+  pins: { expectedSha?: string; expectedManifestSha256: string; expectedArtifactSha256: string },
+  resolved: ResolvedAppSource,
+): void {
+  const store = sourceCacheStorage.getStore();
+  if (!store) return;
+  store.set(
+    sourcePinCacheKey(source, pins.expectedSha, pins.expectedManifestSha256, pins.expectedArtifactSha256),
+    { resolved, expiresAt: Date.now() + SOURCE_CACHE_TTL_MS },
+  );
+}
+
+export function takeCachedResolvedSource(
+  source: string,
+  expectedSha?: string,
+  expectedManifestSha256?: string,
+  expectedArtifactSha256?: string,
+): ResolvedAppSource | undefined {
+  const store = sourceCacheStorage.getStore();
+  if (!store) return undefined;
+  const key = sourcePinCacheKey(source, expectedSha, expectedManifestSha256, expectedArtifactSha256);
+  const entry = store.get(key);
+  if (!entry) return undefined;
+  store.delete(key);
+  if (Date.now() > entry.expiresAt) return undefined;
+  return entry.resolved;
 }
 
 export function sourceFetchErrorToUserError(error: unknown): never {

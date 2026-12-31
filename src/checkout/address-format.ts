@@ -91,8 +91,9 @@ export function sameProvince(country: string | null | undefined, a: string | nul
   return !x || !y || x === y;
 }
 
-const regionNames = new Intl.DisplayNames("en", { type: "region" });
-export const countryName = (code: string): string => { try { return regionNames.of(code.toUpperCase()) ?? code; } catch { return code; } };
+let regionNames: Intl.DisplayNames | undefined;
+const getRegionNames = () => (regionNames ??= new Intl.DisplayNames("en", { type: "region" }));
+export const countryName = (code: string): string => { try { return getRegionNames().of(code.toUpperCase()) ?? code; } catch { return code; } };
 
 type FieldSettings = Pick<CheckoutSettings, "fullNameRequirement" | "companyField" | "addressLine2Field">;
 

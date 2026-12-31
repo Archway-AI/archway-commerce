@@ -67,25 +67,32 @@ export type PaymentMethodNonce = {
   threeDSecureInfo?: ThreeDSecureInfo;
 };
 
-const issuerCodes = new Map<string, string>();
-const regions = new Intl.DisplayNames(["en"], { type: "region" });
-for (const [code, alpha3] of Object.entries({
+const SCA_ALPHA3 = {
   AT: "AUT", BE: "BEL", BG: "BGR", HR: "HRV", CY: "CYP", CZ: "CZE", DK: "DNK", EE: "EST", FI: "FIN", FR: "FRA",
   DE: "DEU", GR: "GRC", HU: "HUN", IE: "IRL", IT: "ITA", LV: "LVA", LT: "LTU", LU: "LUX", MT: "MLT", NL: "NLD",
   PL: "POL", PT: "PRT", RO: "ROU", SK: "SVK", SI: "SVN", ES: "ESP", SE: "SWE", IS: "ISL", LI: "LIE", NO: "NOR", GB: "GBR",
-})) {
-  issuerCodes.set(code, code);
-  issuerCodes.set(alpha3, code);
-  issuerCodes.set(regions.of(code)!.toUpperCase(), code);
+} as const;
+let issuerCodesCache: Map<string, string> | undefined;
+function issuerCodes(): Map<string, string> {
+  if (issuerCodesCache) return issuerCodesCache;
+  const map = new Map<string, string>();
+  const regions = new Intl.DisplayNames(["en"], { type: "region" });
+  for (const [code, alpha3] of Object.entries(SCA_ALPHA3)) {
+    map.set(code, code);
+    map.set(alpha3, code);
+    map.set(regions.of(code)!.toUpperCase(), code);
+  }
+  map.set("CZECH REPUBLIC", "CZ");
+  map.set("UK", "GB");
+  issuerCodesCache = map;
+  return map;
 }
-issuerCodes.set("CZECH REPUBLIC", "CZ");
-issuerCodes.set("UK", "GB");
-export const scaCountries: ReadonlySet<string> = new Set(issuerCodes.values());
+export const scaCountries: ReadonlySet<string> = new Set(Object.keys(SCA_ALPHA3));
 
 export function issuerCountry(card: PaymentMethodNonce) {
   for (const raw of [card.details.countryOfIssuance, card.binData?.countryOfIssuance]) {
     if (typeof raw !== "string") continue;
-    const code = issuerCodes.get(raw.trim().toUpperCase());
+    const code = issuerCodes().get(raw.trim().toUpperCase());
     if (code) return code;
   }
 }

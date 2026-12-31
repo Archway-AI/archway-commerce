@@ -96,6 +96,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   app.route("/", fakeStripeRoutes(deps));
   const limiter = opts.limiter ?? makeLimiter;
   const discounts = limiter({ name: "checkout-discount", max: 30, windowMs: 5 * 60_000 });
+  const consentLimit = limiter({ name: "checkout-consent", max: 60, windowMs: 60_000 });
+  const paymentLimit = limiter({ name: "checkout-payment", max: 60, windowMs: 60_000 });
+  const tipLimit = limiter({ name: "checkout-tip", max: 60, windowMs: 60_000 });
+  const thanksLimit = limiter({ name: "checkout-thanks", max: 60, windowMs: 60_000 });
+  const statusLimit = limiter({ name: "checkout-status", max: 120, windowMs: 60_000 });
   const express = expressCheckout(db, deps, {
     quote: limiter({ name: "checkout-express-quote", max: 60, windowMs: 60_000 }),
     session: limiter({ name: "checkout-express-session", max: 20, windowMs: 60_000 }),
@@ -165,6 +170,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // it must belong to this cart.
   app.post("/checkouts/cn/:token", async (c) => {
     c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, consentLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
+    if (!isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
+    if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
     const text = await readBoundedText(c.req.raw, PAGE_FORM_BODY_BYTES);
     if (text === null) return c.json({ error: "Request body too large" }, 413);
     const body = parseJson(text) as { sessionId?: unknown; acceptsMarketing?: unknown; phone?: unknown } | null;
@@ -198,6 +208,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   async function paymentRequest(c: Context, confirm: boolean, start = false) {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, paymentLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     if (!isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
     if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
     // Allow JSON escaping of the collector payload only on confirmation.
@@ -390,6 +402,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   app.post("/checkouts/cn/:token/adyen-confirm", async (c) => {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, paymentLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     if (!isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
     if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
     const text = await readBoundedText(c.req.raw, ADYEN_RETURN_BODY_BYTES);
@@ -475,6 +489,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     }
     let tip: unknown;
     if (c.req.method === "POST") {
+      const wait = await clientRetryAfter(c, tipLimit, deps.paymentsShop);
+      if (wait) return throttled(c, wait);
       // Browsers may send a null Origin on a no-referrer form navigation.
       const sameOriginForm = c.req.header("Origin") === "null" && c.req.header("Sec-Fetch-Site") === "same-origin"
         && c.req.header("Sec-Fetch-Mode") === "navigate";
@@ -560,6 +576,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     c.header("Cache-Control", "no-store");
     // The session id in this URL is the only key to the order page, so no link on it may pass it on as a referrer.
     c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, thanksLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     const sessionId = c.req.query("session_id");
     // An Adyen checkout's receipt key is its handle (src/checkout/adyen.ts adyenThanksUrl); never both keys at once.
     const handle = c.req.query("checkout_handle");
@@ -655,6 +673,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Content-Type-Options", "nosniff");
+    const wait = await clientRetryAfter(c, statusLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     const sessionId = c.req.query("session_id");
     const handle = c.req.query("checkout_handle");
     const key = handle === undefined ? sessionId : sessionId === undefined ? { checkoutHandle: handle } : undefined;

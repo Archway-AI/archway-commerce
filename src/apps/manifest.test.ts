@@ -714,4 +714,86 @@ describe("archway.app.v1 GitHub/URL source resolver", () => {
       (err: unknown) => err instanceof SourceFetchError && /redirect/i.test(err.message),
     );
   });
+
+  test("surfaces GITHUB_RATE_LIMITED with reset timestamp and SHA hint on 403 rate-limit or 429", async () => {
+    const resetEpoch = 1_800_000_000;
+    const expectedIso = new Date(resetEpoch * 1000).toISOString();
+    for (const [status, headers] of [
+      [403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetEpoch) }],
+      [429, { "x-ratelimit-reset": String(resetEpoch) }],
+    ] as const) {
+      await assert.rejects(
+        () =>
+          resolveAppSource("northwind/vip-auto-discount@main", {
+            fetchImpl: fakeFetch({
+              "https://api.github.com/repos/northwind/vip-auto-discount/commits/main": {
+                status,
+                body: "API rate limit exceeded",
+                headers: { ...headers },
+              },
+            }),
+          }),
+        (err: unknown) =>
+          err instanceof SourceFetchError &&
+          err.status === 429 &&
+          err.code === "GITHUB_RATE_LIMITED" &&
+          err.message.includes(expectedIso) &&
+          err.message.includes("owner/repo@<sha>"),
+      );
+    }
+  });
+
+  test("distinguishes commit lookup 404 from archway-app.json manifest 404", async () => {
+    await assert.rejects(
+      () =>
+        resolveAppSource("northwind/private-repo@main", {
+          fetchImpl: fakeFetch({}),
+        }),
+      (err: unknown) =>
+        err instanceof SourceFetchError &&
+        err.status === 422 &&
+        err.code === "SOURCE_NOT_FOUND" &&
+        /northwind\/private-repo/.test(err.message) &&
+        /private|missing|ref/i.test(err.message),
+    );
+
+    await assert.rejects(
+      () =>
+        resolveAppSource(`northwind/repo-without-manifest/apps/sub@${SHA_A}`, {
+          fetchImpl: fakeFetch({}),
+        }),
+      (err: unknown) =>
+        err instanceof SourceFetchError &&
+        err.status === 422 &&
+        err.code === "MANIFEST_NOT_FOUND" &&
+        err.message.includes("apps/sub/archway-app.json"),
+    );
+  });
+
+  test("joins all WriteError userErrors messages when function validation fails with multiple errors", async () => {
+    const manifest = baseZeroHostManifest();
+    const badWasm = Buffer.from("not-valid-wasm");
+    const badWasmSha = createHash("sha256").update(badWasm).digest("hex");
+    manifest.extends.commerce.functions[0].sha256 = badWasmSha;
+    const rawBase = `https://raw.githubusercontent.com/northwind/vip-auto-discount/${SHA_A}`;
+    await assert.rejects(
+      () =>
+        resolveAppSource(`northwind/vip-auto-discount@${SHA_A}`, {
+          fetchImpl: fakeFetch({
+            [`${rawBase}/archway-app.json`]: { body: JSON.stringify(manifest) },
+            [`${rawBase}/dist/vip-discount.wasm`]: { body: badWasm },
+            // Empty inputQuery + invalid wasm bytes produces multiple WriteError.userErrors entries
+            [`${rawBase}/functions/input.graphql`]: { body: "   " },
+            [`${rawBase}/blocks/vip-callout.json`]: { body: SAMPLE_BLOCK },
+            [`${rawBase}/pixels/vip.js`]: { body: SAMPLE_PIXEL },
+          }),
+        }),
+      (err: unknown) =>
+        err instanceof SourceFetchError &&
+        err.code === "FUNCTION_INVALID" &&
+        err.message.includes(";") &&
+        /input query/i.test(err.message) &&
+        /wasm/i.test(err.message),
+    );
+  });
 });

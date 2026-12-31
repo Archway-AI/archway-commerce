@@ -24,7 +24,7 @@ describe("the checkout boxes and the request's host", () => {
   after(async () => { await t?.drop(); });
 
   const post = (host: string, path: string, body: unknown) =>
-    app.request(`https://${host}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    app.request(`https://${host}${path}`, { method: "POST", headers: { "content-type": "application/json", origin: `https://${host}` }, body: JSON.stringify(body) });
   const attributes = async (id: string) => (await t.db.select({ a: checkouts.attributes }).from(checkouts).where(and(eq(checkouts.orgId, b.orgId), eq(checkouts.id, id))))[0].a;
 
   test("another shop's verified domain cannot set the marketing choice", async () => {

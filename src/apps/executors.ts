@@ -16,7 +16,7 @@ import { appInput, appView, createApp, grantedScopes, installApp, liveInstallati
 import type { Installer } from "./store.ts";
 import { cancelShopRedact, syncCompliance } from "./compliance.ts";
 import type { ComplianceUrls } from "./compliance.ts";
-import { assertSourcePin, installAppFromSource, sourceFetchErrorToUserError, upgradeAppFromSource } from "./source-install.ts";
+import { assertSourcePin, installAppFromSource, sourceFetchErrorToUserError, takeCachedResolvedSource, upgradeAppFromSource } from "./source-install.ts";
 import { resolveAppSource, type ResolvedAppSource } from "./source-resolver.ts";
 
 const body = (p: Record<string, unknown>) => object(p.body ?? {}, "body");
@@ -112,22 +112,22 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
 
   const resolvePinnedOutsideTx = async (p: Record<string, unknown>): Promise<ResolvedAppSource> => {
     const source = typeof p.source === "string" ? p.source : "";
-    let resolved: ResolvedAppSource;
-    try {
-      resolved = await resolveAppSource(source, {
-        allowInsecure: config.allowInsecure,
-        fetchImpl: config.fetch,
-        resolve: config.resolve,
-      });
-    } catch (error) {
-      sourceFetchErrorToUserError(error);
+    const expectedSha = typeof p.expectedSha === "string" ? p.expectedSha : undefined;
+    const expectedManifestSha256 = typeof p.expectedManifestSha256 === "string" ? p.expectedManifestSha256 : undefined;
+    const expectedArtifactSha256 = typeof p.expectedArtifactSha256 === "string" ? p.expectedArtifactSha256 : undefined;
+    let resolved = takeCachedResolvedSource(source, expectedSha, expectedManifestSha256, expectedArtifactSha256);
+    if (!resolved) {
+      try {
+        resolved = await resolveAppSource(source, {
+          allowInsecure: config.allowInsecure,
+          fetchImpl: config.fetch,
+          resolve: config.resolve,
+        });
+      } catch (error) {
+        sourceFetchErrorToUserError(error);
+      }
     }
-    assertSourcePin(
-      resolved,
-      typeof p.expectedSha === "string" ? p.expectedSha : undefined,
-      typeof p.expectedManifestSha256 === "string" ? p.expectedManifestSha256 : undefined,
-      typeof p.expectedArtifactSha256 === "string" ? p.expectedArtifactSha256 : undefined,
-    );
+    assertSourcePin(resolved, expectedSha, expectedManifestSha256, expectedArtifactSha256);
     return resolved;
   };
 

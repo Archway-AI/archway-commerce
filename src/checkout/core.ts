@@ -92,8 +92,12 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
   try {
     if (adyen && input.adyenHandle) return await resumeAdyen(db, deps, adyen, input.token, input.adyenHandle);
     if (!input.key) return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
-    if (input.walletReturn && deps.paypalPrimary) return await resumePayPal(db, deps, input.token, input.key, input.walletReturn);
-    if (input.walletReturn) return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
+    if (input.walletReturn) {
+      const provider = await walletReturnProvider(db, deps, input.token, input.key, input.walletReturn);
+      if (provider === "paypal") return await resumePayPal(db, deps, input.token, input.key, input.walletReturn);
+      if (provider === "braintree") return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
+      throw new CheckoutRefused("payments_unavailable", "Payment is unavailable. Please try again later.");
+    }
     if (!isCheckoutPaymentConfigured(deps, adyen)) return { kind: "not_configured" };
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
@@ -119,7 +123,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     const result = prepared.kind === "paid" ? prepared : await finishStripe(db, { ...deps, stripe }, prepared.checkout);
     if (result.kind === "redirect") return { kind: "redirect", url: result.url, ...(input.express && prepared.kind === "created" && { checkout: prepared.checkout }) };
     if (result.kind === "page") return { kind: "payment", clientSecret: result.clientSecret, sessionId: result.sessionId, checkout: result.checkout };
-    if ("free" in result && result.free) return result;
+    if ("free" in result && result.free) return input.express && prepared.kind === "created" ? { ...result, checkout: prepared.checkout } : result;
     // Stripe says an earlier session of this cart is paid, before its webhook made the order. As once the cart is completed: the receipt only in
     // the browser that paid, the paid card for anyone else. Not `free`: no confirmation is sent.
     const cart = await cartOfLink(db, deps, input.token, input.key);
@@ -181,6 +185,30 @@ async function cartOfLink(db: Db, deps: Pick<CheckoutDeps, "paymentsShop">, toke
     .where(and(eq(carts.token, token), eq(carts.keySha256, createHash("sha256").update(key).digest("hex")))).limit(2);
   const found = rows.length === 1 ? rows[0] : rows.find((row) => row.orgId === deps.paymentsShop);
   return found && servesShop(deps.paymentsShop, found.orgId) ? { orgId: found.orgId, cartId: found.id } : undefined;
+}
+
+/** Resolves the wallet provider ("paypal" | "braintree") bound to a checkout handle for a given cart link. */
+async function walletReturnProvider(
+  db: Db,
+  deps: Pick<CheckoutDeps, "paymentsShop">,
+  token: string,
+  key: string,
+  handle: string,
+): Promise<"paypal" | "braintree" | null> {
+  const keyHash = createHash("sha256").update(key).digest("hex");
+  const rows = await db.select({ orgId: carts.orgId, provider: checkouts.paymentProvider }).from(checkouts)
+    .innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
+    .where(and(
+      eq(carts.token, token),
+      eq(carts.keySha256, keyHash),
+      eq(checkouts.checkoutHandle, handle),
+      deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
+      inArray(checkouts.paymentProvider, ["paypal", "braintree"]),
+    ))
+    .limit(2);
+  const found = rows.length === 1 ? rows[0] : rows.find((row) => row.orgId === deps.paymentsShop);
+  if (!found || !servesShop(deps.paymentsShop, found.orgId)) return null;
+  return found.provider === "paypal" || found.provider === "braintree" ? found.provider : null;
 }
 
 async function paymentState(deps: CheckoutDeps, sessionId: string): Promise<PaymentAnswer> {

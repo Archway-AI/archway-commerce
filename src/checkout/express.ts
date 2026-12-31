@@ -11,7 +11,7 @@ import { clientRetryAfter, throttled } from "../http/client-limit.ts";
 import { readBoundedText } from "../http/body.ts";
 import { isAllowedBrowserOrigin, requestPublicOrigin } from "../http/request-origin.ts";
 import { applyCartMarket, rateMemo, unpackMarkets } from "../markets/store.ts";
-import { subtractMinor } from "../money/money.ts";
+import { subtractMinor, sumMinor } from "../money/money.ts";
 import type { Limiter } from "../orders/rate-limit.ts";
 import { selectRoute } from "../payments/accounts.ts";
 import { isLivePaymentsAllowed, type PaymentProviderId } from "../payments/port.ts";
@@ -150,13 +150,15 @@ function totals(checkout: Created) {
   const selectedShippingOptionId = shippingOptions[0]?.id ?? null;
   const order = checkout.deliveryOptionOrder;
   if (order) shippingOptions.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  const tenderMinor = sumMinor([checkout.giftCardMinor ?? 0n, checkout.storeCreditMinor ?? 0n]);
   return {
     ...(checkout.tipping && { tipMinor: String(checkout.tipMinor ?? 0n) }),
     currency: checkout.currency, subtotalMinor: String(checkout.subtotalMinor), discountMinor: String(checkout.discountMinor),
     shippingMinor: String(checkout.shippingMinor), taxMinor: String(checkout.taxMinor ?? 0n),
     dutyMinor: String(checkout.dutyMinor ?? 0n), importTaxMinor: String(checkout.importTaxMinor ?? 0n),
     customsFeeMinor: String(checkout.customsFeeMinor ?? 0n), giftCardMinor: String(checkout.giftCardMinor ?? 0n),
-    totalMinor: String(subtractMinor(checkout.estimatedTotalMinor ?? checkout.totalMinor, checkout.giftCardMinor ?? 0n)), taxesIncluded: !!checkout.taxesIncluded,
+    storeCreditMinor: String(checkout.storeCreditMinor ?? 0n),
+    totalMinor: String(subtractMinor(checkout.estimatedTotalMinor ?? checkout.totalMinor, tenderMinor)), taxesIncluded: !!checkout.taxesIncluded,
     shippingOptions, selectedShippingOptionId,
   };
 }
@@ -225,7 +227,7 @@ export function expressCheckout(
         const live = ratePortFromSettings(settings, deps.liveRates)
           ? await quoteSnapshotRates(db, orgId, settings, deps.liveRates, await previewCart(db, orgId, read)) : null;
         const priced = await previewCheckout(db, deps, orgId, read, selection, live);
-        if (priced.giftCards?.length || priced.taxRoute) {
+        if (priced.giftCards?.length || priced.useStoreCredit || priced.taxRoute) {
           try { await quoteTender(null, deps.stripe, priced, deps.settlementCurrency, deps.tax); }
           catch { return error(c, 422, "UNSHIPPABLE_ADDRESS", "Unable to calculate tax for this address."); }
         }

@@ -246,10 +246,11 @@ const inventoryLevelUpdate: Renderer = async (_ctx, payload) => {
 
 // ---- locations ----------------------------------------------------------------------------------
 
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+let regionNames: Intl.DisplayNames | undefined;
+const getRegionNames = () => (regionNames ??= new Intl.DisplayNames(["en"], { type: "region" }));
 const countryName = (code: string | null): string | null => {
   if (!code) return null;
-  try { return regionNames.of(code.toUpperCase()) ?? null; } catch { return null; }
+  try { return getRegionNames().of(code.toUpperCase()) ?? null; } catch { return null; }
 };
 
 const locationResource: Renderer = async (ctx, payload) => {
