@@ -19,6 +19,7 @@ import type { Shop } from "../checkout/test-support.ts";
 import {
   articles,
   blogs,
+  bundleComponents,
   collectionProducts,
   collections,
   files,
@@ -40,7 +41,7 @@ import {
 import { gid } from "../format.ts";
 import { setLogSink } from "../ops/log.ts";
 import { createApp } from "../server.ts";
-import { currencySymbol, displayName, parseProductQuery } from "./resolvers.ts";
+import { catalogResolvers, currencySymbol, displayName, parseProductQuery } from "./resolvers.ts";
 import { sitemapRoutes } from "./sitemap.ts";
 
 const TOKEN = "storefront-token-lane-e4-parity";
@@ -126,7 +127,9 @@ describe("Storefront parity and hot-path query performance", () => {
       tags: string[];
       description?: string;
       status?: "active" | "draft";
-      variantSpecs: { legacyId: bigint; title: string; priceMinor: bigint; onHand: number }[];
+      createdAt?: Date;
+      updatedAt?: Date;
+      variantSpecs: { legacyId: bigint; title: string; sku?: string; priceMinor: bigint; onHand: number }[];
     }) => {
       const id = randomUUIDv7();
       await t.db.insert(products).values({
@@ -141,6 +144,8 @@ describe("Storefront parity and hot-path query performance", () => {
         tags: spec.tags,
         status: spec.status ?? "active",
         publishedAt: past,
+        ...(spec.createdAt ? { createdAt: spec.createdAt } : {}),
+        ...(spec.updatedAt ? { updatedAt: spec.updatedAt } : {}),
       });
       for (const [i, v] of spec.variantSpecs.entries()) {
         const vid = randomUUIDv7();
@@ -150,6 +155,7 @@ describe("Storefront parity and hot-path query performance", () => {
           legacyId: v.legacyId,
           productId: id,
           title: v.title,
+          sku: v.sku ?? null,
           position: i + 1,
           priceMinor: v.priceMinor,
           currency: "USD",
@@ -174,31 +180,40 @@ describe("Storefront parity and hot-path query performance", () => {
     // - sold-out-a: "Classic Cotton Hoodie", Archway, Apparel, [featured, clearance], $20, stock 0 (availableForSale: false)
     // - sold-out-b: "Vintage Wool Coat", Heritage, Outerwear, [clearance], $80, stock 0 (availableForSale: false)
     // - in-stock-b: "Canvas Tote Bag", Heritage, Accessories, [summer], $15, stock 5 (description mentions "Hoodie" to test title: specificity)
-    await addProd({
+    const prodA = await addProd({
       legacyId: 1001n, handle: "in-stock-a", title: "Soft Cotton Hoodie", vendor: "Archway", productType: "Apparel",
-      tags: ["featured", "winter"], variantSpecs: [{ legacyId: 2001n, title: "M", priceMinor: 4000n, onHand: 10 }],
+      tags: ["featured", "winter"],
+      createdAt: new Date("2025-01-15T12:00:00Z"), updatedAt: new Date("2025-02-01T00:00:00Z"),
+      variantSpecs: [{ legacyId: 2001n, title: "M", sku: "SKU-HOOD-M", priceMinor: 4000n, onHand: 10 }],
     });
-    await addProd({
+    const prodMulti = await addProd({
       legacyId: 1002n, handle: "multi-var", title: "Trail Runner Hoodie", vendor: "Peak", productType: "Footwear",
       tags: ["featured", "outdoor"],
+      createdAt: new Date("2025-02-15T08:30:00Z"), updatedAt: new Date("2025-03-10T00:00:00Z"),
       variantSpecs: [
-        { legacyId: 2002n, title: "S", priceMinor: 3000n, onHand: 3 },
-        { legacyId: 2003n, title: "M", priceMinor: 3000n, onHand: 0 },
+        { legacyId: 2002n, title: "S", sku: "SKU-TRAIL-S", priceMinor: 3000n, onHand: 3 },
+        { legacyId: 2003n, title: "M", sku: "SKU-TRAIL-M", priceMinor: 3000n, onHand: 0 },
       ],
     });
-    await addProd({
+    const prodSoldA = await addProd({
       legacyId: 1003n, handle: "sold-out-a", title: "Classic Cotton Hoodie", vendor: "Archway", productType: "Apparel",
-      tags: ["featured", "clearance"], variantSpecs: [{ legacyId: 2004n, title: "L", priceMinor: 2000n, onHand: 0 }],
+      tags: ["featured", "clearance"],
+      createdAt: new Date("2025-03-20T00:00:00Z"), updatedAt: new Date("2025-04-01T00:00:00Z"),
+      variantSpecs: [{ legacyId: 2004n, title: "L", sku: "SKU-CLASSIC-L", priceMinor: 2000n, onHand: 0 }],
     });
     await addProd({
       legacyId: 1004n, handle: "sold-out-b", title: "Vintage Wool Coat", vendor: "Heritage", productType: "Outerwear",
-      tags: ["clearance"], variantSpecs: [{ legacyId: 2005n, title: "M", priceMinor: 8000n, onHand: 0 }],
+      tags: ["clearance"],
+      createdAt: new Date("2025-04-10T00:00:00Z"), updatedAt: new Date("2025-05-15T00:00:00Z"),
+      variantSpecs: [{ legacyId: 2005n, title: "M", sku: "SKU-COAT-M", priceMinor: 8000n, onHand: 0 }],
     });
-    await addProd({
+    const prodB = await addProd({
       legacyId: 1005n, handle: "in-stock-b", title: "Canvas Tote Bag", vendor: "Heritage", productType: "Accessories",
       tags: ["summer"], description: "Pairs great with any Cotton Hoodie",
-      variantSpecs: [{ legacyId: 2006n, title: "OS", priceMinor: 1500n, onHand: 5 }],
+      createdAt: new Date("2025-05-05T00:00:00Z"), updatedAt: new Date("2025-06-20T00:00:00Z"),
+      variantSpecs: [{ legacyId: 2006n, title: "OS", sku: "SKU-TOTE-OS", priceMinor: 1500n, onHand: 5 }],
     });
+    void [prodA, prodMulti, prodSoldA, prodB];
     await addProd({
       legacyId: 1099n, handle: "draft-hidden", title: "Draft Hoodie", vendor: "Archway", productType: "Apparel",
       tags: ["featured"], status: "draft", variantSpecs: [{ legacyId: 2099n, title: "S", priceMinor: 1000n, onHand: 5 }],
@@ -227,6 +242,14 @@ describe("Storefront parity and hot-path query performance", () => {
       await t.db.insert(collections).values({ orgId: shop.orgId, id, ...c });
       if (c.publishedAt === past) collectionGids.push(gid("Collection", c.legacyId));
     }
+
+    // Attach catalog products to summer-sale collection for disjunctive ProductFilter OR parity tests
+    await t.db.insert(collectionProducts).values([
+      { orgId: shop.orgId, collectionId: colIds[0], productId: prodA, position: 100 },
+      { orgId: shop.orgId, collectionId: colIds[0], productId: prodMulti, position: 101 },
+      { orgId: shop.orgId, collectionId: colIds[0], productId: prodSoldA, position: 102 },
+      { orgId: shop.orgId, collectionId: colIds[0], productId: prodB, position: 103 },
+    ]);
 
     // Add 20 batch products + attach to collections for Product.collections DataLoader & nodes(ids:) batching tests
     for (let i = 0; i < 20; i++) {
@@ -303,9 +326,26 @@ describe("Storefront parity and hot-path query performance", () => {
   });
 
   test("1A: products(query:) parses available_for_sale, status:active, quoted title:, and negated predicates without degrading into literal words", async () => {
-    assert.deepEqual(parseProductQuery("available_for_sale:true"), { search: null, filters: [{ availableForSale: true }] });
-    assert.deepEqual(parseProductQuery("status:active AND available_for_sale:true"), { search: null, filters: [{ availableForSale: true }] });
-    assert.deepEqual(parseProductQuery('title:"Soft Cotton Hoodie" -tag:clearance'), { search: null, filters: [{ title: "Soft Cotton Hoodie" }, { notTag: "clearance" }] });
+    assert.deepEqual(parseProductQuery("available_for_sale:true"), {
+      search: null,
+      filters: [{ queryExpr: { op: "atom", atom: { kind: "available_for_sale", value: true } } }],
+    });
+    assert.deepEqual(parseProductQuery("status:active AND available_for_sale:true"), {
+      search: null,
+      filters: [{ queryExpr: { op: "atom", atom: { kind: "available_for_sale", value: true } } }],
+    });
+    assert.deepEqual(parseProductQuery('title:"Soft Cotton Hoodie" -tag:clearance'), {
+      search: null,
+      filters: [{
+        queryExpr: {
+          op: "and",
+          items: [
+            { op: "atom", atom: { kind: "title", value: "Soft Cotton Hoodie" } },
+            { op: "not", item: { op: "atom", atom: { kind: "tag", value: "clearance" } } },
+          ],
+        },
+      }],
+    });
 
     const handlesOf = async (query: string) => {
       const data = await call<{ products: { nodes: { handle: string; availableForSale: boolean }[] } }>(
@@ -348,6 +388,83 @@ describe("Storefront parity and hot-path query performance", () => {
 
     const exclTitle = await handlesOf('title:Hoodie -title:"Trail Runner"');
     assert.deepEqual(exclTitle.map((p) => p.handle), ["in-stock-a", "sold-out-a"]);
+
+    // AND intersection across same-kind predicates (never OR'd like facet ProductFilter)
+    assert.deepEqual((await handlesOf("tag:featured AND tag:winter")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("tag:featured tag:winter")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("vendor:Archway AND vendor:Peak")).map((p) => p.handle), []);
+
+    // OR union, OR-before-AND precedence, parentheses, and negated groups
+    assert.deepEqual((await handlesOf("tag:winter OR tag:summer")).map((p) => p.handle), ["in-stock-a", "in-stock-b"]);
+    assert.deepEqual((await handlesOf("tag:winter OR tag:outdoor vendor:Peak")).map((p) => p.handle), ["multi-var"]);
+    assert.deepEqual((await handlesOf("(tag:featured AND vendor:Peak) OR handle:in-stock-b")).map((p) => p.handle), ["multi-var", "in-stock-b"]);
+    assert.deepEqual((await handlesOf("tag:featured NOT (tag:clearance OR vendor:Peak)")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("tag:featured -(tag:clearance OR vendor:Peak)")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual(await handlesOf("(tag:featured"), []);
+    assert.deepEqual(await handlesOf("tag:featured)"), []);
+    assert.deepEqual(await handlesOf("()"), []);
+
+    // Dotted & variant fields: variants.sku, sku, variants.price, price
+    assert.deepEqual((await handlesOf("variants.sku:SKU-HOOD-M")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("sku:SKU-TRAIL-*")).map((p) => p.handle), ["multi-var"]);
+    assert.deepEqual((await handlesOf("variants.price:>30")).map((p) => p.handle), ["in-stock-a", "sold-out-b"]);
+    assert.deepEqual((await handlesOf("variants.price:>=30")).map((p) => p.handle), ["in-stock-a", "multi-var", "sold-out-b"]);
+    assert.deepEqual((await handlesOf("price:<=20 -tag:batch")).map((p) => p.handle), ["sold-out-a", "in-stock-b"]);
+    assert.deepEqual((await handlesOf("price:<20 -tag:batch")).map((p) => p.handle), ["in-stock-b"]);
+    assert.deepEqual((await handlesOf("price:40")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("variants.price:>=20 AND variants.price:<=40")).map((p) => p.handle), ["in-stock-a", "multi-var", "sold-out-a"]);
+    assert.deepEqual(await handlesOf("price:notanumber"), []);
+
+    // Date fields: created_at, updated_at
+    assert.deepEqual((await handlesOf("created_at:2025-02-15")).map((p) => p.handle), ["multi-var"]);
+    assert.deepEqual((await handlesOf("created_at:>=2025-03-01 AND created_at:<2025-05-01 -tag:batch")).map((p) => p.handle), ["sold-out-a", "sold-out-b"]);
+    assert.deepEqual((await handlesOf("updated_at:>2025-05-01T00:00:00Z -tag:batch")).map((p) => p.handle), ["sold-out-b", "in-stock-b"]);
+    assert.deepEqual((await handlesOf("updated_at:<=2025-03-10T00:00:00Z -tag:batch")).map((p) => p.handle), ["in-stock-a", "multi-var"]);
+    assert.deepEqual(await handlesOf("created_at:not-a-date"), []);
+
+    // id: and handle:
+    assert.deepEqual((await handlesOf("id:1001")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("id:gid://shopify/Product/1002")).map((p) => p.handle), ["multi-var"]);
+    assert.deepEqual((await handlesOf("id:>1002 AND id:<=1005")).map((p) => p.handle), ["sold-out-a", "sold-out-b", "in-stock-b"]);
+    assert.deepEqual(await handlesOf("id:99999999999999999999999999"), []);
+    assert.deepEqual((await handlesOf("handle:in-stock-a")).map((p) => p.handle), ["in-stock-a"]);
+    assert.deepEqual((await handlesOf("handle:in-stock*")).map((p) => p.handle), ["in-stock-a", "in-stock-b"]);
+
+    // Disjunctive facet OR semantics remain intact for collection.products(filters:) and search(productFilters:)
+    const colDisjunctive = await call<{ collection: { products: { nodes: { handle: string }[] } } }>(
+      `query { collection(handle: "summer-sale") { products(first: 20, sortKey: ID, filters: [{ tag: "winter" }, { tag: "summer" }]) { nodes { handle } } } }`,
+    );
+    assert.deepEqual(colDisjunctive.collection.products.nodes.map((p) => p.handle), ["in-stock-a", "in-stock-b"]);
+    const searchDisjunctive = await call<{ search: { nodes: { handle?: string }[] } }>(
+      `query { search(query: "Hoodie", first: 20, types: [PRODUCT], productFilters: [{ productVendor: "Archway" }, { productVendor: "Peak" }]) { nodes { ... on Product { handle } } } }`,
+    );
+    assert.deepEqual(searchDisjunctive.search.nodes.map((p) => p.handle), ["in-stock-a", "multi-var", "sold-out-a"]);
+  });
+
+  test("1D: predictiveSearch(unavailableProducts: LAST) avoids duplicating partially-in-stock products and clamps negative limits", async () => {
+    const runPredictive = (unavailableProducts: "HIDE" | "LAST" | "SHOW", limit = 10) =>
+      call<{ predictiveSearch: { products: { handle: string }[] } }>(
+        `query($q: String!, $limit: Int, $unavailableProducts: SearchUnavailableProductsType) {
+          predictiveSearch(query: $q, limit: $limit, types: [PRODUCT], unavailableProducts: $unavailableProducts) {
+            products { handle }
+          }
+        }`,
+        { q: "Hoodie", limit, unavailableProducts },
+      ).then((d) => d.predictiveSearch.products.map((p) => p.handle));
+
+    // multi-var has one in-stock variant and one sold-out variant: under LAST it must appear ONCE (with available products), never duplicated.
+    assert.deepEqual(await runPredictive("LAST"), ["in-stock-a", "multi-var", "in-stock-b", "sold-out-a"]);
+    assert.deepEqual(await runPredictive("HIDE"), ["in-stock-a", "multi-var", "in-stock-b"]);
+    assert.deepEqual(await runPredictive("SHOW"), ["in-stock-a", "multi-var", "sold-out-a", "in-stock-b"]);
+
+    // Direct resolver invocation clamps negative/zero limits to 0 (returning [] instead of N - 1) and caps >10 at 10.
+    const directCtx = { db: t.db, orgId: shop.orgId, country: null, language: null };
+    const neg = (await catalogResolvers.QueryRoot.predictiveSearch(null, { query: "Hoodie", limit: -1, types: ["PRODUCT"] }, directCtx, null)) as { products: unknown[] };
+    assert.deepEqual(neg.products, []);
+    const zero = (await catalogResolvers.QueryRoot.predictiveSearch(null, { query: "Hoodie", limit: 0, types: ["PRODUCT"] }, directCtx, null)) as { products: unknown[] };
+    assert.deepEqual(zero.products, []);
+    const over = (await catalogResolvers.QueryRoot.predictiveSearch(null, { query: "Batch", limit: 99, types: ["PRODUCT"] }, directCtx, null)) as { products: unknown[] };
+    assert.equal(over.products.length, 10);
   });
 
   test("1B: collections(query:) filters by title:, handle:, plain text, negation, and relevance", async () => {
@@ -730,5 +847,119 @@ describe("Storefront parity and hot-path query performance", () => {
     const gzBytes = Buffer.from(await gzRes.arrayBuffer());
     assert.equal(gunzipSync(gzBytes).toString("utf8"), plainXml);
     tc.diagnostic(`large sitemap XML (${Buffer.byteLength(plainXml)}B): br=${brBytes.length}B, gzip=${gzBytes.length}B`);
+  });
+
+  test("5A: ProductVariant.components and ProductVariant.groupedBy batch owner lookups via tickBatch", async (tc) => {
+    const batchVariants = await t.db
+      .select({ id: variants.id, legacyId: variants.legacyId })
+      .from(variants)
+      .where(eq(variants.orgId, shop.orgId));
+    const byLegacy = new Map(batchVariants.map((v) => [v.legacyId, v.id]));
+    const pairs = Array.from({ length: 10 }, (_, i) => ({
+      orgId: shop.orgId,
+      bundleVariantId: byLegacy.get(6000n + BigInt(i))!,
+      componentVariantId: byLegacy.get(6010n + BigInt(i))!,
+      quantity: 2,
+      position: 0,
+    }));
+    await t.db.insert(bundleComponents).values(pairs);
+    try {
+      const { result: compRes, statements: compStmts } = await captureStatements(() =>
+        call<{
+          products: {
+            nodes: {
+              handle: string;
+              variants: { nodes: { components: { nodes: { quantity: number; productVariant: { id: string } }[] } }[] };
+            }[];
+          };
+        }>(
+          `query {
+            products(first: 10, query: "id:>=5000 AND id:<5010", sortKey: ID) {
+              nodes { handle variants(first: 5) { nodes { components(first: 5) { nodes { quantity productVariant { id } } } } } }
+            }
+          }`,
+        ),
+      );
+      assert.equal(compRes.products.nodes.length, 10);
+      for (let i = 0; i < 10; i++) {
+        assert.deepEqual(compRes.products.nodes[i].variants.nodes[0].components.nodes, [
+          { quantity: 2, productVariant: { id: gid("ProductVariant", 6010n + BigInt(i)) } },
+        ]);
+      }
+      const compVariantReads = applicationReads(compStmts).filter((s) => /from "base"\."cm__variants"/.test(s));
+      tc.diagnostic(`ProductVariant.components across 10 bundles ran ${compVariantReads.length} variant-owner lookup query`);
+      assert.equal(compVariantReads.length, 1, `expected 1 batched variant-owner lookup for 10 bundles, got ${compVariantReads.length}`);
+
+      const { result: groupRes, statements: groupStmts } = await captureStatements(() =>
+        call<{
+          products: {
+            nodes: {
+              handle: string;
+              variants: { nodes: { groupedBy: { nodes: { id: string }[] } }[] };
+            }[];
+          };
+        }>(
+          `query {
+            products(first: 10, query: "id:>=5010 AND id:<5020", sortKey: ID) {
+              nodes { handle variants(first: 5) { nodes { groupedBy(first: 5) { nodes { id } } } } }
+            }
+          }`,
+        ),
+      );
+      assert.equal(groupRes.products.nodes.length, 10);
+      for (let i = 0; i < 10; i++) {
+        assert.deepEqual(groupRes.products.nodes[i].variants.nodes[0].groupedBy.nodes, [
+          { id: gid("ProductVariant", 6000n + BigInt(i)) },
+        ]);
+      }
+      const groupVariantReads = applicationReads(groupStmts).filter((s) => /from "base"\."cm__variants"/.test(s));
+      tc.diagnostic(`ProductVariant.groupedBy across 10 components ran ${groupVariantReads.length} variant-owner lookup query`);
+      assert.equal(groupVariantReads.length, 1, `expected 1 batched variant-owner lookup for 10 components, got ${groupVariantReads.length}`);
+    } finally {
+      await t.db.delete(bundleComponents).where(eq(bundleComponents.orgId, shop.orgId));
+    }
+  });
+
+  test("5B: Blog.articles and Blog.authors batch across blogs(first: N) into a single SQL query", async (tc) => {
+    const past = new Date("2025-01-01T00:00:00Z");
+    const extraBlogIds: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const blogId = randomUUIDv7();
+      extraBlogIds.push(blogId);
+      await t.db.insert(blogs).values({
+        orgId: shop.orgId, id: blogId, legacyId: 8500n + BigInt(i), handle: `batch-blog-${i}`, title: `Batch Blog ${i}`, publishedAt: past,
+      });
+      await t.db.insert(articles).values([
+        { orgId: shop.orgId, id: randomUUIDv7(), blogId, legacyId: 8600n + BigInt(i * 2), handle: `post-a-${i}`, title: `Post A ${i}`, authorName: `Author ${i}`, contentHtml: "<p>A</p>", publishedAt: past },
+        { orgId: shop.orgId, id: randomUUIDv7(), blogId, legacyId: 8601n + BigInt(i * 2), handle: `post-b-${i}`, title: `Post B ${i}`, authorName: `Author ${i}`, contentHtml: "<p>B</p>", publishedAt: past },
+      ]);
+    }
+    try {
+      const { result, statements } = await captureStatements(() =>
+        call<{
+          blogs: { nodes: { handle: string; authors: { name: string }[]; articles: { nodes: { title: string }[] } }[] };
+        }>(
+          `query {
+            blogs(first: 20) {
+              nodes { handle authors { name } articles(first: 5) { nodes { title } } }
+            }
+          }`,
+        ),
+      );
+      const batchNodes = result.blogs.nodes.filter((b) => b.handle.startsWith("batch-blog-"));
+      assert.equal(batchNodes.length, 8);
+      for (let i = 0; i < 8; i++) {
+        assert.deepEqual(batchNodes[i].authors, [{ name: `Author ${i}` }]);
+        assert.deepEqual(batchNodes[i].articles.nodes, [{ title: `Post A ${i}` }, { title: `Post B ${i}` }]);
+      }
+      const articleReads = applicationReads(statements).filter((s) => /cm__articles/.test(s));
+      tc.diagnostic(`blogs(first: 20) articles + authors ran ${articleReads.length} article SQL query`);
+      assert.equal(articleReads.length, 1, `expected 1 batched cm__articles query for blogs + authors, got ${articleReads.length}`);
+    } finally {
+      for (const blogId of extraBlogIds) {
+        await t.db.delete(articles).where(eq(articles.blogId, blogId));
+        await t.db.delete(blogs).where(eq(blogs.id, blogId));
+      }
+    }
   });
 });

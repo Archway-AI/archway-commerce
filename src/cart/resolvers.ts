@@ -4,6 +4,7 @@ import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
 import { GraphQLError, isObjectType } from "graphql";
 import { createCatalogPort } from "../catalog/port.ts";
 import { loadVariantNodes } from "../catalog/resolvers.ts";
+import type { ShownPrices } from "../catalog/market-pricing.ts";
 import { storefrontOrigin } from "../content/common.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { customerAddresses, orderLines, orders } from "../db/schema.ts";
@@ -25,7 +26,7 @@ import type { Attribute, DeliveryAddress } from "../db/schema.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { checkoutLink } from "../checkout/origin.ts";
 import { checkoutOriginOrThrow } from "../ops/deployment.ts";
-import { amountIn, compareAtPrice, unitPrice } from "../markets/store.ts";
+import { compareAtPrice, readFixedPrices, unitPrice, type Presentment } from "../markets/store.ts";
 
 function money(minor: bigint | string, currencyCode: string) {
   return { __typename: "MoneyV2", ...formatMoney(minor, currencyCode) };
@@ -58,8 +59,13 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   // Once the buyer has picked delivery, the total holds the shipping picked (Shopify's); before, it is the items only.
   const shippingPicked = cart.deliveryAddress ? pickedShippingMinor(pricing, cart.selectedDeliveryOptions) : null;
   const afterDiscounts = sumMinor([pricing.totalMinor, shippingPicked ?? 0n]);
-  let remainingForCards = afterDiscounts;
-  const giftCardPays = pricing.giftCardMinor < afterDiscounts ? pricing.giftCardMinor : afterDiscounts;
+  // A gift card can never pay toward purchasing a gift-card product, even before shipping is picked.
+  const giftCardLinesMinor = sumMinor(
+    entries.flatMap(({ variant }, i) => (variant.isGiftCard ? [pricing.lines[i]!.totalMinor] : [])),
+  );
+  const giftCardEligibleMinor = positiveMinor(subtractMinor(afterDiscounts, giftCardLinesMinor));
+  let remainingForCards = giftCardEligibleMinor;
+  const giftCardPays = pricing.giftCardMinor < giftCardEligibleMinor ? pricing.giftCardMinor : giftCardEligibleMinor;
   const cost = {
     subtotalAmount,
     totalAmount: money(afterDiscounts - giftCardPays, currency),
@@ -110,6 +116,101 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
   let catalogProducts: ReturnType<ReturnType<typeof createCatalogPort>["products"]> | undefined;
   const loadCatalogProducts = () => catalogProducts ??= createCatalogPort(ctx.db, ctx.orgId)
     .products({ ids: [...new Set(entries.flatMap(({ variant }) => [variant.productId, ...variant.components.map((c) => c.variant.productId)]))] });
+  let componentPresentment: Promise<Presentment | null> | undefined;
+  const loadComponentPresentment = () => componentPresentment ??= (async () => {
+    if (!market) return null;
+    const missing = [...new Set(entries.flatMap(({ variant }) => variant.components.map((c) => c.variant.id)))]
+      .filter((id) => !market.fixed.has(id));
+    if (!missing.length) return market;
+    const fixed = await readFixedPrices(ctx.db, ctx.orgId, market.marketId, missing);
+    return fixed.size ? { ...market, fixed: new Map([...market.fixed, ...fixed]) } : market;
+  })();
+  const cartShownPrices = (
+    p: Presentment | null,
+    variantId: string,
+    priceMinor: string,
+    compareAtMinor: string | null,
+  ): ShownPrices => {
+    if (!p) {
+      return {
+        presentment: null,
+        currency,
+        price: BigInt(priceMinor),
+        compareAt: compareAtMinor === null ? null : BigInt(compareAtMinor),
+        fixed: false,
+      };
+    }
+    return {
+      presentment: p,
+      currency: p.currency,
+      price: unitPrice(p, variantId, BigInt(priceMinor)),
+      compareAt: compareAtPrice(p, variantId, compareAtMinor === null ? null : BigInt(compareAtMinor)),
+      fixed: p.fixed.has(variantId),
+    };
+  };
+  // Unpublished products and bundle components can still have saved cart lines that the buyer needs to see and remove.
+  const unpublishedVariantNode = (
+    fallback: {
+      id: string;
+      legacyId: string;
+      productId: string;
+      title: string;
+      sku: string | null;
+      priceMinor: string;
+      compareAtMinor: string | null;
+      currency: string;
+      requiresShipping: boolean;
+      product: { id: string; legacyId: string; title: string; handle: string; vendor: string; productType: string; tags?: string[] };
+      selectedOptions: { name: string; value: string }[];
+      image: { id: string | null; imageLegacyId: string | null; url: string; altText: string | null; width: number | null; height: number | null } | null;
+    },
+    cartPricing: ShownPrices,
+  ) => {
+    const mediaItem = fallback.image && { ...fallback.image, alt: fallback.image.altText, kind: "image" as const };
+    return {
+      __typename: "ProductVariant" as const,
+      id: fallback.id,
+      legacyId: fallback.legacyId,
+      ownerId: fallback.productId,
+      title: fallback.title,
+      sku: fallback.sku,
+      barcode: null,
+      position: 1,
+      available: false,
+      sellable: null,
+      backorder: false,
+      taxable: false,
+      requiresShipping: fallback.requiresShipping,
+      weightGrams: null,
+      currency: fallback.currency,
+      priceMinor: fallback.priceMinor,
+      compareAtMinor: fallback.compareAtMinor,
+      mediaId: mediaItem?.id ?? null,
+      components: [],
+      groupedBy: [],
+      valueIndexes: fallback.selectedOptions.map(() => 0),
+      cartPricing,
+      product: {
+        ...fallback.product,
+        id: fallback.productId,
+        tags: fallback.product.tags ?? [],
+        description: "",
+        descriptionHtml: "",
+        isGiftCard: false,
+        category: null,
+        seoTitle: null,
+        seoDescription: null,
+        publishedAt: null,
+        createdAt: new Date(0),
+        updatedAt: new Date(0),
+        combinedListingParentId: null,
+        options: fallback.selectedOptions.map(({ name, value }) => ({ name, values: [{ name: value }] })),
+        media: mediaItem ? [mediaItem] : [],
+        extraMedia: [],
+        variants: [],
+      },
+    };
+  };
 
   const nodes = entries.map(({ line, variant, plan }, index) => {
     const priced = pricing.lines[index];
@@ -157,6 +258,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
           const title = line.transform?.title;
           const image = line.transform?.imageUrl && variant.image;
           return { ...liveVariant, __typename: "ProductVariant",
+            cartPricing: cartShownPrices(market, liveVariant.id, liveVariant.priceMinor, liveVariant.compareAtMinor),
             ...(title ? { title } : {}),
             ...(image ? { mediaId: null } : {}),
             ...(line.transform?.components ? { available } : {}),
@@ -164,26 +266,10 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
           };
         }
 
-        // Unpublished products can still have saved cart lines that the buyer needs to see and remove.
-        const image = variant.image && { ...variant.image, alt: variant.image.altText, kind: "image" };
-        return {
-          ...merchandise,
-          legacyId: variant.legacyId,
-          available: false,
-          currency: variant.currency,
-          priceMinor: variant.priceMinor,
-          compareAtMinor: variant.compareAtMinor,
-          mediaId: image?.id ?? null,
-          valueIndexes: variant.selectedOptions.map(() => 0),
-          product: {
-            ...variant.product,
-            id: variant.productId,
-            options: variant.selectedOptions.map(({ name, value }) => ({ name, values: [{ name: value }] })),
-            media: image ? [image] : [],
-            extraMedia: [],
-            variants: [],
-          },
-        };
+        return unpublishedVariantNode(
+          variant,
+          cartShownPrices(market, variant.id, variant.priceMinor, variant.compareAtMinor),
+        );
       },
       // The plan the line is bought on: its price per unit before the plan is what the allocation says it replaces.
       // Its price per delivery is the line's own unit price, which takes a scheduled sale: the price checkout charges and the contract keeps.
@@ -204,17 +290,34 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
       const componentCost = { amountPerQuantity: perUnit, compareAtAmountPerQuantity: null, subtotalAmount: money(subtotals[k], currency), totalAmount: money(totals[k], currency) };
       const componentMerchandise = {
         __typename: "ProductVariant", id: gid("ProductVariant", component.variant.legacyId), title: component.variant.title, sku: component.variant.sku, image: null,
-        product: component.variant.product, selectedOptions: [], price: money(market ? amountIn(market, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: component.availableForSale ?? available,
+        product: component.variant.product, selectedOptions: [], price: money(market ? unitPrice(market, component.variant.id, BigInt(component.variant.priceMinor)) : BigInt(component.variant.priceMinor), currency), compareAtPrice: null, availableForSale: component.availableForSale ?? available,
       };
       return {
         __typename: "CartLine", id: lineGid(cart.token, `${line.id}-component-${k}`), quantity, attributes: component.attributes ?? [] as Attribute[], cost: componentCost,
         estimatedCost: { ...componentCost, amount: perUnit, compareAtAmount: null }, discountAllocations: [],
         instructions: { canRemove: false, canUpdateQuantity: false }, merchandise: componentMerchandise, requiresShipping: component.requiresShipping ?? variant.requiresShipping,
         async catalogMerchandise() {
-          const products = await loadCatalogProducts();
+          const [products, compMarket] = await Promise.all([loadCatalogProducts(), loadComponentPresentment()]);
           const product = products.find((p) => p?.id === component.variant.productId);
           const liveVariant = product?.variants.find((item) => item.id === component.variant.id);
-          return liveVariant && product ? { ...liveVariant, __typename: "ProductVariant", product } : componentMerchandise;
+          if (liveVariant && product) {
+            return {
+              ...liveVariant,
+              __typename: "ProductVariant",
+              cartPricing: cartShownPrices(compMarket, liveVariant.id, liveVariant.priceMinor, liveVariant.compareAtMinor),
+              product,
+            };
+          }
+          return unpublishedVariantNode(
+            {
+              ...component.variant,
+              compareAtMinor: null,
+              requiresShipping: component.requiresShipping ?? variant.requiresShipping,
+              selectedOptions: [],
+              image: null,
+            },
+            cartShownPrices(compMarket, component.variant.id, component.variant.priceMinor, null),
+          );
         },
         sellingPlanAllocation: null, parentRelationship: { parent: node }, lineComponents: [],
       };
@@ -352,8 +455,11 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
 type Cart = ReturnType<typeof presentCart>;
 type PageArgs = { first?: number | null; last?: number | null; after?: string | null; before?: string | null; reverse?: boolean | null };
 
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
-const countryName = (code: string) => { try { return regionNames.of(code) ?? code; } catch { return code; } };
+let regionNames: Intl.DisplayNames | undefined;
+const countryName = (code: string) => {
+  try { return (regionNames ??= new Intl.DisplayNames(["en"], { type: "region" })).of(code) ?? code; }
+  catch { return code; }
+};
 
 function cartDeliveryAddress(address: DeliveryAddress) {
   const name = [address.firstName, address.lastName].filter(Boolean).join(" ") || null;

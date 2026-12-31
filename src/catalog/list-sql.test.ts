@@ -313,7 +313,7 @@ describe("product lists paged in SQL answer what the in-memory lists answered", 
           const limitScope = pick([null, "EACH", "ALL"]), unavailableProducts = pick([null, "HIDE", "LAST", "SHOW"]);
           const types = pick([null, ["PRODUCT"], ["PRODUCT", "PAGE", "COLLECTION"], ["PAGE"]]);
           const got = (await graphql(shop, PREDICTIVE, { query, limit, limitScope, types, unavailableProducts })).predictiveSearch;
-          const find = (available?: boolean) => oldListProducts(t.db, shop.orgId, { search: query, sortKey: "RELEVANCE", filters: available == null ? [] : [{ available }] });
+          const find = (available?: boolean) => oldListProducts(t.db, shop.orgId, { search: query, sortKey: "RELEVANCE", filters: available == null ? [] : [{ availableForSale: available }] });
           const mode = unavailableProducts ?? "HIDE";
           const wants = (type: string) => !types?.length || types.includes(type);
           const refs = !wants("PRODUCT") ? [] : mode === "SHOW" ? await find() : mode === "LAST" ? [...(await find(true)), ...(await find(false))] : await find(true);

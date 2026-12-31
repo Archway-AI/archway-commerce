@@ -1,7 +1,7 @@
 // Catalog data port: the only module that touches the database for storefront reads.
 // It returns plain domain objects (camelCase, money in minor units as strings, ids as uuid + legacyId).
 // Resolvers never see rows, so the port can later move behind another host without touching them.
-import { and, asc, desc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, lte, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, ilike, inArray, isNotNull, isNull, lt, lte, not, or, sql } from "drizzle-orm";
 import type { AnyColumn, SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Queryable } from "../db/client.ts";
@@ -84,21 +84,35 @@ export type Article = {
 };
 export type Policy = { kind: string; legacyId: string; title: string; handle: string; bodyHtml: string };
 
+export type ProductQueryComparator = "" | ">" | ">=" | "<" | "<=";
+export type ProductQueryAtom =
+  | { kind: "word"; value: string }
+  | { kind: "vendor"; value: string }
+  | { kind: "product_type"; value: string }
+  | { kind: "tag"; value: string }
+  | { kind: "title"; value: string }
+  | { kind: "handle"; value: string }
+  | { kind: "sku"; value: string }
+  | { kind: "id"; op: ProductQueryComparator; value: string }
+  | { kind: "available_for_sale"; value: boolean }
+  | { kind: "price"; op: ProductQueryComparator; value: number }
+  | { kind: "date"; field: "created_at" | "updated_at"; op: ProductQueryComparator; value: string }
+  | { kind: "boolean"; value: boolean };
+export type ProductQueryExpr =
+  | { op: "and"; items: ProductQueryExpr[] }
+  | { op: "or"; items: ProductQueryExpr[] }
+  | { op: "not"; item: ProductQueryExpr }
+  | { op: "atom"; atom: ProductQueryAtom };
+
 export type ProductFilter = {
   available?: boolean | null; price?: { min?: number | null; max?: number | null } | null;
   productType?: string | null; productVendor?: string | null; tag?: string | null;
   variantOption?: { name: string; value: string } | null;
   category?: { id: string } | null;
   productMetafield?: MetafieldFilter | null; variantMetafield?: MetafieldFilter | null; taxonomyMetafield?: MetafieldFilter | null;
-  /** Internal query-string predicates parsed from `products(query:)` and `search(unavailableProducts:)`. */
+  /** Internal predicates parsed from `products(query:)` and `search(unavailableProducts:)` / `predictiveSearch(unavailableProducts:)`. */
   availableForSale?: boolean | null;
-  title?: string | null;
-  notTitle?: string | null;
-  notTag?: string | null;
-  notProductVendor?: string | null;
-  notProductType?: string | null;
-  notWord?: string | null;
-  impossible?: boolean | null;
+  queryExpr?: ProductQueryExpr | null;
 };
 export type MetafieldFilter = { namespace: string; key: string; value: string };
 export type ProductListQuery = {
@@ -214,6 +228,7 @@ const validLegacyIds = (ids: readonly string[]): bigint[] => {
 };
 const escapeLike = (value: string) => value.replace(/[\\%_]/g, "\\$&");
 const containsLike = (value: string) => `%${escapeLike(value).replace(/\*/g, "%")}%`;
+const wildcardLike = (value: string) => escapeLike(value).replace(/\*/g, "%");
 
 /** The most words of a search text that are searched for. Our own figure: Shopify documents none. */
 const MAX_SEARCH_WORDS = 100;
@@ -311,7 +326,7 @@ export function listOrder(q: ProductListQuery): ListOrder {
   if (key === "RELEVANCE" && q.search && q.pins?.length) {
     return { key: "RELEVANCE_PINNED", kind: "numeric", keys: [sql`coalesce(array_position(${pinArray(q.pins)}, p.id), ${q.pins.length + 1})::bigint`, sql`p.legacy_id`] };
   }
-  if (key === "RELEVANCE") key = q.search ? "ID" : "POSITION";
+  if (key === "RELEVANCE") key = q.search || q.filters?.some((f) => f.queryExpr && queryExprHasPositiveWord(f.queryExpr)) ? "ID" : "POSITION";
   const id = sql`p.legacy_id`;
   switch (key) {
     // Outside a collection no product has a position, so all tie and the creation time decides.
@@ -513,6 +528,100 @@ function priceFilterSql(orgId: string, range: { min: bigint | null; max: bigint 
   );
 }
 
+const queryComparators = { ">": gt, ">=": gte, "<": lt, "<=": lte, "": eq } as const;
+
+export function queryExprHasPrice(expr: ProductQueryExpr): boolean {
+  switch (expr.op) {
+    case "atom": return expr.atom.kind === "price";
+    case "not": return queryExprHasPrice(expr.item);
+    case "and": case "or": return expr.items.some(queryExprHasPrice);
+  }
+}
+
+export function queryExprHasPositiveWord(expr: ProductQueryExpr, negated = false): boolean {
+  switch (expr.op) {
+    case "atom": return !negated && expr.atom.kind === "word";
+    case "not": return queryExprHasPositiveWord(expr.item, !negated);
+    case "and": case "or": return expr.items.some((item) => queryExprHasPositiveWord(item, negated));
+  }
+}
+
+function queryAtomSql(orgId: string, atom: ProductQueryAtom, currency: string, presentment: Presentment | null): SQL {
+  switch (atom.kind) {
+    case "boolean":
+      return atom.value ? sql`true` : sql`false`;
+    case "word": {
+      const tokens = searchTokens(atom.value);
+      return tokens.length ? sql`(${sql.join(tokens.map((t) => sql`(${wordMatch(t)})`), sql` and `)})` : sql`true`;
+    }
+    case "vendor":
+      return atom.value.includes("*") ? ilike(p.vendor, wildcardLike(atom.value)) : sql`lower(p.vendor) = lower(${atom.value})`;
+    case "product_type":
+      return atom.value.includes("*") ? ilike(p.productType, wildcardLike(atom.value)) : sql`lower(p.product_type) = lower(${atom.value})`;
+    case "tag":
+      return atom.value.includes("*")
+        ? sql`exists (select 1 from unnest(p.tags) t where t ilike ${wildcardLike(atom.value)})`
+        : sql`exists (select 1 from unnest(p.tags) t where lower(t) = lower(${atom.value}))`;
+    case "title":
+      return ilike(p.title, containsLike(atom.value));
+    case "handle":
+      return atom.value.includes("*") ? ilike(p.handle, wildcardLike(atom.value)) : sql`lower(p.handle) = lower(${atom.value})`;
+    case "sku":
+      return listedVariantExists(
+        orgId,
+        atom.value.includes("*")
+          ? sql`v.sku is not null and v.sku ilike ${wildcardLike(atom.value)}`
+          : sql`v.sku is not null and lower(v.sku) = lower(${atom.value})`,
+      );
+    case "available_for_sale": {
+      const hasAvailable = listedVariantExists(orgId, variantAvailable(orgId));
+      return atom.value ? hasAvailable : sql`not ${hasAvailable}`;
+    }
+    case "id": {
+      const parsedGid = parseGid(atom.value);
+      if (parsedGid && parsedGid.type !== "Product") return sql`false`;
+      const legacyId = legacyIdFromString(parsedGid ? parsedGid.id : atom.value);
+      if (legacyId === null) return sql`false`;
+      return queryComparators[atom.op](p.legacyId, legacyId);
+    }
+    case "price": {
+      const minor = priceBound(atom.value, presentment?.currency ?? currency);
+      if (atom.op === ">") {
+        if (minor === MAX_BIGINT) return sql`false`;
+        return priceFilterSql(orgId, { min: sumMinor([minor, 1n]), max: null }, presentment);
+      }
+      if (atom.op === "<") {
+        if (minor === MIN_BIGINT) return sql`false`;
+        return priceFilterSql(orgId, { min: null, max: subtractMinor(minor, 1n) }, presentment);
+      }
+      const range = atom.op === ">="
+        ? { min: minor, max: null }
+        : atom.op === "<="
+          ? { min: null, max: minor }
+          : { min: minor, max: minor };
+      return priceFilterSql(orgId, range, presentment);
+    }
+    case "date": {
+      const date = new Date(atom.value);
+      const column = atom.field === "created_at" ? p.createdAt : p.updatedAt;
+      if (Number.isNaN(date.getTime())) return sql`false`;
+      if (!atom.op && /^\d{4}-\d{2}-\d{2}$/.test(atom.value)) {
+        return and(gte(column, date), lt(column, new Date(date.getTime() + 86_400_000)))!;
+      }
+      return queryComparators[atom.op](column, date);
+    }
+  }
+}
+
+export function productQuerySql(orgId: string, expr: ProductQueryExpr, currency: string, presentment: Presentment | null): SQL {
+  switch (expr.op) {
+    case "atom": return queryAtomSql(orgId, expr.atom, currency, presentment);
+    case "not": return not(productQuerySql(orgId, expr.item, currency, presentment));
+    case "and": return expr.items.length ? and(...expr.items.map((x) => productQuerySql(orgId, x, currency, presentment)))! : sql`true`;
+    case "or": return expr.items.length ? or(...expr.items.map((x) => productQuerySql(orgId, x, currency, presentment)))! : sql`false`;
+  }
+}
+
 /**
  * The SQL of each product filter, grouped the way Shopify combines them: values of one kind (one option name, one metafield) are alternatives,
  * different kinds all have to hold, and only the first price range counts. The keys name the facet a group belongs to, so a facet can
@@ -528,7 +637,7 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
       add("available", listedVariantExists(orgId, f.available ? available : sql`not ${available}`));
     }
     if (f.availableForSale != null) {
-      // Product-level availability (`available_for_sale:true|false` and `search(unavailableProducts:)`): a product is available iff at least one listed variant is available.
+      // Product-level availability (`search(unavailableProducts:)` and `predictiveSearch(unavailableProducts:)`): a product is available iff at least one listed variant is available.
       const hasAvailable = listedVariantExists(orgId, variantAvailable(orgId));
       add(`availableForSale:${f.availableForSale}`, f.availableForSale ? hasAvailable : sql`not ${hasAvailable}`);
     }
@@ -539,16 +648,7 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
     if (f.productType != null) add("productType", sql`lower(p.product_type) = lower(${f.productType})`);
     if (f.productVendor != null) add("productVendor", sql`lower(p.vendor) = lower(${f.productVendor})`);
     if (f.tag != null) add("tag", sql`exists (select 1 from unnest(p.tags) t where lower(t) = lower(${f.tag}))`);
-    if (f.title != null) add(`title:${idx}`, ilike(p.title, containsLike(f.title)));
-    if (f.notTitle != null) add(`notTitle:${idx}`, not(ilike(p.title, containsLike(f.notTitle))));
-    if (f.notTag != null) add(`notTag:${idx}`, sql`not exists (select 1 from unnest(p.tags) t where lower(t) = lower(${f.notTag}))`);
-    if (f.notProductVendor != null) add(`notProductVendor:${idx}`, sql`lower(p.vendor) <> lower(${f.notProductVendor})`);
-    if (f.notProductType != null) add(`notProductType:${idx}`, sql`lower(p.product_type) <> lower(${f.notProductType})`);
-    if (f.notWord != null) {
-      const tokens = searchTokens(f.notWord);
-      if (tokens.length) add(`notWord:${idx}`, sql`not (${sql.join(tokens.map((t) => sql`(${wordMatch(t)})`), sql` and `)})`);
-    }
-    if (f.impossible) add("impossible", sql`false`);
+    if (f.queryExpr != null) add(`queryExpr:${idx}`, productQuerySql(orgId, f.queryExpr, currency, presentment ?? null));
     if (f.variantOption) {
       add(`variantOption:${f.variantOption.name.toLowerCase()}`, listedVariantExists(orgId,
         sql`lower(o.name) = lower(${f.variantOption.name}) and lower(ov.name) = lower(${f.variantOption.value})`,
@@ -752,7 +852,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
    */
   async function settleWindows(asks: { q: ProductListQuery; req: ProductWindowRequest }[]): Promise<PromiseSettledResult<ProductWindow>[]> {
     if (!asks.length) return [];
-    const hasPriceFilter = asks.some(({ q }) => q.filters?.some((f) => f.price));
+    const hasPriceFilter = asks.some(({ q }) => q.filters?.some((f) => f.price || (f.queryExpr && queryExprHasPrice(f.queryExpr))));
     const hasPriceSort = asks.some(({ q }) => listOrder(q).kind === "price");
     const activePresentment = (hasPriceFilter || hasPriceSort) ? await presentment() : null;
     const currency = hasPriceFilter ? (activePresentment?.currency ?? (await shop()).currency) : "";
@@ -1066,7 +1166,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const productId = settings.rows[0].id;
     const manual = settings.rows.find(row => row.template === list.id)?.value;
     const display = settings.rows.find(row => row.template === relatedDisplay.id)?.value;
-    const stock = related ? variantAvailable(orgId) : sql`${variantSellable(orgId)} > 0`;
+    const stock = related ? variantAvailable(orgId) : sql`(not v.inventory_tracked or ${variantSellable(orgId)} > 0)`;
     const eligible = sql`p.org_id = ${orgId} and p.id <> ${productId} and ${visible(p)}
       and not p.is_gift_card and ${listedVariantExists(orgId, sql`v.price_minor > 0 and ${stock}`)}`;
 
@@ -1255,6 +1355,17 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return rows.map(toArticle);
   }
 
+  async function articlesByBlogIds(blogIds: string[], opts: { query?: string | null; relevance?: boolean } = {}): Promise<Map<string, Article[]>> {
+    const out = new Map<string, Article[]>();
+    if (!blogIds.length) return out;
+    for (const id of blogIds) out.set(id, []);
+    const a = cm.articles;
+    const search = editorialQuery("article", opts.query, opts.relevance);
+    const rows = await publishedArticles([search.where, inArray(a.blogId, blogIds)], search.orderBy);
+    for (const row of rows) out.get(row.article.blogId)?.push(toArticle(row));
+    return out;
+  }
+
   async function redirectsByLegacyIds(legacyIds: string[]): Promise<{ id: string; legacyId: string; path: string; target: string; createdAt: Date }[]> {
     const ids = validLegacyIds(legacyIds);
     if (!ids.length) return [];
@@ -1413,5 +1524,5 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return (await mediaByLegacyIds([{ legacyId, kind }]))[0] ?? null;
   }
 
-  return { shop, market, presentment, products, listingFamily, productsByVariantIds, productsByVariantLegacyIds, productByVariantLegacyId, mediaByLegacyId, mediaByLegacyIds, listWindow, listWindows, settleWindows, recommendations, productCollections, productCollectionsByProductIds, collections, pages, blogs, articles, redirectsByLegacyIds, policies, searchContent, sitemapIndex, sitemapItems, paymentProviders, distinctProductValues };
+  return { shop, market, presentment, products, listingFamily, productsByVariantIds, productsByVariantLegacyIds, productByVariantLegacyId, mediaByLegacyId, mediaByLegacyIds, listWindow, listWindows, settleWindows, recommendations, productCollections, productCollectionsByProductIds, collections, pages, blogs, articles, articlesByBlogIds, redirectsByLegacyIds, policies, searchContent, sitemapIndex, sitemapItems, paymentProviders, distinctProductValues };
 }

@@ -12,7 +12,8 @@ import type { PageArgs } from "./resolvers.ts";
 type Point = { latitude: number; longitude: number };
 export type LocationArgs = PageArgs & { near?: Point | null; sortKey?: "CITY" | "DISTANCE" | "ID" | "NAME" | null };
 
-const regions = new Intl.DisplayNames(["en"], { type: "region" });
+let regions: Intl.DisplayNames | undefined;
+const regionNames = () => (regions ??= new Intl.DisplayNames(["en"], { type: "region" }));
 
 async function readPickupStores(ctx: Ctx) {
   const offers = await ctx.db.select({ id: fields.ownerId, time: fields.value }).from(fields)
@@ -27,7 +28,7 @@ async function readPickupStores(ctx: Ctx) {
     // Keep the same public address projection as UCP. A location's internal phone number stays private.
     const { street_address: address1, extended_address: address2, address_locality: city, address_region: provinceCode,
       postal_code: zip, address_country: countryCode } = address;
-    const country = countryCode && /^[A-Z]{2}$/.test(countryCode) ? regions.of(countryCode) : null;
+    const country = countryCode && /^[A-Z]{2}$/.test(countryCode) ? regionNames().of(countryCode) : null;
     const locality = [city, [provinceCode, zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
     const formatted = [address1, address2, locality, country].filter(Boolean);
     return { id, name, pickUpTime: times.get(id)!, geo, __typename: "Location",

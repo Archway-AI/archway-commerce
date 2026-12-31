@@ -2,6 +2,7 @@
 // storefront reads, in Shopify's shapes, and only what the definitions allow.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import pg from "pg";
 import { mockShop } from "./test-support.ts";
 import type { MockShop } from "./test-support.ts";
 
@@ -244,5 +245,97 @@ describe("shop brand", () => {
     assert.equal(after.coverImage.image.url, "https://cdn.example.com/cover.jpg");
     assert.equal(after.squareLogo, null);
     assert.equal((await s.admin("PUT", "/brand", { logoUrl: "not a url" })).status, 400);
+  });
+});
+
+describe("reference loading SQL filtering", () => {
+  test("Collection, Page, Blog, Article, and ProductVariant references filter by legacy_id in SQL without full-table scans or text casts", async () => {
+    const colA = await s.ok("POST", "/collections", { title: "Ref Col A", handle: "ref-col-a" }, 201);
+    await s.ok("POST", "/collections", { title: "Ref Col B", handle: "ref-col-b" }, 201);
+    const pageA = await s.ok("POST", "/pages", { title: "Ref Page A", handle: "ref-page-a", body: "<p>A</p>", isPublished: true }, 201);
+    await s.ok("POST", "/pages", { title: "Ref Page B", handle: "ref-page-b", body: "<p>B</p>", isPublished: true }, 201);
+    const blogA = await s.ok("POST", "/blogs", { title: "Ref Blog A", handle: "ref-blog-a" }, 201);
+    await s.ok("POST", "/blogs", { title: "Ref Blog B", handle: "ref-blog-b" }, 201);
+    const artA = await s.ok("POST", "/articles", { blogId: blogA.id, title: "Ref Art A", handle: "ref-art-a", body: "<p>A</p>" }, 201);
+    await s.ok("POST", "/articles", { blogId: blogA.id, title: "Ref Art B", handle: "ref-art-b", body: "<p>B</p>" }, 201);
+
+    const colLeg = (await s.one<{ legacy_id: string }>("select legacy_id::text from base.cm__collections where id = $1", [colA.id])).legacy_id;
+    const pageLeg = (await s.one<{ legacy_id: string }>("select legacy_id::text from base.cm__pages where id = $1", [pageA.id])).legacy_id;
+    const blogLeg = (await s.one<{ legacy_id: string }>("select legacy_id::text from base.cm__blogs where id = $1", [blogA.id])).legacy_id;
+    const artLeg = (await s.one<{ legacy_id: string }>("select legacy_id::text from base.cm__articles where id = $1", [artA.id])).legacy_id;
+
+    const defs: [string, string][] = [
+      ["ref_col", "collection_reference"],
+      ["ref_page", "page_reference"],
+      ["ref_var", "variant_reference"],
+      ["ref_mixed", "list.mixed_reference"],
+    ];
+    for (const [key, type] of defs) {
+      await s.ok("POST", "/metafield-definitions", { ownerType: "PRODUCT", namespace: "refcheck", key, name: key, type }, 201);
+    }
+    await s.ok("PUT", "/metafields", {
+      metafields: [
+        { ownerType: "PRODUCT", ownerId: product.id, namespace: "refcheck", key: "ref_col", value: `gid://shopify/Collection/${colLeg}` },
+        { ownerType: "PRODUCT", ownerId: product.id, namespace: "refcheck", key: "ref_page", value: `gid://shopify/Page/${pageLeg}` },
+        { ownerType: "PRODUCT", ownerId: product.id, namespace: "refcheck", key: "ref_var", value: `gid://shopify/ProductVariant/${variant.legacy_id}` },
+        { ownerType: "PRODUCT", ownerId: product.id, namespace: "refcheck", key: "ref_mixed", value: JSON.stringify([`gid://shopify/Collection/${colLeg}`, `gid://shopify/Page/${pageLeg}`]) },
+      ],
+    });
+    // Also link a blog and article via a menu so loadReferences resolves Blog and Article types through the exact same loader.
+    await s.ok("POST", "/menus", {
+      handle: "ref-menu",
+      title: "Ref Menu",
+      items: [
+        { title: "Blog", type: "BLOG", resourceId: `gid://shopify/Blog/${blogLeg}` },
+        { title: "Article", type: "ARTICLE", resourceId: `gid://shopify/Article/${artLeg}` },
+      ],
+    }, 201);
+
+    const captured: string[] = [];
+    const original = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+    (pg.Client.prototype as unknown as { query: (...args: unknown[]) => unknown }).query = function (this: unknown, ...args: unknown[]) {
+      const q = typeof args[0] === "string" ? args[0] : ((args[0] as { text?: string } | undefined)?.text ?? "");
+      captured.push(q);
+      return original.apply(this, args);
+    };
+    let r: Awaited<ReturnType<typeof s.gql>>;
+    try {
+      r = await s.gql(`query ($handle: String!) {
+        product(handle: $handle) {
+          c: metafield(namespace: "refcheck", key: "ref_col") { reference { __typename ... on Collection { handle } } }
+          p: metafield(namespace: "refcheck", key: "ref_page") { reference { __typename ... on Page { handle } } }
+          v: metafield(namespace: "refcheck", key: "ref_var") { reference { __typename ... on ProductVariant { id } } }
+        }
+        menu(handle: "ref-menu") {
+          items { resource { __typename ... on Blog { handle } ... on Article { handle } } }
+        }
+      }`, { handle: product.handle });
+    } finally {
+      (pg.Client.prototype as unknown as { query: unknown }).query = original;
+    }
+
+    assert.equal(r.errors, undefined, JSON.stringify(r.errors));
+    assert.deepEqual(r.data.product.c.reference, { __typename: "Collection", handle: "ref-col-a" });
+    assert.deepEqual(r.data.product.p.reference, { __typename: "Page", handle: "ref-page-a" });
+    assert.deepEqual(r.data.product.v.reference, { __typename: "ProductVariant", id: `gid://shopify/ProductVariant/${variant.legacy_id}` });
+    assert.deepEqual(r.data.menu.items.map((i: any) => i.resource), [
+      { __typename: "Blog", handle: "ref-blog-a" },
+      { __typename: "Article", handle: "ref-art-a" },
+    ]);
+
+    const tableQueries = (table: string) => captured.filter((q) => new RegExp(`from\\s+"?base"?\\."?${table}"?`, "i").test(q));
+    for (const table of ["cm__collections", "cm__pages", "cm__blogs", "cm__articles"]) {
+      const qs = tableQueries(table);
+      assert.ok(qs.some((q) => /legacy_id"?\s+in\s*\(/i.test(q)), `expected ${table} reference lookup filtered by legacy_id in SQL, got: ${qs.join(" | ")}`);
+      for (const q of qs) {
+        assert.match(q, /(?:"?legacy_id"?|"?id"?)\s+in\s*\(/i, `${table} lookup must not scan the whole table, got: ${q}`);
+      }
+    }
+    const varQueries = tableQueries("cm__variants").filter((q) => /select\s+"legacy_id"/i.test(q));
+    assert.ok(varQueries.length >= 1, "expected variant lookup by legacy_id");
+    for (const q of varQueries) {
+      assert.match(q, /legacy_id"?\s+in\s*\(/i, `ProductVariant reference lookup must filter by bigint legacy_id, got: ${q}`);
+      assert.doesNotMatch(q, /legacy_id"?::text/i, `ProductVariant reference lookup must not cast legacy_id::text, got: ${q}`);
+    }
   });
 });

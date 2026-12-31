@@ -11,7 +11,7 @@ import { computeFilters, readFilterSettings } from "./facets.ts";
 import type { FilterSetting } from "./facets.ts";
 import { parseCartId } from "../cart/cart.ts";
 import { cartResolvers } from "../cart/resolvers.ts";
-import { createLoaders } from "./loaders.ts";
+import { createLoaders, tickBatch } from "./loaders.ts";
 import type { CatalogLoaders } from "./loaders.ts";
 import { productSellingPlanGroups, variantSellingPlanAllocations } from "../subscriptions/storefront.ts";
 import { storefrontOrigin } from "../content/common.ts";
@@ -22,13 +22,13 @@ import { shopSettings } from "../shop/settings.ts";
 import { areExperimentalAdaptersEnabled, effectiveExperimentalEnv } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import { sanitizeHtml } from "../admin/sanitize.ts";
-import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
-import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
+import { SITEMAP_PAGE_SIZE, createCatalogPort, searchTokens } from "./port.ts";
+import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductQueryAtom, ProductQueryComparator, ProductQueryExpr, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
 
 import { ratedCurrencies, readMarkets } from "../markets/store.ts";
 import type { Market } from "../markets/store.ts";
 import { countListReads, inLookupSlot } from "../http/query-budget.ts";
-import { catalogPricing, type CatalogPricing } from "./market-pricing.ts";
+import { catalogPricing, type CatalogPricing, type ShownPrices } from "./market-pricing.ts";
 import { applyRules, loadSearchRules } from "./search-merchandising.ts";
 import type { SearchRules } from "./search-merchandising.ts";
 import { externalVideoOf, featuredStill, playableSources, stillOf } from "./media-view.ts";
@@ -86,8 +86,11 @@ function marketView(ctx: Ctx) {
   return view;
 }
 
-async function shownPrices(ctx: Ctx, v: { id: string; priceMinor: string; compareAtMinor: string | null; currency: string }) {
-  return (await marketView(ctx)).prices(v);
+async function shownPrices(
+  ctx: Ctx,
+  v: { id: string; priceMinor: string; compareAtMinor: string | null; currency: string; cartPricing?: ShownPrices },
+): Promise<ShownPrices> {
+  return v.cartPricing ?? (await marketView(ctx)).prices(v);
 }
 
 // ---- pagination -----------------------------------------------------------------------------
@@ -180,23 +183,39 @@ function mediaNode(m: Media) {
   }
 }
 
-export type VariantNode = Variant & { __typename: "ProductVariant"; product: Product };
+export type VariantNode = Variant & { __typename: "ProductVariant"; product: Product; cartPricing?: ShownPrices };
 const variantNodes = new WeakMap<Variant, VariantNode>();
-function variantNode(product: Product, v: Variant): VariantNode {
+export function variantNode(product: Product, v: Variant): VariantNode {
   let node = variantNodes.get(v);
   if (!node) variantNodes.set(v, (node = { ...v, __typename: "ProductVariant", product }));
   return node;
 }
 
-// For other lanes: Storefront-shaped ProductVariant objects (what Cart lines return as `merchandise`) by variant uuid,
-// in input order, null where a variant does not exist. They resolve through the ProductVariant resolvers below.
+const variantNodeLoaders = new WeakMap<Ctx, (id: string) => Promise<VariantNode | null | undefined>>();
+function variantNodeLoader(ctx: Ctx) {
+  let load = variantNodeLoaders.get(ctx);
+  if (!load) {
+    load = tickBatch<VariantNode | null>(async (ids) => {
+      const owners = await catalog(ctx).productsByVariantIds(ids);
+      const found = new Map<string, VariantNode | null>();
+      for (const id of ids) {
+        const p = owners.get(id);
+        const v = p?.variants.find((x) => x.id === id);
+        found.set(id, p && v ? variantNode(p, v) : null);
+      }
+      return found;
+    });
+    variantNodeLoaders.set(ctx, load);
+  }
+  return load;
+}
+
+// Storefront-shaped ProductVariant objects (used by variant bundles, order lines, and references) by variant uuid,
+// in input order, null where a variant does not exist. Batched per event-loop turn within a request.
 export async function loadVariantNodes(ctx: Ctx, variantIds: string[]): Promise<(VariantNode | null)[]> {
-  const owners = await catalog(ctx).productsByVariantIds(variantIds);
-  return variantIds.map((id) => {
-    const p = owners.get(id);
-    const v = p?.variants.find((x) => x.id === id);
-    return p && v ? variantNode(p, v) : null;
-  });
+  if (!variantIds.length) return [];
+  const load = variantNodeLoader(ctx);
+  return Promise.all(variantIds.map(async (id) => (await load(id)) ?? null));
 }
 
 // A combined listing's child answers the questions that span the listing (existence, availability, siblings) from the parent's variants.
@@ -515,14 +534,31 @@ const ArticleResolvers = {
   comments: emptyList,
 };
 
+const blogArticleLoaders = new WeakMap<Ctx, Map<string, (blogId: string) => Promise<Article[] | undefined>>>();
+function blogArticles(ctx: Ctx, blogId: string, query?: string | null, relevance = false): Promise<Article[]> {
+  let byQuery = blogArticleLoaders.get(ctx);
+  if (!byQuery) blogArticleLoaders.set(ctx, (byQuery = new Map()));
+  const normalizedQuery = query?.trim() ? query : null;
+  const normalizedRelevance = Boolean(normalizedQuery && relevance);
+  const key = JSON.stringify([normalizedQuery, normalizedRelevance]);
+  let load = byQuery.get(key);
+  if (!load) {
+    load = tickBatch<Article[]>((blogIds) =>
+      catalog(ctx).articlesByBlogIds(blogIds, { query: normalizedQuery, relevance: normalizedRelevance }),
+    );
+    byQuery.set(key, load);
+  }
+  return load(blogId).then((list) => list ?? []);
+}
+
 const BlogResolvers = {
   id: (b: Blog) => gid("Blog", b.legacyId),
   onlineStoreUrl: (b: Blog, _args: unknown, ctx: Ctx) => `${ORIGIN(ctx)}/blogs/${b.handle}`,
   createdAt: (b: Blog) => iso(b.createdAt),
   seo: (b: Blog) => seo(b.seoTitle, b.seoDescription),
-  articles: async (b: Blog, a: any, ctx: Ctx) => articleConnection(await catalog(ctx).articles({ blogId: b.id, query: a.query, relevance: a.sortKey === "RELEVANCE" }), a),
+  articles: async (b: Blog, a: any, ctx: Ctx) => articleConnection(await blogArticles(ctx, b.id, a.query, a.sortKey === "RELEVANCE"), a),
   articleByHandle: async (b: Blog, a: any, ctx: Ctx) => (await catalog(ctx).articles({ blogId: b.id, handle: a.handle }))[0] ?? null,
-  authors: async (b: Blog, _a: unknown, ctx: Ctx) => [...new Set((await catalog(ctx).articles({ blogId: b.id })).map((x) => x.authorName).filter(Boolean))].map(articleAuthor),
+  authors: async (b: Blog, _a: unknown, ctx: Ctx) => [...new Set((await blogArticles(ctx, b.id)).map((x) => x.authorName).filter(Boolean))].map(articleAuthor),
 };
 
 const POLICY_FIELDS: Record<string, string> = {
@@ -786,64 +822,160 @@ async function localization(ctx: Ctx) {
 
 // ---- lists: products, search, sitemap -------------------------------------------------------
 
-// Shopify Storefront search syntax: `vendor:x`, `product_type:x`, `tag:x`, `tag_not:x`, `title:x`, `available_for_sale:true|false`,
-// `status:active`, negated `-field:x` / `NOT field:x`, `AND`, quoted phrases, and bare words.
+const MAX_PRODUCT_QUERY_TERMS = 100;
+const PRODUCT_QUERY_TOKENS =
+  /[()]|-(?=\S)|NOT(?=\s|\()|(?:([A-Za-z_][A-Za-z0-9_.]*):)?(>=|<=|>|<)?(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s()\\])+))/g;
+const NUMERIC_LITERAL = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+type ProductQueryGroup = { terms: ProductQueryExpr[][]; alternative: boolean; negateNext: boolean };
+
+const productQueryAtom = (atom: ProductQueryAtom): ProductQueryExpr => ({ op: "atom", atom });
+const productQueryNot = (item: ProductQueryExpr): ProductQueryExpr => {
+  if (item.op === "not") return item.item;
+  if (item.op === "atom" && item.atom.kind === "boolean") return productQueryAtom({ kind: "boolean", value: !item.atom.value });
+  return { op: "not", item };
+};
+
+function buildProductQueryGroup(g: ProductQueryGroup): ProductQueryExpr | null {
+  if (!g.terms.length) return null;
+  const clauses: ProductQueryExpr[] = [];
+  for (const alternatives of g.terms) {
+    const disjuncts: ProductQueryExpr[] = [];
+    let alwaysTrue = false;
+    for (const item of alternatives) {
+      if (item.op === "atom" && item.atom.kind === "boolean") {
+        if (item.atom.value) { alwaysTrue = true; break; }
+        continue;
+      }
+      disjuncts.push(item);
+    }
+    if (alwaysTrue) continue;
+    if (!disjuncts.length) return productQueryAtom({ kind: "boolean", value: false });
+    clauses.push(disjuncts.length === 1 ? disjuncts[0] : { op: "or", items: disjuncts });
+  }
+  if (!clauses.length) return productQueryAtom({ kind: "boolean", value: true });
+  return clauses.length === 1 ? clauses[0] : { op: "and", items: clauses };
+}
+
+function addProductQueryTerm(g: ProductQueryGroup, expr: ProductQueryExpr, allowNegate = true) {
+  const term = allowNegate && g.negateNext ? productQueryNot(expr) : expr;
+  if (g.alternative && g.terms.length) g.terms[g.terms.length - 1].push(term);
+  else g.terms.push([term]);
+  g.alternative = false;
+  g.negateNext = false;
+}
+
+// Shopify Storefront product search syntax: boolean expressions (`AND`, implicit whitespace intersection, `OR` binding tighter than `AND`,
+// parentheses, `-`/`NOT` negation), quoted values, comparators (`>`, `>=`, `<`, `<=`), dotted fields (`variants.sku:`, `variants.price:`),
+// `vendor:`, `product_type:`, `tag:`, `tag_not:`, `title:`, `handle:`, `id:`, `sku:`, `price:`, `created_at:`, `updated_at:`,
+// `available_for_sale:`, `status:`, and bare search terms.
 export function parseProductQuery(query: string | null | undefined): Pick<ProductListQuery, "search" | "filters"> {
-  const filters: ProductFilter[] = [];
-  const words: string[] = [];
-  let negateNext = false;
-  const tokens = /-(?=\S)|NOT(?=\s)|(?:(\w+):)?(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\\])+))/g;
-  for (const m of (query ?? "").matchAll(tokens)) {
-    if (m[0] === "AND") continue;
-    if (m[0] === "-" || m[0] === "NOT") { negateNext = !negateNext; continue; }
-    const [, rawField, quoted, single, bare] = m;
-    const field = rawField?.toLowerCase();
-    const value = (quoted ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
-    const negated = negateNext;
-    negateNext = false;
-    if (!field) {
-      if (!value) continue;
-      if (negated) filters.push({ notWord: value });
-      else words.push(value);
+  const parents: ProductQueryGroup[] = [];
+  let current: ProductQueryGroup = { terms: [], alternative: false, negateNext: false };
+  let valid = true;
+  let terms = 0;
+  for (const m of (query ?? "").matchAll(PRODUCT_QUERY_TOKENS)) {
+    if (m[0] === "OR") { current.alternative = true; current.negateNext = false; continue; }
+    if (m[0] === "AND") { current.negateNext = false; continue; }
+    if (m[0] === "-" || m[0] === "NOT") { current.negateNext = !current.negateNext; continue; }
+    if (m[0] === "(") {
+      parents.push(current);
+      current = { terms: [], alternative: false, negateNext: false };
       continue;
     }
+    if (m[0] === ")") {
+      const inner = buildProductQueryGroup(current);
+      const parent = parents.pop();
+      if (!inner || !parent) { valid = false; break; }
+      current = parent;
+      addProductQueryTerm(current, inner);
+      continue;
+    }
+    if (++terms > MAX_PRODUCT_QUERY_TERMS) break;
+    const [, rawField, rawComp = "", quoted, single, bare] = m;
+    const field = rawField?.toLowerCase();
+    const rawValue = (quoted ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
+    const comp = rawComp as ProductQueryComparator;
+    const textValue = comp ? `${comp}${rawValue}` : rawValue;
+
+    if (!field) {
+      if (textValue === "*" && !current.negateNext) {
+        addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: true }));
+      } else if (searchTokens(textValue).length) {
+        addProductQueryTerm(current, productQueryAtom({ kind: "word", value: textValue }));
+      } else {
+        current.negateNext = false;
+        current.alternative = false;
+      }
+      continue;
+    }
+
     switch (field) {
       case "vendor":
-        filters.push(negated ? { notProductVendor: value } : { productVendor: value });
+        addProductQueryTerm(current, productQueryAtom({ kind: "vendor", value: textValue }));
         break;
       case "product_type":
-        filters.push(negated ? { notProductType: value } : { productType: value });
+        addProductQueryTerm(current, productQueryAtom({ kind: "product_type", value: textValue }));
         break;
       case "tag":
-        filters.push(negated ? { notTag: value } : { tag: value });
+        addProductQueryTerm(current, productQueryAtom({ kind: "tag", value: textValue }));
         break;
       case "tag_not":
-        filters.push(negated ? { tag: value } : { notTag: value });
+        addProductQueryTerm(current, productQueryNot(productQueryAtom({ kind: "tag", value: textValue })));
         break;
       case "title":
-        filters.push(negated ? { notTitle: value } : { title: value });
+        addProductQueryTerm(current, productQueryAtom({ kind: "title", value: textValue }));
+        break;
+      case "handle":
+        addProductQueryTerm(current, productQueryAtom({ kind: "handle", value: textValue }));
+        break;
+      case "sku":
+      case "variants.sku":
+        addProductQueryTerm(current, productQueryAtom({ kind: "sku", value: textValue }));
+        break;
+      case "id":
+        addProductQueryTerm(current, productQueryAtom({ kind: "id", op: comp, value: rawValue }));
+        break;
+      case "price":
+      case "variants.price": {
+        const parsed = NUMERIC_LITERAL.test(rawValue) ? Number(rawValue) : Number.NaN;
+        if (!Number.isFinite(parsed)) addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: false }), false);
+        else addProductQueryTerm(current, productQueryAtom({ kind: "price", op: comp, value: parsed }));
+        break;
+      }
+      case "created_at":
+      case "updated_at":
+        addProductQueryTerm(current, productQueryAtom({ kind: "date", field, op: comp, value: rawValue }));
         break;
       case "available_for_sale": {
-        const lower = value.toLowerCase();
-        if (lower === "true" || lower === "1") filters.push({ availableForSale: !negated });
-        else if (lower === "false" || lower === "0") filters.push({ availableForSale: negated });
-        else filters.push({ impossible: true });
+        const lower = textValue.toLowerCase();
+        if (lower === "true" || lower === "1") addProductQueryTerm(current, productQueryAtom({ kind: "available_for_sale", value: true }));
+        else if (lower === "false" || lower === "0") addProductQueryTerm(current, productQueryAtom({ kind: "available_for_sale", value: false }));
+        else addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: false }), false);
         break;
       }
-      case "status": {
-        // Storefront only exposes active products, so `status:active` and `-status:draft` are satisfied by every visible product,
-        // while `status:draft`/`status:archived` or `-status:active` match none.
-        const isActive = value.toLowerCase() === "active";
-        if (negated ? isActive : !isActive) filters.push({ impossible: true });
+      case "status":
+        // Storefront only exposes active products, so `status:active` is true for every visible product and any other status is false.
+        addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: textValue.toLowerCase() === "active" }));
         break;
-      }
       default:
-        if (negated) filters.push({ notWord: value });
-        else words.push(value);
+        if (searchTokens(textValue).length) {
+          addProductQueryTerm(current, productQueryAtom({ kind: "word", value: textValue }));
+        } else {
+          current.negateNext = false;
+          current.alternative = false;
+        }
         break;
     }
   }
-  return { search: words.join(" ") || null, filters };
+  if (!valid || parents.length) {
+    return { search: null, filters: [{ queryExpr: productQueryAtom({ kind: "boolean", value: false }) }] };
+  }
+  const expr = buildProductQueryGroup(current);
+  if (!expr || (expr.op === "atom" && expr.atom.kind === "boolean" && expr.atom.value)) {
+    return { search: null, filters: [] };
+  }
+  return { search: null, filters: [{ queryExpr: expr }] };
 }
 
 // The filter lists run only when a query selects them; the settings are read once per request.
@@ -1239,14 +1371,14 @@ const QueryRoot = {
   // (HIDE by default), then the collections and pages whose title or handle, and articles whose title, starts a word with the term. Each hit carries Shopify's
   // `trackingParameters` (`_pos` is its place among its own kind). There are no query suggestions.
   predictiveSearch: async (_r: unknown, a: any, ctx: Ctx) => {
-    if (emptySearch(a.query)) return { articles: [], collections: [], pages: [], products: [], queries: [] };
+    const limit = Math.max(0, Math.min(a.limit ?? 10, 10));
+    if (emptySearch(a.query) || limit === 0) return { articles: [], collections: [], pages: [], products: [], queries: [] };
     const port = catalog(ctx);
-    const limit = a.limit ?? 10;
     const merchandising = !a.types?.length || a.types.includes("PRODUCT") ? await merchandise(ctx, a.query, "RELEVANCE", false) : {};
     // Only the first `limit` products can be shown, so SQL stops there.
     const find = async (count: number, available?: boolean) => {
       if (count <= 0) return [];
-      const w = await port.listWindow({ search: a.query, sortKey: "RELEVANCE", ...merchandising, filters: available == null ? [] : [{ available }] }, { take: "start", count, total: false });
+      const w = await port.listWindow({ search: a.query, sortKey: "RELEVANCE", ...merchandising, filters: available == null ? [] : [{ availableForSale: available }] }, { take: "start", count, total: false });
       return [...w.at.entries()].sort(([x], [y]) => x - y).map(([, ref]) => ref);
     };
     const mode = a.unavailableProducts ?? "HIDE";
