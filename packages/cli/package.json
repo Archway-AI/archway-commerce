@@ -1,9 +1,16 @@
 {
   "name": "@archway/commerce-cli",
   "version": "0.1.0",
-  "description": "Offline CLI for adapting Shopify apps and planning Shopify Liquid theme migrations to Archway Commerce.",
+  "description": "Archway Commerce CLI: adapt Shopify apps, plan Shopify Liquid theme migrations, check a local install and inspect app sources.",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "bin": { "archway": "./src/cli.ts" }
+  "repository": { "type": "git", "url": "https://github.com/Archway-AI/archway-commerce.git", "directory": "packages/cli" },
+  "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/packages/cli#readme",
+  "bugs": { "url": "https://github.com/Archway-AI/archway-commerce/issues" },
+  "engines": { "node": ">=26" },
+  "bin": { "archway": "./src/cli.ts" },
+  "scripts": {
+    "test": "node --test \"src/**/*.test.ts\""
+  }
 }

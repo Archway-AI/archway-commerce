@@ -1,0 +1,17 @@
+{
+  "inputs": [
+    { "type": "promptString", "id": "archway-agent-key", "description": "Archway agent key (cmk_...)", "password": true }
+  ],
+  "servers": {
+    "archway-commerce": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
+      "env": {
+        "ARCHWAY_API_URL": "http://127.0.0.1:4318",
+        "ARCHWAY_ORG_ID": "<org-uuid>",
+        "ARCHWAY_AGENT_KEY": "${input:archway-agent-key}"
+      }
+    }
+  }
+}

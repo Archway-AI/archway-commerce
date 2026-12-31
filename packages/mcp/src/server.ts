@@ -29,7 +29,7 @@ export type Running = { built: Built; engine: Engine; manifest: OperatorManifest
 export async function prepare(config: Config, fetchImpl?: typeof fetch): Promise<Running> {
   const engine = engineClient(config, fetchImpl);
   const manifest = await loadManifest(engine);
-  return { built: buildTools(manifest, engine), engine, manifest };
+  return { built: buildTools(manifest, engine, { toolsets: config.toolsets ?? ["all"], readOnly: config.readOnly ?? false }), engine, manifest };
 }
 
 /** A server over the prepared tools. One per connection (the HTTP transport makes one per request). */

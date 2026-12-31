@@ -39,6 +39,14 @@ function mayEnter(headers: IncomingMessage["headers"], allowed: ReadonlySet<stri
   try { return allowed.has(new URL(headers.origin).hostname.toLowerCase()); } catch { return false; } // "null" and anything unparsable
 }
 
+/** A browser client (MCP Inspector) on an allowed origin may call /mcp: what it sends and what it may read back. */
+const CORS = {
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id",
+  "access-control-expose-headers": "mcp-session-id, mcp-protocol-version, www-authenticate",
+  "access-control-max-age": "600",
+};
+
 const same = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
 
 async function readJson(req: IncomingMessage, max = 4_000_000): Promise<unknown> {
@@ -56,14 +64,20 @@ export function startHttp(running: Running, o: HttpOptions): Promise<{ server: H
     const fail = (status: number, message: string, headers: Record<string, string> = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null })); };
     try {
       if (!mayEnter(req.headers, allowed)) return fail(403, "this Host or Origin is not allowed");
+      if (req.headers.origin) {
+        res.setHeader("access-control-allow-origin", req.headers.origin);
+        res.setHeader("vary", "Origin");
+        for (const [k, v] of Object.entries(CORS)) res.setHeader(k, v);
+      }
       const url = new URL(req.url ?? "/", "http://localhost");
+      if (url.pathname === "/mcp" && req.method === "OPTIONS") { res.writeHead(204).end(); return; }
       if (url.pathname === "/health") { res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}'); return; }
       if (url.pathname !== "/mcp") return fail(404, "the MCP endpoint is /mcp");
       if (o.token) {
         const given = /^Bearer (.+)$/i.exec(req.headers.authorization ?? "")?.[1];
         if (!given || !same(given, o.token)) return fail(401, "unauthorized", { "www-authenticate": "Bearer" });
       }
-      if (req.method !== "POST") return fail(405, "this server is stateless: POST JSON-RPC to /mcp", { allow: "POST" });
+      if (req.method !== "POST") return fail(405, "this server is stateless: POST JSON-RPC to /mcp", { allow: "POST, OPTIONS" });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       const mcp = createServer(running);
       res.on("close", () => { void transport.close(); void mcp.close(); });

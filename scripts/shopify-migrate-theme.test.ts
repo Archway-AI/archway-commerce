@@ -303,7 +303,8 @@ test("validates options like shopify adapt and leaves shopify adapt's usage in p
   assert.match(help.stdout, /archway shopify migrate-theme \[theme-dir\] --target <nextjs\|hydrogen\|astro>/);
   const unknown = spawnSync(process.execPath, [cli, "shopify", "nope"], { encoding: "utf8" });
   assert.equal(unknown.status, 1);
-  assert.match(unknown.stderr, /^archway shopify adapt: Usage: archway shopify adapt/);
+  assert.match(unknown.stderr, /^archway shopify: unknown command "nope"\nUsage: archway shopify adapt/);
+  assert.match(unknown.stderr, /Usage: archway shopify migrate-theme/);
 });
 
 test("refuses to overwrite a different existing file and writes nothing in that case", (t) => {
