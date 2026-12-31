@@ -879,6 +879,14 @@ describe("ci.yml workflow structure", () => {
     }
   });
 
+  test("each test shard creates commerce_ci before privilege setup", () => {
+    for (let i = 1; i <= 8; i++) {
+      const name = `test-shard-${i}`;
+      const step = getStep(jobs[name], "Bootstrap the disposable PG18 service");
+      assert.match(String(step.run), /^createdb commerce_ci\npnpm db:privileges:setup --expect-db commerce_ci --expect-host 127\.0\.0\.1$/m, name);
+    }
+  });
+
   test("backend-checks depends on dedupe and scope and runs ci-scope.test.ts and guardrails", () => {
     assert.deepEqual(normalizeNeeds(jobs["backend-checks"].needs), ["dedupe", "scope"]);
     const step = getStep(jobs["backend-checks"], "Backend checks and isolated conformance suites");

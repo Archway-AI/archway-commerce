@@ -13,6 +13,16 @@ on:
       - docker-compose.prebuilt.yml
       - .dockerignore
       - db/activation/**
+      - db/privileges.json
+      - scripts/db-privileges-snapshot.ts
+      - scripts/lib/privilege-*.ts
+      - src/markets/catalog.ts
+      - src/payments/routing-admin.ts
+      - scripts/db-bootstrap-runtime.test.ts
+      - scripts/runtime-proof.ts
+      - scripts/runtime-callers.ts
+      - scripts/lib/runtime-mockshop.json
+      - src/db/client.ts
       - scripts/db-bootstrap-runtime.ts
       - scripts/docker-cron.ts
       - scripts/gov-keys.ts
@@ -104,11 +114,10 @@ jobs:
           # Tenant-scoped read through the engine running as commerce_app (ARCHWAY_REQUIRE_TENANT_RLS=1).
           curl -fsS -H "Authorization: Bearer $ARCHWAY_ADMIN_TOKEN" \
             "http://127.0.0.1:4318/admin/v1/orgs/$ARCHWAY_ADMIN_TOKEN_ORG/products?limit=1" | jq -e '.products | length == 1'
-          # Negative check directly as commerce_app without app.org_id: 0 rows visible and insert rejected (42501).
-          unscoped=$(docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -U commerce_app -d commerce -c "select count(*) from base.cm__products")
-          test "$unscoped" = "0"
-          ! docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -v ON_ERROR_STOP=1 -U commerce_app -d commerce -c \
-            "insert into base.cm__products (org_id, id, legacy_id, handle, title) values ('$ARCHWAY_ADMIN_TOKEN_ORG', gen_random_uuid(), 999999, 'rls-probe', 'Probe')"
+
+      - name: Verify committed product writes and isolation through the running app login
+        timeout-minutes: 2
+        run: docker compose exec -T app node scripts/runtime-proof.ts
 
       - name: Sign in with a new demo owner key
         run: |

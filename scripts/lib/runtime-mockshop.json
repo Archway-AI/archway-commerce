@@ -1,0 +1,18 @@
+{
+  "shop": { "name": "Runtime fixture", "description": null, "currencyCode": "USD", "countryCode": "US", "policies": {} },
+  "products": [{
+    "id": "gid://shopify/Product/101", "title": "Demo product", "handle": "demo-product",
+    "description": "", "descriptionHtml": "", "vendor": "Demo", "productType": "Merchandise",
+    "tags": [], "isGiftCard": false, "availableForSale": true,
+    "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z", "publishedAt": null,
+    "seo": { "title": null, "description": null }, "category": null, "featuredImage": null,
+    "media": { "nodes": [] }, "options": [],
+    "variants": { "nodes": [{
+      "id": "gid://shopify/ProductVariant/102", "title": "Default", "sku": "demo", "barcode": null,
+      "availableForSale": true, "requiresShipping": true, "taxable": true, "weight": null, "weightUnit": "GRAMS",
+      "price": { "amount": "10.00", "currencyCode": "USD" }, "compareAtPrice": null,
+      "selectedOptions": [], "image": null
+    }] }
+  }],
+  "collections": [], "pages": [], "blogs": [], "sitemap": { "BLOG": {}, "ARTICLE": {} }
+}

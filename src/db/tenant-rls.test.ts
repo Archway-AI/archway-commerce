@@ -131,9 +131,11 @@ for (const install of ["fresh", "upgrade"]) {
       }
     };
     if (install === "fresh") await runActivation(admin.url, "rollback_tenant_rls.sql");
+    const paymentView = (await admin.pool.query("SELECT pg_get_viewdef('base.cm__payment_acceptance_v'::regclass) AS definition")).rows[0].definition;
     // Recreate the dependent route FKs from 0839 along with the account tables in this fixture.
     await admin.pool.query(`drop table ${names.map(name => `base.${pg.escapeIdentifier(name)}`).join(", ")} cascade`);
     await migrate();
+    await admin.pool.query(`CREATE VIEW base.cm__payment_acceptance_v WITH (security_invoker=true) AS ${paymentView}`);
     if (install === "fresh") {
       const inactive = await inventory(admin.pool);
       assert.ok(inactive.every(table => !table.enabled && !table.forced && !table.policies.length));

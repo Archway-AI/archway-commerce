@@ -12,7 +12,7 @@ Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on
 
 ## Run the demo
 
-Follow the [quickstart](../README.md#quickstart-5-minutes) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
+Follow the [quickstart](../README.md#quickstart-estimated-5-minutes) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
 
 | Compose setting | Purpose |
 | --- | --- |
@@ -26,6 +26,8 @@ Follow the [quickstart](../README.md#quickstart-5-minutes) in a fresh checkout. 
 | `ADMIN_SESSION_SECRET` | Secret that encrypts admin sign-in cookies. Sign-in fails without it. Changing it signs everyone out. |
 | `COMMERCE_PORT` | Host port for the engine, published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
 | `ADMIN_PORT` | Host port for the admin app, published on loopback. It defaults to `3713`. |
+
+The quickstart runs `docker compose exec -T app node scripts/runtime-proof.ts` after startup. If you change `POSTGRES_APP_USER`, pass the expected login to the proof with `docker compose exec -T -e ARCHWAY_DB_APP_USER=your_login app node scripts/runtime-proof.ts`.
 
 The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images use `node:26-bookworm-slim` and install the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
 
@@ -128,7 +130,7 @@ Each `v*` release tag publishes multi-arch (`linux/amd64` and `linux/arm64`) ima
 
 ### Run with prebuilt images (GHCR)
 
-To run the stack without building from source, use [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart-5-minutes). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
+To run the stack without building from source, use [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart-estimated-5-minutes). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
 
 ```sh
 docker compose -f docker-compose.prebuilt.yml pull app admin
@@ -139,6 +141,7 @@ docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node script
   --org 00000000-0000-4000-8000-000000000001 \
   --kind person --role owner --display "Demo Owner"
 docker compose -f docker-compose.prebuilt.yml up -d --wait
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
 ```
 
 The default [`docker-compose.yml`](../docker-compose.yml) builds from your local checkout and does not pull these images.

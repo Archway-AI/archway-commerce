@@ -47,7 +47,7 @@ type Table = {
   orgColumns: string[];
   enabled: boolean;
   forced: boolean;
-  policies: { name: string; command: string; permissive: boolean; roles: number[]; using: string | null; check: string | null }[];
+  policies: { name: string; command: string; permissive: boolean; roles: string[]; using: string | null; check: string | null }[];
 };
 
 export async function inventory(db: pg.Pool | pg.Client): Promise<Table[]> {

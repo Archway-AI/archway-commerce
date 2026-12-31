@@ -419,6 +419,15 @@ jobs:
           unsafe=$(find ci-node-compile ! -type d \( ! -type f -o -perm -100 -o -perm -010 -o -perm -001 \) -print -quit)
           test -z "$unsafe"
 
+      - name: Bootstrap the disposable PG18 service
+        run: |
+          export ARCHWAY_DB_APP_PASSWORD="$(openssl rand -hex 24)"
+          createdb commerce_ci
+          pnpm db:privileges:setup --expect-db commerce_ci --expect-host 127.0.0.1
+
+      - name: Check privilege manifest
+        run: pnpm db:privileges:check
+
       - name: Unit and integration tests
         id: tests
         env:

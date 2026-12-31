@@ -50,7 +50,10 @@
     "check:rls-money": "node scripts/check-tenant-rls-money.ts",
     "check:cleanroom": "node scripts/check-cleanroom-export.ts",
     "verify:sandboxes": "node scripts/verify-vendor-sandboxes.ts",
-    "verify": "node scripts/verify/cli.ts"
+    "verify": "node scripts/verify/cli.ts",
+    "db:privileges:setup": "node scripts/db-bootstrap-runtime.ts",
+    "db:privileges:write": "node scripts/db-privileges-snapshot.ts --write",
+    "db:privileges:check": "node scripts/db-privileges-snapshot.ts --check"
   },
   "dependencies": {
     "@archwayai/sender-port": "0.2.0",
