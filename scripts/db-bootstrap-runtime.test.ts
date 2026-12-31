@@ -64,6 +64,18 @@ test("bootstrapRuntimeDatabase migrates, activates canonical RLS, provisions a N
   await assertTenantRlsPosture(appHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" });
   await assert.rejects(assertTenantRlsPosture(ownerHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" }), /NOSUPERUSER NOBYPASSRLS/);
 
+  // Posture gate audits every base.cm__* tenant table with org_id uuid (not just a hardcoded 4-table list).
+  await ownerHandle.pool.query("CREATE TABLE base.cm__bootstrap_rls_probe (org_id uuid NOT NULL)");
+  await assert.rejects(
+    assertTenantRlsPosture(appHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" }),
+    /cm__bootstrap_rls_probe/,
+  );
+  // Re-running bootstrap activates forced RLS on the new tenant table and restores full posture.
+  const third = await bootstrapRuntimeDatabase({ url: dbUrl, appUser, appPassword });
+  assert.equal(third.rlsTables, first.rlsTables + 1);
+  await assertTenantRlsPosture(appHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" });
+  await ownerHandle.pool.query("DROP TABLE base.cm__bootstrap_rls_probe");
+
   // Every tenant table carries canonical (SELECT base.archway_org_id()) policy with zero gaps.
   assert.deepEqual(policyGaps(await inventory(ownerHandle.pool)), []);
 

@@ -25,7 +25,15 @@ export type S3StorageOptions = {
   now?: () => Date;
   /** Private endpoints can only be selected in deployment configuration. */
   allowPrivateEndpoint?: boolean;
+  /** Maximum response size in bytes when using the default pinnedFetch transport. Defaults to 64 MiB. */
+  maxResponseBytes?: number;
+  /** Wall-clock request timeout in milliseconds when using the default pinnedFetch transport. Defaults to 60s. */
+  timeoutMs?: number;
 };
+
+/** Covers media uploads (up to 25 MiB video), digital downloads (up to 50 MiB), bulk operations, and store backups. */
+export const S3_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+export const S3_TIMEOUT_MS = 60_000;
 
 export type SigV4Input = {
   method: string;
@@ -117,7 +125,15 @@ export function s3Storage(opts: S3StorageOptions): MediaStoragePort {
     if (!/^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:]+\])$/i.test(parsed.hostname)) return undefined;
     return parsed.origin;
   })();
-  const doFetch = opts.fetchImpl ?? pinnedFetch({ allowInsecure: opts.allowPrivateEndpoint ?? false, allowHttp: true });
+  const allowPrivate = opts.allowPrivateEndpoint ?? false;
+  const doFetch =
+    opts.fetchImpl ??
+    pinnedFetch({
+      allowInsecure: allowPrivate,
+      allowHttp: allowPrivate,
+      timeoutMs: opts.timeoutMs ?? S3_TIMEOUT_MS,
+      maxResponseBytes: opts.maxResponseBytes ?? S3_MAX_RESPONSE_BYTES,
+    });
   const now = opts.now ?? (() => new Date());
 
   function objectUrl(key: string, targetBucket = bucket): string {
@@ -131,7 +147,10 @@ export function s3Storage(opts: S3StorageOptions): MediaStoragePort {
     if (!target || !["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password || target.username || target.password) {
       throw new WriteError(502, "Invalid S3 storage endpoint");
     }
-    if (!opts.allowPrivateEndpoint && (!isPublicHost(endpoint.hostname) || !isPublicHost(target.hostname))) {
+    if (!allowPrivate && endpoint.protocol !== "https:") {
+      throw new WriteError(502, "S3 storage endpoint must use https");
+    }
+    if (!allowPrivate && (!isPublicHost(endpoint.hostname) || !isPublicHost(target.hostname))) {
       throw new WriteError(502, "S3 storage endpoint must be public");
     }
     const signed = signS3Request({

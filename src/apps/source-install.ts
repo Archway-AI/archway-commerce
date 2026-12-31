@@ -1,6 +1,6 @@
 // Transactional inspect, SHA-pinned install, and capability-diff upgrade for `archway.app.v1`
 // GitHub-repo & HTTPS source apps in Archway Commerce.
-import { randomUUIDv7 } from "node:crypto";
+import { createHash, randomUUIDv7 } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
 import { allocateLegacyIds } from "../admin/catalog.ts";
 import { UserError, WriteError } from "../admin/input.ts";
@@ -24,10 +24,15 @@ import { PIXEL_LIMIT } from "../pixels/custom.ts";
 import { readCheckoutBlocks, saveCheckoutBlocks } from "../shop/checkout-blocks.ts";
 import { cancelShopRedact, syncCompliance, type ComplianceUrls } from "./compliance.ts";
 import {
+  artifactDigestsHash,
   diffUpgrade,
+  extractStoredManifest,
   planCommerceInstall,
+  RESOLVED_DIGESTS_KEY,
+  stableJson,
   upgradeDiffHash,
   type ArchwayAppManifest,
+  type ResolvedArtifactDigests,
   type UpgradeDiff,
 } from "./manifest.ts";
 import { expand, satisfies, topicAlso, topicNeeds } from "./scopes.ts";
@@ -456,6 +461,36 @@ async function reconcileAppMetafields(
   }
 }
 
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/** Computes deterministic SHA-256 content digests for fetched function input queries and checkout block JSONs. */
+export function resolvedDigestsOf(resolved: ResolvedAppSource): ResolvedArtifactDigests {
+  const functionInputQueries: Record<string, string> = {};
+  for (const fn of resolved.artifacts.functions) {
+    functionInputQueries[fn.handle] = sha256Hex(fn.inputQuery);
+  }
+  const checkoutBlocks: Record<string, string> = {};
+  const blockPaths = resolved.manifest.extends.commerce?.checkoutBlocks ?? [];
+  for (let i = 0; i < blockPaths.length; i += 1) {
+    const path = blockPaths[i]!;
+    const block = resolved.artifacts.checkoutBlocks[i];
+    if (block !== undefined) {
+      checkoutBlocks[path] = sha256Hex(stableJson(block));
+    }
+  }
+  return { functionInputQueries, checkoutBlocks };
+}
+
+function packStoredManifest(resolved: ResolvedAppSource): Record<string, unknown> {
+  const { [RESOLVED_DIGESTS_KEY]: _ignored, ...cleanManifest } = resolved.manifest as unknown as Record<string, unknown>;
+  return {
+    ...cleanManifest,
+    [RESOLVED_DIGESTS_KEY]: resolvedDigestsOf(resolved),
+  };
+}
+
 export async function inspectAppSource(
   db: Db,
   orgId: string,
@@ -463,6 +498,8 @@ export async function inspectAppSource(
   opts: ResolveAppSourceOptions & { appId?: string } = {},
 ) {
   const resolved = await resolveAppSource(sourceInput, opts);
+  const candidateDigests = resolvedDigestsOf(resolved);
+  const artifactSha256 = artifactDigestsHash(candidateDigests);
   const plan = planCommerceInstall(resolved.manifest, resolved.pinnedSha);
 
   let existing: AppRow | undefined;
@@ -479,9 +516,10 @@ export async function inspectAppSource(
   let upgradeDiff: UpgradeDiff | null = null;
   let diffHash: string | null = null;
   if (existing && existing.sourceManifest) {
+    const stored = extractStoredManifest(existing.sourceManifest);
     upgradeDiff = diffUpgrade(
-      { manifest: existing.sourceManifest as unknown as ArchwayAppManifest, pinnedSha: existing.sourcePinnedSha },
-      { manifest: resolved.manifest, pinnedSha: resolved.pinnedSha },
+      { manifest: stored.manifest, pinnedSha: existing.sourcePinnedSha, digests: stored.digests },
+      { manifest: resolved.manifest, pinnedSha: resolved.pinnedSha, digests: candidateDigests },
     );
     diffHash = upgradeDiffHash(upgradeDiff);
   }
@@ -495,6 +533,7 @@ export async function inspectAppSource(
     },
     pinnedSha: resolved.pinnedSha,
     manifestSha256: resolved.manifestSha256,
+    artifactSha256,
     manifest: resolved.manifest,
     warnings: resolved.warnings,
     plan,
@@ -516,6 +555,7 @@ export function assertSourcePin(
   resolved: ResolvedAppSource,
   expectedSha?: string,
   expectedManifestSha256?: string,
+  expectedArtifactSha256?: string,
 ): void {
   if (expectedSha !== undefined && resolved.pinnedSha?.toLowerCase() !== expectedSha.toLowerCase()) {
     throw new WriteError(409, "Repository commit changed since inspection. Inspect again before installing.", [
@@ -526,6 +566,14 @@ export function assertSourcePin(
     throw new WriteError(409, "Manifest bytes changed since inspection. Inspect again before installing.", [
       { field: ["expectedManifestSha256"], message: "Manifest SHA-256 mismatch", code: "SOURCE_CHANGED" },
     ]);
+  }
+  if (expectedArtifactSha256 !== undefined) {
+    const actualArtifactSha = artifactDigestsHash(resolvedDigestsOf(resolved));
+    if (actualArtifactSha !== expectedArtifactSha256.toLowerCase()) {
+      throw new WriteError(409, "Referenced app artifacts changed since inspection. Inspect again before installing.", [
+        { field: ["expectedArtifactSha256"], message: "Artifact SHA-256 mismatch", code: "SOURCE_CHANGED" },
+      ]);
+    }
   }
 }
 
@@ -587,7 +635,7 @@ export async function installAppFromSource(
       sourcePinnedSha: resolved.pinnedSha,
       sourceManifestSha256: resolved.manifestSha256,
       sourceVersion: resolved.manifest.version,
-      sourceManifest: resolved.manifest as unknown as Record<string, unknown>,
+      sourceManifest: packStoredManifest(resolved),
       sourceSyncedAt: now,
     })
     .returning();
@@ -648,9 +696,10 @@ export async function upgradeAppFromSource(
     ]);
   }
 
+  const stored = extractStoredManifest(current.sourceManifest);
   const diff = diffUpgrade(
-    { manifest: current.sourceManifest as unknown as ArchwayAppManifest, pinnedSha: current.sourcePinnedSha },
-    { manifest: resolved.manifest, pinnedSha: resolved.pinnedSha },
+    { manifest: stored.manifest, pinnedSha: current.sourcePinnedSha, digests: stored.digests },
+    { manifest: resolved.manifest, pinnedSha: resolved.pinnedSha, digests: resolvedDigestsOf(resolved) },
   );
   const expectedDiffHash = upgradeDiffHash(diff);
   if (diff.requiresReconsent && opts.acknowledgeDiffHash !== expectedDiffHash) {
@@ -683,7 +732,7 @@ export async function upgradeAppFromSource(
       sourcePinnedSha: resolved.pinnedSha,
       sourceManifestSha256: resolved.manifestSha256,
       sourceVersion: resolved.manifest.version,
-      sourceManifest: resolved.manifest as unknown as Record<string, unknown>,
+      sourceManifest: packStoredManifest(resolved),
       sourceSyncedAt: now,
       version: sql`${apps.version} + 1`,
       updatedAt: now,

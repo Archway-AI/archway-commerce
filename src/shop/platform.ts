@@ -13,6 +13,7 @@ import { governed } from "../governance/run.ts";
 import { runtimeFor } from "../governance/runtime.ts";
 import { standaloneGovernance } from "../governance/standalone.ts";
 import { hasBearer } from "../http/bearer.ts";
+import { readBoundedText } from "../http/body.ts";
 import { usageHandler } from "./usage.ts";
 import { domainHost, domainInput, PLATFORM_ORG, shopInput } from "./executors.ts";
 import { registerPlatformAppRoutes } from "../apps/platform.ts";
@@ -26,6 +27,8 @@ export type PlatformRouteOptions = {
   /** Where ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX is read (a new shop's permanent domain). Default: process.env. */
   env?: Record<string, string | undefined>;
 };
+
+const MAX_PLATFORM_BODY_BYTES = 256 * 1024;
 
 export function platformShopRoutes(db: Db, key = process.env.ARCHWAY_PLATFORM_ADMIN_KEY, gov: Governance = standaloneGovernance(db), options: PlatformRouteOptions = {}) {
   const app = new Hono();
@@ -42,7 +45,8 @@ export function platformShopRoutes(db: Db, key = process.env.ARCHWAY_PLATFORM_AD
   const kit = {
     write: (plan: Plan) => async (c: Context) => {
       try {
-        const text = await c.req.text();
+        const text = await readBoundedText(c.req.raw, MAX_PLATFORM_BODY_BYTES);
+        if (text === null) throw new WriteError(413, `Request body exceeds ${MAX_PLATFORM_BODY_BYTES} bytes`);
         let json: unknown = {};
         if (text) {
           try { json = JSON.parse(text); } catch { throw new UserError(400, "Invalid JSON body"); }

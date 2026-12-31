@@ -16,7 +16,8 @@ import type { SnapshotLine } from "./start.ts";
 export async function registeredProvider(db: Queryable, orgId: string, provider: Provider) {
   const [app] = await db.select({
     id: apps.id, ownClientId: apps.clientId, appUrl: apps.appUrl, secretVersion: apps.secretVersion,
-    scopes: appInstallations.grantedScopes, platformId: platformApps.id, platformClientId: platformApps.clientId, platformSecretVersion: platformApps.secretVersion,
+    scopes: appInstallations.grantedScopes, sourceKind: apps.sourceKind,
+    platformId: platformApps.id, platformClientId: platformApps.clientId, platformSecretVersion: platformApps.secretVersion,
   }).from(apps).innerJoin(appInstallations, and(eq(appInstallations.orgId, apps.orgId), eq(appInstallations.appId, apps.id)))
     .leftJoin(platformApps, eq(platformApps.id, apps.platformAppId))
     .where(and(eq(apps.orgId, orgId), eq(apps.id, provider.appId), isNull(appInstallations.uninstalledAt)));
@@ -26,7 +27,7 @@ export async function registeredProvider(db: Queryable, orgId: string, provider:
   if (url.protocol !== "https:" || url.username || url.password || url.origin !== new URL(provider.endpointUrl).origin) return;
   // A platform app's row (GR-19) is known to its app by the platform's client id and signs with the platform's shared secret.
   const platform = app.platformId ? { id: app.platformId, secretVersion: app.platformSecretVersion! } : null;
-  return { id: app.id, clientId: app.platformClientId ?? app.ownClientId, appUrl: url.href, secretVersion: app.secretVersion, scopes: app.scopes, platform };
+  return { id: app.id, clientId: app.platformClientId ?? app.ownClientId, appUrl: url.href, secretVersion: app.secretVersion, scopes: app.scopes, sourceKind: app.sourceKind, platform };
 }
 
 type InstalledApp = NonNullable<Awaited<ReturnType<typeof registeredProvider>>>;
@@ -43,19 +44,20 @@ export function providerSecret(keys: ProviderKeys | undefined, orgId: string, ap
   return appClientSecretOf({ key: keys?.key, platformKey: keys?.platformKey }, { orgId, id: app.id, secretVersion: app.secretVersion, platform: app.platform });
 }
 
-function verifyResponse(headers: Headers, body: string, secret: string, required: boolean) {
+function verifyResponse(headers: Headers, body: string, secret: string, required: boolean): boolean {
   const timestamp = headers.get("X-Archway-Timestamp");
   const signature = headers.get("X-Archway-Signature");
-  // A legacy render can omit both headers. Never downgrade a partial signature.
-  if (!required && timestamp === null && signature === null) return;
+  // A legacy render can omit both headers when unsigned legacy replies are permitted. Never downgrade a partial signature.
+  if (!required && timestamp === null && signature === null) return false;
   if (!timestamp || !/^\d+$/.test(timestamp) || Math.abs(Number(timestamp) - Math.floor(Date.now() / 1000)) > 300 ||
       !signature || !/^v1=[0-9a-f]{64}$/.test(signature)) throw new Error("Invalid provider signature");
   const expected = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest();
   if (!timingSafeEqual(expected, Buffer.from(signature.slice(3), "hex"))) throw new Error("Invalid provider signature");
+  return true;
 }
 
-export async function postProvider(app: ProviderApp, orgId: string, keys: ProviderKeys, url: string,
-  payload: Record<string, unknown>, timeoutMs: number, transport?: typeof fetch, { requireSignature = false } = {}): Promise<unknown> {
+async function postProviderWithMeta(app: ProviderApp, orgId: string, keys: ProviderKeys, url: string,
+  payload: Record<string, unknown>, timeoutMs: number, transport?: typeof fetch, { requireSignature = false } = {}): Promise<{ data: unknown; signed: boolean }> {
   const secret = providerSecret(keys, orgId, app);
   if (!secret) throw new Error("No key signs this provider");
   const body = JSON.stringify({ ...payload, orgId, clientId: app.clientId });
@@ -74,12 +76,17 @@ export async function postProvider(app: ProviderApp, orgId: string, keys: Provid
   });
   // Preserve the signed bytes, including any BOM, and reject invalid UTF-8.
   const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await response.arrayBuffer());
-  verifyResponse(response.headers, raw, secret, requireSignature);
-  if (response.status === 204) return undefined;
+  const signed = verifyResponse(response.headers, raw, secret, requireSignature);
+  if (response.status === 204) return { data: undefined, signed };
   if (response.status !== 200 || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new Error("Invalid provider response");
   }
-  return JSON.parse(raw);
+  return { data: JSON.parse(raw), signed };
+}
+
+export async function postProvider(app: ProviderApp, orgId: string, keys: ProviderKeys, url: string,
+  payload: Record<string, unknown>, timeoutMs: number, transport?: typeof fetch, opts: { requireSignature?: boolean } = {}): Promise<unknown> {
+  return (await postProviderWithMeta(app, orgId, keys, url, payload, timeoutMs, transport, opts)).data;
 }
 
 export type ProviderPage = { orgId: string; checkoutId: string | null; orderLegacyId?: string | bigint };
@@ -135,13 +142,26 @@ export async function resolveProviders(db: Db, page: ProviderPage, blocks: Check
       const orderId = slot === "thank_you_after_details" && page.orderLegacyId ? gid("Order", page.orderLegacyId) : undefined;
       const acceptedTypes = ["upsell_offer", "callout_banner", "control_holdout"];
       if (orderId) acceptedTypes.push("survey_card");
-      const raw = await postProvider(app, page.orgId, keys, endpointUrl, {
-        ...context, slot, placementId: block.id, acceptedTypes, orderId,
-      }, timeoutMs, transport);
+      const { data: raw, signed } = await postProviderWithMeta(
+        app,
+        page.orgId,
+        keys,
+        endpointUrl,
+        {
+          ...context,
+          slot,
+          placementId: block.id,
+          acceptedTypes,
+          orderId,
+        },
+        timeoutMs,
+        transport,
+        { requireSignature: app.sourceKind !== null },
+      );
       if (raw === undefined) return fallback;
       const result = readProviderResult(raw, block);
       if (result.type !== "survey_card") return result;
-      if (!orderId) return fallback;
+      if (!signed || !orderId) return fallback;
       return { ...result, surveyContext: { orderId, subtotal: context.subtotal, currencyCode: context.currencyCode } };
     } catch { return fallback; }
   }));

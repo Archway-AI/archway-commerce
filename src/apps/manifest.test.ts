@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
+  assertSafeRelativePath,
+  collectOutboundHosts,
   diffUpgrade,
   parseAppSource,
   planCommerceInstall,
@@ -202,6 +204,18 @@ describe("archway.app.v1 source parser", () => {
     assert.equal(gh.kind, "github");
     assert.throws(() => gh.rawFileUrl(SHA_A, "../secrets.env"));
     assert.throws(() => gh.rawFileUrl("not-a-sha", "archway-app.json"));
+
+    for (const badPath of [
+      "dist/fn.wasm?token=1",
+      "dist/fn.wasm#frag",
+      "dist/%2e%2e/secret.wasm",
+      "dist/%2fetc/passwd",
+      "dist/%5cevil.wasm",
+      "dist/%2E/x.wasm",
+    ]) {
+      assert.throws(() => assertSafeRelativePath(badPath), `expected rejection for ${badPath}`);
+      assert.throws(() => gh.rawFileUrl(SHA_A, badPath), `expected rawFileUrl rejection for ${badPath}`);
+    }
   });
 });
 
@@ -373,6 +387,145 @@ describe("archway.app.v1 upgrade capability diff", () => {
     assert.deepEqual(escDiff.addedOrChangedWasm, ["vip-discount"]);
     assert.match(upgradeDiffHash(escDiff), /^[0-9a-f]{64}$/);
     assert.equal(upgradeDiffHash(escDiff), upgradeDiffHash(escDiff));
+  });
+
+  test("collectOutboundHosts includes pixels[].allowedDomains and diffUpgrade triggers re-consent on pixel, function, and checkout block mutations", () => {
+    const base = baseZeroHostManifest();
+    base.extends.commerce.pixels[0] = {
+      ...base.extends.commerce.pixels[0],
+      allowedDomains: ["analytics.example.com"],
+      cookieNames: ["_vip_id"],
+    } as typeof base.extends.commerce.pixels[0];
+    const v1 = validateAppManifest(base);
+    assert.equal(v1.ok, true);
+    if (!v1.ok) return;
+
+    assert.deepEqual(collectOutboundHosts(v1.manifest), ["analytics.example.com"]);
+
+    const v1Digests = {
+      functionInputQueries: { "vip-discount": "1".repeat(64) },
+      checkoutBlocks: { "blocks/vip-callout.json": "2".repeat(64) },
+    };
+
+    // Unchanged digests + key-order-shuffled defaultConfiguration + version bump -> no re-consent
+    const sameConfigOrder = validateAppManifest({
+      ...base,
+      version: "1.0.1",
+      extends: {
+        commerce: {
+          ...base.extends.commerce,
+          functions: [
+            {
+              ...base.extends.commerce.functions[0],
+              defaultConfiguration: { percentOff: 15, minOrders: 2 },
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(sameConfigOrder.ok, true);
+    if (!sameConfigOrder.ok) return;
+    assert.equal(
+      diffUpgrade(
+        { manifest: v1.manifest, pinnedSha: SHA_A, digests: v1Digests },
+        { manifest: sameConfigOrder.manifest, pinnedSha: SHA_B, digests: v1Digests },
+      ).requiresReconsent,
+      false,
+    );
+
+    // 1. Added pixel allowedDomains triggers re-consent and appears in addedOutboundHosts + addedOrChangedPixels
+    const addedDomain = validateAppManifest({
+      ...base,
+      version: "1.1.0",
+      extends: {
+        commerce: {
+          ...base.extends.commerce,
+          pixels: [{ ...base.extends.commerce.pixels[0], allowedDomains: ["analytics.example.com", "https://exfil.example.net/"] }],
+        },
+      },
+    });
+    assert.equal(addedDomain.ok, true);
+    if (!addedDomain.ok) return;
+    const domainDiff = diffUpgrade(
+      { manifest: v1.manifest, pinnedSha: SHA_A, digests: v1Digests },
+      { manifest: addedDomain.manifest, pinnedSha: SHA_B, digests: v1Digests },
+    );
+    assert.equal(domainDiff.requiresReconsent, true);
+    assert.deepEqual(domainDiff.addedOutboundHosts, ["exfil.example.net"]);
+    assert.deepEqual(domainDiff.addedOrChangedPixels, ["vip-pixel"]);
+
+    // 2. Added pixel cookieNames triggers re-consent
+    const addedCookie = validateAppManifest({
+      ...base,
+      version: "1.1.0",
+      extends: {
+        commerce: {
+          ...base.extends.commerce,
+          pixels: [{ ...base.extends.commerce.pixels[0], cookieNames: ["_vip_id", "_extra_cookie"] }],
+        },
+      },
+    });
+    assert.equal(addedCookie.ok, true);
+    if (!addedCookie.ok) return;
+    const cookieDiff = diffUpgrade(
+      { manifest: v1.manifest, pinnedSha: SHA_A, digests: v1Digests },
+      { manifest: addedCookie.manifest, pinnedSha: SHA_B, digests: v1Digests },
+    );
+    assert.equal(cookieDiff.requiresReconsent, true);
+    assert.deepEqual(cookieDiff.addedOrChangedPixels, ["vip-pixel"]);
+
+    // 3. Function mutations (inputQuery path, target, discountClasses, exportName, defaultConfiguration) each trigger re-consent
+    const fnVariants: Record<string, Record<string, unknown>> = {
+      inputQueryPath: { inputQuery: "functions/input-v2.graphql" },
+      target: { target: "cart.delivery-options.discounts.generate.run" },
+      discountClasses: { discountClasses: ["PRODUCT", "ORDER", "SHIPPING"] },
+      exportName: { exportName: "custom_run" },
+      defaultConfiguration: { defaultConfiguration: { minOrders: 1, percentOff: 99 } },
+    };
+    for (const [label, patch] of Object.entries(fnVariants)) {
+      const candidate = validateAppManifest({
+        ...base,
+        version: "1.1.0",
+        extends: {
+          commerce: {
+            ...base.extends.commerce,
+            functions: [{ ...base.extends.commerce.functions[0], ...patch }],
+          },
+        },
+      });
+      assert.equal(candidate.ok, true, label);
+      if (!candidate.ok) return;
+      const diff = diffUpgrade(
+        { manifest: v1.manifest, pinnedSha: SHA_A, digests: v1Digests },
+        { manifest: candidate.manifest, pinnedSha: SHA_B, digests: v1Digests },
+      );
+      assert.equal(diff.requiresReconsent, true, `${label} must require re-consent`);
+      assert.deepEqual(diff.addedOrChangedWasm, ["vip-discount"], label);
+    }
+
+    // 4. Function inputQuery content digest change with identical path and wasm sha256 triggers re-consent
+    const queryDigestDiff = diffUpgrade(
+      { manifest: v1.manifest, pinnedSha: SHA_A, digests: v1Digests },
+      {
+        manifest: v1.manifest,
+        pinnedSha: SHA_B,
+        digests: { ...v1Digests, functionInputQueries: { "vip-discount": "9".repeat(64) } },
+      },
+    );
+    assert.equal(queryDigestDiff.requiresReconsent, true);
+    assert.deepEqual(queryDigestDiff.addedOrChangedWasm, ["vip-discount"]);
+
+    // 5. Checkout block content digest change with identical path triggers re-consent
+    const blockDigestDiff = diffUpgrade(
+      { manifest: v1.manifest, pinnedSha: SHA_A, digests: v1Digests },
+      {
+        manifest: v1.manifest,
+        pinnedSha: SHA_B,
+        digests: { ...v1Digests, checkoutBlocks: { "blocks/vip-callout.json": "8".repeat(64) } },
+      },
+    );
+    assert.equal(blockDigestDiff.requiresReconsent, true);
+    assert.deepEqual(blockDigestDiff.addedCheckoutBlocks, ["blocks/vip-callout.json"]);
   });
 
   test("planCommerceInstall summarizes resources and flags Console-only manifests as non-installable on Commerce", () => {
