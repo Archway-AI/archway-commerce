@@ -74,7 +74,7 @@ test("non-Stripe primaries refuse an earlier paid Stripe session even in the com
   const reopen = (overrides: Partial<typeof deps>) => withOrg(shop.orgId, () => createSession(db, { ...deps, ...overrides }, input));
   const refusal = { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE };
   assert.deepEqual(await reopen({}), { kind: "paid", sessionId: started.sessionId });
-  assert.deepEqual(await reopen({ braintreePrimary: true, braintreeLive: false }), refusal);
+  assert.deepEqual(await reopen({ braintreePrimary: true, braintreeLive: false }), { ...refusal, orgId: shop.orgId });
   assert.deepEqual(await reopen({
     adyenPrimary: true, adyen: () => ({ merchantAccount: "test", clientKey: "test_client", apiKey: "test", hmacKey: "test", live: false }),
   }), { ...refusal, orgId: shop.orgId });
