@@ -126,7 +126,8 @@ curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/install-source" \
 To scaffold your own `archway.app.v1` app repo (Wasm function, checkout block, pixel, or full Console + Commerce app), use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) from [`Archway-AI/archway-growth-kit`](https://github.com/Archway-AI/archway-growth-kit):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit (or `npx @archwayai/app-cli` once published on npm)
+# From a fresh clone of Archway-AI/archway-growth-kit (or `npx @archwayai/app-cli` once published on npm)
+pnpm install && pnpm --filter @archwayai/app-cli build
 pnpm --filter @archwayai/app-cli exec archway-app init my-archway-app --template function
 ```
 
@@ -153,6 +154,7 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the full mani
 - [Base Layer governance port](docs/base-layer-port.md)
 - [Data provenance](docs/data-provenance.md)
 - [Contribute and run the admin app](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
 - [Report a security issue](SECURITY.md)
 
 ## License

@@ -5,7 +5,8 @@
 # Stripe Tax, or when a delivery route (outbox, email, webhooks, server events) reports a failed row. The webhook route answers 503 while
 # ARCHWAY_WEBHOOK_KEY is not set on the preview; that is a warning, not a failure.
 # Every route is called even when an earlier one fails.
-# Needs PREVIEW_API_URL (the pinned preview origin), CRON_SECRET and VERCEL_AUTOMATION_BYPASS_SECRET_API.
+# Needs PREVIEW_API_URL (a well-formed https:// origin), CRON_SECRET and VERCEL_AUTOMATION_BYPASS_SECRET_API.
+# Optional PREVIEW_API_ALLOWED_ORIGIN pins PREVIEW_API_URL to one exact https:// origin before any credential is sent.
 # The log gets only the route, the HTTP status and counts. A response body is never printed (the sweep's `paid` list holds session ids,
 # and an order page opens for anyone who has one). The secrets go to curl in a mode 600 file, never in an argument, because arguments are
 # readable by other processes and are written into logs.
@@ -18,11 +19,46 @@ for name in PREVIEW_API_URL CRON_SECRET VERCEL_AUTOMATION_BYPASS_SECRET_API; do
 done
 [ "$missing" = 0 ] || exit 1
 
+validate_https_origin() {
+  local raw="$1" name="$2"
+  case "$raw" in
+    ""|*[[:space:]]*|*$'\n'*|*$'\r'*)
+      echo "::error::$name must be a well-formed https:// origin with no path, query, fragment, credentials, or whitespace" >&2
+      return 1
+      ;;
+  esac
+  if [[ ! "$raw" =~ ^https://([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(:([1-9][0-9]{0,4}))?$ ]]; then
+    echo "::error::$name must be a well-formed https:// origin with no path, query, fragment, credentials, or whitespace" >&2
+    return 1
+  fi
+  local host_port="${raw#https://}"
+  local host="${host_port%%:*}"
+  local lower_host
+  lower_host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+  case "$lower_host" in
+    localhost|*.localhost|127.*|0.0.0.0)
+      echo "::error::$name must not target a loopback host" >&2
+      return 1
+      ;;
+  esac
+  local port="${BASH_REMATCH[5]:-}"
+  if [ -n "$port" ] && [ "$port" -gt 65535 ]; then
+    echo "::error::$name port must be between 1 and 65535" >&2
+    return 1
+  fi
+  return 0
+}
+
 base="${PREVIEW_API_URL%/}"
-# This is the stable preview alias named in the runbook. Both credentials go only to this origin.
-if [ "$base" != "https://archway-commerce-api-m1.vercel.app" ]; then
-  echo "::error::PREVIEW_API_URL must match the pinned preview API origin" >&2
-  exit 1
+validate_https_origin "$base" "PREVIEW_API_URL" || exit 1
+
+if [ -n "${PREVIEW_API_ALLOWED_ORIGIN:-}" ]; then
+  allowed="${PREVIEW_API_ALLOWED_ORIGIN%/}"
+  validate_https_origin "$allowed" "PREVIEW_API_ALLOWED_ORIGIN" || exit 1
+  if [ "$base" != "$allowed" ]; then
+    echo "::error::PREVIEW_API_URL must match PREVIEW_API_ALLOWED_ORIGIN" >&2
+    exit 1
+  fi
 fi
 
 # curl's config file reads a double-quoted value with backslash escapes, so a secret with these characters would change the header.

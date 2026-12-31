@@ -1,5 +1,7 @@
 # @archway-ai/pixel
 
+> **Workspace-private package (`"private": true`):** `@archway-ai/pixel` is licensed under Apache-2.0 and kept workspace-private in this monorepo (not published to npm). Inside this workspace, import from `@archway-ai/pixel` (or directly from `packages/pixel/src/index.ts`, `./ids`, `./types`); external storefronts can vendor or copy `packages/pixel/src/` (it has zero runtime dependencies).
+
 Storefront analytics for Archway shops. It is Shopify's customer-events API, so code written for Shopify's Web Pixels runs unchanged:
 
 ```ts

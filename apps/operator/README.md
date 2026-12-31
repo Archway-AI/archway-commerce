@@ -30,7 +30,7 @@ In a shell with `ARCHWAY_MCP_URL`, `ARCHWAY_MCP_TOKEN`, and a model provider key
 ```sh
 ARCHWAY_MCP_URL=http://127.0.0.1:4740/mcp \
 ARCHWAY_MCP_TOKEN=<mcp-token> \
-pnpm --filter @archway-ai/operator dev -- --port 4839
+pnpm --filter @archway-ai/operator dev --port 4839
 ```
 
 Verify the server responds on `GET http://127.0.0.1:4839/eve/v1/health`.

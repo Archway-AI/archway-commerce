@@ -409,6 +409,26 @@ describe("oss hygiene guard: synthetic self-tests", () => {
     assert.deepEqual(checkOssHygiene(files, emptyAllowLists(), { skipSelf: false }), []);
   });
 
+  test("rejects private preview URLs, internal storefront repo names, doppler run, and Codex review tags in public files", () => {
+    const files: RepoFile[] = [
+      { path: ".github/scripts/example.sh", text: 'URL="https://archway-commerce-api-m1.vercel.app"\n' },
+      { path: "conformance/COVERAGE.md", text: "See Archway-AI/archway-shop for operations.\n" },
+      { path: "scripts/bench/example.ts", text: 'throw new Error("run under doppler run");\n' },
+      { path: "docs/guide.md", text: "Run `doppler run -p proj -c dev -- node src/server.ts`.\n" },
+      { path: "docs/edge-cases.md", text: "Verified in (Codex review #4).\n" },
+      { path: ".github/workflows/example.yml", text: "# Fixed after Codex review\n" },
+    ];
+    const violations = checkOssHygiene([...CLEAN_FILES, ...files], emptyAllowLists(), { skipSelf: false });
+    assert.deepEqual(
+      violations.map((v) => [v.rule, v.path]),
+      files.map((f) => ["internal-tag", f.path]),
+    );
+    assert.match(violations.find((v) => v.path === ".github/scripts/example.sh")?.detail ?? "", /archway-commerce-api-m1\.vercel\.app \(line 1\)/);
+    assert.match(violations.find((v) => v.path === "conformance/COVERAGE.md")?.detail ?? "", /Archway-AI\/archway-shop \(line 1\)/);
+    assert.match(violations.find((v) => v.path === "scripts/bench/example.ts")?.detail ?? "", /doppler run \(line 1\)/);
+    assert.match(violations.find((v) => v.path === "docs/edge-cases.md")?.detail ?? "", /Codex review tag \(line 1\)/);
+  });
+
   test("parseAllowList requires a reason for each entry and rejects duplicates", () => {
     const parsed = parseAllowList(
       "# comment\n\nfoo/bar.ts # S3-07: reason here\nbaz/qux.md # S3-04: another reason\n",

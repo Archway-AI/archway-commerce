@@ -117,6 +117,13 @@ const INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
   ["Opus gate", /\b[Oo]pus gates?\b/],
   ["Fable", /\bFable\b/],
   ["decision <n>", /(?<![\w/])[Dd]ecision \d/],
+  ["archway-commerce-api-m1.vercel.app", /archway-commerce-api-m1\.vercel\.app/i],
+  ["Archway-AI/archway-shop", /Archway-AI\/archway-shop/i],
+  ["doppler run", /\bdoppler\s+run\b/i],
+];
+const PUBLIC_DOC_FILE = /\.md$|^\.github\/|^deploy\/|^conformance\/|^apps\/|^packages\/|^docker-compose|^\.env\.example$/;
+const PUBLIC_DOC_INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
+  ["Codex review tag", /\bCodex\b/i],
 ];
 const BINARY_EXTENSIONS = new Set([
   ".png",
@@ -280,9 +287,12 @@ function checkManifestLicense(filePath: string, text: string): string | null {
   return null;
 }
 
-function internalTags(text: string): string[] {
+function internalTags(text: string, filePath: string): string[] {
   const lines = text.split("\n");
-  return INTERNAL_TAGS.flatMap(([name, pattern]) => {
+  const patterns = PUBLIC_DOC_FILE.test(filePath)
+    ? [...INTERNAL_TAGS, ...PUBLIC_DOC_INTERNAL_TAGS]
+    : INTERNAL_TAGS;
+  return patterns.flatMap(([name, pattern]) => {
     const line = lines.findIndex((l) => pattern.test(l));
     return line < 0 ? [] : [`${name} (line ${line + 1})`];
   });
@@ -543,7 +553,7 @@ export function checkOssHygiene(
         });
       }
 
-      const tags = internalTags(text);
+      const tags = internalTags(text, file.path);
       // A file whose whole text an applied migration carries (scripts/sql/tax-chain-visibility.sql in db/0724) must stay byte-identical to it.
       if (tags.length > 0 && !migrationTexts.some((m) => m.includes(text))) {
         violations.push({

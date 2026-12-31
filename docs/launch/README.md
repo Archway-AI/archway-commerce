@@ -1,6 +1,6 @@
 # Live-money launch: one-page summary
 
-Full checklist: [live-money-checklist.md](live-money-checklist.md). Original baseline 6 Dec 2026 at `08c40b0`; updated **24 Dec 2026** through `db/0900`.
+Full checklist: [live-money-checklist.md](live-money-checklist.md). Original baseline 6 Dec 2026 at `08c40b0`; updated **31 Dec 2026** through `db/0944`.
 
 **Where we are.** Production self-hosted Compose (`deploy/production/docker-compose.production.yml`), managed PostgreSQL 18 with forced tenant RLS (`NOBYPASSRLS`), S3-compatible media storage with private-bucket isolation, per-shop encrypted credentials (`ARCHWAY_SECRETS_KEY`), dispute webhooks & evidence submission, Resend/SES bounce & complaint suppression, checkout policy links, and external/on-host health pollers (`scripts/prod-health-check.ts`, `scripts/health-poll.ts`, `src/ops/alerts.ts`) are all implemented. Live payments remain intentionally gated (`ARCHWAY_ALLOW_LIVE_PAYMENTS=0`) until an operator enables them on an approved live store.
 

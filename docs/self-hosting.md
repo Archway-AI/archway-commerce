@@ -112,15 +112,15 @@ Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass d
 | `DATABASE_URL` | Connection for the engine's runtime database role. |
 | `DATABASE_URL_UNPOOLED` | Direct connection for the migration role. Pass it to the one-off migration command when the runtime uses a separate role or a pooler. |
 
-When the runtime role differs from the migration role, the migration role owns the schema. Grant the runtime role `USAGE` on schema `base`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables, and `USAGE` and `SELECT` on its sequences. A runtime login set up after migrations has no EXECUTE on `base.cm_preorg_console_binding` or `base.cm_preorg_domain_owner`, so calls to those two get SQLSTATE 42501. Run `db/activation/grant_app_role.sql` for it, or grant it `UPDATE` on `base.cm__gov_keys` before you run migrations. The other fourteen lookups stay open to it until `db/activation/revoke_public_lookups.sql` runs.
+When the runtime role differs from the migration role, the migration role owns the schema. Grant the runtime role `USAGE` on schema `base`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables, and `USAGE` and `SELECT` on its sequences. There are **19 `SECURITY DEFINER` lookups** (`16` `base.cm_preorg_*` pre-org lookups plus `3` system functions: `cm_reconcile_shop_order`, `cm_gov_outcome_claim`, and `cm_ops_health`). A runtime login set up after migrations has no `EXECUTE` on the five restricted pre-org lookups (`base.cm_preorg_console_binding`, `base.cm_preorg_domain_owner`, `base.cm_preorg_stripe_connect_account`, `base.cm_preorg_paypal_merchant`, and `base.cm_preorg_shipping_account_org`), so calls to those five get SQLSTATE `42501`. Run `db/activation/grant_app_role.sql` for it (or grant it `UPDATE` on `base.cm__gov_keys` before running migrations). The remaining 14 lookups stay open to `PUBLIC` until `db/activation/revoke_public_lookups.sql` runs.
 
 Forced tenant row-level security is active by default when using `db-init` (see [Database Architecture](database.md)). When bootstrapping a managed PostgreSQL database manually as the migration role before switching `app` to a `NOBYPASSRLS` login:
 
 1. Run `db/activation/tenant_rls.sql` after the core and loyalty migrations.
-2. Run `db/activation/grant_app_role.sql` for every login the app and its jobs use, old and new, in any order. PUBLIC keeps EXECUTE on the other fourteen lookups during this step. `cm_preorg_console_binding` and `cm_preorg_domain_owner` already need a direct grant.
-3. After every grant succeeds, run `db/activation/revoke_public_lookups.sql` once, last. A login without a direct or inherited grant now gets SQLSTATE 42501 on credential lookups.
+2. Run `db/activation/grant_app_role.sql` for every login the app and its jobs use, old and new, in any order. This grants `EXECUTE` on `base.archway_org_id()`, helper functions, and all 19 `SECURITY DEFINER` lookups (`16` `cm_preorg_*` + `3` system). `PUBLIC` keeps `EXECUTE` on the 14 originally-public lookups during this step; the five restricted pre-org lookups already require a direct grant.
+3. After every grant succeeds, run `db/activation/revoke_public_lookups.sql` once, last. This revokes `EXECUTE` from `PUBLIC` on all 19 `SECURITY DEFINER` lookups; a login without a direct or inherited grant now gets SQLSTATE `42501` on credential lookups.
 
-To disable tenant row-level security and restore EXECUTE on fourteen lookups (all but `cm_preorg_console_binding` and `cm_preorg_domain_owner`) to PUBLIC, run `db/activation/rollback_tenant_rls.sql`.
+To disable tenant row-level security and restore `EXECUTE` on the 14 originally-public lookups (keeping the five restricted pre-org lookups closed to `PUBLIC`), run `db/activation/rollback_tenant_rls.sql`.
 
 Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Keep both in your deployment secret store. See [shop provisioning and secret rotation](multi-shop.md) for the other settings.
 

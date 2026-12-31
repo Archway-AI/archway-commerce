@@ -65,7 +65,7 @@ Admin and Rust have separate allowlists in `.github/scripts/ci-scope.ts`. For ex
 
 `.github/scripts/ci-scope.test.ts` guards the rules. It scans `src`, `scripts`, `conformance`, `packages`, `load` and `.github/scripts` for `docs/` and `apps/admin` paths, follows the imports of any admin file they name, and fails when a path lands under an exempt rule. If a test starts to read an exempt admin file, narrow the rule with an `except` entry. A few files keep `apps/admin` in a variable, so the scan cannot see what they read. They are listed in `REVIEWED_READERS` with a sha256. An edit to one of them fails the guard until someone reads the file again and updates its entry.
 
-On a first, non-forced push to `m1/v1`, `dedupe` skips verification only if a successful same-repository pull request run of the exact commit passed scope, Admin, backend checks, Rust, pressure, every shard and gate. The `same-tree` step also has to prove the tested merge tree equals the landing tree. Any skipped check disqualifies the run.
+On a first, non-forced push to the default branch (`origin/main`), `dedupe` skips verification only if a successful same-repository pull request run of the exact commit passed scope, Admin, backend checks, Rust, pressure, every shard and gate. The `same-tree` step also has to prove the tested merge tree equals the landing tree. Any skipped check disqualifies the run.
 
 `admin`, `backend-checks`, `pressure`, `rust-wasm` and the eight shards use the runner labels in `ARCHWAYAI_CI_POOL`. Forks and repositories without that variable use `ubuntu-latest`. Admin checks run concurrently. TypeScript reads a clean copy of the source so the Next.js build can generate types independently.
 

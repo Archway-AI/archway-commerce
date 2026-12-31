@@ -38,7 +38,7 @@ The plan directory holds `theme-migration-plan.json` (format `archway.theme-migr
 
 `THEME_MIGRATION.md` starts with a security note. Every value it copies from the theme, such as names, setting IDs, block types, section instance IDs, reasons, review details and diagnostics, appears as a single inline code span, so it cannot form a link, heading or HTML, or end the span. Line breaks and control characters become spaces, and each value is capped at 80 characters, ending in `...` when cut. The JSON plan keeps the full text.
 
-The scaffold adds `styles/theme-tokens.css`, `lib/archway-storefront.ts`, `lib/queries.ts`, a route file for each mapped template, and typed template and section stubs for the chosen target (`nextjs`, `hydrogen`, or `astro`). For `nextjs` it writes `app/layout.tsx` and React `.tsx` components; for `hydrogen` it writes React Router route modules and `.tsx` components; for `astro` it writes Astro pages and layout files under `src/`.
+For `nextjs` and `hydrogen`, the scaffold adds `styles/theme-tokens.css`, `lib/archway-storefront.ts`, `lib/queries.ts`, a route file for each mapped template, and typed React `.tsx` template and section stubs (`app/layout.tsx` for `nextjs`, React Router route modules for `hydrogen`). For `astro`, it writes `src/styles/tokens.css`, `src/lib/storefront.ts`, `src/lib/queries.ts`, `src/layouts/Layout.astro`, Astro pages under `src/pages/`, and `.astro` template and section stubs under `src/components/`.
 
 ## Safety
 
