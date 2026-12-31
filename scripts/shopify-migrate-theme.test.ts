@@ -226,12 +226,50 @@ test("writes byte-identical output on every run and keeps existing identical fil
 
   const site = readTree(join(dir, "a-site"));
   const route = site["app/routes/products.$handle.tsx"]!;
-  assert.match(route, /export async function loader\(\{ params \}: LoaderFunctionArgs\)/);
+  assert.match(route, /export async function loader\(\{ params, context \}: LoaderFunctionArgs\)/);
   assert.match(route, /useLoaderData<typeof loader>\(\)/);
-  assert.match(route, /storefrontQuery\(ProductPage, \{ "handle": params\["handle"\] \?\? "" \}\)/);
+  assert.match(route, /storefrontQuery\(ProductPage, \{ "handle": params\["handle"\] \?\? "" \}, \{ env \}\)/);
   assert.ok(site["app/routes/_index.tsx"]);
   assert.equal(site["app/layout.tsx"], undefined);
+  const client = site["lib/archway-storefront.ts"]!;
+  assert.doesNotMatch(client, /(?<![.\w])process\.env/, "Hydrogen client must not reference bare process.env on edge/Oxygen runtimes");
+  assert.match(client, /globalThis.*process\?\.env/);
+  assert.match(client, /options: StorefrontQueryOptions = \{\}/);
+  assert.match(client, /env\?\.\[name\] \?\? processEnv\?\.\[name\]/);
   for (const [path, code] of Object.entries(site)) if (/\.tsx?$/.test(path)) parseTsx(path, code);
+
+  const modPath = join(dir, "a-site", "lib", "archway-storefront.ts");
+  const edgeProbe = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { archwayOrgId, storefrontQuery } from ${JSON.stringify(modPath)};
+      const savedProcess = globalThis.process;
+      const savedFetch = globalThis.fetch;
+      let capturedUrl = "";
+      let capturedToken = "";
+      try {
+        Object.defineProperty(globalThis, "process", { value: undefined, configurable: true, writable: true });
+        globalThis.fetch = async (url, init) => {
+          capturedUrl = String(url);
+          capturedToken = init.headers["X-Shopify-Storefront-Access-Token"];
+          return { ok: true, status: 200, json: async () => ({ data: { shop: { name: "Edge" } } }) };
+        };
+        const env = { ARCHWAY_API_BASE_URL: "https://shop.example/", ARCHWAY_ORG_ID: "${orgId}", ARCHWAY_STOREFRONT_TOKEN: "edge-tok" };
+        if (archwayOrgId(env) !== "${orgId}") throw new Error("org mismatch");
+        const data = await storefrontQuery("{ shop { name } }", {}, { env });
+        if (data.shop.name !== "Edge" || capturedUrl !== "https://shop.example/api/2026-10/graphql.json" || capturedToken !== "edge-tok") {
+          throw new Error("unexpected edge fetch: " + capturedUrl + " " + capturedToken);
+        }
+      } finally {
+        Object.defineProperty(globalThis, "process", { value: savedProcess, configurable: true, writable: true });
+        globalThis.fetch = savedFetch;
+      }`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(edgeProbe.status, 0, edgeProbe.stderr);
 });
 
 test("every Storefront query the scaffold sends validates against the Archway Storefront schema", () => {

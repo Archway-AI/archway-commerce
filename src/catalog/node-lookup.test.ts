@@ -11,6 +11,7 @@ import {
   files,
   marketCountries,
   markets,
+  media,
   menuItems,
   menus,
   metaobjectDefinitions,
@@ -53,25 +54,106 @@ describe("Storefront QueryRoot.node and QueryRoot.nodes coverage", () => {
     t = await testDatabase("sfnode");
     shopA = await seedShop(t.db, { stockA: 5 });
     shopB = await seedShop(t.db, { stockA: 5 });
+    const TOKEN_B = "storefront-token-node-lookup-b";
     await t.db
       .update(shops)
       .set({ storefrontTokenSha256: createHash("sha256").update(TOKEN).digest("hex") })
       .where(eq(shops.orgId, shopA.orgId));
+    await t.db
+      .update(shops)
+      .set({ storefrontTokenSha256: createHash("sha256").update(TOKEN_B).digest("hex") })
+      .where(eq(shops.orgId, shopB.orgId));
     app = await createApp(t.db, fakeDeps(new FakeStripe()));
 
     const past = new Date("2025-01-01T00:00:00Z");
     const future = new Date("2199-01-01T00:00:00Z");
 
-    // Draft product (unpublished) & active product for SellingPlan attachment
     const activeProdId = randomUUIDv7();
     const draftProdId = randomUUIDv7();
+    const otherProdId = randomUUIDv7();
     await t.db.insert(products).values([
       { orgId: shopA.orgId, id: activeProdId, legacyId: 9099n, handle: "active-prod", title: "Active Prod", status: "active", publishedAt: past },
       { orgId: shopA.orgId, id: draftProdId, legacyId: 9100n, handle: "draft-prod", title: "Draft Prod", status: "draft" },
-      { orgId: shopB.orgId, id: randomUUIDv7(), legacyId: 9101n, handle: "other-prod", title: "Other Prod", status: "active", publishedAt: past },
+      { orgId: shopB.orgId, id: otherProdId, legacyId: 9101n, handle: "other-prod", title: "Other Prod", status: "active", publishedAt: past },
     ]);
     ids.draftProduct = gid("Product", 9100n);
     ids.otherProduct = gid("Product", 9101n);
+
+    await t.db.insert(media).values([
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9960n, imageLegacyId: 99601n, productId: activeProdId, position: 0,
+        kind: "image", url: "https://cdn.example/prod-photo.jpg", alt: "Product Photo", width: 800, height: 600,
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9961n, productId: activeProdId, position: 1,
+        kind: "video", url: "https://cdn.example/prod-demo.mp4", alt: "Product Demo", mimeType: "video/mp4", width: 1280, height: 720,
+        previewUrl: "https://cdn.example/prod-demo-still.jpg", previewWidth: 1280, previewHeight: 720,
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9962n, productId: activeProdId, position: 2,
+        kind: "external_video", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", alt: "Demo Video",
+        previewUrl: "https://cdn.example/yt-thumb.jpg", previewWidth: 640, previewHeight: 360,
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9963n, productId: activeProdId, position: 3,
+        kind: "model_3d", url: "https://cdn.example/shoe.glb", alt: "3D Shoe", mimeType: "model/gltf-binary",
+        previewUrl: "https://cdn.example/shoe-still.jpg", previewWidth: 512, previewHeight: 512,
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9964n, productId: draftProdId, position: 0,
+        kind: "image", url: "https://cdn.example/draft-secret.jpg", alt: "Draft Secret",
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9965n, productId: draftProdId, position: 1,
+        kind: "external_video", url: "https://www.youtube.com/watch?v=draftsecret1", alt: "Draft Video",
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9966n, productId: draftProdId, position: 2,
+        kind: "model_3d", url: "https://cdn.example/draft-model.glb", alt: "Draft Model", mimeType: "model/gltf-binary",
+      },
+      {
+        orgId: shopA.orgId, id: randomUUIDv7(), legacyId: 9967n, productId: null, position: 0,
+        kind: "image", url: "https://cdn.example/orphan.jpg", alt: "Orphan",
+      },
+      {
+        orgId: shopB.orgId, id: randomUUIDv7(), legacyId: 9968n, productId: otherProdId, position: 0,
+        kind: "image", url: "https://cdn.example/shop-b-prod.jpg", alt: "Shop B Photo",
+      },
+      {
+        orgId: shopB.orgId, id: randomUUIDv7(), legacyId: 9969n, productId: otherProdId, position: 1,
+        kind: "model_3d", url: "https://cdn.example/shop-b-model.glb", alt: "Shop B Model", mimeType: "model/gltf-binary",
+      },
+    ]);
+    ids.productImage = gid("MediaImage", 9960n);
+    ids.productVideo = gid("Video", 9961n);
+    ids.productExternalVideo = gid("ExternalVideo", 9962n);
+    ids.productModel3d = gid("Model3d", 9963n);
+    ids.draftProductImage = gid("MediaImage", 9964n);
+    ids.draftExternalVideo = gid("ExternalVideo", 9965n);
+    ids.draftModel3d = gid("Model3d", 9966n);
+    ids.orphanMedia = gid("MediaImage", 9967n);
+    ids.otherShopProductImage = gid("MediaImage", 9968n);
+    ids.otherShopModel3d = gid("Model3d", 9969n);
+    ids.wrongProductMediaKind = gid("Video", 9960n);
+
+    const createCart = async (token: string, note: string) => {
+      const res = await app.request("/api/2026-10/graphql.json", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-shopify-storefront-access-token": token },
+        body: JSON.stringify({
+          query: `mutation($note: String!) { cartCreate(input: { note: $note }) { cart { id } userErrors { message } } }`,
+          variables: { note },
+        }),
+      });
+      const json = (await res.json()) as { data?: { cartCreate: { cart: { id: string } | null; userErrors: { message: string }[] } }; errors?: unknown };
+      assert.equal(json.errors, undefined, JSON.stringify(json.errors));
+      assert.deepEqual(json.data!.cartCreate.userErrors, []);
+      return json.data!.cartCreate.cart!.id;
+    };
+    ids.cart = await createCart(TOKEN, "Node lookup cart");
+    ids.cartWithoutKey = ids.cart.split("?")[0]!;
+    ids.cartWrongKey = `${ids.cartWithoutKey}?key=wrong-capability-key`;
+    ids.otherShopCart = await createCart(TOKEN_B, "Other shop cart");
 
     // Collection (published + future + other shop)
     await t.db.insert(collections).values([
@@ -240,11 +322,17 @@ describe("Storefront QueryRoot.node and QueryRoot.nodes coverage", () => {
       img: unknown;
       file: unknown;
       video: unknown;
+      prodImg: unknown;
+      prodVideo: unknown;
+      extVideo: unknown;
+      model3d: unknown;
+      cart: unknown;
     }>(
       `query(
         $shop: ID!, $collection: ID!, $page: ID!, $osPage: ID!, $blog: ID!, $article: ID!,
         $policy: ID!, $metaobject: ID!, $menu: ID!, $market: ID!, $redirect: ID!,
-        $img: ID!, $file: ID!, $video: ID!
+        $img: ID!, $file: ID!, $video: ID!,
+        $prodImg: ID!, $prodVideo: ID!, $extVideo: ID!, $model3d: ID!, $cart: ID!
       ) {
         shop: node(id: $shop) { __typename id ... on Shop { name } }
         collection: node(id: $collection) { __typename id ... on Collection { handle title } }
@@ -263,6 +351,26 @@ describe("Storefront QueryRoot.node and QueryRoot.nodes coverage", () => {
         img: node(id: $img) { __typename id ... on MediaImage { alt image { url width height } } }
         file: node(id: $file) { __typename id ... on GenericFile { url mimeType originalFileSize } }
         video: node(id: $video) { __typename id ... on Video { sources { url mimeType width height } } }
+        prodImg: node(id: $prodImg) {
+          __typename id
+          ... on MediaImage { alt mediaContentType image { id url altText width height } previewImage { url } }
+        }
+        prodVideo: node(id: $prodVideo) {
+          __typename id
+          ... on Video { alt mediaContentType previewImage { url width height } sources { url mimeType format width height } }
+        }
+        extVideo: node(id: $extVideo) {
+          __typename id
+          ... on ExternalVideo { alt mediaContentType host embedUrl originUrl previewImage { url width height } }
+        }
+        model3d: node(id: $model3d) {
+          __typename id
+          ... on Model3d { alt mediaContentType previewImage { url width height } sources { url mimeType format filesize } }
+        }
+        cart: node(id: $cart) {
+          __typename id
+          ... on Cart { note totalQuantity }
+        }
       }`,
       {
         shop: gid("Shop", "1"),
@@ -279,6 +387,11 @@ describe("Storefront QueryRoot.node and QueryRoot.nodes coverage", () => {
         img: ids.mediaImage,
         file: ids.genericFile,
         video: ids.video,
+        prodImg: ids.productImage,
+        prodVideo: ids.productVideo,
+        extVideo: ids.productExternalVideo,
+        model3d: ids.productModel3d,
+        cart: ids.cart,
       },
     );
 
@@ -316,6 +429,46 @@ describe("Storefront QueryRoot.node and QueryRoot.nodes coverage", () => {
     assert.deepEqual(data.video, {
       __typename: "Video", id: ids.video, sources: [{ url: "https://cdn.example/clip.mp4", mimeType: "video/mp4", width: 1920, height: 1080 }],
     });
+    assert.deepEqual(data.prodImg, {
+      __typename: "MediaImage",
+      id: ids.productImage,
+      alt: "Product Photo",
+      mediaContentType: "IMAGE",
+      image: { id: gid("ProductImage", 99601n), url: "https://cdn.example/prod-photo.jpg", altText: "Product Photo", width: 800, height: 600 },
+      previewImage: { url: "https://cdn.example/prod-photo.jpg" },
+    });
+    assert.deepEqual(data.prodVideo, {
+      __typename: "Video",
+      id: ids.productVideo,
+      alt: "Product Demo",
+      mediaContentType: "VIDEO",
+      previewImage: { url: "https://cdn.example/prod-demo-still.jpg", width: 1280, height: 720 },
+      sources: [{ url: "https://cdn.example/prod-demo.mp4", mimeType: "video/mp4", format: "mp4", width: 1280, height: 720 }],
+    });
+    assert.deepEqual(data.extVideo, {
+      __typename: "ExternalVideo",
+      id: ids.productExternalVideo,
+      alt: "Demo Video",
+      mediaContentType: "EXTERNAL_VIDEO",
+      host: "YOUTUBE",
+      embedUrl: "https://www.youtube.com/embed/dQw4w9WgXcQ",
+      originUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      previewImage: { url: "https://cdn.example/yt-thumb.jpg", width: 640, height: 360 },
+    });
+    assert.deepEqual(data.model3d, {
+      __typename: "Model3d",
+      id: ids.productModel3d,
+      alt: "3D Shoe",
+      mediaContentType: "MODEL_3D",
+      previewImage: { url: "https://cdn.example/shoe-still.jpg", width: 512, height: 512 },
+      sources: [{ url: "https://cdn.example/shoe.glb", mimeType: "model/gltf-binary", format: "glb", filesize: 0 }],
+    });
+    assert.deepEqual(data.cart, {
+      __typename: "Cart",
+      id: ids.cart,
+      note: "Node lookup cart",
+      totalQuantity: 0,
+    });
   });
 
   test("node(id:) and nodes(ids:) return null for unpublished items, disabled markets, other shops' IDs, wrong kinds, and non-Node types", async () => {
@@ -342,6 +495,16 @@ describe("Storefront QueryRoot.node and QueryRoot.nodes coverage", () => {
       ids.otherRedirect,
       ids.wrongFileKind,
       ids.otherFile,
+      ids.draftProductImage,
+      ids.draftExternalVideo,
+      ids.draftModel3d,
+      ids.orphanMedia,
+      ids.otherShopProductImage,
+      ids.otherShopModel3d,
+      ids.wrongProductMediaKind,
+      ids.cartWithoutKey,
+      ids.cartWrongKey,
+      ids.otherShopCart,
       ids.sellingPlan,
       "not-a-gid",
     ];

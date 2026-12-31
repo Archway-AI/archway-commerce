@@ -9,6 +9,8 @@ import type { Ctx, ResolverMap } from "../context.ts";
 import { decodeCursor, encodeCursor, gid, htmlToText, iso, money, parseGid, truncate } from "../format.ts";
 import { computeFilters, readFilterSettings } from "./facets.ts";
 import type { FilterSetting } from "./facets.ts";
+import { parseCartId } from "../cart/cart.ts";
+import { cartResolvers } from "../cart/resolvers.ts";
 import { createLoaders } from "./loaders.ts";
 import type { CatalogLoaders } from "./loaders.ts";
 import { productSellingPlanGroups, variantSellingPlanAllocations } from "../subscriptions/storefront.ts";
@@ -634,7 +636,10 @@ const facets = (ctx: Ctx, q: ProductListQuery, nothingFound = false) => async ()
   const enabled = await settings;
   if (!enabled.length) return [];
   countListReads(ctx, 1);
-  return computeFilters(ctx.db, ctx.orgId, (await catalog(ctx).shop()).currency, q, enabled, nothingFound);
+  const port = catalog(ctx);
+  const shop = await port.shop();
+  const activePresentment = await port.presentment();
+  return computeFilters(ctx.db, ctx.orgId, activePresentment?.currency ?? shop.currency, q, enabled, nothingFound, activePresentment);
 };
 
 /** The legacy id a cursor names when it names a product (a cursor of another kind names nothing in a product list). */
@@ -740,6 +745,10 @@ const firstOf = async <T>(list: Promise<T[]>) => (await list)[0] ?? null;
 async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
   const locationId = locationIdOf(id);
   if (locationId) return pickupById(ctx, locationId);
+  if (parseCartId(id)) {
+    const cart = await cartResolvers.QueryRoot.cart(null, { id }, ctx);
+    return cart ? withType("Cart", cart) : null;
+  }
   const g = parseGid(id);
   if (!g) return null;
   const port = catalog(ctx);
@@ -775,9 +784,19 @@ async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
       const [r] = await readRedirects(ctx.db, ctx.orgId, `id:${g.id}`);
       return r ? { __typename: "UrlRedirect", id: gid("UrlRedirect", r.legacyId), path: r.path, target: r.target, createdAt: iso(r.createdAt) } : null;
     }
-    case "MediaImage": case "GenericFile": case "Video": {
-      const [f] = (await readFiles(ctx.db, ctx.orgId, [g.id])).filter((x) => FILE_TYPE[x.kind] === g.type);
+    case "GenericFile": {
+      const [f] = (await readFiles(ctx.db, ctx.orgId, [g.id])).filter((x) => FILE_TYPE[x.kind] === "GenericFile");
       return f ? fileNode(f) : null;
+    }
+    case "MediaImage": case "Video": {
+      const [f] = (await readFiles(ctx.db, ctx.orgId, [g.id])).filter((x) => FILE_TYPE[x.kind] === g.type);
+      if (f) return fileNode(f);
+      const m = await port.mediaByLegacyId(g.id, g.type === "MediaImage" ? "image" : "video");
+      return m ? mediaNode(m) : null;
+    }
+    case "ExternalVideo": case "Model3d": {
+      const m = await port.mediaByLegacyId(g.id, g.type === "ExternalVideo" ? "external_video" : "model_3d");
+      return m ? mediaNode(m) : null;
     }
     default: return null;
   }

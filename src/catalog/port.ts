@@ -8,7 +8,7 @@ import type { Queryable } from "../db/client.ts";
 import { prepared } from "../db/prepared.ts";
 import { loadPresentment, marketOfCountry, packedMarkets, packedRates, rateMemo, readMarkets, unpackMarkets, type Market, type PackedMarkets, type PackedRates, type Presentment, type RateMemo } from "../markets/store.ts";
 import { exponentsOf, marketUnitPrice } from "../markets/convert.ts";
-import { shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { minMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { storefrontTokenShops } from "../db/preorg.ts";
 import * as cm from "../db/schema.ts";
 import { articleBlogJoin, editorialQuery, publicArticle, publicBlog, publicPage } from "./editorial-query.ts";
@@ -325,6 +325,39 @@ export type ProductWindowRequest = { after?: number | null; before?: number | nu
 export type ProductWindow = { total: number | null; afterPos: number | null; beforePos: number | null; at: Map<number, ProductRef> };
 
 type WindowRow = { part: "n" | "a" | "b" | "p"; id: string | null; legacy_id: string | null; r: string | null; ord: string | null; total: string | null; a_lt: string | null; b_lt: string | null };
+type MarketPriceRow = { id: string; legacy_id: string; fixed_min: string | null; fx_shop_min: string | null };
+const cmpBig = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
+
+function placeMarketPriceWindow(reverse: boolean, req: ProductWindowRequest, rows: MarketPriceRow[], presentment: Presentment): ProductWindow {
+  const ex = exponentsOf(presentment.shopCurrency, presentment.currency);
+  const priceOf = (shopMinor: bigint) => marketUnitPrice(shopMinor, presentment.rate, presentment.adjustmentBp, presentment.rounding, ex);
+  const items = rows.map((r) => {
+    const fixed = r.fixed_min == null ? null : BigInt(r.fixed_min);
+    const fx = r.fx_shop_min == null ? null : priceOf(BigInt(r.fx_shop_min));
+    const price = fixed != null && fx != null ? minMinor(fixed, fx) : (fixed ?? fx ?? 0n);
+    return { id: r.id, legacyId: r.legacy_id, legacyBig: BigInt(r.legacy_id), price };
+  });
+  const sign = reverse ? -1 : 1;
+  items.sort((a, b) => sign * (cmpBig(a.price, b.price) || cmpBig(a.legacyBig, b.legacyBig)));
+  const total = items.length;
+  const after = cursorId(req.after), beforeId = cursorId(req.before);
+  const find = (legacy: number | null) => {
+    if (legacy == null) return null;
+    const i = items.findIndex((x) => Number(x.legacyId) === legacy);
+    return i < 0 ? null : i;
+  };
+  const afterPos = find(after);
+  const beforePos = find(beforeId);
+  const start = afterPos != null ? afterPos + 1 : (req.skip ?? 0);
+  const end = beforePos ?? total;
+  const clampedEnd = Math.max(start, end);
+  const count = Math.max(0, Math.floor(req.count));
+  const from = req.take === "start" ? start : Math.max(start, clampedEnd - count);
+  const to = req.take === "start" ? Math.min(clampedEnd, start + count) : clampedEnd;
+  const at = new Map<number, ProductRef>();
+  for (let i = from; i < to; i++) at.set(i, { id: items[i].id, legacyId: items[i].legacyId });
+  return { total, afterPos, beforePos, at };
+}
 
 /** A cursor's legacy id as the list can match it: list ids are below 2^53 (cm__shop_counters.next_legacy_id), so any other number names no product. */
 const cursorId = (n: number | null | undefined) => (n != null && Number.isSafeInteger(n) ? n : null);
@@ -434,22 +467,29 @@ function upperShopBound(priceOf: (shopMinor: bigint) => bigint, maxMarket: bigin
   return lo;
 }
 
-function priceFilterSql(orgId: string, range: { min: bigint | null; max: bigint | null }, presentment: Presentment | null): SQL {
+export function marketPriceCondition(fixedCol: SQL, shopCol: SQL, range: { min: bigint | null; max: bigint | null }, presentment: Presentment | null): SQL {
   if (!presentment) {
-    return listedVariantExists(orgId, sql`true ${range.min == null ? sql`` : sql`and v.price_minor >= ${range.min}`} ${range.max == null ? sql`` : sql`and v.price_minor <= ${range.max}`}`);
+    return sql`(${range.min == null ? sql`true` : sql`${shopCol} >= ${range.min}`} and ${range.max == null ? sql`true` : sql`${shopCol} <= ${range.max}`})`;
   }
   const ex = exponentsOf(presentment.shopCurrency, presentment.currency);
   const priceOf = (shopMinor: bigint) => marketUnitPrice(shopMinor, presentment.rate, presentment.adjustmentBp, presentment.rounding, ex);
   const shopMin = range.min == null ? null : lowerShopBound(priceOf, range.min);
   const shopMax = range.max == null ? null : upperShopBound(priceOf, range.max);
-  const fixedCond = sql`(mp.variant_id is not null ${range.min == null ? sql`` : sql`and mp.price_minor >= ${range.min}`} ${range.max == null ? sql`` : sql`and mp.price_minor <= ${range.max}`})`;
+  const fixedCond = sql`(${fixedCol} is not null ${range.min == null ? sql`` : sql`and ${fixedCol} >= ${range.min}`} ${range.max == null ? sql`` : sql`and ${fixedCol} <= ${range.max}`})`;
   const fxEmpty = (range.min != null && shopMin == null) || (range.max != null && shopMax == null) || (shopMin != null && shopMax != null && shopMin > shopMax);
   const fxCond = fxEmpty
     ? sql`false`
-    : sql`(mp.variant_id is null ${shopMin == null ? sql`` : sql`and v.price_minor >= ${shopMin}`} ${shopMax == null ? sql`` : sql`and v.price_minor <= ${shopMax}`})`;
+    : sql`(${fixedCol} is null ${shopMin == null ? sql`` : sql`and ${shopCol} >= ${shopMin}`} ${shopMax == null ? sql`` : sql`and ${shopCol} <= ${shopMax}`})`;
+  return sql`(${fixedCond} or ${fxCond})`;
+}
+
+function priceFilterSql(orgId: string, range: { min: bigint | null; max: bigint | null }, presentment: Presentment | null): SQL {
+  if (!presentment) {
+    return listedVariantExists(orgId, marketPriceCondition(sql`null::bigint`, sql`v.price_minor`, range, null));
+  }
   return listedVariantExists(
     orgId,
-    sql`(${fixedCond} or ${fxCond})`,
+    marketPriceCondition(sql`mp.price_minor`, sql`v.price_minor`, range, presentment),
     sql`left join base.cm__market_prices mp on mp.org_id = ${orgId} and mp.org_id = v.org_id and mp.market_id = ${presentment.marketId} and mp.variant_id = v.id`,
   );
 }
@@ -668,8 +708,10 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   async function settleWindows(asks: { q: ProductListQuery; req: ProductWindowRequest }[]): Promise<PromiseSettledResult<ProductWindow>[]> {
     if (!asks.length) return [];
     const hasPriceFilter = asks.some(({ q }) => q.filters?.some((f) => f.price));
-    const activePresentment = hasPriceFilter ? await presentment() : null;
+    const hasPriceSort = asks.some(({ q }) => listOrder(q).kind === "price");
+    const activePresentment = (hasPriceFilter || hasPriceSort) ? await presentment() : null;
     const currency = hasPriceFilter ? (activePresentment?.currency ?? (await shop()).currency) : "";
+    const isMarketPrice = (q: ProductListQuery) => activePresentment != null && listOrder(q).kind === "price";
     const sets = new Map<string, number[]>();
     const alone: number[] = [];
     // A plain window that repeats an earlier one (its collection, order and page, perhaps in other words) takes that window's answer, so a
@@ -690,27 +732,96 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const shared = [...sets.values()];
     if (shared.length === 1 && shared[0].length === 1) alone.push(...shared.splice(0)[0]);
     ownReads?.(alone.length);
-    // Statement s takes every SHARED_STATEMENTS-th plain window, kept in sets of one order and page.
-    const statements: number[][][] = Array.from({ length: Math.min(SHARED_STATEMENTS, shared.flat().length) }, () => []);
-    let dealt = 0;
-    shared.forEach((ns, set) => { for (const n of ns) (statements[dealt++ % statements.length][set] ??= []).push(n); });
+    const deal = (groups: number[][]) => {
+      const statements: number[][][] = Array.from({ length: Math.min(SHARED_STATEMENTS, groups.flat().length) }, () => []);
+      let dealt = 0;
+      groups.forEach((ns, set) => { for (const n of ns) (statements[dealt++ % statements.length][set] ??= []).push(n); });
+      return statements.map((g) => g.filter(Boolean));
+    };
+    const plainShared = shared.filter((ns) => !isMarketPrice(asks[ns[0]].q));
+    const marketShared = shared.filter((ns) => isMarketPrice(asks[ns[0]].q));
+    const plainAlone = alone.filter((n) => !isMarketPrice(asks[n].q));
+    const marketAlone = alone.filter((n) => isMarketPrice(asks[n].q));
     type Rows = (WindowRow & { n: number })[];
+    type MarketRows = (MarketPriceRow & { n: number })[];
     const read = async (parts: Part[]): Promise<Map<number, Rows>> => Map.groupBy((await db.execute<WindowRow & { n: number }>(withPrices(parts))).rows, (r) => r.n);
-    const reads = [
-      ...alone.map((n) => ({ ns: [n], rows: read([windowQuery(n, asks[n].q, asks[n].req, currency, activePresentment)]) })),
-      ...statements.map((sets) => sets.filter(Boolean)).map((sets) => ({
+    const readMarket = async (parts: Part[]): Promise<Map<number, MarketRows>> =>
+      Map.groupBy((await db.execute<MarketPriceRow & { n: number }>(withPrices(parts, activePresentment!))).rows, (r) => r.n);
+    const plainReads = [
+      ...plainAlone.map((n) => ({ ns: [n], rows: read([windowQuery(n, asks[n].q, asks[n].req, currency, activePresentment)]) })),
+      ...deal(plainShared).map((sets) => ({
         ns: sets.flat(),
         rows: read(sets.map((ns, g) => sharedWindows(g, ns.map((n) => ({ n, collectionId: asks[n].q.collection!.id })), asks[ns[0]].q, asks[ns[0]].req))),
       })),
     ];
-    const settled = await Promise.allSettled(reads.map((r) => r.rows));
+    const marketReads = [
+      ...marketAlone.map((n) => ({ ns: [n], rows: readMarket([marketWindowQuery(n, asks[n].q, currency, activePresentment!)]) })),
+      ...deal(marketShared).map((sets) => ({
+        ns: sets.flat(),
+        rows: readMarket(sets.map((ns, g) => marketSharedWindows(g, ns.map((n) => ({ n, collectionId: asks[n].q.collection!.id }))))),
+      })),
+    ];
+    const [plainSettled, marketSettled] = await Promise.all([
+      Promise.allSettled(plainReads.map((r) => r.rows)),
+      Promise.allSettled(marketReads.map((r) => r.rows)),
+    ]);
     const byWindow = new Map<number, PromiseSettledResult<Map<number, Rows>>>();
-    reads.forEach(({ ns }, i) => { for (const n of ns) byWindow.set(n, settled[i]); });
+    plainReads.forEach(({ ns }, i) => { for (const n of ns) byWindow.set(n, plainSettled[i]); });
+    const byMarketWindow = new Map<number, PromiseSettledResult<Map<number, MarketRows>>>();
+    marketReads.forEach(({ ns }, i) => { for (const n of ns) byMarketWindow.set(n, marketSettled[i]); });
     return asks.map(({ q, req }, n): PromiseSettledResult<ProductWindow> => {
       const own = repeats.get(n) ?? n;
+      if (isMarketPrice(q)) {
+        const got = byMarketWindow.get(own)!;
+        return got.status === "rejected" ? got : { status: "fulfilled", value: placeMarketPriceWindow(!!q.reverse, req, got.value.get(own) ?? [], activePresentment!) };
+      }
       const got = byWindow.get(own)!;
       return got.status === "rejected" ? got : { status: "fulfilled", value: placeWindow(listOrder(q).kind, !!q.reverse, req, got.value.get(own) ?? []) };
     });
+  }
+
+  function collectionMembersCte(
+    g: number,
+    members: { n: number; collectionId: string }[],
+    options: { products?: SQL; direct?: SQL; columns?: SQL; visibleInLarge?: boolean } = {},
+  ): { m: string; list: SQL; ns: SQL } {
+    const m = `m${g}`;
+    const z = `z${g}`;
+    const ns = sql`${`{${members.map((x) => x.n).join(",")}}`}::int[]`;
+    const ids = sql`${`{${members.map((x) => x.collectionId).join(",")}}`}::uuid[]`;
+    const member = sql`(${ns})[array_position(${ids}, cp.collection_id)] as n, p.id, p.legacy_id`;
+    const products = options.products ?? sql`base.cm__products p`;
+    const directSelect = options.direct ? sql`${member}, ${options.direct}` : member;
+    const largeSelect = options.columns ? sql`${member}, ${options.columns}` : member;
+    const visibleInLarge = options.visibleInLarge ?? true;
+    const list = sql`${sql.raw(z)} as materialized (select count(*) as n from base.cm__collection_products cp where cp.org_id = ${orgId} and cp.collection_id = any (${ids})),
+      ${sql.raw(m)} as materialized (select ${directSelect}
+        from base.cm__collection_products cp cross join lateral (select p.* from base.cm__products p where p.org_id = cp.org_id and p.id = cp.product_id offset 0) p
+        where cp.org_id = ${orgId} and cp.collection_id = any (${ids}) and ${visible(p)} and (select n from ${sql.raw(z)}) <= ${FEW_MEMBERS}
+      union all
+      select ${largeSelect}
+        from base.cm__collection_products cp join ${products} on p.org_id = cp.org_id and p.id = cp.product_id
+        where cp.org_id = ${orgId} and cp.collection_id = any (${ids}) ${visibleInLarge ? sql`and ${visible(p)}` : sql``} and (select n from ${sql.raw(z)}) > ${FEW_MEMBERS})`;
+    return { m, list, ns };
+  }
+
+  function marketSharedWindows(g: number, members: { n: number; collectionId: string }[]): Part {
+    const { m, list } = collectionMembersCte(g, members);
+    const body = sql`(select m.n, m.id, m.legacy_id::text as legacy_id, pr.fixed_min::text as fixed_min, pr.fx_shop_min::text as fx_shop_min
+      from ${sql.raw(m)} m join prices pr on pr.id = m.id)`;
+    return { body, ctes: [list], priced: [m] };
+  }
+
+  function marketWindowQuery(n: number, q: ProductListQuery, currency: string, activePresentment: Presentment): Part {
+    const conditions = searchConditions(q);
+    const groups = [...filterGroups(orgId, q.filters, currency, activePresentment).values()].map((frags) => sql`and (${sql.join(frags, sql` or `)})`);
+    const scan = sql`select p.id, p.legacy_id
+      from base.cm__products p
+      ${q.collection ? sql`join base.cm__collection_products cp on cp.org_id = p.org_id and cp.product_id = p.id and cp.collection_id = ${q.collection.id}` : sql``}
+      where p.org_id = ${orgId} and ${visible(p)} ${sql.join(conditions.map((c) => sql`and ${c}`), sql` `)} ${sql.join(groups, sql` `)}`;
+    const body = sql`(select ${n}::int as n, s.id, s.legacy_id::text as legacy_id, pr.fixed_min::text as fixed_min, pr.fx_shop_min::text as fx_shop_min
+      from ${sql.raw(`s${n}`)} s join prices pr on pr.id = s.id)`;
+    return { body, ctes: [sql`${sql.raw(`s${n}`)} as materialized (${scan})`], priced: [`s${n}`] };
   }
 
   /**
@@ -721,27 +832,48 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
    * planner from costing an index read per product of a large list: that estimate took a one-window statement past jit_above_cost, and
    * compiling it cost a second.
    */
-  function withPrices(parts: Part[]): SQL {
+  function withPrices(parts: Part[], activePresentment?: Presentment): SQL {
     const priced = parts.flatMap((part) => part.priced ?? []);
     // One list from windowQuery holds each product once; the products of several lists, or of a shared read, are made distinct.
     const one = priced.length === 1 && priced[0].startsWith("s");
+    const mpJoin = activePresentment
+      ? sql`left join base.cm__market_prices mp on mp.org_id = ${orgId} and mp.market_id = ${activePresentment.marketId} and mp.variant_id = v.id`
+      : sql``;
+    const fewBranch = activePresentment
+      ? sql`select p.id, pr.fixed_min, pr.fx_shop_min
+          from (select u.id, ${orgId}::uuid as org_id from u limit ${FEW_TO_PRICE}) p
+          left join lateral (
+            select min(mp.price_minor) as fixed_min, min(v.price_minor) filter (where mp.variant_id is null) as fx_shop_min
+            from base.cm__variants v ${mpJoin}
+            where v.org_id = p.org_id and ${LISTED_VARIANT}
+          ) pr on true
+          where (select how from how) = 'few'`
+      : sql`select p.id, coalesce((select min(v.price_minor) from base.cm__variants v where v.org_id = p.org_id and ${LISTED_VARIANT}), 0) as price
+          from (select u.id, ${orgId}::uuid as org_id from u limit ${FEW_TO_PRICE}) p where (select how from how) = 'few'`;
+    const someOuterCols = activePresentment ? sql`min(m.fixed_min), min(m.fx_shop_min)` : sql`coalesce(min(m.price), 0)`;
+    const someInnerCols = activePresentment
+      ? sql`min(mp.price_minor) as fixed_min, min(v.price_minor) filter (where mp.variant_id is null) as fx_shop_min`
+      : sql`min(v.price_minor) as price`;
+    const manyCols = activePresentment
+      ? sql`min(mp.price_minor), min(v.price_minor) filter (where mp.variant_id is null)`
+      : sql`coalesce(min(v.price_minor), 0)`;
     const prices = sql`u as materialized (${one ? sql.raw(`select id from ${priced[0]}`) : sql`select distinct id from (${sql.join(priced.map((name) => sql.raw(`select id from ${name}`)), sql` union all `)}) l`}),
       how as materialized (select case when u.n <= ${FEW_TO_PRICE} then 'few' when u.n <= ${SOME_TO_PRICE} then 'some' else 'many' end as how
           from (select count(*) as n from u) u),
       prices as materialized (
-        select p.id, coalesce((select min(v.price_minor) from base.cm__variants v where v.org_id = p.org_id and ${LISTED_VARIANT}), 0) as price
-          from (select u.id, ${orgId}::uuid as org_id from u limit ${FEW_TO_PRICE}) p where (select how from how) = 'few'
+        ${fewBranch}
         union all
-        select l.id, coalesce(min(m.price), 0) from (select s.id, s.id as listed from (select id from u limit ${SOME_TO_PRICE}) s union all
+        select l.id, ${someOuterCols} from (select s.id, s.id as listed from (select id from u limit ${SOME_TO_PRICE}) s union all
             select s.id, c.id from (select id from u limit ${SOME_TO_PRICE}) s join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = s.id
               and ${visibleListingChild}) l
-          left join lateral (select min(v.price_minor) as price from base.cm__variants v where v.org_id = ${orgId} and v.product_id = l.listed) m on true
+          left join lateral (select ${someInnerCols} from base.cm__variants v ${mpJoin} where v.org_id = ${orgId} and v.product_id = l.listed) m on true
           where (select how from how) = 'some' group by l.id
         union all
-        select l.id, coalesce(min(v.price_minor), 0) from (select u.id, u.id as listed from u union all
+        select l.id, ${manyCols} from (select u.id, u.id as listed from u union all
             select u.id, c.id from u join base.cm__products c on c.org_id = ${orgId} and c.combined_listing_parent_id = u.id
               and ${visibleListingChild}) l
           left join base.cm__variants v on v.org_id = ${orgId} and v.product_id = l.listed
+          ${mpJoin}
           where (select how from how) = 'many' group by l.id)`;
     const ctes = [...parts.flatMap((part) => part.ctes ?? []), ...(priced.length ? [prices] : [])];
     return sql`${ctes.length ? sql`with ${sql.join(ctes, sql`, `)} ` : sql``}select * from (${sql.join(parts.map((part) => part.body), sql` union all `)}) windows`;
@@ -765,8 +897,6 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const keys = orderKeys(order);
     const names = keys.map((_, i) => `k${i}`);
     const by = (dir: boolean) => sql.raw(names.map((k) => `x.${k} ${dir ? "desc" : "asc"}`).join(", "));
-    const m = `m${g}`;
-    const ns = sql`${`{${members.map((x) => x.n).join(",")}}`}::int[]`;
     const ids = sql`${`{${members.map((x) => x.collectionId).join(",")}}`}::uuid[]`;
     // `= any` and not a join to the list of collections: the planner then estimates each collection's size, and reads the shop's products in
     // one pass for a large set (a join from unnest() was guessed at a tenth of the rows and probed the products once per membership).
@@ -778,19 +908,10 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
       : sql`base.cm__products p`;
     const columns = order.kind === "text" ? sql`p.r, p.k0` : sql`null::text as r, ${sql.join(keys.map((k, i) => sql`${k} as ${sql.raw(names[i])}`), sql`, `)}`;
     const direct = order.kind === "text" ? sql`${sql.raw(`p.${order.column}`)} as r, ${keys[0]} as k0` : columns;
-    const z = `z${g}`;
-    const member = sql`(${ns})[array_position(${ids}, cp.collection_id)] as n, p.id, p.legacy_id`;
     // How many memberships the collections hold (`z<g>`, counted from the index) picks how their products are read: up to FEW_MEMBERS one
     // by one by key, more in one pass over the shop's products. A pass cost about as much as 2,000 to 2,500 lookups; the planner, which
     // chose the pass for 20 collections of 5 products, cannot know the count before the statement runs.
-    const list = sql`${sql.raw(z)} as materialized (select count(*) as n from base.cm__collection_products cp where cp.org_id = ${orgId} and cp.collection_id = any (${ids})),
-      ${sql.raw(m)} as materialized (select ${member}, ${direct}
-        from base.cm__collection_products cp cross join lateral (select p.* from base.cm__products p where p.org_id = cp.org_id and p.id = cp.product_id offset 0) p
-        where cp.org_id = ${orgId} and cp.collection_id = any (${ids}) and ${visible(p)} and (select n from ${sql.raw(z)}) <= ${FEW_MEMBERS}
-      union all
-      select ${member}, ${columns}
-        from base.cm__collection_products cp join ${products} on p.org_id = cp.org_id and p.id = cp.product_id
-        where cp.org_id = ${orgId} and cp.collection_id = any (${ids}) ${order.kind === "text" ? sql`` : sql`and ${visible(p)}`} and (select n from ${sql.raw(z)}) > ${FEW_MEMBERS})`;
+    const { m, list, ns } = collectionMembersCte(g, members, { products, direct, columns, visibleInLarge: order.kind !== "text" });
     const rows = order.kind === "price"
       ? sql.raw(`select m.n, m.id, m.legacy_id, m.r, pr.price as k0, m.k1 from ${m} m join prices pr on pr.id = m.id`)
       : sql.raw(`select * from ${m}`);
@@ -1065,5 +1186,37 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return rows.map((r) => r.v);
   }
 
-  return { shop, market, products, listingFamily, productsByVariantIds, productByVariantLegacyId, listWindow, listWindows, settleWindows, recommendations, productCollections, collections, pages, blogs, articles, policies, searchContent, sitemapIndex, sitemapItems, distinctProductValues };
+  async function mediaByLegacyId(legacyId: string, kind: Media["kind"]): Promise<Media | null> {
+    if (legacyIdFromString(legacyId) === null) return null;
+    const m = cm.media;
+    const lp = alias(cm.products, "lp");
+    const vp = alias(cm.products, "vp");
+    const sp = alias(cm.products, "sp");
+    const [row] = await db.select(getTableColumns(m)).from(m)
+      .where(and(
+        eq(m.orgId, orgId),
+        legacyIs(m.legacyId, legacyId),
+        eq(m.kind, kind),
+        or(
+          sql`exists (select 1 from base.cm__products lp where lp.org_id = ${m.orgId} and lp.id = ${m.productId} and ${visible(lp, true)})`,
+          and(
+            isNull(m.productId),
+            or(
+              sql`exists (select 1 from base.cm__variants v join base.cm__products vp on vp.org_id = v.org_id and vp.id = v.product_id where v.org_id = ${m.orgId} and v.media_id = ${m.id} and ${visible(vp, true)})`,
+              sql`exists (select 1 from base.cm__product_option_values ov join base.cm__product_options o on o.org_id = ov.org_id and o.id = ov.option_id join base.cm__products sp on sp.org_id = o.org_id and sp.id = o.product_id where ov.org_id = ${m.orgId} and ov.swatch_media_id = ${m.id} and ${visible(sp, true)})`,
+            ),
+          ),
+        ),
+      ))
+      .limit(1);
+    if (!row) return null;
+    return {
+      id: row.id, legacyId: String(row.legacyId), imageLegacyId: row.imageLegacyId == null ? null : String(row.imageLegacyId),
+      position: row.position, kind: row.kind, url: row.url, alt: row.alt, width: row.width, height: row.height,
+      mimeType: row.mimeType, previewUrl: row.previewUrl, previewWidth: row.previewWidth, previewHeight: row.previewHeight,
+      sources: row.sources,
+    };
+  }
+
+  return { shop, market, presentment, products, listingFamily, productsByVariantIds, productByVariantLegacyId, mediaByLegacyId, listWindow, listWindows, settleWindows, recommendations, productCollections, collections, pages, blogs, articles, policies, searchContent, sitemapIndex, sitemapItems, distinctProductValues };
 }

@@ -3,7 +3,7 @@ import { linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync }
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { API_VERSION } from "../../../src/http/api-version.ts";
-import { coverageTable, loadAdminSchema } from "./coverage.ts";
+import { coverageTable, loadAdminSchema, WRITE_TOKEN_GUIDANCE, writeAccessSummary } from "./coverage.ts";
 import { scanApp } from "./scan.ts";
 import { buildPlan, TARGETS } from "./theme/mapper.ts";
 import type { Target } from "./theme/mapper.ts";
@@ -117,10 +117,13 @@ function main(argv: string[]) {
   const admin = loadAdminSchema(values.schema);
   const report = coverageTable(scan, admin);
   const tokenEnv = "ARCHWAY_ADMIN_TOKEN";
+  const writes = writeAccessSummary(scan);
+  const needsWrites = writes.writeScopes.length > 0 || writes.mutations.length > 0;
   writeConfig(output, {
     apiBaseUrl, orgId,
     adminApi: { url: `${apiBaseUrl}/admin/v1/orgs/${orgId}`, tokenHeader: "Authorization", tokenPrefix: "Bearer ", tokenEnv },
     adminGraphql: admin.schema ? { url: `${apiBaseUrl}/admin/api/${API_VERSION}/graphql.json`, tokenHeader: "X-Shopify-Access-Token", tokenEnv } : null,
+    ...(needsWrites && admin.schema ? { writeTokenGuidance: WRITE_TOKEN_GUIDANCE } : {}),
   });
   console.log(`${report}\n\nConfig: ${output}`);
 }
