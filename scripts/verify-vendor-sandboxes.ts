@@ -140,7 +140,7 @@ function fraudVendor(provider: "signifyd" | "nofraud", optional?: string[]): Rem
       let missing = false;
       const port = fraudPortFor({ [provider]: { apiKey: e[prefix + "_API_KEY"], environment: "sandbox" } } as Parameters<typeof fraudPortFor>[0],
         { provider, live: false }, {
-          env: {},
+          env: { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" },
           transport: async (url, init) => {
             const response = await f(url, { ...init, redirect: "error" });
             missing = response.status === 404;

@@ -1457,8 +1457,9 @@ for (const provider of ["nmi", "authorizenet"] as const) {
     const gateway = provider === "nmi"
       ? nmiGateway(db, route, nmi, { fetch: new FakeNmi(nmi.securityKey, nmi.webhookSigningKey).fetch })
       : authorizeNetGateway(db, route, authorizenet, { fetch: fake.fetch });
-    const settings = { ...settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: provider, CHECKOUT_SHIPPING_COUNTRIES: "CA" }), nmi, authorizenet };
-    const app = testApp(db, { ...checkoutDepsFor({}, settings, paymentsFromSettings(settings, {}, [gateway])), paymentsShop: orgId });
+    const env = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1", PAYMENTS_PRIMARY_PROVIDER: provider, CHECKOUT_SHIPPING_COUNTRIES: "CA" };
+    const settings = { ...settingsFromEnv(env), nmi, authorizenet };
+    const app = testApp(db, { ...checkoutDepsFor(env, settings, paymentsFromSettings(settings, env, [gateway])), paymentsShop: orgId });
     const email = "buyer@example.org";
     const cart = landed?.cart ?? await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], email,
       { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });

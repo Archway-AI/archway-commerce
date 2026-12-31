@@ -67,6 +67,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.shop.domain_remove": "the platform credential replays removal in shop/domain-lifecycle.test.ts",
   "cm.shop.domain_set": "requires the platform credential; replay is tested in shop/persistence.test.ts",
   "cm.shop.secret_set": "needs an encryption keyring; replay across rotation is tested in shop/persistence.test.ts",
+  "cm.shop.rotate_storefront_token": "returns a one-time storefront token (never stored); replay omits token by design, proven in shop/storefront-token.test.ts",
   "cm.payment.refund": "needs a Stripe port the admin app is built without (503); replay proven in governance/http.test.ts and returns/returns.test.ts",
   "cm.checkout.recover": "reads Stripe sessions; replay proven in ops/recovery.test.ts",
   "cm.reconcile.dismiss": "needs a Payments check finding, which only a run over Stripe's lists makes; the same request id replays to the same answer and one dismissal, proven in reconcile/payments-check.test.ts",
@@ -633,6 +634,12 @@ describe("concurrency, retries and bad requests", () => {
       action: "cm.function.disable",
       family: "functions",
       req: () => ({ method: "POST", path: `/functions/${s.fn.id}/disable`, body: { expectedVersion: s.fn.version } }),
+      after: (r) => { s.fn = r; },
+    },
+    {
+      action: "cm.function.delete",
+      family: "functions",
+      req: () => ({ method: "DELETE", path: `/functions/${s.fn.id}?expectedVersion=${s.fn.version}` }),
     },
     // notifications
     { action: "cm.notification.update", family: "notifications", req: () => ({ method: "PATCH", path: "/notifications/order_confirmation", body: { subject: `Order {{ name }} ${uniq("ntf")}` } }) },
