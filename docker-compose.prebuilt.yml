@@ -10,9 +10,9 @@ services:
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "commerce"]
-      interval: 5s
+      interval: 2s
       timeout: 3s
-      retries: 12
+      retries: 30
     volumes:
       - postgres-data:/var/lib/postgresql
 

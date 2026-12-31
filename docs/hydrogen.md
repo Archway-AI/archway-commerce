@@ -4,7 +4,7 @@ Hydrogen is Shopify's storefront framework. It connects to the Archway Commerce 
 
 ## Configure Hydrogen
 
-1. Start Commerce and seed the demo shop with the [quickstart](../README.md#quickstart-5-minutes).
+1. Start Commerce and seed the demo shop with the [quickstart](../README.md#quickstart).
 2. In an installed Hydrogen app, set `PUBLIC_STORE_DOMAIN` in `.env` to the Commerce origin, including the scheme and any port. Set `PRIVATE_STOREFRONT_API_TOKEN` to the shop's Storefront token. These are the demo values.
 
    ```dotenv

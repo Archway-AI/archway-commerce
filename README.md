@@ -1,14 +1,30 @@
 # Archway Commerce
 
+[![CI](https://github.com/Archway-AI/archway-commerce/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Archway-AI/archway-commerce/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-336791.svg)](docs/database.md)
+[![Rust/WASM](https://img.shields.io/badge/Functions-Rust%2FWASM-dea584.svg)](docs/functions.md)
+
 Archway Commerce is an open-source (Apache-2.0) commerce engine, hosted checkout, and merchant admin app with Shopify `2026-10` API compatibility, deterministic Rust/WASM functions, zero-marketplace GitHub-repo apps, and 0% revenue share.
 
-Bring your own storefront (Hydrogen, Astro, Next.js — or start from Archway's free Astro 7 starter themes at [archwayai.com/themes](https://www.archwayai.com/themes)). Commerce does not run a Shopify Liquid theme runtime.
+Bring your own storefront with Hydrogen, Astro, or Next.js, or start from Archway's free Astro 7 starter themes at [archwayai.com/themes](https://www.archwayai.com/themes). Commerce does not run a Shopify Liquid theme runtime.
 
-Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Growth Kit) is in invite-only Early Access at [archwayai.com/cloud](https://www.archwayai.com/cloud).
+Looking for managed hosting? **Archway Cloud** (managed Commerce, Console, and Growth Kit) is in invite-only Early Access at [archwayai.com/cloud](https://www.archwayai.com/cloud).
 
 > **Shopify compatibility at a glance:**
-> **Supported:** Storefront GraphQL + Admin GraphQL (`2026-01`–`2026-10` rolling window, canonical `2026-10`) + Customer Account OIDC + `GET /admin/api/:version/shop.json` + Webhooks.
+> **Supported:** Storefront GraphQL + Admin GraphQL (`2026-01` to `2026-10` rolling window, canonical `2026-10`) + Customer Account OIDC + `GET /admin/api/:version/shop.json` + Webhooks.
 > **Not supported:** No Liquid theme runtime, no legacy REST Admin resources, and no embedded App Bridge iframes.
+
+## Why Archway Commerce
+
+| Capability | What ships in this repository |
+| --- | --- |
+| Shopify `2026-10` Storefront & Admin GraphQL | Documented [Storefront](conformance/COVERAGE.md) and [Admin](docs/admin-graphql.md) GraphQL APIs across the `2026-01` to `2026-10` rolling window, Customer Account OIDC, webhooks, and Bulk Operations. |
+| 0% revenue share | No platform take rates or GMV fees on Stripe, PayPal Complete Payments, Braintree, or any payment provider you connect. |
+| Apache-2.0 self-hosted | Run the engine, hosted checkout, merchant admin, and scheduler on one Docker Compose host or your own infrastructure under Apache-2.0. |
+| GitHub-repo Rust/WASM apps | Install SHA-pinned [`archway.app.v1`](docs/apps.md#github-repo-apps-archwayappv1) apps directly from any GitHub repo with sandboxed `wasmi` functions. Manifests support 4 targets, and the engine supports [all 8 targets](docs/functions.md) via Admin GraphQL and standalone deploys. |
+| Forced PostgreSQL 18 tenant RLS | Least-privilege `NOSUPERUSER NOBYPASSRLS` runtime login, forced `base.archway_org_id()` policies on tenant tables, and per-shop envelope encryption. |
+| Zero-lock-in BYO storefront | Connect Hydrogen, Astro, Next.js, or any GraphQL client with no proprietary Liquid theme runtime. |
 
 ## Release status
 
@@ -19,13 +35,22 @@ Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Gro
 ## Key capabilities
 
 - **[Shopify `2026-10` compatibility](docs/shopify-compatibility.md):** Documented subsets of the [Storefront GraphQL API](conformance/COVERAGE.md), [Admin GraphQL API](docs/admin-graphql.md), [webhooks](docs/webhooks.md), OAuth apps, Bulk Operations (`db/0894`), [Shopify data importer](docs/shopify-import.md), and offline CLI tools for [adapting Shopify apps](docs/shopify-adapt.md) and [migrating Liquid themes](docs/shopify-theme-migration.md) (`archway shopify migrate-theme --target nextjs|hydrogen|astro`).
-- **Zero-marketplace GitHub-repo apps (`archway.app.v1`):** Install, upgrade (SHA-pinned with capability diffs), and cleanly uninstall apps straight from any GitHub repo or manifest URL — bundling Wasm functions, checkout blocks, custom pixels, webhooks, and metafields ([docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1)).
+- **Zero-marketplace GitHub-repo apps (`archway.app.v1`):** Install, upgrade (SHA-pinned with capability diffs), and uninstall apps from any GitHub repo or manifest URL, with bundled Wasm functions, checkout blocks, custom pixels, webhooks, and metafields ([docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1)).
 - **Sandboxed Rust/WASM Functions:** Deterministic WASI preview1 host (`wasmi` with fuel, memory, and wall-clock limits) supporting **all 8 targets across 5 APIs**: line/order discounts (`cart.lines.discounts.generate.run`), shipping discounts (`cart.delivery-options.discounts.generate.run`), cart transforms (`cart.transform.run`), cart & checkout validations (`cart.validations.generate.run`), delivery customizations (`purchase.delivery-customization.run`, `cart.delivery-options.transform.run`), and payment customizations (`purchase.payment-customization.run`, `cart.payment-methods.transform.run`). See [docs/functions.md](docs/functions.md).
 - **Back-of-house merchant admin:** Orders, drafts, staged order edits, returns, split shipping, pre-orders & deposits, digital downloads, post-purchase upsells, spreadsheet bulk product editor, multi-currency Markets & translations, sales channels, custom reports, customer segments & privacy erasure, scheduled store backups, and [Archway Shipping](docs/archway-shipping.md). See [merchant parity tracker](docs/parity/merchant-gaps.md).
-- **Multi-provider checkout & payments:** Hosted checkout focused in Phase 1 on Stripe, Stripe Connect, Stripe Tax, PayPal Complete Payments, and Braintree, with TAX-02 tax-inclusive pricing and smart multi-MID routing & failover; experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos DDP, Signifyd, NoFraud) are available behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`.
+- **Multi-provider checkout & payments:** Hosted checkout focused in Phase 1 on Stripe, Stripe Connect, Stripe Tax, PayPal Complete Payments, and Braintree, with [tax-inclusive pricing](docs/edge-cases.md#tax) and smart multi-MID routing & failover; experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos DDP, Signifyd, NoFraud) are available behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`.
 - **Governance & multi-tenant security:** Forced PostgreSQL 18 row-level security, per-shop envelope encryption (`ARCHWAY_SECRETS_KEY`), standalone human-in-the-loop governance (with optional [Base Layer](docs/base-layer-port.md) and Console OIDC SSO).
 
 ## Architecture
+
+```mermaid
+flowchart LR
+  Storefront["Storefront (Hydrogen, Astro, Next.js)"] -->|Storefront GraphQL| Engine["Engine (app :4318) + Rust/WASM Functions"]
+  Admin["Merchant Admin (admin :3713)"] -->|Admin REST| Engine
+  Cron["Scheduler (cron)"] -->|Scheduled jobs| Engine
+  Engine -->|Forced tenant RLS| DB[("PostgreSQL 18 (db)")]
+  Init["Bootstrap (db-init)"] -->|Migrations and RLS setup| DB
+```
 
 - **Engine (`app`):** Node.js HTTP server serving Storefront GraphQL, Admin GraphQL, Admin REST, hosted checkout, webhooks, and sandboxed Wasm functions.
 - **Merchant Admin (`admin`):** Next.js app talking to the engine's Admin REST API.
@@ -47,15 +72,26 @@ This repository is a pnpm workspace (`pnpm-workspace.yaml`). Core packages ship 
 | [packages/content-studio](packages/content-studio/README.md) | `@archway-ai/content-studio-publisher` | Optional companion | Server-side HTTP publisher client for pages, articles, and landing-page sections |
 | [scripts/verify-hydrogen](scripts/verify-hydrogen/README.md) | `@archway-ai/commerce-verify-hydrogen` | Verification | Playwright suite verifying an unmodified Hydrogen storefront against the engine |
 
-## Quickstart (estimated 5 minutes)
+## Quickstart
 
-This estimate has not yet been validated with full-stack cold and warm timings. See [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing).
+Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run from the repository root:
 
-Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run these commands from the repository root. The seed script loads the public demo catalog from `mock.shop`. The runtime proof commits a product in each of two temporary shops, checks tenant isolation and removes those shops.
+```sh
+# Build locally and boot the stack
+./scripts/quickstart.sh
 
-> **Tip (faster start with prebuilt GHCR images):** Once pulling from `ghcr.io/archway-ai/archway-commerce`, you can replace `docker compose` below with `docker compose -f docker-compose.prebuilt.yml` and skip the `build` step. See [self-hosting with prebuilt images](docs/self-hosting.md#run-with-prebuilt-images-ghcr).
+# Or boot from prebuilt GHCR images without a local build
+./scripts/quickstart.sh --prebuilt
+```
 
-1. Generate local demo credentials in a private `.env` file (including separate owner `POSTGRES_PASSWORD` and least-privilege runtime `POSTGRES_APP_PASSWORD`, plus `ARCHWAY_SECRETS_KEY`, `ARCHWAY_WEBHOOK_KEY`, and `ARCHWAY_CUSTOMER_SECRET` so OAuth/GitHub apps, webhooks, Customer Accounts, digital downloads, and store backups work out of the box).
+`scripts/quickstart.sh` creates a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It builds (or pulls with `--prebuilt`) the images, then runs `docker compose up -d --wait` so `db-init` bootstraps PostgreSQL 18 migrations, forced tenant RLS, and the `commerce_app` role once before `app`, `admin`, and `cron` start. It then seeds the `mock.shop` demo catalog, verifies tenant isolation with `scripts/runtime-proof.ts`, mints a demo owner `cmk_...` key, and prints the engine (`http://127.0.0.1:4318/health`) and Merchant Admin (`http://127.0.0.1:3713/sign-in`) URLs.
+
+Measured database bootstrap timings live in [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing). Stop the stack with `docker compose down` (or `docker compose -f docker-compose.prebuilt.yml down` for `--prebuilt`). The `postgres-data` volume retains your demo data.
+
+<details>
+<summary>Manual step-by-step setup</summary>
+
+1. Generate local demo credentials in a private `.env` file (skip if `.env` already exists):
 
    ```sh
    (
@@ -66,21 +102,19 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
    )
    ```
 
-2. Build the images, run the least-privilege database bootstrap (`db-init`), seed the demo shop as the `commerce_app` runtime role, and start all services.
+2. Build the images (or run `docker compose -f docker-compose.prebuilt.yml pull` for prebuilt GHCR images), start the stack so `db-init` runs once, seed the demo shop, and run the tenant isolation proof:
 
    ```sh
-   docker compose build
-   docker compose up -d --wait db
-   docker compose run --rm --no-deps db-init
-   docker compose run --rm --no-deps app node scripts/seed-mockshop.ts
+   docker compose build app admin
    docker compose up -d --wait
+   docker compose exec -T app node scripts/seed-mockshop.ts
    docker compose exec -T app node scripts/runtime-proof.ts
    ```
 
-3. Mint an interactive owner key for the demo shop (the key is printed once — copy the `cmk_...` line):
+3. Mint an interactive owner key for the demo shop. Copy the printed `cmk_...` value, which is shown once:
 
    ```sh
-   docker compose run --rm --no-deps app node scripts/gov-keys.ts create \
+   docker compose exec -T app node scripts/gov-keys.ts create \
      --org 00000000-0000-4000-8000-000000000001 \
      --kind person --role owner --display "Demo Owner"
    ```
@@ -96,13 +130,13 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
      curl -fsS -H @- "$api_url/admin/v1/orgs/$ARCHWAY_ADMIN_TOKEN_ORG/products?limit=1"
    ```
 
-5. Open the merchant admin at `http://127.0.0.1:3713/sign-in` and sign in with the `cmk_...` owner key from Step 3. (You can also sign in with the read-only `ARCHWAY_ADMIN_TOKEN` from `.env` by choosing **Using a shared admin token? Specify Org ID**, which is useful for read-only inspection.)
+5. Open `http://127.0.0.1:3713/sign-in` and sign in with the `cmk_...` owner key from Step 3. You can also sign in with the read-only `ARCHWAY_ADMIN_TOKEN` from `.env` by choosing **Using a shared admin token? Specify Org ID**.
 
-Stop the stack with `docker compose down`. The `postgres-data` volume retains your demo data.
+</details>
 
 ## Install your first GitHub-repo app in 60 seconds
 
-With your owner key (`OWNER_KEY=cmk_...`) from Step 3, inspect and install the official public Wasm discount function starter directly from GitHub — no app store required:
+With the demo owner key (`OWNER_KEY=cmk_...`) printed by `./scripts/quickstart.sh`, inspect and install the official public Wasm discount function starter directly from GitHub with no app store required:
 
 ```sh
 api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
@@ -123,11 +157,13 @@ curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/install-source" \
   --data "{\"source\":\"$source_url\"}"
 ```
 
-To scaffold your own `archway.app.v1` app repo (Wasm function, checkout block, pixel, or full Console + Commerce app), use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) from [`Archway-AI/archway-growth-kit`](https://github.com/Archway-AI/archway-growth-kit):
+To scaffold your own `archway.app.v1` app repo (Wasm function, checkout block, pixel, or full Console + Commerce app), use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) from a clone of [`Archway-AI/archway-growth-kit`](https://github.com/Archway-AI/archway-growth-kit):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit (or `npx @archwayai/app-cli` once published on npm)
-pnpm --filter @archwayai/app-cli exec archway-app init my-archway-app --template function
+# From a clone of Archway-AI/archway-growth-kit
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter @archwayai/app-cli... build
+node packages/app-cli/dist/cli.js init my-archway-app --template function
 ```
 
 See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the full manifest schema, SHA-pinned upgrades, and atomic uninstall behavior.

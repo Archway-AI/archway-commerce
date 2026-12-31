@@ -13,9 +13,9 @@ describe("command search", () => {
       { id: "order:o1", label: "Order #1042", subtitle: "Ada Lovelace · $42.50", href: "/orders/1042", group: "Orders" },
     ]);
     expect(mapProductResults([
-      { id: "p1", title: "Storybook", status: "active", vendor: "Magic Story" },
+      { id: "p1", title: "Stoneware Mug", status: "active", vendor: "Fieldwork Goods" },
     ])).toEqual([
-      { id: "product:p1", label: "Storybook", subtitle: "active · Magic Story", href: "/products/p1", group: "Products" },
+      { id: "product:p1", label: "Stoneware Mug", subtitle: "active · Fieldwork Goods", href: "/products/p1", group: "Products" },
     ]);
     expect(mapCustomerResults([
       { id: "c1", firstName: "Grace", lastName: "Hopper", email: "grace@example.com", redacted: false },
