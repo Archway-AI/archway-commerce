@@ -1,6 +1,8 @@
 {
   "name": "@archway/commerce-sdk",
   "version": "0.1.0",
+  "description": "TypeScript SDK for building governed Archway Commerce modules, actions, reads, and outbox subscriptions.",
+  "private": true,
   "type": "module",
   "exports": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
   "files": ["dist"],

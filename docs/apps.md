@@ -96,12 +96,7 @@ Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
 
 ## Governed actions an app may run
 
-Every write an app makes runs through governance, and `runGoverned` (src/admin-graphql/mutations.ts) first checks `actionNeeds` (src/apps/scopes.ts):
-the Shopify scope that covers the action's area, any one of a list. An area or action the table marks `null` is refused to apps whatever they hold:
-the shop's settings and money setup, keys, imports, agent platforms, saved views, metafields (whose scope depends on the owner resource) and the shop's
-own webhooks. MQ6's actions map to `write_markets` (markets and exchange rates), `write_order_edits` (staged edits and one-step edits), `write_orders`
-(risk, bulk archive), `write_content` or `write_online_store_pages` (articles, blogs, pages, previews) and `write_products` (options, bulk status).
-An app changes only the subscription contracts it owns (next section).
+Every write an app makes runs through governance, and `runGoverned` (`src/admin-graphql/mutations.ts`) first checks `actionNeeds` (`src/apps/scopes.ts`) for the Shopify scope that covers the action's area. An area or action the table marks `null` is refused to apps regardless of granted scopes: shop settings and money setup, keys, imports, agent platforms, saved views, metafields (whose scope depends on the owner resource), and the shop's own webhooks. Market, order edit, order risk/archive, content, and product catalog actions map to `write_markets` (markets and exchange rates), `write_order_edits` (staged edits and one-step edits), `write_orders` (risk, bulk archive), `write_content` or `write_online_store_pages` (articles, blogs, pages, previews), and `write_products` (options, bulk status). An app changes only the subscription contracts it owns (next section).
 
 ### Subscription contracts an app owns (db/0807)
 
@@ -113,7 +108,7 @@ Selling plan groups, subscription contracts and subscription drafts each have an
 - **Reads.** `read_own_subscription_contracts` scopes every Admin GraphQL subscription read (`subscriptionContracts`, `subscriptionContract`, `Customer.subscriptionContracts`, `CustomerPaymentMethod.subscriptionContracts`, `subscriptionBillingAttempts`, `subscriptionBillingAttempt`, `subscriptionBillingCycles`, `subscriptionBillingCycle`, and `subscriptionDraft`) strictly to contracts and drafts the calling app owns. Shop-owned and other apps' contracts return `null` on direct lookup and are omitted from connections and cursors. A draft whose contract is reassigned away from the app is no longer readable by that app. Person and admin credentials still read every contract in the shop.
 - **Ids that name nothing.** A contract or draft id that names no row is treated like another app's row: refused with `INVALID` before anything is submitted.
 
-### Selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)
+### Selling plan groups in the Admin GraphQL API
 
 A subscription app makes and manages its selling plan groups with Shopify's operations. Each mutation runs one governed action (`cm.selling_plan_group.create`, `.update` or `.delete`), so the shop's policy applies. By default these actions are level 1: an app's request waits for a person to approve it, and the group is still the app's once it runs.
 
@@ -131,7 +126,7 @@ A subscription app makes and manages its selling plan groups with Shopify's oper
 - **What a group holds.** A group has a name, option names, plans, and the products and variants it is offered on. The `merchantCode` field is answered with the name; a `merchantCode` input is refused with `INVALID`, since Archway does not store one. A plan bills and delivers on one recurring interval, which must be the same for both. It has at most one fixed pricing policy: `PERCENTAGE` (a whole percentage), `FIXED_AMOUNT` or `PRICE`, in the shop's currency. Archway refuses, rather than drops, what it cannot store. That includes a group `description`, `position` or `merchantCode`, a plan `position` (plans keep the order they are given in), fixed billing or delivery, anchors, minimum and maximum cycles, a delivery cutoff, recurring pricing policies, plan metafields and inventory policies, and a category other than `SUBSCRIPTION`. `sellingPlansToUpdate` and `sellingPlansToDelete` name plans by id. Plans the input does not name are kept. An input the action would refuse (a name or label over 255 characters, more than 3 options or 31 plans, option values that do not match the group's options, two plans with the same name or option values, an interval count over 365, a percentage outside 0 to 100) is refused at once with its `userErrors`, and no approval request is stored.
 - **Not in the subset.** `SellingPlanGroup.description`, `position`, `summary` and `translations`; `SellingPlan` metafields, inventory policy and translations.
 
-`cm.tags.bulk_update` needs the scope of the resource it tags. src/apps/mq7a-scopes-topics.test.ts pins the table against every governed action.
+`cm.tags.bulk_update` needs the scope of the resource it tags. Automated scope tests verify the scope mapping against every governed action.
 
 ## GitHub-repo apps (`archway.app.v1`)
 
@@ -158,7 +153,7 @@ Under `extends.commerce`, an app can bundle:
 - **`webhooks`**: `{ topic, path }` subscriptions registered for the app.
 - **`functions`**: WASI preview1 Wasm modules across the 4 manifest-supported targets (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `purchase.delivery-customization.run`, `purchase.payment-customization.run`), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`. Admin GraphQL and standalone deployment (`POST /admin/v1/orgs/:orgId/functions` with `appId`) support all 8 targets in `src/functions/targets.ts`, adding `cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`.
 - **`checkoutBlocks`**: checkout UI block manifests registered for the shop.
-- **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`.
+- **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`. See [docs/custom-pixels.md](custom-pixels.md) for the checkout sandbox contract and storefront pre-checkout bridge.
 - **`metafields`**: metafield definitions (`ownerType`, `key`, `type`, `name`, `storefrontAccess`).
 
 Cross-estate manifests can also declare optional or required capabilities for `subscriptions`, `convert`, `campaigns`, `reviews`, `helpdesk`, `connections`, `attribution`, `flows`, `action-ledger`, and `agent` (MCP URL + skills).

@@ -1,5 +1,7 @@
 {
   "name": "@archway/commerce-cli",
+  "version": "0.1.0",
+  "description": "Offline CLI for adapting Shopify apps and planning Shopify Liquid theme migrations to Archway Commerce.",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",

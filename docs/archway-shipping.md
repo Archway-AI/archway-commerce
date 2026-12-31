@@ -27,6 +27,15 @@ The engine also needs `ARCHWAY_SECRETS_KEY` to seal the account's keys. Accounts
 
 In EasyPost, send webhooks to `https://<engine>/webhooks/shipping/platform/easypost` with the same secret. The engine verifies the signature first, then finds the shop from the account the event names. Events for unknown accounts are acknowledged and ignored.
 
+## BYOK ShipEngine webhook verification
+
+Shops using their own ShipEngine credentials receive tracking webhooks at `POST /webhooks/shipping/shipengine/:orgId`. Store the verification material in the shop's sealed `shipping.shipengineWebhookSecret` setting (`src/fulfillment/adapters/shipengine-tracking.ts`).
+
+- **Native RSA-SHA256 verification.** Store ShipEngine's PEM-encoded RSA public key (starting with `-----BEGIN`) in `shipping.shipengineWebhookSecret`. The engine verifies the base64 `x-shipengine-rsa-sha256-signature` header (or `x-shipengine-signature`) with RSA-SHA256. When `x-shipengine-timestamp` is present, it enforces a 5-minute clock-skew window and verifies `<timestamp>.<rawBody>`.
+- **HMAC signing relay.** Store a shared HMAC secret (non-PEM) in `shipping.shipengineWebhookSecret`. The engine verifies the `x-archway-shipping-signature` HMAC-SHA256 header over the raw request body.
+
+Deliveries with a missing, malformed, stale, or invalid signature receive HTTP `401`.
+
 ## Carrier adjustments
 
 A carrier can reweigh or re-rate a parcel after the label is bought. The platform webhook above, and a shop's own EasyPost webhook (`/webhooks/shipping/easypost/:orgId`), record such an event as one `carrier_adjustment` ledger entry on the label: the postage owed (positive) or credited (negative), the carrier's reason, and the declared and actual weights in grams. A `platform_consolidated` account adds its markup with the amount's sign. An adjustment is recorded once per label and carrier reference, so a repeated delivery changes nothing. A person records one that arrived on an invoice with `POST /admin/v1/orgs/:orgId/shipping-labels/:id/adjustments` (`cm.shipping_label.record_adjustment`, level 1, `{ amount: "-0.40", reason?, providerReference?, declaredWeightGrams?, actualWeightGrams? }`). `GET .../shipping/ledger` lists the entries, `GET .../orders/:id/shipping-labels` shows each label's `adjustments`, and the platform usage report counts them (`adjustmentCount`). Each new adjustment queues `shipping_labels/carrier_adjustment`.

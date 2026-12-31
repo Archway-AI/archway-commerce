@@ -92,7 +92,7 @@ Use `PATCH /admin/v1/orgs/{orgId}/settings` for public settings. This example up
 }
 ```
 
-Use `checkout.applePayDomainAssociation` for Apple's file. Outbound webhooks report the shop's permanent `myshopifyDomain` (GR-21, above). `urls.shopDomain` is only a fallback, for a shop created before that column existed whose `myshopify_domain` is still null. Domain ownership is managed through the platform endpoint above. Currency and tax mode also update the existing shop columns used by pricing.
+Use `checkout.applePayDomainAssociation` for Apple's file. Outbound webhooks report the shop's permanent `myshopifyDomain` (see [Provision a shop](#provision-a-shop)). `urls.shopDomain` is only a fallback, for a shop created before that column existed whose `myshopify_domain` is still null. Domain ownership is managed through the platform endpoint above. Currency and tax mode also update the existing shop columns used by pricing.
 
 `webhooks.includeOrderStatusUrl` defaults to false. To opt in, send `{"webhooks":{"includeOrderStatusUrl":"true"}}` in the settings patch. The API accepts the text values `"true"` and `"false"`, or `null` to restore the default. The [webhook documentation](webhooks.md#order-status-links) describes the signing key and receiver permissions.
 
@@ -126,5 +126,4 @@ The scheduler selects active shops and limits each queue claim to its shop. Oper
 4. Bind the verified domain. Check the shop's public settings and presence flags, fetch its Apple Pay file, then check a signed test webhook, Customer Account sign-in and storefront request. Switch the Stripe endpoint to the org UUID path if the migrated shop has no handle. Update the ingress and scheduled jobs together.
 5. Remove the previous process-wide shop credentials after cutover. Review pending checkouts and jobs before disabling a shop. The isolation and invariant checks are in `src/shop/isolation.test.ts` and `scripts/check-invariants.sql`.
 
-Subscriber webhook delivery (REV-18) and the Stripe Tax status route (REV-17) resolve the shop through the shop settings lookup: delivery sends only rows of the
-configured shop with `X-Shopify-Shop-Domain`, and the Tax status route reads only the asking shop's account.
+Subscriber webhook delivery and the Stripe Tax status route resolve the shop through the shop settings lookup. Delivery sends only rows of the configured shop with `X-Shopify-Shop-Domain`, and the Tax status route reads only the asking shop's account.
