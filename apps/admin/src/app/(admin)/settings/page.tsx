@@ -89,11 +89,16 @@ async function Taxes({ session }: { session: SessionData }) {
       </SectionCard>
 
       {markets.length > 0 && (
-        <SectionCard title="Additional configuration" description="Whether prices include tax is set for each market. It cannot be changed here yet.">
+        <SectionCard
+          title="Additional configuration"
+          description="Tax-inclusive pricing is configured per market."
+          actions={<Link href="/markets" className={secondaryButton}>Manage markets</Link>}
+        >
           <SummaryList>
             {markets.map((m) => (
               <SummaryRow key={m.name} label={m.name}
-                value={m.priceInclusions?.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE" ? "Prices include tax" : "Tax is added at checkout"} />
+                value={m.priceInclusions?.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE" ? "Prices include tax" : "Tax is added at checkout"}
+                href="/markets" />
             ))}
           </SummaryList>
         </SectionCard>

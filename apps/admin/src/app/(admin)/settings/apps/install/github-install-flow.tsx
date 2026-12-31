@@ -8,6 +8,21 @@ import { appHref, describeScope } from "../../../../../lib/apps.ts";
 import type { AppSourceInspectResponse, AppWriteResponse } from "../../../../../lib/engine-types.ts";
 import { appRequest, NoticeBanner, ShownOnce, type Notice } from "../apps-ui.tsx";
 
+export function buildSourceInstallBody(
+  source: string,
+  inspected: Pick<AppSourceInspectResponse, "pinnedSha" | "manifestSha256" | "artifactSha256">,
+  opts: { enableFunctions: boolean; connectPixels: boolean },
+) {
+  return {
+    source,
+    ...(inspected.pinnedSha ? { expectedSha: inspected.pinnedSha } : {}),
+    expectedManifestSha256: inspected.manifestSha256,
+    ...(inspected.artifactSha256 ? { expectedArtifactSha256: inspected.artifactSha256 } : {}),
+    enableFunctions: opts.enableFunctions,
+    connectPixels: opts.connectPixels,
+  };
+}
+
 export function GithubInstallFlow() {
   const [sourceInput, setSourceInput] = useState("");
   const [inspecting, setInspecting] = useState(false);
@@ -44,13 +59,7 @@ export function GithubInstallFlow() {
     setNotice(null);
     const res = await appRequest<AppWriteResponse>("/apps/install-source", {
       method: "POST",
-      body: {
-        source: sourceInput.trim(),
-        ...(inspected.pinnedSha ? { expectedSha: inspected.pinnedSha } : {}),
-        expectedManifestSha256: inspected.manifestSha256,
-        enableFunctions,
-        connectPixels,
-      },
+      body: buildSourceInstallBody(sourceInput.trim(), inspected, { enableFunctions, connectPixels }),
     });
     setInstalling(false);
     if (!res.ok) return setNotice(res.notice);
@@ -243,7 +252,7 @@ export function GithubInstallFlow() {
 
             {inspected.plan.skippedHosts.length > 0 && (
               <p className="text-xs text-muted">
-                Also supports {inspected.plan.skippedHosts.join(", ")} — install through Archway Console to activate multi-app extensions.
+                This package also declares extensions for {inspected.plan.skippedHosts.join(", ")}, which are not active in this Commerce store.
               </p>
             )}
 

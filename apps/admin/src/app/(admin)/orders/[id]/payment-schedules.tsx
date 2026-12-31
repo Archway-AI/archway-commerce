@@ -33,7 +33,7 @@ export const nextToCollect = (schedules: readonly PaymentScheduleView[]): Paymen
 export function collectMessage(outcome: CollectBalanceResponse["outcome"], amount: string): { kind: "ok" | "error" | "action"; message: string } {
   switch (outcome) {
     case "paid": return { kind: "ok", message: `${amount} collected.` };
-    case "processing": return { kind: "ok", message: `${amount} is processing with Stripe. It will be recorded once settled.` };
+    case "processing": return { kind: "ok", message: `${amount} is processing with your payment provider. It will be recorded once settled.` };
     case "requires_action": return { kind: "action", message: `${amount} is waiting for the customer to finish the payment.` };
     case "declined": return { kind: "error", message: `The payment of ${amount} was declined. The customer's bank refused it.` };
   }

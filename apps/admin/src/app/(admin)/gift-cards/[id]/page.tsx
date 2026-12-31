@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Page } from "../../../../components/page.tsx";
+import { LoadError } from "../../../../components/settings-gate.tsx";
 import { Card, StatusBadge } from "../../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ApprovalDetailResponse } from "../../../../lib/engine-types.ts";
@@ -32,7 +33,11 @@ export default async function GiftCardPage({ params, searchParams }: {
   ]);
   if (!result.ok) {
     if (result.status === 404 || result.status === 400) notFound();
-    throw new Error(result.error);
+    return (
+      <Page title="Gift card" breadcrumb={[{ label: "Gift cards", href: "/gift-cards" }]}>
+        <LoadError what="This gift card" />
+      </Page>
+    );
   }
   const { giftCard, canReissueCode } = result.data;
   const ledger = Array.isArray(result.data.ledger) ? result.data.ledger : [];

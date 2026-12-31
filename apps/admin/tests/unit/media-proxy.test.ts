@@ -1,7 +1,11 @@
 // GET /api/media/:orgId/:filename: serves the engine's stored files, passes a video player's byte range on, and serves no other name.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, test, vi } from "vitest";
 import { GET } from "../../src/app/api/media/[orgId]/[filename]/route.ts";
 import { GET as getDemo } from "../../src/app/api/media/demo/[folder]/[slug]/route.ts";
+import { ProductThumb } from "../../src/components/inv-ui/product-thumb.tsx";
+import { SettingsImageInput } from "../../src/components/settings-image-input.tsx";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -45,4 +49,50 @@ test("demo placeholder proxy serves validated SVG paths with strict headers and 
     const bad = await getDemo(new Request("https://admin.example.test/api/media/demo/bad"), { params: Promise.resolve({ folder, slug }) });
     expect(bad.status).toBe(404);
   }
+});
+
+test("ProductThumb proxies demo and local media URLs through same-origin /api/media/ for strict Admin CSP", () => {
+  const demo = renderToStaticMarkup(createElement(ProductThumb, { url: "http://127.0.0.1:4318/media/demo/catalog/ceramic-mug.svg", alt: "Mug" }));
+  expect(demo).toContain('src="/api/media/demo/catalog/ceramic-mug.svg"');
+
+  const alreadyProxied = renderToStaticMarkup(createElement(ProductThumb, { url: "/api/media/demo/catalog/ceramic-mug.svg", alt: "Mug" }));
+  expect(alreadyProxied).toContain('src="/api/media/demo/catalog/ceramic-mug.svg"');
+
+  const external = renderToStaticMarkup(createElement(ProductThumb, { url: "https://cdn.example.com/images/mug.jpg", alt: "Mug" }));
+  expect(external).toContain('src="https://cdn.example.com/images/mug.jpg"');
+});
+
+test("SettingsImageInput proxies local demo placeholder URLs through /api/media/demo/ while keeping external URLs intact", () => {
+  const demo = renderToStaticMarkup(
+    createElement(SettingsImageInput, {
+      label: "Logo",
+      help: "Store logo",
+      value: "http://127.0.0.1:4318/media/demo/brand/logo.svg",
+      onChange: () => {},
+      shape: "wide",
+    }),
+  );
+  expect(demo).toContain('src="/api/media/demo/brand/logo.svg"');
+
+  const relativeDemo = renderToStaticMarkup(
+    createElement(SettingsImageInput, {
+      label: "Logo",
+      help: "Store logo",
+      value: "/media/demo/brand/logo.svg",
+      onChange: () => {},
+      shape: "square",
+    }),
+  );
+  expect(relativeDemo).toContain('src="/api/media/demo/brand/logo.svg"');
+
+  const external = renderToStaticMarkup(
+    createElement(SettingsImageInput, {
+      label: "Logo",
+      help: "Store logo",
+      value: "https://cdn.example.com/media/demo/brand/logo.svg",
+      onChange: () => {},
+      shape: "cover",
+    }),
+  );
+  expect(external).toContain('src="https://cdn.example.com/media/demo/brand/logo.svg"');
 });

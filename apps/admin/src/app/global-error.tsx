@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { BrandMark, PRODUCT_LOCKUP } from "../components/brand-mark.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../components/page.tsx";
 import "./globals.css";
@@ -37,9 +36,10 @@ export default function GlobalError({
               <button type="button" onClick={reset} className={BUTTON_PRIMARY}>
                 Try again
               </button>
-              <Link href="/" className={BUTTON_SECONDARY}>
+              {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+              <a href="/" className={BUTTON_SECONDARY}>
                 Back to Home
-              </Link>
+              </a>
             </div>
           </section>
         </main>

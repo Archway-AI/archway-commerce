@@ -39,7 +39,9 @@ export function SettingsImageInput({ label, help, value, onChange, shape, onUplo
   }
 
   const path = value.replace(/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?=\/)/i, "");
-  const localMedia = /^\/media\/[\da-f-]{36}\/[\da-f-]{36}\.(?:png|jpg|webp|gif|avif)$/i.test(path);
+  const localMedia =
+    /^\/media\/[\da-f-]{36}\/[\da-f-]{36}\.(?:png|jpg|webp|gif|avif)$/i.test(path) ||
+    /^\/media\/demo\/[a-z0-9_-]{1,80}\/[a-z0-9_-]+\.(?:svg|jpg|png|webp)$/i.test(path);
   const previewUrl = localMedia ? `/api${path}` : value;
   const box = shape === "square" ? "size-24" : shape === "cover" ? "h-32 w-full max-w-sm" : "h-20 w-48";
   return (

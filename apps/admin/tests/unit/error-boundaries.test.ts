@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -38,5 +40,10 @@ describe("Next.js error boundaries", () => {
 
     const htmlWithout = renderToStaticMarkup(createElement(GlobalError, { error: new Error("Fatal"), reset }));
     expect(htmlWithout).not.toContain('data-testid="error-digest"');
+
+    // GlobalError must use a plain anchor instead of next/link so recovery works even if the root layout/router fails.
+    const src = readFileSync(resolve(import.meta.dirname, "../../src/app/global-error.tsx"), "utf8");
+    expect(src).not.toContain("next/link");
+    expect(src).toContain('<a href="/"');
   });
 });

@@ -8,7 +8,13 @@ import { Field, SaveNotice, SelectInput, TextInput, saveSettings, useSettingsFor
 import { NoticeBanner, Pill, SectionCard, primaryButton, secondaryButton } from "../../../../../components/settings-screen.tsx";
 import { saveSeparateCredential, type SeparateCredentialSave } from "../../../../../components/save-bound-credential.ts";
 import { useSettingsWrite } from "../../../../../components/use-settings-write.ts";
-import { settingsPatchBody, visibleSections } from "../../../../../lib/platform-settings.ts";
+import {
+  filterPaymentProviderOptions,
+  filterPaymentProviderSections,
+  isExperimentalAdaptersEnabled,
+  settingsPatchBody,
+  visibleSections,
+} from "../../../../../lib/platform-settings.ts";
 import type { SettingsPageView, SettingsSection } from "../../../../../lib/settings-types.ts";
 
 type Field = SettingsSection["fields"][number];
@@ -53,7 +59,12 @@ export function PlatformForm({ view }: { view: SettingsPageView }) {
     if (result.kind === "error") return { ...result, applied: changed.filter(key => fields.includes(key)) };
     return result;
   });
-  const sections = visibleSections(view.sections, form.values);
+  const isPaymentProvider = view.id === "payment-provider";
+  const experimentalEnabled = isExperimentalAdaptersEnabled(view.status);
+  const visible = visibleSections(view.sections, form.values);
+  const sections = isPaymentProvider
+    ? filterPaymentProviderSections(visible, form.values, experimentalEnabled)
+    : visible;
 
   return (
     <div className="space-y-3">
@@ -70,7 +81,7 @@ export function PlatformForm({ view }: { view: SettingsPageView }) {
                 set: value => setReplacement(previous => value === null ? null : { key: crypto.randomUUID(), name: field.name, value,
                   destination: previous?.name === field.name ? previous.destination : view.destinations[field.name] }),
               } : undefined} />
-              : <SettingField key={field.name} field={field} value={form.values[field.name] ?? ""} error={form.fieldErrors[field.name]} notInUse={view.ignored?.[field.name]} onChange={(v) => {
+              : <SettingField key={field.name} field={field} value={form.values[field.name] ?? ""} error={form.fieldErrors[field.name]} notInUse={view.ignored?.[field.name]} isPaymentProvider={isPaymentProvider} experimentalEnabled={experimentalEnabled} onChange={(v) => {
                   form.set(field.name, v);
                   setReplacement(draft => draft ? { ...draft, key: crypto.randomUUID() } : null);
                 }} />)}
@@ -81,7 +92,23 @@ export function PlatformForm({ view }: { view: SettingsPageView }) {
   );
 }
 
-function SettingField({ field, value, error, notInUse, onChange }: { field: Field; value: string; error: string | undefined; notInUse: string | undefined; onChange: (v: string) => void }) {
+function SettingField({
+  field,
+  value,
+  error,
+  notInUse,
+  isPaymentProvider,
+  experimentalEnabled,
+  onChange,
+}: {
+  field: Field;
+  value: string;
+  error: string | undefined;
+  notInUse: string | undefined;
+  isPaymentProvider: boolean;
+  experimentalEnabled: boolean;
+  onChange: (v: string) => void;
+}) {
   const id = idOf(field.name);
   if (typeof field.input === "string") {
     const maskKey = field.name === "stripe.publishableKey" && !value.startsWith("pk_");
@@ -92,7 +119,9 @@ function SettingField({ field, value, error, notInUse, onChange }: { field: Fiel
       </Field>
     );
   }
-  let options = field.input;
+  let options = isPaymentProvider
+    ? filterPaymentProviderOptions(field.name, field.input, value, experimentalEnabled)
+    : field.input;
   if (field.name !== "email.provider") options = [{ value: "", label: "Not set" }, ...options];
   else if (!options.some(option => option.value === value)) options = [{ value, label: "Unsupported email service" }, ...options];
   return (

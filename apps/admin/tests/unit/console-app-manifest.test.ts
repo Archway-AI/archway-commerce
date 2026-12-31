@@ -58,7 +58,7 @@ describe("Commerce console-app.manifest.json", () => {
     }
   });
 
-  it("returns 404 in standalone mode when CONSOLE_OIDC_ENABLED !== true and COMMERCE_ADMIN_PUBLIC_URL is not configured", async () => {
+  it("returns 404 in standalone mode whenever CONSOLE_OIDC_ENABLED !== true, even if public URL env vars are set", async () => {
     vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "");
     vi.stubEnv("COMMERCE_ENGINE_URL", "");
@@ -67,18 +67,26 @@ describe("Commerce console-app.manifest.json", () => {
     expect(res.status).toBe(404);
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(JSON.stringify(await res.json())).not.toContain("commerce.archwayai.com");
+    const body = JSON.stringify(await res.json());
+    expect(body).not.toContain("commerce.archwayai.com");
+    expect(body).not.toContain("pairedApps");
 
-    // Malformed COMMERCE_ADMIN_PUBLIC_URL in standalone mode also returns 404 rather than leaking hosted URLs.
+    // Malformed COMMERCE_ADMIN_PUBLIC_URL in standalone mode returns 404.
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "http://evil.example.com/path?x=1");
     expect(resolveCommerceConsoleAppManifest()).toBeNull();
     expect(GET().status).toBe(404);
 
-    // Explicitly configuring COMMERCE_ADMIN_PUBLIC_URL serves the manifest with that public URL.
+    // Valid standalone URLs must STILL stay 404 when CONSOLE_OIDC_ENABLED is not "true",
+    // preventing leaks of hosted https://api.commerce.archwayai.com or pairedApps.
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "https://admin.shop.example");
-    const explicit = resolveCommerceConsoleAppManifest();
-    expect(explicit?.surfaces.studioUrl).toBe("https://admin.shop.example");
-    expect(GET().status).toBe(200);
+    vi.stubEnv("COMMERCE_ENGINE_URL", "https://api.shop.example");
+    expect(resolveCommerceConsoleAppManifest()).toBeNull();
+    const standaloneWithUrls = GET();
+    expect(standaloneWithUrls.status).toBe(404);
+    const standaloneBody = JSON.stringify(await standaloneWithUrls.json());
+    expect(standaloneBody).not.toContain("api.commerce.archwayai.com");
+    expect(standaloneBody).not.toContain("commerce.archwayai.com");
+    expect(standaloneBody).not.toContain("pairedApps");
   });
 
   it("serves /.well-known/archway-console-app.json with canonical defaults in Console mode and ignores invalid overrides", async () => {

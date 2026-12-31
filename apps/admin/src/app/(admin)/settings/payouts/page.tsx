@@ -33,7 +33,7 @@ export default async function PayoutsPage() {
     <SettingsFrame title={metadata.title}>
       <SectionCard title="Next payout">
         <SummaryList>
-          <SummaryRow label="Payouts" value={!configured ? "Connect Stripe in Payments to receive payouts." : !payments.ok ? "Payout status could not be loaded." : connect ? (connect.payoutsEnabled ? "Stripe can pay out to your bank account." : "Stripe has not enabled payouts for this account yet.") : "Payout readiness is not reported for this payment setup."}
+          <SummaryRow label="Payouts" value={!configured ? "Connect a payment provider (Stripe, PayPal, or Braintree) in Payments to receive payouts." : !payments.ok ? "Payout status could not be loaded." : connect ? (connect.payoutsEnabled ? "Your payment provider can pay out to your bank account." : "Payouts are not enabled for this payment account yet.") : "Payout readiness is not reported for this payment setup."}
             aside={configured ? <Pill tone={connect?.payoutsEnabled ? "success" : "warning"}>{connect?.payoutsEnabled ? "Payouts enabled" : connect ? "Payouts not enabled" : "Unknown"}</Pill> : null} href="/settings/payments" />
           <SummaryRow label="Next payout" value={nextPayout ? `${formatMoneyV2(nextPayout.net)}, arriving ${formatDateShort(nextPayout.arrivalDate)}` : "No payout is scheduled"} />
           <SummaryRow label="Settlement currency" value={settlement} />
@@ -60,7 +60,7 @@ export default async function PayoutsPage() {
             </tbody>
           </table>
           </div>
-        ) : <p className="text-sm text-muted">No payouts yet. They appear here once Stripe sends the first one.</p>}
+        ) : <p className="text-sm text-muted">No payouts yet. They appear here once your payment provider sends the first one.</p>}
       </SectionCard>
     </SettingsFrame>
   );

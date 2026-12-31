@@ -117,7 +117,7 @@ it("shows Next payout with the settlement balance and a link to the payout list"
   const html = renderToStaticMarkup(await Payouts());
   expect(html).toContain("Next payout");
   expect(html).toContain("/finance/payouts");
-  expect(html).toContain("Stripe can pay out to your bank account.");
+  expect(html).toContain("Your payment provider can pay out to your bank account.");
   expect(html).not.toMatch(/not available yet/i);
 });
 

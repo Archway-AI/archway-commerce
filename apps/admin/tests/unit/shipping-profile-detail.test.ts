@@ -20,6 +20,8 @@ vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: session }));
 
 const CustomShippingProfilePage = (await import("../../src/app/(admin)/settings/shipping/profiles/[id]/page.tsx")).default;
+const GeneralProfilePage = (await import("../../src/app/(admin)/settings/shipping/profiles/general/page.tsx")).default;
+const { ShippingAndDelivery } = await import("../../src/app/(admin)/settings/shipping/shipping-page.tsx");
 
 const PROFILE_ID = "0190f5a2-1111-7222-8333-944455556666";
 const OTHER_PROFILE_ID = "0190f5a2-2222-7222-8333-944455556666";
@@ -191,5 +193,62 @@ describe("Custom shipping profiles card and detail editor", () => {
     await expect(CustomShippingProfilePage({ params: Promise.resolve({ id: PROFILE_ID }) })).rejects.toThrow(
       "NEXT_REDIRECT:/settings/shipping/profiles/general",
     );
+  });
+
+  it("isolates GeneralProfilePage and ShippingAndDelivery from custom profile zones", async () => {
+    const usGeneralZone = { ...generalZone, name: "US General", countries: ["US"] };
+    const caCustomZone = { ...otherProfileZone, name: "CA Fragile Only", countries: ["CA"], profileId: OTHER_PROFILE_ID };
+
+    read.mockImplementation(async (_s: unknown, path: string) => {
+      if (path === "/shipping") {
+        return { ok: true, data: { fallbackFlatMinor: "500", zones: [usGeneralZone, fragileZone, caCustomZone], pickup: [] } };
+      }
+      if (path === "/shop") return { ok: true, data: { currencyCode: "USD" } };
+      if (path === "/locations?first=100") return { ok: true, data: { locations: [location] } };
+      if (path === "/markets") {
+        return {
+          ok: true,
+          data: {
+            markets: [
+              { enabled: true, regions: [{ countryCode: "US" }, { countryCode: "CA" }] },
+            ],
+          },
+        };
+      }
+      if (path === "/fulfillment-services") return { ok: true, data: { fulfillmentServices: [] } };
+      if (path === "/shipping/managed") return { ok: false, status: 404, error: "not configured" };
+      if (path === "/shipping-profiles") {
+        return {
+          ok: true,
+          data: {
+            shippingProfiles: [
+              { id: PROFILE_ID, name: "Fragile ceramics", isDefault: false, version: 1, zoneCount: 2, productCount: 1 },
+            ],
+          },
+        };
+      }
+      if (path === "/packages") return { ok: true, data: { packages: [] } };
+      return { ok: false, status: 404, error: "not found" };
+    });
+
+    const generalOut = html(await GeneralProfilePage());
+    expect(generalOut).toContain("US General");
+    expect(generalOut).not.toContain("US Fragile");
+    expect(generalOut).not.toContain("CA Fragile Only");
+    // Because CA is only in a custom profile zone, General profile must still warn that active market Canada lacks a General zone.
+    expect(generalOut).toContain("Active market countries without shipping rates");
+    expect(generalOut).toContain("Canada");
+
+    const overviewOut = html(await ShippingAndDelivery({
+      session: {
+        key: "k",
+        sid: "s",
+        exp: 0,
+        principal: { id: "owner-1", kind: "person", role: "owner", name: "Owner", orgId: "org-1", orgName: "Fieldwork Goods", currency: "USD" },
+      },
+    }));
+    // General profile counts only the 1 general zone, not the 2 custom profile zones.
+    expect(overviewOut).toContain("All products · 1 of 1 location · 1 zone");
+    expect(overviewOut).not.toContain("3 zones");
   });
 });

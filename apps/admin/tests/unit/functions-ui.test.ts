@@ -11,6 +11,9 @@ import {
   type ShopFunctionView,
 } from "../../src/app/(admin)/settings/apps/functions/functions-model.ts";
 import { FunctionsManager } from "../../src/app/(admin)/settings/apps/functions/functions-manager.tsx";
+import { buildSourceUpgradeBody, isSourceUpgradeUnchanged } from "../../src/app/(admin)/settings/apps/app-source-panel.tsx";
+import { buildSourceInstallBody } from "../../src/app/(admin)/settings/apps/install/github-install-flow.tsx";
+import { breadcrumbsForPath } from "../../src/lib/nav.ts";
 
 const { read, session } = vi.hoisted(() => ({ read: vi.fn(), session: vi.fn() }));
 vi.mock("next/navigation", () => ({
@@ -22,6 +25,7 @@ vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: session }));
 
 const FunctionsPage = (await import("../../src/app/(admin)/settings/apps/functions/page.tsx")).default;
+const AppsPage = (await import("../../src/app/(admin)/settings/apps/page.tsx")).default;
 const AppDetailPage = (await import("../../src/app/(admin)/settings/apps/[id]/page.tsx")).default;
 
 const sampleFn = (over: Partial<ShopFunctionView> = {}): ShopFunctionView => ({
@@ -203,5 +207,111 @@ describe("Settings > Apps > Functions page and App detail integration", () => {
     const out = html(createElement(FunctionsManager, { functions: [], canWrite: true }));
     expect(out).toContain("No functions installed");
     expect(out).not.toContain("<h1");
+  });
+
+  it("exposes a Functions link from /settings/apps and labels the /settings/apps/functions breadcrumb", async () => {
+    read.mockImplementation(async (_s: unknown, path: string) => {
+      if (path === "/apps") return { ok: true, data: { apps: [] } };
+      if (path === "/scopes") return { ok: true, data: { scopes: [] } };
+      return { ok: false, status: 404, error: "not found" };
+    });
+
+    const out = html(await AppsPage({ searchParams: Promise.resolve({}) }));
+    expect(out).toContain('href="/settings/apps/functions"');
+    expect(out).toContain("Functions");
+    expect(breadcrumbsForPath("/settings/apps/functions")).toEqual([
+      { label: "Home", href: "/" },
+      { label: "Settings", href: "/settings" },
+      { label: "Apps", href: "/settings/apps" },
+      { label: "Functions" },
+    ]);
+  });
+
+  it("pins expectedArtifactSha256 on install/upgrade and detects HTTPS artifact changes even when manifestSha256 is unchanged", async () => {
+    const artifactHash = "a".repeat(64);
+    const manifestHash = "b".repeat(64);
+
+    expect(
+      buildSourceInstallBody(
+        "https://app.example.com/archway-app.json",
+        { pinnedSha: null, manifestSha256: manifestHash, artifactSha256: artifactHash },
+        { enableFunctions: true, connectPixels: false },
+      ),
+    ).toEqual({
+      source: "https://app.example.com/archway-app.json",
+      expectedManifestSha256: manifestHash,
+      expectedArtifactSha256: artifactHash,
+      enableFunctions: true,
+      connectPixels: false,
+    });
+
+    expect(
+      buildSourceUpgradeBody("https://app.example.com/archway-app.json", {
+        pinnedSha: null,
+        manifestSha256: manifestHash,
+        artifactSha256: artifactHash,
+        diffHash: "c".repeat(64),
+      }),
+    ).toEqual({
+      source: "https://app.example.com/archway-app.json",
+      expectedManifestSha256: manifestHash,
+      expectedArtifactSha256: artifactHash,
+      acknowledgeDiffHash: "c".repeat(64),
+    });
+
+    const baseDiff = {
+      fromVersion: "1.0.0",
+      toVersion: "1.0.0",
+      fromSha: null,
+      toSha: null,
+      requiresReconsent: false,
+      addedScopes: [],
+      removedScopes: [],
+      addedOutboundHosts: [],
+      addedWebhooks: [],
+      addedOrChangedWasm: [],
+      addedOrChangedPixels: [],
+      addedCheckoutBlocks: [],
+      addedMetafields: [],
+      addedHosts: [],
+    };
+
+    // Truly unchanged: same manifest, same pinnedSha, same artifactSha256, no reconsent diff
+    expect(
+      isSourceUpgradeUnchanged(
+        { manifestSha256: manifestHash, pinnedSha: null, artifactSha256: artifactHash },
+        { manifestSha256: manifestHash, pinnedSha: null, artifactSha256: artifactHash, upgradeDiff: baseDiff },
+      ),
+    ).toBe(true);
+
+    // HTTPS URL artifact changed while manifest stayed identical: requiresReconsent is true -> NOT unchanged
+    expect(
+      isSourceUpgradeUnchanged(
+        { manifestSha256: manifestHash, pinnedSha: null },
+        {
+          manifestSha256: manifestHash,
+          pinnedSha: null,
+          artifactSha256: "d".repeat(64),
+          upgradeDiff: { ...baseDiff, requiresReconsent: true, addedOrChangedWasm: ["vip-discount"] },
+        },
+      ),
+    ).toBe(false);
+
+    // Artifact SHA changed directly when source carries artifactSha256 -> NOT unchanged
+    expect(
+      isSourceUpgradeUnchanged(
+        { manifestSha256: manifestHash, pinnedSha: null, artifactSha256: artifactHash },
+        { manifestSha256: manifestHash, pinnedSha: null, artifactSha256: "e".repeat(64), upgradeDiff: baseDiff },
+      ),
+    ).toBe(false);
+
+    // Standalone copy must not direct merchants to install through Archway Console.
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const installSrc = readFileSync(
+      path.resolve(import.meta.dirname, "../../src/app/(admin)/settings/apps/install/github-install-flow.tsx"),
+      "utf8",
+    );
+    expect(installSrc).not.toContain("install through Archway Console");
   });
 });

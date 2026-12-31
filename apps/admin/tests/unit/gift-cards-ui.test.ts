@@ -227,4 +227,15 @@ describe("Gift cards list and detail pages", () => {
     expect(out).not.toContain('data-archway-action="cm.gift_card.disable"');
     expect(out).toContain("No ledger entries recorded yet.");
   });
+
+  it("renders a LoadError alert on HTTP 5xx instead of throwing an unhandled error", async () => {
+    read.mockResolvedValue({ ok: false, status: 503, error: "Commerce engine is unreachable." });
+    const out = html(await GiftCardPage({
+      params: Promise.resolve({ id: CARD_ID }),
+      searchParams: Promise.resolve({}),
+    }));
+    expect(out).toContain('role="alert"');
+    expect(out).toContain("This gift card could not be loaded");
+    expect(out).not.toContain("<h1");
+  });
 });
