@@ -7,7 +7,7 @@ import { RecordVersionProvider } from "../../../../components/record-version.tsx
 import { BUTTON_QUIET, Page } from "../../../../components/page.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, PaymentSchedulesResponse, SubscriptionContractView } from "../../../../lib/engine-types.ts";
+import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, PaymentSchedulesResponse, PostPurchaseOfferView, SubscriptionContractView } from "../../../../lib/engine-types.ts";
 import { awaitsEvidence, canViewFinance, disputeHref, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2 } from "../../../../lib/finance.ts";
 import { financeRead } from "../../../../lib/finance-reads.ts";
 import { extractConversionSummary } from "../../../../lib/conversion-summary.ts";
@@ -30,6 +30,7 @@ import { RiskCard } from "./risk-card.tsx";
 import { Properties, splitProperties } from "./properties.tsx";
 import { AuthorizationPanel } from "./authorization-panel.tsx";
 import { PaymentSchedules } from "./payment-schedules.tsx";
+import { PostPurchaseOffersCard } from "./post-purchase-offers.tsx";
 import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPanel, HoldPanel, OrderNotesCard, OrderShippingAddress, OrderTagsCard } from "./order-panels.tsx";
 
 export const metadata: Metadata = { title: "Order detail" };
@@ -69,14 +70,16 @@ export default async function OrderDetailPage({
   }
 
   const { order, lines, shippingLines = [], discounts, paymentTransactions, refunds, customer, edits = [], fence = { unitRefunds: null, edits: null }, risk = null, returns: orderReturns = [], fulfillments = [], fulfillmentOrders = [] } = orderRes.data;
-  const [contractsRes, metafieldsRes, schedulesRes] = await Promise.all([
+  const [contractsRes, metafieldsRes, schedulesRes, offersRes] = await Promise.all([
     engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderId=${encodeURIComponent(order.id)}&limit=50`),
     engineOrgFetch<{ metafields: OrderMetafieldView[] }>(session, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`),
     // Only an order placed with a deposit has instalments: one part-paid, or one still waiting for its first charge.
     order.financialStatus === "partially_paid" || order.financialStatus === "pending"
       ? engineOrgFetch<PaymentSchedulesResponse>(session, `/orders/${encodeURIComponent(order.id)}/payment-schedules`)
       : Promise.resolve(null),
+    engineOrgFetch<{ postPurchaseOffers: PostPurchaseOfferView[] }>(session, `/orders/${encodeURIComponent(order.id)}/post-purchase-offers`),
   ]);
+  const postPurchaseOffers = offersRes.ok ? offersRes.data.postPurchaseOffers : [];
   const paymentSchedules = schedulesRes?.ok ? schedulesRes.data : null;
   // A part-paid order always says what is left; one still pending only when the engine holds instalments for it.
   const showSchedules = paymentSchedules !== null && (order.financialStatus === "partially_paid" || paymentSchedules.schedules.length > 0);
@@ -424,6 +427,13 @@ export default async function OrderDetailPage({
                 </ul>
               </section>
             )}
+
+            <PostPurchaseOffersCard
+              offers={postPurchaseOffers}
+              currency={order.currency}
+              lines={lines}
+              timeZone={timeZone}
+            />
 
             <section className="rounded-[var(--radius-lg)] border border-line bg-surface">
               <h2 className="px-3 pt-3 text-[13px] font-semibold text-fg">{paymentTitle}</h2>

@@ -11,7 +11,7 @@ import { loadStorefrontSchema } from "../src/schema.ts";
 import { analyzeLiquid, analyzeScript } from "../packages/cli/src/theme/liquid.ts";
 import { buildPlan, PLAN_FORMAT, slugOf, STOREFRONT_QUERIES } from "../packages/cli/src/theme/mapper.ts";
 import type { ThemePlan } from "../packages/cli/src/theme/mapper.ts";
-import { code, MAX_QUOTED, scaffoldFiles, SECURITY_NOTE, tsLiteral, writeFiles } from "../packages/cli/src/theme/scaffold.ts";
+import { astroLiteral, code, MAX_QUOTED, scaffoldFiles, SECURITY_NOTE, tsLiteral, writeFiles } from "../packages/cli/src/theme/scaffold.ts";
 import { scanTheme } from "../packages/cli/src/theme/scanner.ts";
 
 const cli = fileURLToPath(new URL("../packages/cli/src/cli.ts", import.meta.url));
@@ -62,6 +62,17 @@ function parseTsx(path: string, code: string) {
   } catch (e) {
     assert.fail(`${path} does not parse: ${(e as Error).message}`);
   }
+}
+
+/** Splits an `.astro` file into its TypeScript frontmatter and template markup, asserting valid `---` fences. */
+function splitAstro(path: string, source: string): { frontmatter: string; template: string } {
+  const lines = source.split("\n");
+  assert.equal(lines[0], "---", `${path} must open with a frontmatter fence`);
+  const close = lines.indexOf("---", 1);
+  assert.ok(close > 0, `${path} must close its frontmatter fence`);
+  const frontmatter = lines.slice(1, close).join("\n");
+  assert.equal(frontmatter.includes("---"), false, `${path} frontmatter must not contain a raw --- fence`);
+  return { frontmatter, template: lines.slice(close + 1).join("\n") };
 }
 
 /**
@@ -234,8 +245,8 @@ test("validates options like shopify adapt and leaves shopify adapt's usage in p
   const dir = tempDir(t);
   const out = join(dir, "plan");
   const cases: [string[], RegExp][] = [
-    [[], /--target must be nextjs or hydrogen/],
-    [["--target", "remix"], /--target must be nextjs or hydrogen/],
+    [[], /--target must be nextjs, hydrogen, or astro/],
+    [["--target", "remix"], /--target must be nextjs, hydrogen, or astro/],
     [["--target", "nextjs", "--api-base-url", "http://user:pw@127.0.0.1:4776"], /without credentials/],
     [["--target", "nextjs", "--api-base-url", "ftp://127.0.0.1"], /HTTP or HTTPS/],
     [["--target", "nextjs", "--org-id", "not-a-uuid"], /--org-id must be the Archway shop's UUID/],
@@ -251,7 +262,7 @@ test("validates options like shopify adapt and leaves shopify adapt's usage in p
 
   const help = spawnSync(process.execPath, [cli, "--help"], { encoding: "utf8" });
   assert.match(help.stdout, /archway shopify adapt \[app-dir\]/);
-  assert.match(help.stdout, /archway shopify migrate-theme \[theme-dir\] --target <nextjs\|hydrogen>/);
+  assert.match(help.stdout, /archway shopify migrate-theme \[theme-dir\] --target <nextjs\|hydrogen\|astro>/);
   const unknown = spawnSync(process.execPath, [cli, "shopify", "nope"], { encoding: "utf8" });
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /^archway shopify adapt: Usage: archway shopify adapt/);
@@ -616,5 +627,153 @@ test("schema citations take one pass, so thousands of settings stay fast and cor
   assert.equal(analysis.schema!.settings.length, 5_000);
   assert.equal(analysis.schema!.settings[0]!.line, 4);
   assert.equal(analysis.schema!.settings[4_999]!.line, 5_003);
+  assert.equal(analysis.schema!.blocks.length, 1);
   assert.deepEqual(analysis.schema!.blocks.map((b) => [b.type, b.line]), [["bA", 5_004]]);
+});
+
+test("analyzes the fixture theme into a deterministic Astro starter scaffold", (t) => {
+  const dir = tempDir(t);
+  const args = ["--target", "astro", "--api-base-url", `${engine}/`, "--org-id", orgId.toUpperCase()];
+  const result = migrate(fixture, ...args, "--out", join(dir, "plan"), "--scaffold", join(dir, "site"));
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Scaffold \(astro\):/);
+
+  // Idempotent second run writes zero files.
+  const again = migrate(fixture, ...args, "--out", join(dir, "plan"), "--scaffold", join(dir, "site"));
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /\(0 written, 2 unchanged\)/);
+
+  const plan = JSON.parse(readFileSync(join(dir, "plan", "theme-migration-plan.json"), "utf8")) as ThemePlan;
+  assert.equal(plan.format, PLAN_FORMAT);
+  assert.equal(plan.target, "astro");
+  assert.deepEqual(plan.routes.map((r) => [r.template, r.file, r.query]), [
+    ["cart", "src/pages/cart.astro", "CartPage"],
+    ["collection", "src/pages/collections/[handle].astro", "CollectionPage"],
+    ["index", "src/pages/index.astro", "IndexPage"],
+    ["product", "src/pages/products/[handle].astro", "ProductPage"],
+  ]);
+
+  const site = readTree(join(dir, "site"));
+  assert.deepEqual(Object.keys(site).sort(), [
+    ".env.example",
+    "THEME_MIGRATION.md",
+    "astro.config.mjs",
+    "package.json",
+    "src/components/sections/image-banner.astro",
+    "src/components/sections/main-product.astro",
+    "src/components/templates/cart.astro",
+    "src/components/templates/collection.astro",
+    "src/components/templates/index.astro",
+    "src/components/templates/product.astro",
+    "src/layouts/Layout.astro",
+    "src/lib/queries.ts",
+    "src/lib/storefront.ts",
+    "src/pages/cart.astro",
+    "src/pages/collections/[handle].astro",
+    "src/pages/index.astro",
+    "src/pages/products/[handle].astro",
+    "src/styles/tokens.css",
+    "theme-migration-plan.json",
+    "tsconfig.json",
+  ]);
+
+  const pkg = JSON.parse(site["package.json"]!) as { dependencies: Record<string, string>; scripts: Record<string, string> };
+  assert.ok(pkg.dependencies.astro);
+  assert.equal(pkg.scripts.build, "astro build");
+  const tsconfig = JSON.parse(site["tsconfig.json"]!) as { extends: string };
+  assert.equal(tsconfig.extends, "astro/tsconfigs/strict");
+
+  assert.match(site["astro.config.mjs"]!, /defineConfig/);
+  assert.match(site["astro.config.mjs"]!, /output:\s*"server"/);
+  assert.match(site["src/styles/tokens.css"]!, /^ {2}--color-scheme-1-button: #2f5d50;$/m);
+  assert.match(site["src/lib/storefront.ts"]!, /X-Shopify-Storefront-Access-Token/);
+  assert.doesNotMatch(site["src/lib/storefront.ts"]!, /127\.0\.0\.1|aaff0000/);
+  assert.match(site["src/layouts/Layout.astro"]!, /import "\.\.\/styles\/tokens\.css";/);
+  assert.match(site["src/pages/products/[handle].astro"]!, /storefrontQuery\(ProductPage, \{ "handle": Astro\.params\["handle"\] \?\? "" \}\)/);
+  assert.match(site["src/pages/index.astro"]!, /storefrontQuery\(IndexPage, \{\}\)/);
+  assert.match(site["src/pages/cart.astro"]!, /CartPage in src\/lib\/queries\.ts needs id from the visitor's session/);
+  assert.match(site["src/components/templates/product.astro"]!, /import SectionMainProduct from "\.\.\/sections\/main-product\.astro";/);
+  assert.doesNotMatch(site["src/components/templates/product.astro"]!, /shopify:\/\/apps/);
+  assert.match(site["src/components/sections/image-banner.astro"]!, /export const archwaySection: string \| null = "section_hero";/);
+
+  for (const [path, content] of Object.entries(site)) {
+    if (/\.(?:tsx?|mjs)$/.test(path)) parseTsx(path, content);
+    else if (path.endsWith(".astro")) parseTsx(path, splitAstro(path, content).frontmatter);
+  }
+
+  const guide = site["THEME_MIGRATION.md"]!;
+  assert.ok(guide.startsWith(`# Shopify theme migration plan (astro)\n\n${SECURITY_NOTE}\n`));
+  assert.match(guide, /`src\/styles\/tokens\.css`/);
+  assert.match(guide, /`src\/layouts\/Layout\.astro`/);
+  assert.match(guide, /`src\/pages\/products\/\[handle\]\.astro`/);
+});
+
+test("astro scaffold enforces XSS, frontmatter breakout, CSS, and path escaping invariants", (t) => {
+  assert.equal(astroLiteral("---\n</script>"), '"\\u002d--\\n\\u003c/script\\u003e"');
+  const dir = tempDir(t);
+  for (const unsafe of ["src/components/sections/Bad Name.astro", "src/components/templates/..astro"]) {
+    assert.throws(() => writeFiles(join(dir, "bad"), [{ path: unsafe, content: "---\n---\n" }]), /unsafe path|outside the output/, unsafe);
+  }
+
+  const payload = '---\n"; } </script><script>alert(1)</script> */ ${alert(2)} `alert(3)` \u2028 {alert(4)} ---';
+  const theme = join(dir, "theme");
+  writeTree(theme, minimalTheme({
+    "config/settings_schema.json": JSON.stringify([{ name: "Colors", settings: [
+      { type: "color", id: "colors_accent_1" }, { type: "range", id: "buttons_radius", unit: "px;}body{color:red" },
+    ] }]),
+    "config/settings_data.json": JSON.stringify({ current: {
+      colors_accent_1: "red;}</style><script>alert(1)</script>",
+      buttons_radius: "4;} body { background: url(javascript:alert(1))",
+      page_width: 1200,
+    } }),
+    "templates/index.json": JSON.stringify({
+      sections: {
+        [payload]: {
+          type: "hero",
+          settings: Object.assign(Object.create(null), { heading: payload, [payload]: payload, ["__proto__"]: { polluted: true } }),
+          blocks: { b1: { type: payload, settings: { [payload]: payload } } },
+          block_order: ["b1"],
+        },
+      },
+      order: [payload],
+    }),
+    "sections/hero.liquid": `<h1>{{ section.settings.heading }}</h1>\n{% schema %}${JSON.stringify({
+      name: payload,
+      settings: [{ type: "text", id: payload, label: payload }],
+      blocks: [{ type: payload, name: payload, settings: [{ type: "text", id: payload }] }],
+      presets: [{ name: payload }],
+    })}{% endschema %}\n`,
+    "templates/search.liquid": "<div>{{ search.terms }}</div>",
+    "templates/404.liquid": "<div>404</div>",
+  }));
+
+  const site = join(dir, "site");
+  const result = migrate(theme, "--target", "astro", "--out", join(dir, "plan"), "--scaffold", site);
+  assert.equal(result.status, 0, result.stderr);
+  const files = readTree(site);
+
+  const css = files["src/styles/tokens.css"]!;
+  assert.doesNotMatch(css, /script|javascript|<\/style|url\(|red|[{};]\s*body/i);
+  assert.match(css, /--space-page-width: 1200px;/);
+
+  for (const [path, content] of Object.entries(files)) {
+    if (/\.(?:tsx?|mjs)$/.test(path)) {
+      const names = codeNames(parseTsx(path, content).program);
+      assert.equal(names.has("alert"), false, `${path} turned theme text into code`);
+      assert.doesNotMatch(content, /<\/?script/i, path);
+    } else if (path.endsWith(".astro")) {
+      const { frontmatter, template } = splitAstro(path, content);
+      const names = codeNames(parseTsx(path, frontmatter).program);
+      assert.equal(names.has("alert"), false, `${path} frontmatter turned theme text into code`);
+      assert.doesNotMatch(content, /<\/?script|set:html/i, path);
+      assert.equal(content.includes("\u2028"), false, path);
+      assert.doesNotMatch(template, /alert\(/, `${path} template markup must never inline untrusted theme text`);
+    }
+  }
+
+  assert.match(files["src/components/templates/index.astro"]!, /\["__proto__"\]:\{"polluted":true\}/);
+  assert.doesNotMatch(files["src/components/templates/index.astro"]!, /"__proto__":/);
+  assert.match(files["src/pages/search.astro"]!, /search\.get\("q"\) \?\? ""/);
+  assert.match(files["src/pages/404.astro"]!, /Astro\.response\.status = 404;/);
+  assert.doesNotMatch(outsideCodeSpans(files["THEME_MIGRATION.md"]!), /<\/?script|alert/i);
 });

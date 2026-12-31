@@ -107,10 +107,15 @@ const server = createServer(async (req, res) => {
     return reply(res, 200, s);
   }
   if (route === "GET /v2/shipments") {
-    // EasyPost lists newest first and cannot filter by reference; `purchased` and `page_size` are its own parameters.
+    // EasyPost lists newest first and cannot filter by reference; `purchased`, `page_size` and `before_id` are its own parameters.
     const purchased = url.searchParams.get("purchased") === "true";
     const size = Number(url.searchParams.get("page_size") ?? 20);
-    const all = state.listBlind ? [] : [...state.shipments.values()].reverse().filter((x) => !purchased || x.postage_label);
+    const beforeId = url.searchParams.get("before_id");
+    let all = state.listBlind ? [] : [...state.shipments.values()].reverse().filter((x) => !purchased || x.postage_label);
+    if (beforeId) {
+      const idx = all.findIndex((x) => x.id === beforeId);
+      all = idx >= 0 ? all.slice(idx + 1) : [];
+    }
     return reply(res, 200, { shipments: all.slice(0, size), has_more: all.length > size });
   }
   if ((m = /^GET \/v2\/shipments\/([^/]+)$/.exec(route))) {
@@ -378,6 +383,50 @@ describe("the EasyPost wire", () => {
     const { port } = fresh();
     assert.equal((await port.purchaseLabel(labelRequest({ service: SERVICE }, "evil-js"))).labelUrl, null);
     assert.equal((await port.purchaseLabel(labelRequest({ service: SERVICE }, "evil-http"))).labelUrl, null);
+  });
+
+  test("retry dedup paginates via before_id across pages and stops at 5 pages", async () => {
+    const { port, state } = fresh();
+    const original = await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-page-2"));
+    assert.equal(state.purchases, 1);
+
+    // Seed 105 newer purchased shipments so original sits on page 2 (past the first 100).
+    for (let i = 0; i < 105; i++) {
+      const id = `shp_fill_${++state.seq}`;
+      state.shipments.set(id, {
+        id, object: "Shipment", mode: "test", reference: `other-${i}`, is_return: false,
+        status: "pre_transit", tracking_code: `940000000000000000${i}`, refund_status: null,
+        selected_rate: { id: `rate_fill_${i}`, carrier: "USPS", service: "Priority", rate: "7.58", currency: "USD" },
+        postage_label: { id: `pl_fill_${i}`, label_url: `${baseUrl}/files/${id}.png`, label_pdf_url: `${baseUrl}/files/${id}.pdf` },
+        tracker: { id: `trk_fill_${i}`, public_url: `https://track.easypost.com/${id}` },
+      });
+    }
+
+    const beforeReqs = state.requests.length;
+    const retried = await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-page-2"));
+    assert.equal(retried.labelId, original.labelId);
+    assert.equal(state.purchases, 1, "must deduplicate from page 2 without purchasing a second label");
+    const listPaths = state.requests.slice(beforeReqs).filter((r) => r.method === "GET" && r.path.startsWith("/v2/shipments?")).map((r) => r.path);
+    assert.equal(listPaths.length, 2);
+    assert.equal(listPaths[0], "/v2/shipments?purchased=true&page_size=100");
+    assert.match(listPaths[1], /^\/v2\/shipments\?purchased=true&page_size=100&before_id=shp_fill_/);
+
+    // Seed 450 more shipments (>500 total) and confirm lookup caps at MAX_DEDUP_PAGES = 5 pages.
+    for (let i = 0; i < 450; i++) {
+      const id = `shp_deep_${++state.seq}`;
+      state.shipments.set(id, {
+        id, object: "Shipment", mode: "test", reference: `deep-${i}`, is_return: false,
+        status: "pre_transit", tracking_code: `940000000000009999${i}`, refund_status: null,
+        selected_rate: { id: `rate_deep_${i}`, carrier: "USPS", service: "Priority", rate: "7.58", currency: "USD" },
+        postage_label: { id: `pl_deep_${i}`, label_url: `${baseUrl}/files/${id}.png`, label_pdf_url: `${baseUrl}/files/${id}.pdf` },
+        tracker: { id: `trk_deep_${i}`, public_url: `https://track.easypost.com/${id}` },
+      });
+    }
+    const beforeCapReqs = state.requests.length;
+    await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-brand-new"));
+    const capListPaths = state.requests.slice(beforeCapReqs).filter((r) => r.method === "GET" && r.path.startsWith("/v2/shipments?")).map((r) => r.path);
+    assert.equal(capListPaths.length, 5);
+    assert.equal(state.purchases, 2);
   });
 
   test("a voided label reads as voided, and a shipment that was never bought is no label", async () => {

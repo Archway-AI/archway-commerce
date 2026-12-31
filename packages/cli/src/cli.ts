@@ -11,7 +11,7 @@ import { commitWriteFiles, planFiles, preflightWriteFiles, scaffoldFiles } from 
 import { scanTheme } from "./theme/scanner.ts";
 
 const usage = "Usage: archway shopify adapt [app-dir] --api-base-url <url> --org-id <uuid> [--output <path>] [--schema <path>]";
-const themeUsage = "Usage: archway shopify migrate-theme [theme-dir] --target <nextjs|hydrogen> [--out <plan-dir>] [--scaffold <scaffold-dir>] [--api-base-url <url>] [--org-id <uuid>]";
+const themeUsage = "Usage: archway shopify migrate-theme [theme-dir] --target <nextjs|hydrogen|astro> [--out <plan-dir>] [--scaffold <scaffold-dir>] [--api-base-url <url>] [--org-id <uuid>]";
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 function apiBase(value: string | undefined): string {
@@ -62,7 +62,7 @@ function migrateTheme(argv: string[]) {
     return;
   }
   if (positionals.length > 1) throw new Error(themeUsage);
-  if (!TARGETS.includes(values.target as Target)) throw new Error("--target must be nextjs or hydrogen");
+  if (!TARGETS.includes(values.target as Target)) throw new Error("--target must be nextjs, hydrogen, or astro");
   const apiBaseUrl = values["api-base-url"] === undefined ? null : apiBase(values["api-base-url"]);
   const orgId = values["org-id"] === undefined ? null : orgIdOf(values["org-id"]);
   const dir = resolve(positionals[0] ?? ".");

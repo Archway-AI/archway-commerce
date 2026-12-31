@@ -94,10 +94,16 @@ describe("admin list reads", () => {
 
     test("one product by id carries its variants; another shop's product is a 404 under this shop's path", async () => {
       const [first] = (await get(A(), "/products?first=1")).json.products as Json[];
+      assert.ok((first.variants as Json[]).length > 0);
+      for (const v of first.variants as Json[]) assert.match(String(v.legacyId), /^[1-9]\d*$/);
       const detail = await get(A(), `/products/${first.id}`);
       assert.equal(detail.status, 200);
       assert.equal(detail.json.id, first.id);
       assert.ok(Array.isArray(detail.json.variants));
+      assert.deepEqual(
+        (detail.json.variants as Json[]).map((v) => v.legacyId),
+        (first.variants as Json[]).map((v) => v.legacyId),
+      );
       assert.equal((await get(B(), `/products/${first.id}`)).status, 404);
       assert.equal((await get(A(), `/products/${randomUUIDv7()}`)).status, 404);
       assert.equal((await get(A(), "/products/not-a-uuid")).status, 400);

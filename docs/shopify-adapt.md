@@ -4,7 +4,7 @@ Run the adapter from the Commerce checkout with Node 26 and the frozen dependenc
 
 ```sh
 pnpm archway shopify adapt /path/to/shopify-app \
-  --api-base-url http://127.0.0.1:4776 \
+  --api-base-url http://127.0.0.1:4318 \
   --org-id aaff0000-1111-2222-3333-444444444444
 ```
 

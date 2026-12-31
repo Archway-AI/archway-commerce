@@ -5,14 +5,15 @@ import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { Card } from "../../../components/ui.tsx";
 import { Button } from "../../../components/ui/button.tsx";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
+import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
-import type { SellingPlanGroupView } from "../../../lib/engine-types.ts";
+import type { ProductSummary, SellingPlanGroupView } from "../../../lib/engine-types.ts";
 import { formatDateShort } from "../../../lib/format.ts";
 import {
   CATEGORY_LABEL,
   MAX_AFTER_DAYS,
   PLAN_CATEGORIES,
+  attachmentSummary,
   blankGroup,
   blankPlan,
   createBody,
@@ -25,6 +26,7 @@ import {
   type PlanCategory,
   type PlanForm,
 } from "../../../lib/selling-plan-form.ts";
+import { SellingPlanResourcePicker } from "./resource-picker.tsx";
 
 export function SubscriptionContractActions({
   contractId,
@@ -136,7 +138,17 @@ export type SellingPlanGroupEdit = { id: string; version: number; planId: string
  * One form for every selling plan category. A subscription asks for an interval, a discount and a trial; a pre-order or try-before-you-buy plan asks
  * for the deposit taken at checkout, when the rest is charged and when the order ships. lib/selling-plan-form.ts turns what is typed into the body.
  */
-export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: string; edit?: SellingPlanGroupEdit; onSaved?: () => void }) {
+export function SellingPlanGroupForm({
+  currency,
+  products = [],
+  edit,
+  onSaved,
+}: {
+  currency: string;
+  products?: readonly ProductSummary[];
+  edit?: SellingPlanGroupEdit;
+  onSaved?: () => void;
+}) {
   const router = useRouter();
   const [form, setForm] = useState<GroupForm>(() => edit?.initial ?? blankGroup());
   const [busy, setBusy] = useState(false);
@@ -417,6 +429,16 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
           </>
         )}
       </div>
+      <SellingPlanResourcePicker
+        idPrefix={`spg-res-${edit?.id ?? "new"}`}
+        currency={currency}
+        initialProducts={products}
+        productIds={form.productIds ?? []}
+        variantIds={form.variantIds ?? []}
+        disabled={busy}
+        onChangeProducts={(productIds) => setForm((f) => ({ ...f, productIds }))}
+        onChangeVariants={(variantIds) => setForm((f) => ({ ...f, variantIds }))}
+      />
       <div className="flex items-center gap-2">
         <button
           type="submit"
@@ -441,29 +463,98 @@ export function SellingPlanGroupForm({ currency, edit, onSaved }: { currency: st
   );
 }
 
-/** A group in the plans tab: what its plans say, and the form that edits it. */
-export function SellingPlanGroupCard({ group, currency, timeZone }: { group: SellingPlanGroupView; currency: string; timeZone: string }) {
+export function SellingPlanGroupCard({
+  group,
+  currency,
+  timeZone,
+  products = [],
+}: {
+  group: SellingPlanGroupView;
+  currency: string;
+  timeZone: string;
+  products?: readonly ProductSummary[];
+}) {
+  const router = useRouter();
   const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const plan = editablePlan(group);
   const day = (iso: string) => formatDateShort(iso, timeZone);
+
+  async function handleDelete() {
+    setFeedback(null);
+    setDeleting(true);
+    try {
+      const res = await callAdminApi(
+        `/selling-plan-groups/${group.id}?expectedVersion=${encodeURIComponent(String(group.version))}`,
+        {
+          method: "DELETE",
+          idempotencyKey: `ui-spg-delete-${group.id}-${group.version}`,
+        },
+      );
+      setConfirmDelete(false);
+      if (res.pending) {
+        setFeedback({ kind: "pending", ...res.pending });
+      } else if (!res.ok) {
+        if (res.status === 409 && res.error?.toLowerCase().includes("version")) {
+          setFeedback({ kind: "stale", message: res.error });
+        } else {
+          setFeedback({ kind: "error", message: res.error ?? "Failed to delete selling plan group." });
+        }
+      } else {
+        router.refresh();
+      }
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return (
     <Card
       title={group.name}
-      description={`${group.appName ? `${group.appName} · ` : ""}v${group.version}`}
+      description={`${group.appName ? `${group.appName} · ` : ""}v${group.version} · ${attachmentSummary(group)}`}
       actions={
-        plan ? (
+        <div className="flex items-center gap-1.5">
+          {plan ? (
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => setEditing((on) => !on)}
+              aria-expanded={editing}
+              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
+            >
+              {editing ? "Close" : "Edit"}
+            </button>
+          ) : null}
           <button
             type="button"
-            onClick={() => setEditing((on) => !on)}
-            aria-expanded={editing}
-            className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
+            data-archway-action="cm.selling_plan_group.delete"
+            disabled={deleting}
+            aria-haspopup="dialog"
+            onClick={() => setConfirmDelete(true)}
+            className="rounded-[var(--radius-sm)] border border-danger/40 bg-surface px-3 min-h-8 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
           >
-            {editing ? "Close" : "Edit"}
+            {deleting ? "Deleting…" : "Delete"}
           </button>
-        ) : undefined
+        </div>
       }
     >
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title={`Delete "${group.name}"?`}
+        description="Products will no longer offer these purchase options at checkout. Existing customer subscription contracts are not cancelled."
+        confirmLabel="Delete group"
+        danger
+        busy={deleting}
+        onConfirm={() => void handleDelete()}
+      />
+      {feedback && (
+        <div className="mb-3">
+          <GovernedFeedback feedback={feedback} />
+        </div>
+      )}
       <ul className="space-y-1 text-xs text-muted">
         {group.plans.map((p) => (
           <li key={p.id}>
@@ -478,6 +569,7 @@ export function SellingPlanGroupCard({ group, currency, timeZone }: { group: Sel
         <div className="mt-3 border-t border-line pt-3">
           <SellingPlanGroupForm
             currency={currency}
+            products={products}
             edit={{ id: group.id, version: group.version, planId: plan.id, initial: groupFormFrom(group, plan, currency) }}
             onSaved={() => setEditing(false)}
           />

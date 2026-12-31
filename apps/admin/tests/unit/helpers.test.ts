@@ -104,7 +104,7 @@ describe("role-filtered shell nav, commands, and breadcrumbs", () => {
     const main = navForRole("owner")[0]!;
     const kids = (label: string) => main.items.find((i) => i.label === label)?.children?.map((c) => c.label);
     expect(kids("Orders")).toEqual(["Drafts", "Abandoned checkouts", "Returns", "Payments check"]);
-    expect(kids("Products")).toEqual(["Collections", "Inventory", "Gift cards", "Subscriptions"]);
+    expect(kids("Products")).toEqual(["Collections", "Inventory", "Gift cards", "Subscriptions", "Bundles"]);
     expect(kids("Customers")).toEqual(["Segments"]);
     expect(kids("Content")).toEqual(["Pages", "Blog posts", "Landing pages", "Menus", "Metaobjects", "Files", "URL redirects"]);
     expect(kids("Analytics")).toEqual(["Reports"]);

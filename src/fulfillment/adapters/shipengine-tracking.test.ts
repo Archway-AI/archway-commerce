@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { test } from "node:test";
 import { settingsFromEnv } from "../../shop/settings.ts";
 import { CARRIERS } from "../carriers.ts";
@@ -27,6 +27,97 @@ test("ShipEngine rejects HMACs in provider headers", () => {
   for (const name of ["x-shipengine-signature", "x-shipengine-rsa-sha256-signature"]) {
     assert.equal(verifyShipEngineWebhook("{}", new Headers({ [name]: signature }), "fixture"), false);
   }
+});
+
+test("ShipEngine native RSA-SHA256 verification checks signature, timestamp replay window, key match, and refuses HMAC confusion", () => {
+  const primary = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const other = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const now = Date.UTC(2026, 11, 31, 16, 45, 0);
+  const body = '{"resource_type":"API_TRACK","data":{"tracking_number":"1Z999","msg":"café"}}';
+  const isoTs = new Date(now - 60_000).toISOString();
+  const epochTs = String(Math.floor((now - 60_000) / 1000));
+  const rsaSign = (payload: string | Uint8Array, privKey = primary.privateKey) =>
+    sign("RSA-SHA256", Buffer.from(payload), privKey).toString("base64");
+
+  // Valid signature with x-shipengine-signature and ISO timestamp.
+  const isoSig = rsaSign(`${isoTs}.${body}`);
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": isoSig, "x-shipengine-timestamp": isoTs }), primary.publicKey, now),
+    true,
+  );
+  // Valid signature with x-shipengine-rsa-sha256-signature, Unix epoch timestamp, and Uint8Array body.
+  const epochSig = rsaSign(`${epochTs}.${body}`);
+  assert.equal(
+    verifyShipEngineWebhook(Buffer.from(body, "utf8"), new Headers({ "x-shipengine-rsa-sha256-signature": epochSig, "x-shipengine-timestamp": epochTs }), primary.publicKey, now),
+    true,
+  );
+  // Valid signature without timestamp header (signed over raw body).
+  const rawSig = rsaSign(body);
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": rawSig }), primary.publicKey, now),
+    true,
+  );
+  // Stripping timestamp from a timestamped signature must fail.
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": isoSig }), primary.publicKey, now),
+    false,
+  );
+  // Tampered payload fails.
+  assert.equal(
+    verifyShipEngineWebhook(body + " ", new Headers({ "x-shipengine-signature": isoSig, "x-shipengine-timestamp": isoTs }), primary.publicKey, now),
+    false,
+  );
+  // Expired timestamp (> 5 minutes old) fails even with a valid RSA signature.
+  const expiredTs = new Date(now - 5 * 60_000 - 1_000).toISOString();
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": rsaSign(`${expiredTs}.${body}`), "x-shipengine-timestamp": expiredTs }), primary.publicKey, now),
+    false,
+  );
+  // Far-future timestamp (> 5 minutes ahead) fails.
+  const futureTs = new Date(now + 5 * 60_000 + 1_000).toISOString();
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": rsaSign(`${futureTs}.${body}`), "x-shipengine-timestamp": futureTs }), primary.publicKey, now),
+    false,
+  );
+  // Malformed or empty timestamp fails.
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": isoSig, "x-shipengine-timestamp": "not-a-date" }), primary.publicKey, now),
+    false,
+  );
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": rawSig, "x-shipengine-timestamp": "" }), primary.publicKey, now),
+    false,
+  );
+  // Wrong RSA key fails.
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": isoSig, "x-shipengine-timestamp": isoTs }), other.publicKey, now),
+    false,
+  );
+  // Malformed PEM fails cleanly without throwing.
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-shipengine-signature": isoSig, "x-shipengine-timestamp": isoTs }), "-----BEGIN PUBLIC KEY-----\nnot-valid\n-----END PUBLIC KEY-----", now),
+    false,
+  );
+  // Algorithm-confusion guard: HMAC signed with the public PEM in x-archway-shipping-signature must be rejected.
+  const confusedHmac = "sha256=" + createHmac("sha256", primary.publicKey).update(body).digest("hex");
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-archway-shipping-signature": confusedHmac }), primary.publicKey, now),
+    false,
+  );
+  // Legacy HMAC relay still succeeds with a shared secret.
+  const relaySig = "sha256=" + createHmac("sha256", "relay-secret").update(body).digest("hex");
+  assert.equal(
+    verifyShipEngineWebhook(body, new Headers({ "x-archway-shipping-signature": relaySig }), "relay-secret", now),
+    true,
+  );
 });
 
 for (const description of ["Delivered – delayed by weather", "Picked up at Post Office"]) {

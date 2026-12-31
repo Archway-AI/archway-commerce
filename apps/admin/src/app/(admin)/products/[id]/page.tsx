@@ -1,15 +1,17 @@
 import type { Metadata } from "next";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { ProductDetail } from "../../../../lib/engine-types.ts";
+import type { ProductDetail, SellingPlanGroupView } from "../../../../lib/engine-types.ts";
 import type { ProductView } from "../../../../lib/inv/catalog.ts";
 import { neighbours } from "../../../../lib/format.ts";
 import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { loadProducts } from "../../../../lib/reads.ts";
+import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
 import type { ProductChannelsResponse } from "../../../../lib/channels.ts";
 import { ProductInvCards } from "./product-inv-cards.tsx";
 import { PublishingCard } from "./publishing-card.tsx";
+import { PurchaseOptionsCard } from "./purchase-options-card.tsx";
 import { ProductEditor, type CollectionChoice, type InitialProductValues, type LocationChoice, type TaxonomyCategory } from "../product-editor.tsx";
 
 export const metadata: Metadata = { title: "Product" };
@@ -24,14 +26,17 @@ export default async function EditProductPage({ params, searchParams }: { params
   const session = await requireServerSession();
   const { id } = await params;
   const sp = await searchParams;
-  const [taxRes, detailRes, list, colRes, locRes, channelsRes] = await Promise.all([
+  const [taxRes, detailRes, list, colRes, locRes, channelsRes, planGroupsRes, timeZone] = await Promise.all([
     engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50&includePath=true"),
     engineOrgFetch<ProductDetail>(session, `/products/${encodeURIComponent(id)}`),
     loadProducts(session, {}),
     engineOrgFetch<{ collections: CollectionChoice[] }>(session, "/collections?first=100"),
     engineOrgFetch<{ locations: (LocationChoice & { active?: boolean; isDefault?: boolean })[] }>(session, "/locations"),
     engineOrgFetch<ProductChannelsResponse>(session, `/products/${encodeURIComponent(id)}/channels`),
+    engineOrgFetch<{ groups: SellingPlanGroupView[] }>(session, "/selling-plan-groups"),
+    getShopTimezone(session),
   ]);
+  const sellingPlanGroups = planGroupsRes.ok ? planGroupsRes.data.groups : [];
   const locations = (locRes.ok ? locRes.data.locations : [])
     .filter((l) => l.active !== false)
     .sort((a, b) => Number(b.isDefault ?? false) - Number(a.isDefault ?? false))
@@ -97,6 +102,13 @@ export default async function EditProductPage({ params, searchParams }: { params
         {channelsRes.ok && detail ? (
           <PublishingCard productId={id} channels={channelsRes.data.channels} canEdit={session.principal.role === "owner" || session.principal.role === "staff"} />
         ) : null}
+        <PurchaseOptionsCard
+          productId={id}
+          variantIds={(detail?.variants ?? []).map((v) => v.id)}
+          groups={sellingPlanGroups}
+          currency={session.principal.currency}
+          timeZone={timeZone}
+        />
         <ProductInvCards productId={id} initialProduct={detail as unknown as ProductView | null} />
       </div>
     </RecordVersionProvider>

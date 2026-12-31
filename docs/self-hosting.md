@@ -85,7 +85,7 @@ PostgreSQL is reachable only on the Compose network. The engine and admin app li
 
 - Set `ARCHWAY_ENV=production` and `NODE_ENV=production` on production deployments.
 - Set `ADMIN_COOKIE_INSECURE=0` in `.env` when the proxy serves the admin app over HTTPS, so that its cookies are sent only over HTTPS.
-- Set `TRUST_PROXY=true` (or `TRUST_PROXY=1`) when running behind a trusted reverse proxy, and configure your proxy to overwrite `X-Real-IP` with the client IP (`proxy_set_header X-Real-IP $remote_addr;`) so public rate limits and audit checks count the real client rather than the proxy socket. Never trust client-supplied `X-Real-IP` without your proxy stripping/overwriting it.
+- Set `TRUST_PROXY=true` (or `TRUST_PROXY=1`) when running behind a trusted reverse proxy, and configure your proxy to overwrite `X-Real-IP` with the client IP (`proxy_set_header X-Real-IP $remote_addr;`) so public rate limits and audit checks count the real client rather than the proxy socket. Never trust client-supplied `X-Real-IP` without your proxy stripping or overwriting it. If requests pass through multiple trusted reverse proxies that append to `X-Forwarded-For` (such as a CDN in front of Nginx or Caddy) instead of setting `X-Real-IP`, set `TRUST_PROXY_HOPS` to the exact number of trusted proxy hops (`1` to `16`, default `1`) so the engine selects the client IP from the right of `X-Forwarded-For` and ignores client-supplied entries on the left.
 - Pass the original `Host` header to the admin app and set `X-Forwarded-Proto`, which its same-origin checks read.
 - Configure durable object storage (`ARCHWAY_MEDIA_STORAGE=s3`, `cloudinary`, or `vercel_blob`, or a shop's own `media.storage` setting; see [media storage](media.md)). When `NODE_ENV=production` or `ARCHWAY_ENV=production` (or any non-workstation deployment), `checkMediaStorage` (`src/ops/deployment.ts`) refuses local disk uploads with HTTP `503`. The `media-data:/app/.data` volume in `docker-compose.yml` is for local and demo quickstarts only (`ARCHWAY_ENV=local`).
 
@@ -97,7 +97,8 @@ Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass d
 | --- | --- |
 | `ARCHWAY_ENV` | Deployment name, such as `local`, `preview`, or `production`. The engine uses it to choose deployment behavior and tag Stripe objects. Set `ARCHWAY_ENV=production` in production; a local Compose run defaults to `local`. |
 | `NODE_ENV` | Set `NODE_ENV=production` in production deployments alongside `ARCHWAY_ENV=production`. |
-| `TRUST_PROXY` | Set `TRUST_PROXY=true` (or `1`) only when the engine sits behind a trusted reverse proxy that overwrites `X-Real-IP` with the client IP. |
+| `TRUST_PROXY` | Set `TRUST_PROXY=true` (or `1`) only when the engine sits behind a trusted reverse proxy that overwrites `X-Real-IP` or appends to `X-Forwarded-For`. |
+| `TRUST_PROXY_HOPS` | Number of trusted proxy hops (`1` to `16`, default `1`) used with `TRUST_PROXY=true` when resolving the client IP from the right of `X-Forwarded-For`. |
 | `ARCHWAY_SECRETS_KEY` | Deployment key for encrypting per-shop secrets. Use a base64-encoded 32-byte key or a keyring for rotation. Share it across engine instances and jobs. |
 | `ARCHWAY_WEBHOOK_KEY` | 32-byte hex key used to encrypt outbound app webhook secrets and enable OAuth/GitHub apps. |
 | `ARCHWAY_CUSTOMER_SECRET` | 32-byte hex secret signing Customer Account tokens, order status links, and digital download links. |

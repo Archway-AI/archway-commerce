@@ -13,6 +13,11 @@
 //
 // The creator's snapshot is a ceiling, never a grant: the worker runs with the snapshot cut to what the creator holds now (an app's live grant and,
 // for an online token, its person's role; an agent key's live scopes), so a scope narrowed or a key revoked after submission reaches the run.
+import { createWriteStream, mkdtempSync } from "node:fs";
+import type { WriteStream } from "node:fs";
+import { readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { execute, validate } from "graphql";
 import type { DocumentNode, ExecutionResult, GraphQLSchema } from "graphql";
 import type { Context as HonoContext } from "hono";
@@ -107,43 +112,133 @@ async function claim(db: Db, orgId: string | undefined): Promise<BulkOperationRo
 /** Runs a claimed operation to its end; null when the claim was lost on the way (the new holder ends it). */
 async function runOne(db: Db, deps: BulkWorkerDeps, op: BulkOperationRow): Promise<Ending["status"] | null> {
   const out = new Output();
-  let ending: Ending;
   try {
-    if (op.status === "canceling") throw new Stopped({ status: "canceled" });
-    const credential = await credentialOf(db, op);
-    if (!credential) throw new Stopped({ status: "failed", errorCode: "ACCESS_DENIED" });
-    const actor = credential.actor;
-    const schema = await adminGraphqlSchema();
-    const exec = (document: DocumentNode, variables: Json = {}, idempotencyKey?: string) => {
-      const ctx = createAdminGraphqlCtx(db, op.orgId, credential, deps.runtime, bulkHono(credential, idempotencyKey));
-      ctx.canReadPii = op.canReadPii && readsPersonalData(actor, credential.scopes);
-      return Promise.resolve(execute({ schema, document, variableValues: variables, contextValue: ctx, fieldResolver: adminFieldResolver })) as Promise<ExecutionResult>;
-    };
-    const checkpoint = () => heartbeat(db, op, out);
-    if (op.type === "query") await runQuery(schema, op, deps.pageSize ?? DEFAULT_PAGE_SIZE, exec, out, checkpoint);
-    else await runMutation(db, deps.storage, schema, op, exec, out, checkpoint);
-    ending = { status: "completed" };
-  } catch (error) {
-    if (error instanceof LeaseLost) return null;
-    if (error instanceof Stopped) ending = error.ending;
-    else {
-      logger.error("bulk_operation.failed", error, { orgId: op.orgId, id: op.id });
-      ending = { status: "failed", errorCode: "INTERNAL_SERVER_ERROR" };
+    let ending: Ending;
+    try {
+      if (op.status === "canceling") throw new Stopped({ status: "canceled" });
+      const credential = await credentialOf(db, op);
+      if (!credential) throw new Stopped({ status: "failed", errorCode: "ACCESS_DENIED" });
+      const actor = credential.actor;
+      const schema = await adminGraphqlSchema();
+      const exec = (document: DocumentNode, variables: Json = {}, idempotencyKey?: string) => {
+        const ctx = createAdminGraphqlCtx(db, op.orgId, credential, deps.runtime, bulkHono(credential, idempotencyKey));
+        ctx.canReadPii = op.canReadPii && readsPersonalData(actor, credential.scopes);
+        return Promise.resolve(execute({ schema, document, variableValues: variables, contextValue: ctx, fieldResolver: adminFieldResolver })) as Promise<ExecutionResult>;
+      };
+      const checkpoint = () => heartbeat(db, op, out);
+      if (op.type === "query") await runQuery(schema, op, deps.pageSize ?? DEFAULT_PAGE_SIZE, exec, out, checkpoint);
+      else await runMutation(db, deps.storage, schema, op, exec, out, checkpoint);
+      ending = { status: "completed" };
+    } catch (error) {
+      if (error instanceof LeaseLost) return null;
+      if (error instanceof Stopped) ending = error.ending;
+      else {
+        logger.error("bulk_operation.failed", error, { orgId: op.orgId, id: op.id });
+        ending = { status: "failed", errorCode: "INTERNAL_SERVER_ERROR" };
+      }
     }
+    return await finish(db, deps.storage, op, out, ending);
+  } finally {
+    await out.cleanup();
   }
-  return finish(db, deps.storage, op, out, ending);
 }
 
-/** The lines written so far. */
 class Output {
-  lines: string[] = [];
+  count = 0;
   bytes = 0;
   roots = 0;
-  push(value: unknown, root: boolean) {
+  #dir: string | null = null;
+  #filePath: string | null = null;
+  #stream: WriteStream | null = null;
+  #streamError: Error | null = null;
+  #closed = false;
+
+  #ensureStream(): WriteStream {
+    if (this.#stream) return this.#stream;
+    this.#dir = mkdtempSync(join(tmpdir(), "archway-bulk-"));
+    this.#filePath = join(this.#dir, "result.jsonl");
+    const stream = createWriteStream(this.#filePath, { encoding: "utf8", mode: 0o600 });
+    stream.on("error", (err) => {
+      this.#streamError ??= err;
+    });
+    this.#stream = stream;
+    return stream;
+  }
+
+  async push(value: unknown, root: boolean): Promise<void> {
     const line = `${JSON.stringify(value)}\n`;
-    this.lines.push(line);
-    this.bytes += Buffer.byteLength(line);
+    const stream = this.#ensureStream();
+    if (this.#streamError) throw this.#streamError;
+    const ok = stream.write(line);
+    this.count++;
+    this.bytes += Buffer.byteLength(line, "utf8");
     if (root) this.roots++;
+    if (!ok) {
+      await new Promise<void>((resolve, reject) => {
+        const onDrain = () => { cleanup(); resolve(); };
+        const onError = (err: Error) => { cleanup(); reject(err); };
+        const onClose = () => { cleanup(); reject(this.#streamError ?? new Error("Bulk output stream closed unexpectedly")); };
+        const cleanup = () => {
+          stream.off("drain", onDrain);
+          stream.off("error", onError);
+          stream.off("close", onClose);
+        };
+        stream.once("drain", onDrain);
+        stream.once("error", onError);
+        stream.once("close", onClose);
+      });
+    }
+  }
+
+  async close(): Promise<void> {
+    const stream = this.#stream;
+    if (!stream || this.#closed) return;
+    this.#closed = true;
+    if (this.#streamError) {
+      if (!stream.destroyed) stream.destroy();
+      throw this.#streamError;
+    }
+    if (stream.closed) return;
+    await new Promise<void>((resolve, reject) => {
+      const onClose = () => { cleanup(); if (this.#streamError) reject(this.#streamError); else resolve(); };
+      const onError = (err: Error) => { cleanup(); reject(err); };
+      const cleanup = () => {
+        stream.off("close", onClose);
+        stream.off("error", onError);
+      };
+      stream.once("close", onClose);
+      stream.once("error", onError);
+      stream.end();
+    });
+  }
+
+  async readBytes(): Promise<Buffer> {
+    await this.close();
+    if (!this.#filePath) return Buffer.alloc(0);
+    return readFile(this.#filePath);
+  }
+
+  async readText(): Promise<string> {
+    await this.close();
+    if (!this.#filePath) return "";
+    return readFile(this.#filePath, "utf8");
+  }
+
+  async cleanup(): Promise<void> {
+    const stream = this.#stream;
+    if (stream && !stream.closed) {
+      await new Promise<void>((resolve) => {
+        stream.once("close", () => resolve());
+        stream.destroy();
+      });
+    }
+    this.#closed = true;
+    if (this.#dir) {
+      const dir = this.#dir;
+      this.#dir = null;
+      this.#filePath = null;
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -155,7 +250,7 @@ const held = (op: BulkOperationRow) => and(
 /** Records the count, renews the lease and reads the status: a cancel asked for stops the run here, and a claim another worker took ends it silently. */
 async function heartbeat(db: Db, op: BulkOperationRow, out: Output): Promise<void> {
   const [row] = await db.update(bulkOperations)
-    .set({ objectCount: out.lines.length, rootObjectCount: out.roots, leaseUntil: sql`now() + ${`${LEASE_MS} milliseconds`}::interval` })
+    .set({ objectCount: out.count, rootObjectCount: out.roots, leaseUntil: sql`now() + ${`${LEASE_MS} milliseconds`}::interval` })
     .where(held(op)).returning({ status: bulkOperations.status });
   if (!row) throw new LeaseLost();
   if (row.status === "canceling") throw new Stopped({ status: "canceled" });
@@ -187,11 +282,11 @@ async function runQuery(schema: GraphQLSchema, op: BulkOperationRow, size: numbe
       const line: Json = { ...node };
       delete line[PARENT_ID];
       for (const child of plan.children) delete line[child.key];
-      out.push(line, true);
+      await out.push(line, true);
       for (const child of plan.children) {
         let conn = node[child.key] as Page;
         for (;;) {
-          for (const edge of conn.edges) out.push({ ...edge.node, __parentId: parentId }, false);
+          for (const edge of conn.edges) await out.push({ ...edge.node, __parentId: parentId }, false);
           if (!conn.pageInfo.hasNextPage || !conn.pageInfo.endCursor) break;
           await checkpoint();
           const next = pageData(await exec(childPage(plan, child, parentId, size, conn.pageInfo.endCursor))).node as Json | null;
@@ -223,10 +318,10 @@ async function runMutation(db: Db, storage: MediaStoragePort, schema: GraphQLSch
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) variables = parsed as Json;
     } catch { /* answered below */ }
-    if (!variables) out.push({ data: null, errors: [{ message: "The line is not a JSON object of variables." }], __lineNumber: n }, true);
+    if (!variables) await out.push({ data: null, errors: [{ message: "The line is not a JSON object of variables." }], __lineNumber: n }, true);
     else {
       const result = await exec(checked.value, variables, `bulk:${op.id}:${n}`);
-      out.push({ data: result.data ?? null, ...(result.errors?.length ? { errors: result.errors.map((e) => ({ message: e.message, ...(e.path ? { path: e.path } : {}) })) } : {}), __lineNumber: n }, true);
+      await out.push({ data: result.data ?? null, ...(result.errors?.length ? { errors: result.errors.map((e) => ({ message: e.message, ...(e.path ? { path: e.path } : {}) })) } : {}), __lineNumber: n }, true);
     }
     await checkpoint();
   }
@@ -276,14 +371,13 @@ function bulkHono(credential: Credential, idempotencyKey?: string): HonoContext 
 
 /** Stores what the run wrote (the result, or partial data for a canceled or failed run) and ends the operation with its finish webhook. */
 async function finish(db: Db, storage: MediaStoragePort, op: BulkOperationRow, out: Output, ending: Ending): Promise<Ending["status"] | null> {
-  const keep = ending.errorCode !== "ACCESS_DENIED" && (ending.status === "completed" || out.lines.length > 0);
+  const keep = ending.errorCode !== "ACCESS_DENIED" && (ending.status === "completed" || out.count > 0);
   let stored: { key: string | null; fallback: string | null } = { key: null, fallback: null };
   if (keep) {
-    const text = out.lines.join("");
     try {
       stored = storage.putPrivate
-        ? { key: (await storage.putPrivate({ orgId: op.orgId, bytes: Buffer.from(text), contentType: "application/jsonl", namespace: "bulk" })).key, fallback: null }
-        : out.bytes <= MAX_FALLBACK_BYTES ? { key: null, fallback: text } : stored;
+        ? { key: (await storage.putPrivate({ orgId: op.orgId, bytes: await out.readBytes(), contentType: "application/jsonl", namespace: "bulk" })).key, fallback: null }
+        : out.bytes <= MAX_FALLBACK_BYTES ? { key: null, fallback: await out.readText() } : stored;
     } catch (error) {
       logger.error("bulk_operation.storage_failed", error, { storage: storage.kind });
     }
@@ -297,7 +391,7 @@ async function finish(db: Db, storage: MediaStoragePort, op: BulkOperationRow, o
     if (now.status === "canceling" && ending.status === "completed") ending = { status: "canceled" };
     const partial = ending.status !== "completed";
     const [row] = await tx.update(bulkOperations).set({
-      status: ending.status, errorCode: ending.errorCode ?? null, objectCount: out.lines.length, rootObjectCount: out.roots,
+      status: ending.status, errorCode: ending.errorCode ?? null, objectCount: out.count, rootObjectCount: out.roots,
       fileSize: has && !partial ? out.bytes : null, leaseUntil: null, completedAt: sql`now()`,
       storageKey: partial ? null : stored.key, resultFallback: partial ? null : stored.fallback,
       partialStorageKey: partial ? stored.key : null, partialFallback: partial ? stored.fallback : null,

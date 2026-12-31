@@ -1037,6 +1037,7 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   ARCHWAY_DEV_ASSUME_CONSENT: "a development switch for the deployment (no consent banner yet); refused on a live deployment (src/ops/deployment.ts)",
   NODE_ENV: "the runtime mode of this process (production or not), set by the hosting",
   TRUST_PROXY: "whether this process sits behind a proxy whose forwarded address can be trusted; a fact of the hosting, not of a shop",
+  TRUST_PROXY_HOPS: "number of trusted reverse-proxy hops appending to x-forwarded-for (1..16, default 1); a fact of the hosting, not of a shop",
   SERVER_EVENTS_LIVE: "the deployment's switch from dry-run to sending server-side events (src/serverevents/port.ts); a shop turns a platform on with its credentials",
   SERVER_EVENTS_DRY_RUN: "forces the server-side events dry-run for the whole deployment, whatever SERVER_EVENTS_LIVE says (src/serverevents/port.ts)",
   UPSTASH_REDIS_REST_URL: "the shared store the rate limiters count in, for every shop's callers",

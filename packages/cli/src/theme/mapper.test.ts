@@ -4,7 +4,7 @@ import { getOperationAST, Kind, parse, validate } from "graphql";
 import { customerAccountResolvers, loadCustomerAccountSchema } from "../../../../src/customer/graphql.ts";
 import { API_VERSION } from "../../../../src/http/api-version.ts";
 import { loadStorefrontSchema, storefrontResolvers } from "../../../../src/schema.ts";
-import { buildPlan, CUSTOMER_ACCOUNT_QUERIES, ROUTES, STOREFRONT_QUERIES } from "./mapper.ts";
+import { buildPlan, CUSTOMER_ACCOUNT_QUERIES, ROUTES, STOREFRONT_QUERIES, TARGETS } from "./mapper.ts";
 import { scaffoldFiles } from "./scaffold.ts";
 import type { ThemeScan } from "./scanner.ts";
 
@@ -115,5 +115,47 @@ describe("theme mapper queries and customer account routes", () => {
     const storefrontFiles = Object.fromEntries(scaffoldFiles(storefrontOnly).map((f) => [f.path, f.content]));
     assert.doesNotMatch(storefrontFiles["lib/queries.ts"]!, /CustomerAccountPage/);
     assert.doesNotMatch(storefrontFiles["THEME_MIGRATION.md"]!, /## Customer Account queries/);
+  });
+
+  test("astro target maps every route to src/pages/*.astro and wires Customer Account queries", () => {
+    assert.ok(TARGETS.includes("astro"), "TARGETS must include astro");
+    for (const [template, spec] of Object.entries(ROUTES)) {
+      assert.match(spec.astro, /^src\/pages\/.+\.astro$/, `${template} must map to an Astro page under src/pages/`);
+    }
+
+    const scan: ThemeScan = {
+      files: [
+        { dir: "layout", path: "layout/theme.liquid", text: "{{ content_for_layout }}" },
+        { dir: "templates", path: "templates/index.liquid", text: "<h1>Home</h1>" },
+        { dir: "templates", path: "templates/customers/account.liquid", text: "<div>{{ customer.email }}</div>" },
+        { dir: "templates", path: "templates/customers/addresses.liquid", text: "<div>{{ customer.addresses }}</div>" },
+        { dir: "templates", path: "templates/customers/order.liquid", text: "<div>{{ order.name }}</div>" },
+      ],
+      diagnostics: [],
+    };
+
+    const plan = buildPlan(scan, { target: "astro" });
+    assert.equal(plan.target, "astro");
+    assert.deepEqual(plan.customerAccountQueries, CUSTOMER_ACCOUNT_QUERIES);
+    assert.equal(plan.routes.find((r) => r.template === "index")!.file, "src/pages/index.astro");
+    assert.equal(plan.routes.find((r) => r.template === "customers/account")!.file, "src/pages/account/index.astro");
+    assert.equal(plan.routes.find((r) => r.template === "customers/addresses")!.file, "src/pages/account/addresses.astro");
+    assert.equal(plan.routes.find((r) => r.template === "customers/order")!.file, "src/pages/account/orders/[id].astro");
+
+    const files = Object.fromEntries(scaffoldFiles(plan).map((f) => [f.path, f.content]));
+    assert.ok(files["astro.config.mjs"]);
+    assert.ok(files["package.json"]);
+    assert.ok(files["tsconfig.json"]);
+    assert.ok(files["src/styles/tokens.css"]);
+    assert.ok(files["src/lib/storefront.ts"]);
+    assert.ok(files["src/lib/queries.ts"]);
+    assert.ok(files["src/layouts/Layout.astro"]);
+    for (const [name, query] of Object.entries(CUSTOMER_ACCOUNT_QUERIES)) {
+      assert.ok(files["src/lib/queries.ts"]!.includes(`export const ${name} =`), `src/lib/queries.ts should export ${name}`);
+      assert.ok(files["THEME_MIGRATION.md"]!.includes(query), `THEME_MIGRATION.md should include ${name}`);
+    }
+    assert.doesNotMatch(files["src/pages/account/index.astro"]!, /\bstorefrontQuery\b/);
+    assert.match(files["src/pages/account/index.astro"]!, /CustomerAccountPage.*Customer Account API/);
+    assert.match(files["src/pages/index.astro"]!, /storefrontQuery\(IndexPage, \{\}\)/);
   });
 });

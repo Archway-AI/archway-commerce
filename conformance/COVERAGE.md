@@ -43,8 +43,8 @@ Cart (Hydrogen `createCartServerHandlers`, `lib/cart`), replayed by `conformance
 | `CartLinesUpdate` | Quantity change | 1 | same |
 | `CartLinesRemove` | Remove line, quantity to 0 | 1 | same |
 | `CartDiscountCodesUpdate` | Apply or remove a discount code | 1 | same |
-| `Cart` with `appliedGiftCards`, `delivery`, `deliveryGroups` | Cart pages that ask for delivery data | 1 | **hand-written** in Shopify's shape (sprint A2): no address, so gift cards, addresses and delivery groups are empty lists, never null |
-| `CartCreate` with `giftCardCodes`, `Cart` with every `AppliedGiftCard` field, `CartGiftCardCodesUpdate` (2), `CartGiftCardCodesAdd`, `CartGiftCardCodesRemove` (sprint A7, `conformance/cart/build-gift-card-fixtures.py`) | A cart with a gift card: Hydrogen's `cartGiftCardCodesUpdate`, `cartGiftCardCodesAdd`, `cartGiftCardCodesRemove` and the skeleton's `appliedGiftCards` | 6 | **hand-written** in the shape of the 2026-10 schema (mock.shop has no gift cards): one card of the demo seed (`DEMO-GIFT-CARD-2026`, 100.00, `AppliedGiftCard/4200000000001`) on a cart of three 40.00 shirts, so it pays all 100.00 whatever shipping or discount is configured; each of its seven fields is selected; exact match, 0 differences. An unknown code answers `cart: null` with a `userErrors` entry (`INVALID`): `src/giftcards/cart.test.ts` covers it, since `flow.ts` needs a cart in every answer |
+| `Cart` with `appliedGiftCards`, `delivery`, `deliveryGroups` | Cart pages that ask for delivery data | 1 | **hand-written** in Shopify's shape: no address, so gift cards, addresses and delivery groups are empty lists, never null |
+| `CartCreate` with `giftCardCodes`, `Cart` with every `AppliedGiftCard` field, `CartGiftCardCodesUpdate` (2), `CartGiftCardCodesAdd`, `CartGiftCardCodesRemove` (`conformance/cart/build-gift-card-fixtures.py`) | A cart with a gift card: Hydrogen's `cartGiftCardCodesUpdate`, `cartGiftCardCodesAdd`, `cartGiftCardCodesRemove` and the skeleton's `appliedGiftCards` | 6 | **hand-written** in the shape of the 2026-10 schema (mock.shop has no gift cards): one card of the demo seed (`DEMO-GIFT-CARD-2026`, 100.00, `AppliedGiftCard/4200000000001`) on a cart of three 40.00 shirts, so it pays all 100.00 whatever shipping or discount is configured; each of its seven fields is selected; exact match, 0 differences. An unknown code answers `cart: null` with a `userErrors` entry (`INVALID`): `src/giftcards/cart.test.ts` covers it, since `flow.ts` needs a cart in every answer |
 | `CartBuyerIdentityUpdate` with `deliveryAddressPreferences` | Setting the delivery country at checkout | 1 | **hand-written**: one delivery address, one `ONE_TIME_PURCHASE` group, the shop's one flat rate as a `SHIPPING` option, `selectedDeliveryOption` null |
 
 The notes.
@@ -83,6 +83,6 @@ Found by these fixtures, fixed in `src/catalog`:
 - A hyphenated search word (`t-shirt`) stays one word.
 - `scripts/seed-mockshop.ts` skips a recommendations fixture whose product does not exist.
 
-## Customer Account API (A3)
+## Customer Account API
 
 `conformance/customer-account/` holds 23 fixtures for the Customer Account API and the OpenID Connect documents (`pnpm conformance:customer-account`, needs `scripts/dev-customer-server.ts`). They are hand-written in the shapes of Shopify's published schema (2026-10), because no recording exists: a recording needs a real shop and a real shopper. The documents are copied from vercel/shop and from Hydrogen's skeleton template (branch 2026-04), and the source of each is in its file. `conformance/customer-account/build-fixtures.py` writes the files. The run compares field structure and value types, not values. `pnpm conformance` is unchanged (96 fixtures).

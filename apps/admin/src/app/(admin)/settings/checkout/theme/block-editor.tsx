@@ -5,6 +5,7 @@ import { SectionCard } from "../../../../../components/settings-screen.tsx";
 import { Button } from "../../../../../components/ui/button.tsx";
 import { allowedSlotsForBlock, blockNames, iconNames, moveBlock, newContent, slots, upsellOfferModes, type CheckoutBlock, type Content, type Highlight, type Slot, type UpsellOfferMode } from "./checkout-blocks.ts";
 import { ColorField } from "./color-field.tsx";
+import { UpsellVariantPicker } from "./upsell-variant-picker.tsx";
 
 const options = (names: Record<string, string>) => Object.entries(names).map(([value, label]) => ({ value, label }));
 
@@ -88,8 +89,10 @@ function ContentFields({ content, onChange }: { content: Content; onChange: (val
             />
           </Field>
           <TextField id="offer-heading" label="Heading" value={content.heading} onChange={heading => onChange({ ...content, heading })} />
-          <TextField id="offer-variants" label="Variant IDs" help="Enter up to three IDs separated by commas. Prices and availability come from the catalog."
-            value={content.variantIds.join(",")} onChange={value => onChange({ ...content, variantIds: value.split(",").map(id => id.trim()) })} />
+          <UpsellVariantPicker
+            variantIds={content.variantIds}
+            onChange={(variantIds) => onChange({ ...content, variantIds })}
+          />
           <TextField id="offer-cta" label="Button label" value={content.ctaLabel} onChange={ctaLabel => onChange({ ...content, ctaLabel })} />
         </>
       );

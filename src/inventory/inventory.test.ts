@@ -235,6 +235,69 @@ describe("inventory operations", () => {
     });
   });
 
+  test("GET /inventory/levels paginates with keyset cursor (after, limit), clamps limit, and rejects malformed cursors with 400", async () => {
+    const scarf = await w.product("Scarf", "scarf", { priceMinor: 1200, stock: 5 });
+    const gloves = await w.product("Gloves", "gloves", { priceMinor: 1800, stock: 8 });
+    for (const v of [scarf.variants[0], gloves.variants[0]]) {
+      const act = await w.api("POST", "/inventory/activate", { inventoryItemId: v.id, locationId: annex, quantity: 3 });
+      assert.equal(act.status, 201, JSON.stringify(act.body));
+    }
+
+    const full = await w.api("GET", "/inventory/levels");
+    assert.equal(full.status, 200);
+    assert.deepEqual(full.body.pageInfo, { hasNextPage: false, nextCursor: null });
+    const expectedKeys = full.body.inventoryLevels.map((l: { inventoryItemId: string; locationId: string }) => `${l.inventoryItemId}|${l.locationId}`);
+    assert.ok(expectedKeys.length >= 6, `expected at least 6 levels, got ${expectedKeys.length}`);
+
+    // Walk every page with limit=2 and verify exact order, no overlaps, no gaps.
+    const walked: string[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const path = `/inventory/levels?limit=2${after ? `&after=${encodeURIComponent(after)}` : ""}`;
+      const page = await w.api("GET", path);
+      assert.equal(page.status, 200, JSON.stringify(page.body));
+      assert.ok(page.body.inventoryLevels.length <= 2);
+      assert.equal(page.body.pageInfo.hasNextPage, page.body.pageInfo.nextCursor !== null);
+      for (const l of page.body.inventoryLevels) walked.push(`${l.inventoryItemId}|${l.locationId}`);
+      if (!page.body.pageInfo.hasNextPage) break;
+      after = page.body.pageInfo.nextCursor;
+    }
+    assert.deepEqual(walked, expectedKeys);
+
+    // Filter + cursor pagination works together.
+    const byLoc1 = await w.api("GET", `/inventory/levels?locationId=${annex}&limit=1`);
+    assert.equal(byLoc1.status, 200);
+    assert.equal(byLoc1.body.inventoryLevels.length, 1);
+    assert.equal(byLoc1.body.pageInfo.hasNextPage, true);
+    const byLoc2 = await w.api("GET", `/inventory/levels?locationId=${annex}&limit=1&after=${encodeURIComponent(byLoc1.body.pageInfo.nextCursor)}`);
+    assert.equal(byLoc2.status, 200);
+    assert.equal(byLoc2.body.inventoryLevels.length, 1);
+    assert.notEqual(byLoc2.body.inventoryLevels[0].inventoryItemId, byLoc1.body.inventoryLevels[0].inventoryItemId);
+
+    // Limit clamping: 0 clamps to 1, >500 clamps to 500.
+    const clampedLow = await w.api("GET", "/inventory/levels?limit=0");
+    assert.equal(clampedLow.status, 200);
+    assert.equal(clampedLow.body.inventoryLevels.length, 1);
+    assert.equal(clampedLow.body.pageInfo.hasNextPage, true);
+    const clampedHigh = await w.api("GET", "/inventory/levels?limit=999");
+    assert.equal(clampedHigh.status, 200);
+    assert.equal(clampedHigh.body.inventoryLevels.length, expectedKeys.length);
+
+    // Malformed cursors are rejected cleanly with 400.
+    const badCursors = [
+      "",
+      "not-a-valid-cursor",
+      `${scarf.variants[0].id}|${annex}`,
+      Buffer.from("not-a-uuid|also-bad", "utf8").toString("base64url"),
+      Buffer.from(`${scarf.variants[0].id}|${annex}|extra`, "utf8").toString("base64url"),
+    ];
+    for (const bad of badCursors) {
+      const res = await w.api("GET", `/inventory/levels?after=${encodeURIComponent(bad)}`);
+      assert.equal(res.status, 400, `expected 400 for cursor ${JSON.stringify(bad)}, got ${res.status}`);
+      assert.equal(res.body.userErrors?.[0]?.code, "INVALID");
+    }
+  });
+
   test("an agent's request is decided by policy: a transfer is level 2 and runs; deleting one is level 1 and waits for a person", async () => {
     const staff = await createKey(w.t.db, { orgId: w.shop.orgId, kind: "person", role: "staff", display: "Staff" });
     const agent = (await createKey(w.t.db, { orgId: w.shop.orgId, kind: "agent", display: "Bot", onBehalfOf: staff.id })).key;
