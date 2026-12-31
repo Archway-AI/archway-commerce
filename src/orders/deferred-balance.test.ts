@@ -105,20 +105,21 @@ describe("runDuePaymentSchedules backoff and deadline", () => {
     const b = await seedDueSchedule(new Date(dueAt.getTime() + 1_000), "cus_dl_b", "pm_dl_b");
 
     assert.deepEqual(
-      await runDuePaymentSchedules(w.db, { stripe: w.stripe, pay: w.checkout }, w.shop.orgId, dueAt, 50, Date.now() - 1),
+      await runDuePaymentSchedules(w.db, { stripe: w.stripe, pay: w.checkout }, w.shop.orgId, dueAt, 50, 1_000, () => 1_000),
       { attempted: 0, failed: 0 },
     );
 
+    let nowMs = 1_000;
     const stripe: BalanceDeps["stripe"] = Object.assign(Object.create(w.stripe), {
       createPaymentIntent: async (
         params: Parameters<BalanceDeps["stripe"]["createPaymentIntent"]>[0],
         idempotencyKey: string,
       ) => {
-        await new Promise((r) => setTimeout(r, 30));
+        nowMs = 2_000;
         return w.stripe.createPaymentIntent(params, idempotencyKey);
       },
     });
-    const res = await runDuePaymentSchedules(w.db, { stripe, pay: w.checkout }, w.shop.orgId, dueAt, 50, Date.now() + 15);
+    const res = await runDuePaymentSchedules(w.db, { stripe, pay: w.checkout }, w.shop.orgId, dueAt, 50, 1_500, () => nowMs);
     assert.deepEqual(res, { attempted: 1, failed: 0 });
     assert.equal((await readSchedule(a.scheduleId)).status, "paid");
     assert.equal((await readSchedule(b.scheduleId)).status, "pending");

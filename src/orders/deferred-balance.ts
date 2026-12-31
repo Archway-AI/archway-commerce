@@ -414,6 +414,7 @@ export async function runDuePaymentSchedules(
   now = new Date(),
   limit = 50,
   deadline?: number,
+  clock: () => number = Date.now,
 ): Promise<{ attempted: number; failed: number }> {
   const due = await inOrg(db, orgId, (tx) => tx.select({ id: orderPaymentSchedules.id, orderId: orderPaymentSchedules.orderId }).from(orderPaymentSchedules).where(and(
     eq(orderPaymentSchedules.orgId, orgId), inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
@@ -422,7 +423,7 @@ export async function runDuePaymentSchedules(
   let attempted = 0;
   let failed = 0;
   for (const s of due) {
-    if (deadline !== undefined && Date.now() >= deadline) break;
+    if (deadline !== undefined && clock() >= deadline) break;
     attempted += 1;
     try {
       await collectOrderBalance(db, deps, orgId, s.orderId, s.id, now);
