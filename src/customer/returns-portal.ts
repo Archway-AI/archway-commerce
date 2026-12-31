@@ -23,7 +23,9 @@ import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { activeReturnLabels, RETURN_LABEL_STATUSES } from "../fulfillment/labels.ts";
 import type { LabelRow } from "../fulfillment/labels.ts";
 import { readBoundedBytes, readBoundedText } from "../http/body.ts";
+import { throttled } from "../http/client-limit.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
+import type { LimiterFactory } from "../orders/rate-limit.ts";
 import {
   computeRestockingFee, effectiveReturnShippingFeeMinor, evaluateOrderReturnEligibility, loadReturnPolicy, presentReturnPolicy,
 } from "../returns/policy.ts";
@@ -445,10 +447,12 @@ function jsonBodyError(c: Context, status: 400 | 413) {
   return c.json({ error: status === 413 ? "Request body too large" : "body must be JSON" }, status);
 }
 
-export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
+export function returnPortalRoutes(db: Db, deps: CustomerDeps, limiter: LimiterFactory = makeLimiter): Hono {
   const app = new Hono();
   app.use("*", orgScope());
-  const limiter = makeLimiter({ name: "return-portal-lookup", max: 20, windowMs: 10 * 60_000, now: () => deps.now().getTime() });
+  const lookupLimiter = limiter({ name: "return-portal-lookup", max: 20, windowMs: 10 * 60_000, now: () => deps.now().getTime() });
+  const badSignedLink = limiter({ name: "return-portal-signed-link", max: 20, windowMs: 10 * 60_000, now: () => deps.now().getTime() });
+  const sessionReturns = limiter({ name: "customer-account-returns", max: 60, windowMs: 60_000, now: () => deps.now().getTime() });
 
   // ---- 1. Guest lookup HTML portal (/account/returns) ------------------------------------------
   // GUEST_NO_STATUS_LINK: a guest gets no signed order status link, at lookup or after submitting, in HTML or JSON. The status page shows
@@ -473,7 +477,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     if (!deps.secret) return c.html(lookupHtml(deps, { error: "Customer returns portal is not configured." }), 503);
     const client = clientOf(c);
     const rateKey = client && `${orgId}:${client}`;
-    if (rateKey && (await limiter.retryAfterSeconds(rateKey)) > 0) {
+    if (rateKey && (await lookupLimiter.retryAfterSeconds(rateKey)) > 0) {
       return c.html(lookupHtml(deps, { error: "Too many lookup attempts. Please wait a few minutes and try again." }), 429);
     }
     const form = await readReturnForm(c);
@@ -482,7 +486,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     const email = (form.email ?? "").trim().toLowerCase();
     const order = num && email ? await findOrderByNumberAndEmail(db, orgId, num, email) : null;
     if (!order) {
-      if (rateKey) await limiter.fail(rateKey);
+      if (rateKey) await lookupLimiter.fail(rateKey);
       return c.html(lookupHtml(deps, { error: "We could not find an order matching that order number and email.", orderNumber: form.orderNumber, email: form.email, orgId: c.req.query("orgId") }), 404);
     }
     const now = deps.now();
@@ -494,6 +498,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
   app.post("/account/returns/submit", async (c) => {
     pageHeaders(c);
+    if (!fromThisSite(c)) return c.html(lookupHtml(deps, { error: "This form can only be sent from this site." }), 403);
     if (!deps.secret) return c.html(lookupHtml(deps, { error: "Customer returns portal is not configured." }), 503);
     const form = await readReturnForm(c);
     if (form === null) return c.html(lookupHtml(deps, { error: "Request body too large" }), 413);
@@ -550,8 +555,15 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
   app.get("/orders/status/:orgId/:legacyId{[0-9]{1,18}}/return", async (c) => {
     pageHeaders(c);
+    const client = clientOf(c);
+    if (client && (await badSignedLink.retryAfterSeconds(client)) > 0) {
+      return c.html(lookupHtml(deps, { error: "Too many invalid attempts. Please wait a few minutes and try again." }), 429);
+    }
     const verified = await verifySignedOrder(c);
-    if (!verified) return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    if (!verified) {
+      if (client) await badSignedLink.fail(client);
+      return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    }
     const { orgId, order, sig, exp } = verified;
     bindOrg(orgId);
     const now = deps.now();
@@ -565,8 +577,16 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
   app.post("/orders/status/:orgId/:legacyId{[0-9]{1,18}}/return", async (c) => {
     pageHeaders(c);
+    if (!fromThisSite(c)) return c.html(lookupHtml(deps, { error: "This form can only be sent from this site." }), 403);
+    const client = clientOf(c);
+    if (client && (await badSignedLink.retryAfterSeconds(client)) > 0) {
+      return c.html(lookupHtml(deps, { error: "Too many invalid attempts. Please wait a few minutes and try again." }), 429);
+    }
     const verified = await verifySignedOrder(c);
-    if (!verified) return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    if (!verified) {
+      if (client) await badSignedLink.fail(client);
+      return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+    }
     const { orgId, order, sig, exp } = verified;
     bindOrg(orgId);
     const now = deps.now();
@@ -598,7 +618,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     if (!deps.secret) return c.json({ error: deps.problem ?? "Customer accounts are not configured" }, 503);
     const client = clientOf(c);
     const rateKey = client && `${orgId}:${client}`;
-    if (rateKey && (await limiter.retryAfterSeconds(rateKey)) > 0) return c.json({ error: "Too many lookup attempts" }, 429);
+    if (rateKey && (await lookupLimiter.retryAfterSeconds(rateKey)) > 0) return c.json({ error: "Too many lookup attempts" }, 429);
 
     const read = await readJsonBody(c);
     if (!read.ok) return jsonBodyError(c, read.status);
@@ -609,7 +629,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
 
     const order = await findOrderByNumberAndEmail(db, orgId, num, email);
     if (!order) {
-      if (rateKey) await limiter.fail(rateKey);
+      if (rateKey) await lookupLimiter.fail(rateKey);
       return c.json({ error: "Order not found for that order number and email", userErrors: [{ field: null, message: "Order not found", code: "NOT_FOUND" }] }, 404);
     }
     const now = deps.now();
@@ -654,6 +674,8 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     if (!principal) return { err: c.json({ error: "Unauthorized" }, 401, { "WWW-Authenticate": "Bearer" }) } as const;
     bindOrg(principal.orgId);
     if (!principal.scope.split(" ").includes(ACCOUNT_SCOPE)) return { err: c.json({ error: "Forbidden" }, 403) } as const;
+    const wait = await sessionReturns.consume(`${principal.orgId}:${principal.sessionId}`);
+    if (wait > 0) return { err: throttled(c, wait) } as const;
     return { principal } as const;
   };
 

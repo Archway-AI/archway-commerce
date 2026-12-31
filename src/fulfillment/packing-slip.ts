@@ -9,9 +9,9 @@
 //   - the rendered markup goes through sanitizeSlipHtml (slip-html.ts): an allow-list of tags and attributes, images only from the shop's own files or inline, no
 //     link, meta, style import, script or form;
 //   - the page that carries slips sends a Content-Security-Policy (pageCsp) that loads nothing but the shop's own images and inline styles, and no referrer.
+import { createRequire } from "node:module";
 import { eq, and, sql } from "drizzle-orm";
-import { Liquid } from "liquidjs";
-import type { FS, Template } from "liquidjs";
+import type { FS, Liquid as LiquidEngine, Template } from "liquidjs";
 import { UserError } from "../admin/input.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { locations, packingSlipTemplates, shops } from "../db/schema.ts";
@@ -78,90 +78,109 @@ type RenderFrame = {
 const activeFrames: RenderFrame[] = [];
 const contextFrames = new WeakMap<object, RenderFrame>();
 
-export const engine = new Liquid({
-  fs: DISABLED_FS,
-  root: [],
-  partials: [],
-  layouts: [],
-  relativeReference: false,
-  dynamicPartials: false,
-  outputEscape: "escape",
-  ownPropertyOnly: true,
-  strictFilters: true,
-  strictVariables: false,
-  lenientIf: true,
-  parseLimit: MAX_TEMPLATE_CHARS,
-  renderLimit: SLIP_RENDER_LIMIT_MS,
-  memoryLimit: SLIP_MEMORY_LIMIT,
-  dateFormat: "%Y-%m-%d",
-  timezoneOffset: 0,
-});
+const requireModule = createRequire(import.meta.url);
+let cachedEngine: LiquidEngine | undefined;
 
-const boundedEmitters = new WeakSet<object>();
-const origRenderTemplates = engine.renderer.renderTemplates.bind(engine.renderer);
-engine.renderer.renderTemplates = function* (templates, ctx, emitter) {
-  let frame: RenderFrame | undefined = activeFrames[activeFrames.length - 1];
-  if (!frame) {
-    frame = contextFrames.get(ctx);
-    if (!frame) {
-      frame = {
-        steps: 0,
-        emittedBytes: 0,
-        templateLimit: MAX_TEMPLATE_STEPS,
-        maxOutputBytes: MAX_SLIP_OUTPUT_BYTES,
-      };
-      contextFrames.set(ctx, frame);
-    }
-  }
-  if (frame.deadlineMs !== undefined && performance.now() > frame.deadlineMs) {
-    throw new Error("Packing slip template exceeded render time budget");
-  }
-  frame.steps += Math.max(1, templates.length);
-  if (frame.steps > frame.templateLimit) {
-    throw new Error(`Packing slip template exceeded maximum render step limit (${frame.templateLimit})`);
-  }
-  const active = frame;
-  const countOutput = (s: string) => {
-    active.emittedBytes += Buffer.byteLength(s, "utf8");
-    if (active.emittedBytes > active.maxOutputBytes) {
-      throw new Error(`Packing slip rendered output exceeds ${active.maxOutputBytes} bytes`);
-    }
-  };
-  let target = emitter;
-  if (!target) {
-    target = {
-      buffer: "",
-      write(chunk: unknown) {
-        if (chunk === undefined || chunk === null) return;
-        const s = String(chunk);
-        countOutput(s);
-        this.buffer += s;
-      },
-    };
-    boundedEmitters.add(target);
-  } else if (!boundedEmitters.has(target)) {
-    const origWrite = target.write.bind(target);
-    target.write = (chunk: unknown) => {
-      if (chunk !== undefined && chunk !== null) {
-        countOutput(String(chunk));
-      }
-      origWrite(chunk);
-    };
-    boundedEmitters.add(target);
-  }
-  return yield* origRenderTemplates(templates, ctx, target);
-};
-
-for (const tagName of FORBIDDEN_TAGS) {
-  engine.registerTag(tagName, {
-    parse() {
-      throw new Error(`Tag "${tagName}" is disabled in packing slip templates`);
-    },
-    render() {
-      throw new Error(`Tag "${tagName}" is disabled in packing slip templates`);
-    },
+function getEngine(): LiquidEngine {
+  if (cachedEngine) return cachedEngine;
+  const { Liquid } = requireModule("liquidjs") as typeof import("liquidjs");
+  const instance = new Liquid({
+    fs: DISABLED_FS,
+    root: [],
+    partials: [],
+    layouts: [],
+    relativeReference: false,
+    dynamicPartials: false,
+    outputEscape: "escape",
+    ownPropertyOnly: true,
+    strictFilters: true,
+    strictVariables: false,
+    lenientIf: true,
+    parseLimit: MAX_TEMPLATE_CHARS,
+    renderLimit: SLIP_RENDER_LIMIT_MS,
+    memoryLimit: SLIP_MEMORY_LIMIT,
+    dateFormat: "%Y-%m-%d",
+    timezoneOffset: 0,
   });
+
+  const boundedEmitters = new WeakSet<object>();
+  const origRenderTemplates = instance.renderer.renderTemplates.bind(instance.renderer);
+  instance.renderer.renderTemplates = function* (templates, ctx, emitter) {
+    let frame: RenderFrame | undefined = activeFrames[activeFrames.length - 1];
+    if (!frame) {
+      frame = contextFrames.get(ctx);
+      if (!frame) {
+        frame = {
+          steps: 0,
+          emittedBytes: 0,
+          templateLimit: MAX_TEMPLATE_STEPS,
+          maxOutputBytes: MAX_SLIP_OUTPUT_BYTES,
+        };
+        contextFrames.set(ctx, frame);
+      }
+    }
+    if (frame.deadlineMs !== undefined && performance.now() > frame.deadlineMs) {
+      throw new Error("Packing slip template exceeded render time budget");
+    }
+    frame.steps += Math.max(1, templates.length);
+    if (frame.steps > frame.templateLimit) {
+      throw new Error(`Packing slip template exceeded maximum render step limit (${frame.templateLimit})`);
+    }
+    const active = frame;
+    const countOutput = (s: string) => {
+      active.emittedBytes += Buffer.byteLength(s, "utf8");
+      if (active.emittedBytes > active.maxOutputBytes) {
+        throw new Error(`Packing slip rendered output exceeds ${active.maxOutputBytes} bytes`);
+      }
+    };
+    let target = emitter;
+    if (!target) {
+      target = {
+        buffer: "",
+        write(chunk: unknown) {
+          if (chunk === undefined || chunk === null) return;
+          const s = String(chunk);
+          countOutput(s);
+          this.buffer += s;
+        },
+      };
+      boundedEmitters.add(target);
+    } else if (!boundedEmitters.has(target)) {
+      const origWrite = target.write.bind(target);
+      target.write = (chunk: unknown) => {
+        if (chunk !== undefined && chunk !== null) {
+          countOutput(String(chunk));
+        }
+        origWrite(chunk);
+      };
+      boundedEmitters.add(target);
+    }
+    return yield* origRenderTemplates(templates, ctx, target);
+  };
+
+  for (const tagName of FORBIDDEN_TAGS) {
+    instance.registerTag(tagName, {
+      parse() {
+        throw new Error(`Tag "${tagName}" is disabled in packing slip templates`);
+      },
+      render() {
+        throw new Error(`Tag "${tagName}" is disabled in packing slip templates`);
+      },
+    });
+  }
+
+  cachedEngine = instance;
+  return instance;
 }
+
+/** Lazy proxy to the sandboxed Liquid engine so importing packing-slip.ts avoids loading liquidjs until first render. */
+export const engine: LiquidEngine = new Proxy({} as LiquidEngine, {
+  get(_target, prop, receiver) {
+    const real = getEngine();
+    const value = Reflect.get(real, prop, receiver);
+    return typeof value === "function" ? value.bind(real) : value;
+  },
+});
 
 function renderBoundedSlip(
   parsed: Template[],
@@ -178,7 +197,7 @@ function renderBoundedSlip(
   activeFrames.push(frame);
   try {
     const rendered = String(
-      engine.renderSync(parsed, context, {
+      getEngine().renderSync(parsed, context, {
         ownPropertyOnly: true,
         strictVariables: false,
         renderLimit: opts.renderLimitMs,
@@ -291,7 +310,7 @@ const SAMPLE = {
 export async function checkTemplate(body: string, limits?: Partial<SlipRenderLimits>): Promise<void> {
   const resolved: SlipRenderLimits = { ...DEFAULT_SLIP_LIMITS, ...limits };
   try {
-    const parsed = engine.parse(body);
+    const parsed = getEngine().parse(body);
     renderBoundedSlip(parsed, SAMPLE, {
       renderLimitMs: resolved.slipRenderLimitMs,
       templateLimit: resolved.templateLimit,
@@ -399,7 +418,7 @@ export async function renderSlips(
   const policy: SlipImagePolicy = { orgId, origins: mediaOrigins };
   let template: Template[];
   try {
-    template = engine.parse((await templateOf(db, orgId)).body);
+    template = getEngine().parse((await templateOf(db, orgId)).body);
   } catch (error) {
     throw new UserError(409, `The shop's packing slip template could not be parsed: ${(error as Error).message.split("\n")[0]}`, { field: "body", code: "INVALID" });
   }

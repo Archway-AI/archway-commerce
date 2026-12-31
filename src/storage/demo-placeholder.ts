@@ -2,6 +2,8 @@
 // Mounted at GET /media/demo/:folder/:slug so quickstart Admin and Storefront views render crisp, distinct imagery locally.
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
+import { compressBuffer, matchesIfNoneMatch } from "../http/compression.ts";
+import { negotiateEncoding } from "../http/content-negotiation.ts";
 
 const MAX_SEGMENT_LENGTH = 80;
 const SAFE_FOLDER = /^[a-z0-9_-]{1,80}$/;
@@ -167,10 +169,43 @@ export function renderDemoPlaceholderSvg(folder: string, slug: string): string {
   ].join("");
 }
 
+const MAX_CACHE_ENTRIES = 128;
+
+type PlaceholderEntry = {
+  svg: string;
+  raw: Buffer;
+  hash: string;
+  br?: Buffer;
+  gzip?: Buffer;
+};
+
 /** Public read-only Hono sub-app serving `GET /media/demo/:folder/:slug`. */
 export function demoPlaceholderRoutes(): Hono {
   const app = new Hono();
-  app.get("/media/demo/:folder/:slug", (c) => {
+  const cache = new Map<string, PlaceholderEntry>();
+
+  const getOrRender = (folder: string, slug: string): PlaceholderEntry => {
+    const stem = slug.replace(/\.[^.]+$/, "");
+    const key = `${folder}/${stem}`;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+    const svg = renderDemoPlaceholderSvg(folder, slug);
+    const raw = Buffer.from(svg, "utf8");
+    const hash = createHash("sha256").update(raw).digest("hex").slice(0, 24);
+    const entry: PlaceholderEntry = { svg, raw, hash };
+    cache.set(key, entry);
+    if (cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    return entry;
+  };
+
+  app.get("/media/demo/:folder/:slug", async (c) => {
     const folder = c.req.param("folder");
     const slug = c.req.param("slug");
     if (!isValidDemoPlaceholderParams(folder, slug)) {
@@ -179,8 +214,30 @@ export function demoPlaceholderRoutes(): Hono {
         "x-content-type-options": "nosniff",
       });
     }
-    const svg = renderDemoPlaceholderSvg(folder, slug);
-    return new Response(svg, { status: 200, headers: DEMO_PLACEHOLDER_HEADERS });
+    const entry = getOrRender(folder, slug);
+    const encoding = negotiateEncoding(c.req.header("accept-encoding"));
+    const etag = encoding ? `"${entry.hash}-${encoding}"` : `"${entry.hash}"`;
+    const baseHeaders: Record<string, string> = {
+      ...DEMO_PLACEHOLDER_HEADERS,
+      etag,
+      vary: "Accept-Encoding",
+    };
+
+    if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
+      return new Response(null, { status: 304, headers: baseHeaders });
+    }
+
+    if (encoding) {
+      let encoded = entry[encoding];
+      if (!encoded) {
+        encoded = await compressBuffer(entry.raw, encoding);
+        entry[encoding] = encoded;
+      }
+      baseHeaders["content-encoding"] = encoding;
+      return new Response(c.req.method === "HEAD" ? null : new Uint8Array(encoded), { status: 200, headers: baseHeaders });
+    }
+
+    return new Response(c.req.method === "HEAD" ? null : new Uint8Array(entry.raw), { status: 200, headers: baseHeaders });
   });
   return app;
 }

@@ -56,6 +56,8 @@ import { registerEmailTriggerRoutes } from "../email/triggers.ts";
 import { registerShopAdminRoutes } from "../shop/admin.ts";
 import { registerSettingsReads } from "../shop/settings-reads.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
+import { clientOf } from "../customer/http.ts";
+import { clientRetryAfter, throttled } from "../http/client-limit.ts";
 import { registerSegmentRoutes } from "../customer/segments-routes.ts";
 import { registerCustomReportRoutes } from "../reports/custom-routes.ts";
 import { registerCustomerAdminRoutes } from "../customer/admin.ts";
@@ -188,6 +190,30 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
 
   // Serve locally-stored media bytes publicly (outside /admin/v1/* auth, with strict nosniff + CSP headers).
   registerMediaServeRoute(app, storage, scoped);
+
+  // Never allow proxies or browsers to cache Admin API responses (minted keys, secrets, PII), unless a route explicitly sets a stricter no-store directive.
+  app.use("/admin/v1/*", async (c, next) => {
+    await next();
+    const existing = c.res.headers.get("Cache-Control");
+    if (!existing || !/\bno-store\b/i.test(existing)) {
+      c.res.headers.set("Cache-Control", "no-store");
+    }
+  });
+
+  // Throttle repeated failed bearer auth probes on GET /admin/v1/me per client IP (socket IP when TRUST_PROXY is unset).
+  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 20, windowMs: 60_000 });
+  app.use("/admin/v1/me", async (c, next) => {
+    const client = clientOf(c);
+    if (client) {
+      const wait = await meAuthFailures.retryAfterSeconds(client);
+      if (wait > 0) return throttled(c, wait);
+    }
+    await next();
+    if (c.res.status === 401 && client) {
+      const wait = await clientRetryAfter(c, meAuthFailures);
+      if (wait > 0) c.res = throttled(c, wait);
+    }
+  });
 
   // Who is asking: a person's or an agent's key, or the shared admin token (see governance/auth.ts). Nothing below runs without one.
   app.use("/admin/v1/*", authenticate(db, {

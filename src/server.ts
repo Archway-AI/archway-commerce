@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { isIP } from "node:net";
 import { serve } from "@hono/node-server";
-import { attachDatabasePool } from "@vercel/functions";
+import { attachDatabasePool } from "./ops/vercel.ts";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { and, eq } from "drizzle-orm";
@@ -83,6 +83,8 @@ import { customerMcpRoutes, mcpUnauthorized } from "./customer/mcp.ts";
 import { customerRoutes } from "./customer/routes.ts";
 import { errorBody } from "./http/errors.ts";
 import { API_VERSION, unsupportedVersion } from "./http/api-version.ts";
+import { appendVary, httpCompression } from "./http/compression.ts";
+import { negotiateEncoding } from "./http/content-negotiation.ts";
 import { discoveryRoutes, isPlaygroundEnabled } from "./http/discovery.ts";
 import { strictTransportSecurity } from "./http/transport-security.ts";
 import { requestPublicOrigin } from "./http/request-origin.ts";
@@ -588,6 +590,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.use("*", orgScope());
   if (options.tenantLimit) app.use("*", options.tenantLimit);
   app.use("*", strictTransportSecurity);
+  app.use("*", httpCompression());
   // CORS is for the Storefront API and Customer Account OIDC/GraphQL endpoints only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
   // be readable from another site's script.
   app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders: ["x-request-id", "X-Shopify-API-Version"] }));
@@ -615,7 +618,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
 
   registerPreviewRead(app, db);
   app.get("/health", (c) => c.json({ ok: true }));
-  app.route("/", discoveryRoutes(db, options.env));
+  app.route("/", discoveryRoutes(db, options.env, limiter));
   app.route("/", demoPlaceholderRoutes());
   app.route("/", checkoutRoutes(db, checkout, email, { events, limiter }));
   app.route("/", webhookRoutes(db, checkout, email, { env: options.env, events, withShop: options.withShop }));
@@ -749,9 +752,14 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     // Every hit reauthenticates and pays the same variable, argument and query budget checks.
     // Only complete results which passed the list and byte limits can enter the cache.
     const key = version && catalogKey(schema, document, ctx, version, variables, raw, c.req.raw.headers, options.catalogDomains);
+    const preferredEncoding = key ? negotiateEncoding(c.req.header("accept-encoding")) : undefined;
     if (key) {
-      const json = cache.get(key);
-      if (json) return c.body(json, 200, { "Content-Type": "application/json" });
+      const hit = await cache.getEncoded(key, preferredEncoding);
+      if (hit) {
+        const headers: Record<string, string> = { "Content-Type": "application/json", Vary: "Accept-Encoding" };
+        if (hit.encoding) headers["Content-Encoding"] = hit.encoding;
+        return c.body(hit.body as string, 200, headers);
+      }
     }
     // The schema declares @defer and @stream, so graphql-js needs the incremental entry point; we only serve whole responses.
     const execute = () => experimentalExecuteIncrementally({ schema, document, variableValues: variables, operationName, contextValue: ctx });
@@ -769,6 +777,13 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     if (key && !answer.errors && answer.data && Object.values(answer.data).every(value => value != null)) {
       const json = JSON.stringify(answer);
       cache.set(key, json);
+      const encoded = await cache.getEncoded(key, preferredEncoding);
+      if (encoded) {
+        const headers: Record<string, string> = { "Content-Type": "application/json", Vary: "Accept-Encoding" };
+        if (encoded.encoding) headers["Content-Encoding"] = encoded.encoding;
+        return c.body(encoded.body as string, 200, headers);
+      }
+      appendVary(c.res.headers, "Accept-Encoding");
       return c.body(json, 200, { "Content-Type": "application/json" });
     }
     return c.json(answer);
@@ -846,6 +861,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   const empty = settingsFromEnv({});
   const deployment = opsDepsFromEnv(env, db, empty, governance);
   const limiter = deploymentLimiters(env);
+  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 20, windowMs: 60_000 });
   const tenantLimit = tenantRateLimit(env);
   const adminThrottle = new CostThrottle();
   const documentSecret = threeDSecureSecret(env, settingsFromEnv(env).customer.secret);
@@ -921,6 +937,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   registerConsoleExchange(app, db, governance, env);
   registerTlsAsk(app, db, env);
   app.route("/", demoPlaceholderRoutes());
+  app.use("/admin/v1/platform/*", httpCompression());
   app.route("/", platformShopRoutes(db, env.ARCHWAY_PLATFORM_ADMIN_KEY, governance, { env }));
   app.all("*", async (c) => {
     const req = c.req.raw;
@@ -972,6 +989,13 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
     }
     // Only a known method and path may enter the production job loop above.
     if (path.startsWith("/internal/") && path !== "/internal/ops/health") return c.json({ error: "not found" }, 404);
+    if (req.method === "GET" && path === "/admin/v1/me") {
+      const client = clientOf(c);
+      if (client) {
+        const wait = await meAuthFailures.retryAfterSeconds(client);
+        if (wait > 0) return throttled(c, wait);
+      }
+    }
     const resolved = await routeRequest(db, req, { shared, prepareAdmin: true, catalog: env.ARCHWAY_STOREFRONT_CACHE === "1" });
     // Unmodified Hydrogen sends tokenless POST /api/unstable/graphql.json for consentManagement; allow
     // that narrow read-only query to resolve by verified host or run shopless without leaking tenant data.
@@ -999,10 +1023,14 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
       return mcpUnauthorized(requestPublicOrigin(req), (req.headers.get("authorization") ?? "").trim() !== "");
     }
     if (resolved.kind === "refused") {
-      // Unknown OAuth clients never reach the token handlers. Charge these requests here, once.
+      if (resolved.status === 401 && req.method === "GET" && path === "/admin/v1/me") {
+        const wait = await clientRetryAfter(c, meAuthFailures);
+        if (wait) return throttled(c, wait);
+      }
+      // Unknown OAuth clients never reach the token/revocation handlers. Charge these requests here, once.
       if (req.method === "POST") {
         const kind = path === "/admin/oauth/access_token" ? "app"
-          : /^\/authentication\/\d{1,18}\/oauth\/token$/.test(path) ? "customer" : undefined;
+          : /^\/authentication\/\d{1,18}\/oauth\/(?:token|revoke)$/.test(path) ? "customer" : undefined;
         if (kind) {
           const wait = await clientRetryAfter(c, tokenFailureLimiter(limiter, kind));
           if (wait) return throttled(c, wait);
@@ -1038,9 +1066,11 @@ if (import.meta.main) {
   if (!url) {
     process.stderr.write(
       "Missing DATABASE_URL.\n"
-      + "Start PostgreSQL and set DATABASE_URL in .env or your shell, for example:\n"
-      + "  cp .env.example .env && docker compose up -d db\n"
-      + "  DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/commerce pnpm dev\n",
+      + "Start the full Docker stack with:\n"
+      + "  ./scripts/quickstart.sh\n"
+      + "Or start PostgreSQL 18 locally and run the engine directly:\n"
+      + "  docker run -d --name archway-commerce-pg -p 127.0.0.1:54417:5432 -e POSTGRES_PASSWORD=dev postgres:18\n"
+      + "  DATABASE_URL=postgres://postgres:dev@127.0.0.1:54417/commerce pnpm dev\n",
     );
     process.exit(1);
   }

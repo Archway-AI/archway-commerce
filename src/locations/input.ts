@@ -1,8 +1,9 @@
-import { storefrontCountryCodes } from "../storefront-schema.ts";
+import { storefrontEnumValues } from "../storefront-schema.ts";
 import { userError, WriteError } from "../admin/input.ts";
 import { metafieldInput } from "../content/data.ts";
 
-const countryCodes = storefrontCountryCodes();
+let cachedCountryCodes: ReadonlySet<string> | undefined;
+const countryCodes = () => (cachedCountryCodes ??= storefrontEnumValues("CountryCode"));
 
 type Address = Record<string, string | null>;
 export type LocationInput = { name?: string; address?: Address; fulfillsOnlineOrders?: boolean; metafields?: unknown[] };
@@ -23,7 +24,7 @@ export function parseLocation(raw: unknown, creating: boolean): LocationInput {
   }
   if (creating || body.address !== undefined) {
     const address = record(body.address, ["address"]);
-    if ((creating || address.countryCode !== undefined) && (typeof address.countryCode !== "string" || !countryCodes.has(address.countryCode))) {
+    if ((creating || address.countryCode !== undefined) && (typeof address.countryCode !== "string" || !countryCodes().has(address.countryCode))) {
       throw userError(400, ["address", "countryCode"], "Give a two-letter country code.", "INVALID");
     }
     input.address = {};

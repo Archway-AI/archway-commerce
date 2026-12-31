@@ -11,7 +11,7 @@
 // stays as the backstop that retries rows an inline send left pending.
 import { createHmac } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { waitUntil } from "@vercel/functions";
+import { waitUntil } from "../ops/vercel.ts";
 import { Hono } from "hono";
 import { editorialResource, publicEditorialFields } from "../catalog/editorial-notice.ts";
 import type { Db } from "../db/client.ts";

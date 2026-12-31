@@ -4,7 +4,10 @@ import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
+import { makeLimiter } from "../orders/rate-limit.ts";
+import type { LimiterFactory } from "../orders/rate-limit.ts";
 import { API_VERSION } from "./api-version.ts";
+import { clientRetryAfter, throttled } from "./client-limit.ts";
 import { escapeHtml } from "./html.ts";
 
 export type DiscoveryPayload = {
@@ -49,23 +52,24 @@ import { prefersHtml } from "./content-negotiation.ts";
 export { prefersHtml };
 
 function landingHtml(payload: DiscoveryPayload, nonce: string): string {
-  const rows: [string, string, boolean][] = [
+  const rows: [string, string, boolean, string?][] = [
     ["Health", payload.endpoints.health, true],
     ["Readiness", payload.endpoints.ready, true],
     ["Storefront GraphQL", payload.endpoints.storefrontGraphql, false],
     ["Admin GraphQL", payload.endpoints.adminGraphql, false],
     ["Admin REST API", payload.endpoints.adminApi, false],
-    ["UCP Business Profile", payload.endpoints.ucpProfile, true],
+    ["UCP Business Profile", payload.endpoints.ucpProfile, false, "verified shop host required"],
     ["Customer Accounts MCP", payload.endpoints.customerMcp, false],
   ];
   if (payload.endpoints.playground) {
     rows.push(["GraphQL Playground", payload.endpoints.playground, true]);
   }
-  const list = rows.map(([label, path, link]) => {
+  const list = rows.map(([label, path, link, note]) => {
     const safeLabel = escapeHtml(label);
     const safePath = escapeHtml(path);
     const value = link ? `<a href="${safePath}"><code>${safePath}</code></a>` : `<code>${safePath}</code>`;
-    return `<tr><th>${safeLabel}</th><td>${value}</td></tr>`;
+    const suffix = note ? ` <span class="note">(${escapeHtml(note)})</span>` : "";
+    return `<tr><th>${safeLabel}</th><td>${value}${suffix}</td></tr>`;
   }).join("");
 
   const playgroundCta = payload.endpoints.playground
@@ -87,6 +91,7 @@ body{margin:0;padding:2.5rem 1.25rem;font:15px/1.55 system-ui,-apple-system,Sego
 main{max-width:44rem;margin:0 auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1.75rem 2rem}
 h1{margin:0 0 .25rem;font-size:1.35rem;letter-spacing:-.01em}
 .meta{margin:0 0 1.25rem;color:var(--muted);font-size:.9rem}
+.note{color:var(--muted);font-size:.82rem}
 .badge{display:inline-block;padding:.15rem .5rem;border-radius:999px;background:var(--code);border:1px solid var(--line);font:600 .78rem/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 table{width:100%;border-collapse:collapse;margin:1rem 0 0}
 th,td{text-align:left;padding:.6rem .25rem;border-top:1px solid var(--line);vertical-align:baseline}
@@ -140,12 +145,18 @@ header{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;justify-content
 .preset:hover{border-color:var(--accent)}
 .run{border:0;background:var(--accent);color:#fff;padding:.45rem .95rem;border-radius:8px;font:600 13px/1.2 inherit;cursor:pointer}
 .run:disabled{opacity:.6;cursor:wait}
+.workspace{flex:1;display:flex;min-height:0}
 .grid{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);min-height:0}
 @media(max-width:900px){.grid{grid-template-columns:1fr}}
 .pane{background:var(--panel);display:flex;flex-direction:column;min-height:0;padding:.9rem 1.1rem;gap:.75rem}
 label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:.3rem}
 input,textarea{width:100%;background:var(--input);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:.55rem .7rem;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
 textarea{resize:vertical}
+.token-row{display:flex;gap:.4rem;align-items:stretch}
+.token-row input{flex:1;min-width:0}
+.token-row .preset{white-space:nowrap}
+.token-hint{margin-top:.3rem}
+.hidden{display:none!important}
 .query-wrap{display:flex;flex-direction:column;flex:1}
 #query{min-height:17rem;flex:1}
 #variables,#headers{min-height:4.5rem}
@@ -158,7 +169,23 @@ textarea{resize:vertical}
 pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:.85rem;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
 .cost{display:none;flex-wrap:wrap;gap:.5rem;padding:.55rem .75rem;border:1px solid var(--line);border-radius:8px;background:var(--input);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 .cost.visible{display:flex}
+.banner{display:none;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between;padding:.55rem .75rem;border:1px solid var(--ok);border-radius:8px;background:var(--input);font-size:13px}
+.banner.visible{display:flex}
+.banner a{display:inline-block;padding:.35rem .75rem;border-radius:6px;background:var(--ok);color:#fff;font-weight:600;text-decoration:none;font-size:12px}
+.banner a:hover{opacity:.9}
 .hint{color:var(--muted);font-size:12px}
+.schema-drawer{width:22rem;max-width:100%;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:.9rem 1rem;gap:.65rem}
+@media(max-width:1100px){.workspace{flex-direction:column}.schema-drawer{width:100%;border-left:0;border-top:1px solid var(--line);max-height:24rem}}
+.schema-head{display:flex;gap:.4rem;align-items:center;justify-content:space-between}
+.schema-head strong{font-size:13px}
+.schema-actions{display:flex;gap:.35rem}
+.schema-list{flex:1;overflow:auto;display:flex;flex-direction:column;gap:.35rem;padding-right:.2rem}
+.schema-type{border:1px solid var(--line);border-radius:6px;background:var(--input);padding:.35rem .55rem;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+.schema-type summary{cursor:pointer;font-weight:600;list-style-position:inside}
+.schema-kind{color:var(--muted);font-weight:400;margin-left:.35rem}
+.schema-fields{margin:.35rem 0 0;padding-left:.85rem;list-style:none;display:flex;flex-direction:column;gap:.2rem}
+.schema-fields li{color:var(--fg);word-break:break-word}
+.schema-field-type{color:var(--muted)}
 </style>
 </head>
 <body>
@@ -173,6 +200,8 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
       <button type="button" id="mode-storefront" aria-pressed="true">Storefront ${version}</button>
       <button type="button" id="mode-admin" aria-pressed="false">Admin ${version}</button>
     </div>
+    <button type="button" id="copy-curl" class="preset">Copy as curl</button>
+    <button type="button" id="toggle-schema" class="preset" aria-expanded="false" aria-controls="schema-drawer">Schema Explorer</button>
     <button type="button" id="run" class="run">Run (Ctrl/Cmd+Enter)</button>
   </div>
 </header>
@@ -183,51 +212,105 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   <button type="button" class="preset" data-preset="adminOrders">Admin Orders</button>
   <span class="hint" id="endpoint-label">POST ${escapeHtml(storefrontEndpoint)}</span>
 </div>
-<div class="grid">
-  <section class="pane">
-    <div>
-      <label for="token" id="token-label">X-Shopify-Storefront-Access-Token</label>
-      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste access token (kept in memory only)">
-    </div>
-    <div class="query-wrap">
-      <label for="query">Query / Mutation</label>
-      <textarea id="query" spellcheck="false"></textarea>
-    </div>
-    <div class="row">
+<div class="workspace">
+  <div class="grid">
+    <section class="pane">
       <div>
-        <label for="variables">Variables (JSON)</label>
-        <textarea id="variables" spellcheck="false">{}</textarea>
+        <label for="token" id="token-label">X-Shopify-Storefront-Access-Token</label>
+        <div class="token-row">
+          <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste access token (kept in memory only)">
+          <button type="button" id="toggle-token" class="preset" aria-pressed="false">Show</button>
+          <button type="button" id="fill-demo-token" class="preset">Fill demo token</button>
+        </div>
+        <div id="token-hint" class="hint token-hint"></div>
       </div>
-      <div>
-        <label for="headers">Extra Headers (JSON)</label>
-        <textarea id="headers" spellcheck="false">{}</textarea>
+      <div class="query-wrap">
+        <label for="query">Query / Mutation</label>
+        <textarea id="query" spellcheck="false"></textarea>
+      </div>
+      <div class="row">
+        <div>
+          <label for="variables">Variables (JSON)</label>
+          <textarea id="variables" spellcheck="false">{}</textarea>
+        </div>
+        <div>
+          <label for="headers">Extra Headers (JSON)</label>
+          <textarea id="headers" spellcheck="false">{}</textarea>
+        </div>
+      </div>
+    </section>
+    <section class="pane">
+      <div class="bar">
+        <div>
+          <span id="status" class="pill">Ready</span>
+          <span id="timing"></span>
+        </div>
+        <span id="meta"></span>
+      </div>
+      <div id="cost" class="cost" aria-label="Query cost"></div>
+      <div id="checkout-banner" class="banner" aria-live="polite"></div>
+      <pre id="output">// Press Run or Ctrl/Cmd+Enter to execute a GraphQL operation.</pre>
+    </section>
+  </div>
+  <aside id="schema-drawer" class="schema-drawer hidden" aria-label="Schema Explorer">
+    <div class="schema-head">
+      <strong>Schema Explorer</strong>
+      <div class="schema-actions">
+        <button type="button" id="schema-refresh" class="preset">Introspect</button>
+        <button type="button" id="schema-close" class="preset">Close</button>
       </div>
     </div>
-  </section>
-  <section class="pane">
-    <div class="bar">
-      <div>
-        <span id="status" class="pill">Ready</span>
-        <span id="timing"></span>
-      </div>
-      <span id="meta"></span>
-    </div>
-    <div id="cost" class="cost" aria-label="Query cost"></div>
-    <pre id="output">// Press Run or Ctrl/Cmd+Enter to execute a GraphQL operation.</pre>
-  </section>
+    <input id="schema-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter types &amp; fields...">
+    <div id="schema-status" class="hint">Open to introspect the selected endpoint.</div>
+    <div id="schema-list" class="schema-list"></div>
+  </aside>
 </div>
 <script nonce="${nonce}">
 (() => {
+  const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
   const ENDPOINTS = {
     storefront: {
       url: ${JSON.stringify(storefrontEndpoint)},
       header: "X-Shopify-Storefront-Access-Token",
+      envPlaceholder: "$ARCHWAY_STOREFRONT_TOKEN",
+      hint: "Click Fill demo token for the local seeded shop (prototype-not-a-secret). Kept in memory only.",
     },
     admin: {
       url: ${JSON.stringify(adminEndpoint)},
       header: "X-Shopify-Access-Token",
+      envPlaceholder: "$ARCHWAY_OWNER_KEY",
+      hint: "Paste your cmk_... owner key from quickstart (kept in memory only).",
     },
   };
+
+  const SENSITIVE_HEADERS = new Set([
+    "authorization",
+    "cookie",
+    "x-shopify-storefront-access-token",
+    "shopify-storefront-private-token",
+    "x-shopify-access-token",
+    "x-archway-admin-session",
+  ]);
+
+  const INTROSPECTION_QUERY = [
+    "query PlaygroundSchemaExplorer {",
+    "  __schema {",
+    "    queryType { name }",
+    "    mutationType { name }",
+    "    types {",
+    "      kind",
+    "      name",
+    "      fields {",
+    "        name",
+    "        args { name type { kind name ofType { kind name ofType { kind name } } } }",
+    "        type { kind name ofType { kind name ofType { kind name } } }",
+    "      }",
+    "      inputFields { name type { kind name ofType { kind name ofType { kind name } } } }",
+    "      enumValues { name }",
+    "    }",
+    "  }",
+    "}",
+  ].join("\\n");
 
   const PRESETS = {
     shopProducts: {
@@ -245,6 +328,13 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
         "      title",
         "      priceRange {",
         "        minVariantPrice { amount currencyCode }",
+        "      }",
+        "      variants(first: 2) {",
+        "        nodes {",
+        "          id",
+        "          title",
+        "          availableForSale",
+        "        }",
         "      }",
         "    }",
         "  }",
@@ -271,16 +361,23 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     adminOrders: {
       mode: "admin",
       query: [
-        "query AdminOrders {",
-        "  orders(first: 10) {",
+        "query AdminOverview {",
+        "  shop {",
+        "    name",
+        "    currencyCode",
+        "  }",
+        "  products(first: 5) {",
+        "    nodes {",
+        "      id",
+        "      title",
+        "      handle",
+        "      status",
+        "    }",
+        "  }",
+        "  orders(first: 5) {",
         "    nodes {",
         "      id",
         "      name",
-        "      createdAt",
-        "      displayFinancialStatus",
-        "      totalPriceSet {",
-        "        shopMoney { amount currencyCode }",
-        "      }",
         "    }",
         "  }",
         "}",
@@ -291,12 +388,21 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
 
   let mode = "storefront";
   const tokens = { storefront: "", admin: "" };
+  const schemaCache = { storefront: null, admin: null };
+  let copyTimer = null;
 
   const btnStorefront = document.getElementById("mode-storefront");
   const btnAdmin = document.getElementById("mode-admin");
   const btnRun = document.getElementById("run");
+  const btnCopyCurl = document.getElementById("copy-curl");
+  const btnToggleToken = document.getElementById("toggle-token");
+  const btnFillDemo = document.getElementById("fill-demo-token");
+  const btnToggleSchema = document.getElementById("toggle-schema");
+  const btnSchemaRefresh = document.getElementById("schema-refresh");
+  const btnSchemaClose = document.getElementById("schema-close");
   const tokenInput = document.getElementById("token");
   const tokenLabel = document.getElementById("token-label");
+  const tokenHint = document.getElementById("token-hint");
   const endpointLabel = document.getElementById("endpoint-label");
   const queryEl = document.getElementById("query");
   const variablesEl = document.getElementById("variables");
@@ -305,7 +411,12 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   const timingEl = document.getElementById("timing");
   const metaEl = document.getElementById("meta");
   const costEl = document.getElementById("cost");
+  const checkoutBannerEl = document.getElementById("checkout-banner");
   const outputEl = document.getElementById("output");
+  const schemaDrawer = document.getElementById("schema-drawer");
+  const schemaFilterEl = document.getElementById("schema-filter");
+  const schemaStatusEl = document.getElementById("schema-status");
+  const schemaListEl = document.getElementById("schema-list");
 
   function setMode(next) {
     tokens[mode] = tokenInput.value;
@@ -313,8 +424,14 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     btnStorefront.setAttribute("aria-pressed", String(mode === "storefront"));
     btnAdmin.setAttribute("aria-pressed", String(mode === "admin"));
     tokenLabel.textContent = ENDPOINTS[mode].header;
+    tokenHint.textContent = ENDPOINTS[mode].hint;
     endpointLabel.textContent = "POST " + ENDPOINTS[mode].url;
     tokenInput.value = tokens[mode];
+    btnFillDemo.classList.toggle("hidden", mode !== "storefront");
+    if (!schemaDrawer.classList.contains("hidden")) {
+      if (schemaCache[mode]) renderSchema(schemaCache[mode]);
+      else void loadSchema(false);
+    }
   }
 
   function applyPreset(name) {
@@ -323,6 +440,80 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     if (preset.mode !== mode) setMode(preset.mode);
     queryEl.value = preset.query;
     variablesEl.value = preset.variables;
+  }
+
+  function parseExtraHeaders() {
+    const rawHeaders = headersEl.value.trim();
+    if (!rawHeaders) return {};
+    const parsed = JSON.parse(rawHeaders);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Headers must be a JSON object");
+    }
+    return parsed;
+  }
+
+  function buildHeaders(extraHeaders) {
+    const reqHeaders = new Headers();
+    reqHeaders.set("Content-Type", "application/json");
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null) reqHeaders.set(k, String(v));
+    }
+    const token = tokenInput.value.trim();
+    if (token) reqHeaders.set(ENDPOINTS[mode].header, token);
+    return reqHeaders;
+  }
+
+  function safeCheckoutUrl(val) {
+    if (typeof val !== "string") return null;
+    const trimmed = val.trim();
+    const httpPrefix = "http:" + "//";
+    const httpsPrefix = "https:" + "//";
+    if (!trimmed.startsWith(httpPrefix) && !trimmed.startsWith(httpsPrefix)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function findCheckoutUrl(value, depth) {
+    if (!value || typeof value !== "object" || depth > 8) return null;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const hit = findCheckoutUrl(item, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof value.checkoutUrl === "string") {
+      const safe = safeCheckoutUrl(value.checkoutUrl);
+      if (safe) return safe;
+    }
+    for (const child of Object.values(value)) {
+      const hit = findCheckoutUrl(child, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function renderCheckoutBanner(parsed) {
+    checkoutBannerEl.replaceChildren();
+    const url = parsed && typeof parsed === "object" && parsed.data ? findCheckoutUrl(parsed.data, 0) : null;
+    if (!url) {
+      checkoutBannerEl.classList.remove("visible");
+      return;
+    }
+    const label = document.createElement("span");
+    label.textContent = "Hosted checkout URL returned by response";
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Open hosted checkout";
+    checkoutBannerEl.appendChild(label);
+    checkoutBannerEl.appendChild(link);
+    checkoutBannerEl.classList.add("visible");
   }
 
   function renderCost(parsed) {
@@ -355,6 +546,159 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     costEl.classList.add("visible");
   }
 
+  function shellSingleQuote(text) {
+    return "'" + String(text).replace(/'/g, "'\\\\''") + "'";
+  }
+
+  function buildCurlCommand() {
+    let variables = {};
+    try {
+      const rawVars = variablesEl.value.trim();
+      if (rawVars) variables = JSON.parse(rawVars);
+    } catch {}
+    let extra = {};
+    try { extra = parseExtraHeaders(); } catch {}
+    const endpoint = ENDPOINTS[mode];
+    const url = window.location.origin + endpoint.url;
+    const lines = [
+      "curl -sS -X POST " + shellSingleQuote(url) + " \\\\",
+      '  -H "Content-Type: application/json" \\\\',
+      '  -H "' + endpoint.header + ": " + endpoint.envPlaceholder + '" \\\\',
+    ];
+    for (const [k, v] of Object.entries(extra)) {
+      if (SENSITIVE_HEADERS.has(k.toLowerCase()) || k.toLowerCase() === "content-type") continue;
+      if (v === undefined || v === null) continue;
+      lines.push("  -H " + shellSingleQuote(k + ": " + String(v)) + " \\\\");
+    }
+    lines.push("  --data-raw " + shellSingleQuote(JSON.stringify({ query: queryEl.value, variables })));
+    return lines.join("\\n");
+  }
+
+  async function copyAsCurl() {
+    const cmd = buildCurlCommand();
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(cmd);
+      } else {
+        const tmp = document.createElement("textarea");
+        tmp.value = cmd;
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand("copy");
+        tmp.remove();
+      }
+      btnCopyCurl.textContent = "Copied curl";
+    } catch {
+      btnCopyCurl.textContent = "Copy failed";
+    }
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { btnCopyCurl.textContent = "Copy as curl"; }, 1800);
+  }
+
+  function formatTypeRef(ref) {
+    if (!ref) return "Unknown";
+    if (ref.kind === "NON_NULL") return formatTypeRef(ref.ofType) + "!";
+    if (ref.kind === "LIST") return "[" + formatTypeRef(ref.ofType) + "]";
+    return ref.name || "Unknown";
+  }
+
+  function renderSchema(schema) {
+    schemaListEl.replaceChildren();
+    const filter = schemaFilterEl.value.trim().toLowerCase();
+    const queryName = schema.queryType && schema.queryType.name;
+    const mutationName = schema.mutationType && schema.mutationType.name;
+    const visibleTypes = (schema.types || []).filter((t) => t && t.name && !t.name.startsWith("__"));
+    visibleTypes.sort((a, b) => {
+      const rank = (name) => (name === queryName ? 0 : name === mutationName ? 1 : 2);
+      const diff = rank(a.name) - rank(b.name);
+      return diff !== 0 ? diff : a.name.localeCompare(b.name);
+    });
+
+    let renderedCount = 0;
+    const MAX_TYPES = 120;
+    for (const type of visibleTypes) {
+      const nameMatches = !filter || type.name.toLowerCase().includes(filter);
+      const rawItems = type.fields || type.inputFields || type.enumValues || [];
+      const matchingItems = nameMatches
+        ? rawItems
+        : rawItems.filter((item) => item && item.name && item.name.toLowerCase().includes(filter));
+      if (!nameMatches && matchingItems.length === 0) continue;
+      if (renderedCount >= MAX_TYPES) break;
+      renderedCount++;
+
+      const details = document.createElement("details");
+      details.className = "schema-type";
+      if ((type.name === queryName || type.name === mutationName) && (!filter || matchingItems.length > 0)) {
+        details.open = true;
+      } else if (filter && matchingItems.length > 0) {
+        details.open = true;
+      }
+
+      const summary = document.createElement("summary");
+      summary.textContent = type.name;
+      const kindSpan = document.createElement("span");
+      kindSpan.className = "schema-kind";
+      kindSpan.textContent = type.kind;
+      summary.appendChild(kindSpan);
+      details.appendChild(summary);
+
+      if (matchingItems.length > 0) {
+        const ul = document.createElement("ul");
+        ul.className = "schema-fields";
+        for (const item of matchingItems.slice(0, 60)) {
+          const li = document.createElement("li");
+          const args = Array.isArray(item.args) && item.args.length
+            ? "(" + item.args.map((a) => a.name + ": " + formatTypeRef(a.type)).join(", ") + ")"
+            : "";
+          li.textContent = item.name + args;
+          if (item.type) {
+            const typeSpan = document.createElement("span");
+            typeSpan.className = "schema-field-type";
+            typeSpan.textContent = ": " + formatTypeRef(item.type);
+            li.appendChild(typeSpan);
+          }
+          ul.appendChild(li);
+        }
+        details.appendChild(ul);
+      }
+      schemaListEl.appendChild(details);
+    }
+    schemaStatusEl.textContent = renderedCount
+      ? "Showing " + renderedCount + " of " + visibleTypes.length + " types (" + mode + ")"
+      : "No matching types or fields.";
+  }
+
+  async function loadSchema(force) {
+    if (!force && schemaCache[mode]) {
+      renderSchema(schemaCache[mode]);
+      return;
+    }
+    let extra = {};
+    try { extra = parseExtraHeaders(); } catch {}
+    const reqHeaders = buildHeaders(extra);
+    schemaStatusEl.textContent = "Introspecting " + ENDPOINTS[mode].url + "...";
+    schemaListEl.replaceChildren();
+    try {
+      const res = await fetch(ENDPOINTS[mode].url, {
+        method: "POST",
+        headers: reqHeaders,
+        body: JSON.stringify({ query: INTROSPECTION_QUERY }),
+      });
+      const parsed = await res.json().catch(() => null);
+      const schema = parsed && parsed.data && parsed.data.__schema;
+      if (!res.ok || !schema) {
+        const msg = (parsed && parsed.errors && parsed.errors[0] && parsed.errors[0].message)
+          || ("HTTP " + res.status + " (enter a valid token to introspect)");
+        schemaStatusEl.textContent = "Introspection failed: " + msg;
+        return;
+      }
+      schemaCache[mode] = schema;
+      renderSchema(schema);
+    } catch (err) {
+      schemaStatusEl.textContent = "Introspection error: " + String(err);
+    }
+  }
+
   async function runQuery() {
     let variables = {};
     const rawVars = variablesEl.value.trim();
@@ -370,25 +714,16 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     }
 
     let extraHeaders = {};
-    const rawHeaders = headersEl.value.trim();
-    if (rawHeaders) {
-      try {
-        const parsed = JSON.parse(rawHeaders);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Headers must be a JSON object");
-        }
-        extraHeaders = parsed;
-      } catch (err) {
-        statusEl.textContent = "Invalid Headers JSON";
-        statusEl.className = "pill err";
-        outputEl.textContent = String(err);
-        return;
-      }
+    try {
+      extraHeaders = parseExtraHeaders();
+    } catch (err) {
+      statusEl.textContent = "Invalid Headers JSON";
+      statusEl.className = "pill err";
+      outputEl.textContent = String(err);
+      return;
     }
 
-    const reqHeaders = Object.assign({ "Content-Type": "application/json" }, extraHeaders);
-    const token = tokenInput.value.trim();
-    if (token) reqHeaders[ENDPOINTS[mode].header] = token;
+    const reqHeaders = buildHeaders(extraHeaders);
 
     btnRun.disabled = true;
     statusEl.textContent = "Running...";
@@ -396,6 +731,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     timingEl.textContent = "";
     metaEl.textContent = "";
     costEl.classList.remove("visible");
+    checkoutBannerEl.classList.remove("visible");
 
     const started = performance.now();
     try {
@@ -417,6 +753,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
       const apiVer = res.headers.get("x-shopify-api-version");
       metaEl.textContent = [apiVer ? "api=" + apiVer : "", reqId ? "req=" + reqId : ""].filter(Boolean).join(" ");
       renderCost(parsed);
+      renderCheckoutBanner(parsed);
       outputEl.textContent = parsed ? JSON.stringify(parsed, null, 2) : raw;
     } catch (err) {
       statusEl.textContent = "Network Error";
@@ -430,6 +767,32 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
   btnStorefront.addEventListener("click", () => setMode("storefront"));
   btnAdmin.addEventListener("click", () => setMode("admin"));
   btnRun.addEventListener("click", runQuery);
+  btnCopyCurl.addEventListener("click", () => void copyAsCurl());
+  btnToggleToken.addEventListener("click", () => {
+    const showing = tokenInput.type === "text";
+    tokenInput.type = showing ? "password" : "text";
+    btnToggleToken.textContent = showing ? "Show" : "Hide";
+    btnToggleToken.setAttribute("aria-pressed", String(!showing));
+  });
+  btnFillDemo.addEventListener("click", () => {
+    if (mode !== "storefront") setMode("storefront");
+    tokenInput.value = DEMO_STOREFRONT_TOKEN;
+    tokens.storefront = DEMO_STOREFRONT_TOKEN;
+    tokenInput.focus();
+  });
+  btnToggleSchema.addEventListener("click", () => {
+    const open = schemaDrawer.classList.toggle("hidden") === false;
+    btnToggleSchema.setAttribute("aria-expanded", String(open));
+    if (open) void loadSchema(false);
+  });
+  btnSchemaRefresh.addEventListener("click", () => void loadSchema(true));
+  btnSchemaClose.addEventListener("click", () => {
+    schemaDrawer.classList.add("hidden");
+    btnToggleSchema.setAttribute("aria-expanded", "false");
+  });
+  schemaFilterEl.addEventListener("input", () => {
+    if (schemaCache[mode]) renderSchema(schemaCache[mode]);
+  });
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => applyPreset(btn.getAttribute("data-preset")));
   });
@@ -440,6 +803,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     }
   });
 
+  setMode("storefront");
   applyPreset("shopProducts");
 })();
 </script>
@@ -447,8 +811,13 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
 </html>`;
 }
 
-export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env): Hono {
+const READY_CACHE_MS = 1500;
+
+export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env, limiter: LimiterFactory = makeLimiter): Hono {
   const app = new Hono();
+  const readyLimiter = limiter({ name: "ready-probe", max: 60, windowMs: 60_000 });
+  let readyInFlight: Promise<boolean> | undefined;
+  let readyOkUntil = 0;
 
   app.get("/", (c) => {
     const payload = discoveryPayload(env);
@@ -470,12 +839,27 @@ export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env): H
   app.get("/ready", async (c) => {
     c.header("Cache-Control", "no-store");
     c.header("X-Content-Type-Options", "nosniff");
-    try {
-      await db.execute(sql`select 1`);
+    const wait = await clientRetryAfter(c, readyLimiter);
+    if (wait) return throttled(c, wait);
+    if (performance.now() < readyOkUntil) {
       return c.json({ ok: true }, 200);
-    } catch {
-      return c.json({ ok: false }, 503);
     }
+    if (!readyInFlight) {
+      readyInFlight = (async () => {
+        try {
+          await db.execute(sql`select 1`);
+          readyOkUntil = performance.now() + READY_CACHE_MS;
+          return true;
+        } catch {
+          readyOkUntil = 0;
+          return false;
+        } finally {
+          readyInFlight = undefined;
+        }
+      })();
+    }
+    const ok = await readyInFlight;
+    return c.json({ ok }, ok ? 200 : 503);
   });
 
   app.get("/playground", (c) => {

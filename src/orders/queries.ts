@@ -256,17 +256,19 @@ export async function listOrders(db: Queryable, orgId: string, opts: ListOptions
 
   const rows = await db.select().from(orders).where(and(...where)).orderBy(...orderBy).limit(limit + 1);
   const page = rows.slice(0, limit);
-  const counts = page.length
-    ? await db.select({ orderId: orderLines.orderId, n: sql<number>`count(*)::int`, items: sql<number>`coalesce(sum(${orderLines.quantity}), 0)::int` }).from(orderLines)
-      .where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, page.map((o) => o.id)))).groupBy(orderLines.orderId)
-    : [];
-  const byOrder = new Map(counts.map((c) => [c.orderId, c]));
-  // The customer's name for the list (a person's name, or null: the admin then says "No customer"), one lookup for the page.
   const customerIds = [...new Set(page.map((o) => o.customerId).filter((id): id is string => id !== null))];
-  const people = customerIds.length
-    ? await db.select({ id: customers.id, first: customers.firstName, last: customers.lastName }).from(customers)
-      .where(and(eq(customers.orgId, orgId), inArray(customers.id, customerIds)))
-    : [];
+  // Line counts and customer names for the page are independent; run them together.
+  const [counts, people] = await Promise.all([
+    page.length
+      ? db.select({ orderId: orderLines.orderId, n: sql<number>`count(*)::int`, items: sql<number>`coalesce(sum(${orderLines.quantity}), 0)::int` }).from(orderLines)
+        .where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, page.map((o) => o.id)))).groupBy(orderLines.orderId)
+      : Promise.resolve([]),
+    customerIds.length
+      ? db.select({ id: customers.id, first: customers.firstName, last: customers.lastName }).from(customers)
+        .where(and(eq(customers.orgId, orgId), inArray(customers.id, customerIds)))
+      : Promise.resolve([]),
+  ]);
+  const byOrder = new Map(counts.map((c) => [c.orderId, c]));
   const nameOf = new Map(people.map((p) => [p.id, [p.first, p.last].filter(Boolean).join(" ") || null]));
   return {
     orders: page.map((o) => ({

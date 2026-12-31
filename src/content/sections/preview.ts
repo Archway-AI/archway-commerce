@@ -51,6 +51,7 @@ export function registerPreviewRead(app: Hono, db: Db) {
   const read = async (c: Context) => {
     c.header("Cache-Control", "private, no-store");
     c.header("Referrer-Policy", "no-referrer");
+    c.header("X-Content-Type-Options", "nosniff");
     const missing = () => c.json({ error: "Preview not found or expired" }, 404);
     const orgId = c.req.param("orgId") ?? "", token = c.req.query("token") ?? "";
     if (!ORG.test(orgId) || !/^[A-Za-z0-9_-]{43}$/.test(token)) return missing();

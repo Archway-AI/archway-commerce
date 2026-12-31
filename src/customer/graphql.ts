@@ -7,19 +7,21 @@
 // `Authorization` carries the access token itself, with no `Bearer` (Hydrogen sends it that way; a `Bearer ` prefix is accepted too).
 // The customer comes from the token and from nothing in the query, so a query cannot name another customer's data.
 import { readFileSync } from "node:fs";
-import { buildSchema as buildGraphqlSchema, experimentalExecuteIncrementally, extendSchema, isListType, isNonNullType, isObjectType, parse } from "graphql";
+import { buildSchema as buildGraphqlSchema, experimentalExecuteIncrementally, extendSchema, getOperationAST, isListType, isNonNullType, isObjectType, parse } from "graphql";
 import type { GraphQLOutputType, GraphQLSchema } from "graphql";
 import { checkedDocument } from "../http/document-cache.ts";
 import { MAX_LIST_VALUES, argumentLimitError, budgetError, budgetOf, countListValues, limitRootLookups, listValuesError, readBounded, responseSizeError } from "../http/query-budget.ts";
 import { rejectUnsupportedRoots } from "../http/unsupported-roots.ts";
 import { Hono } from "hono";
+import { withReadOnlyOrgTx, withTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { parseGid } from "../format.ts";
 import { clientQueryError, safeGraphqlResult } from "../ops/http.ts";
+import { makeLimiter } from "../orders/rate-limit.ts";
+import type { LimiterFactory } from "../orders/rate-limit.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { calculateAccountReturn, addressRowNode, customerNode, loadCustomer, loadOrder, orderDiscountsForAccount, orderLinesForAccount, orderNode, plainId, returnForAccount, returnNode, shopCurrency, once } from "./account.ts";
 import { UserError } from "../admin/input.ts";
-import { withTx } from "../db/client.ts";
 import { draftOrderForAccount } from "./draft-orders.ts";
 import { reasonOfDefinitionId } from "../returns/reasons.ts";
 import { parseRequestBody, requestReturn } from "../returns/store.ts";
@@ -229,8 +231,9 @@ export function customerAccountSchema(): Promise<GraphQLSchema> {
 
 const unauthorized = () => ({ errors: [{ message: "Unauthorized", extensions: { code: "UNAUTHORIZED" } }] });
 
-export function customerAccountRoutes(db: Db, deps: CustomerDeps): Hono {
+export function customerAccountRoutes(db: Db, deps: CustomerDeps, limiter: LimiterFactory = makeLimiter): Hono {
   const app = new Hono();
+  const perSession = limiter({ name: "customer-account-graphql", max: 120, windowMs: 60_000, now: () => deps.now().getTime() });
   app.use("*", orgScope());
   app.post("/:shopId{[0-9]{1,18}}/account/customer/api/:version/graphql", async (c) => {
     const unsupported = unsupportedVersion(c);
@@ -244,6 +247,10 @@ export function customerAccountRoutes(db: Db, deps: CustomerDeps): Hono {
     bindOrg(principal.orgId);
     // A token granted sign-in only (no customer-account-api:full) is a real session, but it opens nothing here (M8).
     if (!principal.scope.split(" ").includes(ACCOUNT_SCOPE)) return c.json({ errors: [{ message: "Forbidden: this token was not granted customer-account-api:full", extensions: { code: "FORBIDDEN" } }] }, 403);
+    const wait = await perSession.consume(`${principal.orgId}:${principal.sessionId}`);
+    if (wait > 0) {
+      return c.json({ errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }] }, 429, { "Retry-After": String(wait), "Cache-Control": "no-store" });
+    }
 
     const raw = await readBounded(c.req.raw);
     if (raw === null) return c.json({ errors: [{ message: "Request body is too large", extensions: { code: "PAYLOAD_TOO_LARGE" } }] }, 413);
@@ -261,9 +268,13 @@ export function customerAccountRoutes(db: Db, deps: CustomerDeps): Hono {
     if (tooBig) return c.json({ errors: [tooBig] });
 
     const ctx: AccountCtx = { db, deps, secret: requireSecret(deps), principal, memo: new Map() };
-    const result = await experimentalExecuteIncrementally({
-      schema, document, variableValues: body.variables ?? {}, operationName: body.operationName ?? null, contextValue: ctx, fieldResolver,
+    const operationName = body.operationName ?? null;
+    const execute = () => experimentalExecuteIncrementally({
+      schema, document, variableValues: body.variables ?? {}, operationName, contextValue: ctx, fieldResolver,
     });
+    const result = await (getOperationAST(document, operationName)?.operation === "query"
+      ? withReadOnlyOrgTx(db, principal.orgId, execute)
+      : execute());
     if ("initialResult" in result) return c.json({ errors: [{ message: "@defer and @stream are not supported" }] });
     const overCount = listValuesError(ctx, MAX_LIST_VALUES.customer, document, body.operationName ?? null);
     if (overCount) return c.json({ errors: [overCount] });

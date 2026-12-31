@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { after, before, describe, test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
@@ -8,7 +9,9 @@ import type { Db } from "../db/client.ts";
 import { ASSETS, assetUrl, compressedAsset, STRIPE_ENTRY } from "../checkout/asset-names.ts";
 import { signPayload, verifyEvent } from "../checkout/stripe.ts";
 import { seedShop, testDatabase } from "../checkout/test-support.ts";
+import { createKey } from "../governance/keys.ts";
 import { hostAllowed, urlPolicyFrom } from "../notifications/url-policy.ts";
+import { makeLimiter } from "../orders/rate-limit.ts";
 import { createShopApp } from "../server.ts";
 import { API_VERSION } from "./api-version.ts";
 import { discoveryRoutes, isPlaygroundEnabled, prefersHtml } from "./discovery.ts";
@@ -54,7 +57,11 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     t = await testDatabase("discovery");
     const seeded = await seedShop(t.db);
     shopName = "Secret Tenant Boutique 999";
-    await t.pool.query("update base.cm__shops set name = $1 where org_id = $2", [shopName, seeded.orgId]);
+    await t.pool.query("update base.cm__shops set name = $1, storefront_token_sha256 = $2 where org_id = $3", [
+      shopName,
+      createHash("sha256").update("prototype-not-a-secret").digest("hex"),
+      seeded.orgId,
+    ]);
     assert.ok(seeded.orgId);
   });
   after(() => t.drop());
@@ -107,8 +114,68 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     const body = await res.text();
     assert.ok(body.includes(`/api/${API_VERSION}/graphql.json`));
     assert.ok(body.includes("/playground"));
+    assert.ok(!body.includes('<a href="/.well-known/ucp">'), "UCP profile must not be a clickable 404 link on shopless localhost");
+    assert.ok(body.includes("<code>/.well-known/ucp</code>"));
+    assert.match(body, /verified shop host required/i);
     assert.ok(!body.includes(shopName));
     assert.doesNotMatch(body, /https?:\/\//i, "landing page must not reference external CDNs");
+  });
+
+  test("GET /ready coalesces concurrent probes, caches ok briefly, never caches failure, and throttles per IP", async () => {
+    let calls = 0;
+    let healthy = true;
+    let releaseProbe: (() => void) | undefined;
+    const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
+    const gatedDb = {
+      execute: async () => {
+        calls++;
+        if (calls === 1) await probeGate;
+        if (!healthy) throw new Error("db unreachable");
+        return { rows: [{ "?column?": 1 }] };
+      },
+    } as unknown as Db;
+
+    const app = discoveryRoutes(gatedDb, { NODE_ENV: "development" }, (spec) => makeLimiter({ ...spec, max: 6 }));
+    const req = (ip = "198.51.100.10") => app.request("/ready", undefined, { incoming: { socket: { remoteAddress: ip } } });
+
+    // 4 concurrent requests coalesce into a single DB probe.
+    const burst = Promise.all([req("198.51.100.1"), req("198.51.100.2"), req("198.51.100.3"), req("198.51.100.4")]);
+    releaseProbe!();
+    const responses = await burst;
+    for (const res of responses) {
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { ok: true });
+    }
+    assert.equal(calls, 1, "concurrent /ready probes must coalesce into 1 DB execution");
+
+    // Subsequent call within the 1500ms window reuses the cached healthy result.
+    assert.equal((await req("198.51.100.5")).status, 200);
+    assert.equal(calls, 1);
+
+    // Rate limit enforces per-client IP cap cleanly.
+    const limitedIp = "198.51.100.77";
+    for (let i = 0; i < 6; i++) assert.equal((await req(limitedIp)).status, 200);
+    const blocked = await req(limitedIp);
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+
+    // Failed DB probes are never cached as healthy and recover immediately once DB returns.
+    let failCalls = 0;
+    let isUp = false;
+    const flakyDb = {
+      execute: async () => {
+        failCalls++;
+        if (!isUp) throw new Error("down");
+        return { rows: [{ "?column?": 1 }] };
+      },
+    } as unknown as Db;
+    const flakyApp = discoveryRoutes(flakyDb, { NODE_ENV: "development" });
+    assert.equal((await flakyApp.request("/ready")).status, 503);
+    assert.equal((await flakyApp.request("/ready")).status, 503);
+    assert.equal(failCalls, 2, "failed probes must not be cached");
+    isUp = true;
+    assert.equal((await flakyApp.request("/ready")).status, 200);
+    assert.equal(failCalls, 3);
   });
 
   test("GET /ready returns 200 {ok:true} when DB is reachable and 503 {ok:false} without error details when DB fails", async () => {
@@ -156,8 +223,50 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.ok(html.includes("Admin Orders"));
     assert.ok(html.includes("X-Shopify-Storefront-Access-Token"));
     assert.ok(html.includes("X-Shopify-Access-Token"));
+    assert.ok(html.includes("Fill demo token"));
+    assert.ok(html.includes("prototype-not-a-secret"));
+    assert.ok(html.includes("Paste your cmk_... owner key from quickstart"));
+    assert.ok(html.includes("new Headers()"));
+    assert.ok(html.includes("variants(first: 2)"));
+    assert.ok(html.includes("Open hosted checkout"));
+    assert.ok(html.includes("Copy as curl"));
+    assert.ok(html.includes("$ARCHWAY_STOREFRONT_TOKEN"));
+    assert.ok(html.includes("$ARCHWAY_OWNER_KEY"));
+    assert.ok(html.includes("Schema Explorer"));
+    assert.ok(html.includes("__schema"));
+    assert.ok(html.includes("currencyCode"));
+    assert.ok(html.includes("products(first: 5)"));
     assert.doesNotMatch(html, /https?:\/\//i, "playground must not load external CDNs");
     assert.doesNotMatch(html, /\sstyle="/i, "playground must not use inline style attributes blocked by nonce CSP");
+
+    // Verify the Admin preset query and Schema Explorer introspection query execute against live endpoints.
+    const { rows: [shopRow] } = await t.pool.query<{ org_id: string }>("select org_id from base.cm__shops limit 1");
+    const owner = await createKey(t.db, { orgId: shopRow.org_id, kind: "person", role: "owner", display: "Playground Owner" });
+    const adminPresetRes = await app.request(`/admin/api/${API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Shopify-Access-Token": owner.key },
+      body: JSON.stringify({
+        query: "query AdminOverview { shop { name currencyCode } products(first: 5) { nodes { id title handle status } } orders(first: 5) { nodes { id name } } }",
+      }),
+    });
+    assert.equal(adminPresetRes.status, 200);
+    const adminPresetJson = await adminPresetRes.json() as { data?: { shop?: { name: string; currencyCode: string }; products?: { nodes: unknown[] }; orders?: { nodes: unknown[] } }; errors?: unknown[]; extensions?: { cost?: { requestedQueryCost: number } } };
+    assert.equal(adminPresetJson.errors, undefined);
+    assert.equal(adminPresetJson.data?.shop?.name, shopName);
+    assert.ok((adminPresetJson.data?.products?.nodes.length ?? 0) >= 1);
+    assert.ok(typeof adminPresetJson.extensions?.cost?.requestedQueryCost === "number");
+
+    const introspectQuery = "query PlaygroundSchemaExplorer { __schema { queryType { name } mutationType { name } types { kind name fields { name args { name type { kind name ofType { kind name ofType { kind name } } } } type { kind name ofType { kind name ofType { kind name } } } } inputFields { name type { kind name ofType { kind name ofType { kind name } } } } enumValues { name } } } }";
+    const sfIntrospect = await app.request(`/api/${API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Shopify-Storefront-Access-Token": "prototype-not-a-secret" },
+      body: JSON.stringify({ query: introspectQuery }),
+    });
+    assert.equal(sfIntrospect.status, 200);
+    const sfIntrospectJson = await sfIntrospect.json() as { data?: { __schema?: { queryType?: { name: string }; types?: unknown[] } }; errors?: unknown[] };
+    assert.equal(sfIntrospectJson.errors, undefined);
+    assert.equal(sfIntrospectJson.data?.__schema?.queryType?.name, "QueryRoot");
+    assert.ok((sfIntrospectJson.data?.__schema?.types?.length ?? 0) > 20);
   });
 
   test("GET /playground returns 404 in production unless ARCHWAY_ENABLE_PLAYGROUND=1", async () => {
@@ -218,6 +327,11 @@ describe("startup diagnostics, checkout asset compression, webhook crypto, and u
     });
     assert.equal(run.status, 1);
     assert.match(run.stderr, /Missing DATABASE_URL/);
+    assert.match(run.stderr, /\.\/scripts\/quickstart\.sh/);
+    assert.match(run.stderr, /127\.0\.0\.1:54417:5432/);
+    assert.match(run.stderr, /POSTGRES_PASSWORD=dev/);
+    assert.match(run.stderr, /postgres:18/);
+    assert.doesNotMatch(run.stderr, /docker compose up -d db/);
     assert.doesNotMatch(run.stderr, /\n\s+at\s+/, "must not dump a raw stack trace");
   });
 

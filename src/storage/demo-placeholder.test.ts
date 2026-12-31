@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { DEMO_PLACEHOLDER_HEADERS, demoPlaceholderRoutes, isValidDemoPlaceholderParams, renderDemoPlaceholderSvg } from "./demo-placeholder.ts";
 
 describe("demoPlaceholderRoutes", () => {
@@ -95,5 +96,41 @@ describe("demoPlaceholderRoutes", () => {
       rendered.add(svg);
     }
     assert.ok(rendered.size >= 30, `expected high visual diversity across 40 slugs, got ${rendered.size} unique SVGs`);
+  });
+
+  test("returns deterministic strong ETag, 304 on If-None-Match, and br/gzip negotiation", async () => {
+    const url = "http://127.0.0.1:4318/media/demo/catalog/etag-demo.svg";
+    const plain = await app.request(url);
+    assert.equal(plain.status, 200);
+    const plainEtag = plain.headers.get("etag");
+    assert.match(plainEtag ?? "", /^"[a-f0-9]{24}"$/);
+    assert.match(plain.headers.get("vary") ?? "", /\bAccept-Encoding\b/i);
+    const expectedSvg = await plain.text();
+
+    // Conditional request with matching ETag returns 304 with empty body.
+    const notMod = await app.request(url, { headers: { "if-none-match": plainEtag! } });
+    assert.equal(notMod.status, 304);
+    assert.equal(notMod.headers.get("etag"), plainEtag);
+    assert.equal(await notMod.text(), "");
+
+    // Same stem with another extension produces the exact same ETag.
+    const asPng = await app.request("http://127.0.0.1:4318/media/demo/catalog/etag-demo.png");
+    assert.equal(asPng.headers.get("etag"), plainEtag);
+
+    // Brotli and gzip negotiation compress accurately and support conditional 304.
+    const brRes = await app.request(url, { headers: { "accept-encoding": "gzip, br" } });
+    assert.equal(brRes.status, 200);
+    assert.equal(brRes.headers.get("content-encoding"), "br");
+    const brEtag = brRes.headers.get("etag");
+    assert.match(brEtag ?? "", /^"[a-f0-9]{24}-br"$/);
+    const brBuf = Buffer.from(await brRes.arrayBuffer());
+    assert.ok(brBuf.byteLength < Buffer.byteLength(expectedSvg));
+    assert.equal(brotliDecompressSync(brBuf).toString("utf8"), expectedSvg);
+    assert.equal((await app.request(url, { headers: { "accept-encoding": "br", "if-none-match": brEtag! } })).status, 304);
+
+    const gzRes = await app.request(url, { headers: { "accept-encoding": "gzip, br;q=0" } });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers.get("content-encoding"), "gzip");
+    assert.equal(gunzipSync(Buffer.from(await gzRes.arrayBuffer())).toString("utf8"), expectedSvg);
   });
 });

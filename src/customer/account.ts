@@ -10,11 +10,12 @@ import { negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
-import { lineStates } from "../orders/state.ts";
+import { orderedQuantity } from "../orders/state.ts";
+import { tickBatch } from "../catalog/loaders.ts";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { withTx, type Db } from "../db/client.ts";
 import {
-  customerAddresses, customers, fulfillmentLines, fulfillments, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions, refunds, shops, variants,
+  customerAddresses, customers, fulfillmentLines, fulfillments, media, orderDiscounts, orderEdits, orderLines, orders, paymentTransactions, refundLines, refunds, shops, variants,
 } from "../db/schema.ts";
 import { gid, iso, money, parseGid } from "../format.ts";
 import { exponentsOf, shopShare, shopSharesInRun } from "../markets/convert.ts";
@@ -50,6 +51,19 @@ export const once = <T>(ctx: AccountCtx, key: string, load: () => Promise<T>): P
   if (!hit) ctx.memo.set(key, (hit = load()));
   return hit;
 };
+
+const requestBatches = new WeakMap<Map<string, Promise<unknown>>, Map<string, (id: string) => Promise<unknown>>>();
+
+function batcher<V>(ctx: AccountCtx, name: string, load: (ids: string[]) => Promise<Map<string, V>>): (id: string) => Promise<V | undefined> {
+  let map = requestBatches.get(ctx.memo);
+  if (!map) requestBatches.set(ctx.memo, (map = new Map()));
+  let fn = map.get(name) as ((id: string) => Promise<V | undefined>) | undefined;
+  if (!fn) {
+    fn = tickBatch(load);
+    map.set(name, fn as (id: string) => Promise<unknown>);
+  }
+  return fn;
+}
 
 /** An id as a storefront may hand it back: Next.js route parameters keep their percent-encoding, so `gid%3A%2F%2F...` is read as `gid://...`. */
 export const plainId = (id: string): string => {
@@ -105,10 +119,11 @@ export function connection<T>(items: T[], args: PageArgs, keyOf: (item: T) => st
 
 // ---- addresses --------------------------------------------------------------------------------------------
 
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+let cachedRegionNames: Intl.DisplayNames | undefined;
+const getRegionNames = () => (cachedRegionNames ??= new Intl.DisplayNames(["en"], { type: "region" }));
 const countryName = (code: string | null): string | null => {
   if (!code) return null;
-  try { return regionNames.of(code) ?? code; } catch { return code; }
+  try { return getRegionNames().of(code) ?? code; } catch { return code; }
 };
 
 type AddressFields = {
@@ -230,38 +245,153 @@ const STILL_COLUMNS = {
   height: sql<number | null>`case when ${media.kind} = 'image' then ${media.height} else ${media.previewHeight} end`,
 };
 
-async function linesOf(ctx: AccountCtx, order: OrderRow) {
+type LineEntry = {
+  line: typeof orderLines.$inferSelect;
+  refundableQuantity: number;
+  image: { url: string; alt: string | null; width: number | null; height: number | null } | null;
+};
+
+async function linesOf(ctx: AccountCtx, order: OrderRow): Promise<LineEntry[]> {
   return once(ctx, `lines:${order.id}`, async () => {
-    const { orgId } = ctx.principal;
-    // A line an order edit took to zero is no longer on the order; a line it added is.
-    const states = (await lineStates(ctx.db, orgId, order.id))
-      .filter((s) => s.line.editedQuantity !== 0)
-      .sort((a, b) => a.line.productTitle.localeCompare(b.line.productTitle)
-        || a.line.variantTitle.localeCompare(b.line.variantTitle)
-        || a.line.id.localeCompare(b.line.id));
-    const rows = states.map((s) => s.line);
-    const variantIds = rows.flatMap((l) => (l.variantId ? [l.variantId] : []));
-    const productIds = rows.flatMap((l) => (l.productId ? [l.productId] : []));
-    const own = variantIds.length ? await ctx.db.select({ variantId: variants.id, ...STILL_COLUMNS })
-      .from(variants).innerJoin(media, and(eq(media.orgId, variants.orgId), eq(media.id, variants.mediaId)))
-      .where(and(eq(variants.orgId, orgId), inArray(variants.id, variantIds), hasStill(sql`${media}`))) : [];
-    const first = productIds.length ? await ctx.db.select({ productId: media.productId, ...STILL_COLUMNS })
-      .from(media).where(and(eq(media.orgId, orgId), inArray(media.productId, productIds), hasStill(sql`${media}`))).orderBy(sql`(${media.kind} = 'image') desc`, asc(media.position)) : [];
-    const ownBy = new Map(own.map((m) => [m.variantId, m]));
-    const firstBy = new Map<string, (typeof first)[number]>();
-    for (const m of first) if (m.productId && !firstBy.has(m.productId)) firstBy.set(m.productId, m);
-    return states.map((s) => ({
-      line: s.line,
-      refundableQuantity: s.refundableQuantity,
-      image: (s.line.variantId && ownBy.get(s.line.variantId)) || (s.line.productId && firstBy.get(s.line.productId)) || null,
-    }));
+    const load = batcher<LineEntry[]>(ctx, "order-lines", async (orderIds) => {
+      const { orgId } = ctx.principal;
+      const [allLines, refundSums] = await Promise.all([
+        ctx.db.select().from(orderLines)
+          .where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, orderIds))),
+        ctx.db.select({
+          orderLineId: refundLines.orderLineId,
+          refunded: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refunds.status} <> 'failed'), 0)::int`,
+        }).from(refundLines)
+          .innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
+          .where(and(
+            eq(refundLines.orgId, orgId),
+            inArray(refundLines.orderId, orderIds),
+            inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
+            sql`${refunds.status} <> 'failed'`,
+          ))
+          .groupBy(refundLines.orderLineId),
+      ]);
+      // A line an order edit took to zero is no longer on the order; a line it added is.
+      const visible = allLines.filter((l) => l.editedQuantity !== 0);
+      const variantIds = [...new Set(visible.flatMap((l) => (l.variantId ? [l.variantId] : [])))];
+      const productIds = [...new Set(visible.flatMap((l) => (l.productId ? [l.productId] : [])))];
+      const [own, first] = await Promise.all([
+        variantIds.length
+          ? ctx.db.select({ variantId: variants.id, ...STILL_COLUMNS })
+            .from(variants).innerJoin(media, and(eq(media.orgId, variants.orgId), eq(media.id, variants.mediaId)))
+            .where(and(eq(variants.orgId, orgId), inArray(variants.id, variantIds), hasStill(sql`${media}`)))
+          : Promise.resolve([]),
+        productIds.length
+          ? ctx.db.select({ productId: media.productId, ...STILL_COLUMNS })
+            .from(media).where(and(eq(media.orgId, orgId), inArray(media.productId, productIds), hasStill(sql`${media}`)))
+            .orderBy(sql`(${media.kind} = 'image') desc`, asc(media.position))
+          : Promise.resolve([]),
+      ]);
+      const refundedByLine = new Map(refundSums.map((r) => [r.orderLineId, r.refunded]));
+      const ownBy = new Map(own.map((m) => [m.variantId, m]));
+      const firstBy = new Map<string, (typeof first)[number]>();
+      for (const m of first) if (m.productId && !firstBy.has(m.productId)) firstBy.set(m.productId, m);
+
+      const byOrder = new Map<string, LineEntry[]>(orderIds.map((id) => [id, []]));
+      for (const line of visible) {
+        const ordered = orderedQuantity(line);
+        const refundableQuantity = Math.max(0, ordered - (refundedByLine.get(line.id) ?? 0));
+        byOrder.get(line.orderId)?.push({
+          line,
+          refundableQuantity,
+          image: (line.variantId && ownBy.get(line.variantId)) || (line.productId && firstBy.get(line.productId)) || null,
+        });
+      }
+      for (const list of byOrder.values()) {
+        list.sort((a, b) => a.line.productTitle.localeCompare(b.line.productTitle)
+          || a.line.variantTitle.localeCompare(b.line.variantTitle)
+          || a.line.id.localeCompare(b.line.id));
+      }
+      return byOrder;
+    });
+    return (await load(order.id)) ?? [];
   });
 }
 
 type DiscountRow = typeof orderDiscounts.$inferSelect;
 
 const discountsOf = (ctx: AccountCtx, order: OrderRow): Promise<DiscountRow[]> =>
-  once(ctx, `discounts:${order.id}`, () => ctx.db.select().from(orderDiscounts).where(and(eq(orderDiscounts.orgId, order.orgId), eq(orderDiscounts.orderId, order.id))).orderBy(asc(orderDiscounts.code)));
+  once(ctx, `discounts:${order.id}`, async () => {
+    const load = batcher<DiscountRow[]>(ctx, "order-discounts", async (orderIds) => {
+      const rows = await ctx.db.select().from(orderDiscounts)
+        .where(and(eq(orderDiscounts.orgId, ctx.principal.orgId), inArray(orderDiscounts.orderId, orderIds)))
+        .orderBy(asc(orderDiscounts.code));
+      const byOrder = new Map<string, DiscountRow[]>(orderIds.map((id) => [id, []]));
+      for (const row of rows) byOrder.get(row.orderId)?.push(row);
+      return byOrder;
+    });
+    return (await load(order.id)) ?? [];
+  });
+
+type FulfillmentRow = typeof fulfillments.$inferSelect;
+type FulfillmentLineRow = typeof fulfillmentLines.$inferSelect;
+type RefundRow = typeof refunds.$inferSelect;
+type TransactionRow = typeof paymentTransactions.$inferSelect;
+
+const editDiffOf = async (ctx: AccountCtx, orderId: string): Promise<string> => {
+  const load = batcher<string>(ctx, "order-edit-diffs", async (orderIds) => {
+    const rows = await ctx.db.select({
+      orderId: orderEdits.orderId,
+      diff: sql<string>`coalesce(sum(${orderEdits.priceDifferenceMinor}), 0)::text`,
+    }).from(orderEdits)
+      .where(and(eq(orderEdits.orgId, ctx.principal.orgId), inArray(orderEdits.orderId, orderIds)))
+      .groupBy(orderEdits.orderId);
+    const byOrder = new Map<string, string>(orderIds.map((id) => [id, "0"]));
+    for (const r of rows) byOrder.set(r.orderId, r.diff);
+    return byOrder;
+  });
+  return (await load(orderId)) ?? "0";
+};
+
+const fulfillmentsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<{ rows: FulfillmentRow[]; lineRows: FulfillmentLineRow[] }> => {
+  const load = batcher<{ rows: FulfillmentRow[]; lineRows: FulfillmentLineRow[] }>(ctx, "order-fulfillments", async (orderIds) => {
+    const { orgId } = ctx.principal;
+    const rows = await ctx.db.select().from(fulfillments)
+      .where(and(eq(fulfillments.orgId, orgId), inArray(fulfillments.orderId, orderIds)))
+      .orderBy(asc(fulfillments.createdAt), asc(fulfillments.id));
+    const withShipments = [...new Set(rows.map((r) => r.orderId))];
+    const lineRows = withShipments.length
+      ? await ctx.db.select().from(fulfillmentLines)
+        .where(and(eq(fulfillmentLines.orgId, orgId), inArray(fulfillmentLines.orderId, withShipments)))
+      : [];
+    const byOrder = new Map<string, { rows: FulfillmentRow[]; lineRows: FulfillmentLineRow[] }>(
+      orderIds.map((id) => [id, { rows: [], lineRows: [] }]),
+    );
+    for (const row of rows) byOrder.get(row.orderId)?.rows.push(row);
+    for (const line of lineRows) byOrder.get(line.orderId)?.lineRows.push(line);
+    return byOrder;
+  });
+  return (await load(orderId)) ?? { rows: [], lineRows: [] };
+};
+
+const refundsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<RefundRow[]> => {
+  const load = batcher<RefundRow[]>(ctx, "order-refunds", async (orderIds) => {
+    const rows = await ctx.db.select().from(refunds)
+      .where(and(eq(refunds.orgId, ctx.principal.orgId), inArray(refunds.orderId, orderIds), eq(refunds.status, "succeeded")))
+      .orderBy(asc(refunds.createdAt), asc(refunds.id));
+    const byOrder = new Map<string, RefundRow[]>(orderIds.map((id) => [id, []]));
+    for (const row of rows) byOrder.get(row.orderId)?.push(row);
+    return byOrder;
+  });
+  return (await load(orderId)) ?? [];
+};
+
+const transactionsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<TransactionRow[]> => {
+  const load = batcher<TransactionRow[]>(ctx, "order-transactions", async (orderIds) => {
+    const rows = await ctx.db.select().from(paymentTransactions)
+      .where(and(eq(paymentTransactions.orgId, ctx.principal.orgId), inArray(paymentTransactions.orderId, orderIds)))
+      .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
+    const byOrder = new Map<string, TransactionRow[]>(orderIds.map((id) => [id, []]));
+    for (const row of rows) byOrder.get(row.orderId)?.push(row);
+    return byOrder;
+  });
+  return (await load(orderId)) ?? [];
+};
 
 /** A DiscountCodeApplication, the same object whether it is read from the order or from a line's allocation. */
 const applicationNode = (order: OrderRow, d: DiscountRow) => ({
@@ -390,7 +520,8 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
     statusPageUrl: statusUrl(ctx.deps, ctx.secret, order),
     // What an order edit did to the price counts: the current total is the placed total plus every edit's difference.
     totalPrice: async () => {
-      const [{ diff }] = await ctx.db.select({ diff: sql<string>`coalesce(sum(${orderEdits.priceDifferenceMinor}), 0)::text` }).from(orderEdits).where(and(eq(orderEdits.orgId, orgId), eq(orderEdits.orderId, order.id)));
+      if (order.editedAt === null) return m(order.totalMinor);
+      const diff = await editDiffOf(ctx, order.id);
       return m(order.totalMinor + BigInt(diff));
     },
     subtotal: m(subtotalAfterDiscounts), subtotalBeforeDiscounts: m(shown.subtotalMinor), totalShipping: m(shown.shippingMinor),
@@ -406,9 +537,11 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
       return connection((await discountsOf(ctx, order)).map((d) => applicationNode(order, d)), args, (n) => n.id);
     },
     fulfillments: async (args: PageArgs) => {
-      const rows = await ctx.db.select().from(fulfillments).where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id))).orderBy(asc(fulfillments.createdAt), asc(fulfillments.id));
-      const lineRows = rows.length ? await ctx.db.select().from(fulfillmentLines).where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, order.id))) : [];
-      const [entries, discounts] = await Promise.all([linesOf(ctx, order), discountsOf(ctx, order)]);
+      const [{ rows, lineRows }, entries, discounts] = await Promise.all([
+        fulfillmentsOfOrder(ctx, order.id),
+        linesOf(ctx, order),
+        discountsOf(ctx, order),
+      ]);
       const nodes = rows.map((f) => ({
         __typename: "Fulfillment", id: `gid://shopify/Fulfillment/${f.id}`, status: FULFILLMENT_RECORD[f.status], createdAt: iso(f.createdAt), updatedAt: iso(f.updatedAt),
         estimatedDeliveryAt: null, isPickedUp: false, requiresShipping: true, latestShipmentStatus: f.shipmentStatus ? SHIPMENT_STATUS[f.shipmentStatus] ?? null : null,
@@ -421,11 +554,11 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
       return connection(nodes, args, (n) => n.id);
     },
     refunds: async () => {
-      const rows = await ctx.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order.id), eq(refunds.status, "succeeded"))).orderBy(asc(refunds.createdAt), asc(refunds.id));
+      const rows = await refundsOfOrder(ctx, order.id);
       return rows.map((r) => ({ __typename: "Refund", id: `gid://shopify/Refund/${r.id}`, createdAt: iso(r.createdAt), updatedAt: iso(r.createdAt), returnName: null, totalRefunded: m(r.amountMinor) }));
     },
     transactions: async () => {
-      const rows = await ctx.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, order.id))).orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));
+      const rows = await transactionsOfOrder(ctx, order.id);
       // An order sold in a market holds its shop-currency total beside its own (db/0283). Each receipt's shop money is its share of that total;
       // the succeeded refunds are shared out as a run, so together they never take more or less than the shop total.
       const { shopTotalMinor, shopCurrency: shopC } = order;
