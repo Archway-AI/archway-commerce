@@ -2,36 +2,44 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { useIsShadowStore } from "./frame-page.tsx";
+import { useFrameSlots, useIsShadowStore } from "./frame-page.tsx";
 import { SetupGuideCard, SetupGuideCollapsedPill } from "./setup-guide.tsx";
 import type { SetupGuideModel } from "../lib/setup-guide.ts";
 
 /**
  * Quiet Day-0 -> Active/Shadow Setup Guide controller on Home.
  * - Day-0 stores (0 orders, not shadow) render the full SetupGuideCard directly.
- * - Shadow stores with 0 orders automatically collapse once Console reports isShadowStore=true,
+ * - Shadow stores and unresolved Console stores start collapsed,
  *   offering a compact quiet pill to inspect setup on demand without nagging "Take payments".
  * - When opened explicitly via `?setup=1` on an active/shadow store, renders a quiet "Hide" link.
  */
 export function HomeSetupGuide({
   guide,
+  children,
   dismissHref,
   forceInspect = false,
 }: {
   guide: SetupGuideModel;
+  children?: React.ReactNode;
   dismissHref?: string | undefined;
   forceInspect?: boolean | undefined;
 }) {
-  const isShadowStore = useIsShadowStore();
-  const [expandedInShadow, setExpandedInShadow] = useState(false);
+  const { isShadowStore = false, storeStatusLoading } = useFrameSlots();
+  const [expanded, setExpanded] = useState(false);
 
+  const [hidden, setHidden] = useState(false);
   if (!guide.visible) return null;
 
-  if (isShadowStore && !forceInspect && !expandedInShadow) {
+  if (hidden) return <><button type="button" className="mb-4 min-h-11 text-sm underline md:min-h-8" onClick={() => setHidden(false)}>Show setup guide</button>{children}</>;
+  if (isShadowStore !== false && !forceInspect && !expanded) {
     return (
-      <div className="mb-4 flex items-center">
-        <SetupGuideCollapsedPill isShadow onExpand={() => setExpandedInShadow(true)} />
-      </div>
+      <>
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <SetupGuideCollapsedPill isShadow={isShadowStore} onExpand={() => setExpanded(true)} />
+          {storeStatusLoading && <span role="status" className="text-[13px] text-muted">Checking store status…</span>}
+        </div>
+        {!storeStatusLoading && children}
+      </>
     );
   }
 
@@ -40,20 +48,20 @@ export function HomeSetupGuide({
       href={dismissHref}
       prefetch={false}
       data-testid="setup-guide-dismiss"
-      className="text-xs font-medium text-muted underline underline-offset-4 hover:text-fg"
+      className="inline-flex min-h-11 min-w-11 items-center justify-center text-[13px] font-medium text-muted hover:text-fg md:min-h-8"
     >
       Hide
     </Link>
-  ) : isShadowStore && expandedInShadow ? (
+  ) : isShadowStore !== false && expanded ? (
     <button
       type="button"
       data-testid="setup-guide-dismiss"
-      onClick={() => setExpandedInShadow(false)}
-      className="cursor-pointer text-xs font-medium text-muted underline underline-offset-4 hover:text-fg"
+      onClick={() => setExpanded(false)}
+      className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center text-[13px] font-medium text-muted hover:text-fg md:min-h-8"
     >
       Hide
     </button>
-  ) : undefined;
+  ) : <button type="button" className="min-h-11 min-w-11 text-[13px] font-medium text-muted md:min-h-8" onClick={() => setHidden(true)}>Hide</button>;
 
   return <SetupGuideCard guide={guide} collapseAction={collapseAction} />;
 }

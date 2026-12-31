@@ -1,8 +1,8 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
-import { FramePage } from "./frame-page.tsx";
-import { PageMoreMenu } from "./page-more-menu.tsx";
+import { FramePage, TitleSlot } from "./frame-page.tsx";
+import { PageMoreMenu, PhoneActions } from "./page-more-menu.tsx";
 
 export type Crumb = { label: string; href?: string | undefined };
 
@@ -17,13 +17,15 @@ export type PageAction = {
 };
 
 export const BUTTON_PRIMARY =
-  "inline-flex items-center min-h-8 gap-1.5 rounded-[var(--radius-sm)] bg-primary px-3 py-1 text-[13px] font-semibold text-on-primary hover:bg-primary-hover disabled:opacity-50";
+  "inline-flex items-center min-h-8 gap-1.5 rounded-[var(--radius-sm)] bg-primary px-3 py-1 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50";
 export const BUTTON_SECONDARY =
-  "inline-flex items-center min-h-8 gap-1.5 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50";
+  "inline-flex items-center min-h-8 gap-1.5 rounded-[var(--radius-sm)] border border-[var(--ds-edge)] bg-surface px-3 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50";
 
 export type PageProps = {
   /** The page's name, or the item's name on a detail page. The title bar shows it (frame-page.tsx). */
   title: string;
+  hideTabs?: boolean;
+  tabCount?: { id: string; value: number } | undefined;
   /** Detail pages: the parent list, which the title bar links back to. Giving it makes this a detail page. */
   breadcrumb?: readonly Crumb[] | undefined;
   /** A picker at the top of the page, like "All locations". */
@@ -34,6 +36,8 @@ export type PageProps = {
   /** The one filled button. */
   primary?: PageAction | ReactNode | undefined;
   /** Light buttons beside it. */
+  compactActions?: boolean;
+  phoneActions?: ReactNode;
   secondary?: readonly (PageAction | ReactNode)[] | undefined;
   /** The "More actions" menu. */
   more?: readonly PageAction[] | undefined;
@@ -79,7 +83,7 @@ export const BUTTON_QUIET =
 
 /** Subtle ghost/outline header button: hairline border, transparent fill, crisp hover. */
 export const BUTTON_OUTLINE =
-  "inline-flex items-center min-h-8 gap-1.5 whitespace-nowrap rounded-[var(--radius-sm)] border border-line bg-transparent px-3 py-1 text-[13px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50";
+  "inline-flex items-center min-h-8 gap-1.5 whitespace-nowrap rounded-[var(--radius-sm)] border border-[var(--ds-edge)] bg-transparent px-3 py-1 text-[13px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50";
 
 function secondaryActionClass(variant: PageAction["variant"]): string {
   if (variant === "outline") return BUTTON_OUTLINE;
@@ -109,36 +113,53 @@ function RecordArrow({ href, dir }: { href: string | undefined; dir: "prev" | "n
  * Every page inside the shared menu. The title bar has the title and the way back; this draws what belongs to the page itself:
  * a picker or badges and the description on the left, and the buttons, "More actions" and record arrows on the right.
  */
-export function Page({ title, breadcrumb, context, badges, subtitle, primary, secondary, more, prevHref, nextHref, fullWidth, children }: PageProps) {
+export function Page({ title, tabCount, hideTabs = false, breadcrumb, context, badges, subtitle, primary, secondary, compactActions, phoneActions, more, prevHref, nextHref, fullWidth, children }: PageProps) {
   const hasRecordNav = prevHref !== undefined || nextHref !== undefined;
   const parent = breadcrumb?.at(-1);
   const hasActions = Boolean(secondary?.length || more?.length || primary !== undefined || hasRecordNav);
-  const hasLead = Boolean(context || badges || subtitle);
+  const hasLead = Boolean(context || subtitle);
   return (
-    <div className={parent && !fullWidth ? "mx-auto w-full min-w-0 max-w-[1000px]" : "w-full min-w-0"}>
-      <FramePage title={title} back={parent} />
-      {(hasLead || hasActions) && (
+    <div className={parent && !fullWidth ? "mx-auto w-full min-w-0 max-w-[1200px]" : "w-full min-w-0"}>
+      <FramePage title={title} tabCount={tabCount} {...(hideTabs ? { hideTabs } : {})} back={parent} />
+      {badges && <TitleSlot slot="badges">{badges}</TitleSlot>}
+      {hasLead && (
         <header className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-          {hasLead && (
-            <div className="min-w-0 flex-1 basis-60 space-y-1">
-              {(context || badges) && <div className="flex flex-wrap items-center gap-1.5">{context}{badges}</div>}
-              {subtitle && <p className="text-xs text-muted">{subtitle}</p>}
+          <div className="min-w-0 flex-1 basis-60 space-y-1">
+            {context && <div className={compactActions ? "hidden sm:flex sm:flex-wrap sm:items-center sm:gap-1.5" : "flex flex-wrap items-center gap-1.5"}>{context}</div>}
+            {subtitle && <p className="text-xs text-muted">{subtitle}</p>}
+          </div>
+        </header>
+      )}
+      {hasActions && (
+        <TitleSlot>
+          <div data-testid="page-actions" className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+            <div className={compactActions ? "hidden sm:contents" : "contents"}>
+            {secondary?.map((a, i) => (isAction(a) ? <ActionLink key={a.label} a={a} className={secondaryActionClass(a.variant)} /> : <span key={i}>{a}</span>))}
             </div>
-          )}
-          {hasActions && (
-            <div data-testid="page-actions" className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
-              {secondary?.map((a, i) => (isAction(a) ? <ActionLink key={a.label} a={a} className={secondaryActionClass(a.variant)} /> : <span key={i}>{a}</span>))}
-              {more && more.length > 0 && <PageMoreMenu items={more} />}
-              {primary !== undefined && (isAction(primary) ? <ActionLink a={primary} className={BUTTON_PRIMARY} /> : primary)}
-              {hasRecordNav && (
-                <span className="ml-1 flex items-center">
+            {compactActions && <PhoneActions>
+              <summary className={`${BUTTON_OUTLINE} cursor-pointer list-none`}>More <ChevronDown className="size-3.5" /></summary>
+              <div className="absolute right-0 z-30 grid max-h-[70dvh] w-56 gap-1 overflow-y-auto rounded-md border border-line bg-surface p-2 shadow-md">
+                {secondary?.map((a, i) => isAction(a) ? <ActionLink key={a.label} a={a} className={BUTTON_QUIET} /> : <span key={i}>{a}</span>)}
+                {phoneActions}
+                {hasRecordNav && <span className="flex justify-between">
                   <RecordArrow href={prevHref} dir="prev" />
                   <RecordArrow href={nextHref} dir="next" />
-                </span>
-              )}
+                </span>}
+                {more?.map(a => <ActionLink key={a.label} a={a} className={`${BUTTON_QUIET} ${a.tone === "danger" ? "text-critical" : ""}`} />)}
+              </div>
+            </PhoneActions>}
+            <div className={compactActions ? "hidden sm:contents" : "contents"}>
+            {more && more.length > 0 && <PageMoreMenu items={more} />}
             </div>
-          )}
-        </header>
+            {primary !== undefined && (isAction(primary) ? <ActionLink a={primary} className={BUTTON_PRIMARY} /> : primary)}
+            {hasRecordNav && (
+              <span className={compactActions ? "ml-1 hidden items-center sm:flex" : "ml-1 flex items-center"}>
+                <RecordArrow href={prevHref} dir="prev" />
+                <RecordArrow href={nextHref} dir="next" />
+              </span>
+            )}
+          </div>
+        </TitleSlot>
       )}
       {children}
     </div>

@@ -1,6 +1,6 @@
 // Rules that turn a new store's products, payments and signed-in access into the Home setup guide.
 // Kept free of React so other surfaces can share the same checklist rules later.
-import type { ResourceScope } from "../../../../src/governance/staff-roles.ts";
+import { isResourceScope, isScope, type ResourceScope } from "../../../../src/governance/staff-roles.ts";
 import { canWrite } from "./staff-roles.ts";
 import type { Role } from "./session.ts";
 import type { PaymentsView } from "./settings-types.ts";
@@ -55,6 +55,11 @@ export type SetupGuideModel = {
 const LIVE_OFF_TEXT = "Live payments are turned off where this store is hosted, so the live key is not used yet.";
 const TEST_MODE_TEXT = "Test mode takes no real money.";
 const ENGINE_LIVE_OFF_PROBLEM = "Live payments are off for this deployment.";
+
+export function isScopedStaff(role: Role, scopes?: readonly string[]): boolean {
+  return role === "staff" && (scopes ?? []).some((scope) => isScope(scope) && isResourceScope(scope));
+}
+
 
 /** Which of the two live setup reads Home needs for this principal. */
 export function setupGuideReads(role: Role, scopes?: readonly string[]): { products: boolean; payments: boolean } {
@@ -148,7 +153,7 @@ export function buildSetupGuide(input: SetupGuideInput): SetupGuideModel {
       ctaLabel: "Add a product",
       status,
       done: status === "done",
-      detail: status === "pending" ? "Publish an active product so shoppers have something to buy." : null,
+      detail: status !== "unknown" ? "Publish an active product so shoppers have something to buy." : null,
     });
   }
 
@@ -171,7 +176,7 @@ export function buildSetupGuide(input: SetupGuideInput): SetupGuideModel {
   const needed: NeededSetupStep[] = rawNeeded.map((step) => {
     const current = nextOpen?.id === step.id;
     const detail =
-      step.id === "payments" && step.status === "pending" && step.detail === null && current
+      step.id === "payments" && step.status === "pending" && step.detail === null
         ? "Connect a payment provider so customers can pay at checkout."
         : step.detail;
     return { ...step, detail, current };

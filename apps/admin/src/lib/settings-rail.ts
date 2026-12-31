@@ -8,13 +8,19 @@ export type SettingsMenuItem = {
   href: string;
 };
 
-const KEYWORDS: Record<string, string> = {
+export const KEYWORDS: Record<string, string> = {
   general: "brand store details units currency timezone organization",
-  shipping: "delivery pickup local delivery packing slips rates zones",
-  taxes: "duties registrations",
+  users: "users and permissions staff and roles api and agent keys",
+  apps: "apps and sales channels services platform",
+  "api-access": "api and mcp access",
+  "customer-events": "customer events pixels",
+  search: "search and discovery storefront filters",
+  data: "import from shopify",
+  shipping: "shipping and delivery pickup local delivery packing slips rates zones",
+  taxes: "taxes and duties registrations",
   locations: "warehouse fulfillment inventory",
   notifications: "webhooks email templates staff customer",
-  "custom-data": "custom data metafields metaobjects",
+  "custom-data": "custom data metafields and metaobjects content types",
   policies: "legal terms refund privacy",
   "return-policy": "return rules self-serve returns",
 };
@@ -28,9 +34,10 @@ export function resolveActiveSettingsItem(
   pathname: string,
   section: string | null,
 ): string | undefined {
+  if (pathname.startsWith("/settings/shipping/") || pathname === "/settings/shipping") return "shipping";
   if (pathname === "/settings") return section === "brand" ? "general" : section ?? "general";
-  if (pathname === "/settings/migrate-from-shopify") return "data";
-  if (pathname === "/keys" || pathname.startsWith("/keys/")) return "api-access";
+  if (pathname.startsWith("/settings/migrate-from-shopify")) return items.some(i => i.id === "import") ? "import" : "data";
+  if (pathname === "/keys" || pathname.startsWith("/keys/")) return items.some(i => i.id === "users") ? "users" : "api-access";
   if (
     pathname === "/settings/local-delivery" ||
     pathname.startsWith("/settings/local-delivery/") ||

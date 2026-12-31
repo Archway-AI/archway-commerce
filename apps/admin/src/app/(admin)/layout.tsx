@@ -22,19 +22,21 @@ export default async function AdminGroupLayout({ children }: { children: ReactNo
   ]);
 
   const rawOpenOrdersCount = ordersRes.ok ? ordersRes.data.openUnfulfilledCount : undefined;
-  const openOrdersCount = typeof rawOpenOrdersCount === "number" && rawOpenOrdersCount > 0 ? rawOpenOrdersCount : undefined;
+  const openOrdersCount = typeof rawOpenOrdersCount === "number" && rawOpenOrdersCount >= 0 ? rawOpenOrdersCount : undefined;
   const pendingApprovalsCount = approvalsRes.ok
-    ? (typeof approvalsRes.data.count === "number" ? approvalsRes.data.count : (approvalsRes.data.approvals?.length ?? 0))
-    : 0;
+    ? (typeof approvalsRes.data.count === "number" ? approvalsRes.data.count : approvalsRes.data.approvals?.length)
+    : undefined;
   // Every Console sign-in mints a fresh key id, so `<orgId>:<id>` identifies the store, person, and sign-in.
   const scope = `${principal.orgId}:${principal.id}`;
 
   return (
-    <AdminShell
+    <AdminShell key={`${scope}:${principal.consoleStoreId ?? ""}`}
       hasSettings={principal.role !== "agent"}
       consoleSession={principal.via === "console" ? scope : null}
       consoleStoreId={principal.via === "console" ? principal.consoleStoreId : undefined}
       accountName={principal.name}
+      organizationName={principal.organizationName ?? principal.orgName}
+      role={principal.role}
       storeName={principal.orgName}
       storeAction={storeSwitcherAction(principal.role, principal.via, consoleSwitcherUrl())}
       nav={navForRole(principal.role, principal.scopes)}

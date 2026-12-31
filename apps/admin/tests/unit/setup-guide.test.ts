@@ -64,7 +64,7 @@ describe("buildSetupGuide — step states", () => {
       ["payments", "pending", false],
     ]);
     expect(guide.needed[0]!.detail).toBe("Publish an active product so shoppers have something to buy.");
-    expect(guide.needed[1]!.detail).toBeNull();
+    expect(guide.needed[1]!.detail).toBe("Connect a payment provider so customers can pay at checkout.");
   });
 
   it("ticks Add a product and highlights Take payments once an active product exists", () => {
@@ -75,7 +75,7 @@ describe("buildSetupGuide — step states", () => {
       ["product", "done", true, false],
       ["payments", "pending", false, true],
     ]);
-    expect(guide.needed[0]!.detail).toBeNull();
+    expect(guide.needed[0]!.detail).toBe("Publish an active product so shoppers have something to buy.");
     expect(guide.needed[1]!.ctaLabel).toBe("Set up payments");
     expect(guide.needed[1]!.detail).toBe("Connect a payment provider so customers can pay at checkout.");
   });
@@ -213,7 +213,7 @@ describe("buildSetupGuide — failed reads", () => {
     expect(guide.needsMet).toBe(false);
     expect(guide.readyMessage).toBeNull();
     expect(guide.needed.map((s) => [s.id, s.status, s.done, s.current, s.detail])).toEqual([
-      ["product", "done", true, false, null],
+      ["product", "done", true, false, "Publish an active product so shoppers have something to buy."],
       ["payments", "unknown", false, false, null],
     ]);
   });
@@ -275,15 +275,20 @@ describe("buildSetupGuide — roles and scopes", () => {
 });
 
 describe("SetupGuideCard markup", () => {
-  it("renders a tick with screen-reader text and no link for a done step, and a primary CTA for the next open step", () => {
+  it("keeps the description and no link for a done step, and a CTA for the next open step", () => {
     const guide = buildSetupGuide({ role: "owner", activeProductsCount: 1, payments: stripeLiveBlocked });
     const html = renderToStaticMarkup(createElement(SetupGuideCard, { guide }));
     expect(html).toContain('data-testid="setup-guide"');
+    expect(html).toContain("Get ready to sell");
     expect(html).toContain("Needed to sell");
     expect(html).toContain("When you are ready");
-    expect(html).toContain("1 of 2 complete");
+    expect(html).toContain("1 of 2 steps done");
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow="1"');
+    expect(html).toContain("Invite people");
     expect(html).toContain('data-step="product" data-state="done"');
-    expect(html).toContain('<span class="sr-only"> (complete)</span>');
+    expect(html).toContain(">Done</span>");
+    expect(html).toContain('Publish an active product so shoppers have something to buy.');
     expect(html).not.toContain('href="/products/new"');
     expect(html).toContain('data-step="payments" data-state="current"');
     expect(html).toContain('href="/settings/payments"');
@@ -297,10 +302,11 @@ describe("SetupGuideCard markup", () => {
   it("shows no tick, no progress bar and no alert when a read fails", () => {
     const guide = buildSetupGuide({ role: "owner", activeProductsCount: null, payments: null });
     const html = renderToStaticMarkup(createElement(SetupGuideCard, { guide }));
-    expect(html).toContain('data-testid="setup-guide-count">-<');
+    expect(html).toContain('data-testid="setup-guide-count">Progress unavailable<');
     expect(html).not.toContain('role="progressbar"');
     expect(html).not.toContain('role="alert"');
-    expect(html).not.toContain("(complete)");
+    expect(html).not.toContain(">Done<");
+    expect(html).not.toContain("data-state=\"done\"");
     expect(html).toContain('href="/products/new"');
     expect(html).toContain('href="/settings/payments"');
   });
@@ -330,6 +336,34 @@ describe("resolveSetupGuideMode — Day-0 vs Active/Shadow auto-collapse", () =>
     expect(hasSetupGuideSteps("staff", ["read_orders", "read_products"])).toBe(false);
   });
 
+  it("does not flash the alternate dashboard while checking a new store", () => {
+    const guide = buildSetupGuide({ role: "owner", activeProductsCount: 1, payments: stripeNotSetUp });
+    const render = (storeStatusLoading: boolean) => renderToStaticMarkup(
+      createElement(
+        FrameSlotsProvider,
+        { setPage: () => {}, settingsColumn: null, setSettingsHref: () => {}, isShadowStore: null, storeStatusLoading },
+        createElement(HomeSetupGuide, { guide }, "Alternate dashboard"),
+      ),
+    );
+    expect(render(true)).not.toContain("Alternate dashboard");
+    expect(render(true)).toContain("Inspect setup");
+    expect(render(false)).toContain("Alternate dashboard");
+  });
+
+  it("keeps payment setup quiet until Console identifies the store, unless explicitly opened", () => {
+    const guide = buildSetupGuide({ role: "owner", activeProductsCount: 1, payments: stripeNotSetUp });
+    const render = (forceInspect: boolean) => renderToStaticMarkup(
+      createElement(
+        FrameSlotsProvider,
+        { setPage: () => {}, settingsColumn: null, setSettingsHref: () => {}, isShadowStore: null },
+        createElement(HomeSetupGuide, { guide, forceInspect }),
+      ),
+    );
+    expect(render(false)).toContain("Inspect setup");
+    expect(render(false)).not.toMatch(/Store active|Test store|Shadow store|Take payments/);
+    expect(render(true)).toContain('data-testid="setup-guide"');
+  });
+
   it("collapses HomeSetupGuide into a quiet shadow pill when FrameSlots reports isShadowStore=true even on a 0-order store", () => {
     const guide = buildSetupGuide({ role: "owner", activeProductsCount: 1, payments: stripeNotSetUp });
     const shadowHtml = renderToStaticMarkup(
@@ -340,7 +374,8 @@ describe("resolveSetupGuideMode — Day-0 vs Active/Shadow auto-collapse", () =>
       ),
     );
     expect(shadowHtml).toContain('data-testid="setup-guide-collapsed"');
-    expect(shadowHtml).toContain("Shadow store");
+    expect(shadowHtml).toContain("Test store");
+    expect(shadowHtml).not.toContain("Shadow store");
     expect(shadowHtml).toContain("Inspect setup");
     expect(shadowHtml).not.toContain('data-testid="setup-guide"');
     expect(shadowHtml).not.toContain("Take payments");
@@ -389,7 +424,7 @@ describe("HomePage setup guide reads", () => {
     vi.unstubAllGlobals();
   });
 
-  it("collapses the guide to a quiet confirmation pill and makes no product or payment reads once the store has orders", async () => {
+  it("omits the active store pill and makes no product or payment reads once the store has orders", async () => {
     const paths: string[] = [];
     const ownOrder = sampleOrder(1001);
     const importedOrder = sampleOrder(1000, "2500");
@@ -406,10 +441,10 @@ describe("HomePage setup guide reads", () => {
 
     const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
     expect(html).not.toContain('data-testid="setup-guide"');
-    expect(html).toContain('data-testid="setup-guide-collapsed"');
-    expect(html).toContain("Store active");
-    expect(html).toContain("Inspect setup");
-    expect(html).toContain('href="/?setup=1"');
+    expect(html).not.toContain('data-testid="setup-guide-collapsed"');
+    expect(html).not.toContain("Store active");
+    expect(html).not.toContain("Inspect setup");
+    expect(html).not.toContain('href="/?setup=1"');
     expect(html).not.toContain("Take payments");
     expect(html).toContain("#1001");
     expect(html).toContain("#1000");
@@ -436,7 +471,7 @@ describe("HomePage setup guide reads", () => {
 
     const collapsedHtml = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
     expect(collapsedHtml).not.toContain('data-testid="setup-guide"');
-    expect(collapsedHtml).toContain('data-testid="setup-guide-collapsed"');
+    expect(collapsedHtml).not.toContain('data-testid="setup-guide-collapsed"');
     expect(collapsedHtml).not.toContain("Take payments");
     expect(collapsedHtml).toContain("$40.00");
     expect(collapsedHtml).toContain("#1002");
@@ -471,6 +506,41 @@ describe("HomePage setup guide reads", () => {
     expect(html).not.toContain('data-testid="setup-guide-collapsed"');
   });
 
+  it.each([
+    ["/approvals/count", 503, true],
+    ["/orders/summary", 503, true],
+    ["/orders/summary", 200, true], // Older summaries omit the open order count.
+    ["/reports/low-stock", 503, true],
+    ["/reports/low-stock", 403, false],
+    ["", 200, false],
+  ] as const)("keeps setup visible and distinguishes a missing count from zero (%s, %i)", async (path, status, warn) => {
+    if (status === 403) vi.mocked(requireServerSession).mockResolvedValue(makeSession("staff", ["read_orders", "write_products"]));
+    const responses: Record<string, unknown> = {
+      "/orders": { orders: [] },
+      "/approvals": { approvals: [] },
+      "/approvals/count": { count: 0 },
+      "/orders/summary": { openUnfulfilledCount: 0 },
+      "/reports/low-stock": { report: "low_stock", rows: [] },
+      "/reports/overview": { currency: "USD", metrics: { total_sales: 0, orders: 0 } },
+      "/metrics": { metrics: [] },
+      "/shop": { ianaTimezone: "UTC" },
+      "/products": { products: [] },
+      "/payments": stripeNotSetUp,
+    };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const resource = new URL(url).pathname.replace("/admin/v1/orgs/org-1", "");
+      if (resource === path) return Response.json(status === 200 ? {} : { error: "private detail" }, { status });
+      return Response.json(responses[resource]);
+    });
+    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ range: "30d" }) }));
+    expect(html).toContain('data-testid="setup-guide"');
+    expect(html).not.toContain("Needs you");
+    expect(html).not.toContain("private detail");
+    expect(html.includes("Some task counts are unavailable.")).toBe(warn);
+    expect(html.includes('href="/?range=30d"')).toBe(warn);
+    if (status === 403) expect(html).not.toContain("/inventory/levels");
+  });
+
   it("reads active products and payments for a Day-0 shop (0 orders) and handles a failed payments read quietly", async () => {
     const paths: string[] = [];
     vi.stubGlobal("fetch", async (url: URL | string) => {
@@ -483,6 +553,9 @@ describe("HomePage setup guide reads", () => {
       if (u.pathname.endsWith("/shop")) return Response.json({ timezone: "UTC" });
       if (u.pathname.endsWith("/products")) return Response.json({ products: [{ id: "p-1" }], pageInfo: { hasNextPage: false, nextCursor: null } });
       if (u.pathname.endsWith("/payments")) return Response.json({ error: "unavailable" }, { status: 503 });
+      if (u.pathname.endsWith("/approvals/count")) return Response.json({ count: 0 });
+      if (u.pathname.endsWith("/orders/summary")) return Response.json({ openUnfulfilledCount: 0 });
+      if (u.pathname.endsWith("/reports/low-stock")) return Response.json({ report: "low_stock", rows: [] });
       throw new Error(`unexpected fetch: ${u.pathname}${u.search}`);
     });
 
@@ -491,6 +564,7 @@ describe("HomePage setup guide reads", () => {
     expect(paths.some((p) => p.endsWith("/payments"))).toBe(true);
     expect(html).toContain('data-testid="setup-guide"');
     expect(html).toContain('data-step="product" data-state="done"');
+    expect(html).toContain(">Done</span>");
     expect(html).toContain('data-step="payments" data-state="unknown"');
     expect(html).not.toContain('role="alert"');
   });
@@ -540,3 +614,5 @@ describe("HomePage setup guide reads", () => {
     expect(paths.some((p) => p.includes("/payments"))).toBe(false);
   });
 });
+
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ push: vi.fn() }) }));

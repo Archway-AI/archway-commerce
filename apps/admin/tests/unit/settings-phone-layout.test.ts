@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
   usePathname: () => state.pathname,
   useSearchParams: () => new URLSearchParams(state.search),
 }));
@@ -172,7 +173,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     await mountAt("/settings", 800, 20);
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: false,
       inlineNav: true,
     });
@@ -191,7 +192,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     await mountAt("/settings", 960, 20);
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: true,
       inlineNav: false,
     });
@@ -203,7 +204,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     });
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: false,
       inlineNav: true,
     });
@@ -213,7 +214,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     await mountAt("/settings", 320, 16);
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: false,
       inlineNav: true,
     });
