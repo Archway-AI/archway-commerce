@@ -171,14 +171,11 @@ All four routes live under `/admin/v1/orgs/:orgId` and require a real shop owner
 
 ### Scaffold and local shadow sync
 
-Use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) and the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
+Run [`@archwayai/app-cli`](https://www.npmjs.com/package/@archwayai/app-cli) directly from npm ([source](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli)) alongside the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit
-pnpm install --frozen-lockfile --ignore-scripts
-pnpm --filter @archwayai/app-cli... build
-node packages/app-cli/dist/cli.js init my-archway-app --template function
-node packages/app-cli/dist/cli.js validate ./my-archway-app
-node packages/app-cli/dist/cli.js plan ./my-archway-app
+npx @archwayai/app-cli init my-archway-app --template function
+npx @archwayai/app-cli validate ./my-archway-app
+npx @archwayai/app-cli plan ./my-archway-app
 ```
 
