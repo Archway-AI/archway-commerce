@@ -64,7 +64,7 @@ Shopify sends `shop/redact` 48 hours after an uninstall (and `customers/redact` 
 
 Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
 
-1. **App tokens work on the Admin GraphQL endpoint, the webhook routes of the REST Admin API (`/admin/api/2026-10/webhooks.json`, `webhooks/count.json`, `webhooks/{id}.json`), `access_scopes.json` and `api_permissions/current.json`.** The rest of Shopify's REST Admin routes are not provided (`/admin/v1/*` is Archway's own API). Reason: Archway has no REST Admin surface to enforce scopes on; the webhook routes are the same subscriptions as the GraphQL ones.
+1. **App tokens work on the Admin GraphQL endpoint (`POST /admin/api/:version/graphql.json`), the minimal shop probe (`GET /admin/api/:version/shop.json`), the webhook routes of the REST Admin API (`/admin/api/:version/webhooks.json`, `webhooks/count.json`, `webhooks/{id}.json`), `access_scopes.json`, and `api_permissions/current.json`, across the rolling `2026-01` to `2026-10` version window (canonical `2026-10`, returning `X-Shopify-API-Version: 2026-10`).** The rest of Shopify's REST Admin routes are not provided (`/admin/v1/*` is Archway's own API). Reason: Archway provides no legacy REST Admin resource surface beyond the shop probe and webhook routes, which map to the same subscriptions as GraphQL.
 2. **`read_marketplace_orders` does not open orders.** Only `read_orders` does. Archway has no marketplace orders.
 3. **`read_customers` gates personal data** (name, email, phone, addresses of a customer and of an order). Shopify gates this by the Protected customer data review, which Archway does not have. The compliance webhooks are the exception: `customers/data_request` carries the customer's email and phone to the address the app named, whatever scopes the app holds, because the shop made the request for that app.
 4. **`Location` opens with `read_locations` or `read_inventory`**, because inventory levels name their location.
@@ -81,7 +81,7 @@ Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
 
 - the shop setting `urls.shopDomain` as a `*.myshopify.com` name and the secret `webhooks.signingKey`;
 - `hostScheme: "http"` and the library's fetch rewritten to the local server (`setAbstractFetchFunc`), because the library always calls `https://<shop>/admin/...`;
-- `apiVersion: ApiVersion.October26` (`2026-10`, the only version Archway answers).
+- `apiVersion: ApiVersion.October26` (`2026-10`, canonical within Archway's rolling `2026-01` to `2026-10` compatibility window in `src/http/api-version.ts`; every supported version is served with `2026-10` behavior and returns `X-Shopify-API-Version: 2026-10`).
 
 ## Departures added after review
 
@@ -141,22 +141,22 @@ In addition to Shopify OAuth apps, a shop owner can install, upgrade, and uninst
 
 | Form | Example |
 | --- | --- |
-| GitHub shorthand | `Archway-AI/archway-growth-kit@main#examples/app-starters/function` |
-| Explicit `github:` prefix | `github:owner/repo@v1.0.0#apps/my-app` |
+| GitHub shorthand (`owner/repo[/subpath][@ref]`) | `Archway-AI/archway-growth-kit/examples/app-starters/function@main` |
+| Explicit `github:` prefix | `github:owner/repo/apps/my-app@v1.0.0` |
 | GitHub web URL (repo root or monorepo subpath) | `https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function` |
-| Direct manifest URL | `https://example.com/apps/my-app/archway.app.json` (HTTPS required outside dev) |
+| Direct manifest URL | `https://example.com/apps/my-app/archway-app.json` (HTTPS required outside dev) |
 
-GitHub sources resolve the requested branch or tag to its exact 40-character commit SHA before downloading `archway.app.json` and any referenced Wasm or pixel assets, preventing mid-install ref drift.
+GitHub sources resolve the requested branch or tag to its exact 40-character commit SHA before downloading `archway-app.json` and any referenced Wasm or pixel assets, preventing mid-install ref drift.
 
-### Manifest contract (`archway.app.json`)
+### Manifest contract (`archway-app.json`)
 
-An app declares `schema: "archway.app.v1"`, `slug`, `name`, `version`, an optional `console` surface (`group`, `storeScope`, `studioUrl`, `redirectUris`, `allowedRoles`), and one or more host extension entries under `extensions`.
+An app declares `schema: "archway.app.v1"`, `slug`, `name`, `version`, `description`, `developer`, an optional `console` surface (`group`, `storeScope`, `studioUrl`, `redirectUris`, `allowedRoles`), and one or more host extension entries under `extends`.
 
-Under `extensions.commerce`, an app can bundle:
+Under `extends.commerce`, an app can bundle:
 
 - **`oauth`**: `appUrl`, `redirectUrls`, `complianceUrls`, and Shopify-compatible `scopes`.
 - **`webhooks`**: `{ topic, path }` subscriptions registered for the app.
-- **`functions`**: WASI preview1 Wasm modules across all four supported targets (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `purchase.delivery-customization.run`, `purchase.payment-customization.run`), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`.
+- **`functions`**: WASI preview1 Wasm modules across the 4 manifest-supported targets (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `purchase.delivery-customization.run`, `purchase.payment-customization.run`), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`. Admin GraphQL and standalone deployment (`POST /admin/v1/orgs/:orgId/functions` with `appId`) support all 8 targets in `src/functions/targets.ts`, adding `cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`.
 - **`checkoutBlocks`**: checkout UI block manifests registered for the shop.
 - **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`.
 - **`metafields`**: metafield definitions (`ownerType`, `key`, `type`, `name`, `storefrontAccess`).

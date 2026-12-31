@@ -87,9 +87,11 @@ PostgreSQL is reachable only on the Compose network. The engine and admin app li
 - Set `ADMIN_COOKIE_INSECURE=0` in `.env` when the proxy serves the admin app over HTTPS, so that its cookies are sent only over HTTPS.
 - Set `TRUST_PROXY=true` (or `TRUST_PROXY=1`) when running behind a trusted reverse proxy, and configure your proxy to overwrite `X-Real-IP` with the client IP (`proxy_set_header X-Real-IP $remote_addr;`) so public rate limits and audit checks count the real client rather than the proxy socket. Never trust client-supplied `X-Real-IP` without your proxy stripping/overwriting it.
 - Pass the original `Host` header to the admin app and set `X-Forwarded-Proto`, which its same-origin checks read.
-- Mount a persistent volume at `media-data:/app/.data` on `app` when storing uploaded media locally instead of S3-compatible object storage, so product images and digital files survive container restarts and upgrades.
+- Configure durable object storage (`ARCHWAY_MEDIA_STORAGE=s3`, `cloudinary`, or `vercel_blob`, or a shop's own `media.storage` setting; see [media storage](media.md)). When `NODE_ENV=production` or `ARCHWAY_ENV=production` (or any non-workstation deployment), `checkMediaStorage` (`src/ops/deployment.ts`) refuses local disk uploads with HTTP `503`. The `media-data:/app/.data` volume in `docker-compose.yml` is for local and demo quickstarts only (`ARCHWAY_ENV=local`).
 
 Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass deployment settings to the `app` service. The project's `.env` supplies Compose interpolation values. The base Compose file passes only the variables declared on each service.
+
+**Quickstart `.env` secrets vs. multi-shop production settings:** At runtime (`createShopApp`), the engine loads shop-scoped settings and credentials (payment providers, tax, fraud, shipping, `webhooks.signingKey`, `customer.secret`, URLs, and email transport) from per-shop database rows in `cm__shop_settings` and encrypted `cm__shop_secrets`, sealed under `ARCHWAY_SECRETS_KEY`. It does not fall back to `process.env` for shop credentials. Deployment-wide environment variables govern host-level services (`ARCHWAY_SECRETS_KEY`, `CRON_SECRET`, `ARCHWAY_WEBHOOK_KEY` for platform apps, `ARCHWAY_ALLOW_LIVE_PAYMENTS`, `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS`, and default deployment media storage `ARCHWAY_MEDIA_STORAGE`). In the local Docker quickstart, `scripts/seed-mockshop.ts` seeds unset demo shop URLs (`urls.publicUrl`, `urls.storefrontUrl`, `urls.storefrontOrigin`) into `cm__shop_settings` and seals unset `webhooks.signingKey` (from `ARCHWAY_WEBHOOK_KEY`) and `customer.secret` (from `ARCHWAY_CUSTOMER_SECRET`) into `cm__shop_secrets` when `ARCHWAY_SECRETS_KEY` is set, without overwriting existing values on reruns. In multi-shop production, configure every shop's settings and secrets through Admin (**Settings**) or via `PATCH /admin/v1/orgs/{orgId}/settings` and `POST /admin/v1/orgs/{orgId}/settings/secrets` (see [multi-shop settings and secrets](multi-shop.md#settings-and-secrets)).
 
 | Engine setting | Purpose |
 | --- | --- |
@@ -103,6 +105,7 @@ Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass d
 | `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example), passed through a Compose override. |
 | `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. It defaults to the loopback address. |
 | `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |
+| `ARCHWAY_MEDIA_STORAGE` | Durable object storage backend (`s3`, `cloudinary`, or `vercel_blob`) required for uploads in production (`NODE_ENV=production` or `ARCHWAY_ENV=production`). Local disk (`local`) is allowed only on local quickstart and workstation runs (`docs/media.md`). |
 | `DATABASE_URL` | Connection for the engine's runtime database role. |
 | `DATABASE_URL_UNPOOLED` | Direct connection for the migration role. Pass it to the one-off migration command when the runtime uses a separate role or a pooler. |
 
@@ -145,7 +148,7 @@ The default [`docker-compose.yml`](../docker-compose.yml) builds from your local
 docker compose down
 ```
 
-The `postgres-data` volume retains the database and `media-data:/app/.data` retains locally uploaded media across stops and container replacements. For a demo you intend to delete, `docker compose down --volumes` also deletes those volumes.
+The `postgres-data` volume retains the database, and `media-data:/app/.data` retains locally uploaded media for local and demo quickstarts across stops and container replacements. For a demo you intend to delete, `docker compose down --volumes` also deletes those volumes.
 
 ## Storefront catalog cache
 

@@ -59,21 +59,26 @@ The line target is `cart.lines.discounts.generate.run` (`apiType = "discounts"`,
 
 ### GraphQL input schema
 
-`src/functions/input.ts` validates each function's single query operation at install time against its target's schema, and executes it against the cart snapshot before invoking Wasm. The targets share every type and differ in their root `Query`:
+`src/functions/input.ts` validates each function's single query operation at install time against its target's schema, and executes it against the cart snapshot before invoking Wasm. All 8 targets (`src/functions/targets.ts`) share the core input types and differ in their root type (`Query` or `Input`) and root fields:
 
-| Target | Root fields |
-|---|---|
-| `cart.lines.discounts.generate.run` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
-| `cart.delivery-options.discounts.generate.run` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
-| `purchase.delivery-customization.run` | `cart`, `deliveryCustomization`, `shop`, `presentmentCurrencyRate` |
-| `purchase.payment-customization.run` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
+| Target | Root type | Root fields |
+|---|---|---|
+| `cart.lines.discounts.generate.run` | `Query` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
+| `cart.delivery-options.discounts.generate.run` | `Query` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
+| `cart.transform.run` | `Query` | `cart`, `cartTransform`, `shop`, `presentmentCurrencyRate` |
+| `cart.validations.generate.run` | `Input` | `cart`, `buyerJourney`, `localization`, `validation`, `shop`, `presentmentCurrencyRate` |
+| `purchase.delivery-customization.run` | `Query` | `cart`, `deliveryCustomization`, `shop`, `presentmentCurrencyRate` |
+| `cart.delivery-options.transform.run` | `Input` | `cart`, `deliveryCustomization`, `localization`, `shop`, `presentmentCurrencyRate` |
+| `purchase.payment-customization.run` | `Query` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
+| `cart.payment-methods.transform.run` | `Query` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
 
-- `cart` exposes `lines` (`id`, `quantity`, `cost`, `merchandise`, `attribute`), `deliveryGroups`, `cost` (`subtotalAmount`, `totalAmount`), `buyerIdentity` (`email`, `isAuthenticated`, `customer`), and `attribute`.
-- `deliveryGroups` holds the cart's one group when something ships and a rate is offered: `id` (`gid://shopify/CartDeliveryGroup/<cart token>`), `deliveryAddress` (`address1`, `address2`, `city`, `provinceCode`, `countryCode`, `zip`, `company`, `phone`), `deliveryOptions` and `selectedDeliveryOption`. Each `CartDeliveryOption` has `handle` (the rate id), `title`, `code`, `deliveryMethodType` (`SHIPPING`, `PICK_UP` or `LOCAL`) and `cost` (the rate before discounts).
-- For a payment customization, `cart.cost.totalAmount` is the checkout total (items, shipping and tax after discounts). For the other targets it is the subtotal before discounts.
-- `merchandise` resolves the `ProductVariant` union member (`id`, `title`, `sku`, `product` with `id`, `title`, `handle`, `vendor`, `productType`, `inCollection`, `inCollections`, `inAnyCollection`, `hasAnyTag`, `hasTags`).
-- `discount`, `deliveryCustomization` and `paymentCustomization` expose `metafield(namespace, key)` backed by the function's stored JSON `configuration`. `discount` also exposes `discountClasses`.
-- `paymentMethods` lists the checkout's payment methods as `PaymentCustomizationPaymentMethod` (`id`, `name`). See "Payment customization" below.
+- `cart` exposes `lines` (`id`, `quantity`, `cost`, `merchandise`, `attribute`), `deliveryGroups`, `cost` (`subtotalAmount`, `totalAmount`, plus `totalTaxAmount` on `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`), `buyerIdentity` (`email`, `isAuthenticated`, `customer`, plus `phone` on transform and validation targets), `attribute`, `billingAddress` (transform and validation targets), and `metafield(namespace, key)` (`cart.validations.generate.run` and `cart.delivery-options.transform.run`).
+- `deliveryGroups` holds the cart's one group when something ships and a rate is offered: `id` (`gid://shopify/CartDeliveryGroup/<cart token>`), `deliveryAddress` (`address1`, `address2`, `city`, `provinceCode`, `countryCode`, `zip`, `company`, `phone`, plus `firstName` and `lastName` on validation and delivery-options transform targets), `deliveryOptions`, `selectedDeliveryOption`, and (on `cart.delivery-options.transform.run`) `cartLines` and `groupType`. Each `CartDeliveryOption` has `handle` (the rate id), `title`, `code`, `deliveryMethodType` (`SHIPPING`, `PICK_UP` or `LOCAL`) and `cost` (the rate before discounts).
+- For payment customization targets, `cart.cost.totalAmount` is the checkout total (items, shipping and tax after discounts). For the other targets it is the subtotal before discounts.
+- `merchandise` resolves the `ProductVariant` union member (`id`, `title`, `sku`, `product` with `id`, `title`, `handle`, `vendor`, `productType`, `inCollection`, `inCollections`, `inAnyCollection`, `hasAnyTag`, `hasTags`, plus `requiresShipping`, `weight`, `weightUnit`, `isGiftCard`, and `sellingPlanAllocation` on transform and validation targets).
+- `discount`, `deliveryCustomization`, `paymentCustomization`, `cartTransform`, and `validation` expose `metafield(namespace, key)`. Standalone and manifest targets read from the function's stored JSON `configuration`; app-registered targets (`cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, `cart.payment-methods.transform.run`) resolve registration metafields. `discount` also exposes `discountClasses`.
+- `buyerJourney` (`cart.validations.generate.run`) exposes `step` (`CART_INTERACTION`, `CHECKOUT_INTERACTION`, or `CHECKOUT_COMPLETION`). `localization` (`cart.validations.generate.run` and `cart.delivery-options.transform.run`) exposes `language { isoCode }` and `country { isoCode }`.
+- `paymentMethods` lists the checkout's payment methods as `PaymentCustomizationPaymentMethod` (`id`, `name`, plus `placements` on `cart.payment-methods.transform.run`). See "Payment customization" below.
 - `shop` exposes `localTime.date`.
 
 ### Output validation

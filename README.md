@@ -91,7 +91,7 @@ api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
 org_id="00000000-0000-4000-8000-000000000001"
 source_url="https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function"
 
-# 1. Dry-run inspect (resolves commit SHA, validates archway.app.json & artifact SHA-256)
+# 1. Dry-run inspect (resolves commit SHA, validates archway-app.json and artifact SHA-256)
 curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/inspect-source" \
   -H "Authorization: Bearer $OWNER_KEY" \
   -H "Content-Type: application/json" \

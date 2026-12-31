@@ -1,10 +1,10 @@
 # Connect a Hydrogen storefront
 
-Hydrogen is Shopify's storefront framework. It can use the Archway Commerce Storefront GraphQL API at `POST /api/2026-10/graphql.json`. Use a Hydrogen version that targets Storefront API `2026-10`. The verification runner uses the upstream `templates/react-router` template.
+Hydrogen is Shopify's storefront framework. It connects to the Archway Commerce Storefront GraphQL API at `POST /api/:version/graphql.json` across the rolling `2026-01` to `2026-10` version window (canonical `2026-10`, returning `X-Shopify-API-Version: 2026-10`). The verification runner uses the upstream `templates/react-router` template targeting `2026-10`.
 
 ## Configure Hydrogen
 
-1. Start Commerce and seed the demo shop with the [quickstart](../README.md#five-minute-quickstart).
+1. Start Commerce and seed the demo shop with the [quickstart](../README.md#quickstart-5-minutes).
 2. In an installed Hydrogen app, set `PUBLIC_STORE_DOMAIN` in `.env` to the Commerce origin, including the scheme and any port. Set `PRIVATE_STOREFRONT_API_TOKEN` to the shop's Storefront token. These are the demo values.
 
    ```dotenv
@@ -50,4 +50,4 @@ The runner prints a report and exits successfully when all six browser checks pa
 
 ## Known gaps
 
-The runner checks the Checkout link up to the point where it appears. Payment completion and customer account flows are outside its coverage. The engine supports one Storefront API version. The template's tokenless `consentManagement` request to `/api/unstable/graphql.json` is unsupported, so the runner currently reports FAIL and exits 1 even when all six browser checks pass. The recorded result does not cover the template's Shopify consent scripts.
+The runner checks the Checkout link up to the point where it appears. Payment completion and customer account flows are outside its coverage. Archway serves the rolling `2026-01` to `2026-10` Storefront API window (canonical `2026-10`) and includes a narrow, read-only, tokenless `consentManagement` shim on `POST /api/unstable/graphql.json` (`src/server.ts`) so unmodified Hydrogen's `<ShopifyScripts>` consent probe succeeds. Other `unstable` operations still return HTTP `404` `UNSUPPORTED_API_VERSION`, and the runner does not verify third-party Shopify consent scripts loaded from Shopify's CDN.
