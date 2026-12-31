@@ -11,7 +11,7 @@ import { PayPalClient } from "./paypal-client.ts";
 import { createPayPalGateway } from "./paypal-adapter.ts";
 import { fakeDeps, FakeStripe, testApp, seedShop } from "../checkout/test-support.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
-import { disputes, orders, shops, paymentTransactions, refunds, paymentAccounts, shopSecrets, shopSettingsRows } from "../db/schema.ts";
+import { disputes, orders, shops, paymentTransactions, providerOperations, refunds, paymentAccounts, shopSecrets, shopSettingsRows } from "../db/schema.ts";
 import { sealSecret } from "../shop/secrets.ts";
 import { loadShopSettings, paypalBindings } from "../shop/settings.ts";
 import { paymentGatewayRegistry, paymentsFromSettings } from "../shop/payments.ts";
@@ -136,6 +136,55 @@ test("PayPal verifies and deduplicates partner capture, refund and dispute event
       await deliver("CUSTOMER.DISPUTE.CREATED", { dispute_id: "D-1", dispute_amount: capture.amount,
         disputed_transactions: [{ seller_transaction_id: paymentId, seller }] });
       assert.equal((await db.select().from(disputes).where(eq(disputes.orderId, placed.id))).length, 1);
+
+      // PAYMENT.CAPTURE.REVERSED records the event and flags orders.attention_reason with HTTP 200 (never 503).
+      await deliver("PAYMENT.CAPTURE.REVERSED", { ...capture, payee: seller });
+      const [reversedOrder] = await db.select().from(orders).where(eq(orders.id, placed.id));
+      assert.match(reversedOrder.attentionReason ?? "", /reversed/i);
+
+      // Manual-capture PAYMENT.CAPTURE.COMPLETED missing supplementary_data.related_ids.authorization_id (both with and without order_id) returns 200 via fallback lookup.
+      const captureNoAuth = {
+        ...capture,
+        payee: seller,
+        supplementary_data: { related_ids: { order_id: capture.supplementary_data.related_ids.order_id } },
+      };
+      await deliver("PAYMENT.CAPTURE.COMPLETED", captureNoAuth);
+      const captureNoAuthOrOrder = { ...capture, payee: seller, supplementary_data: { related_ids: {} } };
+      await deliver("PAYMENT.CAPTURE.COMPLETED", captureNoAuthOrOrder);
+
+      // Webhook-first PAYMENT.CAPTURE.COMPLETED aligns paypal_confirm_<checkoutId> digest & response snapshot so a racing confirm() converges idempotently.
+      await db.update(shops).set({ captureMethod: "automatic" }).where(eq(shops.orgId, orgId));
+      const dbGateway = createPayPalGateway(route, new PayPalClient({ ...options, fetch: fake.fetch }), { db });
+      const autoDeps = fakeDeps(new FakeStripe(), { paymentsShop: orgId, paypalPrimary: true, paypal: payments.paypal,
+        registry: id => paymentGatewayRegistry(id, [dbGateway]) });
+      const autoCheckout = testApp(db, autoDeps);
+      const autoSession = await withOrg(orgId, () => autoCheckout.request("/checkout/express/session", {
+        method: "POST", headers: { origin: "http://store.test", "content-type": "application/json" },
+        body: JSON.stringify({
+          email, variantId: "12", quantity: 1, wallet: "paypal",
+          shippingAddress: { countryCode: "CA", provinceCode: "ON", city: "Toronto", postalCode: "M5V 1A1", address1: "1 Main St" },
+        }),
+      }));
+      assert.equal(autoSession.status, 200);
+      const { checkoutId: autoCheckoutId, sessionId: autoSessionId } = await autoSession.json() as { checkoutId: string; sessionId: string };
+      fake.approve(autoSessionId);
+      // Capture directly at PayPal (simulating capture completed before browser confirm arrives), then deliver webhook FIRST.
+      const directCapture = await new PayPalClient({ ...options, fetch: fake.fetch }).captureOrder(autoSessionId, randomUUID(), { timeoutMs: 2000, retries: 0 });
+      assert.ok(directCapture.ok);
+      const autoCap = directCapture.value.purchase_units[0].payments!.captures![0];
+      await deliver("PAYMENT.CAPTURE.COMPLETED", { ...autoCap, payee: seller });
+
+      const [webhookOp] = await db.select().from(providerOperations)
+        .where(eq(providerOperations.operationKey, `paypal_confirm_${autoCheckoutId}`));
+      assert.equal(webhookOp?.state, "confirmed");
+      const reqsBeforeRace: number = fake.requests.length;
+      const racedConfirm = await dbGateway.confirm(
+        { key: `paypal_confirm_${autoCheckoutId}`, sessionId: autoSessionId, token: autoSessionId },
+        { timeoutMs: 2000, retries: 0 },
+      );
+      assert.equal(racedConfirm.ok, true, JSON.stringify(racedConfirm.ok ? null : racedConfirm.error));
+      assert.equal(racedConfirm.ok && racedConfirm.value.paymentId, autoCap.id);
+      assert.equal(fake.requests.length, reqsBeforeRace, "racing confirm() after webhook-first settlement must replay from DB without calling PayPal");
     }
     const event = partner ? revoked : { id: "E2", event_type: "CHECKOUT.ORDER.APPROVED", resource: { id: "ORDER", payee: { merchant_id: merchantRef } } };
     assert.equal((await post(path, event, { "paypal-transmission-sig": "invalid" })).status, 401);

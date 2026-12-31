@@ -43,9 +43,42 @@ export type EasyPostOptions = {
 
 type Json = Record<string, unknown>;
 type Reply = { status: number; body: Json };
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+class ResponseTooLarge extends Error {}
 class NoReply extends Error {
-  readonly kind: "timeout" | "network";
-  constructor(kind: "timeout" | "network") { super(kind); this.kind = kind; }
+  readonly kind: "timeout" | "network" | "oversized";
+  constructor(kind: "timeout" | "network" | "oversized") { super(kind); this.kind = kind; }
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    void response.body?.cancel().catch(() => {});
+    throw new ResponseTooLarge();
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new ResponseTooLarge();
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ResponseTooLarge();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
@@ -313,8 +346,9 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
     }
     let text: string;
     try {
-      text = await response.text();
-    } catch {
+      text = await readBoundedResponseText(response, MAX_RESPONSE_BYTES);
+    } catch (e) {
+      if (e instanceof ResponseTooLarge) throw new NoReply("oversized");
       throw new NoReply(deadline.aborted || signal?.aborted ? "timeout" : "network");
     }
     let parsed: unknown = {};

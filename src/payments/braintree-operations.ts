@@ -191,7 +191,7 @@ export function operationStore(db: Db, route: Route) {
           lastErrorCode: lastErrorCode ?? null,
           updatedAt: now,
           nextDueAt:
-            state === "refused" ? null : sql`case when ${ops.operation} in ('confirm','chargeMit') then ${now.toISOString()}::timestamptz end`,
+            state === "refused" ? null : sql`case when ${ops.operation} in ('confirm','chargeMit','refund') then ${now.toISOString()}::timestamptz end`,
         })
         .where(and(where(key), inArray(ops.state, ["sent", "unknown"]), fence === undefined ? undefined : eq(ops.attemptFence, fence)))
         .returning();

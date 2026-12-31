@@ -682,4 +682,71 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       recordOutcomeSpy.mock.restore();
     }
   });
+
+  test("checkoutPaymentReadiness blocks PayPal and Braintree when taxMode !== 'none' while keeping Stripe usable", () => {
+    const baseDeps = checkoutDepsFor({}, expandSettings({}), paymentsFromSettings(expandSettings({}), {}, [], ORG_ID));
+    const paypalDeps = {
+      ...baseDeps,
+      paypalPrimary: true,
+      paypal: { accountId: ACCT_ID, clientId: "cid", live: false },
+      registry: () => new Map(),
+      paymentsShop: ORG_ID,
+    };
+    const paypalRoute = [candidate({ provider: "paypal", live: false, connected: false, primary: ACCT_ID, primaryProvider: "paypal" })];
+    const paypalNoTax = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: paypalDeps, currency: "USD", hasAccounts: true, primaryProvider: "paypal", routes: paypalRoute, taxMode: "none",
+    });
+    assert.equal(paypalNoTax.usable, true);
+    assert.equal(paypalNoTax.taxBlocked, false);
+
+    const paypalWithTax = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: paypalDeps, currency: "USD", hasAccounts: true, primaryProvider: "paypal", routes: paypalRoute, taxMode: "stripe_tax",
+    });
+    assert.equal(paypalWithTax.usable, false);
+    assert.equal(paypalWithTax.taxBlocked, true);
+    assert.equal(paypalWithTax.routeOk, true);
+
+    const braintreeDeps = { ...baseDeps, braintreePrimary: true, braintreeLive: false, paymentsShop: ORG_ID };
+    const btRoute = [candidate({ provider: "braintree", live: false, connected: false, primary: ACCT_ID, primaryProvider: "braintree" })];
+    const btWithTax = checkoutPaymentReadiness({
+      orgId: ORG_ID, deps: braintreeDeps, currency: "USD", hasAccounts: true, primaryProvider: "braintree", routes: btRoute, taxMode: "stripe_tax",
+    });
+    assert.equal(btWithTax.usable, false);
+    assert.equal(btWithTax.taxBlocked, true);
+
+    const stripeWithTax = checkoutPaymentReadiness({
+      orgId: ORG_ID,
+      deps: { ...baseDeps, stripe: {} as StripePort, checkoutUi: "hosted", stripeLivemode: false, paymentsShop: ORG_ID },
+      currency: "USD",
+      hasAccounts: false,
+      primaryProvider: null,
+      routes: [],
+      taxMode: "stripe_tax",
+    });
+    assert.equal(stripeWithTax.usable, true);
+    assert.equal(stripeWithTax.taxBlocked, false);
+
+    const btTaxSettings = expandSettings({
+      "payments.primary": "braintree",
+      "commerce.taxMode": "stripe_tax",
+      "braintree.environment": "sandbox",
+      "braintree.merchantId": "bt-m",
+      "braintree.merchantAccountId": "bt-ma",
+      "braintree.publicKey": "bt-pk",
+      "braintree.privateKey": "bt-sk",
+    });
+    const btTaxView = buildPaymentsView({
+      orgId: ORG_ID,
+      settings: btTaxSettings,
+      env: {},
+      routeState: {
+        currency: "USD",
+        hasAccounts: true,
+        primaryProvider: "braintree",
+        routes: [candidate({ provider: "braintree", live: false, connected: false, primary: ACCT_ID, primaryProvider: "braintree" })],
+      },
+    });
+    assert.equal(btTaxView.provider.usable, false);
+    assert.ok(btTaxView.provider.problems.some((p) => p.includes("automatic tax is enabled")));
+  });
 });

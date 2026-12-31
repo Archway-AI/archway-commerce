@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull, ne } from "drizzle-orm";
 import { sumMinor } from "../money/money.ts";
 import { createHash } from "node:crypto";
 import type { CallOptions } from "../checkout/stripe.ts";
@@ -31,8 +31,25 @@ const fail = (code: "configuration" | "invalid" | "malformed" | "unsupported" | 
 const valid = (amount: Amount) => typeof amount.minor === "bigint" && amount.minor > 0n && paypalCapabilities.supportedCurrencies.includes(amount.currency);
 const same = (a: Amount, b: Amount) => a.currency === b.currency && a.minor === b.minor;
 const validKey = (key: string) => typeof key === "string" && /^[!-~]{1,108}$/.test(key);
-const requestSnapshotId = (requestDigest: string) => requestDigest.slice(0, 32);
-const responseSnapshotId = (requestDigest: string) => digest(["paypal:response", requestDigest]).slice(0, 32);
+export const paypalRequestSnapshotId = (requestDigest: string) => requestDigest.slice(0, 32);
+export const paypalResponseSnapshotId = (requestDigest: string) => digest(["paypal:response", requestDigest]).slice(0, 32);
+export function paypalOperationDigest(
+  route: Route,
+  operation: string,
+  key: string,
+  requestFacts: Record<string, unknown>,
+): string {
+  const canonicalRoute = {
+    orgId: route.orgId,
+    paymentProvider: route.paymentProvider,
+    accountId: route.accountId,
+    merchantAccountId: route.merchantAccountId,
+    live: route.live,
+  };
+  return digest([canonicalRoute, operation, key, requestFacts]);
+}
+const requestSnapshotId = paypalRequestSnapshotId;
+const responseSnapshotId = paypalResponseSnapshotId;
 
 type SerializedOperation =
   | {
@@ -53,7 +70,7 @@ type SerializedOperation =
     status: Refund["status"];
   };
 
-function serializeOperation(value: Payment | Refund): SerializedOperation {
+export function serializePayPalOperation(value: Payment | Refund): SerializedOperation {
   if ("state" in value) {
     return {
       kind: "payment",
@@ -73,6 +90,14 @@ function serializeOperation(value: Payment | Refund): SerializedOperation {
     amount: { currency: value.amount.currency, minor: String(value.amount.minor) },
     status: value.status,
   };
+}
+const serializeOperation = serializePayPalOperation;
+
+function parseReqAmount(raw: unknown): Amount | null {
+  if (!raw || typeof raw !== "object") return null;
+  const amt = raw as { currency?: unknown; minor?: unknown };
+  if (typeof amt.currency !== "string" || typeof amt.minor !== "string" || !/^\d+$/.test(amt.minor)) return null;
+  return { currency: amt.currency, minor: BigInt(amt.minor) };
 }
 
 function deserializeOperation(raw: unknown): Payment | Refund | null {
@@ -219,12 +244,16 @@ export function createPayPalGateway(
         lines: [],
         tax: {},
         createdAt: finishAt,
-      }).onConflictDoNothing();
+      }).onConflictDoUpdate({
+        target: [snapshots.orgId, snapshots.id],
+        set: { money: payload },
+      });
       await tx.update(ops).set({
         state: "confirmed",
         remoteId,
         lastErrorCode: null,
         leaseUntil: null,
+        nextDueAt: null,
         updatedAt: finishAt,
       }).where(and(opKey(key), eq(ops.attemptFence, fence)));
     }));
@@ -247,7 +276,7 @@ export function createPayPalGateway(
     }
     if (!validKey(key)) return fail("invalid");
     if (orgInScope() && orgInScope() !== route.orgId) return fail("configuration");
-    const requestDigest = digest([route, operation, key, requestFacts]);
+    const requestDigest = paypalOperationDigest(route, operation, key, requestFacts);
     const leaseMs = Number.isSafeInteger(o?.timeoutMs) && o.timeoutMs > 0 ? o.timeoutMs : 10_000;
     const at = new Date(now());
     const leaseUntil = new Date(at.getTime() + leaseMs);
@@ -259,9 +288,11 @@ export function createPayPalGateway(
       | { kind: "busy" };
 
     const decision: BeginDecision = await withOrg(route.orgId, () => db.transaction(async tx => {
-      const [existing] = await tx.select().from(ops).where(opKey(key)).for("update");
-      if (!existing) {
-        await tx.insert(ops).values({
+      let existing: typeof ops.$inferSelect | undefined;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        [existing] = await tx.select().from(ops).where(opKey(key)).for("update");
+        if (existing) break;
+        const [inserted] = await tx.insert(ops).values({
           orgId: route.orgId,
           paymentProvider: "paypal",
           providerAccountId: route.accountId,
@@ -273,19 +304,22 @@ export function createPayPalGateway(
           attemptFence: 1,
           createdAt: at,
           updatedAt: at,
-        });
-        await tx.insert(snapshots).values({
-          orgId: route.orgId,
-          id: requestSnapshotId(requestDigest),
-          money: { operation, ...requestFacts },
-          currency,
-          lines: [],
-          tax: {},
-          createdAt: at,
-        }).onConflictDoNothing();
-        await tx.update(ops).set({ state: "sent", leaseUntil, updatedAt: at }).where(and(opKey(key), eq(ops.attemptFence, 1)));
-        return { kind: "send" as const, fence: 1 };
+        }).onConflictDoNothing().returning();
+        if (inserted) {
+          await tx.insert(snapshots).values({
+            orgId: route.orgId,
+            id: requestSnapshotId(requestDigest),
+            money: { operation, ...requestFacts },
+            currency,
+            lines: [],
+            tax: {},
+            createdAt: at,
+          }).onConflictDoNothing();
+          await tx.update(ops).set({ state: "sent", leaseUntil, updatedAt: at }).where(and(opKey(key), eq(ops.attemptFence, 1)));
+          return { kind: "send" as const, fence: 1 };
+        }
       }
+      if (!existing) return { kind: "busy" as const };
       if (existing.requestDigest !== requestDigest || existing.operation !== operation) {
         return { kind: "conflict" as const };
       }
@@ -296,6 +330,7 @@ export function createPayPalGateway(
           ? replayFromSnapshot(snap.money as Record<string, unknown>)
           : null;
         if (replayed !== null) return { kind: "replay" as const, value: replayed };
+        return { kind: "conflict" as const };
       }
       if ((existing.state === "sent" || existing.state === "prepared") && existing.leaseUntil && existing.leaseUntil > at) {
         return { kind: "busy" as const };
@@ -309,6 +344,7 @@ export function createPayPalGateway(
         attemptFence: next,
         leaseUntil,
         lastErrorCode: null,
+        nextDueAt: null,
         updatedAt: at,
       }).where(and(opKey(key), eq(ops.attemptFence, existing.attemptFence)));
       return { kind: "send" as const, fence: next };
@@ -334,11 +370,13 @@ export function createPayPalGateway(
     const unknown = error.kind === "provider" ? error.unknown : error.kind === "retryable" ? error.outcome === "unknown" : false;
     const state = unknown ? "unknown" : "refused";
     const code = `${error.kind}:${error.code}`;
+    const finishedAt = new Date(now());
     await withOrg(route.orgId, () => db.update(ops).set({
       state,
       lastErrorCode: code,
       leaseUntil: null,
-      updatedAt: new Date(now()),
+      nextDueAt: unknown ? finishedAt : null,
+      updatedAt: finishedAt,
     }).where(and(opKey(key), eq(ops.attemptFence, decision.fence), eq(ops.state, "sent"))));
     return response;
   }
@@ -471,7 +509,13 @@ export function createPayPalGateway(
         const auth = await client.getAuthorization(id, o);
         if (!auth.ok) return auth;
         const orderId = auth.value.supplementary_data?.related_ids?.order_id;
-        if (orderId && auth.value.status === "CAPTURED") return project(client.getOrder(orderId, o), session);
+        if (orderId && (auth.value.status === "CAPTURED" || auth.value.status === "PARTIALLY_CAPTURED")) {
+          return project(client.getOrder(orderId, o), order => {
+            const captures = order.purchase_units[0]?.payments?.captures ?? [];
+            const matched = captures.find(c => c.supplementary_data?.related_ids?.authorization_id === id) ?? captures.at(-1);
+            return matched ? payment(matched, "capture", order) : session(order);
+          });
+        }
         return project(Promise.resolve(auth), value => payment(value, "authorization"));
       }
       return project(Promise.resolve(capture), value => payment(value, "capture"));
@@ -493,9 +537,112 @@ export function createPayPalGateway(
       });
       if (!loaded || loaded.op.state === "refused") return ok(null);
       const { op, req, res } = loaded;
+
+      const recoverRefund = async (): Result<Refund | null> => {
+        const captureId = typeof req?.paymentId === "string" ? req.paymentId : null;
+        const expectedAmount = parseReqAmount(req?.amount);
+        if (!captureId || !expectedAmount) return ok(null);
+        const cap = await client.getCapture(captureId, o);
+        if (!cap.ok) return cap;
+        const orderId = cap.value.supplementary_data?.related_ids?.order_id;
+        if (!orderId) return ok(null);
+        const order = await client.getOrder(orderId, o);
+        if (!order.ok) return order;
+        const candidates = (order.value.purchase_units[0]?.payments?.refunds ?? []).filter(r =>
+          (!r.supplementary_data?.related_ids?.capture_id || r.supplementary_data.related_ids.capture_id === captureId) &&
+          ["COMPLETED", "PENDING", "FAILED", "CANCELLED"].includes(r.status),
+        );
+        let matched = op.remoteId ? candidates.find(r => r.id === op.remoteId) : undefined;
+        if (!op.remoteId) {
+          const claimed = await withOrg(route.orgId, () => db.select({ remoteId: ops.remoteId }).from(ops).where(and(
+            eq(ops.orgId, route.orgId),
+            eq(ops.paymentProvider, "paypal"),
+            eq(ops.providerAccountId, route.accountId),
+            eq(ops.merchantAccountId, route.merchantAccountId),
+            eq(ops.operation, "refund"),
+            ne(ops.operationKey, key),
+            isNotNull(ops.remoteId),
+          )));
+          const claimedIds = new Set(claimed.map(row => row.remoteId!));
+          const matching = candidates.filter(r => {
+            if (claimedIds.has(r.id)) return false;
+            try {
+              if (!same(fromMoney(r.amount), expectedAmount)) return false;
+            } catch {
+              return false;
+            }
+            const createdMs = r.create_time ? Date.parse(r.create_time) : Number.NaN;
+            if (Number.isFinite(createdMs) && createdMs < op.createdAt.getTime() - 300_000) return false;
+            return true;
+          });
+          if (matching.length > 1) return fail("conflict", true);
+          matched = matching[0];
+        }
+        if (!matched) return ok(null);
+        let amount: Amount;
+        try {
+          amount = fromMoney(matched.amount);
+        } catch {
+          return fail("malformed", true);
+        }
+        if (!same(amount, expectedAmount)) return fail("conflict", true);
+        const refund: Refund = {
+          id: matched.id,
+          paymentId: captureId,
+          amount,
+          status: matched.status === "COMPLETED" ? "succeeded" : matched.status === "PENDING" ? "pending" : "failed",
+        };
+        await saveConfirmed(key, op.requestDigest, op.attemptFence, refund.id, refund);
+        return ok(refund);
+      };
+
+      const recoverCreateSession = async (): Result<Payment | null> => {
+        if (op.remoteId) {
+          const current = await gateway.retrieveSessionStatus(op.remoteId, o);
+          if (!current.ok) return current;
+          await saveConfirmed(key, op.requestDigest, op.attemptFence, op.remoteId, current.value);
+          return ok(current.value);
+        }
+        const checkoutId = typeof req?.checkoutId === "string" ? req.checkoutId : null;
+        const capture = req?.capture === "auto" || req?.capture === "manual" ? req.capture : null;
+        const returnUrl = typeof req?.returnUrl === "string" ? req.returnUrl : null;
+        const expectedAmount = parseReqAmount(req?.amount);
+        if (!checkoutId || !capture || !returnUrl || !expectedAmount || !valid(expectedAmount)) return ok(null);
+        const orderRes = await client.createOrder({
+          intent: capture === "manual" ? "AUTHORIZE" : "CAPTURE",
+          purchase_units: [{ custom_id: checkoutId, amount: toMoney(expectedAmount) }],
+          payment_source: { paypal: { experience_context: { return_url: returnUrl, user_action: "PAY_NOW" } } },
+        }, key, o);
+        if (!orderRes.ok) return orderRes;
+        const order = orderRes.value;
+        const redirectUrl = order.links?.find(l => l.rel === "approve" || l.rel === "payer-action")?.href;
+        const expectedOrigin = client.live ? "https://www.paypal.com/" : "https://www.sandbox.paypal.com/";
+        if (redirectUrl && !redirectUrl.startsWith(expectedOrigin)) return fail("malformed", true);
+        let created: Payment;
+        try {
+          created = session(order);
+        } catch {
+          return fail("malformed", true);
+        }
+        if (!same(created.amount, expectedAmount) || created.checkoutId !== checkoutId ||
+            order.intent !== (capture === "manual" ? "AUTHORIZE" : "CAPTURE")) {
+          return fail("conflict", true);
+        }
+        const sessionResult: Session = { id: order.id, clientRef: order.id, redirectUrl };
+        await saveConfirmed(key, op.requestDigest, op.attemptFence, order.id, created, sessionResult);
+        return ok(created);
+      };
+
       if (op.state === "confirmed") {
         const parsed = res ? deserializeOperation(res.value) : null;
-        if (parsed) return ok(parsed);
+        if (parsed) {
+          if (op.operation === "refund" && "status" in parsed && parsed.status === "pending" && op.remoteId) {
+            const refreshed = await recoverRefund();
+            return refreshed.ok && refreshed.value ? refreshed : ok(parsed);
+          }
+          return ok(parsed);
+        }
+        if (op.operation === "refund") return recoverRefund();
         if (op.remoteId) {
           if (op.operation === "createSession") return gateway.retrieveSessionStatus(op.remoteId, o);
           if (op.operation === "confirm" || op.operation === "capture" || op.operation === "void") {
@@ -504,7 +651,6 @@ export function createPayPalGateway(
         }
         return ok(null);
       }
-      // Recover interrupted (sent / unknown) operations by reconciling against PayPal where a parent resource ID is known.
       if (op.operation === "confirm" && typeof req?.sessionId === "string") {
         const current = await gateway.retrieveSessionStatus(req.sessionId, o);
         if (!current.ok) return current;
@@ -522,13 +668,35 @@ export function createPayPalGateway(
         }
       }
       if (op.operation === "capture" && typeof req?.paymentId === "string") {
-        const current = await gateway.retrievePayment(req.paymentId, o);
-        if (!current.ok) return current;
-        if (current.value.state === "paid" && current.value.chargeId) {
-          await saveConfirmed(key, op.requestDigest, op.attemptFence, current.value.chargeId, current.value);
-          return ok(current.value);
+        const expectedAmount = parseReqAmount(req?.amount);
+        const auth = await client.getAuthorization(req.paymentId, o);
+        if (!auth.ok) return auth;
+        const orderId = auth.value.supplementary_data?.related_ids?.order_id;
+        if (orderId && (auth.value.status === "CAPTURED" || auth.value.status === "PARTIALLY_CAPTURED")) {
+          const orderRes = await client.getOrder(orderId, o);
+          if (!orderRes.ok) return orderRes;
+          const captures = (orderRes.value.purchase_units[0]?.payments?.captures ?? []).filter(c =>
+            !c.supplementary_data?.related_ids?.authorization_id ||
+            c.supplementary_data.related_ids.authorization_id === req.paymentId,
+          );
+          const matched = expectedAmount
+            ? captures.find(c => {
+              try { return same(fromMoney(c.amount), expectedAmount); } catch { return false; }
+            })
+            : captures.at(-1);
+          if (matched) {
+            let captured: Payment;
+            try { captured = payment(matched, "capture", orderRes.value); }
+            catch { return fail("malformed", true); }
+            if (captured.state === "paid" && captured.chargeId) {
+              await saveConfirmed(key, op.requestDigest, op.attemptFence, captured.chargeId, captured);
+              return ok(captured);
+            }
+          }
         }
       }
+      if (op.operation === "refund") return recoverRefund();
+      if (op.operation === "createSession") return recoverCreateSession();
       return ok(null);
     },
     async submitEvidence(p, o) {

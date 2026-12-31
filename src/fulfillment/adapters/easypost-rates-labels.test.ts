@@ -415,4 +415,36 @@ describe("EasyPost failures", () => {
     await assert.rejects(port("ep_status_500").quoteRates(rateRequest()), rate("unavailable"));
     await assert.rejects(port("ep_status_500").getLabel("shp_1"), label("unavailable"));
   });
+
+  test("oversized responses above 2 MiB are rejected cleanly via Content-Length and chunked streaming", async () => {
+    const oversizeBytes = 2 * 1024 * 1024 + 1024;
+    const declaredPort = new EasyPostRatesLabels({
+      apiKey: "ep_oversized_declared",
+      baseUrl: "https://api.easypost.com",
+      fetch: async () => new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json", "content-length": String(oversizeBytes) },
+      }),
+    });
+    await assert.rejects(
+      declaredPort.quoteRates(rateRequest()),
+      (e: unknown) => e instanceof ShippingRatePortError && e.code === "unavailable",
+    );
+
+    const chunk = new Uint8Array(256 * 1024);
+    const streamedPort = new EasyPostRatesLabels({
+      apiKey: "ep_oversized_stream",
+      baseUrl: "https://api.easypost.com",
+      fetch: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < 10; i++) controller.enqueue(chunk);
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    await assert.rejects(
+      streamedPort.getLabel("shp_big"),
+      (e: unknown) => e instanceof LabelPortError && e.code === "unavailable",
+    );
+  });
 });

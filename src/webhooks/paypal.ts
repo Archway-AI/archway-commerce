@@ -1,13 +1,15 @@
 import { applyProviderDispute } from "../checkout/disputes.ts";
 import { settleDirectRefund } from "../payments/braintree-settlement.ts";
-import { applyGatewayCheckout } from "../payments/gateway-settlement.ts";
+import { applyGatewayCheckout, reconcileManualCheckout } from "../payments/gateway-settlement.ts";
+import { editFlag, withSegment } from "../orders/attention.ts";
 import { queueEvent } from "../orders/common.ts";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { preorgPayPalMerchant } from "../db/preorg.ts";
 import { checkouts, orders, paymentAccounts as accounts, providerEvents } from "../db/schema.ts";
+import { decimal } from "../format.ts";
 import { readBoundedBytes } from "../http/body.ts";
 import { MAX_WEBHOOK_BODY_BYTES } from "../http/query-budget.ts";
 import { setOrgId } from "../ops/log.ts";
@@ -70,14 +72,60 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
     }
     return "received";
   }
+  if (state === "reversed") {
+    if (!captureId) throw new Error("Missing capture");
+    const matches = await tx.select().from(orders).where(and(
+      eq(orders.orgId, orgId), eq(orders.paymentProvider, "paypal"),
+      eq(orders.providerAccountId, accountId), eq(orders.merchantAccountId, merchantAccountId),
+      or(
+        eq(orders.providerChargeId, captureId),
+        eq(orders.providerPaymentId, authorizationId ?? captureId),
+        ...(orderId ? [eq(orders.providerSessionId, orderId)] : []),
+      ),
+    )).limit(2).for("update");
+    if (matches.length !== 1) throw new Error("Unknown capture");
+    const order = matches[0];
+    const prefix = `PayPal capture ${captureId} reversed`;
+    const detail = `${prefix} (${decimal(amount.minor, amount.currency)} ${amount.currency}). Reconcile manually.`;
+    await editFlag(tx, order, current => withSegment(current, prefix, detail), now);
+    return "received";
+  }
   const paymentId = authorizationId ?? captureId;
-  if (!paymentId || state === "reversed") throw new Error("Payment needs reconciliation");
+  if (!paymentId) throw new Error("Payment needs reconciliation");
   const rows = await tx.select({ checkoutId: checkouts.id, sessionId: checkouts.providerSessionId }).from(checkouts)
     .where(and(onRoute(route, checkouts), orderId ? eq(checkouts.providerSessionId, orderId) : eq(checkouts.providerPaymentId, paymentId)))
     .limit(2);
-  if (rows.length !== 1 || (fact.checkoutId && fact.checkoutId !== rows[0].checkoutId)) throw new Error("Unknown checkout");
   if (state !== "authorized" && state !== "paid" && state !== "voided" && state !== "expired" && state !== "declined")
     throw new Error("Unexpected PayPal state");
+  if (rows.length === 0 && kind === "capture" && state === "paid" && captureId) {
+    const validUuid = fact.checkoutId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fact.checkoutId)
+      ? fact.checkoutId : null;
+    const matchedOrders = await tx.select().from(orders).where(and(
+      eq(orders.orgId, orgId), eq(orders.paymentProvider, "paypal"),
+      eq(orders.providerAccountId, accountId), eq(orders.merchantAccountId, merchantAccountId),
+      or(
+        eq(orders.providerChargeId, captureId),
+        ...(validUuid ? [eq(orders.checkoutId, validUuid)] : []),
+      ),
+    )).limit(2);
+    const manual = matchedOrders.length === 1 && matchedOrders[0].captureMethod !== "automatic" &&
+      (!matchedOrders[0].providerChargeId || matchedOrders[0].providerChargeId === captureId) &&
+      (!fact.checkoutId || matchedOrders[0].checkoutId === fact.checkoutId) &&
+      matchedOrders[0].checkoutId && matchedOrders[0].providerPaymentId && matchedOrders[0].providerSessionId
+      ? matchedOrders[0] : null;
+    if (manual) {
+      await reconcileManualCheckout(tx, route, {
+        checkoutId: manual.checkoutId!,
+        sessionId: manual.providerSessionId,
+        paymentId: manual.providerPaymentId!,
+        chargeId: captureId,
+        state,
+        amount,
+      }, now);
+      return "received";
+    }
+  }
+  if (rows.length !== 1 || (fact.checkoutId && fact.checkoutId !== rows[0].checkoutId)) throw new Error("Unknown checkout");
   await applyGatewayCheckout(tx, route, { ...rows[0], paymentId, chargeId: captureId, state, amount,
     authorizationExpiresAt: event.resource.expiration_time ? new Date(event.resource.expiration_time) : undefined }, now);
   return "received";
