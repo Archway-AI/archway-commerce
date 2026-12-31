@@ -1,7 +1,7 @@
 // Catalog data port: the only module that touches the database for storefront reads.
 // It returns plain domain objects (camelCase, money in minor units as strings, ids as uuid + legacyId).
 // Resolvers never see rows, so the port can later move behind another host without touching them.
-import { and, asc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, lte, not, or, sql } from "drizzle-orm";
 import type { AnyColumn, SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Queryable } from "../db/client.ts";
@@ -90,6 +90,15 @@ export type ProductFilter = {
   variantOption?: { name: string; value: string } | null;
   category?: { id: string } | null;
   productMetafield?: MetafieldFilter | null; variantMetafield?: MetafieldFilter | null; taxonomyMetafield?: MetafieldFilter | null;
+  /** Internal query-string predicates parsed from `products(query:)` and `search(unavailableProducts:)`. */
+  availableForSale?: boolean | null;
+  title?: string | null;
+  notTitle?: string | null;
+  notTag?: string | null;
+  notProductVendor?: string | null;
+  notProductType?: string | null;
+  notWord?: string | null;
+  impossible?: boolean | null;
 };
 export type MetafieldFilter = { namespace: string; key: string; value: string };
 export type ProductListQuery = {
@@ -195,6 +204,16 @@ export const wordMatch = (token: string) => {
 
 // A legacy id arrives as text from the GraphQL layer. Compare it as the database's own bigint, not a JS number.
 const legacyIs = (column: AnyColumn, id: string) => sql`${column} = ${id}`;
+const validLegacyIds = (ids: readonly string[]): bigint[] => {
+  const seen = new Set<bigint>();
+  for (const id of ids) {
+    const parsed = legacyIdFromString(id);
+    if (parsed !== null) seen.add(parsed);
+  }
+  return [...seen];
+};
+const escapeLike = (value: string) => value.replace(/[\\%_]/g, "\\$&");
+const containsLike = (value: string) => `%${escapeLike(value).replace(/\*/g, "%")}%`;
 
 /** The most words of a search text that are searched for. Our own figure: Shopify documents none. */
 const MAX_SEARCH_WORDS = 100;
@@ -502,11 +521,16 @@ function priceFilterSql(orgId: string, range: { min: bigint | null; max: bigint 
 export function filterGroups(orgId: string, filters: ProductFilter[] | null | undefined, currency: string, presentment?: Presentment | null): Map<string, SQL[]> {
   const groups = new Map<string, SQL[]>();
   const add = (kind: string, frag: SQL) => groups.set(kind, [...(groups.get(kind) ?? []), frag]);
-  for (const f of filters ?? []) {
+  for (const [idx, f] of (filters ?? []).entries()) {
     if (f.available != null) {
       // Shopify: out of stock means a variant that cannot be bought, so a product with one sold-out size is listed too.
       const available = variantAvailable(orgId);
       add("available", listedVariantExists(orgId, f.available ? available : sql`not ${available}`));
+    }
+    if (f.availableForSale != null) {
+      // Product-level availability (`available_for_sale:true|false` and `search(unavailableProducts:)`): a product is available iff at least one listed variant is available.
+      const hasAvailable = listedVariantExists(orgId, variantAvailable(orgId));
+      add(`availableForSale:${f.availableForSale}`, f.availableForSale ? hasAvailable : sql`not ${hasAvailable}`);
     }
     if (f.price && !groups.has("price")) {
       const range = priceRange(filters, presentment?.currency ?? currency)!;
@@ -515,6 +539,16 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
     if (f.productType != null) add("productType", sql`lower(p.product_type) = lower(${f.productType})`);
     if (f.productVendor != null) add("productVendor", sql`lower(p.vendor) = lower(${f.productVendor})`);
     if (f.tag != null) add("tag", sql`exists (select 1 from unnest(p.tags) t where lower(t) = lower(${f.tag}))`);
+    if (f.title != null) add(`title:${idx}`, ilike(p.title, containsLike(f.title)));
+    if (f.notTitle != null) add(`notTitle:${idx}`, not(ilike(p.title, containsLike(f.notTitle))));
+    if (f.notTag != null) add(`notTag:${idx}`, sql`not exists (select 1 from unnest(p.tags) t where lower(t) = lower(${f.notTag}))`);
+    if (f.notProductVendor != null) add(`notProductVendor:${idx}`, sql`lower(p.vendor) <> lower(${f.notProductVendor})`);
+    if (f.notProductType != null) add(`notProductType:${idx}`, sql`lower(p.product_type) <> lower(${f.notProductType})`);
+    if (f.notWord != null) {
+      const tokens = searchTokens(f.notWord);
+      if (tokens.length) add(`notWord:${idx}`, sql`not (${sql.join(tokens.map((t) => sql`(${wordMatch(t)})`), sql` and `)})`);
+    }
+    if (f.impossible) add("impossible", sql`false`);
     if (f.variantOption) {
       add(`variantOption:${f.variantOption.name.toLowerCase()}`, listedVariantExists(orgId,
         sql`lower(o.name) = lower(${f.variantOption.name}) and lower(ov.name) = lower(${f.variantOption.value})`,
@@ -657,8 +691,10 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   async function products(by: { handles?: string[]; legacyIds?: string[]; ids?: string[] }, listedOnly = false): Promise<(Product | null)[]> {
     const wanted = by.handles ?? by.legacyIds ?? by.ids ?? [];
     if (!wanted.length) return [];
+    const queryIds = by.legacyIds ? wanted.filter((id) => legacyIdFromString(id) !== null) : wanted;
+    if (!queryIds.length) return wanted.map(() => null);
     const read = by.handles ? byHandles : by.legacyIds ? byLegacyIds : listedOnly ? byRecommendationIds : byIds;
-    const hydrated = hydrate((await read(db, orgId, wanted, !markets))[0]);
+    const hydrated = hydrate((await read(db, orgId, queryIds, !markets))[0]);
     const byKey = new Map(hydrated.map((x) => [by.handles ? x.handle : by.legacyIds ? x.legacyId : x.id, x]));
     return wanted.map((w) => byKey.get(w) ?? null);
   }
@@ -677,10 +713,19 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return new Map(rows.flatMap((r) => (byId.has(r.productId) ? [[r.id, byId.get(r.productId)!] as const] : [])));
   }
 
+  async function productsByVariantLegacyIds(legacyIds: string[]): Promise<Map<string, Product>> {
+    const parsed = validLegacyIds(legacyIds);
+    if (!parsed.length) return new Map();
+    const rows = await db.select({ legacyId: cm.variants.legacyId, productId: cm.variants.productId }).from(cm.variants)
+      .where(and(eq(cm.variants.orgId, orgId), inArray(cm.variants.legacyId, parsed)));
+    if (!rows.length) return new Map();
+    const owners = await products({ ids: [...new Set(rows.map((r) => r.productId))] });
+    const byId = new Map(owners.filter((o): o is Product => o != null).map((o) => [o.id, o]));
+    return new Map(rows.flatMap((r) => (byId.has(r.productId) ? [[String(r.legacyId), byId.get(r.productId)!] as const] : [])));
+  }
+
   async function productByVariantLegacyId(legacyId: string): Promise<Product | null> {
-    const [row] = await db.select({ productId: cm.variants.productId }).from(cm.variants)
-      .where(and(eq(cm.variants.orgId, orgId), legacyIs(cm.variants.legacyId, legacyId)));
-    return row ? ((await products({ ids: [row.productId] }))[0] ?? null) : null;
+    return (await productsByVariantLegacyIds([legacyId])).get(legacyId) ?? null;
   }
 
   /**
@@ -1051,13 +1096,21 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return (await products({ ids }, true)).filter((row): row is Product => row !== null);
   }
 
-  async function productCollections(productId: string): Promise<Collection[]> {
+  async function productCollectionsByProductIds(productIds: string[]): Promise<Map<string, Collection[]>> {
+    const out = new Map<string, Collection[]>();
+    if (!productIds.length) return out;
+    for (const id of productIds) out.set(id, []);
     const c = cm.collections, cp = cm.collectionProducts;
-    const rows = await db.select(getTableColumns(c)).from(c)
-      .innerJoin(cp, and(eq(cp.orgId, c.orgId), eq(cp.collectionId, c.id)))
-      .where(and(eq(c.orgId, orgId), eq(cp.productId, productId), visibleCollection))
+    const rows = await db.select({ productId: cp.productId, collection: getTableColumns(c) }).from(cp)
+      .innerJoin(c, and(eq(c.orgId, cp.orgId), eq(c.id, cp.collectionId)))
+      .where(and(eq(cp.orgId, orgId), inArray(cp.productId, productIds), visibleCollection))
       .orderBy(asc(c.legacyId));
-    return rows.map(toCollection);
+    for (const row of rows) out.get(row.productId)!.push(toCollection(row.collection));
+    return out;
+  }
+
+  async function productCollections(productId: string): Promise<Collection[]> {
+    return (await productCollectionsByProductIds([productId])).get(productId) ?? [];
   }
 
   const toCollection = (r: typeof cm.collections.$inferSelect): Collection => ({
@@ -1066,11 +1119,57 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     seoTitle: r.seoTitle, seoDescription: r.seoDescription, sortOrder: r.sortOrder, createdAt: r.createdAt, updatedAt: r.updatedAt,
   });
 
-  async function collections(by: { handle?: string; legacyId?: string } = {}): Promise<Collection[]> {
+  function collectionQuery(query: string | null | undefined, relevance = false) {
     const c = cm.collections;
+    const filters: SQL[] = [];
+    const scores: SQL[] = [];
+    let negateNext = false;
+    let terms = 0;
+    const tokens = /-(?=\S)|NOT(?=\s)|(?:(\w+):)?(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\\])+))/g;
+    for (const m of (query ?? "").matchAll(tokens)) {
+      if (m[0] === "AND") continue;
+      if (m[0] === "-" || m[0] === "NOT") { negateNext = !negateNext; continue; }
+      if (++terms > MAX_SEARCH_WORDS) break;
+      const [, field, quoted, single, bare] = m;
+      const value = (quoted ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
+      const negated = negateNext;
+      negateNext = false;
+      if (!value) continue;
+      const pattern = containsLike(value);
+      const literal = value.replace(/\*/g, "");
+      if (relevance && !negated && (!field || field === "title" || field === "handle") && literal) {
+        scores.push(sql`case when lower(${c.title}) = lower(${literal}) then 4
+          when ${c.title} ilike ${pattern} then 3
+          when lower(${c.handle}) = lower(${literal}) then 2
+          when ${c.handle} ilike ${pattern} then 1 else 0 end`);
+      }
+      const match = field === "title"
+        ? ilike(c.title, pattern)
+        : field === "handle"
+          ? ilike(c.handle, pattern)
+          : or(ilike(c.title, pattern), ilike(c.handle, pattern))!;
+      filters.push(negated ? not(match) : match);
+    }
+    const where = filters.length ? and(...filters) : undefined;
+    const orderBy = scores.length ? [desc(sql.join(scores, sql` + `)), asc(c.legacyId)] : [asc(c.legacyId)];
+    return { where, orderBy };
+  }
+
+  async function collections(by: { handle?: string; legacyId?: string; legacyIds?: string[]; query?: string | null; relevance?: boolean } = {}): Promise<Collection[]> {
+    const c = cm.collections;
+    let idCond: SQL | undefined;
+    if (by.legacyIds !== undefined) {
+      const ids = validLegacyIds(by.legacyIds);
+      if (!ids.length) return [];
+      idCond = inArray(c.legacyId, ids);
+    } else if (by.legacyId != null) {
+      if (legacyIdFromString(by.legacyId) === null) return [];
+      idCond = legacyIs(c.legacyId, by.legacyId);
+    }
+    const search = by.query ? collectionQuery(by.query, by.relevance) : { where: undefined, orderBy: [asc(c.legacyId)] };
     const rows = await db.select().from(c)
-      .where(and(eq(c.orgId, orgId), visibleCollection, by.handle != null ? eq(c.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(c.legacyId, by.legacyId) : undefined))
-      .orderBy(asc(c.legacyId));
+      .where(and(eq(c.orgId, orgId), visibleCollection, search.where, by.handle != null ? eq(c.handle, by.handle) : undefined, idCond))
+      .orderBy(...search.orderBy);
     return rows.map(toCollection);
   }
 
@@ -1080,11 +1179,20 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     id: r.id, legacyId: String(r.legacyId), handle: r.handle, title: r.title, bodyHtml: r.bodyHtml, bodySummary: r.bodySummary,
     seoTitle: r.seoTitle, seoDescription: r.seoDescription, createdAt: r.createdAt, updatedAt: r.updatedAt,
   });
-  async function pages(by: { query?: string | null; relevance?: boolean; handle?: string; legacyId?: string } = {}): Promise<Page[]> {
+  async function pages(by: { query?: string | null; relevance?: boolean; handle?: string; legacyId?: string; legacyIds?: string[] } = {}): Promise<Page[]> {
     const t = cm.pages;
+    let idCond: SQL | undefined;
+    if (by.legacyIds !== undefined) {
+      const ids = validLegacyIds(by.legacyIds);
+      if (!ids.length) return [];
+      idCond = inArray(t.legacyId, ids);
+    } else if (by.legacyId != null) {
+      if (legacyIdFromString(by.legacyId) === null) return [];
+      idCond = legacyIs(t.legacyId, by.legacyId);
+    }
     const search = editorialQuery("page", by.query, by.relevance);
     const rows = await db.select().from(t)
-      .where(and(eq(t.orgId, orgId), publicPage, search.where, by.handle != null ? eq(t.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(t.legacyId, by.legacyId) : undefined))
+      .where(and(eq(t.orgId, orgId), publicPage, search.where, by.handle != null ? eq(t.handle, by.handle) : undefined, idCond))
       .orderBy(...search.orderBy);
     return rows.map(toPage);
   }
@@ -1092,11 +1200,20 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   const toBlog = (r: typeof cm.blogs.$inferSelect): Blog => ({
     id: r.id, legacyId: String(r.legacyId), handle: r.handle, title: r.title, seoTitle: r.seoTitle, seoDescription: r.seoDescription, createdAt: r.createdAt, updatedAt: r.updatedAt,
   });
-  async function blogs(by: { query?: string | null; relevance?: boolean; handle?: string; legacyId?: string } = {}): Promise<Blog[]> {
+  async function blogs(by: { query?: string | null; relevance?: boolean; handle?: string; legacyId?: string; legacyIds?: string[] } = {}): Promise<Blog[]> {
     const t = cm.blogs;
+    let idCond: SQL | undefined;
+    if (by.legacyIds !== undefined) {
+      const ids = validLegacyIds(by.legacyIds);
+      if (!ids.length) return [];
+      idCond = inArray(t.legacyId, ids);
+    } else if (by.legacyId != null) {
+      if (legacyIdFromString(by.legacyId) === null) return [];
+      idCond = legacyIs(t.legacyId, by.legacyId);
+    }
     const search = editorialQuery("blog", by.query, by.relevance);
     const rows = await db.select().from(t)
-      .where(and(eq(t.orgId, orgId), publicBlog, search.where, by.handle != null ? eq(t.handle, by.handle) : undefined, by.legacyId != null ? legacyIs(t.legacyId, by.legacyId) : undefined))
+      .where(and(eq(t.orgId, orgId), publicBlog, search.where, by.handle != null ? eq(t.handle, by.handle) : undefined, idCond))
       .orderBy(...search.orderBy);
     return rows.map(toBlog);
   }
@@ -1115,17 +1232,34 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
       .where(and(eq(a.orgId, orgId), publicArticle, ...extra))
       .orderBy(...orderBy);
   };
-  async function articles(by: { query?: string | null; relevance?: boolean; blogId?: string; legacyId?: string; blogHandle?: string; handle?: string } = {}): Promise<Article[]> {
+  async function articles(by: { query?: string | null; relevance?: boolean; blogId?: string; legacyId?: string; legacyIds?: string[]; blogHandle?: string; handle?: string } = {}): Promise<Article[]> {
     const a = cm.articles;
+    let idCond: SQL | undefined;
+    if (by.legacyIds !== undefined) {
+      const ids = validLegacyIds(by.legacyIds);
+      if (!ids.length) return [];
+      idCond = inArray(a.legacyId, ids);
+    } else if (by.legacyId != null) {
+      if (legacyIdFromString(by.legacyId) === null) return [];
+      idCond = legacyIs(a.legacyId, by.legacyId);
+    }
     const search = editorialQuery("article", by.query, by.relevance);
     const rows = await publishedArticles([
       search.where,
       by.blogId != null ? eq(a.blogId, by.blogId) : undefined,
-      by.legacyId != null ? legacyIs(a.legacyId, by.legacyId) : undefined,
+      idCond,
       by.blogHandle != null ? eq(cm.blogs.handle, by.blogHandle) : undefined,
       by.handle != null ? eq(a.handle, by.handle) : undefined,
     ], search.orderBy);
     return rows.map(toArticle);
+  }
+
+  async function redirectsByLegacyIds(legacyIds: string[]): Promise<{ id: string; legacyId: string; path: string; target: string; createdAt: Date }[]> {
+    const ids = validLegacyIds(legacyIds);
+    if (!ids.length) return [];
+    const t = cm.urlRedirects;
+    const rows = await db.select().from(t).where(and(eq(t.orgId, orgId), inArray(t.legacyId, ids))).orderBy(asc(t.legacyId));
+    return rows.map((r) => ({ id: r.id, legacyId: String(r.legacyId), path: r.path, target: r.target, createdAt: r.createdAt }));
   }
 
   async function policies(): Promise<Policy[]> {
@@ -1164,19 +1298,71 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return row;
   }
 
-  async function sitemapItems(type: SitemapType): Promise<SitemapItem[]> {
+  async function sitemapItems(type: SitemapType, page?: { limit?: number; offset?: number }): Promise<SitemapItem[]> {
+    const limit = page?.limit != null ? Math.floor(page.limit) : undefined;
+    const offset = page?.offset != null ? Math.max(0, Math.floor(page.offset)) : undefined;
+    if (limit !== undefined && limit <= 0) return [];
+    const paginate = <Q extends { limit: (n: number) => Q; offset: (n: number) => Q }>(q: Q) => {
+      let query = q;
+      if (limit !== undefined) query = query.limit(limit);
+      if (offset !== undefined && offset > 0) query = query.offset(offset);
+      return query;
+    };
     switch (type) {
-      case "PRODUCT": {
-        const rows = await db.select({ handle: p.handle, updatedAt: p.updatedAt }).from(p)
-          .where(and(eq(p.orgId, orgId), visible(p))).orderBy(sql`lower(${p.title})`, asc(p.legacyId)); // Shopify lists the product sitemap by title
-        return rows;
-      }
-      case "COLLECTION": return (await collections()).map((c) => ({ handle: c.handle, updatedAt: c.updatedAt }));
-      case "PAGE": return (await pages()).map((x) => ({ handle: x.handle, updatedAt: x.updatedAt }));
-      case "BLOG": return (await blogs()).map((b) => ({ handle: b.handle, updatedAt: b.updatedAt }));
-      case "ARTICLE": return (await articles()).map((a) => ({ handle: `${a.blog.handle}/${a.handle}`, updatedAt: a.updatedAt }));
+      case "PRODUCT":
+        return paginate(db.select({ handle: p.handle, updatedAt: p.updatedAt }).from(p)
+          .where(and(eq(p.orgId, orgId), visible(p))).orderBy(sql`lower(${p.title})`, asc(p.legacyId)).$dynamic()); // Shopify lists the product sitemap by title
+      case "COLLECTION":
+        return paginate(db.select({ handle: cm.collections.handle, updatedAt: cm.collections.updatedAt }).from(cm.collections)
+          .where(and(eq(cm.collections.orgId, orgId), visibleCollection)).orderBy(asc(cm.collections.legacyId)).$dynamic());
+      case "PAGE":
+        return paginate(db.select({ handle: cm.pages.handle, updatedAt: cm.pages.updatedAt }).from(cm.pages)
+          .where(and(eq(cm.pages.orgId, orgId), publicPage)).orderBy(asc(cm.pages.legacyId)).$dynamic());
+      case "BLOG":
+        return paginate(db.select({ handle: cm.blogs.handle, updatedAt: cm.blogs.updatedAt }).from(cm.blogs)
+          .where(and(eq(cm.blogs.orgId, orgId), publicBlog)).orderBy(asc(cm.blogs.legacyId)).$dynamic());
+      case "ARTICLE":
+        return paginate(db.select({ handle: sql<string>`${cm.blogs.handle} || '/' || ${cm.articles.handle}`, updatedAt: cm.articles.updatedAt })
+          .from(cm.articles).innerJoin(cm.blogs, articleBlogJoin)
+          .where(and(eq(cm.articles.orgId, orgId), publicArticle)).orderBy(asc(cm.articles.legacyId)).$dynamic());
       default: return [];
     }
+  }
+
+  /** Shop payment provider metadata for Storefront `paymentSettings` (never reads secret ciphertext). */
+  async function paymentProviders() {
+    const { rows } = await db.execute<{
+      defaultProvider: string | null;
+      walletProvider: string | null;
+      captureMethod: string;
+      settings: Record<string, unknown> | null;
+      accounts: { provider: string; authMode: string }[] | null;
+      secretNames: string[] | null;
+    }>(sql`
+      select s.default_payment_provider as "defaultProvider",
+        s.wallet_payment_provider as "walletProvider",
+        s.capture_method as "captureMethod",
+        ss.settings as settings,
+        (select coalesce(json_agg(json_build_object('provider', pa.payment_provider, 'authMode', pa.auth_mode)), '[]'::json)
+         from base.cm__payment_accounts pa
+         where pa.org_id = s.org_id and pa.retired_at is null and pa.accepting
+           and (pa.auth_mode not in ('connect_standard', 'oauth_partner') or pa.charges_enabled is true)) as accounts,
+        (select coalesce(array_agg(sk.name), '{}'::text[])
+         from base.cm__shop_secrets sk
+         where sk.org_id = s.org_id) as "secretNames"
+      from base.cm__shops s
+      left join base.cm__shop_settings ss on ss.org_id = s.org_id
+      where s.org_id = ${orgId}
+      limit 1`);
+    const row = rows[0];
+    return {
+      defaultProvider: row?.defaultProvider ?? null,
+      walletProvider: row?.walletProvider ?? null,
+      captureMethod: row?.captureMethod ?? "automatic",
+      settings: (row?.settings && typeof row.settings === "object" ? row.settings : {}) as Record<string, unknown>,
+      accounts: Array.isArray(row?.accounts) ? row.accounts : [],
+      secretNames: Array.isArray(row?.secretNames) ? row.secretNames : [],
+    };
   }
 
   async function distinctProductValues(column: "product_type" | "tags"): Promise<string[]> {
@@ -1186,17 +1372,23 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     return rows.map((r) => r.v);
   }
 
-  async function mediaByLegacyId(legacyId: string, kind: Media["kind"]): Promise<Media | null> {
-    if (legacyIdFromString(legacyId) === null) return null;
+  async function mediaByLegacyIds(requests: { legacyId: string; kind: Media["kind"] }[]): Promise<Media[]> {
+    const valid = requests.flatMap((r) => {
+      const id = legacyIdFromString(r.legacyId);
+      return id === null ? [] : [{ id, kind: r.kind }];
+    });
+    if (!valid.length) return [];
+    const uniqueIds = [...new Set(valid.map((v) => v.id))];
+    const uniqueKinds = [...new Set(valid.map((v) => v.kind))];
     const m = cm.media;
     const lp = alias(cm.products, "lp");
     const vp = alias(cm.products, "vp");
     const sp = alias(cm.products, "sp");
-    const [row] = await db.select(getTableColumns(m)).from(m)
+    const rows = await db.select(getTableColumns(m)).from(m)
       .where(and(
         eq(m.orgId, orgId),
-        legacyIs(m.legacyId, legacyId),
-        eq(m.kind, kind),
+        inArray(m.legacyId, uniqueIds),
+        inArray(m.kind, uniqueKinds),
         or(
           sql`exists (select 1 from base.cm__products lp where lp.org_id = ${m.orgId} and lp.id = ${m.productId} and ${visible(lp, true)})`,
           and(
@@ -1207,16 +1399,18 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
             ),
           ),
         ),
-      ))
-      .limit(1);
-    if (!row) return null;
-    return {
+      ));
+    return rows.map((row) => ({
       id: row.id, legacyId: String(row.legacyId), imageLegacyId: row.imageLegacyId == null ? null : String(row.imageLegacyId),
       position: row.position, kind: row.kind, url: row.url, alt: row.alt, width: row.width, height: row.height,
       mimeType: row.mimeType, previewUrl: row.previewUrl, previewWidth: row.previewWidth, previewHeight: row.previewHeight,
       sources: row.sources,
-    };
+    }));
   }
 
-  return { shop, market, presentment, products, listingFamily, productsByVariantIds, productByVariantLegacyId, mediaByLegacyId, listWindow, listWindows, settleWindows, recommendations, productCollections, collections, pages, blogs, articles, policies, searchContent, sitemapIndex, sitemapItems, distinctProductValues };
+  async function mediaByLegacyId(legacyId: string, kind: Media["kind"]): Promise<Media | null> {
+    return (await mediaByLegacyIds([{ legacyId, kind }]))[0] ?? null;
+  }
+
+  return { shop, market, presentment, products, listingFamily, productsByVariantIds, productsByVariantLegacyIds, productByVariantLegacyId, mediaByLegacyId, mediaByLegacyIds, listWindow, listWindows, settleWindows, recommendations, productCollections, productCollectionsByProductIds, collections, pages, blogs, articles, redirectsByLegacyIds, policies, searchContent, sitemapIndex, sitemapItems, paymentProviders, distinctProductValues };
 }

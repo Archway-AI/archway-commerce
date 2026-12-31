@@ -2,7 +2,7 @@
 // next to the port). Calls made in the same turn of the event loop run as one batch. Product batches keep no result after
 // the batch ends, so a read that follows a write in the same request (a cart mutation, then its merchandise) still sees the
 // write. Only the shop policies, which no mutation changes, and products a by-handle query read stay for the request.
-import type { CatalogPort, Policy, Product, ProductListQuery, ProductWindow, ProductWindowRequest } from "./port.ts";
+import type { CatalogPort, Collection, Policy, Product, ProductListQuery, ProductWindow, ProductWindowRequest } from "./port.ts";
 
 /**
  * Calls to the returned function before the event loop's next turn share one `load`; keys within a batch are de-duplicated.
@@ -25,6 +25,7 @@ export type CatalogLoaders = ReturnType<typeof createLoaders>;
 
 export function createLoaders(port: CatalogPort) {
   const product = tickBatch<Product | null>(async (ids) => new Map((await port.products({ ids })).map((p, i) => [ids[i], p])));
+  const productCollections = tickBatch<Collection[]>((ids) => port.productCollectionsByProductIds(ids));
   // Product list windows asked in one turn are read together (port.settleWindows): a collections list asks one per collection. Each
   // settles on its own, so a window that fails fails its own field only.
   const asked = new Map<string, { q: ProductListQuery; req: ProductWindowRequest }>();
@@ -33,6 +34,7 @@ export function createLoaders(port: CatalogPort) {
     return new Map(keys.map((k, i) => [k, found[i]]));
   });
   let policies: Promise<Policy[]> | undefined;
+  let sitemapIndex: ReturnType<CatalogPort["sitemapIndex"]> | undefined;
   // Products a by-handle read already loaded with their listing. Only query fields fill it, and a query writes nothing.
   const loaded = new Map<string, Product>();
 
@@ -40,6 +42,10 @@ export function createLoaders(port: CatalogPort) {
     /** Products by uuid, in input order, null where one is hidden or missing. Calls in one turn of the event loop make one `port.products` call. */
     async products(ids: string[]): Promise<(Product | null)[]> {
       return Promise.all(ids.map(async (id) => loaded.get(id) ?? (await product(id)) ?? null));
+    },
+    /** A product's visible collections, batched across all products resolved in the same event-loop turn. */
+    async productCollections(productId: string): Promise<Collection[]> {
+      return (await productCollections(productId)) ?? [];
     },
     /**
      * A product by handle. A combined listing comes back in one call with its children, the owners of its variants, so a
@@ -60,5 +66,7 @@ export function createLoaders(port: CatalogPort) {
     },
     /** The shop's policies, read once per request. */
     policies: () => (policies ??= port.policies()),
+    /** The shop's sitemap counts, read once per request. */
+    sitemapIndex: () => (sitemapIndex ??= port.sitemapIndex()),
   };
 }

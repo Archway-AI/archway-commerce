@@ -1,11 +1,18 @@
+import { and, asc, eq, sql } from "drizzle-orm";
 import { derivedLegacyId } from "../admin-graphql/gids.ts";
 import { LOCAL_RATE_PREFIX } from "../fulfillment/local-delivery.ts";
 import { GraphQLError, isObjectType } from "graphql";
 import { createCatalogPort } from "../catalog/port.ts";
+import { loadVariantNodes } from "../catalog/resolvers.ts";
+import { storefrontOrigin } from "../content/common.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
+import { customerAddresses, orderLines, orders } from "../db/schema.ts";
 import { gid, iso, money as formatMoney } from "../format.ts";
 import { allocateByWeight } from "../money/allocate.ts";
-import { multiplyMinor, sumMinor } from "../money/money.ts";
+import { multiplyMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import type { MailingAddress as OrderMailingAddress } from "../orders/address.ts";
+import { shopperPrices } from "../orders/imported-refunds.ts";
+import { displayOrderName } from "../orders/name.ts";
 import { checkoutChargeOf } from "../subscriptions/checkout.ts";
 import { checkoutChargeOf as depositOf, presentTerms, termsOf } from "../subscriptions/deferred.ts";
 import { allocationNode } from "../subscriptions/storefront.ts";
@@ -256,23 +263,54 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
 
   const urls = shopSettings(ctx.orgId).urls;
   const verifiedCustomer = snapshot.inputs.verifiedCustomer;
-  const customer = verifiedCustomer ? {
-    __typename: "Customer",
-    id: gid("Customer", verifiedCustomer.legacyId),
-    email: verifiedCustomer.email,
-    firstName: verifiedCustomer.firstName,
-    lastName: verifiedCustomer.lastName,
-    phone: verifiedCustomer.phone,
-    acceptsMarketing: verifiedCustomer.acceptsMarketing,
-    displayName: [verifiedCustomer.firstName, verifiedCustomer.lastName].filter(Boolean).join(" ") || verifiedCustomer.email,
-    createdAt: iso(verifiedCustomer.createdAt),
-    updatedAt: iso(verifiedCustomer.updatedAt),
-    tags: [],
-    numberOfOrders: "0",
-    addresses: { edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null } },
-    orders: { edges: [], nodes: [], pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null } },
-    metafields: [],
-  } : null;
+  const customer = verifiedCustomer ? (() => {
+    let addressesPromise: Promise<(typeof customerAddresses.$inferSelect)[]> | undefined;
+    const loadAddresses = () => (addressesPromise ??= ctx.db.select().from(customerAddresses)
+      .where(and(eq(customerAddresses.orgId, ctx.orgId), eq(customerAddresses.customerId, verifiedCustomer.id)))
+      .orderBy(asc(customerAddresses.createdAt), asc(customerAddresses.legacyId)));
+
+    let orderCountPromise: Promise<number> | undefined;
+    const loadOrderCount = () => (orderCountPromise ??= (verifiedCustomer.numberOfOrders != null
+      ? Promise.resolve(verifiedCustomer.numberOfOrders)
+      : ctx.db.select({ count: sql<number>`count(*)::int` }).from(orders)
+        .where(and(eq(orders.orgId, ctx.orgId), eq(orders.customerId, verifiedCustomer.id)))
+        .then(([row]) => row?.count ?? 0)));
+
+    return {
+      __typename: "Customer",
+      id: gid("Customer", verifiedCustomer.legacyId),
+      email: verifiedCustomer.email,
+      firstName: verifiedCustomer.firstName,
+      lastName: verifiedCustomer.lastName,
+      phone: verifiedCustomer.phone,
+      acceptsMarketing: verifiedCustomer.acceptsMarketing,
+      displayName: [verifiedCustomer.firstName, verifiedCustomer.lastName].filter(Boolean).join(" ") || verifiedCustomer.email,
+      createdAt: iso(verifiedCustomer.createdAt),
+      updatedAt: iso(verifiedCustomer.updatedAt),
+      tags: [...verifiedCustomer.tags],
+      numberOfOrders: async () => String(await loadOrderCount()),
+      defaultAddress: async () => {
+        const def = (await loadAddresses()).find((row) => row.isDefault);
+        return def ? customerMailingAddress(def) : null;
+      },
+      addresses: async (args: PageArgs) => connection((await loadAddresses()).map(customerMailingAddress), args, "Customer address"),
+      orders: async (args: PageArgs & { query?: string | null; sortKey?: string | null }) => {
+        const orderBy = args.sortKey === "PROCESSED_AT"
+          ? [asc(orders.placedAt), asc(orders.legacyId)]
+          : args.sortKey === "TOTAL_PRICE"
+            ? [asc(orders.totalMinor), asc(orders.legacyId)]
+            : [asc(orders.legacyId)];
+        const rows = await ctx.db.select().from(orders)
+          .where(and(eq(orders.orgId, ctx.orgId), eq(orders.customerId, verifiedCustomer.id)))
+          .orderBy(...orderBy);
+        const filtered = args.query?.trim() ? filterCustomerOrders(rows, args.query) : rows;
+        const page = connection(filtered.map((row) => customerOrderNode(ctx, row)), args, "Order");
+        return { ...page, totalCount: String(filtered.length) };
+      },
+      metafield: () => null,
+      metafields: ({ identifiers }: { identifiers?: CartFieldKey[] | null }) => (identifiers ?? []).map(() => null),
+    };
+  })() : null;
   return {
     id: cartGid(credentials),
     createdAt: iso(cart.createdAt),
@@ -333,6 +371,200 @@ function cartDeliveryAddress(address: DeliveryAddress) {
 const mailingAddress = (address: DeliveryAddress) => ({
   ...cartDeliveryAddress(address), country: countryName(address.countryCode), countryCodeV2: address.countryCode, province: address.provinceCode ?? null,
 });
+
+function customerMailingAddress(row: typeof customerAddresses.$inferSelect) {
+  const code = row.countryCode.trim();
+  const country = countryName(code);
+  const name = [row.firstName, row.lastName].filter(Boolean).join(" ") || null;
+  const locality = [row.city, [row.zoneCode, row.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return {
+    __typename: "MailingAddress",
+    id: gid("MailingAddress", row.legacyId),
+    address1: row.address1,
+    address2: row.address2,
+    city: row.city,
+    company: row.company,
+    country,
+    countryCode: code,
+    countryCodeV2: code,
+    firstName: row.firstName,
+    lastName: row.lastName,
+    latitude: null,
+    longitude: null,
+    name,
+    phone: row.phone,
+    province: row.zoneCode,
+    provinceCode: row.zoneCode,
+    zip: row.zip,
+    formattedArea: [row.city, row.zoneCode, country].filter(Boolean).join(", ") || null,
+    formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
+      args.withName ? name : null,
+      args.withCompany === false ? null : row.company,
+      row.address1,
+      row.address2,
+      locality,
+      country,
+    ].filter((line): line is string => Boolean(line)),
+  };
+}
+
+function orderMailingAddress(orderLegacyId: bigint, kind: "ShippingAddress" | "BillingAddress", address: OrderMailingAddress | null, fallbackPhone: string | null) {
+  if (!address) return null;
+  const code = address.countryCode?.trim() || null;
+  const country = address.country ?? (code ? countryName(code) : null);
+  const name = address.name ?? ([address.firstName, address.lastName].filter(Boolean).join(" ") || null);
+  const provinceCode = address.provinceCode ?? null;
+  const province = address.province ?? provinceCode;
+  const locality = [address.city, [provinceCode ?? province, address.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+  return {
+    __typename: "MailingAddress",
+    id: `gid://shopify/${kind}/${orderLegacyId}`,
+    address1: address.address1,
+    address2: address.address2,
+    city: address.city,
+    company: address.company,
+    country,
+    countryCode: code,
+    countryCodeV2: code,
+    firstName: address.firstName,
+    lastName: address.lastName,
+    latitude: null,
+    longitude: null,
+    name,
+    phone: address.phone ?? fallbackPhone,
+    province,
+    provinceCode,
+    zip: address.zip,
+    formattedArea: [address.city, provinceCode ?? province, country].filter(Boolean).join(", ") || null,
+    formatted: (args: { withCompany?: boolean | null; withName?: boolean | null }) => [
+      args.withName ? name : null,
+      args.withCompany === false ? null : address.company,
+      address.address1,
+      address.address2,
+      locality,
+      country,
+    ].filter((line): line is string => Boolean(line)),
+  };
+}
+
+type OrderRow = typeof orders.$inferSelect;
+const ORDER_FINANCIAL: Record<OrderRow["financialStatus"], string> = {
+  pending: "PENDING", authorized: "AUTHORIZED", partially_paid: "PARTIALLY_PAID", paid: "PAID",
+  partially_refunded: "PARTIALLY_REFUNDED", refunded: "REFUNDED", voided: "VOIDED",
+};
+const ORDER_FULFILLMENT: Record<OrderRow["fulfillmentStatus"], string> = {
+  unfulfilled: "UNFULFILLED", partial: "PARTIALLY_FULFILLED", fulfilled: "FULFILLED",
+};
+const ORDER_CANCEL_REASON: Record<string, string> = {
+  customer: "CUSTOMER", declined: "DECLINED", fraud: "FRAUD", inventory: "INVENTORY", staff: "STAFF", other: "OTHER",
+};
+
+function filterCustomerOrders(rows: OrderRow[], query: string): OrderRow[] {
+  const terms = [...query.matchAll(/(?:(\w+):)?("[^"]*"|\S+)/g)];
+  if (!terms.length) return rows;
+  return rows.filter((row) => {
+    const orderName = displayOrderName(row).toLowerCase();
+    for (const m of terms) {
+      const field = m[1]?.toLowerCase();
+      const value = m[2].replace(/^"|"$/g, "").toLowerCase();
+      if (!value) continue;
+      if (field === "name") { if (!orderName.includes(value)) return false; }
+      else if (field === "financial_status") { if (ORDER_FINANCIAL[row.financialStatus].toLowerCase() !== value) return false; }
+      else if (field === "fulfillment_status") { if (ORDER_FULFILLMENT[row.fulfillmentStatus].toLowerCase() !== value) return false; }
+      else if (!orderName.includes(value) && String(row.number) !== value) return false;
+    }
+    return true;
+  });
+}
+
+function customerOrderNode(ctx: Ctx, order: OrderRow) {
+  const c = order.currency.trim();
+  const shown = shopperPrices(order);
+  const subtotalAfterDiscounts = positiveMinor(subtractMinor(shown.subtotalMinor, order.discountMinor));
+  const currentTotalMinor = positiveMinor(subtractMinor(order.totalMinor, order.refundedMinor));
+  const totalPrice = money(order.totalMinor, c);
+  const subtotalPrice = money(subtotalAfterDiscounts, c);
+  const totalShippingPrice = money(shown.shippingMinor, c);
+  const totalTax = money(order.taxMinor, c);
+  const totalRefunded = money(order.refundedMinor, c);
+  const duties = order.dutyMinor > 0n ? money(order.dutyMinor, c) : null;
+  const origin = storefrontOrigin(ctx.orgId).replace(/\/+$/, "");
+
+  return {
+    __typename: "Order",
+    id: gid("Order", order.legacyId),
+    name: displayOrderName(order),
+    orderNumber: order.number,
+    processedAt: iso(order.placedAt),
+    currencyCode: c,
+    email: order.email,
+    phone: order.phone,
+    edited: order.editedAt !== null,
+    canceledAt: order.status === "cancelled" ? iso(order.cancelledAt ?? order.updatedAt) : null,
+    cancelReason: order.status === "cancelled" ? (ORDER_CANCEL_REASON[order.cancelReason ?? ""] ?? null) : null,
+    financialStatus: ORDER_FINANCIAL[order.financialStatus],
+    fulfillmentStatus: ORDER_FULFILLMENT[order.fulfillmentStatus],
+    customAttributes: order.attributes,
+    customerLocale: null,
+    customerUrl: null,
+    statusUrl: `${origin}/account/orders/${order.legacyId}`,
+    originalTotalPrice: totalPrice,
+    currentTotalPrice: money(currentTotalMinor, c),
+    currentSubtotalPrice: subtotalPrice,
+    currentTotalShippingPrice: totalShippingPrice,
+    currentTotalTax: totalTax,
+    currentTotalDuties: duties,
+    originalTotalDuties: duties,
+    subtotalPrice,
+    subtotalPriceV2: subtotalPrice,
+    totalPrice,
+    totalPriceV2: totalPrice,
+    totalShippingPrice,
+    totalShippingPriceV2: totalShippingPrice,
+    totalTax,
+    totalTaxV2: totalTax,
+    totalRefunded,
+    totalRefundedV2: totalRefunded,
+    shippingAddress: orderMailingAddress(order.legacyId, "ShippingAddress", order.shippingAddress, order.phone),
+    billingAddress: orderMailingAddress(order.legacyId, "BillingAddress", order.billingAddress, order.phone),
+    discountApplications: (args: PageArgs) => connection([], args, "Discount application"),
+    shippingDiscountAllocations: [],
+    successfulFulfillments: () => [],
+    metafield: () => null,
+    metafields: ({ identifiers }: { identifiers?: CartFieldKey[] | null }) => (identifiers ?? []).map(() => null),
+    lineItems: async (args: PageArgs) => {
+      const rows = await ctx.db.select().from(orderLines)
+        .where(and(eq(orderLines.orgId, ctx.orgId), eq(orderLines.orderId, order.id)))
+        .orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
+      const visible = rows.filter((line) => line.editedQuantity !== 0);
+      let loadedVariants: Promise<Map<string, Awaited<ReturnType<typeof loadVariantNodes>>[number]>> | undefined;
+      const variantById = (variantId: string) => {
+        if (!loadedVariants) {
+          const ids = [...new Set(visible.flatMap((line) => (line.variantId ? [line.variantId] : [])))];
+          loadedVariants = loadVariantNodes(ctx, ids).then((nodes) => new Map(ids.map((id, i) => [id, nodes[i]])));
+        }
+        return loadedVariants.then((map) => map.get(variantId) ?? null);
+      };
+      const items = visible.map((line) => {
+        const currentQuantity = line.editedQuantity ?? line.quantity;
+        const originalMinor = multiplyMinor(line.unitPriceMinor, BigInt(line.quantity));
+        const discountedMinor = positiveMinor(subtractMinor(originalMinor, line.discountMinor));
+        return {
+          id: line.id,
+          title: line.productTitle,
+          quantity: line.quantity,
+          currentQuantity,
+          customAttributes: line.attributes,
+          originalTotalPrice: money(originalMinor, c),
+          discountedTotalPrice: money(discountedMinor, c),
+          discountAllocations: [],
+          variant: line.variantId ? () => variantById(line.variantId!) : null,
+        };
+      });
+      return connection(items, args, "Order line item");
+    },
+  };
+}
 
 function connection<T extends { id: string }>(items: T[], args: PageArgs, what: string) {
   const { after, before, first, last, reverse } = args;

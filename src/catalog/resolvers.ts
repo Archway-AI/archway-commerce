@@ -17,8 +17,8 @@ import { productSellingPlanGroups, variantSellingPlanAllocations } from "../subs
 import { storefrontOrigin } from "../content/common.ts";
 import { readFiles, readMetaobjects } from "../content/data.ts";
 import { readMenus } from "../content/menus.ts";
-import { readRedirects } from "../content/redirects.ts";
 import { FILE_TYPE, fileNode, menuNode, metaobjectNode } from "../content/resolvers.ts";
+import { shopSettings } from "../shop/settings.ts";
 import { sanitizeHtml } from "../admin/sanitize.ts";
 import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
 import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
@@ -346,7 +346,7 @@ const ProductResolvers = {
     id: gid("TaxonomyCategory", p.category.id), name: p.category.name,
     ancestors: p.category.ancestors.map((a) => ({ id: gid("TaxonomyCategory", a.id), name: a.name })),
   },
-  collections: async (p: Product, a: PageArgs, ctx: Ctx) => listConnection("Collection", await catalog(ctx).productCollections(p.id), a),
+  collections: async (p: Product, a: PageArgs, ctx: Ctx) => listConnection("Collection", await loaders(ctx).productCollections(p.id), a),
   requiresSellingPlan: () => false,
   sellingPlanGroups: async (p: Product, a: PageArgs, ctx: Ctx) => {
     const { presentment } = await marketView(ctx);
@@ -542,17 +542,178 @@ const policyField = (field: string) => async (_s: unknown, _a: unknown, ctx: Ctx
   return hit ? policyNode(hit, ctx) : null;
 };
 
-const displayName = (type: "region" | "language" | "currency", code: string, locale = "en") =>
-  new Intl.DisplayNames([locale], { type }).of(code) ?? code;
+const MAX_DISPLAY_NAMES = 256;
+const MAX_DISPLAY_RESULTS = 4096;
+const MAX_CURRENCY_SYMBOLS = 256;
+
+const displayNamesCache = new Map<string, Intl.DisplayNames>();
+const displayResultCache = new Map<string, string>();
+const currencySymbolCache = new Map<string, string>();
+
+function lruGet<V>(cache: Map<string, V>, key: string, max: number): V | undefined {
+  const hit = cache.get(key);
+  // Avoid Map delete+insert overhead on hot hits while the cache is below capacity; promote only when near eviction.
+  if (hit !== undefined && cache.size >= max) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V, max: number): void {
+  if (cache.size >= max && !cache.has(key)) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+export function displayName(type: "region" | "language" | "currency", code: string, locale = "en"): string {
+  const resultKey = `${locale}:${type}:${code}`;
+  const cached = lruGet(displayResultCache, resultKey, MAX_DISPLAY_RESULTS);
+  if (cached !== undefined) return cached;
+  const formatterKey = `${locale}:${type}`;
+  let formatter = lruGet(displayNamesCache, formatterKey, MAX_DISPLAY_NAMES);
+  if (!formatter) {
+    try {
+      formatter = new Intl.DisplayNames([locale], { type });
+      lruSet(displayNamesCache, formatterKey, formatter, MAX_DISPLAY_NAMES);
+    } catch {
+      return code;
+    }
+  }
+  let name: string;
+  try {
+    name = formatter.of(code) ?? code;
+  } catch {
+    name = code;
+  }
+  lruSet(displayResultCache, resultKey, name, MAX_DISPLAY_RESULTS);
+  return name;
+}
+
+export function currencySymbol(currency: string): string {
+  const cached = lruGet(currencySymbolCache, currency, MAX_CURRENCY_SYMBOLS);
+  if (cached !== undefined) return cached;
+  let symbol: string;
+  try {
+    symbol = new Intl.NumberFormat("en", { style: "currency", currency, currencyDisplay: "narrowSymbol" })
+      .formatToParts(0).find((p) => p.type === "currency")?.value ?? currency;
+  } catch {
+    symbol = currency;
+  }
+  lruSet(currencySymbolCache, currency, symbol, MAX_CURRENCY_SYMBOLS);
+  return symbol;
+}
+
+const FULL_CARD_BRANDS = ["VISA", "MASTERCARD", "AMERICAN_EXPRESS", "DISCOVER", "DINERS_CLUB", "JCB"] as const;
+const US_CARD_BRANDS = ["VISA", "MASTERCARD", "AMERICAN_EXPRESS", "DISCOVER"] as const;
+
+async function resolvePaymentMethods(ctx: Ctx): Promise<{ acceptedCardBrands: string[]; supportedDigitalWallets: string[] }> {
+  const inMem = shopSettings(ctx.orgId);
+  const db = await catalog(ctx).paymentProviders();
+  const strSetting = (key: string) => {
+    const v = db.settings[key];
+    return typeof v === "string" && v.trim() ? v.trim() : undefined;
+  };
+  const secrets = new Set(db.secretNames);
+  const hasAccount = (provider: string, authMode?: string) =>
+    db.accounts.some((a) => a.provider === provider && (!authMode || a.authMode === authMode));
+
+  const stripeConnect = hasAccount("stripe", "connect_standard");
+  const hasStripe = Boolean(inMem.stripe.secretKey?.trim()) || secrets.has("stripe.secretKey") || hasAccount("stripe");
+  const btEnv = inMem.braintree.environment ?? strSetting("braintree.environment");
+  const hasBraintree = Boolean(
+    inMem.braintree.merchantId && inMem.braintree.merchantAccountId && inMem.braintree.publicKey && inMem.braintree.privateKey
+    && (inMem.braintree.environment === "sandbox" || inMem.braintree.environment === "production"),
+  ) || Boolean(
+    strSetting("braintree.merchantId") && strSetting("braintree.merchantAccountId")
+    && (btEnv === "sandbox" || btEnv === "production")
+    && (secrets.has("braintree.privateKey") || strSetting("braintree.publicKey")),
+  ) || hasAccount("braintree");
+  const ppEnv = inMem.paypal.environment ?? strSetting("paypal.environment");
+  const hasPayPal = Boolean(
+    inMem.paypal.clientId && inMem.paypal.clientSecret && inMem.paypal.merchantId && inMem.paypal.webhookId
+    && (inMem.paypal.environment === "sandbox" || inMem.paypal.environment === "production"),
+  ) || Boolean(
+    strSetting("paypal.clientId") && (ppEnv === "sandbox" || ppEnv === "production") && secrets.has("paypal.clientSecret"),
+  ) || hasAccount("paypal");
+  const hasAdyen = Boolean(
+    inMem.adyen.merchantAccount && inMem.adyen.clientKey && inMem.adyen.apiKey && inMem.adyen.hmacKey
+    && (inMem.adyen.environment === "test" || inMem.adyen.environment === "live"),
+  ) || hasAccount("adyen");
+  const hasNmi = Boolean(
+    inMem.nmi.securityKey && inMem.nmi.tokenizationKey && inMem.nmi.webhookSigningKey
+    && (inMem.nmi.environment === "sandbox" || inMem.nmi.environment === "production"),
+  ) || hasAccount("nmi");
+  const hasAuthorizeNet = Boolean(
+    inMem.authorizenet.apiLoginId && inMem.authorizenet.transactionKey && inMem.authorizenet.clientKey && inMem.authorizenet.signatureKey
+    && (inMem.authorizenet.environment === "sandbox" || inMem.authorizenet.environment === "production"),
+  ) || hasAccount("authorizenet");
+
+  const explicitPrimary = inMem.payments.primary ?? strSetting("payments.primary") ?? db.defaultProvider;
+  const primary = explicitPrimary ?? (
+    hasStripe ? "stripe"
+    : hasBraintree ? "braintree"
+    : hasAdyen ? "adyen"
+    : hasNmi ? "nmi"
+    : hasAuthorizeNet ? "authorizenet"
+    : hasPayPal ? "paypal"
+    : "stripe"
+  );
+
+  let acceptedCardBrands: string[] = [];
+  if ((primary === "stripe" && hasStripe) || (primary === "braintree" && hasBraintree) || (primary === "adyen" && hasAdyen)) {
+    acceptedCardBrands = [...FULL_CARD_BRANDS];
+  } else if ((primary === "nmi" && hasNmi) || (primary === "authorizenet" && hasAuthorizeNet)) {
+    acceptedCardBrands = [...US_CARD_BRANDS];
+  }
+
+  const rawExpressEnabled = db.settings["checkout.expressButtonsEnabled"];
+  const expressEnabled = inMem.checkout.expressButtonsEnabled !== false && rawExpressEnabled !== false && rawExpressEnabled !== "false";
+  const rawWallets = inMem.checkout.expressWallets ?? (
+    Array.isArray(db.settings["checkout.expressWallets"])
+      ? (db.settings["checkout.expressWallets"] as unknown[]).filter((w): w is string => typeof w === "string")
+      : typeof db.settings["checkout.expressWallets"] === "string"
+        ? db.settings["checkout.expressWallets"].split(",").map((w) => w.trim()).filter(Boolean)
+        : undefined
+  );
+  const expressWallets = rawWallets?.length ? rawWallets : undefined;
+  const walletAllowed = (wallet: "apple_pay" | "google_pay") => !expressWallets || expressWallets.includes(wallet);
+  const hasApplePayDomain = Boolean(inMem.checkout.applePayDomainAssociation || strSetting("checkout.applePayDomainAssociation"));
+  const checkoutUi = inMem.checkout.ui ?? strSetting("checkout.ui");
+  const captureMethod = strSetting("payments.captureMethod") ?? inMem.payments.captureMethod ?? db.captureMethod;
+
+  const supportedDigitalWallets: string[] = [];
+  if (expressEnabled) {
+    if (primary === "stripe" && hasStripe) {
+      if (walletAllowed("apple_pay") && (stripeConnect || hasApplePayDomain || checkoutUi === "hosted")) {
+        supportedDigitalWallets.push("APPLE_PAY");
+      }
+      if (walletAllowed("google_pay")) supportedDigitalWallets.push("GOOGLE_PAY");
+    } else if (primary === "braintree" && hasBraintree) {
+      if (expressWallets?.includes("apple_pay")) supportedDigitalWallets.push("APPLE_PAY");
+      if (expressWallets?.includes("google_pay")) supportedDigitalWallets.push("GOOGLE_PAY");
+    } else if (primary === "adyen" && hasAdyen && captureMethod === "automatic") {
+      if (walletAllowed("apple_pay")) supportedDigitalWallets.push("APPLE_PAY");
+      if (walletAllowed("google_pay")) supportedDigitalWallets.push("GOOGLE_PAY");
+    }
+  }
+  return { acceptedCardBrands, supportedDigitalWallets };
+}
 
 async function paymentSettings(ctx: Ctx) {
   const shop = await catalog(ctx).shop();
   // The currencies a shopper can be charged in: the shop's, and each enabled market's once its rate is stored.
   const foreign = (await readMarkets(ctx.db, ctx.orgId)).filter((m) => m.enabled && m.currency !== shop.currency).map((m) => m.currency);
   const rated = foreign.length ? await ratedCurrencies(ctx.db, ctx.orgId, shop.currency) : new Set<string>();
+  let methods: Promise<{ acceptedCardBrands: string[]; supportedDigitalWallets: string[] }> | undefined;
+  const loadMethods = () => (methods ??= resolvePaymentMethods(ctx));
   return {
     currencyCode: shop.currency, countryCode: shop.country, enabledPresentmentCurrencies: [shop.currency, ...[...new Set(foreign)].filter((c) => rated.has(c)).sort()],
-    acceptedCardBrands: [], supportedDigitalWallets: [], cardVaultUrl: `${ORIGIN(ctx)}/card-vault`, shopifyPaymentsAccountId: null,
+    acceptedCardBrands: async () => (await loadMethods()).acceptedCardBrands,
+    supportedDigitalWallets: async () => (await loadMethods()).supportedDigitalWallets,
+    cardVaultUrl: `${ORIGIN(ctx)}/card-vault`, shopifyPaymentsAccountId: null,
   };
 }
 
@@ -582,13 +743,22 @@ async function localization(ctx: Ctx) {
   const primary = all.find((m) => m.isPrimary) ?? null;
   const view = await marketView(ctx);
   const code = (l: string) => l.toUpperCase();
-  const language = (c: string) => ({ isoCode: code(c), name: displayName("language", c.toLowerCase()), endonymName: displayName("language", c.toLowerCase(), c.toLowerCase()) });
-  const symbolOf = (currency: string) => new Intl.NumberFormat("en", { style: "currency", currency, currencyDisplay: "narrowSymbol" }).formatToParts(0).find((p) => p.type === "currency")?.value ?? currency;
+  const langNodes = new Map<string, { isoCode: string; name: string; endonymName: string }>();
+  const language = (c: string) => {
+    const isoCode = code(c);
+    let node = langNodes.get(isoCode);
+    if (!node) {
+      const lower = isoCode.toLowerCase();
+      node = { isoCode, name: displayName("language", lower), endonymName: displayName("language", lower, lower) };
+      langNodes.set(isoCode, node);
+    }
+    return node;
+  };
   const shopMarket = (market: Market | null, forCountry: string) => (market ? { id: gid("Market", market.legacyId), handle: market.handle } : { id: gid("Market", "1"), handle: forCountry.toLowerCase() });
   // `currency` is what that market's shoppers are charged in: the market's own when its rate is stored, else the shop's.
   const country = (c: string, market: Market | null, currency: string) => ({
     isoCode: c, name: displayName("region", c), unitSystem: c === "US" ? "IMPERIAL_SYSTEM" : "METRIC_SYSTEM",
-    currency: { isoCode: currency, name: displayName("currency", currency), symbol: symbolOf(currency) },
+    currency: { isoCode: currency, name: displayName("currency", currency), symbol: currencySymbol(currency) },
     availableLanguages: (market?.languages ?? ["EN"]).map(language), defaultLanguage: language(market?.defaultLanguage ?? "EN"),
     market: shopMarket(market, c),
   });
@@ -614,16 +784,62 @@ async function localization(ctx: Ctx) {
 
 // ---- lists: products, search, sitemap -------------------------------------------------------
 
-// Shopify search syntax subset: `vendor:x`, `product_type:x`, `tag:x`, `title:x`, bare words.
-function parseProductQuery(query: string | null | undefined): Pick<ProductListQuery, "search" | "filters"> {
+// Shopify Storefront search syntax: `vendor:x`, `product_type:x`, `tag:x`, `tag_not:x`, `title:x`, `available_for_sale:true|false`,
+// `status:active`, negated `-field:x` / `NOT field:x`, `AND`, quoted phrases, and bare words.
+export function parseProductQuery(query: string | null | undefined): Pick<ProductListQuery, "search" | "filters"> {
   const filters: ProductFilter[] = [];
   const words: string[] = [];
-  for (const m of (query ?? "").matchAll(/(?:(\w+):)?("[^"]*"|\S+)/g)) {
-    const value = m[2].replace(/^"|"$/g, "");
-    if (m[1] === "vendor") filters.push({ productVendor: value });
-    else if (m[1] === "product_type") filters.push({ productType: value });
-    else if (m[1] === "tag") filters.push({ tag: value });
-    else words.push(value);
+  let negateNext = false;
+  const tokens = /-(?=\S)|NOT(?=\s)|(?:(\w+):)?(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\\])+))/g;
+  for (const m of (query ?? "").matchAll(tokens)) {
+    if (m[0] === "AND") continue;
+    if (m[0] === "-" || m[0] === "NOT") { negateNext = !negateNext; continue; }
+    const [, rawField, quoted, single, bare] = m;
+    const field = rawField?.toLowerCase();
+    const value = (quoted ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
+    const negated = negateNext;
+    negateNext = false;
+    if (!field) {
+      if (!value) continue;
+      if (negated) filters.push({ notWord: value });
+      else words.push(value);
+      continue;
+    }
+    switch (field) {
+      case "vendor":
+        filters.push(negated ? { notProductVendor: value } : { productVendor: value });
+        break;
+      case "product_type":
+        filters.push(negated ? { notProductType: value } : { productType: value });
+        break;
+      case "tag":
+        filters.push(negated ? { notTag: value } : { tag: value });
+        break;
+      case "tag_not":
+        filters.push(negated ? { tag: value } : { notTag: value });
+        break;
+      case "title":
+        filters.push(negated ? { notTitle: value } : { title: value });
+        break;
+      case "available_for_sale": {
+        const lower = value.toLowerCase();
+        if (lower === "true" || lower === "1") filters.push({ availableForSale: !negated });
+        else if (lower === "false" || lower === "0") filters.push({ availableForSale: negated });
+        else filters.push({ impossible: true });
+        break;
+      }
+      case "status": {
+        // Storefront only exposes active products, so `status:active` and `-status:draft` are satisfied by every visible product,
+        // while `status:draft`/`status:archived` or `-status:active` match none.
+        const isActive = value.toLowerCase() === "active";
+        if (negated ? isActive : !isActive) filters.push({ impossible: true });
+        break;
+      }
+      default:
+        if (negated) filters.push({ notWord: value });
+        else words.push(value);
+        break;
+    }
   }
   return { search: words.join(" ") || null, filters };
 }
@@ -697,21 +913,43 @@ async function search(ctx: Ctx, a: any) {
   // names a product; one that is not in the list leaves the window open to the end, where the last `last` products still hold the ones needed).
   const lastProducts = productCursor(a.before) != null ? a.last : Math.max(0, (a.last ?? 0) - (beforeContent ?? content.length));
   const merchandising = types.includes("PRODUCT") && !emptySearch(a.query) ? await merchandise(ctx, a.query, a.sortKey, a.reverse) : {};
-  const q: ProductListQuery = { search: a.query, filters: a.productFilters, sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse, ...merchandising };
-  const w: ProductWindow = types.includes("PRODUCT")
-    ? await port.listWindow(q, afterContent != null
-      ? { before: productCursor(a.before), take: "start", count: 0 }
-      : windowFor(a, productCursor(a.after), productCursor(a.before), lastProducts))
-    : { total: 0, afterPos: null, beforePos: null, at: new Map() };
-  const products = w.total!;
+  const unavailableMode: "HIDE" | "LAST" | "SHOW" = a.unavailableProducts ?? "SHOW";
+  const baseFilters: ProductFilter[] = a.productFilters ? [...a.productFilters] : [];
+  const req: ProductWindowRequest = afterContent != null
+    ? { before: productCursor(a.before), take: "start", count: 0 }
+    : windowFor(a, productCursor(a.after), productCursor(a.before), lastProducts);
+  let products = 0;
+  let productAfterPos: number | null = null;
+  let productBeforePos: number | null = null;
+  let productAt: (pos: number) => ProductRef;
+  if (!types.includes("PRODUCT")) {
+    productAt = (pos) => { throw new Error(`product list window has no product at place ${pos}`); };
+  } else if (unavailableMode === "LAST") {
+    const qAvail: ProductListQuery = { search: a.query, filters: [...baseFilters, { availableForSale: true }], sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse, ...merchandising };
+    const qUnavail: ProductListQuery = { search: a.query, filters: [...baseFilters, { availableForSale: false }], sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse, ...merchandising };
+    const [wAvail, wUnavail] = await port.listWindows([{ q: qAvail, req }, { q: qUnavail, req }]);
+    const availTotal = wAvail.total!;
+    products = availTotal + wUnavail.total!;
+    productAfterPos = wAvail.afterPos ?? (wUnavail.afterPos != null ? availTotal + wUnavail.afterPos : null);
+    productBeforePos = wAvail.beforePos ?? (wUnavail.beforePos != null ? availTotal + wUnavail.beforePos : null);
+    productAt = (pos) => pos < availTotal ? placed(wAvail, pos, pos + 1)[0] : placed(wUnavail, pos - availTotal, pos - availTotal + 1)[0];
+  } else {
+    const filters = unavailableMode === "HIDE" ? [...baseFilters, { availableForSale: true }] : baseFilters;
+    const q: ProductListQuery = { search: a.query, filters, sortKey: a.sortKey ?? "RELEVANCE", reverse: a.reverse, ...merchandising };
+    const w = await port.listWindow(q, req);
+    products = w.total!;
+    productAfterPos = w.afterPos;
+    productBeforePos = w.beforePos;
+    productAt = (pos) => placed(w, pos, pos + 1)[0];
+  }
   const total = products + content.length;
-  const afterPos = afterContent != null ? products + afterContent : w.afterPos;
-  const beforePos = beforeContent != null ? products + beforeContent : w.beforePos;
+  const afterPos = afterContent != null ? products + afterContent : productAfterPos;
+  const beforePos = beforeContent != null ? products + beforeContent : productBeforePos;
   const r = pageRange(total, afterPos, beforePos, a);
   const items: Entry<unknown>[] = Array.from({ length: r.to - r.from }, (_, i) => {
     const pos = r.from + i;
     if (pos >= products) return content[pos - products];
-    const ref = placed(w, pos, pos + 1)[0];
+    const ref = productAt(pos);
     return { kind: "Product", legacyId: ref.legacyId, value: ref };
   });
   const cursors = items.map((x, i) => encodeCursor(x.kind, r.from + i + 1, x.legacyId));
@@ -722,18 +960,25 @@ async function search(ctx: Ctx, a: any) {
   const nodes = items.map((item, offset) => item.kind === "Product"
     ? productNode(loaded.get((item.value as ProductRef).id)!)
     : { __typename: item.kind, ...(item.value as object), trackingParameters: `_pos=${firstPosition + offset}&_sid=${searchId}&_ss=r` });
-  const productQuery: ProductListQuery = { search: a.query, filters: a.productFilters, ...merchandising };
+  const facetFilters = unavailableMode === "HIDE" ? [...baseFilters, { availableForSale: true }] : baseFilters;
+  const productQuery: ProductListQuery = { search: a.query, filters: facetFilters, ...merchandising };
   return toConnection(nodes, cursors, pageInfo(cursors, r), { totalCount: total, productFilters: types.includes("PRODUCT") ? facets(ctx, productQuery, total === 0) : [] });
 }
 
 const SitemapResolvers = {
-  pagesCount: async (s: { type: SitemapType }, _a: unknown, ctx: Ctx) => ({ count: Math.ceil((await catalog(ctx).sitemapItems(s.type)).length / SITEMAP_PAGE_SIZE), precision: "EXACT" }),
+  pagesCount: async (s: { type: SitemapType }, _a: unknown, ctx: Ctx) => {
+    if (s.type === "METAOBJECT") return { count: 0, precision: "EXACT" };
+    const index = await loaders(ctx).sitemapIndex();
+    const total = index ? index[s.type] : 0;
+    return { count: Math.ceil(total / SITEMAP_PAGE_SIZE), precision: "EXACT" };
+  },
   resources: async (s: { type: SitemapType }, a: { page: number }, ctx: Ctx) => {
-    const all = await catalog(ctx).sitemapItems(s.type);
-    const from = (Math.max(1, a.page) - 1) * SITEMAP_PAGE_SIZE;
+    const offset = (Math.max(1, a.page) - 1) * SITEMAP_PAGE_SIZE;
+    const rows = await catalog(ctx).sitemapItems(s.type, { limit: SITEMAP_PAGE_SIZE + 1, offset });
+    const hasNextPage = rows.length > SITEMAP_PAGE_SIZE;
     return {
-      items: all.slice(from, from + SITEMAP_PAGE_SIZE).map((x) => ({ __typename: "SitemapResource", handle: x.handle, updatedAt: iso(x.updatedAt) })),
-      hasNextPage: from + SITEMAP_PAGE_SIZE < all.length,
+      items: rows.slice(0, SITEMAP_PAGE_SIZE).map((x) => ({ __typename: "SitemapResource", handle: x.handle, updatedAt: iso(x.updatedAt) })),
+      hasNextPage,
     };
   },
 };
@@ -742,65 +987,184 @@ const SitemapResolvers = {
 
 const firstOf = async <T>(list: Promise<T[]>) => (await list)[0] ?? null;
 
-async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
-  const locationId = locationIdOf(id);
-  if (locationId) return pickupById(ctx, locationId);
-  if (parseCartId(id)) {
-    const cart = await cartResolvers.QueryRoot.cart(null, { id }, ctx);
-    return cart ? withType("Cart", cart) : null;
+async function lookupNodes(ctx: Ctx, rawIds: string[]): Promise<unknown[]> {
+  if (!rawIds.length) return [];
+  const results: unknown[] = new Array(rawIds.length).fill(null);
+  const byType = new Map<string, { index: number; id: string; raw: string }[]>();
+  const locations: { index: number; locationId: string }[] = [];
+  const carts = new Map<string, number[]>();
+
+  for (let index = 0; index < rawIds.length; index++) {
+    const raw = rawIds[index];
+    const locationId = locationIdOf(raw);
+    if (locationId) { locations.push({ index, locationId }); continue; }
+    if (parseCartId(raw)) {
+      const list = carts.get(raw);
+      if (list) list.push(index);
+      else carts.set(raw, [index]);
+      continue;
+    }
+    const g = parseGid(raw);
+    if (!g) continue;
+    if (g.type === "Shop") {
+      if (g.id === "1") results[index] = { __typename: "Shop" };
+      continue;
+    }
+    const groupKey = g.type === "OnlineStorePage" ? "Page" : g.type;
+    const list = byType.get(groupKey);
+    if (list) list.push({ index, id: g.id, raw });
+    else byType.set(groupKey, [{ index, id: g.id, raw }]);
   }
-  const g = parseGid(id);
-  if (!g) return null;
+
   const port = catalog(ctx);
-  switch (g.type) {
-    case "Shop": return g.id === "1" ? { __typename: "Shop" } : null;
-    case "Product": { const [p] = await port.products({ legacyIds: [g.id] }); return p ? productNode(p) : null; }
-    case "ProductVariant": {
-      const p = await port.productByVariantLegacyId(g.id);
-      const v = p?.variants.find((x) => x.legacyId === g.id);
-      return p && v ? variantNode(p, v) : null;
-    }
-    case "Collection": return withType("Collection", await firstOf(port.collections({ legacyId: g.id })));
-    case "OnlineStorePage": case "Page": return withType("Page", await firstOf(port.pages({ legacyId: g.id })));
-    case "Blog": return withType("Blog", await firstOf(port.blogs({ legacyId: g.id })));
-    case "Article": return withType("Article", await firstOf(port.articles({ legacyId: g.id })));
-    case "ShopPolicy": {
-      const p = (await loaders(ctx).policies()).find((x) => x.legacyId === g.id);
-      return p && p.kind !== "subscription" ? policyNode(p, ctx) : null;
-    }
-    case "Metaobject": {
-      const [found] = await readMetaobjects(ctx.db, ctx.orgId, { legacyIds: [g.id] });
-      return found ? metaobjectNode(found.definition, found.row) : null;
-    }
-    case "Menu": {
-      const menu = (await readMenus(ctx.db, ctx.orgId)).find((m) => m.legacyId === g.id);
-      return menu ? menuNode(ctx, menu) : null;
-    }
-    case "Market": {
-      const m = (await readMarkets(ctx.db, ctx.orgId)).find((x) => x.enabled && String(x.legacyId) === g.id);
-      return m ? { __typename: "Market", id: gid("Market", m.legacyId), handle: m.handle } : null;
-    }
-    case "UrlRedirect": {
-      const [r] = await readRedirects(ctx.db, ctx.orgId, `id:${g.id}`);
-      return r ? { __typename: "UrlRedirect", id: gid("UrlRedirect", r.legacyId), path: r.path, target: r.target, createdAt: iso(r.createdAt) } : null;
-    }
-    case "GenericFile": {
-      const [f] = (await readFiles(ctx.db, ctx.orgId, [g.id])).filter((x) => FILE_TYPE[x.kind] === "GenericFile");
-      return f ? fileNode(f) : null;
-    }
-    case "MediaImage": case "Video": {
-      const [f] = (await readFiles(ctx.db, ctx.orgId, [g.id])).filter((x) => FILE_TYPE[x.kind] === g.type);
-      if (f) return fileNode(f);
-      const m = await port.mediaByLegacyId(g.id, g.type === "MediaImage" ? "image" : "video");
-      return m ? mediaNode(m) : null;
-    }
-    case "ExternalVideo": case "Model3d": {
-      const m = await port.mediaByLegacyId(g.id, g.type === "ExternalVideo" ? "external_video" : "model_3d");
-      return m ? mediaNode(m) : null;
-    }
-    default: return null;
+  const tasks: Promise<void>[] = [];
+  const run = (fn: () => Promise<void>) => { tasks.push(inLookupSlot("inner", ctx, fn)); };
+
+  if (locations.length) {
+    run(async () => {
+      for (const { index, locationId } of locations) results[index] = await pickupById(ctx, locationId);
+    });
   }
+  for (const [cartId, indexes] of carts) {
+    run(async () => {
+      const cart = await cartResolvers.QueryRoot.cart(null, { id: cartId }, ctx);
+      const node = cart ? withType("Cart", cart) : null;
+      for (const index of indexes) results[index] = node;
+    });
+  }
+
+  const fileItems = [
+    ...(byType.get("GenericFile") ?? []).map((item) => ({ ...item, gidType: "GenericFile" as const })),
+    ...(byType.get("MediaImage") ?? []).map((item) => ({ ...item, gidType: "MediaImage" as const })),
+    ...(byType.get("Video") ?? []).map((item) => ({ ...item, gidType: "Video" as const })),
+  ];
+  const directMediaItems = [
+    ...(byType.get("ExternalVideo") ?? []).map((item) => ({ ...item, kind: "external_video" as const })),
+    ...(byType.get("Model3d") ?? []).map((item) => ({ ...item, kind: "model_3d" as const })),
+  ];
+  if (fileItems.length || directMediaItems.length) {
+    run(async () => {
+      const fallbackMedia: { index: number; id: string; kind: Media["kind"] }[] = [...directMediaItems];
+      if (fileItems.length) {
+        const uniqueFileIds = [...new Set(fileItems.map((x) => x.id))];
+        const foundFiles = await readFiles(ctx.db, ctx.orgId, uniqueFileIds);
+        const byTypeAndId = new Map(foundFiles.map((f) => [`${FILE_TYPE[f.kind]}:${f.legacyId}`, fileNode(f)]));
+        for (const item of fileItems) {
+          const hit = byTypeAndId.get(`${item.gidType}:${item.id}`);
+          if (hit) results[item.index] = hit;
+          else if (item.gidType === "MediaImage") fallbackMedia.push({ index: item.index, id: item.id, kind: "image" });
+          else if (item.gidType === "Video") fallbackMedia.push({ index: item.index, id: item.id, kind: "video" });
+        }
+      }
+      if (fallbackMedia.length) {
+        const foundMedia = await port.mediaByLegacyIds(fallbackMedia.map((m) => ({ legacyId: m.id, kind: m.kind })));
+        const byKindAndId = new Map(foundMedia.map((m) => [`${m.kind}:${m.legacyId}`, mediaNode(m)]));
+        for (const item of fallbackMedia) {
+          const hit = byKindAndId.get(`${item.kind}:${item.id}`);
+          if (hit) results[item.index] = hit;
+        }
+      }
+    });
+  }
+
+  for (const [type, list] of byType) {
+    if (type === "GenericFile" || type === "MediaImage" || type === "Video" || type === "ExternalVideo" || type === "Model3d") continue;
+    const uniqueIds = [...new Set(list.map((x) => x.id))];
+    switch (type) {
+      case "Product":
+        run(async () => {
+          const found = await port.products({ legacyIds: uniqueIds });
+          const byId = new Map(found.filter((p): p is Product => p != null).map((p) => [p.legacyId, productNode(p)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "ProductVariant":
+        run(async () => {
+          const owners = await port.productsByVariantLegacyIds(uniqueIds);
+          for (const item of list) {
+            const p = owners.get(item.id);
+            const v = p?.variants.find((x) => x.legacyId === item.id);
+            results[item.index] = p && v ? variantNode(p, v) : null;
+          }
+        });
+        break;
+      case "Collection":
+        run(async () => {
+          const found = await port.collections({ legacyIds: uniqueIds });
+          const byId = new Map(found.map((c) => [c.legacyId, withType("Collection", c)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "Page":
+        run(async () => {
+          const found = await port.pages({ legacyIds: uniqueIds });
+          const byId = new Map(found.map((p) => [p.legacyId, withType("Page", p)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "Blog":
+        run(async () => {
+          const found = await port.blogs({ legacyIds: uniqueIds });
+          const byId = new Map(found.map((b) => [b.legacyId, withType("Blog", b)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "Article":
+        run(async () => {
+          const found = await port.articles({ legacyIds: uniqueIds });
+          const byId = new Map(found.map((a) => [a.legacyId, withType("Article", a)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "ShopPolicy":
+        run(async () => {
+          const policies = await loaders(ctx).policies();
+          const byId = new Map(policies.filter((p) => p.kind !== "subscription").map((p) => [p.legacyId, policyNode(p, ctx)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "Metaobject":
+        run(async () => {
+          const found = await readMetaobjects(ctx.db, ctx.orgId, { legacyIds: uniqueIds });
+          const byId = new Map(found.map((f) => [String(f.row.legacyId), metaobjectNode(f.definition, f.row)]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "Menu":
+        run(async () => {
+          const all = await readMenus(ctx.db, ctx.orgId);
+          const wanted = new Set(uniqueIds);
+          const byId = new Map<string, unknown>();
+          await Promise.all(all.filter((m) => wanted.has(m.legacyId)).map(async (m) => {
+            byId.set(m.legacyId, await menuNode(ctx, m));
+          }));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "Market":
+        run(async () => {
+          const all = await readMarkets(ctx.db, ctx.orgId);
+          const byId = new Map(all.filter((m) => m.enabled).map((m) => [String(m.legacyId), { __typename: "Market", id: gid("Market", m.legacyId), handle: m.handle }]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      case "UrlRedirect":
+        run(async () => {
+          const found = await port.redirectsByLegacyIds(uniqueIds);
+          const byId = new Map(found.map((r) => [r.legacyId, { __typename: "UrlRedirect", id: gid("UrlRedirect", r.legacyId), path: r.path, target: r.target, createdAt: iso(r.createdAt) }]));
+          for (const item of list) results[item.index] = byId.get(item.id) ?? null;
+        });
+        break;
+      default:
+        break;
+    }
+  }
+
+  await Promise.all(tasks);
+  return results;
 }
+
+const lookupNode = async (ctx: Ctx, id: string): Promise<unknown> => (await lookupNodes(ctx, [id]))[0] ?? null;
 const withType = (type: string, value: object | null) => (value ? { __typename: type, ...value } : null);
 
 const QueryRoot = {
@@ -833,7 +1197,7 @@ const QueryRoot = {
   },
   collectionByHandle: (_r: unknown, a: any, ctx: Ctx) => firstOf(catalog(ctx).collections({ handle: a.handle })),
   collections: async (_r: unknown, a: any, ctx: Ctx) => {
-    let list = await catalog(ctx).collections();
+    let list = await catalog(ctx).collections({ query: a.query, relevance: a.sortKey === "RELEVANCE" });
     if (a.sortKey === "TITLE") list = [...list].sort((x, y) => x.title.localeCompare(y.title));
     if (a.sortKey === "UPDATED_AT") list = [...list].sort((x, y) => x.updatedAt.getTime() - y.updatedAt.getTime());
     if (a.sortKey === "CREATED_AT") list = [...list].sort((x, y) => x.createdAt.getTime() - y.createdAt.getTime());
@@ -867,7 +1231,7 @@ const QueryRoot = {
   articles: async (_r: unknown, a: any, ctx: Ctx) => articleConnection(await catalog(ctx).articles({ query: a.query, relevance: a.sortKey === "RELEVANCE" }), a),
 
   node: (_r: unknown, a: any, ctx: Ctx) => lookupNode(ctx, a.id),
-  nodes: (_r: unknown, a: any, ctx: Ctx) => Promise.all((a.ids as string[]).map((id) => inLookupSlot("inner", ctx, () => lookupNode(ctx, id)))),
+  nodes: (_r: unknown, a: any, ctx: Ctx) => lookupNodes(ctx, a.ids as string[]),
   search: (_r: unknown, a: any, ctx: Ctx) => search(ctx, a),
   // The search box's suggestions: the first `limit` products a search finds, sold-out ones hidden, last or kept as `unavailableProducts` says
   // (HIDE by default), then the collections and pages whose title or handle, and articles whose title, starts a word with the term. Each hit carries Shopify's
