@@ -33,6 +33,13 @@
     "db:schema:check": "node scripts/db-schema-snapshot.ts --check",
     "seed": "node scripts/seed-mockshop.ts",
     "dev": "node --watch src/server.ts",
+    "dev:admin": "pnpm --filter @archway-ai/commerce-admin dev",
+    "admin:test": "pnpm --filter @archway-ai/commerce-admin test",
+    "admin:typecheck": "pnpm --filter @archway-ai/commerce-admin typecheck",
+    "admin:lint": "pnpm --filter @archway-ai/commerce-admin lint",
+    "mcp": "node packages/mcp/src/cli.ts",
+    "keys": "node scripts/gov-keys.ts",
+    "doctor": "node scripts/doctor.ts",
     "conformance": "node conformance/run.ts",
     "conformance:discovery": "node conformance/discovery.ts",
     "conformance:subscriptions": "node conformance/subscriptions.ts",
@@ -46,7 +53,7 @@
     "test:pbt": "node --test src/money/property.test.ts",
     "pressure": "node scripts/pressure.ts",
     "invariants": "node scripts/check-invariants.ts",
-    "check:guardrails": "node scripts/check-repo-guardrails.ts && node scripts/check-money-arithmetic.ts && node scripts/oss-hygiene.ts && node scripts/check-migration-safety.ts && node scripts/build-checkout.ts --check",
+    "check:guardrails": "node scripts/run-guardrails.ts",
     "check:rls-money": "node scripts/check-tenant-rls-money.ts",
     "check:cleanroom": "node scripts/check-cleanroom-export.ts",
     "verify:sandboxes": "node scripts/verify-vendor-sandboxes.ts",
@@ -57,7 +64,6 @@
   },
   "dependencies": {
     "@archwayai/sender-port": "0.2.0",
-    "@babel/parser": "^7.29.17",
     "@csstools/css-tokenizer": "4.0.3",
     "@hono/node-server": "^2.1.11",
     "@vercel/functions": "^3.12.1",
@@ -73,6 +79,7 @@
     "stripe": "23.2.0"
   },
   "devDependencies": {
+    "@babel/parser": "^7.29.17",
     "@shopify/admin-api-client": "^2.0.1",
     "@shopify/shopify-api": "^15.1.4",
     "@types/braintree": "3.4.6",

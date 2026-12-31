@@ -5,6 +5,7 @@
 // immutable bytes that match the checkout.js it runs.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import type { PaymentProviderId } from "../payments/port.ts";
 
 const read = (file: string) => readFileSync(new URL(`./assets/${file}`, import.meta.url), "utf8");
@@ -51,6 +52,9 @@ const COVERS = {
   "tip.css": ["tip.css"],
   "tip.js": ["tip.js"],
   "express-embed.js": ["express-embed.js"],
+  "pixels.js": ["pixels.js", "analytics.js"],
+  "thanks.js": ["thanks.js", "analytics.js"],
+  "pending.js": ["pending.js", "order-status.js"],
   "hosted-card.js": ["hosted-card.js"],
   "providers/braintree-3ds.js": ["providers/braintree-3ds.js"],
   "providers/braintree.js": ["providers/braintree.js"],
@@ -105,4 +109,105 @@ export const PROVIDER_ADAPTERS: Readonly<Record<PaymentProviderId, HashedAsset>>
 export function providerAdapterUrl(provider: PaymentProviderId): string | null {
   const asset = Object.hasOwn(PROVIDER_ADAPTERS, provider) ? PROVIDER_ADAPTERS[provider] : undefined;
   return asset ? assetUrl(asset) : null;
+}
+
+const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
+const SHORT_CACHE = "public, max-age=300";
+
+type CompressedEntry = {
+  raw: Uint8Array;
+  br: Uint8Array;
+  gzip: Uint8Array;
+};
+
+const compressedCache = new Map<string, CompressedEntry>();
+
+function toUint8Array(buf: Buffer): Uint8Array {
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function compressedEntry(cacheKey: string, text: string): CompressedEntry {
+  let entry = compressedCache.get(cacheKey);
+  if (!entry) {
+    const rawBuf = Buffer.from(text, "utf8");
+    const brBuf = brotliCompressSync(rawBuf, {
+      params: {
+        [constants.BROTLI_PARAM_MODE]: constants.BROTLI_MODE_TEXT,
+        [constants.BROTLI_PARAM_QUALITY]: 6,
+      },
+    });
+    const gzipBuf = gzipSync(rawBuf, { level: 9 });
+    entry = { raw: toUint8Array(rawBuf), br: toUint8Array(brBuf), gzip: toUint8Array(gzipBuf) };
+    compressedCache.set(cacheKey, entry);
+  }
+  return entry;
+}
+
+function negotiateEncoding(acceptEncoding: string | undefined): "br" | "gzip" | undefined {
+  if (!acceptEncoding) return undefined;
+  let brQ = -1;
+  let gzipQ = -1;
+  for (const part of acceptEncoding.split(",")) {
+    const segments = part.trim().split(";");
+    const token = segments[0]?.trim().toLowerCase();
+    if (token !== "br" && token !== "gzip") continue;
+    let q = 1;
+    let invalid = false;
+    for (let i = 1; i < segments.length; i++) {
+      const [k, v] = segments[i]!.split("=").map((s) => s.trim());
+      if (k?.toLowerCase() === "q") {
+        const parsed = Number(v);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          invalid = true;
+          break;
+        }
+        q = parsed;
+      }
+    }
+    if (invalid) continue;
+    if (token === "br" && q > brQ) brQ = q;
+    else if (token === "gzip" && q > gzipQ) gzipQ = q;
+  }
+  if (brQ <= 0 && gzipQ <= 0) return undefined;
+  if (brQ >= gzipQ && brQ > 0) return "br";
+  return gzipQ > 0 ? "gzip" : undefined;
+}
+
+/**
+ * Resolves a plain or content-hashed checkout asset and returns lazily pre-compressed bytes
+ * (brotli or gzip, cached once in memory for zero per-request CPU) along with its Content-Type
+ * and Cache-Control header value. Returns null when the asset name is unknown.
+ */
+export function compressedAsset(
+  name: string,
+  acceptEncoding: string | undefined,
+): { body: Uint8Array; encoding?: "br" | "gzip"; contentType: string; cacheControl: string } | null {
+  let cacheKey: string;
+  let asset: { type: string; body: string };
+  let cacheControl: string;
+
+  if (name === STRIPE_ENTRY.file) {
+    cacheKey = `__stripe__:${STRIPE_ENTRY.file}`;
+    asset = STRIPE_ENTRY;
+    cacheControl = IMMUTABLE_CACHE;
+  } else {
+    const hashed = /^(.+)\.[0-9a-f]{12}\.(js|css)$/.exec(name);
+    const plain = hashed ? `${hashed[1]}.${hashed[2]}` : name;
+    if (hashed && !HASHED.includes(plain as HashedAsset)) return null;
+    const found = Object.hasOwn(ASSETS, plain) ? ASSETS[plain as AssetName] : undefined;
+    if (!found) return null;
+    cacheKey = plain;
+    asset = found;
+    cacheControl = hashed && isCurrentHash(plain as HashedAsset, name) ? IMMUTABLE_CACHE : SHORT_CACHE;
+  }
+
+  const entry = compressedEntry(cacheKey, asset.body);
+  const preferred = negotiateEncoding(acceptEncoding);
+  if (preferred === "br" && entry.br.byteLength < entry.raw.byteLength) {
+    return { body: entry.br, encoding: "br", contentType: asset.type, cacheControl };
+  }
+  if (preferred === "gzip" && entry.gzip.byteLength < entry.raw.byteLength) {
+    return { body: entry.gzip, encoding: "gzip", contentType: asset.type, cacheControl };
+  }
+  return { body: entry.raw, contentType: asset.type, cacheControl };
 }

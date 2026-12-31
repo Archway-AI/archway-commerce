@@ -21,16 +21,17 @@
 // The shop's own addresses: this server (publicUrl, where /media/ files are served), the storefront, the shop's verified domains, and the shop's media
 // origins (an S3 public URL, an image CDN zone, imgproxy, its Cloudinary folder). Relative addresses, fragments, inline images (data:image) and
 // attachments (cid:) name no host.
-import { tokenize, TokenType } from "@csstools/css-tokenizer";
-import { and, eq } from "drizzle-orm";
-import { parse } from "parse5";
-import type { Db, Queryable } from "../db/client.ts";
-import { shopDomains } from "../db/schema.ts";
-import { loadShopSettings } from "../shop/settings.ts";
-import type { ShopSettings } from "../shop/settings.ts";
+import { createRequire } from "node:module";
+import type { TokenType as CssTokenType } from "@csstools/css-tokenizer";
+import { hostAllowed, urlPolicyFor, urlPolicyFrom, type UrlPolicy } from "./url-policy.ts";
 
-/** Each an origin and path, lower case, ending in `/`: an address is the shop's when it starts with one of them. */
-export type UrlPolicy = { prefixes: readonly string[] };
+export { hostAllowed, urlPolicyFor, urlPolicyFrom, type UrlPolicy };
+
+const require = createRequire(import.meta.url);
+let parse5Cache: typeof import("parse5") | undefined;
+const parseHtml = (): typeof import("parse5")["parse"] => (parse5Cache ??= require("parse5") as typeof import("parse5")).parse;
+let cssTokenizerCache: typeof import("@csstools/css-tokenizer") | undefined;
+const cssTokenizer = (): typeof import("@csstools/css-tokenizer") => (cssTokenizerCache ??= require("@csstools/css-tokenizer") as typeof import("@csstools/css-tokenizer"));
 
 /** The URL variables Archway itself fills (catalogue.ts): a link that is exactly one of them goes where the shop's mail always sends it. */
 const URL_VARIABLES = new Set([
@@ -39,38 +40,6 @@ const URL_VARIABLES = new Set([
   "invoice.url", "payment_method.url", "return_label.url", "email_change.confirmation_url", "marketing_confirmation.url",
 ]);
 const URL_ROOTS = new Set([...URL_VARIABLES].map((v) => v.split(".")[0]));
-
-const prefixOf = (raw: string | undefined | null): string | null => {
-  const text = raw?.trim();
-  if (!text) return null;
-  try {
-    const url = new URL(text.includes("://") ? text : `https://${text}`);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    const path = url.pathname.endsWith("/") ? url.pathname : `${url.pathname}/`;
-    return `${url.origin}${path}`.toLowerCase();
-  } catch {
-    return null;
-  }
-};
-
-/** The shop's own addresses. `urls` are the deployment's (publicUrl, storefrontUrl). */
-export async function urlPolicyFor(db: Queryable, orgId: string, urls?: { publicUrl?: string; storefrontUrl?: string }): Promise<UrlPolicy> {
-  // One statement after the other: `db` may be a transaction, whose one connection must not be sent a statement while it runs another.
-  const domains = await db.select({ host: shopDomains.host }).from(shopDomains).where(and(eq(shopDomains.orgId, orgId), eq(shopDomains.verified, true)));
-  const settings = await loadShopSettings(db as Db, orgId).catch(() => null);
-  return urlPolicyFrom(domains.map((d) => d.host), settings, urls);
-}
-
-/** urlPolicyFor from what it reads: the shop's verified domains and its settings (null when they could not be read). */
-export function urlPolicyFrom(domains: string[], settings: Pick<ShopSettings, "media"> | null, urls?: { publicUrl?: string; storefrontUrl?: string }): UrlPolicy {
-  const media = settings?.media;
-  const cloudinary = media?.cloudinaryCloudName?.trim() ? `https://res.cloudinary.com/${media.cloudinaryCloudName.trim()}/` : null;
-  const prefixes = [
-    urls?.publicUrl, urls?.storefrontUrl, ...domains.map((host) => `https://${host}`),
-    media?.s3PublicUrl, media?.cloudflareZoneUrl, media?.imgproxyUrl, cloudinary,
-  ].map(prefixOf).filter((p): p is string => p !== null);
-  return { prefixes: [...new Set(prefixes)] };
-}
 
 const NAMED: Record<string, string> = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", colon: ":", sol: "/", bsol: "\\", period: ".", tab: "\t", newline: "\n", nbsp: " ",
@@ -100,27 +69,6 @@ export function urlAllowed(raw: string, policy: UrlPolicy): boolean {
   return decoded !== null && hostAllowed(decoded, policy);
 }
 
-/**
- * Whether an address, already read as a client reads it (entities decoded once, by the parser), stays with the shop. Exported for text that is used
- * as written, with no decoding (the checkout theme's logo in CSS and in the page policy).
- */
-export function hostAllowed(decoded: string, policy: UrlPolicy): boolean {
-  // A client drops tabs and newlines inside an address and trims the ends.
-  const text = decoded.replace(/[\t\n\r]/g, "").trim();
-  if (text === "" || text.startsWith("#")) return true;
-  if (/^\/(?![/\\])/.test(text)) return true;
-  if (/^[/\\]/.test(text)) return false;
-  if (/^data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/]+={0,2}$/i.test(text)) return true;
-  if (/^cid:[^\s"'<>]+$/i.test(text)) return true;
-  // A relative path with no scheme names no host.
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(text)) return !text.includes("\\");
-  let url: URL;
-  try { url = new URL(text); } catch { return false; }
-  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return false;
-  const at = `${url.origin}${url.pathname}`.toLowerCase();
-  return policy.prefixes.some((p) => at.startsWith(p) || `${at}/` === p);
-}
-
 const LIQUID = /\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}/g;
 const HOLE = /\u0001(\d+)\u0001/;
 
@@ -136,6 +84,7 @@ type CssProblem = "UNREADABLE_CSS" | "CSS_LOADS_OUTSIDE" | "CSS_BUILT_FROM_LIQUI
  * plain address is refused. `holes`: Liquid placeholders (the save check) may not appear in an address. */
 function cssProblem(css: string, policy: UrlPolicy, holes: boolean): CssProblem | null {
   if (css.includes("\\")) return "UNREADABLE_CSS";
+  const { tokenize, TokenType } = cssTokenizer();
   let broken = false;
   const tokens = tokenize({ css }, { onParseError: () => { broken = true; } });
   if (broken) return "UNREADABLE_CSS";
@@ -147,7 +96,7 @@ function cssProblem(css: string, policy: UrlPolicy, holes: boolean): CssProblem 
   /** The address of `url(<string>)` or `src(<string>)` starting at sig[i] (the function token), and how many tokens it took. */
   const quotedUrl = (i: number): { value: string; used: number } | null => {
     const str = sig[i + 1], close = sig[i + 2];
-    return str?.[0] === TokenType.String && close?.[0] === TokenType.CloseParen ? { value: (str as unknown as [TokenType.String, string, number, number, { value: string }])[4].value, used: 2 } : null;
+    return str?.[0] === TokenType.String && close?.[0] === TokenType.CloseParen ? { value: (str as unknown as [CssTokenType.String, string, number, number, { value: string }])[4].value, used: 2 } : null;
   };
   for (let i = 0; i < sig.length; i++) {
     const t = sig[i];
@@ -378,7 +327,7 @@ function literalLinks(source: string | null | undefined): Set<string> {
     }
     for (const c of n.childNodes ?? []) walk(c);
   };
-  walk(parse(source, { scriptingEnabled: false }) as unknown as P5Node);
+  walk(parseHtml()(source, { scriptingEnabled: false }) as unknown as P5Node);
   return out;
 }
 
@@ -408,7 +357,7 @@ const srcsetCandidates = (value: string) => value.split(",").map((part) => part.
  * on every mail a shop's template renders, and at save on a sample render. */
 export function outsideHostInHtml(html: string, policy: UrlPolicy, allow: HostAllowance = {}): HostFinding | null {
   const errors: { code: string; startLine: number }[] = [];
-  const doc = parse(html, { scriptingEnabled: false, sourceCodeLocationInfo: true, onParseError: (e) => { errors.push(e); } }) as unknown as P5Node;
+  const doc = parseHtml()(html, { scriptingEnabled: false, sourceCodeLocationInfo: true, onParseError: (e) => { errors.push(e); } }) as unknown as P5Node;
   const error = errors.find((e) => !PARSE_ERRORS_ALLOWED.has(e.code));
   if (error) return { reason: "UNREADABLE_MARKUP", line: error.startLine };
   const literals = literalLinks(allow.source);

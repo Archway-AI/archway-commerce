@@ -59,7 +59,7 @@ import { hasBearer } from "./http/bearer.ts";
 import { clientRetryAfter, throttled, tokenFailureLimiter } from "./http/client-limit.ts";
 import { tenantRateLimit } from "./http/tenant-rate-limit.ts";
 import { assumeConsentFromEnv } from "./ops/deployment.ts";
-import { assertDeploymentEnv } from "./ops/env-check.ts";
+import { assertDeploymentEnv, requiresTenantRlsPosture } from "./ops/env-check.ts";
 import { shippingWebhookRoutes, type ShippingWebhookOptions } from "./webhooks/shipping.ts";
 import type { FulfillmentOptions } from "./fulfillment/shop-ports.ts";
 import { webhookRoutes } from "./webhooks/stripe.ts";
@@ -83,6 +83,7 @@ import { customerMcpRoutes, mcpUnauthorized } from "./customer/mcp.ts";
 import { customerRoutes } from "./customer/routes.ts";
 import { errorBody } from "./http/errors.ts";
 import { API_VERSION, unsupportedVersion } from "./http/api-version.ts";
+import { discoveryRoutes, isPlaygroundEnabled } from "./http/discovery.ts";
 import { strictTransportSecurity } from "./http/transport-security.ts";
 import { requestPublicOrigin } from "./http/request-origin.ts";
 import { collectRoutes } from "./collect/routes.ts";
@@ -553,6 +554,10 @@ const CUSTOMER_ACCOUNT_CORS_PATHS = [
   "/.well-known/openid-configuration",
   "/.well-known/customer-account-api",
   "/.well-known/oauth-authorization-server/authentication/:shopId{[0-9]{1,18}}",
+  "/customer/api/mcp",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/customer/api/mcp",
+  "/.well-known/ucp",
 ] as const;
 
 function registerCustomerAccountCors(app: Hono, exposeHeaders: string[]) {
@@ -560,7 +565,7 @@ function registerCustomerAccountCors(app: Hono, exposeHeaders: string[]) {
     origin: "*",
     allowHeaders: ["Authorization", "Content-Type", "*"],
     allowMethods: ["GET", "POST", "OPTIONS"],
-    exposeHeaders,
+    exposeHeaders: [...exposeHeaders, "WWW-Authenticate"],
   });
   for (const path of CUSTOMER_ACCOUNT_CORS_PATHS) app.use(path, middleware);
 }
@@ -610,6 +615,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
 
   registerPreviewRead(app, db);
   app.get("/health", (c) => c.json({ ok: true }));
+  app.route("/", discoveryRoutes(db, options.env));
   app.route("/", demoPlaceholderRoutes());
   app.route("/", checkoutRoutes(db, checkout, email, { events, limiter }));
   app.route("/", webhookRoutes(db, checkout, email, { env: options.env, events, withShop: options.withShop }));
@@ -1029,13 +1035,34 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
 if (import.meta.main) {
   fakeStripeOrigin(process.env);
   const url = process.env.DATABASE_URL;
-  if (!url) throw new Error("Set DATABASE_URL");
+  if (!url) {
+    process.stderr.write(
+      "Missing DATABASE_URL.\n"
+      + "Start PostgreSQL and set DATABASE_URL in .env or your shell, for example:\n"
+      + "  cp .env.example .env && docker compose up -d db\n"
+      + "  DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/commerce pnpm dev\n",
+    );
+    process.exit(1);
+  }
   await serveStandalone(process.env, async (poolMax) => {
     const { db, pool } = createDb(url, poolMax);
     const app = await createShopApp(db);
     const replay = startStripeReplayWorker(signal => replayScheduledShops(db, undefined, signal));
     const port = Number(process.env.PORT ?? 4318);
-    const server = serve({ fetch: app.fetch, port }, (info) => logger.info("server.listening", { url: `http://localhost:${info.port}/api/${API_VERSION}/graphql.json` }));
+    const server = serve({ fetch: app.fetch, port }, (info) => {
+      const origin = `http://localhost:${info.port}`;
+      const playgroundEnabled = isPlaygroundEnabled(process.env);
+      logger.info("server.listening", {
+        url: `${origin}/api/${API_VERSION}/graphql.json`,
+        origin,
+        health: `${origin}/health`,
+        ready: `${origin}/ready`,
+        storefrontGraphql: `${origin}/api/${API_VERSION}/graphql.json`,
+        adminGraphql: `${origin}/admin/api/${API_VERSION}/graphql.json`,
+        ...(playgroundEnabled ? { playground: `${origin}/playground` } : {}),
+        tenantRlsRequired: requiresTenantRlsPosture(process.env),
+      });
+    });
     return {
       server: server as import("node:http").Server,
       beginStop: replay.beginStop,

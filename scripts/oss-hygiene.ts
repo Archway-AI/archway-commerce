@@ -125,6 +125,17 @@ const PUBLIC_DOC_FILE = /\.md$|^\.github\/|^deploy\/|^conformance\/|^apps\/|^pac
 const PUBLIC_DOC_INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
   ["Codex review tag", /\bCodex\b/i],
 ];
+const ALL_PUBLIC_DOC_INTERNAL_TAGS: ReadonlyArray<readonly [string, RegExp]> = [
+  ...INTERNAL_TAGS,
+  ...PUBLIC_DOC_INTERNAL_TAGS,
+];
+function combineTagPatterns(patterns: ReadonlyArray<readonly [string, RegExp]>): RegExp {
+  return new RegExp(
+    patterns.map(([, re]) => (re.ignoreCase ? `(?i:${re.source})` : `(?:${re.source})`)).join("|"),
+  );
+}
+const ANY_INTERNAL_TAG = combineTagPatterns(INTERNAL_TAGS);
+const ANY_PUBLIC_DOC_INTERNAL_TAG = combineTagPatterns(ALL_PUBLIC_DOC_INTERNAL_TAGS);
 const BINARY_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -288,11 +299,13 @@ function checkManifestLicense(filePath: string, text: string): string | null {
 }
 
 function internalTags(text: string, filePath: string): string[] {
+  const isPublicDoc = PUBLIC_DOC_FILE.test(filePath);
+  const anyPattern = isPublicDoc ? ANY_PUBLIC_DOC_INTERNAL_TAG : ANY_INTERNAL_TAG;
+  if (!anyPattern.test(text)) return [];
   const lines = text.split("\n");
-  const patterns = PUBLIC_DOC_FILE.test(filePath)
-    ? [...INTERNAL_TAGS, ...PUBLIC_DOC_INTERNAL_TAGS]
-    : INTERNAL_TAGS;
+  const patterns = isPublicDoc ? ALL_PUBLIC_DOC_INTERNAL_TAGS : INTERNAL_TAGS;
   return patterns.flatMap(([name, pattern]) => {
+    if (!pattern.test(text)) return [];
     const line = lines.findIndex((l) => pattern.test(l));
     return line < 0 ? [] : [`${name} (line ${line + 1})`];
   });
@@ -351,8 +364,11 @@ function addSpanTokens(span: string, tokens: Set<string>): void {
 
 function identifierSpans(text: string): Set<string> {
   const spans = new Set(text.match(COMPOUND_SPAN));
-  const unescaped = text.replace(ESCAPE_BEFORE_WORD, " ");
-  if (unescaped !== text) for (const span of unescaped.match(COMPOUND_SPAN) ?? []) spans.add(span);
+  ESCAPE_BEFORE_WORD.lastIndex = 0;
+  if (ESCAPE_BEFORE_WORD.test(text)) {
+    ESCAPE_BEFORE_WORD.lastIndex = 0;
+    for (const span of text.replace(ESCAPE_BEFORE_WORD, " ").match(COMPOUND_SPAN) ?? []) spans.add(span);
+  }
   return spans;
 }
 
