@@ -48,7 +48,7 @@ describe("public route quotas", () => {
       });
       const client = { "x-real-ip": "192.0.2.1" };
       for (let i = 0; i < limit; i++) assert.equal((await request(client)).status, status);
-      const refused = await request({ "x-forwarded-for": "192.0.2.1, 192.0.2.3" });
+      const refused = await request({ "x-forwarded-for": "192.0.2.3, 192.0.2.1" });
       assert.equal(refused.status, 429);
       const wait = Number(refused.headers.get("Retry-After"));
       assert.ok(wait > 0 && wait <= 60);

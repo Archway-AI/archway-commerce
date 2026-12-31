@@ -3,6 +3,8 @@
 // creator's scope and personal-data snapshot. Real app (createApp), Admin GraphQL, governance and PG18; the in-memory private storage.
 import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
+import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { after, before, describe, test } from "node:test";
 import { and, eq, sql } from "drizzle-orm";
 import { adminDepsFromEnv } from "../admin/routes.ts";
@@ -514,6 +516,34 @@ describe("bulk operations", () => {
     assert.equal(String(lines.length), done.objectCount);
     assert.ok(lines.length > 0 && lines.length < 305, `${lines.length} lines`);
     assert.equal((await finishEvents()).at(-1)!.payload.status, "canceled");
+  });
+
+  test("streaming JSONL output writes multi-page results accurately and cleans up temp directories on success and storage failure", async () => {
+    const bulkTempDirs = () => new Set(readdirSync(tmpdir()).filter((name) => name.startsWith("archway-bulk-")));
+    const beforeDirs = bulkTempDirs();
+
+    // Run a query over all 300+ products with multiple fields so output spans multiple stream chunks.
+    const op = await submit(tokens.reader, "{ products { edges { node { id title handle status vendor } } } }");
+    assert.deepEqual(await work({ pageSize: 50 }), { processed: 1, completed: 1, canceled: 0, failed: 0 });
+    const done = (await opOf(tokens.reader, op.id))!;
+    assert.equal(done.status, "COMPLETED");
+    const { text, lines } = await linesOf(done.url);
+    assert.equal(String(lines.length), done.objectCount);
+    assert.equal(String(lines.length), done.rootObjectCount);
+    assert.equal(String(Buffer.byteLength(text, "utf8")), done.fileSize);
+    assert.ok(lines.length >= 305, `expected >= 305 lines, got ${lines.length}`);
+    assert.deepEqual([...bulkTempDirs()].filter((d) => !beforeDirs.has(d)), [], "temp dir must be cleaned up after completion");
+
+    // Storage failure still cleans up its temp directory and marks the operation failed cleanly.
+    const failOp = await submit(tokens.reader, "{ products { edges { node { id title } } } }");
+    const brokenStorage: MediaStoragePort = {
+      ...storage,
+      putPrivate: async () => { throw new Error("simulated storage outage"); },
+    };
+    assert.deepEqual(await work({ storage: brokenStorage, pageSize: 100 }), { processed: 1, completed: 0, canceled: 0, failed: 1 });
+    const failed = (await opOf(tokens.reader, failOp.id))!;
+    assert.deepEqual([failed.status, failed.errorCode], ["FAILED", "INTERNAL_SERVER_ERROR"]);
+    assert.deepEqual([...bulkTempDirs()].filter((d) => !beforeDirs.has(d)), [], "temp dir must be cleaned up after storage failure");
   });
 
   test("a bulk query that aliases a field to __proto__ is refused", async () => {

@@ -88,6 +88,7 @@ export const carrierCode = (carrier: string) => carrier.trim().toLowerCase().rep
 const URL_FIELD: Record<LabelFormat, string> = { pdf: "label_pdf_url", zpl: "label_zpl_url", png: "label_url" };
 const REFUNDED = new Set(["submitted", "refunded"]);
 const MOVING = new Set(["in_transit", "out_for_delivery", "delivered", "available_for_pickup", "return_to_sender"]);
+const MAX_DEDUP_PAGES = 5;
 const GRAMS_PER_OUNCE = 28.349523125;
 /** Up to the next ten-thousandth: a parcel is never declared lighter or smaller than it is. */
 const up = (n: number) => Math.ceil(n * 10_000) / 10_000;
@@ -232,12 +233,22 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
 
   /**
    * The most recent purchased shipment whose reference is `reference`, or null. EasyPost neither keeps references unique nor filters by one, so
-   * the newest page of purchased shipments is searched here; a retry comes soon after the call it repeats, so its label is on that page.
+   * up to MAX_DEDUP_PAGES pages of purchased shipments (500 newest) are searched via EasyPost's `before_id` cursor.
    */
   async #purchasedFor(reference: string): Promise<Json | null> {
-    const list = this.#expect(await this.#labelCall("GET", "/v2/shipments?purchased=true&page_size=100"), [200]);
-    const shipments = (Array.isArray(list.shipments) ? list.shipments : []).map(obj);
-    return shipments.find((s) => s.reference === reference && hasPostage(s)) ?? null;
+    let beforeId: string | null = null;
+    for (let page = 0; page < MAX_DEDUP_PAGES; page++) {
+      const path = `/v2/shipments?purchased=true&page_size=100${beforeId ? `&before_id=${encodeURIComponent(beforeId)}` : ""}`;
+      const list = this.#expect(await this.#labelCall("GET", path), [200]);
+      const shipments = (Array.isArray(list.shipments) ? list.shipments : []).map(obj);
+      const found = shipments.find((s) => s.reference === reference && hasPostage(s));
+      if (found) return found;
+      if (list.has_more !== true || shipments.length === 0) return null;
+      const nextBeforeId = str(shipments[shipments.length - 1].id);
+      if (!nextBeforeId || nextBeforeId === beforeId) return null;
+      beforeId = nextBeforeId;
+    }
+    return null;
   }
 
   /** A shipment bought under the caller's reference, when its postage is live; a refunded one spends the reference. */
