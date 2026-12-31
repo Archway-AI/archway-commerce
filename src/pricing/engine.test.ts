@@ -10,7 +10,7 @@ import { PricingError, priceRequest } from "./engine.ts";
 import type { EngineRequest } from "./engine.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const hasCargo = spawnSync("cargo", ["--version"], { cwd: join(root, "crates/pricing") }).status === 0;
+const hasCargo = Boolean(process.env.CI) || spawnSync("cargo", ["--version"], { cwd: join(root, "crates/pricing") }).status === 0;
 
 test("the committed engine.wasm is what the crate builds to", { skip: hasCargo || process.env.CI ? false : "cargo is not installed here; CI runs this check", timeout: 600_000 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pricing-wasm-"));
