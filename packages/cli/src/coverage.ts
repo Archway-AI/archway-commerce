@@ -2,27 +2,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { assertValidSchema, buildClientSchema, buildSchema, getLocation, getNamedType, isCompositeType, Kind, validate, visit } from "graphql";
 import type { FragmentDefinitionNode, GraphQLCompositeType, GraphQLSchema, IntrospectionQuery, OperationDefinitionNode, SelectionSetNode } from "graphql";
+import { scopeDef } from "../../../src/apps/scopes.ts";
 import { EVENT_CATALOGUE, topicFrom } from "../../../src/events/catalogue.ts";
+import { parseFilter } from "../../../src/events/shopify/filter.ts";
 import type { AppScan } from "./scan.ts";
 
 export const defaultSchemaPath = fileURLToPath(new URL("../../../src/admin-graphql/schema.graphql", import.meta.url));
 const documentedCoverage = "docs/parity/merchant-gaps.md (Admin GraphQL API missing)";
-
-const scopeAlternatives = new Map([
-  ["read_products", "GET /products"],
-  ["write_products", "Governed writes under /products and /collections"],
-  ["read_orders", "GET /orders"],
-  ["read_all_orders", "GET /orders with date filters"],
-  ["write_orders", "Governed writes under /orders"],
-  ["read_draft_orders", "GET /draft-orders"],
-  ["write_draft_orders", "Governed writes under /draft-orders"],
-  ["read_customers", "GET /customers"],
-  ["write_customers", "Governed writes under /customers"],
-  ["read_inventory", "GET /inventory"],
-  ["write_inventory", "Governed writes under /inventory"],
-  ["read_discounts", "GET /discounts"],
-  ["write_discounts", "Governed writes under /discounts"],
-]);
 
 export function loadAdminSchema(path?: string): { schema?: GraphQLSchema; source: string } {
   const file = path ?? defaultSchemaPath;
@@ -152,8 +138,8 @@ export function coverageTable(app: AppScan, admin: ReturnType<typeof loadAdminSc
     "| Area | Item | Coverage | Detail |",
     "| --- | --- | --- | --- |",
   ];
-  const row = (area: string, item: string, supported: boolean, detail: string) => {
-    out.push(`| ${area} | ${cell(item)} | ${supported ? "Supported" : "Unsupported"} | ${cell(detail)} |`);
+  const row = (area: string, item: string, coverage: string, detail: string) => {
+    out.push(`| ${area} | ${cell(item)} | ${cell(coverage)} | ${cell(detail)} |`);
   };
   const subscriptions = new Map(app.topics.map(({ topic: raw, filter }) => {
     const topic = topicFrom(raw) ?? raw;
@@ -162,19 +148,46 @@ export function coverageTable(app: AppScan, admin: ReturnType<typeof loadAdminSc
   for (const { topic, filter } of subscriptions.values()) {
     const known = topicFrom(topic);
     const status = known && EVENT_CATALOGUE[known].status;
-    const detail = status === "emitted" ? "Emitted by Archway" : status === "reserved" ? "Reserved topic" : "Absent from the event catalogue";
-    // Archway delivers every event of a topic. A filtered Shopify subscription would receive orders it used to exclude.
-    row("Webhook", filter ? `${topic} (filter: ${filter})` : topic, status === "emitted" && !filter, filter ? `${detail}. Archway does not apply webhook filters, so the callback receives every ${topic} event` : detail);
+    const topicDetail = status === "emitted" ? "Emitted by Archway" : status === "reserved" ? "Reserved topic" : "Absent from the event catalogue";
+    if (!filter) {
+      row("Webhook", topic, status === "emitted" ? "Supported" : "Unsupported", topicDetail);
+      continue;
+    }
+    const parsed = parseFilter(filter);
+    if ("problem" in parsed) {
+      row("Webhook", `${topic} (filter: ${filter})`, "Unsupported", `${topicDetail}. Invalid webhook filter: ${parsed.problem}`);
+    } else {
+      const fieldsNote = parsed.filter.fields.length
+        ? `Filter syntax valid (fields: ${parsed.filter.fields.join(", ")}); evaluated at delivery time against the rendered payload`
+        : "Filter syntax valid but names no field (bare terms match nothing in Shopify webhook filters)";
+      row("Webhook", `${topic} (filter: ${filter})`, status === "emitted" ? "Supported" : "Unsupported", `${topicDetail}. ${fieldsNote}`);
+    }
   }
   const scopeRow = (area: string, scope: string) => {
-    const alternative = scopeAlternatives.get(scope);
-    row(area, scope, false, alternative ? `Shopify grant unavailable. Archway REST: ${alternative}` : "Shopify grant unavailable");
+    const def = scopeDef(scope);
+    if (!def) {
+      row(area, scope, "Unsupported", "Unknown Shopify access scope");
+      return;
+    }
+    if (def.removed) {
+      row(area, scope, "Unsupported", def.removed);
+      return;
+    }
+    if (def.support === "api") {
+      row(area, scope, "Supported", def.note);
+      return;
+    }
+    if (def.support === "webhooks") {
+      row(area, scope, "Supported (webhooks)", `Supported for webhooks; no Admin GraphQL fields yet. ${def.note}`);
+      return;
+    }
+    row(area, scope, "Recorded", `Recorded on OAuth grant; no Admin GraphQL enforcement. ${def.note}`);
   };
   for (const scope of new Set(app.requiredScopes)) scopeRow("Required scope", scope);
   for (const scope of new Set(app.optionalScopes)) scopeRow("Optional scope", scope);
   const operations = operationsOf(app, admin.schema);
   for (const operation of operations) {
-    row("Admin GraphQL", operation.name, operation.supported, [operation.source, operation.detail].filter(Boolean).join(". "));
+    row("Admin GraphQL", operation.name, operation.supported ? "Supported" : "Unsupported", [operation.source, operation.detail].filter(Boolean).join(". "));
   }
   out.push("", "Unsupported fields by operation");
   for (const operation of operations) out.push(`- ${operation.name}: ${operation.unsupportedFields.join(", ") || "none"}`);

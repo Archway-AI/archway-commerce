@@ -369,8 +369,8 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     orgId = staff?.orgId;
     answer = staff?.answer;
     failStatus = 401;
-  } else if (/^\/admin\/api\/[^/]+\/(graphql\.json|webhooks\.json|webhooks\/[^/]+)$/.test(path)) {
-    // The Admin GraphQL endpoint and the REST webhook routes (src/admin-graphql/webhooks-rest.ts) take the same credentials.
+  } else if (/^\/admin\/api\/[^/]+\/(graphql\.json|shop\.json|webhooks\.json|webhooks\/[^/]+)$/.test(path)) {
+    // The Admin GraphQL endpoint, REST shop probe, and REST webhook routes take the same credentials.
     const accessToken = req.headers.get("x-shopify-access-token")?.trim();
     if (accessToken && looksLikeAppToken(accessToken)) orgId = (await resolveByAppToken(db, accessToken))?.orgId;
     else {

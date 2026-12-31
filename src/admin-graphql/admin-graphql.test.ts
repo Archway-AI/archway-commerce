@@ -885,7 +885,7 @@ describe("Shopify Admin GraphQL API (2026-10)", () => {
       });
       assert.equal(badAuth.status, 401);
 
-      const oldVer = await app.request("/admin/api/2026-07/graphql.json", {
+      const oldVer = await app.request("/admin/api/2025-10/graphql.json", {
         method: "POST", headers: { "content-type": "application/json", "x-shopify-access-token": ownerKey.key },
         body: JSON.stringify({ query: "{ shop { name } }" }),
       });
