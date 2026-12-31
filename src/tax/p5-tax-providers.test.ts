@@ -187,7 +187,7 @@ for (const provider of ["avalara", "anrok"] as const) {
       assert.equal(fake.calls, before);
       const next = await registerTaxAccount(db, orgId, { taxProvider: other.tax.id, accountRef: other.tax.accountRef! });
       await db.update(shops).set({ taxProvider: other.tax.id, taxAccountId: next.id }).where(eq(shops.orgId, orgId));
-      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider: other.tax.id } }));
+      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider: other.tax.id } }, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }));
       // Build a fresh adapter so recovery cannot depend on a process-local quote cache.
       const original = create(url);
       assert.deepEqual(await sweepStripeTax(db, other.tax, orgId), { sales: 0, refunds: 0, failed: 0 });
@@ -319,10 +319,11 @@ test("sealed credentials select each tax engine independently of Stripe and reje
       assert.equal(settingsFromEnv({ [variable]: "live" })[provider].environment, undefined);
       assert.equal(settingsFromEnv({ [variable]: "production" })[provider].environment, "production");
       await withTx(db, async tx => {
-        await applySettings(tx, orgId, { tax: { provider } });
+        const experimentalEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
+        await applySettings(tx, orgId, { tax: { provider } }, experimentalEnv);
         const proposal = sealSecret(orgId, name, value, randomUUID());
         await tx.insert(shopSecretProposals).values({ orgId, ...proposal });
-        await applySecret(tx, orgId, { name, ref: proposal.ref });
+        await applySecret(tx, orgId, { name, ref: proposal.ref }, experimentalEnv);
       });
       const [row] = await db.select().from(shopSecrets).where(eq(shopSecrets.name, name));
       assert.ok(row.ciphertext && !row.ciphertext.includes(value));
@@ -342,7 +343,7 @@ test("sealed credentials select each tax engine independently of Stripe and reje
       assert.equal(principal.accountRef, payments.tax?.accountRef);
       if (provider === "avalara") assert.equal(principal.accountRef, "1234:SHOP");
       else assert.match(principal.accountRef, /^anrok-key-sha256:[0-9a-f]{24}$/);
-      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider } }));
+      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider } }, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }));
       assert.deepEqual((await routed()).map(row => row.id), [principal.id]);
       const live = { ...settings, [provider]: { ...settings[provider], environment: "production" } };
       assert.equal(paymentsFromSettings(live, {}).tax, undefined);
@@ -380,7 +381,7 @@ for (const provider of ["avalara", "anrok", "none"] as const) {
       const [checkout] = await db.select().from(checkouts).where(eq(checkouts.id, result.checkoutId));
       assert.equal(checkout.taxTransactionId, `tax_sale_${result.order.id}`);
       assert.ok(result.paymentIntentId);
-      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider } }));
+      await withTx(db, tx => applySettings(tx, orgId, { tax: { provider } }, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }));
       const tax = next?.tax ?? paymentsFromSettings(await loadShopSettings(db, orgId), {}).tax;
       assert.equal(tax?.id, provider);
       const deps = fakeDeps(stripe, { tax });

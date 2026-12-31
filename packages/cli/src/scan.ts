@@ -10,7 +10,7 @@ export type AppDocument = { path: string; ast: DocumentNode; dynamic: boolean };
 export type AppScan = {
   requiredScopes: string[];
   optionalScopes: string[];
-  /** One entry per subscription topic. `filter` is the Shopify webhook filter the app asked for, which Archway does not apply. */
+  /** One entry per subscription topic. `filter` is the optional Shopify webhook filter expression evaluated at delivery time. */
   topics: { topic: string; filter?: string }[];
   documents: AppDocument[];
   diagnostics: string[];
@@ -69,20 +69,26 @@ function* sourceFiles(dir: string): Generator<string> {
     if (entry.name.startsWith(".") || ignored.has(entry.name)) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) yield* sourceFiles(path);
-    else if (entry.isFile() && /\.(?:graphql|gql|[cm]?ts|tsx)$/.test(entry.name) && !/\.d\.[cm]?ts$/.test(entry.name)) yield path;
+    else if (entry.isFile() && /\.(?:graphql|gql|[cm]?[jt]sx?)$/.test(entry.name) && !/\.d\.[cm]?ts$/.test(entry.name)) yield path;
   }
 }
 
 function scanTypeScript(path: string, code: string, scan: AppScan) {
+  const isTs = /\.[cm]?tsx?$/.test(path);
+  const plugins: Array<"typescript" | "jsx" | "decorators-legacy"> = [
+    ...(isTs ? (["typescript"] as const) : []),
+    ...(!isTs || path.endsWith("x") ? (["jsx"] as const) : []),
+    "decorators-legacy",
+  ];
   let ast: ReturnType<typeof parseTypeScript>;
   try {
     ast = parseTypeScript(code, {
       sourceType: "unambiguous",
-      plugins: path.endsWith(".tsx") ? ["typescript", "jsx", "decorators-legacy"] : ["typescript", "decorators-legacy"],
+      plugins,
       attachComment: false,
     });
   } catch {
-    scan.diagnostics.push(`${path}: TypeScript could not be parsed`);
+    scan.diagnostics.push(`${path}: ${isTs ? "TypeScript" : "JavaScript"} could not be parsed`);
     return;
   }
 

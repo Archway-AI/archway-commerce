@@ -1,30 +1,52 @@
-import { createHash } from "node:crypto";
 import { and, eq, isNull, or, inArray } from "drizzle-orm";
 import { ensureOrder, settlePayment } from "../checkout/orders.ts";
 import { releaseCheckout } from "../checkout/release.ts";
 import { withTx, type Db, type Tx } from "../db/client.ts";
-import { carts, checkouts, orders, providerOperations as ops } from "../db/schema.ts";
+import { carts, checkouts, orders, paymentSnapshots as snapshots, providerOperations as ops } from "../db/schema.ts";
 import { editFlag, withSegment } from "../orders/attention.ts";
 import { minorAsNumber, subtractMinor } from "../money/money.ts";
 import { settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
 import { settleDirectRefund } from "./braintree-settlement.ts";
 import { cardOperations, onRoute } from "./card-operations.ts";
+import {
+  paypalOperationDigest,
+  paypalRequestSnapshotId,
+  paypalResponseSnapshotId,
+  serializePayPalOperation,
+} from "./paypal-adapter.ts";
 import type { Payment, Refund, Route } from "./port.ts";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function reconcileManualCheckout(tx: Tx, route: Route, payment: Payment, now: Date) {
   const { paymentId, checkoutId, state, amount } = payment;
   if (!paymentId) throw new Error("Missing payment reference");
-  const [order] = await tx.select().from(orders).where(and(
-    eq(orders.orgId, route.orgId), eq(orders.checkoutId, checkoutId), eq(orders.paymentProvider, route.paymentProvider),
-    eq(orders.providerAccountId, route.accountId), eq(orders.merchantAccountId, route.merchantAccountId),
-    eq(orders.providerPaymentId, paymentId))).for("update");
+  const validCheckoutId = checkoutId && UUID_RE.test(checkoutId) ? checkoutId : null;
+  let [order] = validCheckoutId
+    ? await tx.select().from(orders).where(and(
+      eq(orders.orgId, route.orgId), eq(orders.checkoutId, validCheckoutId), eq(orders.paymentProvider, route.paymentProvider),
+      eq(orders.providerAccountId, route.accountId), eq(orders.merchantAccountId, route.merchantAccountId),
+      eq(orders.providerPaymentId, paymentId))).for("update")
+    : [];
+  if (!order && route.paymentProvider === "paypal" && payment.chargeId) {
+    const candidates = await tx.select().from(orders).where(and(
+      eq(orders.orgId, route.orgId), eq(orders.paymentProvider, "paypal"),
+      eq(orders.providerAccountId, route.accountId), eq(orders.merchantAccountId, route.merchantAccountId),
+      validCheckoutId ? eq(orders.checkoutId, validCheckoutId) : undefined,
+      payment.sessionId ? eq(orders.providerSessionId, payment.sessionId) : eq(orders.providerChargeId, payment.chargeId),
+    )).limit(2).for("update");
+    if (candidates.length === 1 && candidates[0].captureMethod !== "automatic" &&
+        (!candidates[0].providerChargeId || candidates[0].providerChargeId === payment.chargeId)) {
+      order = candidates[0];
+    }
+  }
   if (!order || order.captureMethod === "automatic") return false;
   if (route.paymentProvider === "paypal" && order.providerSessionId !== payment.sessionId)
     throw new Error("PayPal authorization session mismatch");
   if (order.financialStatus === "authorized" && (state === "paid" || state === "voided" || state === "expired" ||
     (route.paymentProvider === "paypal" && state === "declined"))) {
     const { settleManualOperation } = await import("../orders/capture.ts");
-    await settleManualOperation(tx, order, paymentId, state === "expired" ? "voided" : state, amount, now, payment.chargeId);
+    await settleManualOperation(tx, order, order.providerPaymentId ?? paymentId, state === "expired" ? "voided" : state, amount, now, payment.chargeId);
   }
   return true;
 }
@@ -47,9 +69,39 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
       .returning({ capture: checkouts.captureMethod });
     if (!bound || (state === "paid" && bound.capture !== "automatic") || (state === "authorized" && bound.capture === "automatic"))
       throw new Error("PayPal order binding mismatch");
-    await tx.insert(ops).values({ orgId, paymentProvider, providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
-      operationKey: `paypal_confirm_${checkoutId}`, operation: "confirm", remoteId: paymentId,
-      requestDigest: createHash("sha256").update(sessionId).digest("hex"), state: "confirmed" }).onConflictDoNothing();
+    const operationKey = `paypal_confirm_${checkoutId}`;
+    const requestDigest = paypalOperationDigest(route, "confirm", operationKey, { sessionId });
+    await tx.insert(snapshots).values({
+      orgId,
+      id: paypalRequestSnapshotId(requestDigest),
+      money: { operation: "confirm", sessionId },
+      currency: amount.currency,
+      lines: [],
+      tax: {},
+      createdAt: now,
+    }).onConflictDoNothing();
+    await tx.insert(snapshots).values({
+      orgId,
+      id: paypalResponseSnapshotId(requestDigest),
+      money: { value: serializePayPalOperation(payment) },
+      currency: amount.currency,
+      lines: [],
+      tax: {},
+      createdAt: now,
+    }).onConflictDoNothing();
+    const [inserted] = await tx.insert(ops).values({
+      orgId, paymentProvider, providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
+      operationKey, operation: "confirm", remoteId: paymentId, requestDigest, state: "confirmed",
+      createdAt: now, updatedAt: now,
+    }).onConflictDoNothing().returning({ key: ops.operationKey });
+    if (!inserted) {
+      await tx.update(ops).set({
+        state: "confirmed", remoteId: paymentId, leaseUntil: null, lastErrorCode: null, nextDueAt: null, updatedAt: now,
+      }).where(and(
+        onRoute(route), eq(ops.operationKey, operationKey), eq(ops.operation, "confirm"),
+        eq(ops.requestDigest, requestDigest), inArray(ops.state, ["prepared", "sent", "unknown"]),
+      ));
+    }
   }
   const [checkout] = await tx.select({ email: carts.buyerEmail, status: checkouts.status,
     capture: checkouts.captureMethod, total: checkouts.totalMinor, gift: checkouts.giftCardMinor }).from(checkouts)

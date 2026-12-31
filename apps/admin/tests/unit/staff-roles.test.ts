@@ -71,5 +71,22 @@ describe("staff roles (db/0868)", () => {
     expect(out).toContain("Orders &amp; fulfillment packer</span><span class=\"ml-1 text-xs text-muted\">(Scoped)");
     expect(out).toContain("Fulfillments and shipping labels: edit");
     expect(out).toContain('aria-label="Scopes for Pat Packer"');
+    expect(out).toContain("Manage store owners, staff roles, and access keys for this store.");
+    expect(out).not.toContain("invitations");
+  });
+
+  it("wires CopyButton next to the newly minted staff key in StaffManager", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = readFileSync(
+      path.resolve(import.meta.dirname, "../../src/app/(admin)/users/staff-manager.tsx"),
+      "utf8",
+    );
+    expect(src).toContain('import { CopyButton } from "../../../components/shown-once.tsx"');
+    expect(src).toContain("<CopyButton value={secret.key}");
+    const { CopyButton } = await import("../../src/components/shown-once.tsx");
+    const btnHtml = html(createElement(CopyButton, { value: "cmk_test_123", label: "Copy" }));
+    expect(btnHtml).toContain('aria-label="Copy to clipboard"');
+    expect(btnHtml).toContain(">Copy<");
   });
 });

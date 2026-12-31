@@ -19,7 +19,7 @@
 //                  as it is); a refund the carrier rejected (now or before), or a parcel already moving, is already_shipped.
 // Every amount goes through toMinorUnits (no float). The key never appears in an error, and redirects are refused so it is never sent elsewhere.
 import { fixedDecimal } from "../../format.ts";
-import { multiplyMinor, numberAsMinor } from "../../money/money.ts";
+import { multiplyMinor, numberAsMinor, sumMinor } from "../../money/money.ts";
 import type { MailingAddress } from "../../orders/address.ts";
 import { httpTestOrigin, labelTracking, LabelPortError, redact, safeProviderUrl, validateLabelRequest } from "../label-port.ts";
 import type { DirectLabelDetails, LabelFormat, LabelPort, LabelRequest, PurchasedLabel } from "../label-port.ts";
@@ -43,9 +43,42 @@ export type EasyPostOptions = {
 
 type Json = Record<string, unknown>;
 type Reply = { status: number; body: Json };
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+class ResponseTooLarge extends Error {}
 class NoReply extends Error {
-  readonly kind: "timeout" | "network";
-  constructor(kind: "timeout" | "network") { super(kind); this.kind = kind; }
+  readonly kind: "timeout" | "network" | "oversized";
+  constructor(kind: "timeout" | "network" | "oversized") { super(kind); this.kind = kind; }
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    void response.body?.cancel().catch(() => {});
+    throw new ResponseTooLarge();
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new ResponseTooLarge();
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ResponseTooLarge();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
@@ -85,7 +118,7 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
 
   // ---- rates ------------------------------------------------------------------------------------------------------------------------------
 
-  async quoteRates(request: RateRequest): Promise<RateQuote[]> {
+  async quoteRates(request: RateRequest & { eelPfc?: string }): Promise<RateQuote[]> {
     validateRateRequest(request);
     if (request.parcels.length > 1) throw new ShippingRatePortError("rejected", "EasyPost quotes one parcel per shipment");
     if (request.signal?.aborted) throw new ShippingRatePortError("timeout", "the rate request was aborted");
@@ -93,7 +126,7 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
     const body = {
       shipment: {
         from_address: address(request.origin), to_address: address(request.destination), parcel: parcel(request.parcels[0]),
-        ...(request.customs?.length ? { customs_info: customsInfo(request.customs, request.origin) } : {}),
+        ...(request.customs?.length ? { customs_info: customsInfo(request.customs, request.origin, request.eelPfc) } : {}),
         ...(accounts?.length ? { carrier_accounts: accounts } : {}),
         ...(request.reference ? { reference: request.reference.trim() } : {}),
       },
@@ -139,7 +172,7 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
 
   // ---- labels -----------------------------------------------------------------------------------------------------------------------------
 
-  async purchaseLabel(request: LabelRequest): Promise<PurchasedLabel> {
+  async purchaseLabel(request: LabelRequest & { eelPfc?: string }): Promise<PurchasedLabel> {
     const purchase = validateLabelRequest(request);
     const format = request.format ?? "pdf";
     const reference = request.reference.trim();
@@ -159,7 +192,7 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
       if (hasPostage(quoted)) return this.#inFormat(this.#readBack(quoted, reference), format);
       return this.#buy(purchase.shipmentId!, purchase.rateId, format, reference);
     }
-    const made = await this.#labelCall("POST", "/v2/shipments", { shipment: newShipment(purchase.details, reference, format, request.isReturn === true) }, `${reference}:shipment`);
+    const made = await this.#labelCall("POST", "/v2/shipments", { shipment: newShipment(purchase.details, reference, format, request.isReturn === true, request.eelPfc) }, `${reference}:shipment`);
     const shipment = this.#expect(made, [200, 201]);
     const id = str(shipment.id);
     if (!id) throw new LabelPortError("unavailable", "EasyPost answered with a shipment that has no id");
@@ -313,8 +346,9 @@ export class EasyPostRatesLabels implements ShippingRatePort, LabelPort {
     }
     let text: string;
     try {
-      text = await response.text();
-    } catch {
+      text = await readBoundedResponseText(response, MAX_RESPONSE_BYTES);
+    } catch (e) {
+      if (e instanceof ResponseTooLarge) throw new NoReply("oversized");
       throw new NoReply(deadline.aborted || signal?.aborted ? "timeout" : "network");
     }
     let parsed: unknown = {};
@@ -347,11 +381,18 @@ function parcel(p: Parcel) {
   return { weight: up(p.weightGrams / GRAMS_PER_OUNCE), ...dims };
 }
 
+const US_NOEEI_MAX_MINOR = 250_000n;
+
 /** EasyPost's customs items carry the line's total value and weight; Commerce's carry one unit's. */
-function customsInfo(items: CustomsItem[], origin: MailingAddress) {
+function customsInfo(items: CustomsItem[], origin: MailingAddress, explicitEelPfc?: string) {
+  const provided = typeof explicitEelPfc === "string" && explicitEelPfc.trim() ? explicitEelPfc.trim() : undefined;
+  const totalUsdMinor = origin.countryCode?.toUpperCase() === "US" && items.every((i) => i.currency.toUpperCase() === "USD")
+    ? sumMinor(items.map((i) => multiplyMinor(numberAsMinor(i.valueMinor), BigInt(i.quantity))))
+    : null;
+  const eelPfc = provided ?? (totalUsdMinor !== null && totalUsdMinor <= US_NOEEI_MAX_MINOR ? "NOEEI 30.37(a)" : undefined);
   return {
     contents_type: "merchandise", customs_certify: true, customs_signer: origin.name ?? origin.company ?? "", non_delivery_option: "return", restriction_type: "none",
-    eel_pfc: "NOEEI 30.37(a)",
+    ...(eelPfc ? { eel_pfc: eelPfc } : {}),
     customs_items: items.map((i) => ({
       description: i.description, quantity: i.quantity, value: fixedDecimal(multiplyMinor(numberAsMinor(i.valueMinor), BigInt(i.quantity)), i.currency),
       currency: i.currency, weight: up((i.weightGrams * i.quantity) / GRAMS_PER_OUNCE), hs_tariff_number: i.hsCode, origin_country: i.countryOfOrigin,
@@ -359,10 +400,10 @@ function customsInfo(items: CustomsItem[], origin: MailingAddress) {
   };
 }
 
-function newShipment(d: DirectLabelDetails, reference: string, format: LabelFormat, isReturn: boolean) {
+function newShipment(d: DirectLabelDetails, reference: string, format: LabelFormat, isReturn: boolean, eelPfc?: string) {
   return {
     reference, is_return: isReturn, from_address: address(d.origin), to_address: address(d.destination), parcel: parcel(d.parcel),
     options: { label_format: format.toUpperCase() },
-    ...(d.customs?.length ? { customs_info: customsInfo(d.customs, d.origin) } : {}),
+    ...(d.customs?.length ? { customs_info: customsInfo(d.customs, d.origin, eelPfc) } : {}),
   };
 }

@@ -710,13 +710,14 @@ describe("concurrency, retries and bad requests", () => {
   test("payment routing writes replay their receipts and conflict on a fresh key", async () => {
     const path = "/payments/routing-rules";
     const { orgId } = w.shop;
-    const target = async (paymentProvider: "braintree" | "adyen") => {
-      const account = await registerPaymentAccount(w.t.db, orgId, { paymentProvider, merchantRef: randomUUID(), live: false, accepting: true });
-      const merchant = await registerMerchantAccount(w.t.db, orgId, { providerAccountId: account.id, externalRef: randomUUID() });
+    const target = async (paymentProvider: "braintree" | "paypal") => {
+      const ref = randomUUID();
+      const account = await registerPaymentAccount(w.t.db, orgId, { paymentProvider, merchantRef: ref, live: false, accepting: true });
+      const merchant = await registerMerchantAccount(w.t.db, orgId, { providerAccountId: account.id, externalRef: ref });
       return { paymentProvider, providerAccountId: account.id, merchantAccountId: merchant.id };
     };
     const primary = await target("braintree");
-    const fallback = await target("adyen");
+    const fallback = await target("paypal");
     const body = { priority: 2, name: "USD checkout", currency: "USD", minTotalMinor: "9007199254740993", onInactiveTarget: "refuse", ...primary, fallbacks: [fallback] };
     const staff = await createKey(w.t.db, { orgId, kind: "person", role: "staff", display: "Routing staff" });
     const agent = await createKey(w.t.db, { orgId, kind: "agent", onBehalfOf: staff.id, display: "Routing agent" });

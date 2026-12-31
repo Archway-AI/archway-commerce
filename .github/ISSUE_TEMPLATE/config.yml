@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Archway-AI/archway-commerce/security/advisories/new
+    about: Privately report a security issue (see SECURITY.md and the security policy for scope and disclosure guidelines).
+  - name: Questions and community discussions
+    url: https://github.com/Archway-AI/archway-commerce/discussions
+    about: Ask setup questions, share storefronts or apps, or discuss ideas before opening an issue.

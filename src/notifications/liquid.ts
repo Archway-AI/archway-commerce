@@ -2,6 +2,7 @@
 // No file system, no network, no prototype traversal, bounded parse/render/memory/output limits.
 import { Liquid, toValueSync } from "liquidjs";
 import type { FS, Template } from "liquidjs";
+import { parse } from "parse5";
 
 type FilterThis = { context: { getSync: (path: string[]) => unknown } };
 import { esc, formatMoney, oneLine } from "../email/templates.ts";
@@ -267,49 +268,125 @@ function parseCached(engine: Liquid, key: string, source: string, sourceBytes: n
   return parsed;
 }
 
-const HTML_ENTITIES: Record<string, string> = {
-  "&amp;": "&",
-  "&lt;": "<",
-  "&gt;": ">",
-  "&quot;": '"',
-  "&#34;": '"',
-  "&#39;": "'",
-  "&#x27;": "'",
-  "&minus;": "-",
-  "&middot;": "·",
-  "&nbsp;": " ",
-  "&mdash;": "—",
-  "&ndash;": "–",
+type P5Attr = { name: string; value: string };
+type P5Node = {
+  nodeName: string;
+  tagName?: string;
+  attrs?: P5Attr[];
+  childNodes?: P5Node[];
+  value?: string;
 };
 
-function decodeEntities(text: string): string {
-  return text.replace(/&(?:amp|lt|gt|quot|#34|#39|#x27|minus|middot|nbsp|mdash|ndash);/gi, (m) => HTML_ENTITIES[m.toLowerCase()] ?? m);
+const SKIP_TAGS = new Set(["head", "style", "script"]);
+const BLOCK_NEWLINE_TAGS = new Set([
+  "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "li", "table", "section", "caption",
+]);
+
+function normalizeText(text: string): string {
+  return text.replace(/\u00a0/g, " ").replace(/\u2212/g, "-");
+}
+
+function attrOf(node: P5Node, name: string): string | undefined {
+  return node.attrs?.find((a) => a.name.toLowerCase() === name)?.value;
+}
+
+function isRowHeaderTh(node: P5Node): boolean {
+  if ((node.tagName ?? node.nodeName).toLowerCase() !== "th") return false;
+  return attrOf(node, "scope")?.toLowerCase() === "row";
+}
+
+function collectPlainText(root: P5Node): string {
+  const parts: string[] = [];
+  const stack: P5Node[] = [];
+  const children = root.childNodes ?? [];
+  for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]!);
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.nodeName === "#text") {
+      parts.push(normalizeText(node.value ?? ""));
+      continue;
+    }
+    if (node.nodeName === "#comment" || node.nodeName === "#documentType") continue;
+    const tag = (node.tagName ?? node.nodeName).toLowerCase();
+    if (SKIP_TAGS.has(tag)) continue;
+    const kids = node.childNodes ?? [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]!);
+  }
+  return parts.join("").replace(/\s+/g, " ").trim();
 }
 
 /** Converts rendered HTML into a readable plain-text email alternative, preserving http(s) links. */
 export function htmlToText(html: string): string {
-  let out = html
-    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  const doc = parse(html, { scriptingEnabled: false }) as unknown as P5Node;
+  const parts: string[] = [];
+  type Frame =
+    | { kind: "text"; text: string }
+    | { kind: "node"; node: P5Node; rowHeader?: boolean };
+  const stack: Frame[] = [{ kind: "node", node: doc }];
 
-  // Turn <a href="https://...">Label</a> into "Label: https://..." when href is http(s).
-  out = out.replace(/<a\b[^>]*href=(["'])(https?:\/\/[^"']+)\1[^>]*>([\s\S]*?)<\/a>/gi, (_m, _q, href: string, label: string) => {
-    const cleanLabel = decodeEntities(label.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
-    const cleanHref = decodeEntities(href).trim();
-    return cleanLabel && cleanLabel !== cleanHref ? `${cleanLabel}: ${cleanHref}` : cleanHref;
-  });
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === "text") {
+      parts.push(frame.text);
+      continue;
+    }
+    const { node, rowHeader } = frame;
+    if (node.nodeName === "#text") {
+      parts.push(normalizeText(node.value ?? ""));
+      continue;
+    }
+    if (node.nodeName === "#comment" || node.nodeName === "#documentType") continue;
 
-  out = out
-    .replace(/<th\b[^>]*scope=(["'])row\1[^>]*>([\s\S]*?)<\/th>\s*<td\b[^>]*>/gi, "$2: ")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(?:p|div|h[1-6]|tr|li|table|section|caption)>/gi, "\n")
-    .replace(/<\/(?:td|th)>/gi, "  ")
-    .replace(/<li\b[^>]*>/gi, "- ")
-    .replace(/<[^>]+>/g, "");
+    const tag = (node.tagName ?? node.nodeName).toLowerCase();
+    if (SKIP_TAGS.has(tag)) continue;
+    if (tag === "br") {
+      parts.push("\n");
+      continue;
+    }
+    if (tag === "a") {
+      const href = attrOf(node, "href")?.trim();
+      if (href && /^https?:\/\//i.test(href)) {
+        const cleanLabel = collectPlainText(node);
+        parts.push(cleanLabel && cleanLabel !== href ? `${cleanLabel}: ${href}` : href);
+        continue;
+      }
+    }
 
-  out = decodeEntities(out);
-  const lines = out
+    if (tag === "li") parts.push("- ");
+
+    let suffix: string | undefined;
+    if (rowHeader) suffix = ": ";
+    else if (tag === "td" || tag === "th") suffix = "  ";
+    else if (BLOCK_NEWLINE_TAGS.has(tag)) suffix = "\n";
+
+    if (suffix !== undefined) stack.push({ kind: "text", text: suffix });
+
+    const children = node.childNodes;
+    if (children && children.length > 0) {
+      const nextFrames: Frame[] = [];
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i]!;
+        if (isRowHeaderTh(child)) {
+          let j = i + 1;
+          while (j < children.length && children[j]!.nodeName === "#text" && /^\s*$/.test(children[j]!.value ?? "")) {
+            j += 1;
+          }
+          if (j < children.length && (children[j]!.tagName ?? children[j]!.nodeName).toLowerCase() === "td") {
+            nextFrames.push({ kind: "node", node: child, rowHeader: true });
+            i = j - 1;
+            continue;
+          }
+        }
+        nextFrames.push({ kind: "node", node: child });
+      }
+      for (let i = nextFrames.length - 1; i >= 0; i -= 1) {
+        stack.push(nextFrames[i]!);
+      }
+    }
+  }
+
+  const lines = parts
+    .join("")
     .split("\n")
     .map((line) => line.replace(/[ \t]+/g, " ").trim());
 

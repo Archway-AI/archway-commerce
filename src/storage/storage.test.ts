@@ -1,9 +1,11 @@
 // Contract tests for MediaStoragePort: verifies memory, local-disk, Vercel Blob, S3-compatible and Cloudinary (via recording fake fetch) against the same contract.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { describe, test } from "node:test";
 import { WriteError } from "../admin/input.ts";
 import { cloudinaryStorage, signCloudinaryParams } from "./cloudinary.ts";
@@ -243,10 +245,25 @@ function assertNoSecret(haystack: string, secret: string) {
   assert.ok(!haystack.includes(encodeURIComponent(secret)), "encoded secret must never appear in a request");
 }
 
+test("S3 refuses plaintext http endpoints unless allowPrivateEndpoint is enabled", async () => {
+  let requests = 0;
+  const fetchImpl: typeof fetch = async () => {
+    requests++;
+    return new Response(null, { status: 200 });
+  };
+  const port = s3Storage({ ...s3Config, endpoint: "http://s3.example.com:9000", forcePathStyle: true, fetchImpl });
+  await assert.rejects(() => putPng(port), /S3 storage endpoint must use https/);
+  assert.equal(requests, 0);
+
+  // Also refused when using the default pinnedFetch transport.
+  const defaultTransportPort = s3Storage({ ...s3Config, endpoint: "http://s3.example.com:9000", forcePathStyle: true });
+  await assert.rejects(() => putPng(defaultTransportPort), (e: unknown) => e instanceof WriteError && e.status === 502);
+});
+
 runContract("s3 (stub fetch)", async () => {
   const fake = fakeS3();
   return {
-    port: s3Storage({ ...s3Config, endpoint: "http://s3.example.com:9000", forcePathStyle: true, fetchImpl: fake.fetchImpl }),
+    port: s3Storage({ ...s3Config, endpoint: "https://s3.example.com:9000", forcePathStyle: true, fetchImpl: fake.fetchImpl }),
     cleanup: async () => {
       assert.deepEqual(
         fake.requests.map((r) => r.method),
@@ -273,11 +290,11 @@ runContract("cloudinary (stub fetch)", async () => {
 describe("S3 adapter request shapes", () => {
   test("path-style PUT goes to <endpoint>/<bucket>/<key> with a SigV4 Authorization header the fake can verify", async () => {
     const fake = fakeS3();
-    const port = s3Storage({ ...s3Config, endpoint: "http://s3.example.com:9000", forcePathStyle: true, fetchImpl: fake.fetchImpl });
+    const port = s3Storage({ ...s3Config, endpoint: "https://s3.example.com:9000", forcePathStyle: true, fetchImpl: fake.fetchImpl });
     const stored = await putPng(port);
     const [req] = fake.requests;
     assert.equal(req.method, "PUT");
-    assert.equal(req.url, `http://s3.example.com:9000/media-bucket/${stored.key}`);
+    assert.equal(req.url, `https://s3.example.com:9000/media-bucket/${stored.key}`);
     assert.equal(stored.url, req.url);
     assert.equal(req.headers["content-type"], "image/png");
     assert.equal(req.headers["x-amz-content-sha256"], sha256Hex(PNG_BYTES));
@@ -418,6 +435,78 @@ describe("S3 adapter request shapes", () => {
   test("publicBaseUrl omits CSP-unsafe hostnames from origins", () => {
     const unsafe = s3Storage({ ...s3Config, publicBaseUrl: "https://a.example;sandbox/media", fetchImpl: fakeS3().fetchImpl });
     assert.equal(unsafe.origins, undefined);
+  });
+
+  test("default pinnedFetch reads >16 KiB public and private objects intact without 4 KiB truncation", async () => {
+    const objects = new Map<string, Buffer>();
+    const server = createServer((req, res) => {
+      const key = req.url ?? "/";
+      if (req.method === "PUT") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          objects.set(key, Buffer.concat(chunks));
+          res.writeHead(200).end();
+        });
+        return;
+      }
+      if (req.method === "GET") {
+        const found = objects.get(key);
+        if (!found) {
+          res.writeHead(404).end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(found.byteLength) });
+        res.end(found);
+        return;
+      }
+      if (req.method === "DELETE") {
+        objects.delete(key);
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(405).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port: listenPort } = server.address() as AddressInfo;
+    try {
+      const storage = s3Storage({
+        ...s3Config,
+        endpoint: `http://127.0.0.1:${listenPort}`,
+        forcePathStyle: true,
+        proxyPublicReads: true,
+        allowPrivateEndpoint: true,
+      });
+
+      // Public media read > 16 KiB (valid PNG header + 24 KiB payload)
+      const largePng = Buffer.concat([PNG_BYTES, randomBytes(24 * 1024)]);
+      const stored = await storage.put({ orgId: ORG_ID, filename: "large.png", contentType: "image/png", bytes: largePng });
+      const filename = stored.key.split("/")[1]!;
+      const readPublic = await storage.read!(ORG_ID, filename);
+      assert.ok(readPublic);
+      assert.equal(readPublic.bytes.byteLength, largePng.byteLength);
+      assert.deepEqual(Buffer.from(readPublic.bytes), largePng);
+
+      // Private object read > 16 KiB (48 KiB binary download)
+      const largePrivate = randomBytes(48 * 1024);
+      const priv = await storage.putPrivate!({ orgId: ORG_ID, bytes: largePrivate, contentType: "application/octet-stream", namespace: "digital" });
+      const readPriv = await storage.readPrivate!(priv.key);
+      assert.ok(readPriv);
+      assert.equal(readPriv.byteLength, largePrivate.byteLength);
+      assert.deepEqual(Buffer.from(readPriv), largePrivate);
+
+      // Oversized response past maxResponseBytes fails cleanly instead of returning a truncated prefix
+      const capped = s3Storage({
+        ...s3Config,
+        endpoint: `http://127.0.0.1:${listenPort}`,
+        forcePathStyle: true,
+        allowPrivateEndpoint: true,
+        maxResponseBytes: 8 * 1024,
+      });
+      await assert.rejects(() => capped.readPrivate!(priv.key), (e: unknown) => e instanceof WriteError && e.status === 502);
+    } finally {
+      server.close();
+    }
   });
 });
 

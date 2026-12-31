@@ -12,6 +12,23 @@ export const dynamic = "force-dynamic";
 export default async function PartnerBillingPage() {
   const gate = await settingsSession(metadata.title, { ownerOnly: true });
   if (gate.denied) return gate.denied;
+  const isPlatformMode = Boolean(process.env.CONSOLE_OIDC_ENABLED === "true" || process.env.ARCHWAY_PLATFORM_MODE === "1");
+  if (!isPlatformMode) {
+    return (
+      <SettingsFrame title={metadata.title}>
+        <SectionCard
+          title="Standalone self-hosted store"
+          description="Partner billing applies only to stores managed through a hosted platform or Console."
+        >
+          <p className="text-sm text-muted">
+            This store runs in standalone self-hosted mode (Apache-2.0) with no platform partner charges. Payment processing fees and shipping label totals are on{" "}
+            <Link href="/settings/billing" className="underline underline-offset-4">Billing</Link> and in{" "}
+            <Link href="/finance" className="underline underline-offset-4">Finance</Link>.
+          </p>
+        </SectionCard>
+      </SettingsFrame>
+    );
+  }
   const res = await engineOrgFetch<BillingView>(gate.session, "/billing");
   if (!res.ok) return <SettingsFrame title={metadata.title}><LoadError what="Partner billing" /></SettingsFrame>;
   const { shipping, platformApps } = res.data;
@@ -39,7 +56,7 @@ export default async function PartnerBillingPage() {
             {platformApps.map((a) => <SummaryRow key={a.id} label={a.title} value={`Installed ${formatDateShort(a.installedAt)}`} href="/apps" />)}
           </SummaryList>
         ) : <p className="text-sm text-muted">No platform apps are installed. <Link href="/apps" className="underline underline-offset-4">Browse apps</Link></p>}
-        <p className="mt-3 text-xs text-muted">Stripe processing fees are on <Link href="/settings/billing" className="underline underline-offset-4">Billing</Link> and in <Link href="/finance" className="underline underline-offset-4">Finance</Link>.</p>
+        <p className="mt-3 text-xs text-muted">Payment processing fees are on <Link href="/settings/billing" className="underline underline-offset-4">Billing</Link> and in <Link href="/finance" className="underline underline-offset-4">Finance</Link>.</p>
       </SectionCard>
     </SettingsFrame>
   );

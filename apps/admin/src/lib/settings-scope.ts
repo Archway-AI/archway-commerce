@@ -16,9 +16,12 @@ const MENU_TITLES: Readonly<Record<string, string>> = {
 const MENU_HREFS: Readonly<Record<string, string>> = {
   users: "/users",
   shipping: "/settings?section=shipping",
-  taxes: "/settings?section=taxes",
+  taxes: "/settings/taxes",
   filters: "/settings?section=filters",
 };
+
+const isPlatformMode = (env: Readonly<Record<string, string | undefined>> = process.env): boolean =>
+  env.CONSOLE_OIDC_ENABLED === "true" || env.ARCHWAY_PLATFORM_MODE === "1";
 
 /** Resolves the Admin route a Settings menu entry opens, keeping Staff & Roles (/users) separate from API keys (/keys). */
 export const settingsMenuHref = (id: string, registryHref: string): string => MENU_HREFS[id] ?? registryHref;
@@ -29,8 +32,13 @@ const ADMIN_MENU_PAGES: readonly { after: string; item: SettingsMenuItem }[] = [
 ];
 
 /** The Settings menu's entries, in the order of the engine's settings registry. */
-export function buildSettingsMenuItems(groups: SettingsIndexView["groups"], role: Role): SettingsMenuItem[] {
-  const items = registryMenuItems(groups, role);
+export function buildSettingsMenuItems(
+  groups: SettingsIndexView["groups"],
+  role: Role,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): SettingsMenuItem[] {
+  const platformMode = isPlatformMode(env);
+  const items = registryMenuItems(groups, role, platformMode);
   for (const { after, item } of ADMIN_MENU_PAGES) {
     const at = items.findIndex((i) => i.id === after);
     if (at >= 0 && !items.some((i) => i.id === item.id)) items.splice(at + 1, 0, item);
@@ -38,7 +46,7 @@ export function buildSettingsMenuItems(groups: SettingsIndexView["groups"], role
   return items;
 }
 
-const registryMenuItems = (groups: SettingsIndexView["groups"], role: Role): SettingsMenuItem[] =>
+const registryMenuItems = (groups: SettingsIndexView["groups"], role: Role, platformMode: boolean): SettingsMenuItem[] =>
   groups.flatMap(({ group, pages }) => pages.flatMap(({ id, title, href, ownerOnly }) =>
-    !href || NOT_IN_MENU.has(id) || (ownerOnly && role !== "owner") ? []
+    !href || NOT_IN_MENU.has(id) || (id === "partner-billing" && !platformMode) || (ownerOnly && role !== "owner") ? []
       : [{ id, scope: menuScope(group), label: MENU_TITLES[id] ?? title, href: settingsMenuHref(id, href) }]));

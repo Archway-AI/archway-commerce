@@ -9,6 +9,7 @@ import { platformShopRoutes } from "../shop/platform.ts";
 import { runActivation } from "./app-role-grant.ts";
 import { withTx } from "./client.ts";
 import { runMigrationFile } from "./migration-sql.ts";
+import { assertTenantRlsPosture } from "./org-scope.ts";
 import { checkoutHandleOrg } from "./preorg.ts";
 import { credentialedShop, LOOKUP_CALLS } from "./preorg-test-support.ts";
 import { assertRestricted, grantAppRole, isPolicyViolation, makeAppRole } from "./rls-test-support.ts";
@@ -924,4 +925,30 @@ test("base.archway_org_id() helper enforces PG18 catalog posture, InitPlan, malf
   } finally {
     client.release();
   }
+});
+
+test("assertTenantRlsPosture fails if any base.cm__* tenant table or cm__platform_apps lacks forced RLS", async (t) => {
+  const admin = await testDatabase("rls_posture_full_catalog");
+  const { roleDb } = await makeAppRole(t, admin, { grantAll: true });
+  const env = { ARCHWAY_REQUIRE_TENANT_RLS: "1" };
+
+  await assertTenantRlsPosture(roleDb.pool, env);
+
+  // Any newly introduced tenant table with org_id uuid lacking forced RLS fails posture verification.
+  await admin.pool.query("create table base.cm__unprotected_posture_probe (org_id uuid not null)");
+  await assert.rejects(
+    assertTenantRlsPosture(roleDb.pool, env),
+    /Tenant RLS must be enabled and forced on cm__unprotected_posture_probe/,
+  );
+  await admin.pool.query("drop table base.cm__unprotected_posture_probe");
+  await assertTenantRlsPosture(roleDb.pool, env);
+
+  // Losing FORCE ROW LEVEL SECURITY on cm__platform_apps also fails posture verification.
+  await admin.pool.query("alter table base.cm__platform_apps no force row level security");
+  await assert.rejects(
+    assertTenantRlsPosture(roleDb.pool, env),
+    /Tenant RLS must be enabled and forced on cm__platform_apps/,
+  );
+  await admin.pool.query("alter table base.cm__platform_apps force row level security");
+  await assertTenantRlsPosture(roleDb.pool, env);
 });

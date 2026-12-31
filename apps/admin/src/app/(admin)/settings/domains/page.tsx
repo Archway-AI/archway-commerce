@@ -22,7 +22,7 @@ export default async function DomainsPage() {
   return (
     <SettingsFrame title="Domains">
       {domains.length === 0 && !shopDomain ? (
-        <EmptyNote title="No domains yet">Connect a domain you own below, or ask your platform operator to. Once one is connected it shows here.</EmptyNote>
+        <EmptyNote title="No domains yet">Connect a domain you own below. Once one is connected it shows here.</EmptyNote>
       ) : (
         <section aria-label="Domains" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
           <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
@@ -90,7 +90,7 @@ export default async function DomainsPage() {
                         <tr key={`${r.type}-${r.name}`}>
                           <td className="py-2 pr-3 align-top font-mono text-xs">{r.type}</td>
                           <td className="break-all py-2 pr-3 align-top font-mono text-xs">{r.name}</td>
-                          <td className="break-all py-2 align-top font-mono text-xs">{r.value ?? <span className="font-sans text-muted">Ask your platform operator</span>}</td>
+                          <td className="break-all py-2 align-top font-mono text-xs">{r.value ?? <span className="font-sans text-muted">Set the engine public URL in Hosting and URLs</span>}</td>
                         </tr>
                       ))}
                     </tbody>

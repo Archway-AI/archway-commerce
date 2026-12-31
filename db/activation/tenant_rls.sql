@@ -72,6 +72,9 @@ BEGIN
     CREATE POLICY platform_apps_read ON base.cm__platform_apps FOR SELECT USING (true);
     CREATE POLICY platform_apps_write ON base.cm__platform_apps FOR INSERT
       WITH CHECK ((SELECT base.archway_org_id()) = '00000000-0000-8000-8000-000000000001'::uuid);
+    -- USING (true) is deliberate (db/0846): PostgreSQL applies UPDATE USING quals to SELECT ... FOR SHARE,
+    -- which shop-scoped platform app installs (cm.app.install) require to lock the row while WITH CHECK still
+    -- refuses any UPDATE outside the platform org with SQLSTATE 42501.
     CREATE POLICY platform_apps_update ON base.cm__platform_apps FOR UPDATE USING (true)
       WITH CHECK ((SELECT base.archway_org_id()) = '00000000-0000-8000-8000-000000000001'::uuid);
   END IF;

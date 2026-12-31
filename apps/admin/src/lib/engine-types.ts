@@ -406,6 +406,7 @@ export type ShippingZoneView = {
   countries: string[];
   regions: string[];
   active: boolean;
+  profileId?: string | null;
   rates: ShippingRateView[];
 };
 
@@ -1583,6 +1584,7 @@ export type AppSourceView = {
   ref: string | null;
   pinnedSha: string | null;
   manifestSha256: string | null;
+  artifactSha256?: string | null;
   version: string | null;
   syncedAt: string | null;
 };
@@ -1647,6 +1649,7 @@ export type AppSourceInspectResponse = {
   };
   pinnedSha: string | null;
   manifestSha256: string;
+  artifactSha256?: string;
   manifest: {
     schema: string;
     slug: string;

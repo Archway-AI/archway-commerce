@@ -16,8 +16,9 @@ import type { EventsConfig } from "../events/webhooks.ts";
 import { functionSettings } from "./function-settings.ts";
 import { SCOPES } from "./scopes.ts";
 import { clientSecretOf } from "./secrets.ts";
-import { parseAppSource, withAppSourceRef } from "./manifest.ts";
-import { inspectAppSource, sourceFetchErrorToUserError } from "./source-install.ts";
+import { artifactDigestsHash, parseAppSource, withAppSourceRef } from "./manifest.ts";
+import { assertSourcePin, inspectAppSource, resolvedDigestsOf, sourceFetchErrorToUserError } from "./source-install.ts";
+import { resolveAppSource, type ResolvedAppSource } from "./source-resolver.ts";
 import { appInput, appView, findApp, listApps, platformManaged, scopesInput } from "./store.ts";
 
 const isOwner = (c: Context) => {
@@ -86,16 +87,41 @@ export function registerAppRoutes(app: import("hono").Hono, kit: AdminKit, confi
     }
   }));
 
+  const resolveAndPin = async (
+    source: string,
+    body: Record<string, unknown>,
+  ): Promise<{ expectedSha?: string; expectedManifestSha256: string; expectedArtifactSha256: string }> => {
+    const givenSha = optStr(body.expectedSha, "expectedSha", 40);
+    const givenManifestSha256 = optStr(body.expectedManifestSha256, "expectedManifestSha256", 64);
+    const givenArtifactSha256 = optStr(body.expectedArtifactSha256, "expectedArtifactSha256", 64);
+    let resolved: ResolvedAppSource;
+    try {
+      resolved = await resolveAppSource(source, {
+        allowInsecure: config.allowInsecure,
+        fetchImpl: config.fetch,
+        resolve: config.resolve,
+      });
+    } catch (error) {
+      sourceFetchErrorToUserError(error);
+    }
+    assertSourcePin(resolved, givenSha, givenManifestSha256, givenArtifactSha256);
+    return {
+      ...(resolved.pinnedSha ? { expectedSha: resolved.pinnedSha } : {}),
+      expectedManifestSha256: resolved.manifestSha256,
+      expectedArtifactSha256: artifactDigestsHash(resolvedDigestsOf(resolved)),
+    };
+  };
+
   app.post(`${org}/apps/install-source`, write("cm.app.install_source", async (_o, body, c) => {
     owner(c);
     const source = optStr(body.source, "source", 512);
     if (!source) throw new UserError(400, "Provide a GitHub repo (owner/repo[@ref]) or https:// manifest URL", { field: "source", code: "INVALID" });
     try { parseAppSource(source, { allowInsecure: config.allowInsecure }); }
     catch (error) { throw new UserError(400, (error as Error).message, { field: "source", code: "INVALID" }); }
+    const pinned = await resolveAndPin(source, body);
     return {
       source,
-      expectedSha: optStr(body.expectedSha, "expectedSha", 40),
-      expectedManifestSha256: optStr(body.expectedManifestSha256, "expectedManifestSha256", 64),
+      ...pinned,
       enableFunctions: optBool(body.enableFunctions, "enableFunctions") ?? false,
       connectPixels: optBool(body.connectPixels, "connectPixels") ?? false,
     };
@@ -135,11 +161,11 @@ export function registerAppRoutes(app: import("hono").Hono, kit: AdminKit, confi
     if (!source) throw new UserError(400, "Missing app source specifier", { field: "source", code: "INVALID" });
     try { parseAppSource(source, { allowInsecure: config.allowInsecure }); }
     catch (error) { throw new UserError(400, (error as Error).message, { field: "source", code: "INVALID" }); }
+    const pinned = await resolveAndPin(source, body);
     return {
       id: row.id,
       source,
-      expectedSha: optStr(body.expectedSha, "expectedSha", 40),
-      expectedManifestSha256: optStr(body.expectedManifestSha256, "expectedManifestSha256", 64),
+      ...pinned,
       acknowledgeDiffHash: optStr(body.acknowledgeDiffHash, "acknowledgeDiffHash", 64),
       enableFunctions: optBool(body.enableFunctions, "enableFunctions") ?? false,
       connectPixels: optBool(body.connectPixels, "connectPixels") ?? false,

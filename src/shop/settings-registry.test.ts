@@ -141,7 +141,7 @@ describe("what the reads show", () => {
 
   before(async () => {
     const platform = platformShopRoutes(fixture.db, platformKey);
-    const admin = adminRoutes(fixture.db, {});
+    const admin = adminRoutes(fixture.db, { connect: { env: { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" } } });
     const made = await platform.request("/admin/v1/platform/shops", { method: "POST", headers: { authorization: "Bearer " + platformKey, "content-type": "application/json" }, body: JSON.stringify({ name: "Split test", handle: "split-" + randomUUID() }) });
     assert.equal(made.status, 201);
     const { orgId, staffKey } = (await made.json()) as { orgId: string; staffKey: string };

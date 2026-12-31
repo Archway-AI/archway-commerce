@@ -1,0 +1,34 @@
+# Production overlay for self-hosted Docker Compose deployments.
+# Layer over docker-compose.yml or docker-compose.prebuilt.yml:
+#   docker compose -f docker-compose.yml -f deploy/self-hosted/docker-compose.prod.yml up -d
+#   docker compose -f docker-compose.prebuilt.yml -f deploy/self-hosted/docker-compose.prod.yml up -d
+#
+# Enforces production runtime mode, secure HTTPS admin cookies, and required non-empty secrets.
+# Pair with a TLS reverse proxy (Caddy/Nginx) that blocks public access to /internal/*, and configure
+# durable object storage (ARCHWAY_MEDIA_STORAGE=s3|cloudinary|vercel_blob) for media uploads.
+services:
+  app:
+    environment:
+      NODE_ENV: "production"
+      ARCHWAY_ENV: "production"
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
+      ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:?Set canonical HTTPS ARCHWAY_PUBLIC_URL in .env}"
+      ARCHWAY_STOREFRONT_URL: "${ARCHWAY_STOREFRONT_URL:-}"
+      STOREFRONT_ORIGIN: "${STOREFRONT_ORIGIN:-}"
+      ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:?Set 32-byte base64 ARCHWAY_SECRETS_KEY in .env}"
+      ARCHWAY_WEBHOOK_KEY: "${ARCHWAY_WEBHOOK_KEY:?Set ARCHWAY_WEBHOOK_KEY in .env}"
+      ARCHWAY_CUSTOMER_SECRET: "${ARCHWAY_CUSTOMER_SECRET:?Set 32+ char ARCHWAY_CUSTOMER_SECRET in .env}"
+      CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET in .env}"
+
+  admin:
+    environment:
+      NODE_ENV: "production"
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
+      ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:?Set ADMIN_SESSION_SECRET in .env}"
+      ADMIN_COOKIE_INSECURE: "0"
+      ADMIN_BASE_URL: "${ADMIN_BASE_URL:?Set canonical HTTPS ADMIN_BASE_URL in .env}"
+
+  cron:
+    environment:
+      NODE_ENV: "production"
+      CRON_SECRET: "${CRON_SECRET:?Set CRON_SECRET in .env}"

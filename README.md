@@ -6,19 +6,23 @@ Bring your own storefront (Hydrogen, Astro, Next.js — or start from Archway's 
 
 Looking for managed hosting? **Archway Cloud** (managed Commerce + Console + Growth Kit) is in invite-only Early Access at [archwayai.com/cloud](https://www.archwayai.com/cloud).
 
+> **Shopify compatibility at a glance:**
+> **Supported:** Storefront GraphQL + Admin GraphQL (`2026-01`–`2026-10` rolling window, canonical `2026-10`) + Customer Account OIDC + `GET /admin/api/:version/shop.json` + Webhooks.
+> **Not supported:** No Liquid theme runtime, no legacy REST Admin resources, and no embedded App Bridge iframes.
+
 ## Release status
 
 - **Open-source engine & admin (`v0.1.0-beta.x`, `db/0944`):** Public beta under Apache-2.0. Self-hosted Docker Compose and production deployments run on PostgreSQL 18 with forced tenant row-level security (`NOSUPERUSER NOBYPASSRLS` runtime role, `ARCHWAY_REQUIRE_TENANT_RLS=1`; see [database architecture](docs/database.md), [self-hosting](docs/self-hosting.md#deployment-settings), and [migrations](docs/migrations.md)).
-- **Order money ledger:** The new money ledger (`db/0723`) has a schema and dual-writer; live orders continue reading the established money records while primary-read cutover is completed separately.
-- **Payment, tax, fraud & shipping adapters:** Stripe, Stripe Tax, and core Braintree flows passed live vendor sandbox checks. The other 12 BYOK adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos, ShipEngine, EasyPost, ShipBob, ShipStation) passed contract/fake-server tests and remain BYOK preview until verified with merchant sandbox credentials. See [Adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
+- **Order money ledger:** `db/0723` (`cm__order_money_entries`) currently provides the schema and append primitive (`src/money/append.ts`) ahead of Step 2 dual-writer cutover; live orders read and write the established money tables (`cm__orders`, `cm__payment_transactions`, `cm__refunds`, `cm__order_edits`).
+- **Payment, tax, fraud & shipping adapters (Phase 1 scope):** Phase 1 focuses on **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** (verified flows, including governed refunds and persistent PayPal operations). All other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) passed contract/fake-server tests and are **gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`** until live vendor sandbox traces are completed. Shipping BYOK preview adapters (ShipEngine, EasyPost, ShipBob, ShipStation) likewise remain BYOK preview until verified with merchant sandbox credentials. See [Adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
 
 ## Key capabilities
 
 - **[Shopify `2026-10` compatibility](docs/shopify-compatibility.md):** Documented subsets of the [Storefront GraphQL API](conformance/COVERAGE.md), [Admin GraphQL API](docs/admin-graphql.md), [webhooks](docs/webhooks.md), OAuth apps, Bulk Operations (`db/0894`), and [Shopify data importer](docs/shopify-import.md).
 - **Zero-marketplace GitHub-repo apps (`archway.app.v1`):** Install, upgrade (SHA-pinned with capability diffs), and cleanly uninstall apps straight from any GitHub repo or manifest URL — bundling Wasm functions, checkout blocks, custom pixels, webhooks, and metafields ([docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1)).
-- **Sandboxed Rust/WASM Functions:** Deterministic WASI preview1 host (`wasmi` with fuel, memory, and wall-clock limits) supporting all four targets: product/order discounts (`cart.lines.discounts.generate.run`), shipping discounts (`cart.delivery-options.discounts.generate.run`), delivery customizations (`purchase.delivery-customization.run`), and payment customizations (`purchase.payment-customization.run`). See [docs/functions.md](docs/functions.md).
+- **Sandboxed Rust/WASM Functions:** Deterministic WASI preview1 host (`wasmi` with fuel, memory, and wall-clock limits) supporting **all 8 targets across 5 APIs**: line/order discounts (`cart.lines.discounts.generate.run`), shipping discounts (`cart.delivery-options.discounts.generate.run`), cart transforms (`cart.transform.run`), cart & checkout validations (`cart.validations.generate.run`), delivery customizations (`purchase.delivery-customization.run`, `cart.delivery-options.transform.run`), and payment customizations (`purchase.payment-customization.run`, `cart.payment-methods.transform.run`). See [docs/functions.md](docs/functions.md).
 - **Back-of-house merchant admin:** Orders, drafts, staged order edits, returns, split shipping, pre-orders & deposits, digital downloads, post-purchase upsells, spreadsheet bulk product editor, multi-currency Markets & translations, sales channels, custom reports, customer segments & privacy erasure, scheduled store backups, and [Archway Shipping](docs/archway-shipping.md). See [merchant parity tracker](docs/parity/merchant-gaps.md).
-- **Multi-provider checkout & payments:** Hosted checkout with Stripe, Stripe Connect, PayPal Complete Payments, Braintree, Adyen, NMI, and Authorize.Net; smart multi-MID routing & failover; TAX-02 tax-inclusive pricing; Stripe Tax, Avalara, and Anrok; Zonos DDP; Signifyd and NoFraud.
+- **Multi-provider checkout & payments:** Hosted checkout focused in Phase 1 on Stripe, Stripe Connect, Stripe Tax, PayPal Complete Payments, and Braintree, with TAX-02 tax-inclusive pricing and smart multi-MID routing & failover; experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos DDP, Signifyd, NoFraud) are available behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`.
 - **Governance & multi-tenant security:** Forced PostgreSQL 18 row-level security, per-shop envelope encryption (`ARCHWAY_SECRETS_KEY`), standalone human-in-the-loop governance (with optional [Base Layer](docs/base-layer-port.md) and Console OIDC SSO).
 
 ## Architecture
@@ -34,14 +38,14 @@ Use a fresh checkout, Docker Engine with BuildKit, Docker Compose v2, OpenSSL, a
 
 > **Tip (faster start with prebuilt GHCR images):** Once pulling from `ghcr.io/archway-ai/archway-commerce`, you can replace `docker compose` below with `docker compose -f docker-compose.prebuilt.yml` and skip the `build` step. See [self-hosting with prebuilt images](docs/self-hosting.md#run-with-prebuilt-images-ghcr).
 
-1. Generate local demo credentials in a private `.env` file (with separate owner `POSTGRES_PASSWORD` and least-privilege runtime `POSTGRES_APP_PASSWORD`).
+1. Generate local demo credentials in a private `.env` file (including separate owner `POSTGRES_PASSWORD` and least-privilege runtime `POSTGRES_APP_PASSWORD`, plus `ARCHWAY_SECRETS_KEY`, `ARCHWAY_WEBHOOK_KEY`, and `ARCHWAY_CUSTOMER_SECRET` so OAuth/GitHub apps, webhooks, Customer Accounts, digital downloads, and store backups work out of the box).
 
    ```sh
    (
      umask 077
      set -C
-     printf 'POSTGRES_PASSWORD=%s\nPOSTGRES_APP_PASSWORD=%s\nARCHWAY_ADMIN_TOKEN=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\nARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' \
-       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+     printf 'POSTGRES_PASSWORD=%s\nPOSTGRES_APP_PASSWORD=%s\nARCHWAY_ADMIN_TOKEN=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\nARCHWAY_SECRETS_KEY=%s\nARCHWAY_WEBHOOK_KEY=%s\nARCHWAY_CUSTOMER_SECRET=%s\nARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' \
+       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -base64 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
    )
    ```
 
@@ -87,7 +91,7 @@ api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
 org_id="00000000-0000-4000-8000-000000000001"
 source_url="https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function"
 
-# 1. Dry-run inspect (resolves commit SHA, validates archway.app.json & artifact SHA-256)
+# 1. Dry-run inspect (resolves commit SHA, validates archway-app.json and artifact SHA-256)
 curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/inspect-source" \
   -H "Authorization: Bearer $OWNER_KEY" \
   -H "Content-Type: application/json" \

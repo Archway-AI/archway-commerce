@@ -93,6 +93,32 @@ describe("one store settings menu without a second organization section", () => 
     ]);
   });
 
+  it("links Taxes and duties directly to /settings/taxes and hides Partner billing in standalone mode", () => {
+    const groups: SettingsIndexView["groups"] = [
+      {
+        group: "parity",
+        title: "Store settings",
+        pages: [
+          page("taxes", "Taxes and duties", "/settings#tax"),
+          page("partner-billing", "Partner billing", "/settings/partner-billing", true),
+        ],
+      },
+    ];
+    const standalone = buildSettingsMenuItems(groups, "owner", {});
+    expect(standalone.map((i) => [i.id, i.href])).toEqual([["taxes", "/settings/taxes"]]);
+
+    const platform = buildSettingsMenuItems(groups, "owner", { ARCHWAY_PLATFORM_MODE: "1" });
+    expect(platform.map((i) => [i.id, i.href])).toEqual([
+      ["taxes", "/settings/taxes"],
+      ["partner-billing", "/settings/partner-billing"],
+    ]);
+
+    const consoleMode = buildSettingsMenuItems(groups, "owner", { CONSOLE_OIDC_ENABLED: "true" });
+    expect(consoleMode.map((i) => i.id)).toEqual(["taxes", "partner-billing"]);
+
+    expect(buildSettingsMenuItems(groups, "staff", { ARCHWAY_PLATFORM_MODE: "1" }).map((i) => i.id)).toEqual(["taxes"]);
+  });
+
   it("renders one store section and Archway Commerce in SettingsLayout without fetching /me for an organization name", async () => {
     vi.mocked(requireServerSession).mockResolvedValue(OWNER);
     const urls: string[] = [];
@@ -114,5 +140,29 @@ describe("one store settings menu without a second organization section", () => 
     expect(html).not.toContain('id="settings-organization"');
     expect(html).not.toContain('href="/settings/organization"');
     expect(urls.some((url) => url.includes("/admin/v1/me"))).toBe(false);
+  });
+
+  it("renders dedicated icons for search, return-policy, and shipping-providers in SettingsMenu instead of the Braces fallback", async () => {
+    const { SettingsMenu } = await import("../../src/app/(admin)/settings/settings-menu.tsx");
+    const html = renderToStaticMarkup(
+      createElement(
+        SettingsMenu,
+        {
+          items: [
+            { id: "search", scope: "platform", label: "Search and discovery", href: "/settings/search" },
+            { id: "return-policy", scope: "store", label: "Return rules", href: "/settings/return-policy" },
+            { id: "shipping-providers", scope: "platform", label: "Shipping providers", href: "/settings/archway/shipping-providers" },
+          ],
+          loadFailed: false,
+          storeName: "Harbor Goods",
+          domain: "harbor.example",
+        },
+        createElement("p", null, "Body"),
+      ),
+    );
+    expect(html).toContain("lucide-rotate-ccw");
+    expect(html).toContain("lucide-package");
+    expect(html).toContain("lucide-search");
+    expect(html).not.toContain("lucide-braces");
   });
 });

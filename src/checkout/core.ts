@@ -225,8 +225,6 @@ export async function resolveSession(db: Db, deps: CheckoutDeps, key: string | {
     return row?.order;
   };
   let order = await orderOf();
-  // An Adyen checkout has no session to ask: its order comes from the signed webhook only, so until then its handle opens nothing.
-  if (!order && handle !== null && checkout.paymentProvider === "adyen") return checkout.status === "expired" ? { kind: "not_completed", ...owner } : { kind: "unknown_session" };
   if (!order) {
     const fallback: ReconcileOutcome = checkout.status === "open" && sessionId.startsWith("cs_") && reconcile ? await reconcile.check(checkout, sessionId) : { kind: "skip" };
     const state = checkout.status === "expired" ? "not_completed"

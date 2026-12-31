@@ -12,7 +12,7 @@ import { createApp } from "../server.ts";
 import { API_VERSION } from "./api-version.ts";
 
 const TOKEN = "storefront-token-limits";
-type Body = { data?: any; errors?: { message: string; extensions: Record<string, unknown> }[] };
+type Body = { data?: any; errors?: { message: string; locations?: unknown; extensions: Record<string, unknown> }[] };
 
 describe("Storefront argument limits", () => {
   let t: Awaited<ReturnType<typeof testDatabase>>;
@@ -174,12 +174,13 @@ describe("Storefront argument limits", () => {
       return await res.json() as Body;
     };
     const nested = (depth: number) => `${"[".repeat(depth)}"x"${"]".repeat(depth)}`;
+    const withoutLocations = (body: Body) => ({ ...body, errors: body.errors?.map(({ locations: _, ...rest }) => rest) });
     const answer = await sent(reset("$u"));
-    assert.equal(answer.errors, undefined);
+    assert.equal(answer.errors?.[0]?.extensions?.code, "UNSUPPORTED_OPERATION");
     // As a variable up to about the body's size limit. A literal is bounded by the parser, which answers a far deeper one with its own error.
     for (const depth of [5_000, 40_000]) assert.deepEqual(await sent(reset("$u"), nested(depth)), answer, `${depth} deep`);
     assert.deepEqual(await sent(reset("$u"), JSON.stringify(Array(251).fill("x"))), answer);
-    assert.deepEqual(await sent(`mutation { customerResetByUrl(resetUrl: ${nested(500)}, password: "pw123456") { customerUserErrors { message } } }`), answer);
+    assert.deepEqual(withoutLocations(await sent(`mutation { customerResetByUrl(resetUrl: ${nested(500)}, password: "pw123456") { customerUserErrors { message } } }`)), withoutLocations(answer));
   });
 
   test("a page, blog or article search is answered from its first 100 terms", async () => {

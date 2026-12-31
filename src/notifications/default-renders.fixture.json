@@ -212,7 +212,7 @@
  "staff_new_draft_order": {
   "subject": "New draft order #D101",
   "html": "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>New draft order #D101</title></head>\n<body style=\"margin:0;padding:24px 12px;background:#f4f4f2;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#1a1a1a;\">\n<div style=\"max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #d9d9d4;padding:24px;\">\n<p style=\"margin:0 0 16px;font-size:14px;letter-spacing:.04em;text-transform:uppercase;color:#4a4a4a;\">Synthetic Supply Co</p>\n<h1 style=\"font-size:24px;margin:0 0 8px;\">New draft order #D101</h1>\n<p style=\"margin:0 0 16px;\">A draft order worth $224.23 USD is waiting in your admin.</p>\n<p style=\"margin:0 0 8px;\">Customer: alex.rivera@example.com</p>\n<ul><li>Canvas Chore Jacket (Medium / Olive) &times; 1</li><li>Heavyweight Cotton Tee &times; 2</li></ul>\n</div>\n</body>\n</html>",
-  "text": "Synthetic Supply Co\n\nNew draft order #D101\n\nA draft order worth $224.23 USD is waiting in your admin.\n\nCustomer: alex.rivera@example.com\n\n- Canvas Chore Jacket (Medium / Olive) &times; 1\n- Heavyweight Cotton Tee &times; 2\n"
+  "text": "Synthetic Supply Co\n\nNew draft order #D101\n\nA draft order worth $224.23 USD is waiting in your admin.\n\nCustomer: alex.rivera@example.com\n\n- Canvas Chore Jacket (Medium / Olive) × 1\n- Heavyweight Cotton Tee × 2\n"
  },
  "staff_order_dispute_update": {
   "subject": "Payment dispute on order #1001 (205.23 USD)",

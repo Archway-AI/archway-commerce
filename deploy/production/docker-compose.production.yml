@@ -23,9 +23,11 @@ services:
     cpus: 1.00
     environment:
       NODE_ENV: production
+      ARCHWAY_ENV: production
       PORT: "4318"
       TRUST_PROXY: ${TRUST_PROXY:-1}
       DATABASE_URL: ${DATABASE_URL:?required least-privilege runtime DATABASE_URL}
+      ARCHWAY_REQUIRE_TENANT_RLS: "1"
       DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-16}
       ARCHWAY_PG_PGBOUNCER_TRANSACTION: ${ARCHWAY_PG_PGBOUNCER_TRANSACTION:-}
       ARCHWAY_PUBLIC_URL: ${ARCHWAY_PUBLIC_URL:?required canonical HTTPS ARCHWAY_PUBLIC_URL}
@@ -115,6 +117,7 @@ services:
     cpus: 0.75
     environment:
       NODE_ENV: production
+      TRUST_PROXY: ${TRUST_PROXY:-1}
       NEXT_TELEMETRY_DISABLED: "1"
       HOSTNAME: "0.0.0.0"
       PORT: "3713"
@@ -153,6 +156,7 @@ services:
     cpus: 0.25
     environment:
       NODE_ENV: production
+      ARCHWAY_ENV: production
       COMMERCE_API_URL: http://app:4318
       CRON_SECRET: ${CRON_SECRET:?required printable CRON_SECRET}
       CRON_TIMEOUT_MS: ${CRON_TIMEOUT_MS:-55000}

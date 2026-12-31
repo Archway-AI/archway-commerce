@@ -193,6 +193,7 @@ export type CheckoutReadinessInput = {
   primaryProvider: string | null;
   routes: readonly CheckoutCandidate[];
   rules?: readonly CheckoutRuleTarget[];
+  taxMode?: "none" | "stripe_tax" | (string & {}) | null;
 };
 
 export type CheckoutReadinessResult = {
@@ -201,14 +202,15 @@ export type CheckoutReadinessResult = {
   configured: boolean;
   liveBlocked: boolean;
   routeOk: boolean;
+  taxBlocked: boolean;
 };
 
 /**
  * Evaluates shop-level checkout payment readiness using the exact same configuration, live-gate,
- * default-route, and routing-rule eligibility rules as checkout/core.ts, checkout/start.ts, and checkout/routing.ts.
+ * default-route, tax-mode, and routing-rule eligibility rules as checkout/core.ts, checkout/start.ts, and checkout/routing.ts.
  */
 export function checkoutPaymentReadiness(input: CheckoutReadinessInput): CheckoutReadinessResult {
-  const { orgId, deps, currency, hasAccounts, primaryProvider, routes, rules = [] } = input;
+  const { orgId, deps, currency, hasAccounts, primaryProvider, routes, rules = [], taxMode } = input;
   const provider = checkoutPrimaryProvider(deps);
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const configured = isCheckoutPaymentConfigured(deps, adyen);
@@ -223,6 +225,7 @@ export function checkoutPaymentReadiness(input: CheckoutReadinessInput): Checkou
             ? Boolean(deps.braintreeLive)
             : Boolean(deps.stripeLivemode);
   const liveBlocked = provider === "stripe" && live && !(deps.stripeLiveAllowed?.() ?? false);
+  const taxActive = Boolean(taxMode && taxMode !== "none");
 
   let defaultRouteOk = true;
   if (provider === "stripe") {
@@ -243,20 +246,24 @@ export function checkoutPaymentReadiness(input: CheckoutReadinessInput): Checkou
     }
   }
 
-  const routeOk = defaultRouteOk || hasFollowableCheckoutRule(
+  const modes = checkoutProviderModes(deps, adyen);
+  const followableRule = hasFollowableCheckoutRule(
     routes,
     rules,
-    checkoutProviderModes(deps, adyen),
+    taxActive ? { stripe: modes.stripe } : modes,
     live,
     deps.stripeAccount,
     deps.stripeLiveAllowed,
   );
+  const taxBlocked = taxActive && provider !== "stripe" && !followableRule;
+  const routeOk = defaultRouteOk || followableRule;
 
   return {
-    usable: configured && !liveBlocked && routeOk,
+    usable: configured && !liveBlocked && !taxBlocked && routeOk,
     provider,
     configured,
     liveBlocked,
     routeOk,
+    taxBlocked,
   };
 }

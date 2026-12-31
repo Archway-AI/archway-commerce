@@ -833,6 +833,116 @@ describe("5. browser adapter, CSP, grant and the live endpoint", () => {
     }
   });
 
+  test("Adyen Drop-in enables Pay via hasActions, awaits paymentResult on confirm, and signals paymentReady on 3DS redirect return", async () => {
+    const { createAdapter } = await import(new URL("../checkout/assets/providers/adyen.js", import.meta.url).href) as {
+      createAdapter: (options: unknown) => {
+        mount(): Promise<unknown>;
+        hasActions(): boolean;
+        session(): { email: string; canConfirm: boolean };
+        updateEmail(email: string): Promise<unknown>;
+        confirm(): Promise<{ error?: { message: string } }>;
+        outcome(): string | null;
+        destroy(): void;
+      };
+    };
+    const g = globalThis as Record<string, unknown>;
+    const saved = { document: g.document, window: g.window, location: g.location, history: g.history, fetch: g.fetch };
+    const handle = "b".repeat(64);
+    const root = {
+      dataset: {
+        sessionId: "cs_dropin",
+        providerConfig: JSON.stringify({
+          provider: "adyen", live: false, locale: "en", grantPath: "/checkouts/cn/tok/grant", handle,
+        }),
+      },
+    };
+    let onCompleted!: (r: unknown) => void;
+    let onFailed!: (r: unknown) => void;
+    let dropinOnReady!: () => void;
+    let submits = 0;
+    let isValid: boolean | undefined = true;
+    const sdk = {
+      AdyenCheckout: async (opts: { onPaymentCompleted(r: unknown): void; onPaymentFailed(r: unknown): void }) => {
+        onCompleted = opts.onPaymentCompleted;
+        onFailed = opts.onPaymentFailed;
+        return { paymentMethodsResponse: { paymentMethods: [{ type: "scheme" }] } };
+      },
+      Dropin: class {
+        constructor(_core: unknown, opts: { onReady?: () => void }) { dropinOnReady = opts.onReady!; }
+        get isValid() { return isValid; }
+        mount() { return this; }
+        submit() { submits++; }
+        unmount() {}
+      },
+    };
+    try {
+      g.document = { querySelector: () => null, createElement: () => ({ remove() {} }) };
+      g.window = { AdyenWeb: sdk };
+      g.location = { pathname: "/checkouts/cn/tok", search: "", assign() {} };
+      g.history = { replaceState() {} };
+      g.fetch = async (url: string) => {
+        if (url === "/checkouts/cn/tok/grant") {
+          return Response.json({ provider: "adyen", sessionId: "cs_dropin", sessionData: "data", clientKey: "test_key", environment: "test", revision: "1" });
+        }
+        if (url === "/checkouts/cn/tok/adyen-confirm") return Response.json({ state: "pending" });
+        return Response.json({ state: "processing" });
+      };
+
+      let readyCalls = 0;
+      const adapter = createAdapter({ root, loadError: "LOAD", hooks: { paymentReady: () => { readyCalls++; } } });
+      assert.equal(adapter.hasActions(), false, "no actions before Drop-in mounts");
+      await adapter.mount();
+      assert.equal(adapter.hasActions(), false, "no actions until Drop-in onReady fires");
+      dropinOnReady();
+      assert.equal(readyCalls, 1);
+      assert.equal(adapter.hasActions(), true, "Pay button enabled once Drop-in is ready");
+      await adapter.updateEmail("buyer@example.com");
+      assert.equal(adapter.session().email, "buyer@example.com");
+
+      // Invalid Drop-in form unlocks immediately with a validation error rather than hanging.
+      isValid = false;
+      const invalidRes = await adapter.confirm();
+      assert.ok(invalidRes.error?.message);
+      assert.equal(submits, 1);
+
+      // Failed Drop-in submit awaits onPaymentFailed instead of returning {} immediately.
+      isValid = true;
+      let resolvedFailed = false;
+      const failedPromise = adapter.confirm().then((r) => { resolvedFailed = true; return r; });
+      await nextTurn();
+      assert.equal(submits, 2);
+      assert.equal(resolvedFailed, false, "confirm() must await paymentResult() instead of returning immediately");
+      onFailed({ resultCode: "Refused" });
+      const failedRes = await failedPromise;
+      assert.ok(failedRes.error?.message);
+      assert.equal(adapter.outcome(), "retry");
+
+      // Completed Drop-in submit awaits onPaymentCompleted and resolves {}.
+      let resolvedOk = false;
+      const okPromise = adapter.confirm().then((r) => { resolvedOk = true; return r; });
+      await nextTurn();
+      assert.equal(resolvedOk, false);
+      onCompleted({ resultCode: "Authorised" });
+      assert.deepEqual(await okPromise, {});
+      assert.equal(adapter.outcome(), "pending");
+      assert.equal(adapter.hasActions(), false, "actions disable once payment is pending settlement");
+      adapter.destroy();
+      assert.equal(adapter.hasActions(), false);
+
+      // 3DS redirect return (?h=...&redirectResult=...) signals paymentReady so the 10s watchdog does not fire.
+      let redirectReady = 0;
+      g.location = { pathname: "/checkouts/cn/tok", search: `?h=${handle}&redirectResult=opaque3ds`, assign() {} };
+      const returned = createAdapter({ root, loadError: "LOAD", hooks: { paymentReady: () => { redirectReady++; } } });
+      await returned.mount();
+      assert.equal(redirectReady, 1, "3DS redirect return must call on.paymentReady()");
+      assert.equal(returned.outcome(), "pending");
+      assert.equal(returned.hasActions(), false);
+      returned.destroy();
+    } finally {
+      Object.assign(g, saved);
+    }
+  });
+
   test("redirect 3DS policy: form-action 'self', the test CDN or one allowlisted live CDN, never both and never another provider", () => {
     const test = checkoutCsp(new Map(), { provider: "adyen", live: false });
     assert.match(test, /form-action 'self'/);
@@ -1176,7 +1286,9 @@ describe("7. Adyen start, page, grant, redirect confirmation and sessionResult",
     const refused = await post("adyen-confirm", { h, sessionId: row.providerSessionId, sessionResult: "not-the-result" });
     assert.equal(refused.status, 409);
 
-    assert.equal((await withOrg(w.orgId, () => w.app.request(`/orders/status?checkout_handle=${handle}`))).status, 404, "no order before the signed webhook");
+    const preWebhookStatus = await withOrg(w.orgId, () => w.app.request(`/orders/status?checkout_handle=${handle}`));
+    assert.equal(preWebhookStatus.status, 200, "open Adyen checkout awaiting webhook reports processing instead of 404");
+    assert.deepEqual(await preWebhookStatus.json(), { state: "processing" });
     // The signed AUTHORISATION of the auto-capture session is paid: the worker places the order with no Stripe identity.
     await w.deliver(w.fake.batch([w.fake.authorisation(psp)]));
     assert.equal((await w.drain()).processed, 1);

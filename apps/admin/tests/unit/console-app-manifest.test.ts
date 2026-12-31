@@ -58,7 +58,39 @@ describe("Commerce console-app.manifest.json", () => {
     }
   });
 
-  it("serves /.well-known/archway-console-app.json with canonical defaults and ignores invalid overrides", async () => {
+  it("returns 404 in standalone mode whenever CONSOLE_OIDC_ENABLED !== true, even if public URL env vars are set", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "");
+    vi.stubEnv("COMMERCE_ENGINE_URL", "");
+    expect(resolveCommerceConsoleAppManifest()).toBeNull();
+    const res = GET();
+    expect(res.status).toBe(404);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    const body = JSON.stringify(await res.json());
+    expect(body).not.toContain("commerce.archwayai.com");
+    expect(body).not.toContain("pairedApps");
+
+    // Malformed COMMERCE_ADMIN_PUBLIC_URL in standalone mode returns 404.
+    vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "http://evil.example.com/path?x=1");
+    expect(resolveCommerceConsoleAppManifest()).toBeNull();
+    expect(GET().status).toBe(404);
+
+    // Valid standalone URLs must STILL stay 404 when CONSOLE_OIDC_ENABLED is not "true",
+    // preventing leaks of hosted https://api.commerce.archwayai.com or pairedApps.
+    vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "https://admin.shop.example");
+    vi.stubEnv("COMMERCE_ENGINE_URL", "https://api.shop.example");
+    expect(resolveCommerceConsoleAppManifest()).toBeNull();
+    const standaloneWithUrls = GET();
+    expect(standaloneWithUrls.status).toBe(404);
+    const standaloneBody = JSON.stringify(await standaloneWithUrls.json());
+    expect(standaloneBody).not.toContain("api.commerce.archwayai.com");
+    expect(standaloneBody).not.toContain("commerce.archwayai.com");
+    expect(standaloneBody).not.toContain("pairedApps");
+  });
+
+  it("serves /.well-known/archway-console-app.json with canonical defaults in Console mode and ignores invalid overrides", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "true");
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "");
     vi.stubEnv("COMMERCE_ENGINE_URL", "");
     const res = GET();
@@ -70,8 +102,8 @@ describe("Commerce console-app.manifest.json", () => {
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "https://pilot-commerce.archwayai.com");
     vi.stubEnv("COMMERCE_ENGINE_URL", "https://pilot-api.commerce.archwayai.com");
     const overridden = resolveCommerceConsoleAppManifest();
-    expect(overridden.surfaces.studioUrl).toBe("https://pilot-commerce.archwayai.com");
-    expect(overridden.surfaces.apiBaseUrl).toBe("https://pilot-api.commerce.archwayai.com");
+    expect(overridden?.surfaces.studioUrl).toBe("https://pilot-commerce.archwayai.com");
+    expect(overridden?.surfaces.apiBaseUrl).toBe("https://pilot-api.commerce.archwayai.com");
 
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "http://evil.example.com/path?x=1");
     vi.stubEnv("COMMERCE_ENGINE_URL", "https://127.0.0.1/internal");

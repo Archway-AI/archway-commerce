@@ -14,7 +14,6 @@ const ENTITY = /&(?:lt|gt|amp|quot|apos|#\d+|#x[0-9a-f]+);/i;
 const BASELINE: Record<string, { count: number; why: string }> = {
   "src/http/html.ts": { count: 1, why: "the escaper itself" },
   "src/fulfillment/slip-html.ts": { count: 4, why: "the packing-slip template's own attribute escaper (fulfillment lane)" },
-  "src/notifications/liquid.ts": { count: 7, why: "Liquid's unescape filter: a table of entities to decode" },
   "src/orders/pages.ts": { count: 1, why: "the literal heading text \"Returns & Exchanges\" in markup (orders: not this lane's to edit)" },
   "src/customer/returns-portal.ts": { count: 1, why: "the literal heading text \"Returns & Exchanges\" in markup" },
   "src/customer/status.ts": { count: 1, why: "the literal heading text \"Returns & Exchanges\" in markup" },

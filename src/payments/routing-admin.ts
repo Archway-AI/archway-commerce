@@ -14,6 +14,7 @@ import { personOnly, requirePerson } from "../governance/person-only.ts";
 import { principalIdOf } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import { acceptanceRateBps, effectiveFeeBps } from "../money/acceptance.ts";
+import { assertExperimentalProviderAllowed, withExperimentalEnv } from "./experimental.ts";
 import { invalidatePaymentRoutes } from "./events.ts";
 import type { PaymentProviderId } from "./port.ts";
 
@@ -99,9 +100,20 @@ function activeTargets(db: Queryable, orgId: string) {
     .orderBy(merchants.paymentProvider, merchants.externalRef);
 }
 
+function assertRoutingTargetsAllowed(
+  rule: { paymentProvider: PaymentProviderId; alternatives: readonly { paymentProvider: PaymentProviderId }[] },
+  env?: NodeJS.ProcessEnv,
+) {
+  assertExperimentalProviderAllowed(rule.paymentProvider, "paymentProvider", env);
+  rule.alternatives.forEach((alt, i) =>
+    assertExperimentalProviderAllowed(alt.paymentProvider, `fallbacks[${i}].paymentProvider`, env),
+  );
+}
+
 export const routingExecutors: Executors = {
   "cm.payments.create_routing_rule": personOnly("create a payment routing rule", async ({ db, orgId, requester }, params) => {
     const { alternatives, ...rule } = readRule(params.body);
+    assertRoutingTargetsAllowed({ paymentProvider: rule.paymentProvider, alternatives });
     const id = randomUUIDv7();
     try {
       await withTx(db, async tx => {
@@ -152,11 +164,15 @@ function pageNumber(raw: string | undefined, field: string, min: number, max: nu
 
 export function registerRoutingRoutes(app: Hono, kit: AdminKit) {
   const path = `${kit.org}/payments/routing-rules`;
-  app.post(path, kit.write("cm.payments.create_routing_rule", async (_orgId, body, c) => {
-    requirePerson(credentialOf(c).actor, "create a payment routing rule");
-    readRule(body);
-    return { body };
-  }));
+  app.post(
+    path,
+    (_c, next) => withExperimentalEnv(kit.connectEnv, next),
+    kit.write("cm.payments.create_routing_rule", async (_orgId, body, c) => {
+      requirePerson(credentialOf(c).actor, "create a payment routing rule");
+      assertRoutingTargetsAllowed(readRule(body), kit.connectEnv);
+      return { body };
+    }),
+  );
   app.post(`${path}/:ruleId/retire`, kit.write("cm.payments.retire_routing_rule", async (_orgId, body, c) => {
     requirePerson(credentialOf(c).actor, "retire a payment routing rule");
     assertKnownKeys(body, []);

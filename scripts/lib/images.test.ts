@@ -64,6 +64,17 @@ test("without a mapping an image is stored at a placeholder: the same one each t
   assert.equal(placeholderImageUrl("products", "tee-1"), "https://media.archway.example/demo/products/tee-1.jpg");
 });
 
+test("when a valid publicUrl is supplied, placeholders point to the engine's /media/demo/ SVG route", () => {
+  const empty: CloudinaryMapping = { cloudName: "demo", root: "archway-commerce/demo", images: {}, fromFile: false };
+  assert.equal(placeholderImageUrl("products", "tee-1", "jpg", "http://127.0.0.1:4318/"), "http://127.0.0.1:4318/media/demo/products/tee-1.svg");
+  assert.match(storedImageUrl(empty, SOURCE, "http://127.0.0.1:4318/"), /^http:\/\/127\.0\.0\.1:4318\/media\/demo\/catalog\/[0-9a-f]{16}\.svg$/);
+
+  assert.equal(placeholderImageUrl("content", "hero", "jpg", "https://shop.example/commerce///"), "https://shop.example/commerce/media/demo/content/hero.svg");
+
+  assert.equal(placeholderImageUrl("products", "tee-1", "jpg", "javascript:alert(1)"), "https://media.archway.example/demo/products/tee-1.jpg");
+  assert.equal(placeholderImageUrl("products", "tee-1", "jpg", "http://user:pass@127.0.0.1:4318"), "https://media.archway.example/demo/products/tee-1.jpg");
+});
+
 test("a mapping that does not list the image is stale and throws, even when it lists none", () => {
   const unmapped = "https://assets.example.com/unmapped.jpg";
   const stale = { message: `No hosted image mapping for ${unmapped} in demo-root` };

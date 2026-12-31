@@ -5,6 +5,7 @@ import { shipBobBaseUrl } from "../fulfillment/adapters/shipbob.ts";
 import { zonosLandedCost } from "../landed-cost/zonos-adapter.ts";
 import { readBoundedUtf8 } from "../http/bounded-utf8.ts";
 import { ADYEN_TEST_ENDPOINT } from "../payments/adyen-adapter.ts";
+import { assertExperimentalProviderAllowed } from "../payments/experimental.ts";
 import { nmiClient } from "../payments/nmi-client.ts";
 import { PayPalClient } from "../payments/paypal-client.ts";
 import { authorizeNetClient } from "../payments/authorizenet-client.ts";
@@ -41,11 +42,13 @@ function shippingReadiness(provider: ShippingProvider, { shipping }: ShopSetting
   return { configured, live, liveAllowed, usable: configured && problems.length === 0, problems };
 }
 
-export function probeProvider(body: Record<string, unknown>): Provider {
+export function probeProvider(body: Record<string, unknown>, env?: NodeJS.ProcessEnv): Provider {
   if (Object.keys(body).length !== 1 || typeof body.provider !== "string" || !Object.hasOwn(names, body.provider)) {
     throw new UserError(400, "Choose a supported payment, tax, duty, fraud or shipping provider.", { field: "provider" });
   }
-  return body.provider as Provider;
+  const provider = body.provider as Provider;
+  assertExperimentalProviderAllowed(provider, "provider", env);
+  return provider;
 }
 
 const basic = (user: string, password: string) => "Basic " + Buffer.from(user + ":" + password).toString("base64");
@@ -137,6 +140,7 @@ async function probe(provider: Provider, s: ShopSettings, live: boolean, env: No
 }
 
 export async function checkPaymentConnection(provider: Provider, s: ShopSettings, env: NodeJS.ProcessEnv, transport: typeof fetch = fetch) {
+  assertExperimentalProviderAllowed(provider, "provider", env);
   const name = names[provider];
   const ready = isShipping(provider) ? shippingReadiness(provider, s, env)
     : provider === "avalara" || provider === "anrok" ? taxReadiness(s, env, provider) : providerReadiness(s, env)[provider];

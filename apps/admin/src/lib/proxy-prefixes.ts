@@ -77,7 +77,6 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "countries",
   "tax-exemptions",
   "reports",
-  "locations",
   "fulfillment-orders",
   "fulfillments",
   "local-delivery",
@@ -90,17 +89,37 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "search",
   // Settings > Bulk operations: the run list is read by the server page; Cancel (cm.bulk_operation.cancel) is governed, so the engine decides what an agent key may do.
   "bulk-operations",
+  // Settings > Customer privacy (cookie banner, opt-out page, checkout email consent).
+  "privacy-settings",
+  // Settings > Functions (Wasm extension functions) and product bundles.
+  "functions",
+  "bundles",
   // Settings > Archway Commerce > Agentic commerce (register and revoke an agent platform) and > Data (store backups): owner or staff screens, the engine decides.
   "ucp",
   "backups",
 ]);
 
-/** Store settings: a person's screens. An agent's key is refused here, as Settings refuses it (SET2's proxy did the same). */
-const PEOPLE_ONLY: ReadonlySet<string> = new Set(["ucp", "backups", "settings", "settings-pages", "checkout-settings", "checkout-theme", "checkout-blocks", "payments", "domains", "customer-events", "custom-pixels", "checkout-links"]);
+/** Store settings: a person's screens. An agent's key is refused here. */
+const PEOPLE_ONLY: ReadonlySet<string> = new Set([
+  "ucp",
+  "backups",
+  "settings",
+  "settings-pages",
+  "checkout-settings",
+  "checkout-theme",
+  "checkout-blocks",
+  "payments",
+  "domains",
+  "customer-events",
+  "custom-pixels",
+  "checkout-links",
+  "privacy-settings",
+  "functions",
+]);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The location and market writes the admin's screens send. Reads are served by the server pages, and every other market write stays with the engine's API. */
+/** The location and market routes the admin's screens send through the proxy. */
 const STORE_SETTINGS_ROUTES: ReadonlySet<string> = new Set([
   "POST locations",
   "PATCH locations/:id",
@@ -112,6 +131,11 @@ const STORE_SETTINGS_ROUTES: ReadonlySet<string> = new Set([
   "POST markets",
   "PATCH markets/:id",
   "DELETE markets/:id",
+  "GET markets/:id/catalog",
+  "PUT markets/:id/catalog",
+  "GET markets/:id/prices",
+  "PUT markets/:id/prices",
+  "POST markets/:id/prices/delete",
 ]);
 
 /** The sales channel routes the admin's screens send: a channel is named by its handle or its id. */

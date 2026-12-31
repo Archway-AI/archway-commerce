@@ -21,7 +21,8 @@ export default async function GeneralProfilePage() {
   ]);
   const back = { label: "Shipping and delivery", href: "/settings?section=shipping" };
   if (!shipping.ok) return <SettingsFrame title="General profile" back={back}><LoadError what="The shipping profile" /></SettingsFrame>;
-  const { zones, fallbackFlatMinor } = shipping.data;
+  const { zones: allZones, fallbackFlatMinor } = shipping.data;
+  const zones = allZones.filter((z) => !z.profileId);
   const markets = marketsRes.ok ? marketsRes.data.markets : [];
   const countriesOf = (m: { regions?: { countryCode: string }[] }) => (m.regions ?? []).map((r) => r.countryCode.toUpperCase());
   const isActiveMarket = (m: { enabled?: boolean; status?: string }) => (m.enabled !== undefined ? m.enabled : m.status === "ACTIVE");

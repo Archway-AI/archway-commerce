@@ -5,8 +5,35 @@ import { useState } from "react";
 import { Card, StatusBadge } from "../../../../components/ui.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { formatOwnedResources, formatRelativeDate } from "../../../../lib/apps.ts";
-import type { AppSourceInspectResponse, AppView, AppWriteResponse } from "../../../../lib/engine-types.ts";
+import type { AppSourceInspectResponse, AppSourceView, AppView, AppWriteResponse } from "../../../../lib/engine-types.ts";
 import { appRequest, NoticeBanner, type Notice } from "./apps-ui.tsx";
+
+export function isSourceUpgradeUnchanged(
+  source: Pick<AppSourceView, "manifestSha256" | "pinnedSha" | "artifactSha256">,
+  candidate: Pick<AppSourceInspectResponse, "manifestSha256" | "pinnedSha" | "artifactSha256" | "upgradeDiff"> | null,
+): boolean {
+  if (!candidate) return false;
+  if (candidate.manifestSha256 !== source.manifestSha256) return false;
+  if (candidate.pinnedSha !== source.pinnedSha) return false;
+  if (source.artifactSha256 && candidate.artifactSha256 && candidate.artifactSha256 !== source.artifactSha256) return false;
+  const diff = candidate.upgradeDiff;
+  if (diff?.requiresReconsent) return false;
+  if (diff && (diff.addedOrChangedWasm.length > 0 || diff.addedOrChangedPixels.length > 0)) return false;
+  return true;
+}
+
+export function buildSourceUpgradeBody(
+  source: string,
+  candidate: Pick<AppSourceInspectResponse, "pinnedSha" | "manifestSha256" | "artifactSha256" | "diffHash">,
+) {
+  return {
+    source,
+    ...(candidate.pinnedSha ? { expectedSha: candidate.pinnedSha } : {}),
+    expectedManifestSha256: candidate.manifestSha256,
+    ...(candidate.artifactSha256 ? { expectedArtifactSha256: candidate.artifactSha256 } : {}),
+    ...(candidate.diffHash ? { acknowledgeDiffHash: candidate.diffHash } : {}),
+  };
+}
 
 export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean }) {
   const router = useRouter();
@@ -43,12 +70,7 @@ export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean })
     setNotice(null);
     const res = await appRequest<AppWriteResponse>(`/apps/${encodeURIComponent(app.id)}/upgrade-source`, {
       method: "POST",
-      body: {
-        source: candidateSource,
-        ...(candidate.pinnedSha ? { expectedSha: candidate.pinnedSha } : {}),
-        expectedManifestSha256: candidate.manifestSha256,
-        ...(candidate.diffHash ? { acknowledgeDiffHash: candidate.diffHash } : {}),
-      },
+      body: buildSourceUpgradeBody(candidateSource, candidate),
     });
     setUpgrading(false);
     if (!res.ok) return setNotice(res.notice);
@@ -58,10 +80,7 @@ export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean })
   }
 
   const diff = candidate?.upgradeDiff;
-  const unchanged =
-    candidate !== null &&
-    candidate.manifestSha256 === source.manifestSha256 &&
-    candidate.pinnedSha === source.pinnedSha;
+  const unchanged = isSourceUpgradeUnchanged(source, candidate);
 
   return (
     <Card

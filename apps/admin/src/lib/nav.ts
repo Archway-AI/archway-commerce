@@ -269,6 +269,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   "low-stock": "Low stock",
   apps: "Apps",
   develop: "Develop apps",
+  functions: "Functions",
   install: "Install from GitHub",
   customer: "Customer notifications",
   staff: "Staff notifications",

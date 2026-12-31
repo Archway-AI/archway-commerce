@@ -4,7 +4,7 @@ import type { Principal, Role, SessionData } from "./session.ts";
 const ADMIN_SESSION_HEADER = "x-archway-admin-session";
 
 export function engineBaseUrl(): string {
-  return (process.env.COMMERCE_ENGINE_URL ?? "http://127.0.0.1:4713").replace(/\/+$/, "");
+  return (process.env.COMMERCE_ENGINE_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
 }
 
 export type MeResponse = {

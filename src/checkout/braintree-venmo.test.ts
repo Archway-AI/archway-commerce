@@ -22,6 +22,14 @@ test("Venmo purchase context: vaulting decides usage, USD totals only, profile i
     assert.deepEqual(venmoClientOptions({ ...payment, ...other }, false), { usage: "single_use" });
   }
   assert.deepEqual(venmoClientOptions(payment, false, ""), { usage: "single_use", totalAmount: "12.34" });
+  assert.deepEqual(
+    venmoClientOptions({ currency: "USD", totalMinor: 2500n, giftCardMinor: 1000n }, false),
+    { usage: "single_use", totalAmount: "15.00" },
+  );
+  assert.deepEqual(
+    venmoClientOptions({ currency: "USD", totalMinor: 1000n, giftCardMinor: 1000n }, false),
+    { usage: "single_use" },
+  );
 });
 
 class ElementStub {

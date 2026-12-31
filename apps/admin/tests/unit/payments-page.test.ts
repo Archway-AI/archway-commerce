@@ -88,4 +88,24 @@ it("does not duplicate the live-payments-off notice beside the page's own warnin
   expect(html).toContain("Live payments are turned off where this store is hosted, so the live key is not used yet.");
   expect(html).not.toContain("Live payments are off for this deployment.");
   expect(html).toContain("Save your Stripe publishable key for embedded checkout.");
+  expect(html).toContain('data-testid="payments-phase1-note"');
+});
+
+it("omits the Phase 1 preview-adapters note when experimentalAdaptersEnabled is true", async () => {
+  stubPaymentsFetch({
+    experimentalAdaptersEnabled: true,
+    provider: {
+      name: "Stripe",
+      connected: true,
+      mode: "test",
+      livePaymentsAllowed: false,
+      usable: true,
+      problems: [],
+    },
+    methods: [],
+    capture: { method: "automatic", options: ["automatic"], detail: "Capture payment at checkout." },
+  });
+
+  const html = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
+  expect(html).not.toContain('data-testid="payments-phase1-note"');
 });

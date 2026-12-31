@@ -62,6 +62,9 @@ export default async function AppsPage({ searchParams }: { searchParams?: Promis
               Install from GitHub
             </Link>
           )}
+          <Link href="/settings/apps/functions" data-archway-action="app.functions" className={BUTTON_SECONDARY}>
+            Functions
+          </Link>
           <Link href="/settings/apps/develop" data-archway-action="app.develop" className={BUTTON_SECONDARY}>
             Develop apps
           </Link>
@@ -79,6 +82,7 @@ export default async function AppsPage({ searchParams }: { searchParams?: Promis
             action={
               <div className="flex flex-wrap items-center justify-center gap-2">
                 {owner && <Link href="/settings/apps/install" className={BUTTON_PRIMARY}>Install from GitHub</Link>}
+                <Link href="/settings/apps/functions" className={BUTTON_SECONDARY}>Functions</Link>
                 <Link href="/settings/apps/develop" className={BUTTON_SECONDARY}>Develop apps</Link>
               </div>
             }

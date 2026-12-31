@@ -2,7 +2,7 @@
 
 This standalone Playwright harness proves that an unmodified checkout of Shopify Hydrogen works against a locally running Archway Storefront API (`2026-10`).
 
-In Hydrogen 2026.10, Shopify renamed `templates/skeleton` (which lived on the `2026-04` branch and targeted Storefront API `2026-04`) to `templates/react-router` on `main`, targeting Storefront API `2026-10`. Archway serves `2026-10` only (`src/http/api-version.ts`), so this harness clones `Shopify/hydrogen` `main` and runs `templates/react-router` unmodified.
+In Hydrogen 2026.10, Shopify renamed `templates/skeleton` (which lived on the `2026-04` branch and targeted Storefront API `2026-04`) to `templates/react-router` on `main`, targeting Storefront API `2026-10`. Archway accepts the rolling `2026-01` to `2026-10` API window (`src/http/api-version.ts`, served with `2026-10` behavior and returning `X-Shopify-API-Version: 2026-10`), so this harness clones `Shopify/hydrogen` `main` and runs `templates/react-router` unmodified.
 
 ## Prerequisites
 
@@ -69,7 +69,7 @@ Measured against seeded `seed-mockshop` data on Archway Storefront API `2026-10`
 
 - **Browser journeys**: 6/6 passed (`home`, `collection`, `product`, `add to cart`, `cart page`, `search`).
 - **Storefront `2026-10` operations**: 30/30 calls passed with HTTP 200 and zero GraphQL errors across `RootLayout`, `Home`, `CollectionsList`, `CollectionPage`, `ProductPage`, `CartCreate`, `Cart`, `PredictiveSearch`, and `SearchPage`.
-- **Follow-up server gap (non-blocking for storefront journeys)**: Hydrogen's `<ShopifyScripts consent={analyticsConsent} />` sends tokenless `POST /api/unstable/graphql.json` queries for `consentManagement` (`cookies(visitorConsent:{})` and `customerAccountUrl`) via `handleSfapiProxy`. Archway returns HTTP 401 (`unauthorized`) because `src/shop/resolve.ts` requires a storefront token header on `/api/:version/graphql.json`, `src/http/api-version.ts` rejects `/api/unstable/graphql.json` with HTTP 404, and `consentManagement` is not in Archway's `2026-10` schema or `conformance/fixtures/`.
+- **Hydrogen `consentManagement` probe on `/api/unstable/graphql.json`**: Hydrogen's `<ShopifyScripts consent={analyticsConsent} />` sends tokenless `POST /api/unstable/graphql.json` queries for `consentManagement` (`cookies(visitorConsent:{})` and `customerAccountUrl`) and optional public `shop` policy fields via `handleSfapiProxy`. Archway now serves those narrow, read-only queries in `src/server.ts` (verified by `src/http/api-version.test.ts`), while continuing to reject all other `/api/unstable/graphql.json` operations with HTTP `404` `UNSUPPORTED_API_VERSION`.
 
 ## Unit Tests
 

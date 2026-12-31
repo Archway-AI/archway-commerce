@@ -3,7 +3,7 @@
 // refuses the delivery unless every answer is a public address, and connects to the very address it checked (the `lookup` hook of
 // node:https hands the socket that address, and TLS still verifies the certificate against the hostname). Redirects are never followed.
 import { lookup as dnsLookup } from "node:dns/promises";
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
 
@@ -97,6 +97,10 @@ export function pinnedFetch(options: PinnedFetchOptions): typeof fetch {
     if (!secure && !((options.allowInsecure || options.allowHttp) && url.protocol === "http:")) throw new EgressRefused(`refused: ${url.protocol} is not allowed`);
     const host = url.hostname.replace(/^\[|\]$/g, "");
     if (isIP(host) && !options.allowInsecure && !isPublicAddress(host)) throw new EgressRefused("refused: the address is not public");
+    const timeoutMs = options.timeoutMs ?? 10_000;
+    if (init.signal?.aborted) {
+      throw init.signal.reason instanceof Error ? init.signal.reason : new Error("aborted");
+    }
     let checked: Resolved | undefined;
     const lookup = (name: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) => {
       resolve(name).then((answers) => {
@@ -110,25 +114,97 @@ export function pinnedFetch(options: PinnedFetchOptions): typeof fetch {
     const body = typeof init.body === "string" || Buffer.isBuffer(init.body) ? init.body : undefined;
     return await new Promise<Response>((done, fail) => {
       const send = secure ? httpsRequest : httpRequest;
-      const req = send(url, { method: init.method ?? "POST", headers: { ...headers, ...(body !== undefined ? { "content-length": String(Buffer.byteLength(body)) } : {}) }, lookup: isIP(host) ? undefined : lookup as never, signal: init.signal ?? undefined, timeout: options.timeoutMs ?? 10_000 }, (res) => {
-        const chunks: Buffer[] = [];
-        let size = 0;
-        res.on("data", (c: Buffer) => {
-          if (options.maxResponseBytes !== undefined && size + c.length > options.maxResponseBytes) {
-            res.destroy(new Error("Response too large"));
-            return;
-          }
-          if (size < (options.maxResponseBytes ?? 4096)) { chunks.push(c); size += c.length; }
-        });
-        res.on("end", () => {
-          const status = res.statusCode ?? 0;
-          const empty = status === 204 || status === 205 || status === 304 || (status >= 100 && status < 200);
-          done(new Response(empty ? null : Buffer.concat(chunks), { status, headers: Object.fromEntries(Object.entries(res.headers).filter(([, v]) => typeof v === "string")) as Record<string, string> }));
-        });
-        res.on("error", fail);
+      const controller = new AbortController();
+      const signal = controller.signal;
+      let settled = false;
+      let activeRes: IncomingMessage | undefined;
+      let req: ReturnType<typeof httpRequest> | undefined;
+      const onCallerAbort = () => {
+        controller.abort(init.signal?.reason instanceof Error ? init.signal.reason : new Error("aborted"));
+      };
+      const timer = setTimeout(() => {
+        controller.abort(new Error("timed out"));
+      }, timeoutMs);
+      timer.unref();
+      const cleanup = () => {
+        clearTimeout(timer);
+        init.signal?.removeEventListener("abort", onCallerAbort);
+        signal.removeEventListener("abort", onAbort);
+      };
+      const resolveOnce = (response: Response) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        done(response);
+      };
+      const rejectOnce = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fail(error);
+      };
+      const abortError = () => (signal.reason instanceof Error ? signal.reason : new Error("timed out"));
+      const onAbort = () => {
+        const err = abortError();
+        activeRes?.destroy(err);
+        req?.destroy(err);
+        rejectOnce(err);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      init.signal?.addEventListener("abort", onCallerAbort, { once: true });
+      try {
+        req = send(
+          url,
+          {
+            method: init.method ?? "POST",
+            headers: { ...headers, ...(body !== undefined ? { "content-length": String(Buffer.byteLength(body)) } : {}) },
+            lookup: isIP(host) ? undefined : (lookup as never),
+            signal,
+            timeout: timeoutMs,
+          },
+          (res) => {
+            activeRes = res;
+            if (settled || signal.aborted) {
+              const err = abortError();
+              res.destroy(err);
+              req?.destroy(err);
+              rejectOnce(err);
+              return;
+            }
+            const chunks: Buffer[] = [];
+            let size = 0;
+            res.on("data", (c: Buffer) => {
+              if (options.maxResponseBytes !== undefined && size + c.length > options.maxResponseBytes) {
+                const err = new Error("Response too large");
+                res.destroy(err);
+                req?.destroy(err);
+                rejectOnce(err);
+                return;
+              }
+              if (size < (options.maxResponseBytes ?? 4096)) { chunks.push(c); size += c.length; }
+            });
+            res.on("end", () => {
+              const status = res.statusCode ?? 0;
+              const empty = status === 204 || status === 205 || status === 304 || (status >= 100 && status < 200);
+              resolveOnce(new Response(empty ? null : Buffer.concat(chunks), { status, headers: Object.fromEntries(Object.entries(res.headers).filter(([, v]) => typeof v === "string")) as Record<string, string> }));
+            });
+            res.on("error", rejectOnce);
+            res.on("close", () => {
+              if (!res.complete) rejectOnce(new Error("Response closed before completion"));
+            });
+          },
+        );
+      } catch (error) {
+        rejectOnce(error);
+        return;
+      }
+      req.on("timeout", () => {
+        const err = new Error("timed out");
+        activeRes?.destroy(err);
+        req?.destroy(err);
+        rejectOnce(err);
       });
-      req.on("timeout", () => req.destroy(new Error("timed out")));
-      req.on("error", fail);
+      req.on("error", rejectOnce);
       req.end(body);
     });
   }) as typeof fetch;

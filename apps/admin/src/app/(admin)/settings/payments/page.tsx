@@ -29,6 +29,7 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
   ]);
   if (!res.ok) return <SettingsFrame title="Payments"><LoadError what="Payment settings" /></SettingsFrame>;
   const { provider, methods } = res.data;
+  const experimentalAdaptersEnabled = res.data.experimentalAdaptersEnabled === true;
   const manual = methods.find((m) => m.id === "manual");
   const liveOff = provider.mode === "live" && !provider.livePaymentsAllowed;
   const shownProblems = (provider.problems ?? []).filter(
@@ -51,6 +52,11 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
         {liveOff && <p className="text-xs text-warning">Live payments are turned off where this store is hosted, so the live key is not used yet.</p>}
         {shownProblems.map((problem) => <p key={problem} className="text-xs text-warning">{problem}</p>)}
         {provider.mode === "test" && <p className="text-xs text-muted">Test mode takes no real money.</p>}
+        {!experimentalAdaptersEnabled && (
+          <p data-testid="payments-phase1-note" className="text-xs text-muted">
+            Phase 1 supports Stripe, PayPal, and Braintree. Experimental preview adapters stay hidden unless enabled for sandbox testing.
+          </p>
+        )}
         <SummaryList>
           <PaymentMethodsRow methods={methods} />
           <SummaryRow label="Payouts" value="The payout currency and your payout settings are in payment provider settings" href="/settings/archway/payment-provider" />

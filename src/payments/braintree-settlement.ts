@@ -2,10 +2,13 @@ import { randomUUIDv7 } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { settleBraintreeCheckout } from "../checkout/braintree.ts";
 import type { Tx } from "../db/client.ts";
-import { checkouts, orders, paymentTransactions, refunds } from "../db/schema.ts";
+import { checkouts, orders, paymentTransactions, refundLines, refunds } from "../db/schema.ts";
+import { disableRefundedProductCards } from "../giftcards/refunded-products.ts";
 import { subtractMinor, sumMinor } from "../money/money.ts";
 import { editFlag, withSegment } from "../orders/attention.ts";
+import { applyPendingRestockInTx } from "../orders/refund-restock.ts";
 import { queueRefundCreated } from "../orders/refund-webhook.ts";
+import { refreshFulfillmentState } from "../orders/state.ts";
 import { taxColumns } from "../tax/operations.ts";
 import type { NormalizedPaymentEvent } from "./events.ts";
 import type { Route } from "./port.ts";
@@ -58,10 +61,10 @@ export async function settleDirectRefund(tx: Tx, event: NormalizedPaymentEvent &
   if (id !== event.providerRefundId || paymentId !== event.providerPaymentId ||
       (status !== "succeeded" && status !== "failed") || order.currency !== amount.currency ||
       (prior && (prior.orderId !== order.id || prior.amountMinor !== amount.minor))) throw new Error("Gateway refund mismatch");
-  if (!prior && route.paymentProvider === "paypal") {
+  if (!prior) {
     const [reserved] = await tx.select({ id: refunds.id }).from(refunds).where(and(ownedPayment(refunds, route, paymentId),
-      eq(refunds.status, "pending"), sql`${refunds.providerRefundId} is null`));
-    if (reserved) throw new Error("PayPal refund awaiting request binding");
+      eq(refunds.status, "pending"), sql`${refunds.providerRefundId} is null`)).limit(1);
+    if (reserved) throw new Error(`${route.paymentProvider} refund awaiting request binding`);
   }
   // A bank can return a previously successful credit. A delayed success must never revive that credit.
   if (prior?.status === "failed" || prior?.status === status) return;
@@ -81,10 +84,20 @@ export async function settleDirectRefund(tx: Tx, event: NormalizedPaymentEvent &
   });
   const prefix = `${route.paymentProvider === "braintree" ? "Braintree" : route.paymentProvider} refund ${id} `;
   const financialStatus = refundedMinor === 0n ? "paid" : refundedMinor === order.capturedMinor ? "refunded" : "partially_refunded";
-  await tx.update(orders).set({
+  const [updatedOrder] = await tx.update(orders).set({
     refundedMinor, updatedAt: now, version: sql`${orders.version} + 1`,
     ...(["paid", "partially_refunded", "refunded"].includes(order.financialStatus) ? { financialStatus } : {}),
     ...(status === "failed" ? { attentionReason: withSegment(order.attentionReason, prefix, prefix + "settlement declined. Reconcile manually.") } : {}),
-  }).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
-  if (!prior && status === "succeeded") await queueRefundCreated(tx, order, { id: row.id, rows: [row] });
+  }).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).returning();
+  let currentOrder = updatedOrder;
+  if (status === "succeeded") {
+    await disableRefundedProductCards(tx, orgId, order.id, financialStatus === "refunded");
+    if (currentOrder) currentOrder = await applyPendingRestockInTx(tx, orgId, currentOrder, row.id, now);
+    if (!prior) await queueRefundCreated(tx, currentOrder ?? order, { id: row.id, rows: [row] });
+  } else if (status === "failed" && currentOrder) {
+    const [hadCancel] = await tx.select({ id: refundLines.orderLineId }).from(refundLines).where(and(
+      eq(refundLines.orgId, orgId), eq(refundLines.orderId, order.id), eq(refundLines.restockType, "CANCEL"), eq(refundLines.refundId, row.id),
+    )).limit(1);
+    if (hadCancel) await refreshFulfillmentState(tx, currentOrder, now);
+  }
 }

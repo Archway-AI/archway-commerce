@@ -180,4 +180,42 @@ describe("SignInPage Console handoff & error UX", () => {
     expect(html).toContain("Sign in to Commerce Admin");
     expect(html).not.toContain('data-testid="console-store-required"');
   });
+
+  it("allows an authenticated user to switch store keys via ?switch=1 without redirecting to /", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.mocked(getPrincipal).mockResolvedValue({
+      id: "person",
+      name: "Sam",
+      kind: "person",
+      role: "staff",
+      orgId: "shop",
+      orgName: "Shop",
+      currency: "USD",
+    });
+    vi.mocked(redirect).mockClear();
+
+    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ switch: "1" }) }));
+    expect(redirect).not.toHaveBeenCalled();
+    expect(html).toContain("Sign in to Commerce Admin");
+
+    // Even when Console OIDC is enabled, ?switch=1 stays on the form instead of looping.
+    enableConsole();
+    vi.mocked(redirect).mockClear();
+    const consoleSwitchHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ switch: "1" }) }));
+    expect(redirect).not.toHaveBeenCalled();
+    expect(consoleSwitchHtml).toContain("Sign in to Commerce Admin");
+    vi.mocked(getPrincipal).mockResolvedValue(null);
+  });
+
+  it("shows collapsible first-boot owner-key guidance in standalone mode and hides it in Console mode", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.mocked(getPrincipal).mockResolvedValue(null);
+    const standaloneHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({}) }));
+    expect(standaloneHtml).toContain('data-testid="first-boot-key-help"');
+    expect(standaloneHtml).toContain("docker compose run --rm --no-deps app node scripts/gov-keys.ts create --org &lt;orgId&gt; --kind person --role owner --display &quot;Owner&quot;");
+
+    enableConsole();
+    const consoleHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ signed_out: "1" }) }));
+    expect(consoleHtml).not.toContain('data-testid="first-boot-key-help"');
+  });
 });

@@ -18,7 +18,7 @@ export async function ShippingAndDelivery({ session }: { session: SessionData })
   // Settings are a person's screens (settingsSession refuses agents); the engine has the last word on each write.
   const canWrite = session.principal.role === "owner" || session.principal.role === "staff";
   if (!shipping.ok) return <SettingsFrame title="Shipping and delivery"><LoadError what="The shipping settings" /></SettingsFrame>;
-  const zones = shipping.data.zones;
+  const zones = shipping.data.zones.filter((z) => !z.profileId);
   const pickupOn = shipping.data.pickup.some((rate) => rate.active);
   return (
     <SettingsFrame title="Shipping and delivery">

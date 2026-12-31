@@ -1,17 +1,19 @@
 import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
-import { orders, providerOperations as ops, subscriptionCycleCharges as claims } from "../db/schema.ts";
+import { orders, providerOperations as ops, refunds, subscriptionCycleCharges as claims } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 import { editFlag, withSegment } from "../orders/attention.ts";
 import { mitAttemptKey, settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
 import type { PaymentGatewayPort } from "./port.ts";
 import type { CommerceBraintree } from "./braintree-adapter.ts";
 import { operationStore, scoped } from "./braintree-operations.ts";
+import { settleDirectRefund } from "./braintree-settlement.ts";
 
 const options = { timeoutMs: 10_000, retries: 1 } as const;
 const interval = 5 * 60_000;
 const escalation = 15 * 60_000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isBraintreeGateway(g: PaymentGatewayPort): g is CommerceBraintree {
   return g.route.paymentProvider === "braintree" && "inspect" in g && typeof g.inspect === "function";
@@ -104,7 +106,7 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
       .where(
         and(
           scoped(route),
-          inArray(ops.operation, ["confirm", "chargeMit"]),
+          inArray(ops.operation, ["confirm", "chargeMit", "refund"]),
           or(
             and(eq(ops.state, "confirmed"), lte(ops.nextDueAt, now)),
             and(inArray(ops.state, ["sent", "unknown"]), or(isNull(ops.nextDueAt), lte(ops.nextDueAt, now))),
@@ -123,6 +125,60 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
       try {
         const op = await operationStore(db, route).read(row.operationKey);
         if (!op) continue;
+        if (op.operation === "refund") {
+          const found = await gateway.findOperation(op.operationKey, options);
+          if (!found.ok || !found.value || !("status" in found.value)) continue;
+          const refund = found.value;
+          if (refund.status === "pending") continue;
+          await db.transaction(async (tx) => {
+            const [order] = await tx
+              .select({ id: orders.id })
+              .from(orders)
+              .where(
+                and(
+                  eq(orders.orgId, orgId),
+                  eq(orders.paymentProvider, "braintree"),
+                  eq(orders.providerAccountId, route.accountId),
+                  eq(orders.merchantAccountId, route.merchantAccountId),
+                  eq(orders.providerPaymentId, refund.paymentId),
+                ),
+              )
+              .for("update");
+            if (order && UUID_RE.test(op.operationKey)) {
+              await tx
+                .update(refunds)
+                .set({ providerRefundId: refund.id })
+                .where(
+                  and(
+                    eq(refunds.orgId, orgId),
+                    eq(refunds.orderId, order.id),
+                    eq(refunds.id, op.operationKey),
+                    eq(refunds.providerPaymentId, refund.paymentId),
+                    isNull(refunds.providerRefundId),
+                  ),
+                );
+            }
+            await settleDirectRefund(
+              tx,
+              {
+                kind: "refund",
+                route,
+                version: 1,
+                eventId: op.operationKey,
+                occurredAt: now.toISOString(),
+                providerPaymentId: refund.paymentId,
+                providerRefundId: refund.id,
+                refund,
+              },
+              now,
+            );
+            await tx
+              .update(ops)
+              .set({ updatedAt: now, nextDueAt: null, lastErrorCode: refund.status === "failed" ? "declined" : null })
+              .where(where);
+          });
+          continue;
+        }
         let id = op.remoteId;
         if (!id && op.facts.cycleId) {
           await reconcileUnknownBraintreeMitClaim(db, gateway, orgId, op.facts.cycleId, now);

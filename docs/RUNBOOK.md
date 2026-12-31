@@ -3,15 +3,13 @@
 How to bring the whole stack up on a clean machine, run every check, and deploy a preview.
 Part 1 takes a new engineer from nothing to a storefront whose cart reaches the Archway checkout page. It is written to take under 15 minutes, not counting the download of dependencies and the Postgres image.
 
-The stack has two repositories and one database.
+The stack pairs this Commerce engine with your own Storefront API client and one PostgreSQL database.
 
-| Piece | Repository | Local default |
+| Piece | Source | Local default |
 | --- | --- | --- |
-| API (Shopify-shaped Storefront GraphQL, cart, checkout page, Stripe webhooks, admin API and orders page) | `Archway-AI/archway-commerce` (this one) | port 4318 |
-| Storefront (the vercel/shop template, pointed at the API) | `Archway-AI/archway-shop` | port 3000 |
-| Database | Postgres 17 in Docker | port 54417 |
-
-Milestone 1 lives on the branch `m1/v1` in both repositories. After it merges, drop `-b m1/v1` from the clone commands.
+| API (Shopify-shaped Storefront GraphQL, cart, checkout page, Stripe webhooks, admin API and orders page) | `Archway-AI/archway-commerce` (this repository) | port 4318 |
+| Storefront (bring your own storefront: Hydrogen, Astro, or Next.js pointed at the API) | Your storefront repository (see [docs/hydrogen.md](hydrogen.md) for Hydrogen setup) | port 3000 |
+| Database | Postgres 18 in Docker | port 54417 |
 
 What was proven: on 5 December 2026 sections 0 and 1, and in section 4 the unit tests, conformance, cart flow, pressure, invariants and the storefront e2e suite (without the paid step), plus the reconcile, orders sign-in and bypass-header commands, were run from fresh clones of both repositories, on the commands as written here. Not run: `pnpm typecheck`, `CHECKOUT_UI=hosted`, reconcile with `--env preview`, `vercel deploy` and `vercel alias set`, `vercel env add`, `vercel env pull`, the Neon migration script, the Cloudinary upload, a real SMTP or Resend send, the storefront webhook round trip, and paying with the test card. Those commands were written from the code and the CLIs' help, and `vercel link` was checked in an empty directory.
 
@@ -34,7 +32,7 @@ Install these once. The "tested with" column is what this runbook was last prove
 | Secret manager CLI (optional) | e.g. Doppler 3.77.1 | Supply environment variables from your secret store (project `<secret-project>`, config `dev`) or a private `.env` file. |
 | Stripe CLI | 1.56.0 | Used for the webhook listener and to expire sessions. No `stripe login` is needed: the runbook passes the sandbox key from the environment. |
 | Vercel CLI | 64.5.0 | Only for deploys (Part 4). `vercel login` once, team `<vercel-team>`. |
-| GitHub CLI | 2.106.1 | `gh auth login`; both repositories are private. |
+| GitHub CLI (optional) | 2.106.1 | Optional (`gh auth login`) for cloning or PR workflows; `Archway-AI/archway-commerce` is public. |
 | curl, git | any recent | |
 
 Check them:
@@ -73,11 +71,12 @@ mkdir -p "$WORK/run" && cd "$WORK"
 
 Always set `ARCHWAY_PUBLIC_URL`. Without it the cart's checkout link points at port 4318, which may be somebody else's server.
 
-### 1.2 Clone both repositories
+### 1.2 Clone the repository
+
+Clone `Archway-AI/archway-commerce`, and place your own Storefront API client (such as Shopify Hydrogen via [docs/hydrogen.md](hydrogen.md), Astro, or a Next.js storefront) in `$WORK/shop` if you want to test against a local storefront.
 
 ```sh
-gh repo clone Archway-AI/archway-commerce commerce -- --branch m1/v1 --quiet
-gh repo clone Archway-AI/archway-shop shop -- --branch m1/v1 --quiet
+git clone https://github.com/Archway-AI/archway-commerce.git commerce
 ```
 
 ### 1.3 Install dependencies
@@ -85,7 +84,9 @@ gh repo clone Archway-AI/archway-shop shop -- --branch m1/v1 --quiet
 This is the slow, download-bound step (a minute or two on a cold cache).
 
 ```sh
-(cd commerce && pnpm install --frozen-lockfile) && (cd shop && pnpm install --frozen-lockfile)
+(cd commerce && pnpm install --frozen-lockfile)
+# If you have a local storefront in $WORK/shop, install its dependencies too:
+# (cd shop && pnpm install --frozen-lockfile)
 ```
 
 ### 1.4 Postgres
@@ -538,7 +539,7 @@ There are two Vercel projects in team `<vercel-team>`. Previews only: there is n
 | --- | --- | --- |
 | Vercel project | `<api-project>` | `<storefront-project>` |
 | Preview alias | `<api-preview-host>` | `<storefront-preview-host>` |
-| Repository | `archway-commerce` | `archway-shop` |
+| Repository | `Archway-AI/archway-commerce` | Your storefront repository |
 | Runtime | one Vercel Function on Node 26 (`src/server.ts` exports `fetch`) | Next.js |
 
 A fresh clone has no `.vercel` folder (it is git-ignored), so link each clone once. `vercel link` also adds a `VERCEL_OIDC_TOKEN` line to `.env.local`. It keeps your other lines. Do not copy that file anywhere.
@@ -650,7 +651,7 @@ API project (`archway-commerce-api`), environment Preview:
 
 The Neon integration also adds `POSTGRES_*`, `PG*`, `NEON_*` and `AWS_*` names. The app does not read them. Optional names: `EMAIL_PROVIDER`, `EMAIL_FROM`, `EMAIL_ALLOWED_RECIPIENTS`, `RESEND_API_KEY`, `SMTP_*`, `CHECKOUT_UI`, `CHECKOUT_SHIPPING_COUNTRIES`, `ARCHWAY_ENV`, `DATABASE_POOL_MAX` (default 3).
 
-Storefront project (`archway-shop`), environment Preview: `NEXT_PUBLIC_SHOPIFY_STORE_DOMAIN` (the API alias, with `https://`), `NEXT_PUBLIC_SHOPIFY_STOREFRONT_ACCESS_TOKEN`, `NEXT_PUBLIC_SHOPIFY_SHOP_ID`, `SHOPIFY_WEBHOOK_SECRET`, and `ARCHWAY_API_PROTECTION_BYPASS` (the API project's bypass secret, so the storefront can call a protected API).
+Storefront project (your storefront deployment), environment Preview: `NEXT_PUBLIC_SHOPIFY_STORE_DOMAIN` (the API alias, with `https://`), `NEXT_PUBLIC_SHOPIFY_STOREFRONT_ACCESS_TOKEN`, `NEXT_PUBLIC_SHOPIFY_SHOP_ID`, `SHOPIFY_WEBHOOK_SECRET`, and `ARCHWAY_API_PROTECTION_BYPASS` (the API project's bypass secret, so the storefront can call a protected API).
 
 The preview's Stripe webhook endpoint (the sandbox dashboard, Developers, Webhooks) posts to `https://<api-preview-host>/webhooks/stripe/00000000-0000-4000-8000-000000000001` for the nine events in 1.7: the six checkout and charge events, and `refund.updated`, `refund.failed` and `charge.refund.updated` (a refund's own status changes). A listener or an endpoint without the last three never sees a pending refund settle or fail.
 
@@ -775,12 +776,12 @@ A shop that sells in more than one market needs one enabled primary market. With
 
 ## 9. CI and the preview scheduler
 
-Both repositories have a workflow named `ci` (`.github/workflows/ci.yml`) that runs on every pull request and on pushes to `m1/v1` and `main`. Its job is `gate`. On a first attempt of a push to `m1/v1` a small `dedupe` job runs first and skips `gate` only when a pull_request run of the same commit passed its `gate` job and ran its `same-tree` step, which runs only when the tree that run tested (the merge of the head into its base) equals the tree of the head commit that lands; it checks every such run, and a failed lookup runs the gate. A re-run of a push run (attempt 2 or later) always runs the gate, which is how to force it on a landed commit. A skipped job reports success, so a required `gate` check is still met. Mark `gate` as a required check in branch protection to make a red run block a merge. Neither workflow uses a secret, and neither reaches Stripe, Vercel or Shopify.
+This repository has a workflow named `ci` (`.github/workflows/ci.yml`) that runs on every pull request and on pushes to `main`. Its job is `gate`. Mark `gate` as a required check in branch protection to make a red run block a merge. The workflow uses no external secrets and reaches none of Stripe, Vercel, or Shopify.
 
-| Repository | What `gate` runs |
+| Component | What `gate` runs |
 | --- | --- |
-| Backend (this one) | Node 26 and pnpm (pinned in `packageManager`), a Postgres 18 service container, then: typecheck with `tsconfig.ci.json` (it only extends `tsconfig.json`, which leaves out `packages/mcp` and `scripts/bench/lighthouse.ts` because their dependencies live in their own package.json files; `packages/mcp` shares the root workspace lockfile and CI checks it in its own step, while `scripts/bench` stays outside the workspace), `pnpm test`, the scheduler script test, the schema and seed loaded with `psql`, the API started on the runner, `pnpm conformance`, the cart flow on a `commerce_cart` database, `pnpm pressure --runs 1`, and `pnpm invariants`. |
-| Storefront | `pnpm check` (oxlint, oxfmt, `tsc`) and the Playwright specs that need no deployment: `e2e/bypass.spec.ts` and `e2e/thanks.spec.ts`. The guest journey is not run, because it needs the API, which is in a private repository that the storefront's workflow token cannot read. `e2e.yml` runs it every night against the deployed preview, with the payment step. |
+| Backend (this repository) | Node 26 and pnpm (pinned in `packageManager`), a Postgres 18 service container, then: typecheck with `tsconfig.ci.json` (it extends `tsconfig.json`, leaving out `packages/mcp` and `scripts/bench/lighthouse.ts` because their dependencies live in their own package.json files; `packages/mcp` shares the root workspace lockfile and CI checks it in its own step, while `scripts/bench` stays outside the workspace), `pnpm test`, the scheduler script test, the schema and seed loaded with `psql`, the API started on the runner, `pnpm conformance`, the cart flow on a `commerce_cart` database, `pnpm pressure --runs 1`, and `pnpm invariants`. |
+| Storefront (optional) | Run your storefront's own lint, typecheck, and Playwright e2e suites against the local engine or a deployed preview. |
 
 To run the same checks by hand, use section 4.
 
