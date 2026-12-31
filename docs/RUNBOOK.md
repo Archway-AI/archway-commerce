@@ -670,9 +670,9 @@ After a run, the ledger lists every numbered migration in `db/`: **289 core migr
 
 The first run with `--dry-run` prints what it would adopt and apply, and changes nothing. The second prints `target ok`, then one `applied <file>` line per file (`adopted` for the two files of a database that was built before the ledger), then the seed output if you passed `--seed`. There is no `--no-seed` flag: the script does not seed by default, and an unknown flag is an error. Run it with the direct connection only. Never point it at a database you did not create for this app.
 
-#### Tenant row-level security (active)
+#### Tenant row-level security
 
-Forced tenant row-level security is **active by default** on Docker Compose (`db-init` runs `scripts/db-bootstrap-runtime.ts`, and `app` boots as the `NOSUPERUSER NOBYPASSRLS` `commerce_app` login with `ARCHWAY_REQUIRE_TENANT_RLS=1`), local resets, and test templates. Every tenant table enforces a forced `tenant_org` policy using the canonical PostgreSQL 18 `base.archway_org_id()` helper (`db/0944_rls_org_helper_and_table_comments.sql`; see [Database Architecture](database.md)).
+Forced tenant row-level security is active by default on Docker Compose (`db-init` runs `scripts/db-bootstrap-runtime.ts`, and `app` boots as `NOSUPERUSER NOBYPASSRLS` `commerce_app` with `ARCHWAY_REQUIRE_TENANT_RLS=1`), local resets, and test templates via `db/activation/tenant_rls.sql`. On managed PostgreSQL installations that do not run `db-init`, apply the activation scripts below after the core and loyalty migrations.
 
 When activating forced RLS manually on a managed PostgreSQL database after migrations, set `DATABASE_URL_UNPOOLED` to the migration owner's direct connection and run `db/activation/tenant_rls.sql` in a quiet window. It takes locks with `NOWAIT` and rolls back the whole transaction on failure. This loop reruns the same file on SQLSTATE `55P03`. The file is safe to repeat.
 

@@ -31,7 +31,7 @@ Run `node scripts/check-migration-order.ts <base-ref>` with your target branch o
 
 ## Run the admin app
 
-Start the engine and seed the demo shop with the [quickstart](README.md#quickstart-estimated-5-minutes). The root `pnpm install --frozen-lockfile` command already installs the admin workspace dependencies.
+Start the engine and seed the demo shop with the [quickstart](README.md#quickstart). The root `pnpm install --frozen-lockfile` command already installs the admin workspace dependencies.
 
 The Docker Compose `admin` service binds `127.0.0.1:3713` by default. To avoid a port collision, either stop the Docker `admin` service first (`docker compose stop admin`) and run `pnpm dev` on port `3713`, or run `next dev` directly on port `3714` alongside Docker (`apps/admin/package.json`'s `dev` script fixes `--port 3713`).
 
@@ -42,7 +42,7 @@ cd apps/admin
 COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_BASE_URL=http://127.0.0.1:3714 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm exec next dev --hostname 127.0.0.1 --port 3714
 ```
 
-Open `http://127.0.0.1:3714/sign-in` (or `http://127.0.0.1:3713/sign-in` if you stopped Docker `admin` and ran `pnpm dev`). Sign in with the `cmk_...` owner key minted in Step 3 of the [quickstart](README.md#quickstart-estimated-5-minutes) so read and write flows both work. (`ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and is useful only for read-only inspection via **Using a shared admin token? Specify Org ID**.) `ADMIN_COOKIE_INSECURE=1` is for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.
+Open `http://127.0.0.1:3714/sign-in` (or `http://127.0.0.1:3713/sign-in` if you stopped Docker `admin` and omitted `--port 3714`). Sign in with the `cmk_...` owner key minted by the [quickstart](README.md#quickstart) so read and write flows both work. (`ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and is useful only for read-only inspection via **Using a shared admin token? Specify Org ID**.) `ADMIN_COOKIE_INSECURE=1` is for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.
 
 From `apps/admin`, run `pnpm run typecheck`, `pnpm run lint`, and `pnpm test` for changes to the admin app.
 

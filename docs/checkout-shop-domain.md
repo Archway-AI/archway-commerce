@@ -28,7 +28,7 @@ The list is `PROXIED_PATHS` in `src/checkout/shop-domain.ts`. A test fails when 
 | `/.well-known/apple-developer-merchantid-domain-association` | Apple Pay's domain file |
 | `/webhooks/stripe/:path*` | optional: Stripe webhook on the shop's domain |
 
-For a Next.js storefront (`archway-shop`, in its `next.config.ts`; `ARCHWAY_API_URL` is the engine's origin):
+For a Next.js storefront (in its `next.config.ts`, where `ARCHWAY_API_URL` is the engine's origin):
 
 ```ts
 async rewrites() {

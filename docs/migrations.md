@@ -113,9 +113,9 @@ Destruction also revokes saved payment methods and clears payment method referen
 
 Apply `0805_subscription_draft_delivery_method.sql` after `0804` and before deploying the draft reader and writer. Existing drafts keep a null `delivery_method` and leave shipping unchanged on commit. The nullable column can stay in place on application rollback. The release also adds the contract's `deliveryMethod` to `contractBaseDigest`, so a draft opened before the deploy whose commit lost its reply fails closed with `STALE_CONTRACT` on retry; open a new draft.
 
-## Tenant row-level security (active)
+## Tenant row-level security
 
-Forced tenant row-level security is **active by default** on Docker Compose (`db-init` runs `scripts/db-bootstrap-runtime.ts` as the owner role and `app` runs as `NOSUPERUSER NOBYPASSRLS` `commerce_app` with `ARCHWAY_REQUIRE_TENANT_RLS=1`), local resets, and test templates. Every tenant table in `base` with an `org_id` UUID column enforces a forced `tenant_org` policy using the canonical PostgreSQL 18 `base.archway_org_id()` helper (`db/0944_rls_org_helper_and_table_comments.sql`; see [Database Architecture](database.md)).
+Forced tenant row-level security is active by default on Docker Compose (`db-init` via `scripts/db-bootstrap-runtime.ts`, with `app` booting as `NOSUPERUSER NOBYPASSRLS` `commerce_app` and `ARCHWAY_REQUIRE_TENANT_RLS=1`), local resets, and test templates. `db/activation/tenant_rls.sql` runs after the core and loyalty migrations and forces row-level security (`base.archway_org_id()`) on tenant tables in `base` with an `org_id` UUID column. On managed PostgreSQL installations that do not run `db-init`, apply the activation scripts below as the migration role (see [Database Architecture](database.md#tenant-row-level-security-and-basearchway_org_id)).
 
 After `0801`, apply `0802` and then `0803` before resuming writers. Both migrations check whether `base.cm__products` already forces tenant RLS. They leave inactive installations unchanged. On active installations they enable and force RLS and add any missing `tenant_org` policies.
 
@@ -126,7 +126,7 @@ Both migrations set a five-second lock timeout. `0803` first requests exclusive 
 
 Apply migrations through `0944` before using the current activation scripts. Migration `0840` copies `EXECUTE` grants from the Stripe session lookup to the checkout handle lookup, including when `PUBLIC` has already lost access.
 
-When bootstrapping a managed database manually after migrations, use the migration role and its direct connection. Follow the [runbook](RUNBOOK.md#tenant-row-level-security-active) in this order.
+When bootstrapping a managed or disposable database manually after migrations, use the migration role and its direct connection. Follow the [runbook](RUNBOOK.md#tenant-row-level-security) in this order.
 
 1. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f db/activation/tenant_rls.sql`. If a `NOWAIT` lock fails, use the runbook's retry loop in a quiet window.
 2. Set `APP_LOGIN` to each login the app and its jobs use. Include every old and new login, in any order. Run `psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -v app_role="$APP_LOGIN" -f db/activation/grant_app_role.sql` for each one. This step grants `EXECUTE` on `base.archway_org_id()`, the helper functions, and all **19 `SECURITY DEFINER` lookups** (`16` `base.cm_preorg_*` + `3` system functions), grants `SELECT` on the security-invoker reporting views, and enforces table-level least-privilege revocations. Repeat it for existing logins after an upgrade. The views use the caller’s underlying table grants and tenant policies.
