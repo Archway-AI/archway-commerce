@@ -184,7 +184,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   const localStorage = mediaStorageFor({}, {});
   const storage = () => deps.mediaStorage ?? localStorage;
   const checkoutConfig = deps.checkout ?? deps.evidenceCheckout;
-  const rt = deps.runtime ?? runtimeFor(db, standaloneGovernance(db), { outbox: deps.outbox, email, events: deps.events, taxRegistrations: deps.taxRegistrations, rateOptions: deps.rateOptions, checkout: checkoutConfig as import("../checkout/config.ts").CheckoutDeps | undefined });
+  const rt = deps.runtime ?? runtimeFor(db, standaloneGovernance(db), { outbox: deps.outbox, email, events: deps.events, domainEnv: deps.connect?.env, taxRegistrations: deps.taxRegistrations, rateOptions: deps.rateOptions, checkout: checkoutConfig as import("../checkout/config.ts").CheckoutDeps | undefined });
 
   // Serve locally-stored media bytes publicly (outside /admin/v1/* auth, with strict nosniff + CSP headers).
   registerMediaServeRoute(app, storage, scoped);

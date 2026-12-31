@@ -113,7 +113,7 @@ test("every shop variable lands in exactly one settings field, and no other vari
   env.SUBSCRIPTIONS_BILLING_AUTHORITY = "external";
   env.SUBSCRIPTIONS_PORTAL_URL = "https://subs.example.com/portal";
   env.SUBSCRIPTIONS_NON_RECURRING_LINE_ATTRIBUTES = "_checkout_binding,_one_time_code";
-  const settings = settingsFromEnv({ ...env, DATABASE_URL: "postgres://x", CRON_SECRET: "cron" });
+  const settings = settingsFromEnv({ ...env, ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1", DATABASE_URL: "postgres://x", CRON_SECRET: "cron" });
   const { landedCost, checkout: { expressButtonsEnabled, tippingEnabled, tippingCustomEnabled, tippingPresets, tippingMaxBps, ...checkout }, ...other } = settings;
   assert.equal(expressButtonsEnabled, true);
   assert.deepEqual([tippingEnabled, tippingCustomEnabled, tippingPresets, tippingMaxBps], [false, true, [500, 1000, 1500], 5000]);
@@ -121,6 +121,20 @@ test("every shop variable lands in exactly one settings field, and no other vari
   assert.deepEqual(landedCost, settingsFromEnv({}).landedCost);
   const found = Object.values(fromEnvironment).flatMap(group => Object.values(group)).filter(value => value !== undefined);
   assert.deepEqual(found.sort(), Object.values({ ...env, BRAINTREE_FASTLANE_ENABLED: true, BRAINTREE_FASTLANE_DOMAINS: ["example.com"] }).sort());
+
+  const locked = settingsFromEnv(env);
+  assert.equal(locked.payments.primary, undefined);
+  assert.equal(locked.fraud.provider, undefined);
+  assert.deepEqual(locked.adyen, { merchantAccount: undefined, clientKey: undefined, apiKey: undefined, hmacKey: undefined, environment: undefined, livePrefix: undefined });
+  assert.deepEqual(locked.nmi, { securityKey: undefined, tokenizationKey: undefined, webhookSigningKey: undefined, environment: undefined });
+  assert.deepEqual(locked.authorizenet, { apiLoginId: undefined, transactionKey: undefined, clientKey: undefined, signatureKey: undefined, environment: undefined });
+  assert.deepEqual(locked.avalara, { accountId: undefined, licenseKey: undefined, companyCode: undefined, environment: undefined });
+  assert.deepEqual(locked.anrok, { apiKey: undefined, environment: undefined });
+  assert.deepEqual(locked.zonos, { apiToken: undefined, accountNumber: undefined, environment: undefined });
+  assert.deepEqual(locked.signifyd, { apiKey: undefined, environment: undefined });
+  assert.deepEqual(locked.nofraud, { apiKey: undefined, webhookSecret: undefined, environment: undefined });
+  assert.equal(locked.braintree.environment, "production");
+  assert.equal(locked.stripe.secretKey, "value-of-STRIPE_SECRET_KEY");
 });
 
 test("tipping settings accept only bounded distinct integer basis points", () => {
@@ -219,7 +233,7 @@ test("the Venmo profile id is an optional public Braintree identifier, checked f
 
 test("provider environments accept only the provider's own modes and ignore unknown values", () => {
   for (const mode of ["production", "sandbox", "live", "test", "typo", ""]) {
-    const settings = settingsFromEnv({ BRAINTREE_ENVIRONMENT: mode, NMI_ENVIRONMENT: mode, AUTHORIZENET_ENVIRONMENT: mode, ADYEN_ENVIRONMENT: mode, AVALARA_ENVIRONMENT: mode, ANROK_ENVIRONMENT: mode, ZONOS_ENVIRONMENT: mode, SIGNIFYD_ENVIRONMENT: mode, NOFRAUD_ENVIRONMENT: mode });
+    const settings = settingsFromEnv({ ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1", BRAINTREE_ENVIRONMENT: mode, NMI_ENVIRONMENT: mode, AUTHORIZENET_ENVIRONMENT: mode, ADYEN_ENVIRONMENT: mode, AVALARA_ENVIRONMENT: mode, ANROK_ENVIRONMENT: mode, ZONOS_ENVIRONMENT: mode, SIGNIFYD_ENVIRONMENT: mode, NOFRAUD_ENVIRONMENT: mode });
     for (const provider of [settings.braintree, settings.nmi, settings.authorizenet, settings.avalara, settings.anrok, settings.zonos, settings.signifyd, settings.nofraud]) {
       assert.equal(provider.environment, ["production", "sandbox"].includes(mode) ? mode : undefined);
     }

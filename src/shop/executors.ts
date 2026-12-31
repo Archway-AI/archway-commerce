@@ -17,6 +17,7 @@ import { shopCurrency } from "./currency.ts";
 import { destroyShopDeks, rotateShopDek } from "./shop-keys.ts";
 import { detailFields, detailsDigest, detailsInput, detailsVersion, recipientsDigest, requireRecipientDigest, withRecipientsDigest } from "./details.ts";
 import { ignoredReason } from "./settings.ts";
+import { rotateStorefrontToken } from "./storefront-token.ts";
 
 import { PLATFORM_ORG } from "./platform-org.ts";
 
@@ -159,6 +160,11 @@ export function shopExecutors(write: Write, domainEnv?: Record<string, string | 
       await queue(tx, orgId, "shop/secret_set", secret);
       return secret;
     }),
+    "cm.shop.rotate_storefront_token": write(
+      200,
+      (tx, orgId) => rotateStorefrontToken(tx, orgId, domainEnv),
+      ({ token, endpointUrl, apiVersion }) => ({ body: { endpointUrl, apiVersion }, once: { token } }),
+    ),
     "cm.shop.create": async (ctx, p) => {
       requirePlatform(ctx);
       const { db } = ctx;

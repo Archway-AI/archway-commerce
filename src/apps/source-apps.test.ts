@@ -13,7 +13,7 @@ import { createCartTransform, getCartTransform } from "../functions/cart-transfo
 import { createDeliveryCustomization } from "../functions/delivery-customizations.ts";
 import { createPaymentCustomization, deletePaymentCustomization } from "../functions/payment-customizations.ts";
 import { createValidation, getValidation } from "../functions/validations.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { staticOutputWasm } from "../functions/test-support.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import { createKey } from "../governance/keys.ts";
@@ -218,8 +218,11 @@ function createFakeGithubFetch(): typeof fetch {
         required: true, oauth: { ...base.extends.commerce.oauth, scopes },
         functions: rules.map(([handle, target]) => ({
           ...makeManifestV1().extends.commerce.functions[0], handle, target,
-          ...(target === DELIVERY_CUSTOMIZATION_TARGET ? { discountClasses: [], inputQuery: "functions/delivery.graphql" } : {}),
-          ...(target === PAYMENT_CUSTOMIZATION_TARGET ? { discountClasses: [], inputQuery: "functions/payment.graphql" } : {}),
+          ...(target === DELIVERY_DISCOUNT_TARGET ? { discountClasses: ["SHIPPING"], inputQuery: "functions/delivery.graphql" } : {}),
+          ...(target === DELIVERY_CUSTOMIZATION_TARGET || target === DELIVERY_OPTIONS_TRANSFORM_TARGET || target === CART_TRANSFORM_TARGET || target === VALIDATION_TARGET
+            ? { discountClasses: [], inputQuery: "functions/delivery.graphql" } : {}),
+          ...(target === PAYMENT_CUSTOMIZATION_TARGET || target === PAYMENT_METHODS_TRANSFORM_TARGET
+            ? { discountClasses: [], inputQuery: "functions/payment.graphql" } : {}),
         })),
       } },
     };
@@ -250,6 +253,28 @@ function createFakeGithubFetch(): typeof fetch {
   addSource("pack-app", "1.3.0", []);
   addSource("pack-app", "1.4.0", grant, ["pack", CART_TRANSFORM_TARGET]);
   addSource("discount-app", "1.0.0", ["write_discounts"], ["pack", LINES_DISCOUNT_TARGET]);
+  const allScopes = ["write_discounts", "write_cart_transforms", "write_validations", "write_delivery_customizations", "write_payment_customizations"];
+  addSource(
+    "all-targets-app",
+    "1.0.0",
+    allScopes,
+    ["t-line-disc", LINES_DISCOUNT_TARGET],
+    ["t-ship-disc", DELIVERY_DISCOUNT_TARGET],
+    ["t-cart-tx", CART_TRANSFORM_TARGET],
+    ["t-validate", VALIDATION_TARGET],
+    ["t-deliv-cust", DELIVERY_CUSTOMIZATION_TARGET],
+    ["t-deliv-tx", DELIVERY_OPTIONS_TRANSFORM_TARGET],
+    ["t-pay-cust", PAYMENT_CUSTOMIZATION_TARGET],
+    ["t-pay-tx", PAYMENT_METHODS_TRANSFORM_TARGET],
+  );
+  addSource(
+    "all-targets-app",
+    "1.1.0",
+    allScopes,
+    ["t-line-disc", LINES_DISCOUNT_TARGET],
+    ["t-cart-tx", CART_TRANSFORM_TARGET],
+    ["t-validate", VALIDATION_TARGET],
+  );
 
   return (async (input: string | URL | Request) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -524,9 +549,8 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
   });
 
   test("source upgrades preserve standalone transforms and validations and retire them on scope reduction", async () => {
-    const rejected = await s.admin("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
-    assert.equal(rejected.status, 422);
-    assert.match(rejected.json.error, /standalone deployment.*cartTransformCreate/);
+    const inspected = await s.ok("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
+    assert.equal(inspected.artifactSummary.functions, 1);
     const install = async (source: string) => {
       const info = await s.ok("POST", "/apps/inspect-source", { source });
       return s.ok("POST", "/apps/install-source", { source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256 }, 201);
@@ -583,6 +607,68 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(retired?.enabled, false);
     assert.equal(retired?.version, validation.version + 1);
     assert.deepEqual(await registrations(), []);
+  });
+
+  test("installs, upgrades, and uninstalls an archway.app.v1 app declaring all 8 documented Wasm function targets", async () => {
+    const v1 = await s.ok("POST", "/apps/inspect-source", { source: "northwind/all-targets-app@1.0.0" });
+    assert.equal(v1.artifactSummary.functions, 8);
+    const installed = await s.ok("POST", "/apps/install-source", {
+      source: "northwind/all-targets-app@1.0.0",
+      expectedSha: v1.pinnedSha,
+      expectedManifestSha256: v1.manifestSha256,
+      enableFunctions: true,
+    }, 201);
+    const appId = installed.app.id as string;
+    const owner = { appId, installationId: installed.app.installation.id as string };
+    const listed1 = (await s.ok("GET", "/functions")).functions.filter((f: { appId?: string }) => f.appId === appId);
+    assert.equal(listed1.length, 8);
+
+    const byHandle = new Map<string, { id: string; handle: string; target: string; enabled: boolean; version: number }>(
+      listed1.map((f: { id: string; handle: string; target: string; enabled: boolean; version: number }) => [f.handle, f]),
+    );
+    assert.equal(byHandle.get("t-line-disc")?.enabled, true);
+    assert.equal(byHandle.get("t-ship-disc")?.enabled, true);
+    assert.equal(byHandle.get("t-deliv-cust")?.enabled, true);
+    assert.equal(byHandle.get("t-pay-cust")?.enabled, true);
+    assert.equal(byHandle.get("t-cart-tx")?.enabled, false);
+    assert.equal(byHandle.get("t-validate")?.enabled, false);
+    assert.equal(byHandle.get("t-deliv-tx")?.enabled, false);
+    assert.equal(byHandle.get("t-pay-tx")?.enabled, false);
+
+    const txFn = byHandle.get("t-cart-tx")!;
+    const activeTx = await withTx(s.db, tx => createCartTransform(tx, s.orgId, owner, {
+      functionId: txFn.id, functionVersion: txFn.version, functionHandle: txFn.handle, blockOnFailure: false, metafields: [],
+    }));
+    assert.ok(activeTx.id);
+    const valFn = byHandle.get("t-validate")!;
+    const activeVal = await withTx(s.db, tx => createValidation(tx, s.orgId, owner, {
+      functionHandle: valFn.handle, functionId: valFn.id, functionVersion: valFn.version, enabled: true,
+    }));
+    assert.ok(activeVal.id);
+    const delivFn = byHandle.get("t-deliv-tx")!;
+    const activeDeliv = await withTx(s.db, tx => createDeliveryCustomization(tx, s.orgId, owner, {
+      title: "Manifest Delivery", enabled: true, functionId: delivFn.id, functionVersion: delivFn.version, functionHandle: delivFn.handle,
+    }));
+    assert.ok(activeDeliv.id);
+    const payFn = byHandle.get("t-pay-tx")!;
+    const activePay = await withTx(s.db, tx => createPaymentCustomization(tx, s.orgId, owner, {
+      title: "Manifest Payment", enabled: true, functionId: payFn.id, functionVersion: payFn.version, functionHandle: payFn.handle,
+    }));
+    assert.ok(activePay.id);
+
+    const v2 = await s.ok("POST", "/apps/inspect-source", { source: "northwind/all-targets-app@1.1.0", appId });
+    await s.ok("POST", `/apps/${appId}/upgrade-source`, {
+      source: "northwind/all-targets-app@1.1.0",
+      expectedSha: v2.pinnedSha,
+      expectedManifestSha256: v2.manifestSha256,
+      acknowledgeDiffHash: v2.diffHash,
+    });
+    const listed2 = (await s.ok("GET", "/functions")).functions.filter((f: { appId?: string }) => f.appId === appId);
+    assert.deepEqual(listed2.map((f: { handle: string }) => f.handle).sort(), ["t-cart-tx", "t-line-disc", "t-validate"]);
+
+    await s.ok("POST", `/apps/${appId}/uninstall`, {});
+    const listed3 = (await s.ok("GET", "/functions")).functions.filter((f: { appId?: string }) => f.appId === appId);
+    assert.equal(listed3.length, 0);
   });
 
   test("a source upgrade retains explicit app payment modules and cannot switch an enabled rule past the shop limit", async () => {

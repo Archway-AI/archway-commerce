@@ -36,13 +36,14 @@ async function setup(t: TestContext, provider: "nmi" | "authorizenet", scenario:
   const account = await registerPaymentAccount(db, orgId, { paymentProvider: provider, merchantRef: "test", accepting: true, live: false });
   const merchant = await registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: "test", currency: "CAD" });
   await db.update(shops).set({ defaultPaymentAccountId: account.id, defaultPaymentProvider: provider });
-  const settings = { ...settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: provider, NMI_SECURITY_KEY: "fixture", NMI_TOKENIZATION_KEY: "public",
+  const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
+  const settings = { ...settingsFromEnv({ ...expEnv, PAYMENTS_PRIMARY_PROVIDER: provider, NMI_SECURITY_KEY: "fixture", NMI_TOKENIZATION_KEY: "public",
     NMI_WEBHOOK_SIGNING_KEY: "signing", NMI_ENVIRONMENT: "sandbox", AUTHORIZENET_API_LOGIN_ID: "test-login",
     AUTHORIZENET_TRANSACTION_KEY: "test-key", AUTHORIZENET_CLIENT_KEY: "public", AUTHORIZENET_SIGNATURE_KEY: "ab".repeat(64),
     AUTHORIZENET_ENVIRONMENT: "sandbox" }), commerce: { currency: "CAD" } };
   const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }], [], "buyer@example.com",
     { address1: "1 Test St", city: "Toronto", country: "CA", province: "ON", zip: "M5V 2T6" });
-  const deps = checkoutDepsFromEnv({}, settings);
+  const deps = checkoutDepsFromEnv(expEnv, settings);
   const prepared = await withOrg(orgId, () => prepareCheckout(db, deps, cart.token, cart.key, { hostedCard: { provider, live: false } }));
   assert.equal(prepared.kind, "created");
   const { checkoutId, totalMinor, hostedCardRoute: route } = prepared.checkout;
@@ -59,7 +60,7 @@ async function setup(t: TestContext, provider: "nmi" | "authorizenet", scenario:
       { fetch: anet.fetch, now: clock });
   const session = await value(gateway.createSession({ checkoutId, key: randomUUID(), amount: { minor: totalMinor, currency: "CAD" },
     capture: scenario === "manual" ? "manual" : "auto", method: "embedded", snapshotId: checkoutId, returnUrl: "https://example.test" }, options));
-  const drain = () => drainProviderEvents(db, { scheduledRegistry: async () => new Map([[merchant.id, gateway]]) }, orgId);
+  const drain = () => drainProviderEvents(db, { scheduledRegistry: async () => new Map([[merchant.id, gateway]]) }, orgId, undefined, undefined, undefined, expEnv);
   const processor = provider === "nmi" ? nmi : anet;
   processor.timeoutNext = scenario === "lost";
   const response = await gateway.confirm({ key: randomUUID(), sessionId: session.id, token: provider === "nmi" ? "fixture-token"
@@ -75,7 +76,7 @@ async function setup(t: TestContext, provider: "nmi" | "authorizenet", scenario:
   }
   const payment = response.ok ? response.value : await value(gateway.retrieveSessionStatus(session.id, options));
   const paymentId = payment.paymentId!;
-  const app = webhookRoutes(db, deps);
+  const app = webhookRoutes(db, deps, undefined, { env: expEnv });
   const post = async (body: string, mode: "original" | "tampered" | "unconfigured" | "retired" = "original", config = settings) => {
     const headers = new Headers();
     if (provider === "nmi") {

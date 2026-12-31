@@ -12,6 +12,7 @@ import { ga4Adapter, metaAdapter } from "../serverevents/adapters.ts";
 import type { ProviderRequest } from "../serverevents/port.ts";
 import { purchaseEventId } from "../../packages/pixel/src/ids.ts";
 import { setLogSink } from "../ops/log.ts";
+import { createApp, createShopApp, opsDepsFromEnv } from "../server.ts";
 import { randomUUIDv7 } from "node:crypto";
 import { shopNumber } from "./clients.ts";
 import { ADMIN_TOKEN, customerApp, newClient, query, signIn } from "./test-support.ts";
@@ -613,6 +614,64 @@ describe("customer account", () => {
       const customer = await customerOf("data@example.com");
       const res = await c.app.request(`/admin/v1/orgs/${shop.orgId}/customers/${customer.id}/privacy/redact`, { method: "POST", body: "{}" });
       assert.equal(res.status, 401);
+    });
+  });
+
+  describe("CORS on Customer Account GraphQL and OIDC endpoints", () => {
+    test("answers OPTIONS preflight and sets Access-Control-Allow-Origin for browser PKCE flows on createApp and createShopApp", async () => {
+      const origin = "https://storefront.example.com";
+      const shopNum = shopNumber(shop.orgId);
+      const prevClock = c.clock.now;
+      c.clock.now = Date.now();
+      let tokens: Awaited<ReturnType<typeof signIn>>["tokens"];
+      try {
+        ({ tokens } = await signIn(c, client, "cors-buyer@example.com"));
+      } finally {
+        c.clock.now = prevClock;
+      }
+      const env = { ARCHWAY_CUSTOMER_SECRET: "customer-secret-for-cors-test-0123456789abcdef", ARCHWAY_PUBLIC_URL: "https://api.example.com" };
+      const singleApp = await createApp(t.db, undefined, opsDepsFromEnv(env, t.db));
+      const shopApp = await createShopApp(t.db, {
+        env,
+        forShop(_orgId, _checkout, ops) {
+          ops.customer = { ...ops.customer!, secret: env.ARCHWAY_CUSTOMER_SECRET };
+        },
+      });
+      const endpoints = [
+        { path: `/${shopNum}/account/customer/api/2026-10/graphql`, method: "POST" },
+        { path: `/authentication/${shopNum}/oauth/token`, method: "POST" },
+        { path: `/authentication/${shopNum}/oauth/logout`, method: "POST" },
+        { path: `/.well-known/openid-configuration`, method: "GET" },
+      ];
+      for (const app of [singleApp, shopApp]) {
+        for (const { path, method } of endpoints) {
+          const preflight = await app.request(path, {
+            method: "OPTIONS",
+            headers: {
+              origin,
+              "access-control-request-method": method,
+              "access-control-request-headers": "authorization, content-type",
+            },
+          });
+          assert.equal(preflight.status, 204, `${path} OPTIONS should return 204`);
+          assert.equal(preflight.headers.get("access-control-allow-origin"), "*", `${path} ACAO`);
+          const allowHeaders = (preflight.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+          assert.ok(allowHeaders.includes("authorization"), `${path} must allow Authorization header, got ${allowHeaders}`);
+          assert.ok(allowHeaders.includes("content-type"), `${path} must allow Content-Type header, got ${allowHeaders}`);
+        }
+        const gql = await app.request(`/${shopNum}/account/customer/api/2026-10/graphql`, {
+          method: "POST",
+          headers: { origin, "content-type": "application/json", authorization: tokens.access_token },
+          body: JSON.stringify({ query: "{ customer { emailAddress { emailAddress } } }" }),
+        });
+        assert.equal(gql.status, 200);
+        assert.equal(gql.headers.get("access-control-allow-origin"), "*");
+        const gqlBody = await gql.json() as { data?: { customer?: { emailAddress?: { emailAddress?: string } } } };
+        assert.equal(gqlBody.data?.customer?.emailAddress?.emailAddress, "cors-buyer@example.com");
+      }
+      const discovery = await singleApp.request(`/authentication/${shopNum}/.well-known/openid-configuration`, { headers: { origin } });
+      assert.equal(discovery.status, 200);
+      assert.equal(discovery.headers.get("access-control-allow-origin"), "*");
     });
   });
 });

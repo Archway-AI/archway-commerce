@@ -9,6 +9,7 @@ import { prepared } from "../db/prepared.ts";
 import type { shopSecrets } from "../db/schema.ts";
 import type { LandedCostFailMode, LandedCostProviderId, LandedCostRefundPolicy } from "../landed-cost/port.ts";
 import { logger } from "../ops/log.ts";
+import { areExperimentalAdaptersEnabled, isExperimentalProvider } from "../payments/experimental.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 import type { ShopRouteDeps } from "../server.ts";
 import { parseFastlaneDomains } from "./fastlane-domains.ts";
@@ -449,6 +450,7 @@ export const fraudEnvironmentLabels = (env: NodeJS.ProcessEnv): Readonly<Record<
 
 /** What the process environment says today: one set of values, for the one shop. */
 export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
+  const experimental = areExperimentalAdaptersEnabled(env);
   const domains = env.BRAINTREE_FASTLANE_DOMAINS;
   const roots = domains === undefined ? undefined : parseFastlaneDomains(domains);
   if (domains !== undefined && !roots) throw new Error("BRAINTREE_FASTLANE_DOMAINS must contain comma-separated lowercase registrable root domains");
@@ -456,6 +458,9 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
   if (venmoProfileId !== undefined && !isVenmoProfileId(venmoProfileId)) {
     throw new Error("BRAINTREE_VENMO_PROFILE_ID must be up to 64 letters, digits, underscores or hyphens");
   }
+  const primary = PAYMENT_PROVIDERS.find(provider => provider === env.PAYMENTS_PRIMARY_PROVIDER);
+  const taxProvider = env.TAX_PROVIDER;
+  const fraudProvider = knownFraudValue("fraud.provider", env.FRAUD_PROVIDER);
   return {
     commerce: {},
     onlineStore: {},
@@ -491,25 +496,42 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
       tiktokPixelCode: env.TIKTOK_PIXEL_CODE, tiktokEventsToken: env.TIKTOK_EVENTS_TOKEN, segmentWriteKey: env.SEGMENT_WRITE_KEY,
     },
     media: {},
-    payments: { captureMethod: CAPTURE_METHODS.find(method => method === env.PAYMENTS_CAPTURE_METHOD) ?? "automatic", primary: PAYMENT_PROVIDERS.find(provider => provider === env.PAYMENTS_PRIMARY_PROVIDER), walletProvider: env.PAYMENTS_WALLET_PROVIDER },
-    tax: { provider: env.TAX_PROVIDER },
+    payments: {
+      captureMethod: CAPTURE_METHODS.find(method => method === env.PAYMENTS_CAPTURE_METHOD) ?? "automatic",
+      primary: primary && (!isExperimentalProvider(primary) || experimental) ? primary : undefined,
+      walletProvider: env.PAYMENTS_WALLET_PROVIDER,
+    },
+    tax: { provider: taxProvider && (!isExperimentalProvider(taxProvider) || experimental) ? taxProvider : undefined },
     zonos: {
-      apiToken: env.ZONOS_API_TOKEN, accountNumber: env.ZONOS_ACCOUNT_NUMBER,
-      environment: providerEnvironment("zonos", env.ZONOS_ENVIRONMENT),
+      apiToken: experimental ? env.ZONOS_API_TOKEN : undefined,
+      accountNumber: experimental ? env.ZONOS_ACCOUNT_NUMBER : undefined,
+      environment: experimental ? providerEnvironment("zonos", env.ZONOS_ENVIRONMENT) : undefined,
     },
     landedCost: {
       provider: "none", ddpCountries: undefined, nonDdpPolicy: "dap_silent", failMode: "fail_closed",
       refundPolicy: "refund_on_return", commitDeadlineHours: 24, allowProviderClassification: false,
     },
     avalara: {
-      accountId: env.AVALARA_ACCOUNT_ID, licenseKey: env.AVALARA_LICENSE_KEY, companyCode: env.AVALARA_COMPANY_CODE,
-      environment: providerEnvironment("avalara", env.AVALARA_ENVIRONMENT),
+      accountId: experimental ? env.AVALARA_ACCOUNT_ID : undefined,
+      licenseKey: experimental ? env.AVALARA_LICENSE_KEY : undefined,
+      companyCode: experimental ? env.AVALARA_COMPANY_CODE : undefined,
+      environment: experimental ? providerEnvironment("avalara", env.AVALARA_ENVIRONMENT) : undefined,
     },
-    anrok: { apiKey: env.ANROK_API_KEY, environment: providerEnvironment("anrok", env.ANROK_ENVIRONMENT) },
-    signifyd: { apiKey: env.SIGNIFYD_API_KEY, environment: knownFraudValue("signifyd.environment", env.SIGNIFYD_ENVIRONMENT) },
-    nofraud: { apiKey: env.NOFRAUD_API_KEY, webhookSecret: env.NOFRAUD_WEBHOOK_SECRET, environment: knownFraudValue("nofraud.environment", env.NOFRAUD_ENVIRONMENT) },
+    anrok: {
+      apiKey: experimental ? env.ANROK_API_KEY : undefined,
+      environment: experimental ? providerEnvironment("anrok", env.ANROK_ENVIRONMENT) : undefined,
+    },
+    signifyd: {
+      apiKey: experimental ? env.SIGNIFYD_API_KEY : undefined,
+      environment: experimental ? knownFraudValue("signifyd.environment", env.SIGNIFYD_ENVIRONMENT) : undefined,
+    },
+    nofraud: {
+      apiKey: experimental ? env.NOFRAUD_API_KEY : undefined,
+      webhookSecret: experimental ? env.NOFRAUD_WEBHOOK_SECRET : undefined,
+      environment: experimental ? knownFraudValue("nofraud.environment", env.NOFRAUD_ENVIRONMENT) : undefined,
+    },
     fraud: {
-      provider: knownFraudValue("fraud.provider", env.FRAUD_PROVIDER),
+      provider: fraudProvider && (!isExperimentalProvider(fraudProvider) || experimental) ? fraudProvider : undefined,
       holdUntilDecision: knownFraudValue("fraud.holdUntilDecision", env.FRAUD_HOLD_UNTIL_DECISION),
       preAuthEnabled: knownFraudValue("fraud.preAuthEnabled", env.FRAUD_PRE_AUTH_ENABLED),
       preAuthTimeoutMs: env.FRAUD_PRE_AUTH_TIMEOUT_MS !== undefined && isFraudPreAuthTimeoutMs(env.FRAUD_PRE_AUTH_TIMEOUT_MS) ? env.FRAUD_PRE_AUTH_TIMEOUT_MS : undefined,
@@ -524,22 +546,26 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv): ShopSettings {
       privateKey: env.BRAINTREE_PRIVATE_KEY, environment: providerEnvironment("braintree", env.BRAINTREE_ENVIRONMENT), venmoProfileId,
     },
     nmi: {
-      securityKey: env.NMI_SECURITY_KEY,
-      tokenizationKey: env.NMI_TOKENIZATION_KEY,
-      webhookSigningKey: env.NMI_WEBHOOK_SIGNING_KEY,
-      environment: providerEnvironment("nmi", env.NMI_ENVIRONMENT),
+      securityKey: experimental ? env.NMI_SECURITY_KEY : undefined,
+      tokenizationKey: experimental ? env.NMI_TOKENIZATION_KEY : undefined,
+      webhookSigningKey: experimental ? env.NMI_WEBHOOK_SIGNING_KEY : undefined,
+      environment: experimental ? providerEnvironment("nmi", env.NMI_ENVIRONMENT) : undefined,
     },
     paypal: { clientId: undefined, clientSecret: undefined, merchantId: undefined, webhookId: undefined, environment: undefined },
     authorizenet: {
-      apiLoginId: env.AUTHORIZENET_API_LOGIN_ID,
-      transactionKey: env.AUTHORIZENET_TRANSACTION_KEY,
-      clientKey: env.AUTHORIZENET_CLIENT_KEY,
-      signatureKey: isAuthorizeNetSignatureKey(env.AUTHORIZENET_SIGNATURE_KEY) ? env.AUTHORIZENET_SIGNATURE_KEY : undefined,
-      environment: providerEnvironment("authorizenet", env.AUTHORIZENET_ENVIRONMENT),
+      apiLoginId: experimental ? env.AUTHORIZENET_API_LOGIN_ID : undefined,
+      transactionKey: experimental ? env.AUTHORIZENET_TRANSACTION_KEY : undefined,
+      clientKey: experimental ? env.AUTHORIZENET_CLIENT_KEY : undefined,
+      signatureKey: experimental && isAuthorizeNetSignatureKey(env.AUTHORIZENET_SIGNATURE_KEY) ? env.AUTHORIZENET_SIGNATURE_KEY : undefined,
+      environment: experimental ? providerEnvironment("authorizenet", env.AUTHORIZENET_ENVIRONMENT) : undefined,
     },
     adyen: {
-      merchantAccount: env.ADYEN_MERCHANT_ACCOUNT, clientKey: env.ADYEN_CLIENT_KEY, apiKey: env.ADYEN_API_KEY, hmacKey: env.ADYEN_HMAC_KEY,
-      environment: providerEnvironment("adyen", env.ADYEN_ENVIRONMENT), livePrefix: env.ADYEN_LIVE_PREFIX,
+      merchantAccount: experimental ? env.ADYEN_MERCHANT_ACCOUNT : undefined,
+      clientKey: experimental ? env.ADYEN_CLIENT_KEY : undefined,
+      apiKey: experimental ? env.ADYEN_API_KEY : undefined,
+      hmacKey: experimental ? env.ADYEN_HMAC_KEY : undefined,
+      environment: experimental ? providerEnvironment("adyen", env.ADYEN_ENVIRONMENT) : undefined,
+      livePrefix: experimental ? env.ADYEN_LIVE_PREFIX : undefined,
     },
   };
 }

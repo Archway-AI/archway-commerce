@@ -16,7 +16,7 @@ import { checkoutPaymentReadiness, paymentRoutesSql, paymentRulesSql, type Check
 import type { CheckoutCandidate } from "../checkout/routing.ts";
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
-import { areExperimentalAdaptersEnabled } from "../payments/experimental.ts";
+import { areExperimentalAdaptersEnabled, experimentalAdapterMessage, isExperimentalProvider } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 import { isLiveStripeKey, paymentsFromSettings } from "./payments.ts";
@@ -40,6 +40,10 @@ export function providerReadiness(s: ShopSettings, env: NodeJS.ProcessEnv): Reco
   const of = (provider: ConsoleProvider, configured: boolean, live: boolean, problems: string[]): ProviderReadiness => {
     const livePaymentsAllowed = isLivePaymentsAllowed(provider, env);
     if (configured && live && !livePaymentsAllowed) problems.push("Live payments are off for this deployment.");
+    if (isExperimentalProvider(provider) && !areExperimentalAdaptersEnabled(env)) {
+      if (configured) problems.push(experimentalAdapterMessage(provider));
+      return { configured, live, livePaymentsAllowed, usable: false, problems };
+    }
     return { configured, live, livePaymentsAllowed, usable: configured && problems.length === 0, problems };
   };
   const credentials = (id: "paypal" | "nmi" | "authorizenet" | "zonos" | "signifyd" | "nofraud", keys: (string | undefined)[]) => {
@@ -103,6 +107,9 @@ export function taxReadiness(s: ShopSettings, env: NodeJS.ProcessEnv, provider =
     // Both are settings choices, but neither has a checkout adapter in shop/payments.ts.
     return { provider, configured: false, mode: null, liveAllowed, usable: false, problems: ["This tax engine is unavailable at checkout."] };
   }
+  if (!areExperimentalAdaptersEnabled(env)) {
+    return { provider, configured: false, mode: null, liveAllowed, usable: false, problems: [experimentalAdapterMessage(provider)] };
+  }
 
   const { environment } = s[provider];
   const mode = environment === "production" ? "live" : environment === "sandbox" ? "test" : null;
@@ -120,6 +127,7 @@ export function taxReadiness(s: ShopSettings, env: NodeJS.ProcessEnv, provider =
 }
 
 const GIFT_CARDS = { id: "gift_cards", name: "Gift cards", enabled: true, detail: "Always available at checkout." };
+const GIFT_CARDS_STRIPE_REQUIRED = { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." };
 const MANUAL = { id: "manual", name: "Manual payments", enabled: true, detail: "Staff can mark a draft order as paid." };
 const walletMethods = (enabled: boolean) => [
   { id: "paypal", name: "PayPal", enabled, detail: "Through Braintree." },
@@ -370,7 +378,7 @@ export function buildPaymentsView(input: {
       /** What the merchant must fix, in plain words; never a credential or account number. */
       problems: [...new Set(problems)],
     },
-    methods: [...methods, GIFT_CARDS, MANUAL],
+    methods: [...methods, GIFT_CARDS_STRIPE_REQUIRED, MANUAL],
     capture,
   };
 }

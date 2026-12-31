@@ -262,6 +262,37 @@ describe("archway.app.v1 manifest validator", () => {
     assert.ok(oauthRes.warnings.some((w) => w.includes("read_customers")));
   });
 
+  test("accepts all 8 documented Commerce Wasm function targets", () => {
+    const targets = [
+      { handle: "fn-line-disc", target: "cart.lines.discounts.generate.run", discountClasses: ["PRODUCT", "ORDER"] },
+      { handle: "fn-ship-disc", target: "cart.delivery-options.discounts.generate.run", discountClasses: ["SHIPPING"] },
+      { handle: "fn-cart-transform", target: "cart.transform.run" },
+      { handle: "fn-validation", target: "cart.validations.generate.run" },
+      { handle: "fn-deliv-cust", target: "purchase.delivery-customization.run" },
+      { handle: "fn-deliv-transform", target: "cart.delivery-options.transform.run" },
+      { handle: "fn-pay-cust", target: "purchase.payment-customization.run" },
+      { handle: "fn-pay-transform", target: "cart.payment-methods.transform.run" },
+    ];
+    const manifest = baseZeroHostManifest({
+      extends: {
+        commerce: {
+          required: true,
+          functions: targets.map((t) => ({
+            ...t,
+            title: t.handle,
+            wasm: `dist/${t.handle}.wasm`,
+            sha256: SAMPLE_WASM_SHA,
+            inputQuery: `functions/${t.handle}.graphql`,
+          })),
+        },
+      },
+    });
+    const res = validateAppManifest(manifest);
+    assert.equal(res.ok, true, res.ok ? "" : res.errors.join("; "));
+    if (!res.ok) return;
+    assert.equal(res.manifest.extends.commerce?.functions?.length, 8);
+  });
+
   test("names the rejected Function and nested setting during manifest inspection", () => {
     const manifest = baseZeroHostManifest();
     const fn = manifest.extends.commerce.functions[0];

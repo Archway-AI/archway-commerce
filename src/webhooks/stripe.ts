@@ -895,11 +895,11 @@ export function webhookRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, opt
       logger.warn("webhook.stripe.payments_shop_mismatch", { provider: "stripe", requestedOrg: orgId });
       return c.json({ error: paymentsShopMessage, code: PAYMENTS_SHOP_CODE }, 503);
     }
-    if (provider === "nmi") return receiveNmiWebhook(db, orgId, c.req.raw);
-    if (provider === "authorizenet") return receiveAuthorizeNetWebhook(db, orgId, c.req.raw);
+    if (provider === "nmi") return receiveNmiWebhook(db, orgId, c.req.raw, opts.env);
+    if (provider === "authorizenet") return receiveAuthorizeNetWebhook(db, orgId, c.req.raw, opts.env);
     if (provider === "braintree") return receiveBraintreeWebhook(db, orgId, c.req.raw);
     // Adyen Standard notifications: their own verifier and receipt store (src/webhooks/payments.ts), never Stripe's signature path.
-    if (provider === "adyen") return receiveAdyenWebhook(db, c, deps, orgId);
+    if (provider === "adyen") return receiveAdyenWebhook(db, c, deps, orgId, opts.env);
     // The event's bare reads share read-only transactions of the shop (withReadOnlyOrgTx): reads sent together or straight after one another bind
     // the org once instead of each sending its own begin, bind and commit. The event's transaction (receiveEvent's withTx, whose commit is timed),
     // every write and every Stripe call run as before, and no read transaction stays open across one.
@@ -1041,7 +1041,7 @@ export function webhookRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, opt
     if (!orgId) return c.json({ error: "unknown org" }, 404);
     setOrgId(orgId);
     if (!servesShop(deps.paymentsShop, orgId)) return c.json({ error: paymentsShopMessage, code: PAYMENTS_SHOP_CODE }, 503);
-    try { return await receiveFraudWebhook(db, orgId, provider, c.req.raw); }
+    try { return await receiveFraudWebhook(db, orgId, provider, c.req.raw, undefined, opts.env); }
     catch { return c.json({ error: "fraud event unavailable" }, 503); }
   });
   app.post("/webhooks/payments/:provider/:orgId", async c => {

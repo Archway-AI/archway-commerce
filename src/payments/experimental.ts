@@ -77,6 +77,16 @@ export function assertExperimentalSettingsAllowed(
       });
     }
   }
+  for (const [field, value] of Object.entries(patch)) {
+    if (value === null || value === undefined) continue;
+    const provider = field.split(".")[0] ?? "";
+    if (isExperimentalProvider(provider)) {
+      throw new UserError(422, experimentalAdapterMessage(provider), {
+        field,
+        code: "EXPERIMENTAL_ADAPTER_DISABLED",
+      });
+    }
+  }
 }
 
 export function assertExperimentalSecretAllowed(name: string, env?: NodeJS.ProcessEnv): void {

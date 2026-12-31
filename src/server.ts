@@ -542,6 +542,29 @@ function routeDeps(db: Db, checkout: CheckoutDeps, ops: OpsDeps) {
 
 export type ShopRouteDeps = ReturnType<typeof routeDeps>;
 
+const CUSTOMER_ACCOUNT_CORS_PATHS = [
+  "/:shopId{[0-9]{1,18}}/account/customer/api/:version/graphql",
+  "/authentication/:shopId{[0-9]{1,18}}/oauth/token",
+  "/authentication/:shopId{[0-9]{1,18}}/oauth/logout",
+  "/authentication/:shopId{[0-9]{1,18}}/oauth/revoke",
+  "/authentication/:shopId{[0-9]{1,18}}/logout",
+  "/authentication/:shopId{[0-9]{1,18}}/.well-known/openid-configuration",
+  "/authentication/:shopId{[0-9]{1,18}}/.well-known/jwks.json",
+  "/.well-known/openid-configuration",
+  "/.well-known/customer-account-api",
+  "/.well-known/oauth-authorization-server/authentication/:shopId{[0-9]{1,18}}",
+] as const;
+
+function registerCustomerAccountCors(app: Hono, exposeHeaders: string[]) {
+  const middleware = cors({
+    origin: "*",
+    allowHeaders: ["Authorization", "Content-Type", "*"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
+    exposeHeaders,
+  });
+  for (const path of CUSTOMER_ACCOUNT_CORS_PATHS) app.use(path, middleware);
+}
+
 function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, options: {
   logRequests?: boolean;
   scoped?: boolean;
@@ -560,10 +583,11 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.use("*", orgScope());
   if (options.tenantLimit) app.use("*", options.tenantLimit);
   app.use("*", strictTransportSecurity);
-  // CORS is for the Storefront API only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
+  // CORS is for the Storefront API and Customer Account OIDC/GraphQL endpoints only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
   // be readable from another site's script.
   app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders: ["x-request-id", "X-Shopify-API-Version"] }));
   app.use("/storefront/v1/back-in-stock", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders: ["x-request-id"] }));
+  registerCustomerAccountCors(app, ["x-request-id", "X-Shopify-API-Version"]);
 
   app.onError(onServerError);
   app.notFound((c) => c.json(c.req.path.startsWith("/admin/") ? errorBody(404, "not found") : { error: "not found" }, 404));
@@ -887,6 +911,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   const exposeHeaders = ["x-request-id", "X-Shopify-API-Version"];
   if (tenantLimit) exposeHeaders.push("Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset");
   app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders }));
+  registerCustomerAccountCors(app, exposeHeaders);
   registerConsoleExchange(app, db, governance, env);
   registerTlsAsk(app, db, env);
   app.route("/", demoPlaceholderRoutes());

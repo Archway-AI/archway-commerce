@@ -63,9 +63,16 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   }));
 
   // Transfers
-  app.get(`${org}/inventory/transfers`, read(async (db, orgId, c) => ({ inventoryTransfers: await readTransfers(db, orgId, { status: c.req.query("status"), limit: Number(c.req.query("limit") ?? 50) || 50 }) })));
+  app.get(`${org}/inventory/transfers`, read(async (db, orgId, c) => {
+    const rawLimit = c.req.query("limit");
+    return readTransfers(db, orgId, {
+      status: c.req.query("status"),
+      after: c.req.query("after"),
+      limit: rawLimit !== undefined && rawLimit.trim() !== "" ? Number(rawLimit) : undefined,
+    });
+  }));
   app.get(`${org}/inventory/transfers/:transferId`, read(async (db, orgId, c) => {
-    const [t] = await readTransfers(db, orgId, { id: id(c, "transferId"), limit: 1 });
+    const { inventoryTransfers: [t] } = await readTransfers(db, orgId, { id: id(c, "transferId"), limit: 1 });
     if (!t) throw new WriteError(404, "Transfer not found");
     return { inventoryTransfer: t };
   }));

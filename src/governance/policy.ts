@@ -41,6 +41,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.shop.create": { level: 1 },
   "cm.shop.disable": { level: 1 },
   "cm.shop.settings_update": { level: 1 },
+  "cm.shop.rotate_storefront_token": { level: 2 },
   "cm.shop.secret_set": { level: 1 },
   "cm.product.create": { level: 2 },
   "cm.product.update": { level: 2 },
@@ -442,6 +443,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.function.install": { level: 1 },
   "cm.function.enable": { level: 2 },
   "cm.function.disable": { level: 2 },
+  "cm.function.delete": { level: 1 },
   "cm.cart_transform.create": { level: 2 },
   "cm.cart_transform.delete": { level: 2 },
   "cm.payment_customization.create": { level: 2 },
@@ -667,6 +669,9 @@ export function evaluate(rules: Rules, action: string, params: Params, actor: Ac
   }
   if (action === "cm.reconcile.dismiss" && !isOwnerPerson(actor)) {
     return { decision: "deny", reason: "Only an owner can dismiss a Payments check finding", level: 2, movesMoney, code: "owner_only" };
+  }
+  if (action === "cm.shop.rotate_storefront_token" && !isOwnerPerson(actor)) {
+    return { decision: "deny", reason: "Only a shop owner can rotate the storefront access token", level: 2, movesMoney, code: "owner_only" };
   }
   // Custom pixels: an owner's own, or an agent key's that an owner approves. A staff person and an app never.
   const ownerOnly = actionDef(action).ownerOnly === true;

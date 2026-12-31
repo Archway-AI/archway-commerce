@@ -57,6 +57,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.shop.create": E("Create a shop and issue its first staff key. Requires a platform credential.", "POST", "/admin/v1/platform/shops", obj({ name: str(), handle: str(), currency: str(), country: str(), myshopifyDomain: str("the permanent app-facing domain; default <handle>.<ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX or myshopify.com>") }, ["name", "handle"])),
   "cm.shop.disable": E("Disable a shop. Requires a platform credential.", "POST", "/admin/v1/platform/shops/{orgId}/disable", obj({ orgId: uuid })),
   "cm.shop.settings_update": E("Update public settings for this shop.", "PATCH", "/settings", obj({ settings: body("partial shop settings grouped by section") })),
+  "cm.shop.rotate_storefront_token": E("Rotate the shop's public Storefront API access token. Returns the new token once to a shop owner.", "POST", "/storefront-token/rotate", obj({})),
   "cm.config.apply": E("Apply a declarative archway.commerce.config.v1 document transactionally with expected revision, plan hash, and idempotency fencing; destructive pruning requires an authorized owner with explicit confirmation.", "POST", "/config/apply", obj({ config: body("archway.commerce.config.v1 envelope"), prune: bool(), authorizeDestructive: bool(), destructiveCount: int(), expectedRevision: str(), planHash: str(), idempotencyKey: str() }, ["config", "expectedRevision", "planHash"])),
   "cm.shop.secret_set": E("Replace one encrypted shop secret. The request records its opaque proposal reference.", "POST", "/settings/secrets", obj({ name: str(), ref: str() })),
   "cm.product.create": E("Create a product (Shopify ProductInput). `publishDate` (ISO 8601) schedules when it goes on sale.", "POST", "/products", create("ProductInput")),
@@ -528,6 +529,7 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
   "cm.function.install": E("Install a Shopify-compatible Wasm function (starts disabled).", "POST", "/functions", create("{ handle, title, apiType?, apiVersion?, target?, exportName?, inputQuery, wasmBase64, wasmSha256?, discountClasses?, combinesWith?, configuration? }")),
   "cm.function.enable": E("Enable an installed Wasm function.", "POST", "/functions/{functionId}/enable", obj({ id: uuid, expectedVersion: version })),
   "cm.function.disable": E("Disable an installed Wasm function.", "POST", "/functions/{functionId}/disable", obj({ id: uuid, expectedVersion: version })),
+  "cm.function.delete": E("Delete a standalone Wasm function. Refuses app-owned functions, which are removed when the owning app is uninstalled or upgraded.", "DELETE", "/functions/{functionId}", obj({ id: uuid, expectedVersion: version }, ["id"])),
   "cm.cart_transform.create": E("Activate a deployed cart transform for this app installation.", "POST", "/admin/api/2026-10/graphql.json", obj({ body: body("functionHandle, blockOnFailure and metafields") })),
   "cm.cart_transform.delete": E("Deactivate a cart transform for this app installation.", "POST", "/admin/api/2026-10/graphql.json", obj({ id: uuid })),
   "cm.payment_customization.create": E("Register an app payment customization.", "POST", "/admin/api/2026-10/graphql.json", create("PaymentCustomizationInput")),
@@ -657,7 +659,7 @@ const READS: { name: string; path: string; summary: string }[] = [
 /** Actions only a person asks for. They stay in the action manifest (the ledger and approvals name them) but are no tool of the operator agent, whose key can never be the one that asks. */
 export const PERSON_ONLY: ReadonlySet<string> = new Set([
   "cm.key.scope_grant", "cm.notification.test_send", "cm.notification.update", "cm.notification.revert", "cm.function.install", "cm.shop.create", "cm.shop.disable", "cm.shop.domain_set", "cm.shop.domain_remove", "cm.session.console_exchange",
-  "cm.shop.console_bind", "cm.shop.console_unbind", "cm.shop.key_rotate", "cm.shop.keys_destroy", "cm.key.mint", "cm.key.revoke", "cm.key.access_set", "cm.import.start", "cm.approval.close",
+  "cm.shop.console_bind", "cm.shop.console_unbind", "cm.shop.key_rotate", "cm.shop.keys_destroy", "cm.shop.rotate_storefront_token", "cm.key.mint", "cm.key.revoke", "cm.key.access_set", "cm.import.start", "cm.approval.close",
   "cm.approval.release_refund_reservation", "cm.giftcard.reissue_code", "cm.order.clear_line_tax_review", "cm.fraud.override_evaluation",
   "cm.landed_cost.waive_gate", "cm.landed_cost.recommit", "cm.orders.capture", "cm.orders.void",
   "cm.app.create", "cm.app.install_source", "cm.app.upgrade_source", "cm.app.update", "cm.app.install", "cm.app.uninstall", "cm.app.rotate_secret", "cm.app.webhook_subscribe", "cm.app.webhook_unsubscribe", "cm.app.webhook_update",

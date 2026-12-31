@@ -238,7 +238,7 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
           inputQuery: queryBuf.toString("utf8"),
           wasmBase64: wasmBuf.toString("base64"),
           wasmSha256: actualSha,
-        });
+        }, { allowDeferredAppId: true });
         functions.push(validated);
       } catch (error) {
         throw new SourceFetchError(

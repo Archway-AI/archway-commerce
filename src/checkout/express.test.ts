@@ -472,6 +472,34 @@ test("Braintree honors express wallet configuration with a no-op payment registr
   assert.equal(fake.sales.length, 2);
 });
 
+test("Braintree with Stripe Tax enabled disables express config, quotes, and sessions cleanly", async () => {
+  const { db } = t;
+  const shop = await seedShop(db);
+  const { orgId } = shop;
+  const credentials = { merchantId: "fake_bt_tax", merchantAccountId: "fake_cad_tax", privateKey: "fake_private", publicKey: "fake_public", environment: "sandbox" as const };
+  const account = await withOrg(orgId, () => registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true }));
+  const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" }));
+  await db.update(shops).set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id, taxMode: "stripe_tax" }).where(eq(shops.orgId, orgId));
+  const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
+  const gateway = braintreeGateway(db, route, credentials, { gateway: fake });
+  const app = testApp(db, fakeDeps(new FakeStripe(), { paymentsShop: orgId, braintreePrimary: true, braintreeLive: false,
+    registry: id => paymentGatewayRegistry(id, [gateway]) }));
+  const headers = { origin, "content-type": "application/json" };
+  const config = await (await app.request("/checkout/express/config", { headers })).json();
+  assert.equal(config.enabled, false);
+  assert.deepEqual(config.wallets, []);
+  for (const action of ["quote", "session"]) {
+    const response = await app.request("/checkout/express/" + action, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ variantId: "12", quantity: 1, shippingAddress: { ...address, address1: "1 Main St" }, wallet: "paypal", email: "buyer@example.com" }),
+    });
+    assert.equal(response.status, 409, `${action} must fail 409 WALLET_UNAVAILABLE, not 503`);
+    assert.equal((await response.json()).error.code, "WALLET_UNAVAILABLE");
+  }
+});
+
 test("tips are outside Stripe Tax on discounted express quotes and sessions", async () => {
   const { shop, post, item, stripe } = await fixture();
   await post("quote", { ...item, tip: { minor: 1 } }, 400);

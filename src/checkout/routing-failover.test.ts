@@ -6,6 +6,7 @@ import { withOrg } from "../db/org-scope.ts";
 import { checkouts, paymentAttempts, paymentRoutingFallbacks, paymentRoutingRules, shops } from "../db/schema.ts";
 import { setLogSink } from "../ops/log.ts";
 import { drainProviderEvents } from "../ops/provider-replay-worker.ts";
+import { withExperimentalEnv } from "../payments/experimental.ts";
 import { registerMerchantAccount, registerPaymentAccount, retirePaymentAccount } from "../payments/accounts.ts";
 import { adyenGateway } from "../payments/adyen-adapter.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
@@ -98,12 +99,13 @@ test("an open Braintree circuit binds Adyen before the first call and signed ref
   const item = w.adyen.notification({ eventCode: "AUTHORISATION", success: false, pspReference: "P123456789",
     merchantReference: session.reference, amount: session.amount, additionalData: { checkoutSessionId: session.id, refusalReasonCode: "12" } });
   const app = testApp(w.db, w.deps);
+  const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
   for (let i = 0; i < 2; i++) {
-    const response = await app.request(`/webhooks/payments/adyen/${w.orgId}`, {
+    const response = await withExperimentalEnv(expEnv, () => app.request(`/webhooks/payments/adyen/${w.orgId}`, {
       method: "POST", headers: { "content-type": "application/json" }, body: w.adyen.batch([item]),
-    });
+    }));
     assert.equal(response.status, 200);
-    await drainProviderEvents(w.db, w.deps, w.orgId);
+    await drainProviderEvents(w.db, w.deps, w.orgId, undefined, undefined, undefined, expEnv);
   }
   const attempts = await w.db.select().from(paymentAttempts);
   assert.equal(attempts.length, 1);

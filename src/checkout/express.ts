@@ -77,7 +77,7 @@ async function configuration(db: Db, deps: CheckoutDeps, orgId: string, settings
     } catch { provider = null; }
   } else if (primary !== "stripe" || deps.stripeAccount) provider = null;
   const taxProvider = checkoutTaxProvider(policy.taxProvider, policy.taxMode, deps.tax);
-  const taxSupported = taxProvider === "none" || (primary !== "paypal" && taxProvider === "stripe_tax" && (!deps.tax || deps.tax.id === "stripe_tax"));
+  const taxSupported = taxProvider === "none" || (primary === "stripe" && taxProvider === "stripe_tax" && (!deps.tax || deps.tax.id === "stripe_tax"));
   const enabled = taxSupported && settings.checkout.expressButtonsEnabled !== false &&
     (provider !== "adyen" || adyenExpressEnabled(captureMethod));
   const allowed = settings.checkout.expressWallets;
