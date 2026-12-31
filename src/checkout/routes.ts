@@ -1,6 +1,6 @@
 // Shopper-facing routes: the cart's checkout URL and the Stripe success page.
 import { buyerLinks } from "../digital/store.ts";
-import { braintreeMethods, customizedMethods } from "./payment-methods.ts";
+import { braintreeMethods, customizedMethods, type CheckoutPaymentMethod } from "./payment-methods.ts";
 import { expressCheckout } from "./express.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
@@ -106,6 +106,13 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   app.post("/checkout/express/quote", c => express.handle(c, "quote"));
   app.post("/checkout/express/session", c => express.handle(c, "session"));
   const reconciler = new StatusReconciler(db, deps, email, opts.reconcile, opts.events);
+  const paypalFunding = (currency: string, paymentMethods: readonly CheckoutPaymentMethod[] | null | undefined) => {
+    const wallets = deps.paypalWallets;
+    const offered = (["paypal", "venmo"] as const).filter(method =>
+      (method !== "venmo" || currency === "USD") && (!wallets?.length || wallets.includes(method)));
+    return customizedMethods(offered, paymentMethods, true, "ACCELERATED_CHECKOUT")
+      .flatMap(method => method === "paypal" ? ["paypal", "paylater"] : ["venmo"]);
+  };
 
   // Current content hashes from asset-names.ts are cached for good. The plain names keep the short
   // cache they had. A hash this release did not make (a page from another release, mid-deploy) gets today's bytes with the short cache, so nothing
@@ -217,11 +224,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       if (!confirm) {
         if (Object.keys(body).some(k => !["key", "sessionId", "revision"].includes(k))) return c.json({ error: "Invalid grant request" }, 400);
         const { clientId, live, merchantId } = deps.paypal;
-        const wallets = deps.paypalWallets;
-        const offered = (["paypal", "venmo"] as const).filter(method =>
-          (method !== "venmo" || checkout.currency === "USD") && (!wallets?.length || wallets.includes(method)));
-        const funding = customizedMethods(offered, checkout.paymentSelection?.paymentMethods, true, "ACCELERATED_CHECKOUT")
-          .flatMap(method => method === "paypal" ? ["paypal", "paylater"] : ["venmo"]);
+        const funding = paypalFunding(checkout.currency, checkout.paymentSelection?.paymentMethods);
         return c.json({ provider: "paypal", revision, live, clientId, merchantId, currency: checkout.currency, funding,
           intent: checkout.captureMethod === "automatic" ? "capture" : "authorize" });
       }
@@ -229,8 +232,10 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
           body.orderID !== sessionId || typeof body.email !== "string" || body.email.length > 254 || !isEmail(body.email))
         return c.json({ error: "Invalid payment submission" }, 400);
       const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), sessionId)
-        .catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
-      return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+        .catch(error => error?.reason === "landed_cost_unavailable" ? "stale" : "pending");
+      if (state === "pending") return c.json({ state });
+      if (state === "refused") return c.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, 402);
+      return c.json({ error: "Checkout no longer active" }, 409);
     }
     if (owned.provider === "nmi" || owned.provider === "authorizenet") {
       const { checkout, provider } = owned;
@@ -289,8 +294,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const instrument = await verifyInstrument(gateway, checkout, cards, origin, deps.threeDSecureSecret, body.nonce, body)
           .catch(() => undefined);
         if (!instrument) return c.json({ error: "Payment verification failed" }, 409);
-        const state = await confirmBraintree(db, gateway, checkout, body.email.trim(), body.nonce, body.deviceData, instrument).catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
-        return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+        const state = await confirmBraintree(db, gateway, checkout, body.email.trim(), body.nonce, body.deviceData, instrument)
+          .catch(error => error?.reason === "landed_cost_unavailable" ? "stale" : "pending");
+        if (state === "pending") return c.json({ state });
+        if (state === "refused") return c.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, 402);
+        return c.json({ error: "Checkout no longer active" }, 409);
       }
       const domains = cards.required || !methods.includes("card") ? undefined : await fastlaneDomainsFor(db, checkout.orgId, deps);
       const result = await gateway.clientToken({ sessionId, timeoutMs: GRANT_TIMEOUT_MS, retries: 0, domains });
@@ -299,6 +307,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       if (!current || current.checkout.id !== checkout.id || current.checkout.providerPaymentId || current.checkout.closeRequestedAt ||
           current.checkout.expiresAt <= new Date() || revisionOf(current.checkout) !== revision) return c.json({ error: "Checkout no longer active" }, 409);
       return c.json({ provider: "braintree", clientToken: result.value.clientToken, merchantAccountId: gateway.merchantAccountId, revision,
+        intent: checkout.captureMethod === "automatic" ? "capture" : "authorize",
         ...(domains || body.fastlane === true ? { fastlane: !!domains } : {}),
         ...(methods.includes("venmo") ? { venmo: venmoClientOptions(checkout, result.value.storeInVaultOnSuccess, gateway.venmoProfileId) } : {}) });
     }
@@ -518,12 +527,14 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const client = outcome.client ?? stripeClient(c.req.param("token") ?? "", deps.stripePublishableKey!);
         const addressAutocomplete = client.provider === "stripe" && deps.addressAutocomplete;
         const fraudDevice = checkoutFraudDevice(outcome.checkout, { enabled: deps.fraudDevice?.(orgId), live: client.live, key: deps.statusLinkSecret });
-        const paypalVenmo = client.methods?.some(m => m === "paypal" || m === "venmo");
+        const paypalVenmo = client.provider === "paypal"
+          ? paypalFunding(outcome.checkout.currency, outcome.checkout.paymentMethods).includes("venmo")
+          : client.methods?.some(m => m === "paypal" || m === "venmo");
         const fastlane = client.methods?.includes("fastlane");
         const csp = withThemeCsp(checkoutCsp(context.images, { provider: client.provider, live: client.live,
           tipping: outcome.checkout.tipping?.tippingEnabled, fraudDevice, fastlane, paypalVenmo, challengeOrigin: client.threeDSecure?.challengeOrigin, cspNonce: client.cspNonce, expressWallets: client.expressWallets,
           addressAutocomplete: hasAddressElement(outcome.checkout, addressAutocomplete), logoUrl: context.logoUrl }), theme, blocks,
-          origin => checkoutImageAllowed(origin, client.provider, client.provider === "braintree" && (fastlane || paypalVenmo)));
+          origin => checkoutImageAllowed(origin, client.provider, (client.provider === "braintree" && (fastlane || paypalVenmo)) || (client.provider === "paypal" && paypalVenmo)));
         c.header("Content-Security-Policy", pixels ? withPixelFrames(csp) : csp);
         if (client.provider !== "stripe") c.header("Link", CHECKOUT_MODULE_LINKS, { append: true });
         return c.html(checkoutPage({ checkout: outcome.checkout, clientSecret: outcome.clientSecret, sessionId: outcome.sessionId, stripeAccount: client.provider === "stripe" ? deps.stripeAccount : undefined, publishableKey: client.provider === "stripe" ? deps.stripePublishableKey! : "", fakeStripe: client.provider === "stripe" && !!deps.fakeStripeOrigin, storefrontUrl: deps.storefrontUrl, cartUrl: outcome.checkout.cancelUrl ?? deps.cartUrl, context, assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, countries: allowedCountries(outcome.checkout), acceptsMarketing: marketingChoice(outcome.checkout.attributes), emailMarketingEnabled: read.privacy?.checkoutEmailMarketingEnabled ?? true, addressAutocomplete, theme, blocks, pixels, client, fraudDevice }));
@@ -533,7 +544,13 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         if (outcome.commitMs !== undefined) appendServerTiming(c, "order-commit", outcome.commitMs);
         if (outcome.free && email) void deliverEmailsInBackground(db, email);
         if (outcome.free && opts.events) deliverWebhooksInBackground(db, opts.events, outcome.orgId ?? outcome.checkout?.orgId ?? routedShopOf(c.env)?.orgId);
-        return c.redirect(outcome.successUrl ?? outcome.checkout?.successUrl ?? thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId)), 303);
+        return c.redirect(
+          outcome.successUrl ?? outcome.checkout?.successUrl ??
+            (outcome.checkoutHandle
+              ? `${deps.checkoutOrigin}/orders/thanks?checkout_handle=${encodeURIComponent(outcome.checkoutHandle)}`
+              : thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId))),
+          303,
+        );
     }
   }
 
@@ -591,7 +608,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const pixels = analytics ? pagePixelsFrom(order.orgId, read.pixels, { name: state.shopName ?? "", currencyCode: order.currency }) : null;
         const csp = withThemeCsp(thanksCsp(images, { script: Boolean(analytics || blocks.interactive), connect: Boolean(analytics || blocks.interactive), logoUrl: state.logoUrl }), theme, blocks); // connect: the analytics beacon (collect.ts)
         c.header("Content-Security-Policy", pixels ? withPixelFrames(csp) : csp);
-        const paymentMethod = (!order.paymentProvider || order.paymentProvider === "stripe") && order.capturedMinor > 0n ? await orderPaymentMethod(db, deps.stripe, order) : null;
+        const paymentMethod = order.capturedMinor > 0n || (order.paymentProvider && order.paymentProvider !== "stripe" && order.authorizedMinor > 0n)
+          ? await orderPaymentMethod(db, deps.stripe, order) : null;
         const giftCards = read.giftPayments;
         // A card's full code shows for a day after it was issued, then only its last characters: the page needs no sign-in, and a code is money.
         // A held order shows none: its cards are void until a person releases the hold (src/giftcards/products.ts).

@@ -199,7 +199,10 @@ function providerDirectives(provider: PaymentProviderId, opts: CheckoutCspOption
   switch (provider) {
     case "paypal": {
       if (!opts.cspNonce || !NONCE.test(opts.cspNonce)) throw new CheckoutCspError("PayPal needs a fresh response nonce");
-      const hosts = ["https://www.paypal.com", ...(!live ? ["https://www.sandbox.paypal.com"] : []), "https://www.paypalobjects.com"];
+      const venmo = opts.paypalVenmo === true || opts.expressWallets?.includes("venmo") === true;
+      const hosts = venmo
+        ? PAYPAL_VENMO
+        : ["https://www.paypal.com", ...(!live ? ["https://www.sandbox.paypal.com"] : []), "https://www.paypalobjects.com"];
       const scripts = [...hosts, `'nonce-${opts.cspNonce}'`];
       return { script: scripts, frame: hosts, child: hosts, connect: hosts, img: hosts, style: scripts, formAction: "'none'" };
     }
@@ -265,7 +268,8 @@ export function checkoutCsp(images: PageContext["images"], opts: CheckoutCspOpti
   const provider = opts.provider === undefined ? "stripe" : opts.provider;
   if (opts.fastlane === true && provider !== "braintree") throw new CheckoutCspError("Fastlane requires Braintree");
   const add = providerDirectives(provider, opts);
-  const wallet = provider === "braintree" && (opts.paypalVenmo === true || opts.fastlane === true);
+  const wallet = (provider === "braintree" && (opts.paypalVenmo === true || opts.fastlane === true))
+    || (provider === "paypal" && (opts.paypalVenmo === true || opts.expressWallets?.includes("venmo") === true));
   const tenant = [...imageHosts(images), ...logoHosts(opts.logoUrl)].filter((origin) => checkoutImageAllowed(origin, provider, wallet));
   const fraud = opts.fraudDevice ? fraudDirectives(opts.fraudDevice.provider) : { script: [], connect: [], frame: [], img: [] };
   return [
