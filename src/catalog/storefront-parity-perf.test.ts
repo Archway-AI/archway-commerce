@@ -1,4 +1,4 @@
-// Storefront GraphQL Shopify parity & hot-path performance tests (Lane E4):
+// Storefront GraphQL Shopify parity and hot-path performance tests:
 // 1. products(query:) predicates: available_for_sale:true|false, status:active|draft, title:<term> / title:"quoted", negated -tag:/-vendor:/-product_type:/-title:/tag_not:.
 // 2. collections(query:) filtering (plain text, title:, handle:, negated, relevance sort).
 // 3. search(unavailableProducts: HIDE | LAST | SHOW) with multi-variant products, sortKey, reverse, and cursor pagination.
@@ -69,7 +69,7 @@ function captureStatements<T>(fn: () => Promise<T>): Promise<{ result: T; statem
   );
 }
 
-describe("Storefront parity traps & 10-28x hot-path performance (Lane E4)", () => {
+describe("Storefront parity and hot-path query performance", () => {
   let t: Awaited<ReturnType<typeof testDatabase>>;
   let shop: Shop;
   let otherShop: Shop;

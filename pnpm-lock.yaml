@@ -195,9 +195,6 @@ importers:
       '@archwayai/sender-port':
         specifier: 0.2.0
         version: 0.2.0
-      '@babel/parser':
-        specifier: ^7.29.17
-        version: 7.29.17
       '@csstools/css-tokenizer':
         specifier: 4.0.3
         version: 4.0.3
@@ -238,6 +235,9 @@ importers:
         specifier: 23.2.0
         version: 23.2.0(@types/node@26.6.11)
     devDependencies:
+      '@babel/parser':
+        specifier: ^7.29.17
+        version: 7.29.17
       '@shopify/admin-api-client':
         specifier: ^2.0.1
         version: 2.0.1
@@ -277,9 +277,6 @@ importers:
       '@base-ui/react':
         specifier: 1.9.0
         version: 1.9.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      '@tailwindcss/postcss':
-        specifier: 4.3.3
-        version: 4.3.3
       '@tiptap/extension-link':
         specifier: 3.35.1
         version: 3.35.1(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(@tiptap/pm@3.35.1)
@@ -307,9 +304,6 @@ importers:
       next:
         specifier: 16.5.0
         version: 16.5.0(@babel/core@7.29.17(supports-color@7.2.0))(@playwright/test@1.64.0)(@types/node@24.19.2)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
-      postcss:
-        specifier: 8.5.30
-        version: 8.5.30
       radix-ui:
         specifier: 1.8.1
         version: 1.8.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -322,13 +316,13 @@ importers:
       tailwind-merge:
         specifier: 3.7.0
         version: 3.7.0
-      tailwindcss:
-        specifier: 4.3.3
-        version: 4.3.3
     devDependencies:
       '@playwright/test':
         specifier: 1.64.0
         version: 1.64.0
+      '@tailwindcss/postcss':
+        specifier: 4.3.3
+        version: 4.3.3
       '@types/node':
         specifier: 24.19.2
         version: 24.19.2
@@ -344,6 +338,12 @@ importers:
       eslint-config-next:
         specifier: 16.5.0
         version: 16.5.0(@typescript-eslint/parser@8.75.0(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0)(typescript@5.9.3)
+      postcss:
+        specifier: 8.5.30
+        version: 8.5.30
+      tailwindcss:
+        specifier: 4.3.3
+        version: 4.3.3
       typescript:
         specifier: 5.9.3
         version: 5.9.3

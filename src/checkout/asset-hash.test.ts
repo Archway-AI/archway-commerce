@@ -2,6 +2,7 @@
 // the old names keep working with the short cache they had, for pages and proxies that still name them.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { ASSETS, assetUrl, hashedName, PROVIDER_ADAPTERS, providerAdapterUrl } from "./asset-names.ts";
 import { CHECKOUT_PAYMENT_METHODS, providerMethods } from "./payment-methods.ts";
 import { checkoutPage } from "./checkout-page.ts";
@@ -66,7 +67,7 @@ describe("content-hashed checkout assets", () => {
   });
 
   test("a hashed name is served with an immutable cache, the same bytes as the old name", async () => {
-    for (const name of ["checkout.js", "checkout.css", "tip.js", "tip.css", "express-embed.js", "hosted-card.js", "providers/braintree-3ds.js"] as const) {
+    for (const name of ["checkout.js", "checkout.css", "tip.js", "tip.css", "express-embed.js", "pixels.js", "thanks.js", "pending.js", "hosted-card.js", "providers/braintree-3ds.js"] as const) {
       const hashed = await app.request(assetUrl(name));
       assert.equal(hashed.status, 200, name);
       assert.equal(hashed.headers.get("cache-control"), IMMUTABLE);
@@ -94,8 +95,32 @@ describe("content-hashed checkout assets", () => {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "public, max-age=300");
     assert.equal(await res.text(), ASSETS["checkout.js"].body, "an unknown bundle hash still gets the generic loader");
-    assert.equal((await app.request("/checkout-assets/thanks.000000000000.js")).status, 404, "thanks.js has no hashed name");
+    assert.equal((await app.request("/checkout-assets/analytics.000000000000.js")).status, 404, "analytics.js has no hashed name");
     assert.equal((await app.request("/checkout-assets/checkout.zz.css")).status, 404);
+  });
+
+  test("checkout assets negotiate brotli and gzip with Vary: Accept-Encoding", async () => {
+    const url = assetUrl("checkout.js");
+    const rawRes = await app.request(url);
+    assert.equal(rawRes.status, 200);
+    assert.equal(rawRes.headers.get("vary"), "Accept-Encoding");
+    assert.equal(rawRes.headers.get("content-encoding"), null);
+    const rawText = await rawRes.text();
+
+    const brRes = await app.request(url, { headers: { "Accept-Encoding": "gzip, deflate, br" } });
+    assert.equal(brRes.status, 200);
+    assert.equal(brRes.headers.get("vary"), "Accept-Encoding");
+    assert.equal(brRes.headers.get("content-encoding"), "br");
+    const brBytes = Buffer.from(await brRes.arrayBuffer());
+    assert.ok(brBytes.byteLength < Buffer.byteLength(rawText, "utf8"), "brotli payload is smaller than raw");
+    assert.equal(brotliDecompressSync(brBytes).toString("utf8"), rawText);
+
+    const gzRes = await app.request(url, { headers: { "Accept-Encoding": "gzip;q=1.0, br;q=0" } });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers.get("content-encoding"), "gzip");
+    const gzBytes = Buffer.from(await gzRes.arrayBuffer());
+    assert.ok(gzBytes.byteLength < Buffer.byteLength(rawText, "utf8"), "gzip payload is smaller than raw");
+    assert.equal(gunzipSync(gzBytes).toString("utf8"), rawText);
   });
 
   test("the provider adapter has its own hashed name, served immutable, and its bytes are hashed into checkout.js's name too", async () => {

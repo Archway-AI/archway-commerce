@@ -33,8 +33,8 @@ import { validDeviceData } from "../payments/braintree-sdk.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { logoHosts, notCompletedPage, paidCartPage, refusalPage, unknownSessionPage } from "./pages.ts";
 import type { Brand } from "./pages.ts";
-import { ASSET_PATH, ASSETS, CHECKOUT_MODULE_LINKS, HASHED, isCurrentHash, PIXEL_RUNTIME, providerAdapterUrl, STRIPE_ENTRY } from "./asset-names.ts";
-import type { AssetName, HashedAsset, PaymentProviderId } from "./asset-names.ts";
+import { ASSET_PATH, CHECKOUT_MODULE_LINKS, compressedAsset, PIXEL_RUNTIME, providerAdapterUrl } from "./asset-names.ts";
+import type { PaymentProviderId } from "./asset-names.ts";
 import { adyenCheckoutPurchase } from "../payments/adyen-adapter.ts";
 import { adyenGatewayFor, adyenReturnUrl, adyenRouteOf, confirmAdyen, isCheckoutHandle, type AdyenReturn } from "./adyen.ts";
 import { fakeStripeRoutes } from "./fake-stripe-routes.ts";
@@ -119,14 +119,14 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // stale is cached for good. providers/ holds only the adapters the closed registry names; any other name there is a 404.
   app.get(`${ASSET_PATH}/:file{(?:providers/stripe|providers/braintree|providers/braintree-3ds|providers/adyen|providers/paypal|providers/nmi|providers/authorizenet|hosted-card|express-embed|tip|checkout|analytics|fields|thanks|pending|order-status|pixels)(?:\\.[0-9a-f]+)?\\.(?:js|css)}`, (c) => {
     const file = c.req.param("file");
-    const hashed = /^(.+)\.[0-9a-f]{12}\.(js|css)$/.exec(file);
-    const plain = hashed ? `${hashed[1]}.${hashed[2]}` : file;
-    if (hashed && !HASHED.includes(plain as HashedAsset)) return c.notFound();
-    const asset = file === STRIPE_ENTRY.file ? STRIPE_ENTRY : (ASSETS as Record<string, (typeof ASSETS)[AssetName]>)[plain];
+    const asset = compressedAsset(file, c.req.header("accept-encoding"));
     if (!asset) return c.notFound();
+    const plain = file.replace(/\.[0-9a-f]{12}(\.(?:js|css))$/, "$1");
     if (plain === "express-embed.js") c.header("Access-Control-Allow-Origin", "*");
-    c.header("Content-Type", asset.type);
-    c.header("Cache-Control", asset === STRIPE_ENTRY || (hashed && isCurrentHash(plain as HashedAsset, file)) ? "public, max-age=31536000, immutable" : "public, max-age=300");
+    c.header("Content-Type", asset.contentType);
+    c.header("Cache-Control", asset.cacheControl);
+    c.header("Vary", "Accept-Encoding");
+    if (asset.encoding) c.header("Content-Encoding", asset.encoding);
     c.header("X-Content-Type-Options", "nosniff");
     return c.body(asset.body);
   });

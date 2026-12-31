@@ -115,15 +115,17 @@ const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
 const SHORT_CACHE = "public, max-age=300";
 
 type CompressedEntry = {
-  raw: Uint8Array;
-  br: Uint8Array;
-  gzip: Uint8Array;
+  raw: Uint8Array<ArrayBuffer>;
+  br: Uint8Array<ArrayBuffer>;
+  gzip: Uint8Array<ArrayBuffer>;
 };
 
 const compressedCache = new Map<string, CompressedEntry>();
 
-function toUint8Array(buf: Buffer): Uint8Array {
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+function toUint8Array(buf: Buffer): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(buf.byteLength);
+  out.set(buf);
+  return out;
 }
 
 function compressedEntry(cacheKey: string, text: string): CompressedEntry {
@@ -181,7 +183,7 @@ function negotiateEncoding(acceptEncoding: string | undefined): "br" | "gzip" | 
 export function compressedAsset(
   name: string,
   acceptEncoding: string | undefined,
-): { body: Uint8Array; encoding?: "br" | "gzip"; contentType: string; cacheControl: string } | null {
+): { body: Uint8Array<ArrayBuffer>; encoding?: "br" | "gzip"; contentType: string; cacheControl: string } | null {
   let cacheKey: string;
   let asset: { type: string; body: string };
   let cacheControl: string;
