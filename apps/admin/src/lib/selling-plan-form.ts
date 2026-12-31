@@ -79,7 +79,15 @@ export function blankPlan(category: PlanCategory): PlanForm {
   };
 }
 
-export type GroupForm = { name: string; appName: string; plan: PlanForm };
+export type GroupForm = {
+  name: string;
+  appName: string;
+  plan: PlanForm;
+  /** Attached product UUIDs. Undefined on edit leaves existing product attachments untouched. */
+  productIds?: string[];
+  /** Attached variant UUIDs. Undefined on edit leaves existing variant attachments untouched. */
+  variantIds?: string[];
+};
 
 export const blankGroup = (category: PlanCategory = "SUBSCRIPTION"): GroupForm => ({ name: "", appName: "", plan: blankPlan(category) });
 
@@ -185,12 +193,16 @@ export function createBody(form: GroupForm, currency: string): Built<Record<stri
   if (!name) return { problem: "Enter a group name." };
   const plan = planBody(form.plan, currency);
   if ("problem" in plan) return plan;
+  const productIds = form.productIds ? [...new Set(form.productIds.filter(Boolean))] : [];
+  const variantIds = form.variantIds ? [...new Set(form.variantIds.filter(Boolean))] : [];
   return {
     body: {
       name,
       ...(form.appName.trim() ? { appName: form.appName.trim() } : {}),
       options: [OPTION_NAME[form.plan.category]],
       plans: [plan.body],
+      ...(productIds.length > 0 ? { productIds } : {}),
+      ...(variantIds.length > 0 ? { variantIds } : {}),
     },
   };
 }
@@ -200,7 +212,8 @@ export type GroupTarget = { id: string; version: number; planId: string };
 
 /**
  * PATCH /selling-plan-groups/:id. The group's option names and its plans' option values have to travel together, and `plans` replaces the group's
- * plans, so this only ever edits a group with a single plan (see `editablePlan`). Products and variants are left out, which keeps the ones attached.
+ * plans, so this only ever edits a group with a single plan (see `editablePlan`). When `productIds` / `variantIds` are omitted, existing attachments
+ * are preserved; when provided (including `[]`), they replace the attached set.
  */
 export function updateBody(form: GroupForm, currency: string, target: GroupTarget): Built<Record<string, unknown>> {
   const name = form.name.trim();
@@ -213,6 +226,8 @@ export function updateBody(form: GroupForm, currency: string, target: GroupTarge
       appName: form.appName.trim() || null,
       options: [OPTION_NAME[form.plan.category]],
       plans: [plan.body],
+      ...(form.productIds !== undefined ? { productIds: [...new Set(form.productIds.filter(Boolean))] } : {}),
+      ...(form.variantIds !== undefined ? { variantIds: [...new Set(form.variantIds.filter(Boolean))] } : {}),
       expectedVersion: target.version,
     },
   };
@@ -249,11 +264,44 @@ export function planFormFrom(plan: SellingPlanView, currency: string): PlanForm 
   };
 }
 
-export const groupFormFrom = (group: { name: string; appName: string | null }, plan: SellingPlanView, currency: string): GroupForm => ({
+export const groupFormFrom = (
+  group: { name: string; appName: string | null; productIds?: string[]; variantIds?: string[] },
+  plan: SellingPlanView,
+  currency: string,
+): GroupForm => ({
   name: group.name,
   appName: group.appName ?? "",
   plan: planFormFrom(plan, currency),
+  ...(group.productIds !== undefined ? { productIds: [...group.productIds] } : {}),
+  ...(group.variantIds !== undefined ? { variantIds: [...group.variantIds] } : {}),
 });
+
+export function attachmentSummary(group: { productIds?: readonly string[]; variantIds?: readonly string[] }): string {
+  const products = group.productIds?.length ?? 0;
+  const variants = group.variantIds?.length ?? 0;
+  if (products === 0 && variants === 0) return "No products attached";
+  const parts: string[] = [];
+  if (products > 0) parts.push(`${products} ${products === 1 ? "product" : "products"}`);
+  if (variants > 0) parts.push(`${variants} ${variants === 1 ? "variant" : "variants"}`);
+  return `Attached to ${parts.join(" and ")}`;
+}
+
+export function groupsForProduct<T extends { productIds?: readonly string[]; variantIds?: readonly string[] }>(
+  groups: readonly T[],
+  productId: string,
+  variantIds: readonly string[] = [],
+): { group: T; scope: "product" | "variants"; matchedVariantIds: string[] }[] {
+  const variantSet = new Set(variantIds);
+  const out: { group: T; scope: "product" | "variants"; matchedVariantIds: string[] }[] = [];
+  for (const group of groups) {
+    const direct = group.productIds?.includes(productId) ?? false;
+    const matchedVariantIds = (group.variantIds ?? []).filter((vid) => variantSet.has(vid));
+    if (direct || matchedVariantIds.length > 0) {
+      out.push({ group, scope: direct ? "product" : "variants", matchedVariantIds });
+    }
+  }
+  return out;
+}
 
 /**
  * The one plan this form may edit, or null. A PATCH that sends `plans` deletes every plan it does not list, and this form holds one plan, so a group

@@ -5,12 +5,15 @@ import { DetailLayout } from "../../../../components/detail.tsx";
 import { PlainBadge } from "../../../../components/badges.tsx";
 import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { DraftOrderDetail } from "../../../../lib/engine-types.ts";
+import type { CustomerListResponse, DraftOrderDetail, ProductListResponse } from "../../../../lib/engine-types.ts";
 import { taxLine } from "../../../../lib/draft-tax.ts";
 import { addressLines, formatMoney } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { longDateTime } from "../../../../lib/relative.ts";
+import { getShopCountry } from "../../../../lib/shop-country.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
+import type { CustomerOption, VariantOption } from "../new/draft-order-form.tsx";
+import { DraftDetailActions } from "./draft-detail-actions.tsx";
 import { DraftPayment } from "./draft-payment.tsx";
 
 export const metadata: Metadata = { title: "Draft order" };
@@ -31,8 +34,21 @@ export default async function DraftDetailPage({ params }: { params: Promise<{ id
   const d = res.data.draftOrder;
   const completed = d.status === "completed";
   // A completed draft says what its order says: paid, or waiting for payment. It never guesses from a missing payment link.
-  const orderRes = completed && d.orderId ? await engineOrgFetch<{ order: { id: string; number: number; financialStatus: string; manualPayment?: boolean } }>(session, `/orders/${encodeURIComponent(d.orderId)}`) : null;
+  const [orderRes, productsRes, customersRes, defaultCountry] = await Promise.all([
+    completed && d.orderId
+      ? engineOrgFetch<{ order: { id: string; number: number; financialStatus: string; manualPayment?: boolean } }>(session, `/orders/${encodeURIComponent(d.orderId)}`)
+      : Promise.resolve(null),
+    !completed ? engineOrgFetch<ProductListResponse>(session, "/products?first=100&status=active") : Promise.resolve(null),
+    !completed ? engineOrgFetch<CustomerListResponse>(session, "/customers?limit=100") : Promise.resolve(null),
+    !completed ? getShopCountry(session) : Promise.resolve("US"),
+  ]);
   const order = orderRes?.ok ? { id: orderRes.data.order.id, number: orderRes.data.order.number, financialStatus: orderRes.data.order.financialStatus, manualPayment: Boolean(orderRes.data.order.manualPayment) } : null;
+  const options: VariantOption[] = (productsRes?.ok ? productsRes.data.products : []).flatMap((p) =>
+    (p.variants ?? []).map((v) => ({ id: v.id, label: `${p.title} / ${v.title ?? "Default"}`, priceMinor: Number(v.priceMinor ?? 0) })),
+  );
+  const customers: CustomerOption[] = (customersRes?.ok ? customersRes.data.customers : []).map((c) => ({
+    id: c.id, email: c.email, name: [c.firstName, c.lastName].filter(Boolean).join(" "),
+  }));
   const money = (minor: string | number) => formatMoney(minor, d.currency);
   const tax = taxLine(d, money);
   const shipTo = addressLines(d.shippingAddress);
@@ -47,6 +63,14 @@ export default async function DraftDetailPage({ params }: { params: Promise<{ id
       <DetailLayout
         main={
           <>
+            {!completed && (
+              <DraftDetailActions
+                draft={d}
+                options={options}
+                customers={customers}
+                defaultCountry={defaultCountry}
+              />
+            )}
             <section className={card} aria-label="Products">
               <h2 className="px-3 pt-3 text-[13px] font-semibold text-fg">Products</h2>
               <ul className="m-3 divide-y divide-line rounded-[var(--radius-md)] border border-line">

@@ -91,7 +91,7 @@ describe("the shared menu", () => {
 
   test("lists the open entry's pages, counts open orders and keeps settings last", () => {
     expect(entries(firstPaint("/collections", { openOrdersCount: 5 }))).toEqual([
-      "Home", "Orders 5", "Products", "Collections", "Inventory", "Gift cards", "Subscriptions",
+      "Home", "Orders 5", "Products", "Collections", "Inventory", "Gift cards", "Subscriptions", "Bundles",
       "Customers", "Marketing", "Discounts", "Content", "Markets", "Finance", "Analytics", "Store settings",
     ]);
   });

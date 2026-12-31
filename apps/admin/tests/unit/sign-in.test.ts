@@ -1,6 +1,7 @@
-import { expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { POST } from "../../src/app/api/auth/sign-in/route.ts";
 import { verifyStaffKey } from "../../src/lib/engine.ts";
+import { signInClient, trustedProxyHops } from "../../src/lib/sign-in-limit.ts";
 
 vi.mock("../../src/lib/engine.ts", () => ({
   verifyStaffKey: vi.fn(async () => ({ ok: false, error: "Invalid fixture", status: 401 })),
@@ -18,20 +19,29 @@ test("sign-in checks the origin and JSON media type before verifying input", asy
   expect(verifyStaffKey).toHaveBeenCalledOnce();
 });
 
-test("behind a trusted proxy, an address with 5 refused keys in 10 minutes is answered 429 before the engine is asked; another address is not", async () => {
+test("behind a trusted proxy, an address with 5 refused keys in 10 minutes is answered 429 before the engine is asked; spoofing leftmost X-Forwarded-For does not bypass the limit", async () => {
   vi.stubEnv("VERCEL", "1");
+  vi.stubEnv("TRUST_PROXY_HOPS", "");
   try {
     vi.mocked(verifyStaffKey).mockClear();
-    const from = (ip: string) => POST(new Request("https://admin.example.test/api/auth/sign-in", {
-      method: "POST", headers: { origin: "https://admin.example.test", "content-type": "application/json", "x-forwarded-for": `${ip}, 10.0.0.1` }, body: '{"key":"guess"}',
+    const from = (spoofed: string, realClient: string) => POST(new Request("https://admin.example.test/api/auth/sign-in", {
+      method: "POST",
+      headers: {
+        origin: "https://admin.example.test",
+        "content-type": "application/json",
+        "x-forwarded-for": `${spoofed}, ${realClient}`,
+      },
+      body: '{"key":"guess"}',
     }));
-    for (let i = 0; i < 5; i++) expect((await from("203.0.113.9")).status).toBe(401);
-    const limited = await from("203.0.113.9");
+    // Attacker rotates the spoofed leftmost IP on every request, while the trusted edge appends the real client IP on the right.
+    for (let i = 0; i < 5; i++) expect((await from(`198.51.100.${i + 1}`, "203.0.113.9")).status).toBe(401);
+    const limited = await from("198.51.100.99", "203.0.113.9");
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect(await limited.json()).toEqual({ error: "Too many sign-in attempts failed. Wait a few minutes and try again." });
     expect(verifyStaffKey).toHaveBeenCalledTimes(5);
-    expect((await from("198.51.100.20")).status).toBe(401);
+    // A genuinely different client IP on the right is unaffected.
+    expect((await from("198.51.100.99", "198.51.100.20")).status).toBe(401);
   } finally {
     vi.unstubAllEnvs();
   }
@@ -48,4 +58,45 @@ test("without a trusted proxy the forwarded address is not believed, so nobody c
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+describe("signInClient and TRUST_PROXY_HOPS", () => {
+  const reqWith = (headers: Record<string, string>) =>
+    new Request("https://admin.example.test/api/auth/sign-in", { method: "POST", headers });
+
+  test("defaults TRUST_PROXY_HOPS to 1 and ignores invalid, zero, or negative values", () => {
+    expect(trustedProxyHops({})).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "" })).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "0" })).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "-2" })).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "1.5" })).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "two" })).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "17" })).toBe(1);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: "2" })).toBe(2);
+    expect(trustedProxyHops({ TRUST_PROXY_HOPS: " 16 " })).toBe(16);
+  });
+
+  test("selects right-to-left by TRUST_PROXY_HOPS so spoofed leftmost entries are ignored", () => {
+    const chain = reqWith({ "x-forwarded-for": "1.1.1.1, 203.0.113.42, 10.0.0.5" });
+    expect(signInClient(chain, { TRUST_PROXY: "true" })).toBe("10.0.0.5");
+    expect(signInClient(chain, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "2" })).toBe("203.0.113.42");
+    expect(signInClient(chain, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "3" })).toBe("1.1.1.1");
+    // Clamps to index 0 when TRUST_PROXY_HOPS exceeds the chain length.
+    expect(signInClient(chain, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "9" })).toBe("1.1.1.1");
+  });
+
+  test("skips blank comma-separated segments in X-Forwarded-For", () => {
+    const req = reqWith({ "x-forwarded-for": " 198.51.100.1 , , 203.0.113.7 , " });
+    expect(signInClient(req, { TRUST_PROXY: "true" })).toBe("203.0.113.7");
+    expect(signInClient(req, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "2" })).toBe("198.51.100.1");
+    expect(signInClient(reqWith({ "x-forwarded-for": " , , " }), { TRUST_PROXY: "true" })).toBeUndefined();
+  });
+
+  test("prefers X-Real-IP over X-Forwarded-For regardless of TRUST_PROXY_HOPS", () => {
+    const req = reqWith({
+      "x-real-ip": " 198.51.100.77 ",
+      "x-forwarded-for": "1.1.1.1, 203.0.113.42, 10.0.0.5",
+    });
+    expect(signInClient(req, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "2" })).toBe("198.51.100.77");
+  });
 });

@@ -219,7 +219,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     const { items, pageInfo } = pageOf(rows, limit);
     if (!items.length) return { products: [], pageInfo };
     const vs = await db.select({
-      id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, barcode: variants.barcode,
+      id: variants.id, legacyId: variants.legacyId, productId: variants.productId, title: variants.title, sku: variants.sku, barcode: variants.barcode,
       priceMinor: variants.priceMinor, currency: variants.currency, version: variants.version,
       compareAtMinor: variants.compareAtMinor, costMinor: variants.costMinor, taxable: variants.taxable,
       inventoryTracked: variants.inventoryTracked, requiresShipping: variants.requiresShipping, inventoryPolicy: variants.inventoryPolicy,
@@ -241,7 +241,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
         updatedAt: p.updatedAt, imageUrl: p.imageUrl,
         ...(selection ? { seoTitle: p.seoTitle, seoDescription: p.seoDescription } : {}),
         variants: (byProduct.get(p.id) ?? []).map(v => ({
-          id: v.id, title: v.title, sku: v.sku, currency: v.currency, version: v.version,
+          id: v.id, legacyId: String(v.legacyId), title: v.title, sku: v.sku, currency: v.currency, version: v.version,
           ...(selection ? {
             barcode: v.barcode,
             compareAtMinor: v.compareAtMinor === null ? null : String(v.compareAtMinor),
@@ -332,7 +332,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
         previewUrl: m.previewUrl, previewWidth: m.previewWidth, previewHeight: m.previewHeight, sources: storedSources(m.sources) })),
       collections: colRows,
       options,
-      variants: vs.map(({ legacyId: _v, priceMinor, compareAtMinor, costMinor, ...v }) => {
+      variants: vs.map(({ legacyId, priceMinor, compareAtMinor, costMinor, ...v }) => {
         const selectedOptions = linkRows
           .filter((l) => l.variantId === v.id)
           .map((l) => ({ opt: optById.get(l.optionId), val: valById.get(l.optionValueId) }))
@@ -341,6 +341,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
           .map((x) => ({ name: x.opt.name, value: x.val.name }));
         return {
           ...v,
+          legacyId: String(legacyId),
           selectedOptions,
           ...stockFields(stockOf.get(v.id)),
           inventoryLevels: levelsByVariant.get(v.id) ?? [],
