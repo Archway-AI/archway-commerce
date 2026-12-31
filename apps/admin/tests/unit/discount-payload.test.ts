@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blankDiscount, buildDiscountPayload, discountStateFrom, type DiscountFormState } from "../../src/lib/discount-form.ts";
+import { discountDetails, discountMoneyProblem, shippingCountryProblem, blankDiscount, buildDiscountPayload, discountStateFrom, type DiscountFormState } from "../../src/lib/discount-form.ts";
 
 const base = (over: Partial<DiscountFormState>): DiscountFormState => ({ ...blankDiscount("product"), code: "SAVE10", ...over });
 
@@ -58,4 +58,26 @@ describe("buildDiscountPayload handles each discount type", () => {
     expect(state).toMatchObject({ value: "15", appliesTo: "products", minimum: "quantity", minQuantity: "3", limitTotal: true, usageLimit: "10", hasEnd: false });
     expect(state.items).toEqual([{ id: "p1", label: "p1" }]);
   });
+});
+
+it.each([["JPY", "12.5"], ["USD", "9.999"], ["USD", ""]])("checks each enabled discount amount in %s (%s)", (currency, value) => {
+  expect(discountMoneyProblem(base({ valueKind: "fixed_amount", value }), currency)).toContain("Amount off");
+  expect(discountMoneyProblem(base({ minimum: "amount", minAmount: value }), currency)).toContain("Minimum purchase");
+  expect(discountMoneyProblem(base({ type: "shipping", excludeRates: true, maxShipping: value }), currency)).toContain("Maximum shipping");
+  expect(discountMoneyProblem(base({ type: "shipping", excludeRates: false, maxShipping: value }), currency)).toBeNull();
+});
+
+it("previews the specific reward and constraints before saving", () => {
+  const details = (over: Partial<DiscountFormState>) => discountDetails(base(over), "UTC", "CAD").join(" ");
+  expect(details({ type: "order", value: "15", minimum: "amount", minAmount: "80" })).toContain("15% off All customers Minimum purchase of CAD 80");
+  expect(details({ type: "bxgy", buyQuantity: "3", getItems: [{ id: "a", label: "Pen" }] })).toContain("Buy 3 (Choose items) Get 1 (Pen) free");
+  expect(details({ type: "shipping", excludeRates: true, maxShipping: "12" })).toContain("Maximum shipping rate: CAD 12");
+  expect(details({ valueKind: "fixed_amount", value: "9", items: [{ id: "a", label: "Pen" }] })).toContain("CAD 9 off Pen");
+});
+
+it("never turns a blank selection into shipping to all countries", () => {
+  const check = (countryCodes: string) => shippingCountryProblem({ ...blankDiscount("shipping"), countryMode: "selected", countryCodes });
+  expect(check(" , ")).toContain("two-letter");
+  expect(check("US, CAN")).toContain("two-letter");
+  expect(check("ca, US")).toBeNull();
 });

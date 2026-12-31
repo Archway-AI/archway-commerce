@@ -12,7 +12,7 @@ export default async function PickupPage() {
   const gate = await settingsSession("Pickup in store");
   if (gate.denied) return gate.denied;
   const { shipping, currency } = await loadShipping(gate.session);
-  const back = { label: "Shipping and delivery", href: "/settings?section=shipping" };
+  const back = { label: "Shipping and locations", href: "/settings?section=shipping" };
   if (!shipping.ok) return <SettingsFrame title="Pickup in store" back={back}><LoadError what="The pickup options" /></SettingsFrame>;
   const pickup = shipping.data.pickup;
   return (

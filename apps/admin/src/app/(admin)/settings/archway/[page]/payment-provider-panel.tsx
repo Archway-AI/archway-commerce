@@ -29,7 +29,7 @@ export type PaymentProviderStatus = {
   taxProviders: Record<Tax, Readiness>;
 };
 
-function ProviderRow({ provider, readiness, webhook }: { provider: Provider | Tax; readiness: Readiness; webhook?: string | null | undefined }) {
+function ProviderRow({ provider, readiness, webhook, compact = false }: { compact?: boolean; provider: Provider | Tax; readiness: Readiness; webhook?: string | null | undefined }) {
   const write = useSettingsWrite();
   const { configured, usable, mode, problems } = readiness;
   const name = names[provider];
@@ -40,6 +40,20 @@ function ProviderRow({ provider, readiness, webhook }: { provider: Provider | Ta
     }
   }
 
+  if (compact) return <div className="space-y-3">
+    <div className="flex items-center justify-between">
+      <Pill tone={usable ? "success" : "warning"}>{!configured ? "Not set up" : usable ? "Connected" : "Blocked"}</Pill>
+      <button type="button" className={secondaryButton} disabled={write.busy || !configured || !usable} onClick={check}>
+        {write.busy ? "Checking…" : "Test connection"}
+      </button>
+    </div>
+    <NoticeBanner notice={write.notice} />
+    {problems.map(problem => <p key={problem} className="text-xs text-warning">{problem}</p>)}
+    <div className="space-y-1.5 text-[13px] font-medium">Mode
+      <div className="mt-1 rounded-[var(--radius-sm)] border border-line-strong px-3 py-2 text-sm font-normal">{mode === "live" ? "Live" : mode === "test" ? "Test" : "Not known"}</div>
+    </div>
+    {webhook && <p className="break-all text-xs text-muted">Webhook URL {webhook}</p>}
+  </div>;
   return (
     <li className="space-y-2 px-3 py-2.5">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -53,12 +67,33 @@ function ProviderRow({ provider, readiness, webhook }: { provider: Provider | Ta
           {!configured && !problems.length && <p className="text-xs text-muted">Save your {name} credentials below.</p>}
           {webhook && <p className="text-xs text-muted">Webhook URL <code className="select-all break-all text-fg">{webhook}</code></p>}
         </div>
-        <button type="button" className={secondaryButton} aria-label={`Test connection for ${name}`} disabled={write.busy || !configured || !usable} onClick={check}>
+        <button type="button" className={`${secondaryButton} shrink-0 whitespace-nowrap`} aria-label={`Test connection for ${name}`} disabled={write.busy || !configured || !usable} onClick={check}>
           {write.busy ? "Checking…" : "Test connection"}
         </button>
       </div>
       <NoticeBanner notice={write.notice} />
     </li>
+  );
+}
+
+function StripeStatus({ status }: { status: PaymentProviderStatus }) {
+  return <div className="space-y-2">
+    <ProviderRow compact provider="stripe" readiness={status.providers.stripe} webhook={status.webhooks.stripe} />
+    {!status.livePaymentsAllowed && <p className="text-xs text-warning">Live payments are off for this deployment.</p>}
+    <p className="text-xs text-muted">The saved key sets the mode. Test the saved connection up to five times per store every 10 minutes.</p>
+  </div>;
+}
+
+export function PrimaryPaymentConnection({ status }: { status: PaymentProviderStatus }) {
+  const id = status.routing.primary;
+  if (id === "stripe") return <StripeStatus status={status} />;
+  return (
+    <SectionCard title={`${names[id]} connection`} description="Tests use saved credentials. You can run up to five tests per store every 10 minutes.">
+      {!status.livePaymentsAllowed && <p className="text-xs text-warning">Live payments are off for this deployment.</p>}
+      <SummaryList label="Primary provider">
+        <ProviderRow provider={id} readiness={status.providers[id]} webhook={status.webhooks[id]} />
+      </SummaryList>
+    </SectionCard>
   );
 }
 

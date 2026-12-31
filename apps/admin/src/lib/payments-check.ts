@@ -18,3 +18,9 @@ export function runMessage(answer: RunAnswer | null): string {
   const open = run?.open ?? 0;
   return open === 0 ? "The check finished. Stripe and your orders agree." : `The check finished. ${open} ${open === 1 ? "difference needs" : "differences need"} a look.`;
 }
+
+/** Preserve processor details, including pending or refused outcomes. */
+export function findingSentence(message: string, shopCurrency?: string): string {
+  const text = shopCurrency === "USD" ? message.trim().replace(/\bUSD (\d+\.\d{2})\b/g, "$$$1") : message.trim();
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}

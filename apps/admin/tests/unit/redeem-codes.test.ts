@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
-  CODE_CHARSET, MAX_BATCH, cryptoRandom, seededRandom, exportPath, generateCodes, normalizePrefix, parseCodes, readAddOutcome, readPage, settingsErrors,
+  CODE_CHARSET, MAX_BATCH, cryptoRandom, seededRandom, exportPath, generateCodes, normalizePrefix, parseCodes, previewCodes, readAddOutcome, readPage, settingsErrors,
 } from "../../src/lib/redeem-codes.ts";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => undefined, refresh: () => undefined }) }));
@@ -73,6 +73,15 @@ describe("generateCodes", () => {
 });
 
 describe("parseCodes", () => {
+  it("separates unusual codes from ready codes without dropping accepted ASCII from submission", () => {
+    const parsed = parseCodes("GOOD,INVALID CODE!,ÉTÉ,GOOD,TAKEN");
+    expect(previewCodes(parsed.codes, new Set(["TAKEN"]))).toEqual({
+      ready: ["GOOD"], check: ["INVALID CODE!"], alreadyThere: ["TAKEN"],
+    });
+    expect(parsed.codes).toEqual(["GOOD", "INVALID CODE!", "TAKEN"]);
+    expect(parsed.invalid).toEqual([{ code: "ÉTÉ", reason: "Invalid characters. Use ASCII only." }]);
+  });
+
   it("splits pasted text on lines, commas, semicolons and tabs, upper-cases and counts repeats once", () => {
     const parsed = parseCodes("spring-1, spring-2\nSPRING-1;spring-3\t spring-4\r\n\r\n");
     expect(parsed.codes).toEqual(["SPRING-1", "SPRING-2", "SPRING-3", "SPRING-4"]);

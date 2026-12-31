@@ -4,6 +4,7 @@ import {
   areaLabel,
   countLabel,
   deliveryBadge,
+  disabledNotice,
   describeTest,
   formFor,
   groupTopics,
@@ -117,9 +118,9 @@ describe("the form", () => {
   });
 
   it("refuses a URL that is not a web address", () => {
-    expect(validateForm(form({ callbackUrl: "hooks.example.com" }), "create").callbackUrl).toMatch(/starts with https/);
-    expect(validateForm(form({ callbackUrl: "ftp://hooks.example.com" }), "create").callbackUrl).toMatch(/starts with https/);
-    expect(validateForm(form({ callbackUrl: "pubsub://project:topic" }), "create").callbackUrl).toMatch(/starts with https/);
+    expect(validateForm(form({ callbackUrl: "hooks.example.com" }), "create").callbackUrl).toBe("Enter a public HTTPS address.");
+    expect(validateForm(form({ callbackUrl: "ftp://hooks.example.com" }), "create").callbackUrl).toBe("Enter a public HTTPS address.");
+    expect(validateForm(form({ callbackUrl: "pubsub://project:topic" }), "create").callbackUrl).toBe("Enter a public HTTPS address.");
   });
 
   it("checks the name and the field list", () => {
@@ -227,4 +228,9 @@ describe("plain words", () => {
     expect(shorten("short")).toBe("short");
     expect(shorten("x".repeat(80), 10)).toBe("xxxxxxxxx…");
   });
+});
+
+it("explains an automatic shutdown at its recorded time only while disabled", () => {
+  expect(disabledNotice(null)).toBeNull();
+  expect(disabledNotice("2026-12-22T09:42:00Z")).toBe("Turned off after repeated failures on 22 Dec 2026 at 09:42 UTC.");
 });

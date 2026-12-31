@@ -1,4 +1,7 @@
 import type { Metadata } from "next";
+import { SettingsTabs } from "../../../../../components/settings-tabs.tsx";
+import { SenderForm } from "../sender-form.tsx";
+import type { SettingsPageView } from "../../../../../lib/settings-types.ts";
 import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { EmptyState } from "../../../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
@@ -22,10 +25,18 @@ export default async function NotificationTemplatesPage() {
     );
   }
 
-  const res = await engineOrgFetch<NotificationsListResponse>(session, "/notifications");
+  const [res, sender] = await Promise.all([
+    engineOrgFetch<NotificationsListResponse>(session, "/notifications"),
+    engineOrgFetch<SettingsPageView>(session, "/settings-pages/general"),
+  ]);
 
   return (
-    <SettingsFrame title="Email templates" back={{ href: "/settings/notifications", label: "Notifications" }} subtitle={`Manage email notifications sent to customers and staff for ${session.principal.orgName}.`}>
+    <SettingsFrame title="Notifications">
+      {sender.ok ? <SenderForm sender={{
+        senderName: sender.data.settings["email.senderName"] ?? "",
+        senderAddress: sender.data.settings["email.senderAddress"] ?? "",
+      }} /> : <p role="alert">The sender email could not be loaded.</p>}
+      <SettingsTabs group="notifications" active="/settings/notifications" />
       {!res.ok ? (
         <EmptyState
           title="Notifications could not be loaded"

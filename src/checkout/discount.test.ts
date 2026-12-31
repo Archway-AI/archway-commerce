@@ -231,7 +231,7 @@ describe("the checkout page's discount code box", () => {
       const { html } = await open(await cartOf());
       const summary = /<aside class="summary"[\s\S]*?<\/aside>/.exec(html)![0];
       assert.match(summary, /<form class="discount-form" id="discount-form" novalidate aria-label="Discount code">/);
-      assert.match(summary, /<input type="text" id="f-discount" name="discountCode" placeholder="Discount code"/);
+      assert.match(summary, /<label for="f-discount">Discount code<\/label><input type="text" id="f-discount" aria-describedby="e-discount" name="discountCode"/);
       assert.match(summary, /<button type="submit" class="button secondary" id="discount-apply">Apply<\/button>/);
       assert.match(summary, /<p class="field-error" id="e-discount" role="alert"><\/p>/);
     });

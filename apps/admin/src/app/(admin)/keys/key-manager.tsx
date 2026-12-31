@@ -1,18 +1,23 @@
 "use client";
 
+import { ShownOnce } from "../../../components/shown-once.tsx";
+
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { MoreHorizontal } from "lucide-react";
-import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
+import { SettingsTabs } from "../../../components/settings-tabs.tsx";
+import { useConfirmedWrite } from "../../../components/use-confirmed-write.ts";
+import { GovernedFeedback, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../components/page.tsx";
-import { SectionCard, SettingsFrame } from "../../../components/settings-screen.tsx";
+import { dangerButton, SectionCard, SettingsFrame } from "../../../components/settings-screen.tsx";
 import { StatusBadge } from "../../../components/ui.tsx";
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
 import { Input } from "../../../components/ui/input.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
 import { Tabs, TabsList, TabsTrigger } from "../../../components/ui/tabs.tsx";
+import { keyDescription } from "../../../lib/access-directory.ts";
 import type { KeyRecord } from "../../../lib/engine-types.ts";
 import { roleLabel } from "../../../lib/nav.ts";
 
@@ -26,11 +31,12 @@ const STATUS_LABEL: Record<KeyRecord["status"], string> = { active: "Active", re
 const LABEL = "mb-1 block text-xs font-medium text-fg";
 
 /**
- * Users and permissions: the people and agent keys of this store, an "Add users" modal that mints one, and a "..." menu per row to revoke it.
+ * People and access: the people and agent keys of this store, an "Add users" modal that mints one, and a "..." menu per row to revoke it.
  * The secret of a new key is shown once, in the modal, from the mint answer. It lives in this component's state only until the modal is closed:
  * it is never logged, stored or shown again.
  */
 export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecord[]; error?: string | undefined; currentPrincipalId: string }) {
+  const write = useConfirmedWrite();
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("agents");
   const [adding, setAdding] = useState(false);
@@ -42,7 +48,8 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
   const [mintFeedback, setMintFeedback] = useState<ActionFeedback | null>(null);
   const [secret, setSecret] = useState<{ display: string; key: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [revoking, setRevoking] = useState<KeyRecord | null>(null);
+  const [revoking, setRevoking] = useState<Pick<KeyRecord, "id" | "display" | "kind"> | null>(null);
+  const [lostKey, setLostKey] = useState<typeof revoking>(null);
 
   const people = keys.filter((k) => k.kind === "person" && k.status === "active");
   const nameOf = (id: string | null) => keys.find((k) => k.id === id || k.principalId === id)?.display;
@@ -69,29 +76,38 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
     try {
       const name = display.trim();
       const body = kind === "person" ? { kind, role, display: name } : { kind, display: name, onBehalfOf: onBehalfOf || people[0]?.id };
-      const res = await callAdminApi<{ id: string; key?: string }>("/keys", { method: "POST", body });
+      const res = await write<{ id: string; key?: string }>("/keys", { method: "POST", body });
       if (res.pending) setMintFeedback({ kind: "pending", ...res.pending });
       else if (!res.ok || !res.data) setMintFeedback({ kind: "error", message: res.error ?? "Could not add the user." });
       else {
-        setFeedback({ kind: "ok", message: `Added "${name}".` });
         router.refresh();
-        if (res.data.key) setSecret({ display: name, key: res.data.key });
-        else closeAdd();
+        if (res.data.key) {
+          setLostKey(null);
+          setFeedback({ kind: "ok", message: `Added "${name}".` });
+          setSecret({ display: name, key: res.data.key });
+        } else {
+          setLostKey(res.data.id ? { id: res.data.id, display: name, kind } : null);
+          setFeedback({ kind: "error", message: `The key for “${name}” was created but cannot be shown again. Revoke it, then use Add API key to create a new one.` });
+          closeAdd();
+        }
       }
     } finally {
       setBusy(null);
     }
   }
 
-  async function confirmRevoke(k: KeyRecord) {
+  async function confirmRevoke(k: NonNullable<typeof revoking>) {
     setFeedback(null);
     setBusy(k.id);
     try {
-      const res = await callAdminApi<{ revoked: number }>(`/keys/${k.id}/revoke`, { method: "POST", body: {} });
+      const res = await write<{ revoked: number }>(`/keys/${k.id}/revoke`, { method: "POST", body: {} });
+      if (res.ok && !res.pending && lostKey?.id === k.id) setLostKey(null);
       if (res.pending) setFeedback({ kind: "pending", ...res.pending });
       else if (!res.ok) setFeedback({ kind: "error", message: res.error ?? "Could not revoke the key." });
       else {
-        setFeedback({ kind: "ok", message: `Revoked "${k.display}" (${res.data?.revoked ?? 1} key${res.data?.revoked === 1 ? "" : "s"}).` });
+        const count = res.data?.revoked;
+        const detail = count == null ? "" : ` (${count} key${count === 1 ? "" : "s"})`;
+        setFeedback({ kind: "ok", message: `Revoked "${k.display}"${detail}.` });
         router.refresh();
       }
     } finally {
@@ -102,21 +118,20 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
 
   return (
     <SettingsFrame
-      title="API and agent keys"
-      subtitle="Programmatic keys for agents and integrations scoped to this store."
-      back={{ label: "API and MCP access", href: "/settings/archway/api-access" }}
+      title="People and access" wide
       actions={<button type="button" onClick={openAdd} data-archway-action="cm.key.mint" className={BUTTON_PRIMARY}>Add API key</button>}
     >
+      <SettingsTabs group="people" active="/keys" />
       <p data-testid="keys-scope-note" className="rounded-[var(--radius-md)] border border-line bg-surface-strong/40 px-3 py-2 text-xs text-muted">
-        This page manages programmatic API and agent keys. To invite or manage store owners and staff roles, go to{" "}
-        <Link href="/users" className="font-medium text-fg underline underline-offset-4">Users and permissions</Link>.
+        This page manages programmatic API and agent keys. To add or manage store owners and staff roles, go to{" "}
+        <Link href="/users" className="font-medium text-fg underline underline-offset-4">People and access</Link>.
       </p>
       {revoking && (
         <ConfirmDialog
           open={Boolean(revoking)}
           onOpenChange={(open) => { if (!open) setRevoking(null); }}
           title={`Revoke "${revoking.display}"?`}
-          description={`Revoke "${revoking.display}"${revoking.kind === "person" ? " and every agent key acting for them" : ""}? This cannot be undone.`}
+          description={`Revoke "${revoking.display}"${revoking.kind === "person" ? " and every agent key acting for them" : ""}? Access stops immediately. This cannot be undone.`}
           confirmLabel="Revoke"
           danger
           busy={busy === revoking.id}
@@ -137,9 +152,8 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
           </DialogHeader>
           {secret ? (
             <>
-              <div role="alert" className="mx-4 mt-4 banner banner-warn" data-testid="minted-secret">
-                <p className="font-medium">Copy the key for &ldquo;{secret.display}&rdquo; now. It is shown once.</p>
-                <p className="mt-1 break-all font-mono text-xs" data-testid="minted-key">{secret.key}</p>
+              <div className="px-4 py-3" data-testid="minted-secret">
+                <ShownOnce label={secret.display} value={secret.key} codeTestId="minted-key" warning="Copy this key now and share it securely. It is shown once." />
               </div>
               <DialogFooter>
                 <button type="button" className={BUTTON_PRIMARY} onClick={closeAdd}>I have copied it</button>
@@ -180,6 +194,11 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
       </Dialog>
 
       <GovernedFeedback feedback={feedback} />
+      {lostKey && feedback?.kind === "pending" && (
+        <p className="text-sm">The key for “{lostKey.display}” cannot be shown again. Wait for revocation before replacing it.</p>
+      )}
+      {lostKey && <button type="button" className={dangerButton} disabled={busy !== null}
+        onClick={() => setRevoking(lostKey)}>Revoke key for {lostKey.display}</button>}
 
       <SectionCard>
         {error ? <div role="alert" className="banner banner-err">Could not load users: {error}</div> : (
@@ -207,6 +226,7 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
                       <tr key={k.id} data-testid="key-row">
                         <td className="min-w-0 break-words py-2.5 pr-3 font-medium text-fg">
                           {k.display}
+                          <span className="block text-xs font-normal text-muted">{keyDescription(k)}</span>
                           {actsFor ? <span className="block text-xs font-normal text-muted">Acts for {actsFor}</span> : null}
                         </td>
                         <td className="whitespace-nowrap py-2.5 pr-3"><StatusBadge label={STATUS_LABEL[k.status]} tone={k.status === "active" ? "success" : "neutral"} /></td>

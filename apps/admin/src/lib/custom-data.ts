@@ -12,6 +12,7 @@ export const DEFINITION_OWNERS: readonly DefinitionOwner[] = [
   { type: "PRODUCTVARIANT", slug: "variants", label: "Variant", plural: "Variants", writeScope: "write_products" },
   { type: "COLLECTION", slug: "collections", label: "Collection", plural: "Collections", writeScope: "write_products" },
   { type: "CUSTOMER", slug: "customers", label: "Customer", plural: "Customers", writeScope: "write_customers" },
+  { type: "ORDER", slug: "orders", label: "Order", plural: "Orders", writeScope: "write_orders" },
   { type: "LOCATION", slug: "locations", label: "Location", plural: "Locations", writeScope: "write_settings" },
   { type: "PAGE", slug: "pages", label: "Page", plural: "Pages", writeScope: "write_content" },
   { type: "BLOG", slug: "blogs", label: "Blog", plural: "Blogs", writeScope: "write_content" },
@@ -103,7 +104,7 @@ export type MetaobjectDefinitionView = {
 export const TYPE_GROUPS: readonly { group: string; types: readonly { value: string; label: string }[] }[] = [
   { group: "Text", types: [
     { value: "single_line_text_field", label: "Single line text" },
-    { value: "multi_line_text_field", label: "Multi-line text" },
+    { value: "multi_line_text_field", label: "Text, many lines" },
     { value: "rich_text_field", label: "Rich text" },
   ] },
   { group: "Number", types: [
@@ -128,7 +129,7 @@ export const TYPE_GROUPS: readonly { group: string; types: readonly { value: str
     { value: "page_reference", label: "Page" },
     { value: "article_reference", label: "Blog post" },
     { value: "file_reference", label: "File" },
-    { value: "metaobject_reference", label: "Metaobject" },
+    { value: "metaobject_reference", label: "Content type" },
     { value: "mixed_reference", label: "Mixed reference" },
   ] },
   { group: "Other", types: [
@@ -219,3 +220,5 @@ export function buildValidations(
   });
   return [...set, ...kept];
 }
+
+export const fieldWriteAction = (editing: boolean) => editing ? "cm.metafield_definition.update" : "cm.metafield_definition.create";

@@ -24,7 +24,7 @@ export default async function TranslatePage({ params, searchParams }: {
   if (!locale) {
     return <SettingsFrame title="Translate" back={BACK}><LoadError what="This language" /></SettingsFrame>;
   }
-  const title = `Translate: ${languageName(locale)}`;
+  const title = languageName(locale);
   const type = isResourceType(query.type) ? query.type : "product";
   const filter = isFilter(query.filter) ? query.filter : "all";
   const search = new URLSearchParams({ locale, resourceType: type, limit: String(PAGE) });
@@ -32,7 +32,7 @@ export default async function TranslatePage({ params, searchParams }: {
   const result = await engineOrgFetch<TranslationList>(gate.session, `/translations?${search}`);
   if (!result.ok) return <SettingsFrame title={title} back={BACK}><LoadError what="Translations" /></SettingsFrame>;
   return (
-    <SettingsFrame title={title} back={BACK} subtitle="Default text is on the left. Shoppers who choose this language see your translation; a field you leave empty shows the default text.">
+    <SettingsFrame title={title} back={BACK}>
       <TranslateEditor
         key={`${type}:${query.after ?? ""}`}
         locale={locale}

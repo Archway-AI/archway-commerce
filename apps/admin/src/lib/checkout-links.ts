@@ -231,7 +231,9 @@ export function updateLinkBody(s: LinkFormState, link: CheckoutLinkView, expecte
     tags: link.tags, enabled: link.enabled, maxUses: link.maxUses, expiresAt: link.expiresAt === null ? null : new Date(link.expiresAt).toISOString(),
   };
   const body: Partial<LinkPayload> & { expectedVersion: number } = { expectedVersion };
+  const initial = linkFormFrom(link);
   for (const key of Object.keys(before) as (keyof typeof before)[]) {
+    if (!Object.hasOwn(link, key) || JSON.stringify(s[key]) === JSON.stringify(initial[key])) continue;
     if (key === "expiresAt" && sameMinute(parsed.body.expiresAt, before.expiresAt)) continue;
     if (JSON.stringify(parsed.body[key]) !== JSON.stringify(before[key])) (body as Record<string, unknown>)[key] = parsed.body[key];
   }

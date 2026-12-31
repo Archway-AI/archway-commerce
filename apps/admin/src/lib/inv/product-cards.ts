@@ -2,6 +2,23 @@
 import { isAppMetafield } from "../custom-data.ts";
 import type { MetafieldDefinition, MetafieldRow, ProductVariantView } from "./catalog.ts";
 
+export type CustomsDraft = { countryOfOrigin: string; hsCode: string };
+
+export function customsPatch(saved: Pick<ProductVariantView, "countryOfOrigin" | "hsCode">, draft: CustomsDraft) {
+  const hsCode = draft.hsCode.trim() || null;
+  const countryOfOrigin = draft.countryOfOrigin || null;
+  return {
+    ...(saved.hsCode !== undefined && saved.hsCode !== hsCode ? { hsCode } : {}),
+    ...(saved.countryOfOrigin !== undefined && saved.countryOfOrigin !== countryOfOrigin ? { countryOfOrigin } : {}),
+  };
+}
+
+export function customsProblem(value: string) {
+  const code = value.trim();
+  return code && (code.length > 40 || !/^[0-9]{4,12}(\.[0-9]{1,4})*$/.test(code))
+    ? "Use 4–12 digits with optional dotted groups, e.g. 6109.10." : null;
+}
+
 export type VariantFlags = Pick<ProductVariantView, "barcode" | "inventoryTracked" | "inventoryPolicy" | "taxable" | "requiresShipping">;
 export type VariantDraft = { barcode: string; inventoryTracked: boolean; inventoryPolicy: "deny" | "continue"; taxable: boolean; requiresShipping: boolean };
 
@@ -48,6 +65,7 @@ export type MetafieldDraft = {
   /** Rows the merchant added on this screen can still change their namespace and key. */
   isNew: boolean;
   appOwned?: boolean;
+  choices?: string[];
 };
 
 let counter = 0;
@@ -59,6 +77,22 @@ export function newMetafieldDraft(over: Partial<MetafieldDraft> = {}): Metafield
 
 const same = (a: { namespace: string; key: string }, b: { namespace: string; key: string }) => a.namespace === b.namespace && a.key === b.key;
 
+function definitionFields(definition?: MetafieldDefinition) {
+  const name = definition?.name ?? null;
+  const rule = definition?.type === "single_line_text_field" && definition.validations?.find(v => v.name === "choices");
+  if (rule) {
+    try {
+      const values: unknown = JSON.parse(rule.value);
+      if (Array.isArray(values) && values.length && values.every(v => typeof v === "string" && v !== "")) {
+        return { name, choices: [...new Set<string>(values)] };
+      }
+    } catch {
+      // Keep the existing value editable when the definition cannot supply a menu.
+    }
+  }
+  return { name };
+}
+
 /** Show stored values first, then an empty row for each definition without a value. */
 export function metafieldDrafts(rows: readonly MetafieldRow[], definitions: readonly MetafieldDefinition[]): MetafieldDraft[] {
   const out: MetafieldDraft[] = rows.map((r) => {
@@ -69,13 +103,13 @@ export function metafieldDrafts(rows: readonly MetafieldRow[], definitions: read
       key: r.key,
       type: r.type,
       value: r.value,
-      name: definition?.name ?? null,
+      ...definitionFields(definition),
       appOwned: isAppMetafield(definition ?? r),
       isNew: false,
     };
   });
   for (const d of definitions) {
-    if (!rows.some((r) => same(r, d))) out.push({ id: nextId(), namespace: d.namespace, key: d.key, type: d.type, value: "", name: d.name, isNew: false, appOwned: isAppMetafield(d) });
+    if (!rows.some((r) => same(r, d))) out.push({ id: nextId(), namespace: d.namespace, key: d.key, type: d.type, value: "", ...definitionFields(d), isNew: false, appOwned: isAppMetafield(d) });
   }
   return out;
 }

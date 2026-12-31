@@ -39,13 +39,15 @@ it("combines a metaobject type search with storefront visibility and offers reco
 
 it("shows received event names and the engine's custom pixel availability", async () => {
   read.mockResolvedValueOnce({ ok: true, data: {
-    pixels: [{ id: "browser", name: "Store pixel", status: "connected", events7d: 1, privacy: { analytics: true } }],
+    pixels: [{ id: "unknown", name: "Other pixel", privacy: {} }, { id: "browser", name: "Store pixel", status: "connected", events7d: 1, privacy: { analytics: true } }],
     customPixels: { supported: false, note: "Only the built-in pixel is available." },
     events: [{ name: "checkout_started", count: 1 }],
   } });
   const out = html(await CustomerEventsPage());
+  expect(out).toContain("Event count for the last 7 days is unknown.");
   expect(out).toContain("1 event in the last 7 days");
-  expect(out).toContain("checkout_started");
+  expect(out).toContain("Checkout started");
+  expect(out).not.toContain("checkout_started");
   expect(out).toContain("Only the built-in pixel is available.");
 });
 
@@ -56,5 +58,5 @@ it("directs a privacy data request to the customer record and explains the owner
   expect(out).toContain('href="/customers"');
   expect(out).toContain("Customer data requests");
   expect(out).toContain("Only an owner");
-  expect(out).toContain("Privacy requests");
+  expect(out).toContain("record a request or redact personal data");
 });

@@ -38,7 +38,7 @@ it("30 reports more than a page of orders and the shop's revenue after refunds",
     },
   });
   const html = renderToStaticMarkup(await TrafficAndOrdersPage({ searchParams: Promise.resolve({ range: "live" }) }));
-  expect(html).toContain("Orders placed");
+  expect(html).toContain(">Orders<");
   expect(html).toContain(">153<");
   expect(html).toContain("$396.75");
   expect(html).toContain("$7.25");
@@ -49,7 +49,20 @@ it("30 a failed read shows an error without reporting zero sales", async () => {
   engineOrgFetch.mockResolvedValueOnce({ ok: false, error: "Temporary failure" });
   const html = renderToStaticMarkup(await TrafficAndOrdersPage({ searchParams: Promise.resolve({ range: "constructor" }) }));
   expect(html).toContain("Temporary failure");
-  expect(html).not.toContain("Orders placed");
+  expect(html).not.toContain(">Orders<");
   expect(html).not.toContain("$0.00");
   expect(html).not.toContain("No metric data returned");
+});
+
+it("shows the selected traffic window and preserves the conversion basis when changing it", async () => {
+  engineOrgFetch.mockResolvedValueOnce({ ok: true, data: {
+    metrics: [], operations: { orders: 2, currency: "USD", revenueMinor: "2000", refundedMinor: "100" },
+  } });
+  const html = renderToStaticMarkup(await TrafficAndOrdersPage({
+    searchParams: Promise.resolve({ range: "30d", trafficBasis: "purchase-session-days" }),
+  }));
+  expect(html).toContain('aria-label="Report totals"');
+  expect(html).toContain("Last 30 days");
+  expect(html).toContain("Edit query");
+  expect(engineOrgFetch.mock.lastCall?.[1]).toContain("trafficBasis=purchase-session-days");
 });

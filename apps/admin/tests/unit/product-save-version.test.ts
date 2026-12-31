@@ -39,16 +39,15 @@ describe("product editor consecutive inventory saves and version tracking", () =
         productVersion += 1;
         return { ok: true, status: 200, data: { id: "prod-1", version: productVersion } as T, pending: null, error: null };
       }
-      if (init.method === "PUT" && path === "/products/prod-1/options") {
-        if (body.expectedVersion !== productVersion) {
+      if (init.method === "PUT" && path === "/variants/var-1/stock") {
+        if (body.expectedVersion !== variantVersion) {
           return { ok: false, status: 409, data: null, pending: null, error: "version conflict" };
         }
-        productVersion += 1;
         variantVersion += 1;
         return {
           ok: true,
           status: 200,
-          data: { version: productVersion, variants: [{ id: "var-1", title: "Default Title", version: variantVersion }] } as T,
+          data: { id: "var-1", version: variantVersion, onHand: body.onHand } as T,
           pending: null,
           error: null,
         };
@@ -75,7 +74,7 @@ describe("product editor consecutive inventory saves and version tracking", () =
     });
     expect(first.ok).toBe(true);
     expect(first.conflict).toBe(false);
-    expect(first.version).toBe(3);
+    expect(first.version).toBe(2);
     expect(first.rows[0]!.version).toBe(2);
 
     // Second inventory save without reloading the page
@@ -95,7 +94,7 @@ describe("product editor consecutive inventory saves and version tracking", () =
     });
     expect(second.ok).toBe(true);
     expect(second.conflict).toBe(false);
-    expect(second.version).toBe(5);
+    expect(second.version).toBe(3);
     expect(second.rows[0]!.version).toBe(3);
   });
 
@@ -112,20 +111,18 @@ describe("product editor consecutive inventory saves and version tracking", () =
         productVersion += 1;
         return { ok: true, status: 200, data: { id: "prod-1", version: productVersion } as T, pending: null, error: null };
       }
-      if (init.method === "PUT" && path === "/products/prod-1/options") {
-        if (body.expectedVersion !== productVersion) {
+      if (init.method === "PUT" && path === "/variants/var-1/stock") {
+        if (body.expectedVersion !== variantVersion) {
           return { ok: false, status: 409, data: null, pending: null, error: "version conflict" };
         }
-        const variants = (body.variants ?? []) as { onHand?: number }[];
-        if ((variants[0]?.onHand ?? 0) < 2) {
+        if (Number(body.onHand) < 2) {
           return { ok: false, status: 409, data: null, pending: null, error: "Cannot set 0 on hand for Default Title: 2 committed" };
         }
-        productVersion += 1;
         variantVersion += 1;
         return {
           ok: true,
           status: 200,
-          data: { version: productVersion, variants: [{ id: "var-1", title: "Default Title", version: variantVersion }] } as T,
+          data: { id: "var-1", version: variantVersion, onHand: body.onHand } as T,
           pending: null,
           error: null,
         };
@@ -136,7 +133,7 @@ describe("product editor consecutive inventory saves and version tracking", () =
     const row0 = makeRow({ onHand: "10", version: 1 });
     const badRow = makeRow({ onHand: "0", version: 1 });
 
-    // First save: PATCH succeeds (v1 -> v2), PUT options fails with 409 committed-stock error.
+    // First save: PATCH succeeds (v1 -> v2), PUT stock fails with 409 committed-stock error.
     const failed = await persistProductEdit(api, {
       productId: "prod-1",
       version: 1,
@@ -172,7 +169,7 @@ describe("product editor consecutive inventory saves and version tracking", () =
     });
     expect(retried.ok).toBe(true);
     expect(retried.conflict).toBe(false);
-    expect(retried.version).toBe(4);
+    expect(retried.version).toBe(3);
   });
 
   it("updates collection versions after adding a collection so removing it without reload does not 409", async () => {
@@ -226,5 +223,53 @@ describe("product editor consecutive inventory saves and version tracking", () =
     });
     expect(removed.ok).toBe(true);
     expect(removed.collectionVersions["col-1"]).toBe(3);
+  });
+});
+
+it("does not replay inventory after turning off tracking and then editing price", async () => {
+  const writes: Record<string, unknown>[] = [];
+  const api: AdminApiCaller = async <T,>(_path: string, { body }: { body?: unknown }) => {
+    writes.push(body as Record<string, unknown>);
+    const version = Number((body as { expectedVersion: number }).expectedVersion) + 1;
+    return { ok: true, status: 200, pending: null, error: null, data: { id: "var-1", version } as T };
+  };
+  const input = {
+    productId: "prod-1", version: 1, payload: {}, currency: "USD",
+    options: [], savedOptions: [], rows: [makeRow({ tracked: false })], savedRows: [makeRow()],
+    collectionIds: [], savedCollectionIds: [], collectionVersions: {},
+  };
+  const first = await persistProductEdit(api, input);
+  expect(first.ok).toBe(true);
+  expect(JSON.stringify(writes)).toContain('"inventoryTracked":false');
+  writes.length = 0;
+  const second = await persistProductEdit(api, {
+    ...input, version: first.version, savedRows: first.savedRows,
+    rows: [{ ...first.rows[0]!, price: "12" }],
+  });
+  expect(second.ok).toBe(true);
+  expect(JSON.stringify(writes)).not.toMatch(/inventoryTracked|inventoryPolicy|barcode|onHand/);
+  expect(writes).toEqual([{ expectedVersion: first.rows[0]!.version, priceMinor: 1200 }]);
+});
+
+it("keeps unknown inventory fields absent and the failed variant draft after a product write", async () => {
+  const writes: unknown[] = [];
+  const api: AdminApiCaller = async <T,>(path: string, { body }: { body?: unknown }) => {
+    writes.push(body);
+    return path.startsWith("/variants/")
+      ? { ok: false, status: 422, data: null, pending: null, error: "Price unavailable" }
+      : { ok: true, status: 200, pending: null, error: null, data: { version: 9 } as T };
+  };
+  const saved = makeRow({ tracked: undefined, sellWhenOut: undefined, unknown: ["barcode"] });
+  const edited = { ...saved, price: "12" };
+  const result = await persistProductEdit(api, {
+    productId: "prod-1", version: 8, payload: { title: "Updated" }, currency: "USD",
+    options: [], savedOptions: [], rows: [edited], savedRows: [saved],
+    collectionIds: [], savedCollectionIds: [], collectionVersions: {},
+  });
+  expect(writes).toEqual([{ title: "Updated", expectedVersion: 8 }, {
+    expectedVersion: saved.version, priceMinor: 1200,
+  }]);
+  expect(result).toMatchObject({
+    ok: false, version: 9, part: "Variant Default Title", completed: ["Product"], rows: [edited], savedRows: [saved],
   });
 });

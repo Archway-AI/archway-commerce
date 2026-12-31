@@ -11,7 +11,7 @@ describe("Users and permissions vs API keys separation (Item 15)", () => {
   it("routes Users and permissions in Settings to /users instead of /keys", () => {
     expect(settingsMenuHref("users", "/keys")).toBe("/users");
     expect(settingsMenuHref("api-access", "/settings/archway/api-access")).toBe("/settings/archway/api-access");
-    expect(settingsMenuHref("shipping", "/settings#shipping")).toBe("/settings?section=shipping");
+    expect(settingsMenuHref("shipping", "/settings#shipping")).toBe("/settings/shipping");
   });
 
   it("separates staff/owner people from programmatic agent/API keys cleanly", () => {
@@ -47,6 +47,8 @@ describe("Users and permissions vs API keys separation (Item 15)", () => {
     expect(out).toContain("Owner access required");
     expect(out).toContain("Sam Staff");
     expect(out).toContain("Archway Goods");
-    expect(out).toContain('href="/settings/general"');
+    expect(out).toContain('href="/"');
+    expect(out).toContain("Back to Commerce");
+    expect(out).toContain("Ask the store owner to open these settings.");
   });
 });

@@ -209,3 +209,13 @@ export function buildMetaobjectFieldsPayload(
   }
   return out;
 }
+
+export type EntryOutcome = "saved" | "failed" | "pending" | "unknown";
+
+export function entryChangeLabel(action: "active" | "draft" | "delete", outcome: EntryOutcome, storefront: boolean) {
+  if (outcome === "pending") return "Awaiting approval";
+  if (outcome === "unknown") return "Not confirmed";
+  const publish = action === "active" && storefront;
+  if (outcome === "failed") return "Could not " + (publish ? "publish" : action === "delete" ? "delete" : "set " + action);
+  return publish ? "Published" : action === "delete" ? "Deleted" : "Set " + action;
+}

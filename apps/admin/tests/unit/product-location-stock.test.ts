@@ -93,9 +93,9 @@ describe("location-scoped inventory in Product Editor", () => {
     expect(out).toContain('data-testid="variant-location-inventory"');
     expect(out).toContain("Main Warehouse");
     expect(out).toContain("West Hub");
-    expect(out).toContain('aria-label="Available at Main Warehouse for Default Title"');
-    expect(out).toContain('aria-label="On hand at Main Warehouse for Default Title"');
-    expect(out).toContain('aria-label="Available at West Hub for Default Title"');
-    expect(out).toContain('aria-label="On hand at West Hub for Default Title"');
+    expect(out).toContain('aria-label="Ready to sell at Main Warehouse for Default Title"');
+    expect(out).toContain('aria-label="In stock at Main Warehouse for Default Title"');
+    expect(out).toContain('aria-label="Ready to sell at West Hub for Default Title"');
+    expect(out).toContain('aria-label="In stock at West Hub for Default Title"');
   });
 });

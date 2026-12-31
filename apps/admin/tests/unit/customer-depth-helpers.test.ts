@@ -144,8 +144,8 @@ describe("day grouping", () => {
   it("labels Today, Yesterday, this year and other years", () => {
     expect(dayLabel("2026-12-07", "2026-12-07")).toBe("Today");
     expect(dayLabel("2026-12-06", "2026-12-07")).toBe("Yesterday");
-    expect(dayLabel("2026-12-03", "2026-12-07")).toBe("Dec 3");
-    expect(dayLabel("2025-12-03", "2026-12-07")).toBe("Dec 3, 2025");
+    expect(dayLabel("2026-12-03", "2026-12-07")).toBe("3 Dec");
+    expect(dayLabel("2025-12-03", "2026-12-07")).toBe("3 Dec 2025");
     expect(dayLabel("2026-11-30", "2026-12-01")).toBe("Yesterday");
     expect(dayLabel("", "2026-12-07")).toBe("Earlier");
   });
@@ -161,7 +161,7 @@ describe("day grouping", () => {
     expect(groups.map((g) => [g.label, g.items.map((i) => i.id)])).toEqual([
       ["Today", ["a"]],
       ["Yesterday", ["b", "c"]],
-      ["Dec 3", ["d"]],
+      ["3 Dec", ["d"]],
     ]);
   });
 
@@ -170,9 +170,9 @@ describe("day grouping", () => {
     expect(groups).toEqual([{ key: "", label: "Earlier", items: [{ id: "x", at: "nope" }] }]);
   });
 
-  it("formats the clock time lower case in the time zone", () => {
-    expect(formatClockTime("2026-12-06T19:24:00Z", NY)).toBe("2:24 pm");
-    expect(formatClockTime("2026-12-06T07:05:00Z", "UTC")).toBe("7:05 am");
+  it("formats the 24-hour clock in the time zone", () => {
+    expect(formatClockTime("2026-12-06T19:24:00Z", NY)).toBe("14:24");
+    expect(formatClockTime("2026-12-06T07:05:00Z", "UTC")).toBe("7:05");
     expect(formatClockTime("bad", "UTC")).toBe("");
   });
 });
@@ -283,8 +283,8 @@ describe("store credit labels", () => {
   const now = new Date("2026-12-07T17:00:00Z");
 
   it("describes expiry", () => {
-    expect(expiryLabel({ expiresAt: "2027-01-03T12:00:00Z", expired: false }, now, "UTC")).toBe("Expires Jan 3, 2027");
-    expect(expiryLabel({ expiresAt: "2026-12-20T12:00:00Z", expired: false }, now, "UTC")).toBe("Expires Dec 20");
+    expect(expiryLabel({ expiresAt: "2027-01-03T12:00:00Z", expired: false }, now, "UTC")).toBe("Expires 3 Jan 2027");
+    expect(expiryLabel({ expiresAt: "2026-12-20T12:00:00Z", expired: false }, now, "UTC")).toBe("Expires 20 Dec");
     expect(expiryLabel({ expiresAt: "2026-12-07T23:00:00Z", expired: false }, now, "UTC")).toBe("Expires today");
     expect(expiryLabel({ expiresAt: "2026-12-01T00:00:00Z", expired: true }, now, "UTC")).toBe("Expired");
     expect(expiryLabel({ expiresAt: null, expired: false }, now, "UTC")).toBe("No expiry");

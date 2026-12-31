@@ -8,15 +8,16 @@
 // Shopify's 10 ReturnReason options, refund vs. exchange variant selection, and creates a REQUESTED return
 // that merchants approve or decline in admin and that emits returns/request through the outbox.
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { claimsReturnedUnits } from "../returns/claims.ts";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { UserError } from "../admin/input.ts";
-import { esc, formatMoney, page } from "../checkout/pages.ts";
+import { esc, formatMoney, logoHosts, page, safeLogoUrl } from "../checkout/pages.ts";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import {
-  customers, fulfillments, orderLines, orders, products, returnLines, returns, shops, variants,
+  customers, fulfillments, media, orderLines, orders, products, returnLines, returns, shops, variants,
 } from "../db/schema.ts";
 import type { ReturnReason } from "../db/schema.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
@@ -31,6 +32,7 @@ import {
   RETURN_REASONS, lineValue, listReturns, parseRequestBody, requestReturn,
 } from "../returns/store.ts";
 import { resolveByCustomerSession, resolveDeploymentShop } from "../shop/resolve.ts";
+import { day, humanize } from "./account-portal-pages.ts";
 import { ACCOUNT_SCOPE } from "./clients.ts";
 import type { CustomerDeps } from "./config.ts";
 import { orderStatusLink, orderStatusLinkValid, seal, unseal } from "./crypto.ts";
@@ -64,20 +66,35 @@ const NON_RETURNABLE_LABELS: Record<string, string> = {
 };
 
 const PORTAL_STYLE = `<style>
+.portal { max-width:43rem; font-size:.9rem; overflow-wrap: anywhere; padding-top: 2.5rem; }
+.portal.lookup { max-width: 27.5rem; }
+#main.portal:is(.lookup, .request) { font-size: .875rem; padding-top: 3.5rem; }
+#main.portal:is(.lookup, .request) h1 { margin-bottom: 1.5rem; font-weight: 600; }
+#main.request .line-item h2 { font-size: .875rem; }
+.portal.lookup label, .portal.request .return-choice div label { font-size: .8125rem; font-weight: 500; }
+.portal.request .return-choice > label { font-size: .875rem; font-weight: 500; }
+.portal.request .return-choice .muted { font-weight: 400; }
+.portal.request h1 + p, .portal.request .line-item p { font-size: .8125rem; }
+.portal.lookup input + label { margin-top: 1.375rem; }
+.portal.lookup .primary { min-height: 2.5rem; }
+.portal .field label, .portal .line-item p span { color: var(--ink); }
+.portal .actions { flex-wrap: wrap; }
 .portal h1 { margin: 0 0 .5rem; font-size: 1.5rem; }
 .portal h2 { margin: 1.25rem 0 .5rem; font-size: 1.05rem; }
-.portal .policy-box { background: #f7f8fa; border: 1px solid #e1e4e8; border-radius: 8px; padding: .85rem 1rem; margin: 1rem 0; font-size: .92rem; }
+.portal .policy-box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: .85rem 1rem; margin: 1rem 0; font-size: .92rem; }
 .portal .policy-box ul { margin: .35rem 0 0; padding-left: 1.2rem; }
-.portal .line-item { border: 1px solid #e1e4e8; border-radius: 8px; padding: .85rem 1rem; margin-bottom: .75rem; }
-.portal .line-item.disabled { opacity: .65; background: #fafafa; }
-.portal .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .6rem; margin-top: .6rem; }
-.portal label { display: block; font-weight: 600; font-size: .85rem; margin-bottom: .25rem; }
-.portal input[type=text], .portal input[type=email], .portal input[type=number], .portal select { width: 100%; padding: .5rem .65rem; border: 1px solid #bbb; border-radius: 6px; font: inherit; background: #fff; }
-.portal .badge { display: inline-block; padding: .1rem .55rem; border-radius: 999px; font-size: .78rem; font-weight: 600; background: #e8ebef; color: #333; }
-.portal .badge.warn { background: #fdf0d2; color: #7a5200; }
-.portal .badge.ok { background: #dff3e4; color: #17692e; }
-.portal .badge.err { background: #fdecea; color: #8f2a20; }
+.portal .line-item { border: 1px solid var(--line); border-radius: var(--radius); padding: .85rem 1rem; margin-bottom: .75rem; }
+.portal .muted { color: var(--muted); }
+.portal .line-item.disabled { opacity: .65; background: var(--panel); }
+.portal .row { display: grid; grid-template-columns: minmax(0, 1fr); gap: .6rem; margin-top: .6rem; }
+.portal label { display: block; font-weight: 400; font-size: .85rem; margin-bottom: .25rem; }
+.portal input[type=text], .portal input[type=email], .portal input[type=number], .portal textarea, .portal select { width: 100%; padding: .5rem .65rem; border: 1px solid var(--muted); border-radius: 6px; font: inherit; background-color: var(--paper); color: var(--ink); }
 .portal .actions { margin-top: 1.25rem; display: flex; gap: .75rem; align-items: center; }
+.portal .field select { min-height:2.5rem; height:2.5rem; padding-right:2.25rem; }
+.portal .button.primary { width:100%; }
+.portal .line-item h2 { margin:0 -1rem .9rem; padding:0 1rem .75rem; border-bottom:1px solid var(--line); }
+.portal .line-item p span, .portal .money { white-space: nowrap; }
+.portal .line-item p { color:var(--muted); display:flex; justify-content:space-between; gap:1rem; }
 </style>`;
 
 export type PortalOrderRow = typeof orders.$inferSelect;
@@ -123,8 +140,12 @@ export async function loadPortalContext(db: Db, orgId: string, order: PortalOrde
   // A declined, canceled or closed return's label is no longer the customer's to use, even before the shop voids it.
   const labels = await activeReturnLabels(db, orgId, existingReturns.filter((r) => (RETURN_LABEL_STATUSES as readonly string[]).includes(r.status.toLowerCase())).map((r) => r.id));
   const productIds = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
+  const image = db.select({ url: media.url }).from(media)
+    .where(and(eq(media.orgId, products.orgId), eq(media.productId, products.id), eq(media.kind, "image")))
+    .orderBy(asc(media.position), asc(media.id)).limit(1).as("product_image");
   const productRows = productIds.length
-    ? await db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags }).from(products)
+    ? await db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags, image: image.url })
+      .from(products).leftJoinLateral(image, sql`true`)
       .where(and(eq(products.orgId, orgId), inArray(products.id, productIds)))
     : [];
   const productsById = new Map(productRows.map((p) => [p.id, p]));
@@ -178,7 +199,9 @@ export async function loadPortalContext(db: Db, orgId: string, order: PortalOrde
   return {
     shopName: shopRow[0]?.name ?? null,
     policy,
-    lines: lines.filter((l) => l.addedByReturnId === null),
+    lines: lines.filter((l) => l.addedByReturnId === null).map(l => ({
+      ...l, image: l.productId ? safeLogoUrl(productsById.get(l.productId)?.image) : null,
+    })),
     eligibility,
     existingReturns: existingReturns.map((r) => ({ ...r, prepaidLabel: prepaidLabelOf(labels.get(r.id)) })),
     exchangeOptions: inStockExchanges,
@@ -239,23 +262,26 @@ function presentPortalPayload(
 // ---- HTML rendering ---------------------------------------------------------------------------
 
 function lookupHtml(deps: CustomerDeps, opts: { shopName?: string | null; error?: string; orderNumber?: string; email?: string; orgId?: string } = {}) {
-  const body = `<main id="main" class="narrow portal"><div class="card">
-<p class="muted"><a href="${esc(deps.storefrontUrl)}">Back to the shop</a></p>
-<h1>Start a return or exchange</h1>
-<p>Enter your order number and the email address used at checkout to see eligible items, return policy details, and exchange options.</p>
+  const body = `<main id="main" class="narrow portal lookup"><div class="card">
+<h1>Request a return</h1>
+
 ${opts.error ? `<p class="error" role="alert">${esc(opts.error)}</p>` : ""}
 <form method="post" action="/account/returns/lookup${opts.orgId ? `?orgId=${encodeURIComponent(opts.orgId)}` : ""}">
   <label for="orderNumber">Order number</label>
   <input id="orderNumber" name="orderNumber" type="text" required placeholder="#1001" value="${esc(opts.orderNumber ?? "")}">
-  <label for="email" style="margin-top:.75rem">Email address</label>
+  <label for="email">Email address</label>
   <input id="email" name="email" type="email" required placeholder="you@example.com" value="${esc(opts.email ?? "")}">
   <div class="actions"><button class="button primary" type="submit">Find order</button></div>
 </form>
 </div></main>`;
-  return page("Returns & Exchanges", body, { shopName: opts.shopName, homeUrl: deps.storefrontUrl, head: PORTAL_STYLE });
+  return page("Returns & Exchanges", body, { shopName: opts.shopName, homeUrl: deps.storefrontUrl, shopNavigation: "guest", head: PORTAL_STYLE });
 }
 
-function portalFormHtml(
+function returnFormHeaders(c: Context, ctx: Awaited<ReturnType<typeof loadPortalContext>>) {
+  pageHeaders(c, "'self'", [...new Set(ctx.lines.flatMap(line => logoHosts(line.image)))]);
+}
+
+export function portalFormHtml(
   deps: CustomerDeps,
   order: PortalOrderRow,
   ctx: Awaited<ReturnType<typeof loadPortalContext>>,
@@ -266,19 +292,27 @@ function portalFormHtml(
   const eligByLine = new Map(ctx.eligibility.lines.map((l) => [l.orderLineId, l]));
   const shippingFee = effectiveReturnShippingFeeMinor(ctx.policy);
 
+  const credits = ctx.lines.flatMap(line => {
+    const eligible = eligByLine.get(line.id);
+    if (!eligible?.returnable) return [];
+    const value = subtractMinor(lineValue(line, eligible.quantity), lineValue(line, eligible.alreadyReturnedQuantity));
+    return [subtractMinor(value, computeRestockingFee(value, ctx.policy.restockingFeePercent))];
+  });
+  const estimatedRefund = positiveMinor(subtractMinor(sumMinor(credits), shippingFee));
+
   const policyBox = `<div class="policy-box" data-testid="return-policy">
 <strong>Return policy</strong>
 <ul>
-  <li>Return window: <strong>${ctx.policy.returnWindowDays} days</strong> (${ctx.eligibility.withinWindow ? `${ctx.eligibility.daysRemaining} day(s) left, until ${esc(ctx.eligibility.windowDeadline.toISOString().slice(0, 10))}` : "return window expired"})</li>
+  <li>Return window: <strong>${ctx.policy.returnWindowDays} days</strong> (${ctx.eligibility.withinWindow ? `${ctx.eligibility.daysRemaining} days left, until ${day(ctx.eligibility.windowDeadline)}` : "return window expired"})</li>
   <li>Restocking fee: <strong>${ctx.policy.restockingFeePercent > 0 ? `${ctx.policy.restockingFeePercent}%` : "None"}</strong></li>
-  <li>Return shipping: <strong>${shippingFee === 0n ? "Free return shipping" : `${fm(shippingFee)} return shipping fee`}</strong></li>
+  <li>Return shipping: <strong>${shippingFee === 0n ? "Free return shipping" : `<span class="money">${fm(shippingFee)}</span> return shipping fee`}</strong></li>
   <li>Exchanges: <strong>${ctx.policy.allowExchanges ? "Available" : "Refunds only"}</strong></li>
 </ul>
 </div>`;
 
   const existingHtml = ctx.existingReturns.length
     ? `<h2>Existing returns on #${order.number}</h2><ul data-testid="existing-returns">${ctx.existingReturns.map((r) =>
-        `<li><strong>${esc(r.name)}</strong> <span class="badge">${esc(r.status)}</span> · ${r.returnLineItems.map((l) => `${l.quantity} × ${esc(l.lineItem?.title ?? "Item")} (${esc(l.returnReason)})`).join(", ")}${r.isExchange ? ` · Exchange for ${r.exchangeLineItems.map((e) => `${e.quantity} × ${esc(e.title)}`).join(", ")}` : ""}${r.decline ? ` · Declined: ${esc(r.decline.reason)}${r.decline.note ? ` (${esc(r.decline.note)})` : ""}` : ""}${prepaidLabelHtml(r.prepaidLabel)}</li>`,
+        `<li><strong>${esc(r.name)}</strong> <span class="badge">${esc(humanize(r.status))}</span> · ${r.returnLineItems.map((l) => `${l.quantity} × ${esc(l.lineItem?.title ?? "Item")} (${esc(reasonLabel(l.returnReason.toLowerCase() as ReturnReason))})`).join(", ")}${r.isExchange ? ` · Exchange for ${r.exchangeLineItems.map((e) => `${e.quantity} × ${esc(e.title)}`).join(", ")}` : ""}${r.decline ? ` · Declined: ${esc(humanize(r.decline.reason))}${r.decline.note ? ` (${esc(r.decline.note)})` : ""}` : ""}${prepaidLabelHtml(r.prepaidLabel)}</li>`,
       ).join("")}</ul>`
     : "";
 
@@ -294,22 +328,23 @@ function portalFormHtml(
     const exchangeOpts = ctx.exchangeOptions
       .map((v) => `<option value="${esc(v.variantId)}">${esc(v.productTitle)}${v.variantTitle !== "Default Title" ? ` — ${esc(v.variantTitle)}` : ""} (${fm(v.priceMinor)})</option>`)
       .join("");
-    return `<div class="line-item" data-testid="returnable-line">
+    return `<div class="return-choice" data-testid="returnable-line">
       <label style="display:flex;gap:.5rem;align-items:center;margin:0">
         <input type="checkbox" name="select_${idx}" value="1">
-        <span><strong>${esc(label)}</strong> · ${fm(lineValue(l, 1))} each (${el.remainingQuantity} returnable)</span>
+        ${l.image ? `<img src="${esc(l.image)}" width="36" height="36" alt="" style="object-fit:cover;border-radius:6px" referrerpolicy="no-referrer">` : ""}
+        <span>${esc(label)} <span class="muted">· <span class="money">${fm(lineValue(l, 1))}</span> each · ${el.remainingQuantity} returnable</span></span>
       </label>
       <input type="hidden" name="lineItemId_${idx}" value="${esc(l.id)}">
-      <div class="row">
+      <div class="row field">
         <div><label for="qty_${idx}">Quantity</label><input id="qty_${idx}" name="quantity_${idx}" type="number" min="1" max="${el.remainingQuantity}" value="1"></div>
-        <div><label for="reason_${idx}">Return reason</label><select id="reason_${idx}" name="reason_${idx}">${reasonOpts}</select></div>
+        <div><label for="reason_${idx}">Reason</label><select id="reason_${idx}" name="reason_${idx}">${reasonOpts}</select></div>
         <div><label for="resolution_${idx}">Resolution</label><select id="resolution_${idx}" name="resolution_${idx}">
           <option value="refund">Refund</option>
           ${ctx.policy.allowExchanges && ctx.exchangeOptions.length ? `<option value="exchange">Exchange for another item</option>` : ""}
         </select></div>
         ${ctx.policy.allowExchanges && ctx.exchangeOptions.length ? `<div><label for="exchange_${idx}">Exchange variant</label><select id="exchange_${idx}" name="exchangeVariantId_${idx}"><option value="">— Select variant —</option>${exchangeOpts}</select></div>` : ""}
       </div>
-      <div style="margin-top:.5rem"><label for="note_${idx}">Note (optional)</label><input id="note_${idx}" name="customerNote_${idx}" type="text" placeholder="Tell us more (optional)"></div>
+      <div style="margin-top:.5rem"><label for="note_${idx}">Note</label><textarea id="note_${idx}" name="customerNote_${idx}" rows="3"></textarea></div>
     </div>`;
   }).join("");
 
@@ -317,26 +352,29 @@ function portalFormHtml(
     ? `<form method="post" action="${esc(opts.actionUrl)}">
         ${opts.hiddenToken ? `<input type="hidden" name="token" value="${esc(opts.hiddenToken)}">` : ""}
         <input type="hidden" name="lineCount" value="${ctx.lines.length}">
-        <h2>Select items to return or exchange</h2>
+        <section class="line-item"><h2>Which item${ctx.lines.length === 1 ? "" : "s"}?</h2>
         ${linesHtml}
-        <label for="note">Additional note (optional)</label>
-        <input id="note" name="note" type="text" placeholder="Any extra details for our team">
+        </section>
+        <section class="line-item"><h2>Summary</h2>
+          <p>Return shipping <span>${fm(shippingFee)}</span></p>
+          <p>Estimated refund for all returnable items, without exchanges <span>${fm(estimatedRefund)}</span></p>
+        </section>
+        ${policyBox}
+        <p>Submitting a request does not issue a refund.</p>
         <div class="actions">
-          <button class="button primary" type="submit">Submit return request</button>
+          <button class="button primary" type="submit">Request return</button>
           ${opts.statusUrl ? `<a href="${esc(opts.statusUrl)}">Back to order status</a>` : ""}
         </div>
       </form>`
-    : `<p role="status">No items on order #${order.number} are currently eligible for return.</p>${linesHtml}${opts.statusUrl ? `<p><a class="button" href="${esc(opts.statusUrl)}">Back to order status</a></p>` : ""}`;
+    : `${policyBox}<p role="status">No items on order #${order.number} are currently eligible for return.</p>${linesHtml}${opts.statusUrl ? `<p><a class="button" href="${esc(opts.statusUrl)}">Back to order status</a></p>` : ""}`;
 
-  const body = `<main id="main" class="narrow portal"><div class="card">
-<p class="muted"><a href="${esc(deps.storefrontUrl)}">Back to the shop</a></p>
-<h1>Returns &amp; Exchanges · Order #${order.number}</h1>
+  const body = `<main id="main" class="narrow portal request"><div class="card">
+<h1>Request a return</h1><p class="muted">Your orders / Order ${order.number}</p>
 ${opts.error ? `<p class="error" role="alert">${esc(opts.error)}</p>` : ""}
-${policyBox}
 ${existingHtml}
 ${formBlock}
 </div></main>`;
-  return page(`Return Order #${order.number}`, body, { shopName: ctx.shopName, homeUrl: deps.storefrontUrl, head: PORTAL_STYLE });
+  return page(`Return Order #${order.number}`, body, { shopName: ctx.shopName, homeUrl: deps.storefrontUrl, shopNavigation: "guest", head: PORTAL_STYLE });
 }
 
 function confirmationHtml(
@@ -347,7 +385,7 @@ function confirmationHtml(
   statusUrl?: string,
 ) {
   const cur = order.currency;
-  const fm = (minor: string) => esc(formatMoney(BigInt(minor), cur));
+  const fm = (minor: string) => `<span class="money">${esc(formatMoney(BigInt(minor), cur))}</span>`;
   const net = BigInt(created.financialSummary.netDifferenceMinor);
   const balanceText = net > 0n
     ? `Estimated balance to pay after approval: ${fm(String(net))}`
@@ -355,20 +393,39 @@ function confirmationHtml(
       ? `Estimated refund after approval and receipt: ${fm(String(-net))}`
       : "Even exchange — no balance difference";
 
-  const body = `<main id="main" class="narrow portal"><div class="card" data-testid="return-confirmation">
+  const body = `<main id="main" class="narrow portal return-result" data-testid="return-confirmation">
 <h1>Return request submitted</h1>
-<p>Your request <strong>${esc(created.name)}</strong> for order <strong>#${order.number}</strong> is now <span class="badge ok">${esc(created.status)}</span>. We will email you once our team reviews it.</p>
-<ul>
-  ${created.returnLineItems.map((l) => `<li>Return: ${l.quantity} × ${esc(l.lineItem?.title ?? "Item")} (${esc(l.returnReason)})</li>`).join("")}
-  ${created.exchangeLineItems.map((e) => `<li>Exchange for: ${e.quantity} × ${esc(e.title)}${e.variantTitle !== "Default Title" ? ` (${esc(e.variantTitle)})` : ""}</li>`).join("")}
-</ul>
-<p class="muted">${balanceText}</p>
+<section class="line-item">
+  <h2>Order ${order.number}</h2>
+  <dl>
+    <div><dt>Request</dt><dd>${esc(created.name)}</dd></div>
+    <div><dt>Status</dt><dd class="muted">${esc(humanize(created.status))}</dd></div>
+  </dl>
+</section>
+<p>Your request is separate from any refund.</p>
+<section class="line-item">
+  <h2>Items</h2>
+  <ul>
+    ${created.returnLineItems.map((l) => `<li><span>Return: ${esc(l.lineItem?.title ?? "Item")} × ${l.quantity}</span><span>${esc(reasonLabel(l.returnReason.toLowerCase() as ReturnReason))}</span></li>`).join("")}
+    ${created.exchangeLineItems.map((e) => `<li>Exchange for: ${e.quantity} × ${esc(e.title)}${e.variantTitle !== "Default Title" ? ` (${esc(e.variantTitle)})` : ""}</li>`).join("")}
+  </ul>
+  <p>${balanceText}</p>
+</section>
 <div class="actions">
   ${statusUrl ? `<a class="button primary" href="${esc(statusUrl)}">View order status</a>` : ""}
   <a class="button" href="${esc(deps.storefrontUrl)}">Back to the shop</a>
 </div>
-</div></main>`;
-  return page(`Return ${created.name}`, body, { shopName, homeUrl: deps.storefrontUrl, head: PORTAL_STYLE });
+</main>`;
+  const resultStyle = `<style>
+#main.return-result h1 { margin-bottom: 1.5rem; line-height: 1.875rem; font-weight: 600; }
+.return-result .line-item { font-size: .8125rem; line-height: 1.125rem; }
+#main.return-result .line-item h2 { font-size: .875rem; line-height: 1.25rem; font-weight: 500; }
+.return-result :is(dl, dd, ul) { margin: 0; padding: 0; list-style: none; }
+.return-result :is(dl > div, li, .line-item p) { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem; }
+.return-result :is(dl > div + div, li + li, .line-item p) { margin: .75rem 0 0; }
+.return-result :is(dt, li span + span) { color: var(--muted); }
+</style>`;
+  return page(`Return ${created.name}`, body, { shopName, homeUrl: deps.storefrontUrl, shopNavigation: "guest", head: PORTAL_STYLE + resultStyle });
 }
 
 function parseFormReturnSelection(form: Record<string, string>) {
@@ -489,6 +546,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     const ctx = await loadPortalContext(db, orgId, order, now);
     const token = seal(deps.secret, PORTAL_LABEL, { orgId, orderId: order.id, email: order.email }, PORTAL_TTL_MS, now.getTime());
     // No signed status link for a guest (GUEST_NO_STATUS_LINK above).
+    returnFormHeaders(c, ctx);
     return c.html(portalFormHtml(deps, order, ctx, { actionUrl: "/account/returns/submit", hiddenToken: token }));
   });
 
@@ -517,6 +575,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
       const msg = err instanceof UserError ? err.message : "Could not submit your return request.";
       const status = err instanceof UserError ? err.status : 400;
       const ctx = await loadPortalContext(db, orgId, order, now);
+      returnFormHeaders(c, ctx);
       return c.html(portalFormHtml(deps, order, ctx, { actionUrl: "/account/returns/submit", hiddenToken: form.token, error: msg }), status as 400 | 404 | 409);
     }
   });
@@ -557,6 +616,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
     const now = deps.now();
     const ctx = await loadPortalContext(db, orgId, order, now);
     const qs = `sig=${encodeURIComponent(sig)}&exp=${encodeURIComponent(exp)}`;
+    returnFormHeaders(c, ctx);
     return c.html(portalFormHtml(deps, order, ctx, {
       actionUrl: `/orders/status/${orgId}/${order.legacyId}/return?${qs}`,
       statusUrl: `/orders/status/${orgId}/${order.legacyId}?${qs}`,
@@ -584,6 +644,7 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps): Hono {
       const msg = err instanceof UserError ? err.message : "Could not submit your return request.";
       const status = err instanceof UserError ? err.status : 400;
       const ctx = await loadPortalContext(db, orgId, order, now);
+      returnFormHeaders(c, ctx);
       return c.html(portalFormHtml(deps, order, ctx, { actionUrl: `/orders/status/${orgId}/${order.legacyId}/return?${qs}`, statusUrl, error: msg }), status as 400 | 404 | 409);
     }
   });

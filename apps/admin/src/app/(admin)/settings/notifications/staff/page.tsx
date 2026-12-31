@@ -1,3 +1,4 @@
+import { SettingsTabs } from "../../../../../components/settings-tabs.tsx";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
 import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
@@ -12,7 +13,8 @@ export default async function StaffNotificationsPage() {
   if (gate.denied) return gate.denied;
   const res = await engineOrgFetch<{ shop: { staffNotificationAddresses?: string[]; staffNotificationDigest?: string } }>(gate.session, "/shop/details");
   return (
-    <SettingsFrame title="Staff notifications" back={{ href: "/settings/notifications", label: "Notifications" }}>
+    <SettingsFrame title="Notifications">
+      <SettingsTabs group="notifications" active="/settings/notifications/staff" />
       {res.ok ? <StaffNotifications recipients={res.data.shop.staffNotificationAddresses ?? []} digest={res.data.shop.staffNotificationDigest} /> : <LoadError what="Staff notifications" />}
     </SettingsFrame>
   );

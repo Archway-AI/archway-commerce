@@ -14,7 +14,7 @@ export function PaymentMethodsRow({ methods }: { methods: PaymentsView["methods"
   const active = checkout.filter((m) => m.enabled).map((m) => (m.id === "stripe" ? "Cards and wallets" : m.name));
   return (
     <>
-      <SummaryRow label="Payment methods" value={active.length ? active.join(", ") : "No payment method is active"} onClick={() => setOpen(true)} />
+      <SummaryRow label="Payment methods" value={checkout.some(m => m.enabled == null) ? [...active, "Some methods not known"].join(", ") : active.length ? active.join(", ") : "No payment method is active"} onClick={() => setOpen(true)} />
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-lg" aria-describedby="payment-methods-help">
           <DialogHeader>
@@ -28,7 +28,7 @@ export function PaymentMethodsRow({ methods }: { methods: PaymentsView["methods"
                   <p className="text-sm font-medium text-fg">{m.name}</p>
                   <p className="text-xs text-muted">{m.detail}</p>
                 </div>
-                <span className="shrink-0"><Pill tone={m.enabled ? "success" : "neutral"}>{m.enabled ? "Active" : "Inactive"}</Pill></span>
+                <span className="shrink-0"><Pill tone={m.enabled ? "success" : "neutral"}>{m.enabled == null ? "Not known" : m.enabled ? "Active" : "Inactive"}</Pill></span>
               </li>
             ))}
           </ul>

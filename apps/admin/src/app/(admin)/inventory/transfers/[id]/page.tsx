@@ -35,7 +35,6 @@ export default async function TransferPage({ params }: { params: Promise<{ id: s
   const now = new Date();
   const status = TRANSFER_STATUS[transfer.status];
   const shipped = transfer.status !== "DRAFT" && transfer.shippedAt !== null;
-  const anyRejected = transfer.lineItems.some((l) => l.rejectedQuantity > 0);
 
   const receiveLines: ReceiveLine[] = transfer.lineItems
     .filter((l) => outstanding(l) > 0)
@@ -57,19 +56,27 @@ export default async function TransferPage({ params }: { params: Promise<{ id: s
     {
       key: "product",
       header: "Product",
-      cell: ({ item }) =>
-        item ? (
-          <ProductCell url={item.imageUrl} title={item.productTitle} variant={hasRealVariant(item.variantTitle) ? item.variantTitle : null} sku={item.sku} href={`/products/${item.productId}`} />
+      cell: ({ item, line }) => (
+        <>
+        {item ? (
+          <ProductCell url={item.imageUrl} title={item.productTitle} variant={hasRealVariant(item.variantTitle) ? item.variantTitle : null} href={`/products/${item.productId}`} />
         ) : (
           <span className="text-muted">Product no longer available</span>
-        ),
+        )}
+        <div className="mt-1 text-[13px] text-muted sm:hidden">
+          SKU {item?.sku ?? "—"}
+          {shipped && <div>Rejected {line.rejectedQuantity} · On the way {transfer.status === "CANCELED" ? 0 : outstanding(line)}</div>}
+        </div>
+        </>
+      ),
     },
+    { key: "sku", header: "SKU", className: "hidden whitespace-nowrap text-muted sm:table-cell", cell: ({ item }) => item?.sku ?? "—" },
     { key: "qty", header: "Quantity", align: "right", cell: ({ line }) => line.totalQuantity },
     ...(shipped
       ? ([
           { key: "received", header: "Received", align: "right", cell: ({ line }) => line.receivedQuantity },
-          ...(anyRejected ? [{ key: "rejected", header: "Rejected", align: "right", cell: ({ line }: Row) => line.rejectedQuantity }] : []),
-          { key: "remaining", header: "On the way", align: "right", cell: ({ line }) => (transfer.status === "CANCELED" ? 0 : outstanding(line)) },
+          { key: "rejected", header: "Rejected", className: "hidden sm:table-cell", align: "right", cell: ({ line }: Row) => line.rejectedQuantity },
+          { key: "remaining", header: "On the way", className: "hidden sm:table-cell", align: "right", cell: ({ line }) => (transfer.status === "CANCELED" ? 0 : outstanding(line)) },
         ] as Column<Row>[])
       : []),
   ];
@@ -80,22 +87,23 @@ export default async function TransferPage({ params }: { params: Promise<{ id: s
       back={{ href: "/inventory/transfers", label: "Transfers" }}
       badges={<StatusBadge label={status.label} tone={status.tone} />}
       subtitle={`Created ${relativeDate(transfer.dateCreated, now, shop.ianaTimezone, { withTime: true })}`}
-      actions={<TransferActions transfer={transfer} originName={originName} receiveLines={receiveLines} />}
+      actions={<TransferActions transfer={transfer} originName={originName} destinationName={destinationName} receiveLines={receiveLines} />}
     >
-      <div className="grid gap-4 lg:grid-cols-3">
+      <div className="grid items-start gap-4 lg:grid-cols-3">
         <section className={`${card} lg:col-span-2`}>
           <div className="flex items-center justify-between border-b border-line px-4 py-3">
-            <h2 className="text-sm font-semibold text-fg">Items</h2>
-            <p className="text-xs text-muted">
+            <h2 className="text-sm font-medium text-fg">Items</h2>
+            <p className="text-[13px] text-muted">
               {shipped ? `${transfer.receivedQuantity} of ${plural(transfer.totalQuantity, "unit")} received` : plural(transfer.totalQuantity, "unit")}
             </p>
           </div>
           <DataTable label="Items in this transfer" columns={columns} rows={rows} rowKey={({ line }) => line.id} />
         </section>
 
-        <aside className={`${card} h-fit divide-y divide-line text-sm`}>
-          <Detail title="Origin" value={originName} sub={place.get(transfer.originLocationId)?.address.city ?? null} />
-          <Detail title="Destination" value={destinationName} sub={place.get(transfer.destinationLocationId)?.address.city ?? null} />
+        <aside className={`${card} h-fit pb-2 text-[13px]`}>
+          <h2 className="border-b! border-line! px-4 py-3 text-sm font-medium">Summary</h2>
+          <Detail title="Origin" value={originName} />
+          <Detail title="Destination" value={destinationName} />
           {transfer.shippedAt ? <Detail title="Marked in transit" value={relativeDate(transfer.shippedAt, now, shop.ianaTimezone, { withTime: true })} /> : null}
           {transfer.completedAt ? <Detail title={transfer.status === "CANCELED" ? "Canceled" : "Received"} value={relativeDate(transfer.completedAt, now, shop.ianaTimezone, { withTime: true })} /> : null}
           <Detail title="Reference number" value={transfer.referenceName ?? "—"} />
@@ -109,10 +117,10 @@ export default async function TransferPage({ params }: { params: Promise<{ id: s
 
 function Detail({ title, value, sub }: { title: string; value: string; sub?: string | null }) {
   return (
-    <div className="px-4 py-3">
-      <p className="text-xs font-medium text-muted">{title}</p>
-      <p className="mt-0.5 text-fg">{value}</p>
-      {sub ? <p className="text-xs text-muted">{sub}</p> : null}
+    <div className="grid grid-cols-[auto_1fr] gap-x-4 px-4 py-1 text-right">
+      <p className="text-left text-muted">{title}</p>
+      <p className="text-fg">{value}</p>
+      {sub ? <p className="col-start-2 text-xs text-muted">{sub}</p> : null}
     </div>
   );
 }

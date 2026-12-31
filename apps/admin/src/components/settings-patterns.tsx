@@ -23,7 +23,7 @@ export function InfoTip({ label, children }: { label: string; children: ReactNod
 
 /** Separate summary rows with a divider. */
 export function SummaryList({ children, label }: { children: ReactNode; label?: string | undefined }) {
-  return <ul aria-label={label} className="divide-y divide-line overflow-hidden rounded-[var(--radius-md)] border border-line">{children}</ul>;
+  return <ul aria-label={label} className="settings-rows divide-y divide-line only:[&>li]:px-4">{children}</ul>;
 }
 
 type RowTarget = { href: string; onClick?: undefined } | { onClick: () => void; href?: undefined } | { href?: undefined; onClick?: undefined };
@@ -38,13 +38,13 @@ export function SummaryRow({ label, value, aside, icon, ...target }: { label: st
       {icon ? <span className="shrink-0 text-muted">{icon}</span> : null}
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-medium text-fg">{label}</span>
-        {value !== undefined && value !== null && value !== "" ? <span className="block break-words text-xs text-muted">{value}</span> : null}
+        {value !== undefined && value !== null && value !== "" ? <span className="block break-words text-[13px] leading-[18px] text-muted">{value}</span> : null}
       </span>
-      {aside ? <span className="shrink-0 text-sm text-muted">{aside}</span> : null}
+      {aside ? <span className="min-w-0 text-right text-[13px] text-muted">{aside}</span> : null}
       {target.href || target.onClick ? <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden /> : null}
     </>
   );
-  const cls = "flex min-h-12 w-full items-center gap-3 px-3 py-2.5 text-left";
+  const cls = "flex min-h-12 w-full items-center gap-3 py-2.5 text-left";
   if (target.href) return <li><Link href={target.href} className={`${cls} hover:bg-hover`}>{body}</Link></li>;
   if (target.onClick) return <li><button type="button" onClick={target.onClick} className={`${cls} hover:bg-hover`}>{body}</button></li>;
   return <li className={cls}>{body}</li>;
@@ -66,7 +66,7 @@ export function EditDialog({
           <DialogTitle>{title}</DialogTitle>
           {description ? <DialogDescription>{description}</DialogDescription> : null}
         </DialogHeader>
-        <div className="space-y-4 px-4 py-4">{children}</div>
+        <div className="space-y-4">{children}</div>
         <DialogFooter>
           <button type="button" onClick={onCancel} className={BUTTON_SECONDARY}>Cancel</button>
           <button type="button" onClick={onDone} className={BUTTON_PRIMARY}>Done</button>

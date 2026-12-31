@@ -73,12 +73,30 @@ describe("the language picker", () => {
   });
 });
 
-describe("the apps table renders one row per app with a row menu", () => {
-  it("shows the app, who made it, when it was installed, and a menu button per row", () => {
-    const out = renderToStaticMarkup(createElement(AppsTable, { rows: [
-      { id: "1", title: "Stock sync", href: "/settings/apps/1", byline: "Custom app by Acme", detail: "Installed Dec 3", accessChanged: true, canUninstall: true },
+describe("the apps table renders one row per app with a link to its controls", () => {
+  it("keeps the byline and date on the app link and puts search beside the views", () => {
+    const out = renderToStaticMarkup(createElement(AppsTable, { active: "all", rows: [
+      { id: "1", title: "Stock sync", href: "/settings/apps/1", byline: "Custom app by Acme", detail: "Installed Dec 3", installed: true, accessChanged: true, typeLabel: "Custom app" },
     ] }));
-    for (const text of ["App", "Stock sync", "Custom app by Acme", "Installed Dec 3", "Access changed", "More actions for Stock sync"]) expect(out).toContain(text);
+    for (const text of ["App", "Stock sync", "Custom app by Acme", "Installed Dec 3", "Access changed", 'href="/settings/apps/1"', 'aria-label="Search apps"', 'aria-label="Apps view"']) expect(out).toContain(text);
+    expect(out).not.toContain("More actions for Stock sync");
     expect(out).not.toContain("permission");
   });
+});
+
+it("groups requested access without dropping nonstandard permissions", async () => {
+  const { reviewPermissions } = await import("../../src/app/(admin)/settings/apps/review-permissions.ts");
+  expect(reviewPermissions(["read_orders", "write_products", "read_products", "special_access"])).toEqual([
+    ["Orders", "View"], ["Products", "View and edit"], ["Special access", "Requested"],
+  ]);
+});
+
+it("reviews additions, reductions and removals without repeating unchanged app access", async () => {
+  const { reviewPermissions } = await import("../../src/app/(admin)/settings/apps/review-permissions.ts");
+  expect(reviewPermissions(
+    ["read_orders", "write_products", "read_customers", "read_inventory"],
+    ["read_orders", "read_products", "write_inventory", "read_reports"],
+  )).toEqual([
+    ["Products", "View and edit"], ["Customers", "View"], ["Inventory", "View"], ["Reports", "No access"],
+  ]);
 });

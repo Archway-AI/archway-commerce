@@ -28,7 +28,7 @@ function BlockPreview({ block, approved }: { block: Content; approved: Set<strin
     }
     case "trust_grid":
       return (
-        <ul className={`grid gap-2 ${block.columns === 2 ? "@min-[26rem]/preview:grid-cols-2" : ""}`}>
+        <ul className={`grid gap-2 ${block.columns === 2 ? "@min-[25rem]/preview:grid-cols-2" : ""}`}>
           {block.items.map(({ icon, title, subtitle }, i) => {
             const Icon = typeof icon === "string" ? icons[icon] : ImageIcon;
             return (
@@ -37,7 +37,7 @@ function BlockPreview({ block, approved }: { block: Content; approved: Set<strin
                   // eslint-disable-next-line @next/next/no-img-element -- Only the previously saved store icon may load.
                   <img src={icon.url} alt={icon.alt} className="size-4 shrink-0" referrerPolicy="no-referrer" />
                 ) : <Icon size={16} aria-hidden className="shrink-0" />}
-                <div><strong>{title || "Highlight"}</strong><p style={{ color: "var(--preview-muted)" }}>{subtitle || "Subtitle"}</p></div>
+                <div className="text-[13px]" style={{ color: "var(--preview-muted)" }}><span>{title || "Highlight"}</span>{subtitle && <p style={{ color: "var(--preview-muted)" }}>{subtitle}</p>}</div>
               </li>
             );
           })}
@@ -60,7 +60,7 @@ function BlockPreview({ block, approved }: { block: Content; approved: Set<strin
       const tone = { info: "var(--preview-accent)", warning: "#C58A27", neutral: "var(--preview-line)", success: "#31916A" };
       return (
         <aside className="border p-2" style={{ borderColor: "var(--preview-line)", borderLeft: `3px solid ${tone[block.tone]}`, borderRadius: "var(--preview-radius)" }}>
-          <strong>{block.title || "Title"}</strong><p style={{ color: "var(--preview-muted)" }}>{block.body}</p>
+          <strong className="font-medium">{block.title || "Title"}</strong><p style={{ color: "var(--preview-muted)" }}>{block.body}</p>
         </aside>
       );
     }
@@ -75,8 +75,8 @@ function Discount({ field, secondary, border, accent }: { field: CSSProperties; 
   return (
     <div className="flex min-w-0 flex-wrap gap-1.5">
       <input aria-label="Preview discount code" value={code} onChange={(e) => { setCode(e.target.value); setApplied(false); }} placeholder="Discount code"
-        className="min-w-0 flex-1 px-2 py-1.5 placeholder:text-[var(--preview-muted)]" style={field} />
-      <button type="button" disabled={!active} onClick={() => setApplied(true)} title="Preview only" className="border px-2 font-semibold"
+        className="min-w-0 flex-[1_1_7.5rem] px-2 py-1.5 placeholder:text-[var(--preview-muted)]" style={field} />
+      <button type="button" disabled={!active} onClick={() => setApplied(true)} title="Preview only" className="border px-2 text-[13px] font-medium"
         style={{ backgroundColor: fill, color: inkOn(fill), borderColor: active ? accent : border, borderRadius: field.borderRadius }}>Apply</button>
       {applied && <span role="status" className="w-full">Preview only. No discount applied.</span>}
     </div>
@@ -123,7 +123,7 @@ export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo 
   const logoHeight = Math.min(80, Math.max(20, Number(v.logoMaxHeightPx) || 40));
   const logoWidth = v.logoWidthPx ? Math.min(300, Math.max(40, Number(v.logoWidthPx) || 40)) : "auto";
   const header = (
-    <div className="relative flex min-h-10 items-center gap-2 px-3 py-2 text-sm font-semibold"
+    <div className="relative flex min-h-10 items-center gap-2 px-3 py-2 text-[15px] font-semibold"
       style={{ backgroundColor: inline ? bg : color(v.headerBackgroundColor, "#FFFFFF"),
         color: inline ? "inherit" : color(v.headerTextColor, "#1B1F1D"), justifyContent: v.logoAlignment === "center" ? "center" : "start" }}>
       <div className="max-w-[66%]">
@@ -146,7 +146,7 @@ export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo 
     "--preview-hover": color(v.accentHoverColor, accent),
   } as CSSProperties;
   return (
-    <div role="region" aria-label={`${page} preview`} className="@container/preview overflow-clip rounded-[var(--radius-md)] border border-line text-[11px] leading-snug wrap-anywhere" style={previewStyle}>
+    <div role="region" aria-label={`${page} preview`} className="@container/preview overflow-clip rounded-[var(--radius-md)] border border-line text-sm leading-snug wrap-anywhere" style={previewStyle}>
       {!inline && header}
       {page === "Email" ? (
         <div className="space-y-3 p-4">
@@ -156,38 +156,30 @@ export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo 
           <p style={{ color: muted }}>{v.emailFooterNote}</p>
         </div>
       ) : (
-        <div className="grid @min-[26rem]/preview:grid-cols-[1.15fr_1fr]">
-          <div className="min-w-0 space-y-3 p-3">
+        <div className="grid @min-[25rem]/preview:grid-cols-[1.55fr_1fr]">
+          <div className="min-w-0 space-y-4 p-5">
             {inline && header}
             {page === "Checkout" ? (
               <>
                 {slot("before_express_checkout")}
-                <div className="space-y-2 text-center">
-                  <strong>Express checkout</strong>
-                  <div className="grid grid-cols-2 gap-2 font-semibold">
-                    {["Wallet", "Quick pay"].map((label) => <span key={label} className="p-2" style={{ ...field, backgroundColor: panel }}>{label}</span>)}
-                  </div>
-                  <div className="flex items-center gap-2" style={{ color: muted }}>
-                    <span className="h-px grow" style={{ background: border }} />OR<span className="h-px grow" style={{ background: border }} />
-                  </div>
-                </div>
+                <div style={field} className="p-3 text-center text-[13px] font-medium">Express checkout</div>
                 <div className="space-y-1.5">
-                  <div className="flex justify-between"><strong>Contact</strong><span style={{ color: link }}>Sign in</span></div>
-                  <div style={field} className="px-2 py-1.5">Email</div>
+                  <strong className="text-[15px] font-semibold">Contact</strong>
+                  <div style={field} className="px-2 py-1.5 text-[var(--preview-muted)]">Email</div>
                   {showError && <p style={{ color: color(v.errorColor ?? "", "#B91C1C") }}>Enter a valid email</p>}
                 </div>
                 <div className="space-y-1.5">
-                  <strong>Delivery</strong>
-                  <div style={field} className="px-2 py-1"><span className="block text-[10px]" style={{ color: muted }}>Country or region</span>{marketPreview?.countryName ?? "United States"}</div>
+                  <strong className="text-[15px] font-semibold">Delivery</strong>
+                  <div style={field} className="px-2 py-1">{marketPreview?.countryName ?? "United States"}</div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    <div style={field} className="p-1.5">First name</div><div style={field} className="p-1.5">Last name</div>
+                    <div style={field} className="p-1.5 text-[var(--preview-muted)]">First name</div><div style={field} className="p-1.5 text-[var(--preview-muted)]">Last name</div>
                   </div>
-                  <div className="p-1.5" style={field}>Address</div>
+                  <div className="p-1.5 text-[var(--preview-muted)]" style={field}>Address</div>
                 </div>
                 {slot("before_pay_button")}
-                <div className="bg-[var(--preview-accent)] p-2.5 text-center font-semibold hover:bg-[var(--preview-hover)]"
+                <div className="bg-[var(--preview-accent)] p-2.5 text-center text-[13px] font-medium hover:bg-[var(--preview-hover)]"
                   style={{ color: inkOn(accent), borderRadius: radius }}>Pay now</div>
-                <p style={{ color: link }}>{v.compactPolicyLinks === "true" ? "Terms and policies" : "Privacy policy · Terms of service"}</p>
+                <p className="text-[13px]" style={{ color: link }}>{v.compactPolicyLinks === "true" ? "Terms and policies" : "Privacy policy · Terms of service"}</p>
               </>
             ) : (
               <>
@@ -197,20 +189,21 @@ export function Preview({ v, shopName, blocks = [], savedBlocks = [], savedLogo 
               </>
             )}
           </div>
-          <div className="order-first min-w-0 border-b p-3 @min-[26rem]/preview:order-last @min-[26rem]/preview:border-b-0 @min-[26rem]/preview:border-l"
+          <div className="order-first min-w-0 border-b p-3 @min-[25rem]/preview:order-last @min-[25rem]/preview:border-b-0 @min-[25rem]/preview:border-l"
             style={{ backgroundColor: panel, borderColor: border }}>
             <div className="sticky top-3 space-y-3">
-              <strong>Order summary</strong>
               <div className="flex items-center gap-2">
                 <span className="grid size-8 place-items-center" style={field}><ShoppingBag size={15} aria-hidden /></span>
-                <span>Sample item</span><span className="ml-auto tabular-nums">{marketPreview?.formattedPrice ?? "$24.00"}</span>
+                <span className="font-medium">Sample item<span className="block text-[13px] font-normal" style={{ color: muted }}>1</span></span>
               </div>
               {page === "Checkout" && (
                 <Discount field={field} accent={accent} secondary={color(v.secondaryButtonColor ?? "", "#FFFFFF")}
                   border={color(v.secondaryButtonBorderColor ?? "", border)} />
               )}
-              <div className="space-y-0.5 border-t pt-3" style={{ borderColor: border }}>
-                <div className="flex justify-between font-semibold tabular-nums"><span>Total</span><span>{marketPreview?.formattedPrice ?? "$24.00"}</span></div>
+              <div className="space-y-2 border-t pt-3" style={{ borderColor: border }}>
+                <div className="flex justify-between text-[13px] tabular-nums" style={{ color: muted }}><span>Subtotal</span><span>{marketPreview?.formattedPrice ?? "$24.00"}</span></div>
+                <div className="flex justify-between text-[13px]" style={{ color: muted }}><span>Shipping</span><span>—</span></div>
+                <div className="flex justify-between font-medium tabular-nums"><span>Total</span><span>{marketPreview?.formattedPrice ?? "$24.00"}</span></div>
                 {marketPreview?.taxNote && (
                   <p className="text-[10px]" style={{ color: muted }}>{marketPreview.taxNote}</p>
                 )}

@@ -1,5 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-import { ENGINE, engine, loadFixture, signIn } from "./helpers.ts";
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { customerTool, openDisclosure, ENGINE, engine, loadFixture, signIn } from "./helpers.ts";
 
 test.use({ trace: "off" });
 
@@ -8,22 +8,33 @@ const saveBar = (page: Page) => page.getByRole("region", { name: "Unsaved change
 const title = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
 const exactLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
 
+async function selectChoice(field: Locator, name: string | RegExp) {
+  await field.click();
+  await field.page().getByRole("option", { name, exact: true }).click();
+  await expect(field).toHaveAttribute("aria-expanded", "false");
+}
+
 async function findDefinition(page: Page, name: string) {
   const search = page.getByRole("searchbox", { name: "Search definitions" });
   const access = page.getByRole("combobox", { name: "Storefront access" });
   await search.fill(name);
-  await access.selectOption("public");
+  await selectChoice(access, "On storefront");
+  await expect(access).toBeFocused();
   await search.press("Enter");
-  await expect(page.getByText("No matching definitions", { exact: true })).toBeVisible();
-  await access.selectOption("private");
+  await expect(page.getByRole("main").getByText("No matching definitions", { exact: true })).toBeVisible();
+  await expect(access).toHaveText("On storefront");
+  // The GET reload renders the trigger before the picker has registered its options.
+  await expect(page.getByRole("search", { name: "Definitions" }).locator('select option[value="private"]')).toBeAttached();
+  await access.press("Enter");
+  await page.getByRole("option", { name: "Not on storefront", exact: true }).click();
   await button(page, "Filter").click();
   await expect(exactLink(page, name)).toBeVisible();
   await page.reload();
   await expect(search).toHaveValue(name);
-  await expect(access).toHaveValue("private");
+  await expect(access).toHaveText("Not on storefront");
   await exactLink(page, "Clear filters").click();
   await expect(search).toHaveValue("");
-  await expect(access).toHaveValue("");
+  await expect(access).toHaveText("All access levels");
 }
 
 for (const width of [1440, 1280, 640]) {
@@ -36,11 +47,12 @@ for (const width of [1440, 1280, 640]) {
     test("39 custom app scopes, install review, installed filters and disconnect", async ({ page }) => {
       await page.goto("/settings/apps");
       await exactLink(page, "Develop apps").first().press("Enter");
-      await exactLink(page, "Create an app").first().click();
+      await exactLink(page, "Create app").first().click();
       await button(page, "Create app").click();
       await expect(page.getByText("Enter a name for the app.")).toBeVisible();
       const appName = `Inventory helper ${Date.now()}`;
-      await page.getByLabel("App name").fill(appName);
+      await page.locator("#app-title").fill(appName);
+      await openDisclosure(page.getByRole("dialog"), "More");
       const query = page.getByLabel("Search access");
       await query.fill("nonesuch");
       await expect(page.getByText("No access matches that search.")).toBeVisible();
@@ -54,9 +66,11 @@ for (const width of [1440, 1280, 640]) {
       await read.check();
       await button(page, "Create app").click();
       await expect(title(page, appName)).toBeVisible();
-      await expect(page.getByText("read_products", { exact: true })).toBeVisible();
+      await page.getByText("For developers", { exact: true }).first().click();
+      await expect(page.getByText("Requested · read_products", { exact: true })).toBeVisible();
       const installed = page.waitForResponse(r => r.url().endsWith("/install") && r.request().method() === "POST");
       await button(page, "Install app").click();
+      await page.getByRole("dialog", { name: "Review app install" }).getByRole("button", { name: "Install app" }).click();
       expect((await installed).ok()).toBe(true);
       await page.goto("/settings/apps");
       const views = page.getByRole("navigation", { name: "Apps view" });
@@ -64,21 +78,20 @@ for (const width of [1440, 1280, 640]) {
       await expect(page).toHaveURL(/view=installed/);
       const row = page.getByRole("row").filter({ hasText: appName });
       await expect(row).toContainText("Installed");
-      const actions = button(page, `More actions for ${appName}`);
-      await actions.click();
-      const remove = page.getByRole("menuitem", { name: "Uninstall" });
+      await row.getByRole("link", { name: appName }).click();
+      const remove = button(page, "Uninstall");
       await remove.click();
       const dialog = page.getByRole("alertdialog");
       await expect(dialog).toContainText(appName);
       await page.keyboard.press("Escape");
       await expect(dialog).toBeHidden();
-      await expect(actions).toBeFocused();
-      await actions.click();
+      await expect(remove).toBeFocused();
       await remove.press("Enter");
       await dialog.getByRole("button", { name: "Uninstall", exact: true }).click();
       await expect(page.getByText(`${appName} was uninstalled.`)).toBeVisible();
+      await page.goto("/settings/apps?view=installed");
       await expect(row).toHaveCount(0);
-      await views.getByRole("link", { name: "Uninstalled", exact: true }).click();
+      await views.getByRole("link", { name: "Not installed", exact: true }).click();
       await expect(page).toHaveURL(/view=uninstalled/);
       await page.reload();
       await expect(row).toContainText("Not installed");
@@ -95,31 +108,34 @@ for (const width of [1440, 1280, 640]) {
         await expect(page.getByText("Saved", { exact: true })).toBeVisible();
       }
       await page.goto("/settings/sales-channels");
-      await expect(page.getByRole("row").filter({ hasText: "Online Store" })).toContainText(domain);
+      await openDisclosure(page.getByRole("dialog"), "More");
+      await expect(page.getByRole("region").filter({ has: exactLink(page, "View domains") })).toContainText(domain);
       await exactLink(page, "Preferences").press("Enter");
-      const home = page.getByLabel("Home page title");
+      const home = page.getByLabel("Home page title", { exact: true });
       const before = await home.inputValue();
       await home.fill("New draft");
-      await button(page, "Discard").click();
+      await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
       await expect(home).toHaveValue(before);
       const next = `Storefront ${width} ${Date.now()}`;
       await home.fill(next);
-      await button(page, "Save").click();
+      await page.getByRole("dialog").getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByText("Saved", { exact: true })).toBeVisible();
       await page.reload();
       await expect(home).toHaveValue(next);
       await home.fill(before);
-      await button(page, "Save").click();
+      await page.getByRole("dialog").getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByText("Saved", { exact: true })).toBeVisible();
       await page.goto("/settings/sales-channels");
-      await button(page, "More actions for Online Store").press("Enter");
-      await page.getByRole("menuitem", { name: "View domains" }).click();
-      const primary = page.getByRole("row").filter({ hasText: "Primary" });
+      await openDisclosure(page.getByRole("dialog"), "More");
+      await exactLink(page, "View domains").press("Enter");
+      const primary = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "Primary", exact: true }) });
       await expect(primary).toContainText(domain);
-      await expect(primary).toContainText(/Connected|Needs DNS setup/);
-      if (await page.getByText("Needs DNS setup", { exact: true }).count()) {
+      await expect(primary).toContainText(/Connected|Waiting for DNS/);
+      if (await page.getByText("Waiting for DNS", { exact: true }).count()) {
+        await page.getByRole("row").filter({ hasText: "Waiting for DNS" }).first().getByRole("link").click();
         await expect(page.getByRole("heading", { name: "DNS records to add" })).toBeVisible();
         await expect(page.getByRole("columnheader", { name: "Host name" }).first()).toBeVisible();
+        await page.goBack();
       }
       await page.reload();
       await expect(primary).toContainText(domain);
@@ -160,7 +176,7 @@ for (const width of [1440, 1280, 640]) {
       const dialog = page.getByRole("dialog");
       const add = dialog.getByRole("button", { name: "Add", exact: true });
       await expect(add).toBeDisabled();
-      await dialog.getByLabel("Language").selectOption({ label: language });
+      await selectChoice(dialog.getByLabel("Language"), language);
       const boxes = dialog.getByRole("checkbox");
       const savedMarket = (await boxes.first().locator("..").innerText()).trim();
       for (const box of await boxes.all()) await box.check();
@@ -182,7 +198,7 @@ for (const width of [1440, 1280, 640]) {
       await button(page, "Save").click();
       await expect(row).toContainText("2 markets");
       await page.reload();
-      await expect(row).toContainText("Published");
+      await expect(row).toContainText("Also shown");
       await remove();
       await page.reload();
       await expect(row).toHaveCount(0);
@@ -194,7 +210,9 @@ for (const width of [1440, 1280, 640]) {
       await expect(row).toContainText("Needs analytics consent");
       await expect(row).toContainText("Connected");
       const before = Number((await row.innerText()).match(/(\d+) events? in the last 7 days/)?.[1]);
-      const about = button(page, "About Pixels");
+      const about = page.locator("summary").filter({ hasText: "Provider pixels and connections" });
+      await about.press("Enter");
+      await expect(row).toBeHidden();
       await about.press("Enter");
       await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
       await page.keyboard.press("Escape");
@@ -212,16 +230,18 @@ for (const width of [1440, 1280, 640]) {
       expect((await (await send(true)).json()).duplicates).toBe(1);
       await page.reload();
       await expect(row).toContainText(activity(before + 1));
-      await expect(page.getByText("page_viewed", { exact: true })).toBeVisible();
-      await expect(page.getByText(/Custom pixels are not available/)).toBeVisible();
+      await expect(page.getByText("Page viewed", { exact: true })).toBeVisible();
+      await expect(page.getByText("Only an owner can add or change a pixel")).toBeVisible();
       await expect(row).toContainText("Last event");
+      await about.click();
+      await expect(row).toBeHidden();
       await about.click();
       await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
     });
 
     test("42 recipients, template discovery and test readiness", async ({ page }) => {
       await page.goto("/settings/notifications");
-      await page.getByRole("link", { name: /^Staff notifications/ }).click();
+      await page.getByRole("tab", { name: "Staff emails" }).click();
       const add = button(page, "Add recipient");
       await add.click();
       await page.keyboard.press("Escape");
@@ -245,19 +265,21 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByText(address, { exact: true })).toHaveCount(0);
 
       await page.goto("/settings/notifications");
+      await openDisclosure(page.locator("main"), "More");
       await page.getByRole("link", { name: /^Customer notifications/ }).click();
       await expect(page.getByRole("region", { name: "Order processing" })).toContainText("Order confirmation");
       await expect(exactLink(page, "Email templates")).toHaveAttribute("href", "/settings/notifications/templates");
       await exactLink(page, "Email templates").press("Enter");
-      const search = page.getByRole("searchbox", { name: "Search notifications" });
+      const search = page.getByRole("searchbox", { name: "Search email templates" });
       await search.fill("impossible result");
       await button(page, "Show all notifications").click();
       await expect(search).toHaveValue("");
-      await page.getByRole("tab", { name: "Customer" }).click();
+      await page.getByRole("tab", { name: "Customer", exact: true }).click();
       await search.fill("Order confirmation");
       await page.getByRole("link", { name: /^Order confirmation/ }).click();
+      await openDisclosure(page.locator("main"), "For developers");
       await expect(page.getByLabel(/Email body/)).toHaveAttribute("readonly", "");
-      await expect(button(page, "Send test email")).toBeDisabled();
+      await expect(button(page, "Send test")).toBeDisabled();
       await expect(page.getByText(/staff email address/)).toBeVisible();
     });
 
@@ -277,16 +299,16 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByText("Notification template saved.")).toBeVisible();
       await page.reload();
       await expect(input).toHaveValue(edited);
-      const revert = button(page, "Revert to default");
+      const revert = button(page, "Use defaults");
       await revert.click();
-      const dialog = page.getByRole("dialog", { name: /Revert to default/ });
+      const dialog = page.getByRole("dialog", { name: /Restore the default template/ });
       await expect(dialog).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(dialog).toBeHidden();
       await expect(revert).toBeFocused();
       await expect(input).toHaveValue(edited);
       await revert.press("Enter");
-      await dialog.getByRole("button", { name: "Revert to default" }).click();
+      await dialog.getByRole("button", { name: "Use defaults" }).click();
       await expect(page.getByText("Reverted to the default template.")).toBeVisible();
       await page.reload();
       await expect(revert).toHaveCount(0);
@@ -322,8 +344,8 @@ for (const width of [1440, 1280, 640]) {
           await expect(page.getByText("Notification template saved.")).toBeVisible();
           await page.reload();
           await expect(subjectField).toHaveValue(changed);
-          await button(page, "Revert to default").click();
-          await page.getByRole("dialog", { name: /Revert to default/ }).getByRole("button", { name: "Revert to default" }).click();
+          await button(page, "Use defaults").click();
+          await page.getByRole("dialog", { name: /Restore the default template/ }).getByRole("button", { name: "Use defaults" }).click();
           await expect(page.getByText("Reverted to the default template.")).toBeVisible();
           await expect(subjectField).toHaveValue(subject);
         });
@@ -359,7 +381,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByText("Preview unavailable.")).toBeVisible();
       await expect(page.getByText("Older preview", { exact: true })).not.toBeVisible();
       await page.unroute(preview);
-      await button(page, "Preview").click();
+      await button(page, "Try again").click();
       await expect(page.getByText("Unavailable draft", { exact: true })).toBeVisible();
       await button(page, "Discard").click();
     });
@@ -368,49 +390,66 @@ for (const width of [1440, 1280, 640]) {
       await page.goto("/settings/custom-data");
       const products = page.getByRole("list", { name: "Metafield definitions" }).getByRole("link", { name: /^Products/ });
       await products.press("Enter");
-      await expect(title(page, "Product metafield definitions")).toBeVisible();
+      await expect(title(page, "Product fields")).toBeVisible();
       await exactLink(page, "Add definition").click();
-      await page.getByLabel("List of values").check();
-      await page.getByRole("combobox", { name: "Type", exact: true }).selectOption("multi_line_text_field");
-      await expect(page.getByLabel("List of values")).toHaveCount(0);
-      await expect(page.getByRole("switch", { name: /^Unique values/ })).toBeVisible();
+      await selectChoice(page.getByRole("combobox", { name: "Values" }), "List of values");
+      await selectChoice(page.getByRole("combobox", { name: "Type", exact: true }), "Text · Text, many lines");
+      await expect(page.getByRole("combobox", { name: "Values" })).toHaveCount(0);
+      await expect(page.getByRole("checkbox", { name: /^No two products can hold the same value/ })).toBeVisible();
       await exactLink(page, "Cancel").click();
-      await expect(title(page, "Product metafield definitions")).toBeVisible();
+      await page.getByRole("dialog", { name: "Leave without saving?" }).getByRole("button", { name: "Leave", exact: true }).click();
+      await expect(title(page, "Product fields")).toBeVisible();
       await page.goto("/settings/custom-data");
+      const types = page.getByRole("tab", { name: "Content types" });
+      await types.click();
+      await expect(exactLink(page, "Add definition")).toHaveAttribute("href", "/settings/custom-data/metaobjects/new");
       await exactLink(page, "Add definition").click();
       const name = `Maker ${Date.now()}`;
       await page.getByLabel("Name", { exact: true }).fill(name);
       const field = page.getByLabel("Field name");
       await field.fill("Author");
-      const display = page.getByLabel("Display name field");
-      await display.selectOption("author");
+      const display = page.getByRole("combobox", { name: "Display name", exact: true });
+      await selectChoice(display, "Author");
       await field.fill("Writer");
-      await expect(display).toHaveValue("writer");
+      await expect(display).toHaveText("Writer");
       await button(page, "Add field").click();
-      await display.selectOption("");
+      await selectChoice(display, "Handle");
       await page.getByLabel("Field name").last().fill("Artist");
-      await expect(display).toHaveValue("");
-      await display.selectOption("writer");
+      await expect(display).toHaveText("Handle");
+      await selectChoice(display, "Writer");
       await button(page, "Remove field Writer").click();
-      await expect(display).toHaveValue("");
-      await page.getByLabel(/^Storefront access/).uncheck();
-      await button(page, "Add definition").click();
+      await expect(display).toHaveText("Handle");
+      await page.getByRole("checkbox", { name: "Show in the store" }).uncheck();
+      await button(page, "Save").click();
+      await types.click();
       const row = page.getByRole("row").filter({ hasText: name });
       await expect(row).toContainText("Not on storefront");
       await findDefinition(page, name);
       await row.getByRole("link").click();
-      await expect(title(page, name)).toBeVisible();
+      const editorTitle = width === 640
+        ? page.getByRole("dialog", { name: `Edit ${name}`, exact: true }).getByRole("heading", { level: 2, name: `Edit ${name}`, exact: true })
+        : title(page, name);
+      await expect(editorTitle).toBeVisible();
       await page.reload();
+      await page.getByRole("button", { name: /^Artist / }).click();
       await expect(page.getByLabel("Key", { exact: true })).toBeDisabled();
-      await expect(display).toHaveValue("");
+      await expect(display).toHaveText("Handle");
       await expect(field).toHaveValue("Artist");
       await button(page, "Delete definition").click();
+      await expect(page.getByRole("alertdialog", { name: `Delete ${name}?`, exact: true })).toBeVisible();
+      await expect(page.getByRole("alertdialog").getByRole("button", { name: "Cancel" })).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("alertdialog").getByRole("button", { name: "Delete definition" })).toBeFocused();
       await page.keyboard.press("Escape");
-      const remove = button(page, "Delete definition");
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+      const remove = page.locator("#definition-form").getByRole("button", { name: "Delete definition", exact: true });
       await expect(remove).toBeFocused();
-      await remove.press("Enter");
-      await button(page, "Delete").click();
-      await expect(title(page, "Metafields and metaobjects")).toBeVisible();
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("alertdialog", { name: `Delete ${name}?`, exact: true })).toBeVisible();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Delete definition" }).click();
+      await expect(title(page, "Custom fields")).toBeVisible();
+      await types.click();
+      await expect(types).toHaveAttribute("aria-selected", "true");
       await expect(row).toHaveCount(0);
     });
 
@@ -425,15 +464,16 @@ for (const width of [1440, 1280, 640]) {
       await add.click();
       await expect(page.getByRole("alert").first()).toBeVisible();
       await page.getByLabel("Minimum length").fill("3");
-      await page.getByLabel(/^Pin: show this field first/).check();
-      await page.getByLabel(/^Storefront access/).uncheck();
+      await page.getByLabel(/^Add this field to the end/).check();
+      await page.getByLabel(/^The online store can read this field/).uncheck();
       await add.click();
       const link = exactLink(page, name);
       await expect(button(page, `Unpin ${name}`)).toBeVisible();
       await findDefinition(page, name);
       await link.press("Enter");
+      await openDisclosure(page, "For developers");
       await expect(page.getByLabel("Key", { exact: true })).toBeDisabled();
-      await expect(page.getByLabel(/^Storefront access/)).not.toBeChecked();
+      await expect(page.getByLabel(/^The online store can read this field/)).not.toBeChecked();
       const second = await page.context().newPage();
       await second.goto(page.url());
       await second.getByLabel("Description").fill("Updated in another tab");
@@ -446,19 +486,24 @@ for (const width of [1440, 1280, 640]) {
       await button(page, "Reload").click();
       await expect(page.getByLabel("Description")).toHaveValue("Updated in another tab");
       await page.goto(`/products/${loadFixture().productId}`);
+      await button(page, "More").click();
+      await page.getByRole("menuitem", { name: "Custom fields" }).click();
       const fabric = page.getByLabel(`${name} value`, { exact: true });
       await fabric.fill("Linen");
-      await page.locator('[aria-label="More product settings"]').getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.getByText("Changes saved", { exact: true })).toBeVisible();
+      await page.getByRole("dialog").getByRole("button", { name: "Done" }).click();
+      await button(page, "Save").click();
+      await expect(page.getByText("Changes saved.", { exact: true })).toBeVisible();
       await page.reload();
+      await button(page, "More").click();
+      await page.getByRole("menuitem", { name: "Custom fields" }).click();
       await expect(fabric).toHaveValue("Linen");
       await page.goto(list);
       const row = page.getByRole("row").filter({ hasText: name });
       await expect(row).toContainText("1 product");
       await link.click();
       await button(page, "Delete definition").click();
-      await button(page, "Delete").click();
-      await expect(title(page, "Product metafield definitions")).toBeVisible();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Delete definition" }).click();
+      await expect(title(page, "Product fields")).toBeVisible();
       await expect(row).toHaveCount(0);
     });
 
@@ -479,7 +524,7 @@ for (const width of [1440, 1280, 640]) {
       await fee.fill(original === "2.50" ? "5.50" : "2.50");
       await shipping.check();
       await expect(fee).toHaveCount(0);
-      await expect.soft(save).toHaveCount(0);
+      await expect.soft(save).toBeDisabled();
       await page.reload();
       await shipping.uncheck();
       await expect(fee).toHaveValue(original);
@@ -493,18 +538,21 @@ for (const width of [1440, 1280, 640]) {
 
     test("45 privacy disclosure and return rule validation, discard and reload", async ({ page }) => {
       await page.goto("/settings/customer-privacy");
-      const privacy = page.getByRole("region", { name: "Privacy settings" });
-      await expect(privacy.getByText("Not available yet", { exact: true })).toHaveCount(2);
+      const privacy = page.getByRole("list").filter({ has: page.getByRole("link", { name: /^Customer data requests/ }) });
+      await expect(privacy.getByRole("link")).toHaveCount(2);
+      await expect(privacy.getByText("Not available yet", { exact: true })).toHaveCount(0);
       await privacy.getByRole("link", { name: /^Customer data requests/ }).press("Enter");
       await expect(page).toHaveURL(/\/customers$/);
       await page.locator(`a[href="/customers/${loadFixture().customerId}"]`).first().click();
+      await expect(page).toHaveURL(new RegExp(`/customers/${loadFixture().customerId}$`));
+      await customerTool(page, "Privacy requests");
       await expect(page.getByRole("heading", { name: "Privacy requests", exact: true })).toBeVisible();
       await expect(button(page, "Record data request")).toBeEnabled();
       await page.goto("/settings/customer-privacy");
       await privacy.getByRole("link", { name: /^Privacy policy/ }).press("Enter");
       await expect(page).toHaveURL(/settings\/policies#policy-privacy_policy$/);
       await page.goto("/settings/return-policy");
-      const days = page.getByLabel("Return window (days)");
+      const days = page.getByLabel("Return window, days");
       const original = await days.inputValue();
       const restocking = page.getByLabel("Restocking fee (%)");
       const initialPercent = await restocking.inputValue();
@@ -539,7 +587,7 @@ for (const width of [1440, 1280, 640]) {
       const summary = page.getByRole("region", { name: "Return summary" });
       await expect(summary).toContainText("Restocking fee (0.25%)");
       await expect(summary).toContainText("$1.25");
-      await expect(page.getByTestId("exchange-note")).toContainText("Exchanges are not available");
+      await expect(page.getByRole("region", { name: "Exchange items" }).getByTestId("exchange-note")).toContainText("Exchanges are unavailable");
       await page.goto("/settings/return-policy");
       await days.fill(original);
       await restocking.fill(initialPercent);
@@ -557,6 +605,7 @@ for (const width of [1440, 1280, 640]) {
     test("46 settings search, service disclosure, hosting validation and provider state", async ({ page }) => {
       await page.goto("/settings/archway");
       const search = page.getByRole("searchbox", { name: "Search settings" });
+      await openDisclosure(page.getByRole("navigation", { name: "Settings", exact: true }), "More");
       await search.fill("hosting");
       const link = exactLink(page, "Hosting and URLs");
       await expect(link).toBeVisible();
@@ -573,7 +622,8 @@ for (const width of [1440, 1280, 640]) {
       await expect(checkout).toHaveValue(original);
       await page.goto("/settings/archway/media");
       const storage = page.getByRole("combobox", { name: "Storage", exact: true });
-      await storage.selectOption("s3");
+      await storage.click();
+      await page.getByRole("option", { name: /^S3-compatible/ }).click();
       await expect(page.getByLabel("Bucket", { exact: true })).toBeVisible();
       await button(page, "Discard").click();
       await expect(page.getByLabel("Bucket", { exact: true })).toHaveCount(0);
@@ -581,19 +631,21 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByRole("status").filter({ hasText: /Connected/ })).toBeVisible();
       await page.goto("/settings/archway/email");
       const service = page.getByLabel("Service", { exact: true });
-      await expect(service).toHaveValue("log");
-      await service.selectOption("smtp");
+      await expect(service).toHaveText("Don't send (write to the log only)");
+      await selectChoice(service, /^SMTP/);
       await expect(page.getByLabel("Host", { exact: true })).toBeVisible();
       await button(page, "Discard").press("Enter");
       await page.reload();
-      await expect(service).toHaveValue("log");
+      await expect(service).toHaveText("Don't send (write to the log only)");
       await page.goto("/settings/archway/payment-provider");
-      await expect(page.getByRole("region", { name: "Status" })).toContainText("Off");
+      await expect(page.getByRole("term").filter({ hasText: "Live payments" }).locator("xpath=following-sibling::dd[1]")).toContainText("Off");
       const paymentPage = page.getByLabel("Payment page", { exact: true });
-      const before = await paymentPage.inputValue();
-      await paymentPage.selectOption(before === "hosted" ? "elements" : "hosted");
+      const before = await paymentPage.innerText();
+      const hosted = "Stripe's own hosted page";
+      await selectChoice(paymentPage, before === hosted ? "The store's checkout page with Stripe's payment form" : hosted);
+      await expect(paymentPage).not.toHaveText(before);
       await button(page, "Discard").click();
-      await expect(paymentPage).toHaveValue(before);
+      await expect(paymentPage).toHaveText(before);
       await page.goto("/settings/archway/server-events");
       await expect(page.getByRole("region", { name: "Destinations" }).getByText("Not connected")).toHaveCount(4);
       await page.getByLabel("Measurement ID", { exact: true }).fill("invalid");
@@ -601,21 +653,25 @@ for (const width of [1440, 1280, 640]) {
       await expect(saveBar(page)).toHaveCount(0);
       await page.goto("/settings/archway/agentic");
       await expect(page.getByRole("region", { name: "Discovery" })).toContainText("Business profile");
-      await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(3);
+      const unavailable = page.getByRole("region", { name: "Discovery" }).getByRole("definition").filter({ hasText: "Set the engine public URL in" });
+      await expect(unavailable).toHaveCount(3);
+      await expect(unavailable.getByRole("link", { name: "Hosting and URLs" })).toHaveCount(3);
     });
 
     test("46 migration validation, storefront filters and approvals", async ({ page }) => {
       await page.goto("/settings/archway/data");
-      await exactLink(page, "Import from Shopify").press("Enter");
+      await page.getByRole("main").getByRole("link", { name: "Import from Shopify", exact: true }).press("Enter");
       await expect(title(page, "Import from Shopify")).toBeVisible();
-      await page.getByRole("combobox", { name: "Source" }).selectOption("files");
+      await page.getByRole("combobox", { name: "Source" }).click();
+      await page.getByRole("option", { name: "Export files" }).click();
       await expect(page.getByLabel("Preview changes only")).toBeChecked();
-      await button(page, "Start import").click();
+      await button(page, "Start preview").click();
       await expect(page.getByText(/Choose at least one Shopify export file/)).toBeVisible();
       await page.goto("/settings?section=filters");
       const defaults = button(page, "Add default filters");
-      if (await defaults.count()) await defaults.click();
-      const filters = page.getByRole("region", { name: "Collection and search filters" });
+      await expect(page.getByRole("region", { name: "Filters on collection and search pages" })).toBeVisible();
+      if (await defaults.isVisible()) await defaults.click();
+      const filters = page.getByRole("region", { name: "Filters on collection and search pages" });
       const first = filters.getByRole("switch").first();
       await expect(first).toBeVisible();
       const previous = await first.getAttribute("aria-checked");
@@ -632,9 +688,13 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByText("Saved", { exact: true })).toBeVisible();
       await page.goto("/approvals?status=pending");
       await exactLink(page, "Review").first().click();
-      const note = page.getByLabel(/^Decision note/);
+      const note = page.getByLabel(/^Note \(optional\)/);
       await note.fill("Review only");
-      await expect(button(page, "Reject")).toBeEnabled();
+      await expect(button(page, "Decline")).toBeEnabled();
+      const footer = page.getByRole("dialog").locator(".aui-side-panel__footer");
+      await expect(footer.getByRole("button", { name: "Decline", exact: true })).toBeVisible();
+      await expect(footer.getByRole("button", { name: /^Approve/ })).toBeVisible();
+      await expect(footer.getByLabel(/^Note \(optional\)/)).toHaveCount(0);
       await page.reload();
       await expect(note).toHaveValue("");
     });

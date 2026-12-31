@@ -1,6 +1,6 @@
 "use client";
 
-import { Plus, X } from "lucide-react";
+import { X } from "lucide-react";
 import {
   COLUMNS,
   COLUMN_ORDER,
@@ -17,12 +17,13 @@ import {
   type RuleColumn,
 } from "../../../../lib/inv/collection-rules.ts";
 import { btn, input } from "../../../../components/inv-ui/styles.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SimpleSelect } from "../../../../components/ui/select.tsx";
 
 export type CollectionType = "manual" | "smart";
 
 /** Choose a collection type. Smart collections match all or any of the conditions, with one column, relation and value per row. */
 export function ConditionsCard({
+  creating = false,
   type,
   rows,
   matchAll,
@@ -31,6 +32,7 @@ export function ConditionsCard({
   onRows,
   onMatchAll,
 }: {
+  creating?: boolean;
   type: CollectionType;
   rows: ConditionRow[];
   matchAll: boolean;
@@ -42,14 +44,14 @@ export function ConditionsCard({
   const update = (id: string, next: ConditionRow) => onRows(rows.map((r) => (r.id === id ? next : r)));
 
   return (
-    <div className="space-y-4 border-b border-line px-4 py-4">
+    <div className="space-y-4 px-4 pb-4">
       <fieldset>
-        <legend className="mb-1.5 text-xs font-medium text-fg">Collection type</legend>
+        <legend className="mb-3 w-full border-b border-line py-3 text-sm font-medium text-fg">Collection type</legend>
         <div className="space-y-1.5">
           {(
             [
               ["manual", "Manual", "Add products to this collection one by one."],
-              ["smart", "Smart", "Existing and future products that match the conditions you set are added automatically."],
+              ["smart", "Smart", creating && type === "smart" ? "Creating the collection and applying its conditions may each need approval. Save creates a manual collection first." : "Products that match your conditions are added by themselves."],
             ] as const
           ).map(([value, title, help]) => (
             <label key={value} className="flex cursor-pointer items-start gap-2.5 text-sm">
@@ -62,11 +64,11 @@ export function ConditionsCard({
                   onType(value);
                   if (value === "smart" && rows.length === 0) onRows([newRow()]);
                 }}
-                className="mt-0.5 size-4"
+                className="mt-0.5 size-4 accent-fg"
               />
               <span>
-                <span className="font-medium text-fg">{title}</span>
-                <span className="block text-xs text-muted">{help}</span>
+                <span className="text-fg">{title}</span>
+                <span className="block text-[13px] text-muted">{help}</span>
               </span>
             </label>
           ))}
@@ -75,18 +77,18 @@ export function ConditionsCard({
 
       {type === "smart" && (
         <div className="space-y-3">
-          <p data-testid="collection-source-scope" className="rounded-[var(--radius-md)] border border-line bg-surface-strong/40 px-3 py-2 text-xs text-muted">
-            Single automatic rule source. Products are included strictly when they match these conditions; manual inclusions or exclusions require a Manual collection.
+          <p data-testid="collection-source-scope" className="text-[13px] text-muted">
+            Single automatic rule source. Only matching products belong here. To add or exclude products by hand, use a Manual collection.
           </p>
           <fieldset>
-            <legend className="mb-1.5 text-xs font-medium text-fg">Products must match</legend>
+            <legend className="mb-1.5 text-sm font-medium text-fg">Products must match</legend>
             <div className="flex flex-wrap gap-x-5 gap-y-1.5">
               <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <input type="radio" name="match-mode" checked={matchAll} onChange={() => onMatchAll(true)} className="size-4" />
+                <input type="radio" name="match-mode" checked={matchAll} onChange={() => onMatchAll(true)} className="size-4 accent-fg" />
                 all conditions
               </label>
               <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <input type="radio" name="match-mode" checked={!matchAll} onChange={() => onMatchAll(false)} className="size-4" />
+                <input type="radio" name="match-mode" checked={!matchAll} onChange={() => onMatchAll(false)} className="size-4 accent-fg" />
                 any condition
               </label>
             </div>
@@ -106,7 +108,6 @@ export function ConditionsCard({
             ))}
           </ul>
           <button type="button" onClick={() => onRows([...rows, newRow()])} disabled={rows.length >= MAX_ROWS} className={btn.secondary}>
-            <Plus className="size-3.5" aria-hidden />
             Add another condition
           </button>
         </div>
@@ -139,40 +140,23 @@ function ConditionRowEditor({
   return (
     <li className="space-y-1">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)] sm:items-center">
-        <NativeSelect
-          aria-label={`Condition ${n} column`}
+        <SimpleSelect
+          ariaLabel={`Condition ${n} column`}
           value={row.column}
           disabled={!editable}
-          onChange={(e) => onChange(changeColumn(row, e.target.value as RuleColumn))}
-          className={input}
-        >
-          {columns.map((c) => (
-            <option key={c} value={c}>
-              {columnLabel(c)}
-            </option>
-          ))}
-        </NativeSelect>
-        <NativeSelect
-          aria-label={`Condition ${n} relation`}
+          onValueChange={(value) => onChange(changeColumn(row, value as RuleColumn))}
+          className={input + " font-normal"} options={columns.map(value => ({ value, label: value === "TAG" ? "Tag" : columnLabel(value) }))} />
+        <SimpleSelect
+          ariaLabel={`Condition ${n} relation`}
           value={row.relation}
           disabled={!editable}
-          onChange={(e) => onChange(changeRelation(row, e.target.value as Relation))}
-          className={input}
-        >
-          {relations.map((r) => (
-            <option key={r} value={r}>
-              {relationLabel(r, row.column)}
-            </option>
-          ))}
-        </NativeSelect>
+          onValueChange={(value) => onChange(changeRelation(row, value as Relation))}
+          className={input + " font-normal"} options={relations.map(value => ({ value, label: relationLabel(value, row.column) }))} />
         <div className="flex items-center gap-2">
           {kind === "none" ? (
             <span aria-hidden className="hidden flex-1 sm:block" />
           ) : kind === "boolean" ? (
-            <NativeSelect aria-label={`Condition ${n} value`} value={row.value} onChange={(e) => onChange({ ...row, value: e.target.value })} className={input}>
-              <option value="true">Yes</option>
-              <option value="false">No</option>
-            </NativeSelect>
+            <SimpleSelect ariaLabel={`Condition ${n} value`} value={row.value} onValueChange={(value) => onChange({ ...row, value: value })} className={input + " font-normal"} options={[{ value: "true", label: "Yes" }, { value: "false", label: "No" }]} />
           ) : (
             <input
               aria-label={`Condition ${n} value`}
@@ -191,7 +175,7 @@ function ConditionRowEditor({
             aria-label={`Remove condition ${n}`}
             className="inline-flex size-8 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"
           >
-            <X className="size-4" aria-hidden />
+            <X className="size-4 accent-fg" aria-hidden />
           </button>
         </div>
       </div>

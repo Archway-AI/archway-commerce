@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { DisconnectDialog } from "./disconnect-dialog.tsx";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { dangerButton, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
+import { Pill, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { settingsWrite, type SettingsRetry } from "../../../../lib/settings-write.ts";
 import type { PayPalConnectSummary } from "../../../../lib/settings-types.ts";
 
@@ -24,6 +25,7 @@ export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummar
   const router = useRouter();
   const retry = useRef<SettingsRetry["current"]>(null);
   const [busy, setBusy] = useState(false);
+  const [choices, setChoices] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [message, setMessage] = useState("");
   const key = "paypal-connect/" + orgId;
@@ -72,7 +74,7 @@ export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummar
     try {
       const result = await settingsWrite<{ accepting?: boolean }>(path + action, { body: { live: summary.live } }, retry);
       if (result.kind !== "ok") setMessage(result.kind === "pending" ? "Awaiting approval." : result.message);
-      else setMessage(action === "disconnect" ? "PayPal disconnected." : result.data.accepting ? "PayPal payments enabled." : "PayPal payments suspended.");
+      else setMessage(action === "disconnect" ? "PayPal disconnected." : result.data.accepting == null ? "Payment status not known." : result.data.accepting ? "PayPal payments enabled." : "PayPal payments suspended.");
       router.refresh();
     } finally {
       setConfirm(false);
@@ -81,28 +83,37 @@ export function PayPalConnect({ summary, orgId }: { summary: PayPalConnectSummar
   }
 
   return (
-    <SectionCard title="Direct PayPal" description="Offer PayPal, Venmo and Pay in 4 to eligible buyers.">
+    <section className="-mx-4 flex flex-col gap-2 border-t border-line px-4 pt-3 text-sm">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="mr-auto min-w-28 flex-1"><p className="font-medium">PayPal</p><p className="text-[13px] text-muted">PayPal balance and cards</p></div>
+        {summary && !active && summary.authMode !== "byok" && <>
+          <Pill>Not connected</Pill>
+          <button type="button" className={secondaryButton} aria-expanded={choices} onClick={() => setChoices(!choices)}>{summary.disconnected ? "Reconnect" : "Connect"}</button>
+        </>}
+      </div>
+      {!summary && <p role="alert">Account status not known.</p>}
       {summary?.banner && <p role="alert" className="text-sm text-warning">{summary.banner}</p>}
       {message && <p role="status">{message}</p>}
       {active && <p>{summary.live ? "Live" : "Sandbox"} account · {summary.usable ? "Accepting payments" : "Payments suspended"}</p>}
       {active && summary.capabilitiesSyncedAt && <p className="text-xs text-muted">Last verified {new Date(summary.capabilitiesSyncedAt).toUTCString()}</p>}
-      <div className="flex flex-wrap items-center gap-2">
-        {summary && !active && summary.authMode !== "byok" && <>
-          {summary.testEnabled && <button disabled={busy} className={primaryButton} onClick={() => start(false)}>
-            {summary.disconnected ? "Reconnect PayPal" : "Connect PayPal"} (sandbox)
-          </button>}
-          {summary.liveEnabled && <button disabled={busy} className={primaryButton} onClick={() => start(true)}>
-            {summary.disconnected ? "Reconnect PayPal" : "Connect PayPal"} (live)
-          </button>}
-        </>}
-        {active && available && <button disabled={busy} className={secondaryButton} onClick={() => update("verify")}>Verify PayPal status</button>}
-        {active && available && (confirm ? <>
-          <p>Disconnecting stops new payments. Existing orders stay linked to this account for refunds and disputes.</p>
-          <button disabled={busy} className={dangerButton} onClick={() => update("disconnect")}>Confirm disconnect</button>
-          <button disabled={busy} className={secondaryButton} onClick={() => setConfirm(false)}>Cancel</button>
-        </> : <button disabled={busy} className={secondaryButton} onClick={() => setConfirm(true)}>Disconnect PayPal</button>)}
-        {!active && <Link className={secondaryButton} href="/settings/archway/payment-provider">Use your own PayPal credentials</Link>}
+      <div hidden={!!summary && !active && summary.authMode !== "byok" && !choices}>
+        <div className="flex flex-wrap items-center gap-2">
+          {summary && !active && summary.authMode !== "byok" && <>
+            {summary.testEnabled && <button disabled={busy} className={secondaryButton} onClick={() => start(false)}>
+              {summary.disconnected ? "Reconnect PayPal" : "Connect PayPal"} (sandbox)
+            </button>}
+            {summary.liveEnabled && <button disabled={busy} className={secondaryButton} onClick={() => start(true)}>
+              {summary.disconnected ? "Reconnect PayPal" : "Connect PayPal"} (live)
+            </button>}
+          </>}
+          {active && available && <button disabled={busy} className={secondaryButton} onClick={() => update("verify")}>Verify PayPal status</button>}
+          {active && available && <>
+            <button disabled={busy} className={secondaryButton} onClick={() => setConfirm(true)}>Disconnect PayPal</button>
+            <DisconnectDialog provider="PayPal" live={summary.live} open={confirm} onOpenChange={setConfirm} busy={busy} onConfirm={() => void update("disconnect")} />
+          </>}
+          {!active && <Link className={secondaryButton} href="/settings/archway/payment-provider">Use your own PayPal credentials</Link>}
+        </div>
       </div>
-    </SectionCard>
+    </section>
   );
 }

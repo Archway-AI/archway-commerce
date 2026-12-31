@@ -36,7 +36,7 @@ export default async function EditContent({ params }: { params: Promise<{ area: 
   }
   const choices = (landing?.data.sections ?? []).map(s => sectionChoice(s, definitions?.data.definitions ?? []));
   const index = neighbors.findIndex(item => item.id === record?.data.id);
-  return <ContentEditor previous={landing?.data.previous ?? neighbors[index - 1]?.id ?? null} next={landing?.data.next ?? (index >= 0 ? neighbors[index + 1]?.id ?? null : null)} key={`${item}-${record?.data.version ?? 0}`} area={area} initial={record?.data ?? null}
+  return <ContentEditor now={new Date().getTime()} previous={landing?.data.previous ?? neighbors[index - 1]?.id ?? null} next={landing?.data.next ?? (index >= 0 ? neighbors[index + 1]?.id ?? null : null)} key={`${item}-${record?.data.version ?? 0}`} area={area} initial={record?.data ?? null}
     blogs={blogs.map(({ id, title }) => ({ id, title }))} choices={choices} definitions={definitions?.data.definitions ?? []}
     references={landing?.data.references ?? { files: [], products: [], collections: [], faqItems: [] }} order={landing?.data.sections.map(s => s.gid) ?? []} />;
 }

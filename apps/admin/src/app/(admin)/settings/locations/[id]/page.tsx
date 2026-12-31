@@ -15,11 +15,11 @@ export default async function LocationPage({ params }: { params: Promise<{ id: s
   const { id } = await params;
   const result = await engineOrgFetch<{ location: LocationRecord }>(gate.session, `/locations/${encodeURIComponent(id)}`);
   if (!result.ok && (result.status === 404 || result.status === 400)) notFound();
-  const back = { label: "Locations", href: "/settings/locations" };
+  const back = { label: "Shipping and locations", href: "/settings/shipping" };
   if (!result.ok) return <SettingsFrame title="Location" back={back}><LoadError what="The location" /></SettingsFrame>;
   const location = result.data.location;
   // Where the stock of this location can move when it is deactivated: the other active locations.
-  const all = await engineOrgFetch<{ locations: { id: string; name: string; active: boolean }[] }>(gate.session, "/locations");
+  const all = await engineOrgFetch<{ locations: { id: string; name: string; active: boolean; isDefault?: boolean }[] }>(gate.session, "/locations");
   const targets = all.ok ? all.data.locations.filter((l) => l.active && l.id !== location.id).map((l) => ({ id: l.id, name: l.name })) : [];
   return (
     <SettingsFrame
@@ -27,11 +27,10 @@ export default async function LocationPage({ params }: { params: Promise<{ id: s
       back={back}
       actions={<LocationActions location={location} targets={targets} />}
     >
-      <div className="flex items-center gap-1.5">
-        <Pill tone={location.active ? "success" : "neutral"}>{location.active ? "Active" : "Inactive"}</Pill>
-        {location.isDefault && <Pill>Default</Pill>}
-      </div>
-      <LocationDetailForm location={location} countries={countryOptions(location.address.countryCode ?? "")} />
+      {!location.active && <div>
+        <Pill>Inactive</Pill>
+      </div>}
+      <LocationDetailForm location={location} defaultName={all.ok ? all.data.locations.find(l => l.isDefault)?.name : undefined} countries={countryOptions(location.address.countryCode ?? "")} />
     </SettingsFrame>
   );
 }

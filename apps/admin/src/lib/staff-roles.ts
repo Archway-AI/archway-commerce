@@ -101,9 +101,11 @@ export function accessSummary(k: Pick<KeyRecord, "role" | "scopes" | "permission
   if (k.role === "owner") return { label: "Full access", scopes: [] };
   const mode = k.permissionMode ?? "legacy_all";
   const choice = choiceOf(mode, k.scopes);
-  const extra = mode === "legacy_all" ? k.scopes : [];
-  if (choice !== "custom") return { label: ROLE_PRESETS[choice].label, scopes: mode === "scoped" ? [...k.scopes] : extra };
-  return mode === "legacy_all" ? { label: ROLE_PRESETS.full_staff.label, scopes: extra } : { label: "Custom scopes", scopes: [...k.scopes] };
+  const scopes = [...k.scopes];
+  if (mode === "legacy_all") return { label: "Admin", scopes };
+  if (choice !== "custom") return { label: ROLE_PRESETS[choice].label, scopes };
+  const areas = new Set(scopes.map(scope => scope === "read_orders" || scope === "write_orders" ? "sales" : scope.replace(/^(read|write)_/, "").replaceAll("_", " ")));
+  return { label: ["Custom", ...areas].join(", "), scopes };
 }
 
 /** The request body that sets an access choice: a preset by name, or the custom scopes in scoped mode. */

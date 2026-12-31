@@ -1,18 +1,22 @@
 "use client";
 
+import { DataTable } from "@archwayai/ui/ui";
+
 import { useState } from "react";
-import { Printer } from "lucide-react";
+import { TitleSlot } from "../../../../components/frame-page.tsx";
 import { primaryButton } from "../../../../components/fulfillment-ui.tsx";
-import { Card, EmptyState, StatusBadge } from "../../../../components/ui.tsx";
-import { formatDateShort } from "../../../../lib/format.ts";
+import { PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
+import { Card, EmptyState } from "../../../../components/ui.tsx";
+import { calendarLabel } from "../../../../lib/calendar-label.ts";
 
-type Row = { number: number; email: string; created: string; lineCount: number; paymentStatus: string };
+type Row = { customerName?: string | null | undefined; itemCount?: number | undefined; number: number; email: string; created: string; lineCount: number; paymentStatus: string };
 
-export function PrintPicker({ orders, initialSelected = [] }: { orders: Row[]; initialSelected?: readonly number[] | undefined }) {
-  const [picked, setPicked] = useState<Set<number>>(() => {
+export function PrintPicker({ orders, total, hasNextPage, initialSelected = [] }: { orders: Row[]; total?: number | undefined; hasNextPage?: boolean; initialSelected?: readonly number[] | undefined }) {
+  const [selection, setPicked] = useState<Set<number>>(() => {
     const valid = new Set(orders.map((o) => o.number));
     return new Set(initialSelected.filter((n) => valid.has(n)));
   });
+  const picked = new Set(orders.filter(order => selection.has(order.number)).map(order => order.number));
   if (orders.length === 0) {
     return (
       <Card>
@@ -20,61 +24,35 @@ export function PrintPicker({ orders, initialSelected = [] }: { orders: Row[]; i
       </Card>
     );
   }
-  const all = picked.size === orders.length;
-  const toggle = (n: number) => setPicked((p) => { const next = new Set(p); if (next.has(n)) next.delete(n); else next.add(n); return next; });
   return (
-    <Card
-      title={`${orders.length} ${orders.length === 1 ? "order" : "orders"} to pack`}
-      actions={
+    <>
+      <TitleSlot>
         <a
-          className={`${primaryButton} inline-flex items-center gap-1 ${picked.size === 0 ? "pointer-events-none opacity-50" : ""}`}
+          className={`${primaryButton} text-[13px]! inline-flex items-center gap-1 ${picked.size === 0 ? "pointer-events-none opacity-50" : ""}`}
           aria-disabled={picked.size === 0}
           href={picked.size ? `/api/packing-slips?orders=${[...picked].sort((a, b) => a - b).join(",")}` : undefined}
           target="_blank"
           rel="noreferrer"
         >
-          <Printer className="size-3.5" aria-hidden="true" /> Print {picked.size || ""} {picked.size === 1 ? "slip" : "slips"}
+          {picked.size ? `Print slips for ${picked.size} ${picked.size === 1 ? "order" : "orders"}` : "Print packing slips"}
         </a>
-      }
-    >
-      <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-        <table className="w-full border-collapse text-left text-sm">
-          <thead>
-            <tr className="border-b border-line text-xs text-muted">
-              <th className="w-8 pb-2 pr-2">
-                <input
-                  type="checkbox"
-                  aria-label="Select all orders"
-                  checked={all}
-                  ref={(el) => { if (el) el.indeterminate = picked.size > 0 && !all; }}
-                  onChange={() => setPicked(all ? new Set() : new Set(orders.map((o) => o.number)))}
-                />
-              </th>
-              <th className="pb-2 pr-4">Order</th>
-              <th className="pb-2 pr-4">Date</th>
-              <th className="pb-2 pr-4">Customer</th>
-              <th className="pb-2 pr-4">Payment</th>
-              <th className="pb-2 text-right">Items</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {orders.map((o) => (
-              <tr key={o.number}>
-                <td className="py-2 pr-2">
-                  <input type="checkbox" aria-label={`Select order #${o.number}`} checked={picked.has(o.number)} onChange={() => toggle(o.number)} />
-                </td>
-                <td className="py-2 pr-4 font-medium text-fg">#{o.number}</td>
-                <td className="whitespace-nowrap py-2 pr-4 text-muted">{formatDateShort(o.created)}</td>
-                <td className="py-2 pr-4 text-muted">{o.email}</td>
-                <td className="whitespace-nowrap py-2 pr-4">
-                  <StatusBadge label={o.paymentStatus} tone="neutral" />
-                </td>
-                <td className="py-2 text-right tabular-nums">{o.lineCount}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      </TitleSlot>
+      <p className="flex flex-wrap items-baseline gap-2 text-sm">
+        <strong className="text-[15px] font-semibold">{hasNextPage ? (total != null && total > orders.length ? `${orders.length} of ${total}` : `First ${orders.length}`) : orders.length} {!hasNextPage && orders.length === 1 ? "order" : "orders"} to pack</strong>
+        <span className="sr-only" role="status">{picked.size} selected</span>
+        <span className="text-[13px] text-muted">One page opens with a slip for each order and location.</span>
+      </p>
+      <div className="commerce-list commerce-slips relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+        <DataTable label="Orders to pack" rows={orders} rowId={o => String(o.number)} rowLabel={o => `order #${o.number}`}
+          selection={{ ids: [...picked].map(String), onChange: ids => setPicked(new Set(ids.map(Number))) }}
+          columns={[
+            { id: "order", width: "9%", label: "Order", phone: "primary", cell: o => <strong className="font-medium">{o.number}</strong> },
+            { id: "date", width: "9%", label: "Date", cell: o => <span className="whitespace-nowrap">{calendarLabel(o.created)}</span> },
+            { id: "customer", label: "Customer", phone: "secondary", cell: o => o.customerName ? <span className="wrap-anywhere">{o.customerName}<span className="block text-[13px] text-muted wrap-anywhere">{o.email}</span></span> : o.email },
+            { id: "payment", width: "14%", label: "Payment", phone: "state", cell: o => o.paymentStatus === "paid" ? <PlainBadge tone="success" label="Paid" /> : <PaymentBadge status={o.paymentStatus} /> },
+            { id: "items", width: "9%", label: "Items", phone: "value", align: "right", cell: o => o.itemCount == null ? `${o.lineCount} ${o.lineCount === 1 ? "line" : "lines"}` : <>{o.itemCount}<span className="md:hidden">{o.itemCount === 1 ? " item" : " items"}</span></> },
+          ]} />
       </div>
-    </Card>
+    </>
   );
 }

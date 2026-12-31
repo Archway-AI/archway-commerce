@@ -45,15 +45,17 @@ describe("products list inventory and category", () => {
     productExtras = {};
     variants = [variant("v1", 25, 2, 1, 22), variant("v2", 10, 10, 0, 0)];
     const html = await render();
-    expect(html).toContain("22 in stock");
-    expect(html).not.toContain("35 in stock");
+    expect(html).toContain("Search products");
+    expect(html).toContain("Unlisted");
+    expect(html).toContain("22 ready to sell");
+    expect(html).not.toContain("35 ready to sell");
     expect(html).toContain("for 2 variants");
   });
 
   it("shows an untracked product as not tracked", async () => {
     productExtras = {};
     variants = [variant("v1", null, null, null, null)];
-    expect(await render()).toContain("Inventory not tracked");
+    expect(await render()).toContain("Not counted");
   });
 
   it("displays imported taxonomy category name with full path tooltip and falls back to categoryId", async () => {

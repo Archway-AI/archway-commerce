@@ -1,3 +1,4 @@
+import { ShippingAndDelivery } from "../../shipping/shipping-page.tsx";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
 import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
@@ -30,8 +31,8 @@ export default async function ShippingProvidersPage() {
   // Settings are a person's screens (settingsSession refuses agents); the engine has the last word on each write.
   const role = gate.session.principal.role;
   return (
-    <SettingsFrame title={TITLE} subtitle={HINT}>
+    <ShippingAndDelivery session={gate.session} providers={
       <ProvidersCard view={providers.data} canWrite={role === "owner" || role === "staff"} />
-    </SettingsFrame>
+    } />
   );
 }

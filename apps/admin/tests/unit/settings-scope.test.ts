@@ -62,14 +62,14 @@ describe("one store settings menu without a second organization section", () => 
   it("keeps the engine's order in one store list, before Archway Commerce", () => {
     expect(buildSettingsMenuItems(CURRENT_INDEX.groups, "owner").map((item) => [item.scope, item.label, item.href])).toEqual([
       ["store", "General", "/settings/general"],
-      ["store", "Users and permissions", "/users"],
+      ["store", "People and access", "/users"],
       ["store", "Billing", "/settings/billing"],
       ["store", "Payments", "/settings/payments"],
-      ["store", "Shipping and delivery", "/settings?section=shipping"],
-      ["store", "Apps", "/settings/apps"],
+      ["store", "Shipping and locations", "/settings/shipping"],
+      ["store", "Apps and services", "/settings/apps"],
       ["store", "Bulk operations", "/settings/bulk-operations"],
       ["platform", "Approvals", "/approvals"],
-      ["platform", "Storefront filters", "/settings?section=filters"],
+      ["platform", "Storefront filters", "/settings/search#filters"],
     ]);
   });
 
@@ -77,7 +77,7 @@ describe("one store settings menu without a second organization section", () => 
     const groups: SettingsIndexView["groups"] = [
       { group: "parity", title: "Store settings", pages: [page("apps", "Apps"), page("bulk-operations", "Bulk operations (engine)", "/settings/bulk-operations")] },
     ];
-    expect(buildSettingsMenuItems(groups, "owner").map((item) => item.label)).toEqual(["Apps", "Bulk operations (engine)"]);
+    expect(buildSettingsMenuItems(groups, "owner").map((item) => item.label)).toEqual(["Apps and services", "Bulk operations (engine)"]);
   });
 
   it("hides the Organization page an older engine still lists", () => {
@@ -89,11 +89,11 @@ describe("one store settings menu without a second organization section", () => 
 
   it("leaves the owner's pages out for staff", () => {
     expect(buildSettingsMenuItems(CURRENT_INDEX.groups, "staff").map((item) => item.label)).toEqual([
-      "General", "Payments", "Shipping and delivery", "Apps", "Bulk operations", "Approvals", "Storefront filters",
+      "General", "Payments", "Shipping and locations", "Apps and services", "Bulk operations", "Approvals", "Storefront filters",
     ]);
   });
 
-  it("renders one store section and Archway Commerce in SettingsLayout without fetching /me for an organization name", async () => {
+  it("renders only populated store groups in SettingsLayout without fetching /me for an organization name", async () => {
     vi.mocked(requireServerSession).mockResolvedValue(OWNER);
     const urls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
@@ -106,11 +106,11 @@ describe("one store settings menu without a second organization section", () => 
     }));
 
     const html = renderToStaticMarkup(await SettingsLayout({ children: createElement("p", null, "Body") }));
-    const sections = [...html.matchAll(/<section id="([^"]+)" aria-label="([^"]+)"/g)].map((m) => [m[1], m[2]]);
+    const sections = [...html.matchAll(/<section aria-label="([^"]+)"/g)].map((m) => m[1]);
     expect(sections).toEqual([
-      ["settings-store", "Harbor Goods"],
-      ["archway-commerce", "Archway Commerce"],
+      "Store", "Selling", "Connect",
     ]);
+    expect(html).toContain('title="Harbor Goods"');
     expect(html).not.toContain('id="settings-organization"');
     expect(html).not.toContain('href="/settings/organization"');
     expect(urls.some((url) => url.includes("/admin/v1/me"))).toBe(false);

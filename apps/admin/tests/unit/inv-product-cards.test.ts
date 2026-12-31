@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MetafieldDefinition, MetafieldRow } from "../../src/lib/inv/catalog.ts";
 import {
+  customsPatch, customsProblem,
   metafieldChanges,
   metafieldDrafts,
   metafieldLabel,
@@ -170,4 +171,30 @@ describe("metafieldNameProblem", () => {
     expect(metafieldNameProblem({ namespace: "my space", key: "material", value: "x" })).toMatch(/namespace/);
     expect(metafieldNameProblem({ namespace: "custom", key: "", value: "" })).toBeNull();
   });
+});
+
+describe("variant customs details", () => {
+  const saved = { countryOfOrigin: "GB", hsCode: "6109.10" };
+  it("only writes known fields that changed", () => {
+    expect(customsPatch(saved, saved)).toEqual({});
+    expect(customsPatch({}, saved)).toEqual({});
+    expect(customsPatch(saved, { countryOfOrigin: "CA", hsCode: "" })).toEqual({ countryOfOrigin: "CA", hsCode: null });
+    expect(customsPatch(saved, { countryOfOrigin: "", hsCode: " 6109.10 " })).toEqual({ countryOfOrigin: null });
+  });
+  it("accepts dotted customs codes and rejects invalid groups", () => {
+    expect(customsProblem("6109.10")).toBeNull();
+    expect(customsProblem("")).toBeNull();
+    expect(customsProblem("6109.10000")).toBeTruthy();
+    expect(customsProblem("123")).toBeTruthy();
+  });
+});
+
+it("uses choices for stored and empty custom fields without changing the saved value", () => {
+  const glaze = { ...def("custom", "glaze", "Glaze"), validations: [{ name: "choices", value: '["Moss","Clay"]' }] };
+  const stored = [mf("custom", "glaze", "Blue")];
+  for (const rows of [[], stored]) {
+    const drafts = metafieldDrafts(rows, [glaze]);
+    expect(drafts[0]?.choices).toEqual(["Moss", "Clay"]);
+    expect(metafieldChanges(rows, drafts)).toEqual({ set: [], remove: [] });
+  }
 });

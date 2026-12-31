@@ -12,6 +12,7 @@ export type Principal = {
   consoleStoreId?: string | undefined;
   id: string;
   name: string;
+  email?: string;
   kind: "person" | "agent";
   role: Role;
   orgId: string;

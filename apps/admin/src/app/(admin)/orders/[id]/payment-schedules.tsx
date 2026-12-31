@@ -9,7 +9,7 @@ import { useGovernedAction } from "../../../../components/use-governed-action.ts
 import { PlainBadge } from "../../../../components/badges.tsx";
 import type { CollectBalanceResponse, PaymentScheduleView } from "../../../../lib/engine-types.ts";
 import { formatMoney } from "../../../../lib/format.ts";
-import { longDateTime } from "../../../../lib/relative.ts";
+import { shortDateTime } from "../../../../lib/relative.ts";
 
 const TONE: Record<PaymentScheduleView["status"], "neutral" | "warning" | "success" | "critical"> = {
   pending: "warning",
@@ -53,6 +53,15 @@ export function PaymentSchedules({ orderId, currency, remainingBalanceMinor, sch
   const action = { keyPrefix: `ui-collect-balance-${orderId}`, subject: "the payment" };
   const { feedback, setFeedback, busy, run, startOver } = useGovernedAction([action]);
   const [waiting, setWaiting] = useState<{ message: string; paymentUrl: string | null } | null>(null);
+  const [copyNotice, setCopyNotice] = useState("");
+  async function copyLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopyNotice("Payment link copied.");
+    } catch {
+      setCopyNotice("Could not copy. Open the payment link to copy it.");
+    }
+  }
   const remaining = Number(remainingBalanceMinor);
 
   async function collect() {
@@ -76,50 +85,64 @@ export function PaymentSchedules({ orderId, currency, remainingBalanceMinor, sch
     router.refresh();
   }
 
+  const links = schedules.filter(s => s.paymentUrl && (s.status === "pending" || s.status === "overdue"));
+  const singleLink = links.length === 1 ? links[0]?.paymentUrl : null;
   return (
-    <section className="mb-4 rounded-[var(--radius-lg)] border border-line bg-surface" aria-label="Payment schedule">
-      <h2 className="px-3 pt-3 text-[13px] font-semibold text-fg">Payment schedule</h2>
-      <p className="px-3 pt-1 text-[13px] text-fg">
-        Remaining balance <strong data-testid="remaining-balance">{formatMoney(remainingBalanceMinor, currency)}</strong>
-      </p>
-      <ul className="m-3 divide-y divide-line rounded-[var(--radius-md)] border border-line text-[13px]">
-        {schedules.map((s) => (
-          <li key={s.id} className="space-y-1 px-3 py-2.5" data-testid="payment-schedule-row">
-            <div className="flex items-baseline justify-between gap-3">
-              <span className="font-medium text-fg">{formatMoney(s.amountMinor, s.currency || currency)}</span>
-              <PlainBadge label={STATUS_LABEL[s.status]} tone={TONE[s.status]} />
-            </div>
-            <p className="text-xs text-muted">
-              {s.dueAt ? <>Due <time dateTime={s.dueAt}>{longDateTime(s.dueAt, timeZone)}</time></> : "No due date"}
-              {s.paidAt ? <> · paid {longDateTime(s.paidAt, timeZone)}</> : null}
-              {s.attemptCount > 0 ? <> · {s.attemptCount} {s.attemptCount === 1 ? "attempt" : "attempts"}</> : null}
-            </p>
-            {s.lastError === "The payment is processing" ? (
-              <p role="status" className="text-xs text-muted">{s.lastError}</p>
-            ) : s.lastError ? (
-              <p className="text-xs text-danger">{s.lastError}</p>
-            ) : null}
-            {s.paymentUrl && (s.status === "pending" || s.status === "overdue") && (
-              <p className="break-all text-xs text-muted">
-                Link for the customer: <a className="underline" href={s.paymentUrl}>{s.paymentUrl}</a>
-              </p>
+    <section className="m-3 rounded-lg border border-line" aria-label="Payment schedule">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-3">
+        <h2 className="text-sm font-medium">Payment schedule</h2>
+        <p className="text-[13px] text-muted">
+          <span data-testid="remaining-balance">{formatMoney(remainingBalanceMinor, currency)}</span> remaining
+        </p>
+      </div>
+      <div className="min-w-0 max-w-full overflow-x-auto p-3">
+        <table className="w-full text-left text-xs">
+          <thead className="text-muted [&_th]:font-normal"><tr><th>Due</th><th className="w-32 px-2 text-right">Amount</th><th className="w-36">Status</th></tr></thead>
+          <tbody>
+          {schedules.map((s) => (
+            <tr key={s.id} className="border-t border-line align-top" data-testid="payment-schedule-row">
+              <td className="py-2">{s.dueAt ? <time dateTime={s.dueAt}>{shortDateTime(s.dueAt, timeZone)}</time> : "No due date"}</td>
+              <td className="p-2 text-right text-sm tabular-nums">{formatMoney(s.amountMinor, s.currency || currency)}</td>
+              <td className="py-2 wrap-anywhere">
+                <PlainBadge label={STATUS_LABEL[s.status]} tone={TONE[s.status]} />
+                {s.paidAt ? <> · paid {shortDateTime(s.paidAt, timeZone)}</> : null}
+                {s.attemptCount > 0 ? <> · {s.attemptCount} {s.attemptCount === 1 ? "attempt" : "attempts"}</> : null}
+                {s.lastError === "The payment is processing" ? (
+                  <p role="status" className="text-xs text-muted">{s.lastError}</p>
+                ) : s.lastError ? (
+                  <p className="text-xs text-danger">{s.lastError}</p>
+                ) : null}
+                {s.paymentUrl && links.includes(s) && (
+                  <div className="mt-2 flex flex-wrap justify-end gap-2">
+                    {!singleLink && <button type="button" className="rounded border border-line px-2 py-1" onClick={() => void copyLink(s.paymentUrl!)}>Copy payment link</button>}
+                    <a className="py-1 text-[13px] font-medium text-muted underline" href={s.paymentUrl}>Open payment link<span className="sr-only"> {s.paymentUrl}</span></a>
+                  </div>
+                )}
+              </td>
+            </tr>
+          ))}
+          </tbody>
+        </table>
+        {(singleLink || (!readOnly && next && remaining > 0)) && (
+          <div className="flex flex-wrap gap-2 border-t border-line pt-3">
+            {singleLink && (
+              <button type="button" className="min-h-8 rounded border border-line px-3 text-[13px] font-medium" onClick={() => void copyLink(singleLink)}>Copy payment link</button>
             )}
-          </li>
-        ))}
-      </ul>
-      {!readOnly && next && remaining > 0 && (
-        <div className="px-3 pb-3">
-          <button
-            type="button"
-            data-archway-action="cm.order.collect_balance"
-            disabled={busy}
-            onClick={() => void collect()}
-            className="rounded-[var(--radius-sm)] bg-fg px-3 min-h-8 py-1 text-xs font-medium text-bg disabled:opacity-50"
-          >
-            {busy ? "Collecting…" : "Collect remaining balance"}
-          </button>
-        </div>
-      )}
+            {!readOnly && next && remaining > 0 && (
+              <button
+                type="button"
+                data-archway-action="cm.order.collect_balance"
+                disabled={busy}
+                onClick={() => void collect()}
+                className="min-h-8 rounded-[var(--radius-sm)] border border-line-strong px-3 py-1 text-[13px] font-medium text-fg disabled:opacity-50"
+              >
+                {busy ? "Collecting…" : "Collect remaining balance"}
+              </button>
+            )}
+          </div>
+        )}
+        {copyNotice ? <p role="status" className="text-xs">{copyNotice}</p> : null}
+      </div>
       {waiting && (
         <div role="status" className="banner banner-warn mx-3 mb-3 space-y-1" data-testid="collect-requires-action">
           <p className="font-medium text-fg">{waiting.message}</p>

@@ -89,6 +89,11 @@ describe("product editor 2D variant controls and variant image picker", () => {
     ),
   );
 
+  it("opens the option table before the detailed editors", () => {
+    expect(out).toContain(">Option</th>");
+    expect(out).toContain("Edit photos");
+  });
+
   it("renders variant search, option filters, and group-by selector", () => {
     expect(out).toContain('data-testid="variant-controls"');
     expect(out).toContain('aria-label="Filter variants"');

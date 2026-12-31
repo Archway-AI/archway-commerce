@@ -1,13 +1,17 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Disclosure, SidePanel } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, Eye, History, RotateCcw, Send } from "lucide-react";
+import { SaveBar } from "../../../../../components/save-bar.tsx";
+import { useConfirmedWrite } from "../../../../../components/use-confirmed-write.ts";
+import { AlertTriangle, History } from "lucide-react";
 import { callAdminApi } from "../../../../../components/governed-notice.tsx";
 import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
 import { unknownOutcomeMessage } from "../../../../../lib/settings-write.ts";
-import { Page } from "../../../../../components/page.tsx";
+import { BUTTON_SECONDARY, Page } from "../../../../../components/page.tsx";
 import { Card, StatusBadge } from "../../../../../components/ui.tsx";
 import type {
   NotificationCopy,
@@ -25,6 +29,10 @@ import {
 } from "../../../../../lib/notifications.ts";
 
 // Structured copy as the inputs hold it: "" is the default wording.
+const versionDate = (date: string) => new Date(date).toLocaleString("en-GB", {
+  day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC",
+});
+
 type CopyDraft = Record<NotificationCopyField, string>;
 const COPY_LABELS: Record<NotificationCopyField, { label: string; help: string; max: number }> = {
   heading: { label: "Heading", help: "Plain text.", max: 150 },
@@ -40,7 +48,7 @@ const copyDraft = (copy: NotificationCopy | undefined): CopyDraft => ({
 
 type Feedback =
   | { kind: "ok"; message: string }
-  | { kind: "pending"; requestId: string }
+  | { kind: "pending"; requestId: string; notSent?: string }
   | { kind: "conflict"; message: string }
   | { kind: "error"; message: string };
 
@@ -51,8 +59,11 @@ export function NotificationEditor({
   initialDetail: NotificationDetailResponse;
   initialPreview: NotificationPreviewResponse | null;
 }) {
+  const write = useConfirmedWrite({ allowNoContent: true });
   const router = useRouter();
   const [saved, setSaved] = useState<NotificationView>(initialDetail.notification);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [requestedVersion, setRequestedVersion] = useState<NotificationVersion | null>(null);
   const [versions, setVersions] = useState<NotificationVersion[]>(initialDetail.versions);
   const [opsNotices, setOpsNotices] = useState(initialDetail.opsNotices);
   const [staffTestAddress] = useState<string | null>(initialDetail.staffTestAddress);
@@ -72,6 +83,7 @@ export function NotificationEditor({
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
+  const subjectRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
   const copyFields = saved.copyFields ?? NO_COPY_FIELDS;
   const copyDirty = JSON.stringify(copy) !== JSON.stringify(copyDraft(saved.copy));
@@ -105,19 +117,23 @@ export function NotificationEditor({
     return () => clearTimeout(timer);
   }, [subject, body, copy, refreshPreview]);
 
+  function applyTemplate(notification: NotificationView) {
+    setSaved(notification);
+    setSubject(notification.subject);
+    setBody(notification.body);
+    setEnabled(notification.enabled);
+    setCopy(copyDraft(notification.copy));
+  }
+
   async function reloadLatest() {
     const res = await callAdminApi<NotificationDetailResponse>(
       `/notifications/${encodeURIComponent(saved.handle)}`,
     ).catch(() => null);
     if (res?.ok && res.data) {
       setFeedback(current => current?.kind === "conflict" ? null : current);
-      setSaved(res.data.notification);
+      applyTemplate(res.data.notification);
       setVersions(res.data.versions);
       setOpsNotices(res.data.opsNotices);
-      setSubject(res.data.notification.subject);
-      setBody(res.data.notification.body);
-      setEnabled(res.data.notification.enabled);
-      setCopy(copyDraft(res.data.notification.copy));
     } else {
       setFeedback({ kind: "error", message: "Could not load the latest template. Reload the page to check your changes." });
     }
@@ -136,26 +152,26 @@ export function NotificationEditor({
     setFeedback(null);
     setBusy("save");
     try {
-      const payload: Record<string, unknown> = { ...draftOf(subject, body), expectedVersion: saved.version };
-      if (saved.canDisable) payload.enabled = enabled;
+      const payload: Record<string, unknown> = { expectedVersion: saved.version };
+      if (subject !== saved.subject) payload.subject = subject;
+      if (editable && body !== saved.body) payload.body = body;
+      const original = copyDraft(saved.copy);
+      for (const field of copyFields) if (copy[field] !== original[field]) payload[field] = copy[field].trim() || null;
+      if (saved.canDisable && enabled !== saved.enabled) payload.enabled = enabled;
 
-      const res = await callAdminApi<{ notification: NotificationView }>(
+      const res = await write<{ notification: NotificationView }>(
         `/notifications/${encodeURIComponent(saved.handle)}`,
         { method: "PATCH", body: payload },
       );
 
       if (res.pending) {
-        setFeedback({ kind: "pending", requestId: res.pending.requestId });
+        setFeedback({ kind: "pending", ...res.pending });
       } else if (res.status === 409) {
         setFeedback({ kind: "conflict", message: "This item changed since you opened it" });
       } else if (!res.ok) {
         setFeedback({ kind: "error", message: res.error ?? "Changes could not be saved." });
-      } else if (res.data?.notification) {
-        setSaved(res.data.notification);
-        setSubject(res.data.notification.subject);
-        setBody(res.data.notification.body);
-        setEnabled(res.data.notification.enabled);
-        setCopy(copyDraft(res.data.notification.copy));
+      } else {
+        if (res.data?.notification) applyTemplate(res.data.notification);
         setFeedback({ kind: "ok", message: "Notification template saved." });
         await reloadLatest();
       }
@@ -171,23 +187,19 @@ export function NotificationEditor({
     setFeedback(null);
     setBusy("revert");
     try {
-      const res = await callAdminApi<{ notification: NotificationView }>(
+      const res = await write<{ notification: NotificationView }>(
         `/notifications/${encodeURIComponent(saved.handle)}/revert`,
         { method: "POST", body: { expectedVersion: saved.version } },
       );
 
       if (res.pending) {
-        setFeedback({ kind: "pending", requestId: res.pending.requestId });
+        setFeedback({ kind: "pending", ...res.pending });
       } else if (res.status === 409) {
         setFeedback({ kind: "conflict", message: "This item changed since you opened it" });
       } else if (!res.ok) {
         setFeedback({ kind: "error", message: res.error ?? "Could not revert notification." });
-      } else if (res.data?.notification) {
-        setSaved(res.data.notification);
-        setSubject(res.data.notification.subject);
-        setBody(res.data.notification.body);
-        setEnabled(res.data.notification.enabled);
-        setCopy(copyDraft(res.data.notification.copy));
+      } else {
+        if (res.data?.notification) applyTemplate(res.data.notification);
         setFeedback({ kind: "ok", message: "Reverted to the default template." });
         await reloadLatest();
       }
@@ -202,16 +214,18 @@ export function NotificationEditor({
     setFeedback(null);
     setBusy("test");
     try {
-      const res = await callAdminApi<NotificationTestEmailResponse>(
+      const res = await write<NotificationTestEmailResponse>(
         `/notifications/${encodeURIComponent(saved.handle)}/test-email`,
         { method: "POST", body: draftOf(subject, body) },
       );
       if (res.pending) {
-        setFeedback({ kind: "pending", requestId: res.pending.requestId });
+        setFeedback({ kind: "pending", ...res.pending });
       } else if (!res.ok || !res.data) {
-        setFeedback({ kind: "error", message: res.error ?? "Test email could not be sent." });
+        setFeedback({ kind: "error", message: (res.ok || res.status === 0) ? "The email may already have been sent. Check the inbox before retrying the same test." : res.error ?? "Test email could not be sent." });
+      } else if (res.data.sent == null) {
+        setFeedback({ kind: "error", message: "Could not confirm delivery. Check your inbox before trying again." });
       } else {
-        setFeedback({ kind: "ok", message: `Test email sent to ${res.data.to}.` });
+        setFeedback(res.data.sent ? { kind: "ok", message: `Test email sent to ${res.data.to}.` } : { kind: "error", message: `The test was not sent to ${res.data.to}.` });
       }
     } catch {
       setFeedback({ kind: "error", message: "Could not confirm delivery. Check your inbox before trying again." });
@@ -222,15 +236,17 @@ export function NotificationEditor({
 
   function insertVariable(name: string) {
     const snippet = liquidTagForVariable(name);
-    const el = bodyRef.current;
+    const el = editable ? bodyRef.current : subjectRef.current;
+    const content = editable ? body : subject;
+    const setContent = editable ? setBody : setSubject;
     if (!el) {
-      setBody((prev) => `${prev}${snippet}`);
+      setContent(content + snippet);
       return;
     }
-    const start = el.selectionStart ?? body.length;
-    const end = el.selectionEnd ?? body.length;
-    const next = `${body.slice(0, start)}${snippet}${body.slice(end)}`;
-    setBody(next);
+    const start = el.selectionStart ?? content.length;
+    const end = el.selectionEnd ?? content.length;
+    const next = `${content.slice(0, start)}${snippet}${content.slice(end)}`;
+    setContent(next);
     requestAnimationFrame(() => {
       el.focus();
       const cursor = start + snippet.length;
@@ -239,6 +255,7 @@ export function NotificationEditor({
   }
 
   function loadVersionIntoDraft(v: NotificationVersion) {
+    setHistoryOpen(false);
     setSubject(v.subject ?? saved.defaultSubject);
     if (editable) setBody(v.body ?? saved.defaultBody);
     if (saved.canDisable) setEnabled(v.enabled);
@@ -246,90 +263,73 @@ export function NotificationEditor({
     setFeedback({ kind: "ok", message: "Loaded past version into the editor. Save to apply it." });
   }
 
+  const mainNames = ["name", "shop.name", "customer.first_name", "total_price"];
+  const common = mainNames.flatMap(name => saved.variables.filter(v => v.name === name));
+  const extra = saved.variables.filter(v => !mainNames.includes(v.name));
+  const variable = (v: NotificationView["variables"][number]) => (
+    <button key={v.name} type="button" disabled={busy !== null} onClick={() => insertVariable(v.name)} title={v.description}
+      className="rounded bg-surface-strong px-2 py-1 text-xs text-muted hover:text-fg">
+      {liquidTagForVariable(v.name)}
+    </button>
+  );
+  const developerFields = (
+    <Disclosure summary="For developers" open={editable || undefined} openOnError>
+      {extra.length > 0 && <div className="mb-3 flex flex-wrap gap-1.5">{extra.map(variable)}</div>}
+      <label htmlFor="notification-body" className="mb-1.5 block text-[13px] font-medium text-fg">
+        Email body (HTML with Liquid)
+      </label>
+      <textarea
+        ref={bodyRef}
+        id="notification-body"
+        rows={editable ? 18 : 3}
+        value={body}
+        readOnly={!editable}
+        aria-readonly={!editable}
+        onChange={(e) => { if (editable) setBody(e.target.value); }}
+        spellCheck={false}
+        className={`w-full rounded-[var(--radius-sm)] border border-line-strong p-3 font-mono text-xs leading-relaxed text-fg ${editable ? "bg-bg" : "bg-surface-strong text-muted"}`}
+      />
+    </Disclosure>
+  );
+  const subjectError = preview && !preview.ok && subject.lastIndexOf("{{") > subject.lastIndexOf("}}");
   const renderedPreview = preview?.ok ? preview : preview?.fallback ?? null;
 
   return (
-    <div className="space-y-5">
-      {/* Save or discard pending notification edits. */}
-      {dirty && (
-        <div
-          role="region"
-          aria-label="Unsaved changes"
-          className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-line-strong bg-surface px-4 py-2.5 shadow-sm"
-        >
-          <p className="text-sm font-medium text-fg">Unsaved changes</p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDiscard}
-              disabled={busy !== null}
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-            >
-              Discard
-            </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              disabled={busy !== null}
-              className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-            >
-              {busy === "save" ? "Saving…" : "Save"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Link back to Notifications and place badges beside the title before the actions. */}
-      <Page
-        title={saved.title}
-        breadcrumb={[{ href: "/settings/notifications/templates", label: "Email templates" }]}
-        subtitle={saved.description}
-        badges={<>
-          {saved.customized && <StatusBadge label="Customized" tone="info" />}
-          {!saved.enabled && <StatusBadge label="Disabled" tone="neutral" />}
-        </>}
-        secondary={[
-        <div key="actions" className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refreshPreview(subject, body, copy)}
-            disabled={previewBusy}
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-          >
-            <Eye className="size-3.5" aria-hidden="true" />
-            {previewBusy ? "Previewing…" : "Preview"}
-          </button>
+    <>
+      <Page title={saved.title} breadcrumb={[{ href: "/settings/notifications", label: "Notifications" }]}
+        badges={!saved.enabled && <StatusBadge label="Disabled" tone="neutral" />} />
+      <div className="space-y-5">
+      <SaveBar alwaysVisible dirty={dirty} saving={busy === "save"} disabled={busy !== null}
+        onSave={handleSave} onDiscard={handleDiscard} action="cm.notification.update" secondary={
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleSendTestEmail}
             disabled={busy !== null || !staffTestAddress}
-            title={staffTestAddress ? `Send a sample email to ${staffTestAddress}` : "Send test email"}
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
+            title={staffTestAddress ? `Send a sample email to ${staffTestAddress}` : "Send test"}
+            className={BUTTON_SECONDARY}
           >
-            <Send className="size-3.5" aria-hidden="true" />
-            {busy === "test" ? "Sending…" : "Send test email"}
+            {busy === "test" ? "Sending…" : "Send test"}
           </button>
           {(saved.customized || saved.customBodyKept) && (
             <button
               type="button"
               onClick={() => setConfirmRevert(true)}
               disabled={busy !== null}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-danger/40 bg-surface px-3 min-h-8 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-50"
+              className={BUTTON_SECONDARY}
             >
-              <RotateCcw className="size-3.5" aria-hidden="true" />
-              Revert to default
+              Use defaults
             </button>
           )}
-        </div>,
-        ]}
-      />
+        </div>
+        } />
 
       <ConfirmDialog
         open={confirmRevert}
         onOpenChange={setConfirmRevert}
-        title="Revert to default template?"
+        title="Restore the default template?"
         description={`Your custom subject${saved.customBodyKept || editable ? " and body" : ""} for ${saved.title} will be replaced with the store default. Previous versions stay in your version history.`}
-        confirmLabel="Revert to default"
+        confirmLabel="Use defaults"
         danger
         busy={busy !== null}
         onConfirm={handleRevert}
@@ -343,9 +343,9 @@ export function NotificationEditor({
       )}
       {feedback?.kind === "pending" && (
         <div role="status" className="banner banner-warn">
-          <p className="text-sm font-medium text-fg">Needs approval from an owner</p>
+          <p className="text-sm font-medium text-fg">{feedback.notSent ? "Earlier approval request" : "Needs approval from an owner"}</p>
           <p className="mt-0.5 text-xs text-muted">
-            Your changes were submitted and will take effect once an owner approves them.
+            {feedback.notSent ?? "Your changes were submitted for approval."}
           </p>
           <Link
             href={`/approvals/${feedback.requestId}`}
@@ -368,21 +368,16 @@ export function NotificationEditor({
         </div>
       )}
       {feedback?.kind === "error" && (
-        <div role="alert" className="banner banner-err">
+        <div role="alert" className="rounded-lg border border-line bg-surface p-4">
           <p className="text-sm font-medium">{feedback.message}</p>
         </div>
       )}
 
-      {/* Warn when a customized template will not pick up future store default updates. */}
-      {saved.customized && (
-        <div role="status" data-testid="customized-drift-warning" className="banner banner-info flex items-start gap-2.5">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-muted" aria-hidden="true" />
-          <div className="text-xs">
-            <p className="font-medium text-fg">Customized template</p>
-            <p className="mt-0.5 text-muted">
-              This template has custom edits and will not automatically receive future default updates. Use Revert to default above to restore the store default.
-            </p>
-          </div>
+      {preview && !preview.ok && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-hover px-4 py-3 text-sm">
+          <AlertTriangle className="size-4 text-warning" aria-hidden />
+          <strong className="font-medium">Preview uses the default email</strong>
+          <span className="text-xs text-muted">{subjectError ? "Close the variable in the subject before saving." : preview.error} Delivery will use the default until the error is fixed.</span>
         </div>
       )}
 
@@ -402,13 +397,13 @@ export function NotificationEditor({
       )}
 
       {/* Main editor + live preview split */}
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,42fr)_minmax(0,57fr)] [&>*]:min-w-0">
         {/* Left: Template editor */}
-        <div className="space-y-4">
-          <Card title="Email template">
-            <fieldset className="min-w-0 space-y-4" disabled={busy !== null}>
+        <div className="space-y-3">
+          <Card title="Email">
+            <fieldset className="min-w-0 space-y-2" disabled={busy !== null}>
               {saved.canDisable && (
-                <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-line bg-bg px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-3 border-b border-line pb-3">
                   <div>
                     <p className="text-sm font-medium text-fg">Send this notification</p>
                     <p className="text-xs text-muted">
@@ -416,10 +411,9 @@ export function NotificationEditor({
                     </p>
                   </div>
                   <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-fg">
-                    <input
-                      type="checkbox"
+                    <SharedCheckbox
                       checked={enabled}
-                      onChange={(e) => setEnabled(e.target.checked)}
+                      onCheckedChange={selectedValue => setEnabled(selectedValue === true)}
                       className="size-4 accent-primary"
                     />
                     {enabled ? "Enabled" : "Disabled"}
@@ -428,60 +422,58 @@ export function NotificationEditor({
               )}
 
               <div>
-                <label htmlFor="notification-subject" className="mb-1 block text-xs font-medium text-fg">
+                <label htmlFor="notification-subject" className="mb-1.5 block text-[13px] font-medium text-fg">
                   Email subject
                 </label>
                 <input
+                  ref={subjectRef}
                   id="notification-subject"
                   type="text"
+                  aria-invalid={!!subjectError}
+                  aria-describedby={subjectError ? "subject-error" : undefined}
                   value={subject}
                   onChange={(e) => setSubject(e.target.value)}
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 font-mono text-sm text-fg"
+                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg aria-invalid:border-danger"
                 />
+                {subjectError && <p id="subject-error" className="mt-1 text-[13px] text-danger">Close the variable.</p>}
               </div>
 
               {copyFields.length > 0 && (
-                <div className="space-y-3" data-testid="notification-copy">
-                  <p className="text-xs text-muted">Change the wording of the default email. Leave a field empty to keep the default text shown in it.</p>
+                <div className="space-y-2" data-testid="notification-copy">
                   {saved.lockedCopyFields?.includes("introText") ? (
                     <p className="text-xs text-muted">The opening line shows values from the email, such as an amount, so it keeps its default wording.</p>
                   ) : null}
                   {copyFields.map((field) => (
                     <div key={field}>
-                      <label htmlFor={`notification-copy-${field}`} className="mb-1 block text-xs font-medium text-fg">{COPY_LABELS[field].label}</label>
+                      <label htmlFor={`notification-copy-${field}`} className="mb-1.5 block text-[13px] font-medium text-fg">{COPY_LABELS[field].label}</label>
                       {field === "introText" || field === "footerText" ? (
-                        <textarea id={`notification-copy-${field}`} rows={3} maxLength={COPY_LABELS[field].max} value={copy[field]} placeholder={saved.defaultCopy?.[field] ?? ""} onChange={(e) => setCopy((c) => ({ ...c, [field]: e.target.value }))} className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg" />
+                        <textarea id={`notification-copy-${field}`} rows={2} title={COPY_LABELS[field].help} maxLength={COPY_LABELS[field].max} value={copy[field]} placeholder={saved.defaultCopy?.[field] ?? ""} onChange={(e) => setCopy((c) => ({ ...c, [field]: e.target.value }))} className="block w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg" />
                       ) : (
-                        <input id={`notification-copy-${field}`} type="text" maxLength={COPY_LABELS[field].max} value={copy[field]} placeholder={saved.defaultCopy?.[field] ?? ""} onChange={(e) => setCopy((c) => ({ ...c, [field]: e.target.value }))} className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg" />
+                        <input id={`notification-copy-${field}`} type="text" title={COPY_LABELS[field].help} maxLength={COPY_LABELS[field].max} value={copy[field]} placeholder={saved.defaultCopy?.[field] ?? ""} onChange={(e) => setCopy((c) => ({ ...c, [field]: e.target.value }))} className="block w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg" />
                       )}
-                      <p className="mt-1 text-xs text-muted">{COPY_LABELS[field].help}</p>
+
                     </div>
                   ))}
                 </div>
               )}
 
-              <div>
-                <label htmlFor="notification-body" className="mb-1 block text-xs font-medium text-fg">
-                  Email body (HTML with Liquid)
-                </label>
-                {!editable && (
-                  <p className="mb-1.5 text-xs text-muted" data-testid="notification-body-readonly">
-                    Editing the email content is not available yet. This email uses the default template.
-                    {saved.customBodyKept ? " A custom body saved earlier is kept but not sent." : ""}
-                  </p>
-                )}
-                <textarea
-                  ref={bodyRef}
-                  id="notification-body"
-                  rows={18}
-                  value={body}
-                  readOnly={!editable}
-                  aria-readonly={!editable}
-                  onChange={(e) => { if (editable) setBody(e.target.value); }}
-                  spellCheck={false}
-                  className={`w-full rounded-[var(--radius-sm)] border border-line-strong p-3 font-mono text-xs leading-relaxed text-fg ${editable ? "bg-bg" : "bg-surface-strong text-muted"}`}
-                />
+              <div className="text-[13px] leading-[18px] text-muted">
+                <p role="status" data-testid={saved.customized ? "customized-drift-warning" : undefined}>
+                  {saved.customized && "This email no longer follows the default. "}
+                  {staffTestAddress ? `Test emails go to ${staffTestAddress}.` : "To send a test, use a staff key named with your staff email address."}
+                </p>
+                <p>
+                  {saved.description.trim().replace(/([^.!?])$/, "$1.")} Changes apply immediately.{" "}
+                  {"Default updates won't apply after you edit this email. "}
+                  {saved.customized && "Use defaults to restore it."}
+                </p>
+                <p>
+                  {copyFields.length > 0 && "Use plain text or leave blank for defaults. "}
+                  {!editable && "The default HTML template is read-only."}
+                  {!editable && saved.customBodyKept && " A custom body saved earlier is kept but not sent."}
+                </p>
               </div>
+              {editable && developerFields}
 
               {saved.topic === null && (
                 <p className="text-xs text-muted">
@@ -489,46 +481,70 @@ export function NotificationEditor({
                 </p>
               )}
 
-              {staffTestAddress ? (
-                <p className="text-xs text-muted">
-                  Test emails go to <span className="font-medium text-fg">{staffTestAddress}</span>.
-                </p>
-              ) : (
-                <p className="text-xs text-muted">To send a test, use a staff key named with your staff email address.</p>
-              )}
             </fieldset>
           </Card>
 
-          {editable && <Card title="Available variables" description="Click a variable to insert it into the email body.">
-            <div className="flex flex-wrap gap-1.5">
-              {saved.variables.map((v) => (
-                <button
-                  key={v.name}
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => insertVariable(v.name)}
-                  title={v.description}
-                  className="rounded-[var(--radius-sm)] border border-line bg-bg px-2 py-1 font-mono text-xs text-fg hover:border-line-strong hover:bg-hover"
-                >
-                  {v.name}
-                </button>
-              ))}
-            </div>
+          {common.length > 0 && <Card title="Variables" description="Click one to add it to the email.">
+            <div className="flex flex-wrap gap-1.5">{common.map(variable)}</div>
           </Card>}
+
+          {/* Version history */}
+          <Card title="Version history" actions={versions.length > 0 &&
+            <button type="button" className="rounded p-1 text-muted hover:bg-hover" aria-label="Version history" onClick={() => setHistoryOpen(true)}>
+              <History className="size-4" aria-hidden />
+            </button>}>
+            {versions.length === 0 ? (
+              <div className="flex items-center gap-2 text-xs text-muted">
+                <History className="size-4" aria-hidden="true" />
+                <span>Using the store default template. No edits recorded yet.</span>
+              </div>
+            ) : (
+              <>
+              <ul className="divide-y divide-line">
+                {versions.map(v => <li key={v.id} className="flex items-center justify-between gap-2 py-2 text-sm first:pt-0 last:pb-0">
+                  <div>
+                    <p className="font-medium">{v.action === "revert" ? "Reverted to default" : v.changedBy ? `Changed by ${v.changedBy}` : "Edited"}</p>
+                    <time className="block text-[13px] text-muted" dateTime={v.createdAt}>{versionDate(v.createdAt)}</time>
+                  </div>
+                  <button type="button" disabled={busy !== null} className={BUTTON_SECONDARY} onClick={() => dirty ? setRequestedVersion(v) : loadVersionIntoDraft(v)}>Load</button>
+                </li>)}
+              </ul>
+              {historyOpen && <SidePanel title="Version history" recordKey={saved.handle} onClose={() => setHistoryOpen(false)}
+                footer={<button type="button" className={BUTTON_SECONDARY} onClick={() => setHistoryOpen(false)}>Done</button>}>
+                <ul className="space-y-3 text-[13px]">
+                  {versions.map(v => <li key={v.id} className="space-y-3 rounded-[var(--radius-md)] border border-line p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <time dateTime={v.createdAt} className="text-[13px] font-medium text-muted">{versionDate(v.createdAt)}</time>
+                      {v.version === saved.version && <span className="text-muted">Current</span>}
+                    </div>
+                    <p className="break-words text-muted">{v.action === "revert" ? "Reverted to default" : v.changedBy ?? "Edited"}</p>
+                    <button type="button" disabled={busy !== null} className={`${BUTTON_SECONDARY} w-full justify-center`}
+                      onClick={() => dirty ? setRequestedVersion(v) : loadVersionIntoDraft(v)}>Load this version</button>
+                  </li>)}
+                </ul>
+              </SidePanel>}
+              <ConfirmDialog open={!!requestedVersion} onOpenChange={open => { if (!open) setRequestedVersion(null); }}
+                title="Replace your unsaved draft?" description="Your current edits will be lost. Save the loaded version to apply it."
+                confirmLabel="Replace draft" danger onConfirm={() => {
+                  if (requestedVersion) loadVersionIntoDraft(requestedVersion);
+                  setRequestedVersion(null);
+                }} />
+              </>
+            )}
+          </Card>
+          {!editable && developerFields}
         </div>
 
         {/* Right: Live preview against a sample order */}
         <div className="space-y-4">
-          <Card
-            title="Live preview"
-            description="Rendered against a sample order."
-            actions={
-              <div className="flex items-center gap-1 rounded-[var(--radius-md)] border border-line bg-bg p-0.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-[15px] font-semibold">Preview with an example order</h2>
+            <div className="flex items-center gap-1 text-[13px]">
                 <button
                   type="button"
                   onClick={() => setPreviewMode("html")}
-                  className={`rounded px-2 py-0.5 font-medium ${
-                    previewMode === "html" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"
+                  className={`rounded px-2 py-0.5 ${
+                    previewMode === "html" ? "bg-surface-strong font-medium text-fg" : "text-muted hover:text-fg"
                   }`}
                 >
                   HTML
@@ -536,26 +552,18 @@ export function NotificationEditor({
                 <button
                   type="button"
                   onClick={() => setPreviewMode("text")}
-                  className={`rounded px-2 py-0.5 font-medium ${
-                    previewMode === "text" ? "bg-surface-strong text-fg" : "text-muted hover:text-fg"
+                  className={`rounded px-2 py-0.5 ${
+                    previewMode === "text" ? "bg-surface-strong font-medium text-fg" : "text-muted hover:text-fg"
                   }`}
                 >
                   Plain text
                 </button>
-              </div>
-            }
-          >
-            <div className="space-y-3">
-              {preview && !preview.ok && (
-                <div role="alert" className="banner banner-err text-xs">
-                  <p className="font-medium">Template error — delivery would fall back to default</p>
-                  <p className="mt-0.5">{preview.error}</p>
-                </div>
-              )}
-
+            </div>
+          </div>
+          <div className="space-y-3">
               {renderedPreview ? (
                 <>
-                  <div className="rounded-[var(--radius-md)] border border-line bg-bg px-3 py-2 text-xs">
+                  <div className="text-sm">
                     <span className="font-medium text-muted">Subject: </span>
                     <span className="font-medium text-fg">{renderedPreview.subject}</span>
                   </div>
@@ -565,56 +573,25 @@ export function NotificationEditor({
                       title={`${saved.title} email preview`}
                       sandbox=""
                       srcDoc={renderedPreview.html}
-                      className="h-[480px] w-full rounded-[var(--radius-md)] border border-line bg-white"
+                      className={`w-full rounded-[var(--radius-md)] border border-line bg-white ${saved.handle === "order_confirmation" ? "h-[1080px]" : "h-[640px]"}`}
                     />
                   ) : (
-                    <pre className="h-[480px] overflow-auto whitespace-pre-wrap rounded-[var(--radius-md)] border border-line bg-bg p-3 font-mono text-xs text-fg">
+                    <pre className="overflow-auto whitespace-pre-wrap rounded-[var(--radius-md)] border border-line bg-bg p-3 font-mono text-xs text-fg">
                       {renderedPreview.text}
                     </pre>
                   )}
                 </>
               ) : (
-                <p className="py-12 text-center text-xs text-muted">{preview === undefined ? "Updating preview…" : "Preview unavailable."}</p>
+                <div className="space-y-3 py-12 text-center text-sm text-muted">
+                  <p>{preview === undefined ? "Updating preview…" : "Preview unavailable."}</p>
+                  {preview === null && <button type="button" className={BUTTON_SECONDARY} disabled={previewBusy}
+                    onClick={() => void refreshPreview(subject, body, copy)}>Try again</button>}
+                </div>
               )}
             </div>
-          </Card>
-
-          {/* Version history */}
-          <Card title="Version history" description="Past edits and reverts for this notification.">
-            {versions.length === 0 ? (
-              <div className="flex items-center gap-2 text-xs text-muted">
-                <History className="size-4" aria-hidden="true" />
-                <span>Using the store default template. No edits recorded yet.</span>
-              </div>
-            ) : (
-              <ul className="divide-y divide-line text-xs">
-                {versions.map((v) => (
-                  <li key={v.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <StatusBadge
-                          label={v.action === "revert" ? "Reverted to default" : "Edited"}
-                          tone={v.action === "revert" ? "neutral" : "info"}
-                        />
-                        <span className="text-muted">{formatRelativeDate(v.createdAt)}</span>
-                      </div>
-                      {v.changedBy && <p className="mt-1 text-muted">By {v.changedBy}</p>}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => loadVersionIntoDraft(v)}
-                      className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
-                    >
-                      Load into editor
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
         </div>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

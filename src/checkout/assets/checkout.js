@@ -52,7 +52,7 @@ if (showPolicies && typeof policyDialog?.showModal === "function") {
 }
 
 // Stripe's answer when this page's session has ended (expired, or replaced by a newer tab). The banner then offers the two ways on: the cart
-// (the header's Return to cart, from urls.cartUrl) and this page again, whose load starts a fresh session from the cart.
+// (the page’s Return to cart, from urls.cartUrl) and this page again, whose load starts a fresh session from the cart.
 const STALE_SESSION = /checkout session is no longer active/i;
 const recoveryLink = (href, text) => {
   const link = document.createElement("a");
@@ -64,7 +64,7 @@ const recoveryLink = (href, text) => {
 const showError = (message) => {
   errorBox.textContent = message || "";
   if (!message || !STALE_SESSION.test(message)) return;
-  const cartUrl = document.querySelector(".site-header .back")?.getAttribute?.("href");
+  const cartUrl = document.querySelector(".site-header .back, #checkout-root .back")?.getAttribute?.("href");
   errorBox.append?.(" ", ...(cartUrl ? [recoveryLink(cartUrl, "Return to cart"), " "] : []), recoveryLink(location.pathname + location.search, "Start a fresh checkout"));
 };
 
@@ -81,6 +81,10 @@ const deliveryValues = () => Object.fromEntries(["country", ...FIELD_KEYS].map((
 const requiredKeys = () => (deliveryBox?.dataset.required ?? "").split(" ").filter(Boolean);
 const patterns = () => { const p = form.elements?.postalCode?.dataset.pattern; return p ? { postalCode: p } : {}; };
 const setFieldError = (key, message) => {
+  if (key === "phone") {
+    phoneInvalid = Boolean(message);
+    updatePay();
+  }
   const slot = document.getElementById(`e-${key}`);
   if (slot) slot.textContent = message || "";
   const input = key === "email" ? emailInput : form.elements?.[key];
@@ -105,29 +109,18 @@ function swapLayout() {
 let paying = false;
 const setBusy = (busy, message = "Processing payment\u2026") => {
   paying = busy;
+  if (!busy) updatePay();
   payButton.classList.toggle("busy", busy);
   payButton.setAttribute("aria-busy", String(busy));
   payButton.setAttribute("aria-disabled", String(busy));
   payLabel.textContent = busy ? message : idlePayLabel;
   form.setAttribute("aria-busy", String(busy));
-  for (const step of document.querySelectorAll("#checkout-form .step")) step.inert = busy;
+  for (const step of document.querySelectorAll("#checkout-root .step, #checkout-root .summary")) step.inert = busy;
   overlay.hidden = !busy;
   overlayText.textContent = message;
   payStatus.textContent = busy ? message : "";
   if (busy) payButton.focus({ preventScroll: true }); // focus inside a step is lost when the step goes inert
 };
-
-// ---- the order summary toggle (below 1000px the summary is a bar above the form) ----------------
-
-const toggle = $("#summary-toggle");
-const summaryBody = $("#summary-body");
-const setSummaryOpen = (open) => {
-  toggle.setAttribute("aria-expanded", String(open));
-  summaryBody.dataset.collapsed = String(!open);
-  toggle.querySelector(".toggle-label").textContent = open ? "Hide order summary" : "Show order summary";
-};
-toggle.addEventListener("click", () => setSummaryOpen(toggle.getAttribute("aria-expanded") !== "true"));
-setSummaryOpen(false);
 
 // ---- the payment provider's adapter ----------------------------------------------------------------
 
@@ -195,6 +188,16 @@ const loadingNote = $("#stripe-loading");
 const retryButton = $("#stripe-retry");
 let booting = false;
 let paymentIsReady = false;
+let discountRefused = false;
+let tipInvalid = false;
+let phoneInvalid = false;
+const updatePay = () => {
+  if (!paying) payButton.disabled = !paymentIsReady || discountRefused || tipInvalid || phoneInvalid;
+};
+form.addEventListener("tipvalidation", (event) => {
+  tipInvalid = event.detail;
+  updatePay();
+});
 let watchdog;
 let reported = false;
 /** This page load's adapter, made once: Try again after a failed download reuses it, so nothing is mounted twice. */
@@ -216,7 +219,7 @@ function paymentReady() {
   loadingNote.hidden = true;
   retryButton.hidden = true;
   if ([SLOW_MESSAGE, LOAD_ERROR].includes(errorBox.textContent)) showError("");
-  if (!paying) payButton.disabled = false;
+  updatePay();
 }
 async function boot() {
   if (booting) return;
@@ -366,6 +369,9 @@ const focusFirstProblem = () => {
 };
 if (form.addEventListener) {
   form.addEventListener("input", event => {
+    if (phoneInvalid && event.target.name === "phone" && !problem("phone", event.target.value, { required: requiredKeys().includes("phone") })) {
+      setFieldError("phone", "");
+    }
     if (event.target === emailInput && adapter?.resetEmail) {
       committed.email = "";
       adapter.resetEmail();
@@ -397,14 +403,14 @@ if (form.addEventListener) {
     saveFields();
     if (target === marketingBox) return saveMarketing();
     if (target === emailInput) { await commitEmail(); return; }
-    if (target === countrySelect || target?.closest?.("#delivery-fields")) await commitDelivery();
+    if (target === countrySelect || target?.closest?.("#delivery-fields, .field-phone")) await commitDelivery();
   });
   // A field is checked when the shopper leaves it, never while they type.
   form.addEventListener("focusout", (event) => {
     const target = event.target;
     if (target === emailInput) return void setFieldError("email", problem("email", emailInput.value));
     const key = target?.name;
-    if (target?.closest?.("#delivery-fields") && FIELD_KEYS.includes(key)) {
+    if (target?.closest?.("#delivery-fields, .field-phone") && FIELD_KEYS.includes(key)) {
       setFieldError(key, problem(key, target.value, { required: requiredKeys().includes(key), pattern: patterns()[key] }));
     }
   });
@@ -480,7 +486,15 @@ const discountApply = $("#discount-apply");
 function updateDiscountButton() {
   if (discountApply) discountApply.disabled = discountBusy || !discountInput?.value?.trim();
 }
-discountForm?.addEventListener?.("input", updateDiscountButton);
+discountForm?.addEventListener?.("input", () => {
+  if (discountRefused) {
+    discountRefused = false;
+    discountError.textContent = "";
+    discountInput.removeAttribute?.("aria-invalid");
+    updatePay();
+  }
+  updateDiscountButton();
+});
 updateDiscountButton();
 async function changeDiscount(code, remove) {
   const key = new URLSearchParams(location.search).get("key");
@@ -488,6 +502,7 @@ async function changeDiscount(code, remove) {
   discountBusy = true;
   updateDiscountButton();
   discountError.textContent = "";
+  discountInput.removeAttribute?.("aria-invalid");
   const token = location.pathname.split("/").pop();
   try {
     const response = await fetch(`/checkouts/cn/${token}/discount`, {
@@ -506,6 +521,12 @@ async function changeDiscount(code, remove) {
   }
   discountBusy = false;
   updateDiscountButton();
+  if (!remove) {
+    discountRefused = true;
+    updatePay();
+    discountInput.setAttribute("aria-invalid", "true");
+    discountInput.focus();
+  }
 }
 discountForm?.addEventListener?.("submit", (event) => {
   event.preventDefault();
@@ -582,7 +603,7 @@ for (const button of document.querySelectorAll("[data-offer]")) {
 // Pay checks this page's own fields first and says what is missing, in the field. Only then does it ask Stripe whether the session can be paid.
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (paying || discountBusy || !actions()) return;
+  if (paying || discountBusy || discountRefused || tipInvalid || phoneInvalid || !actions()) return;
   const emailOk = await commitEmail(true);
   const problems = showDeliveryProblems();
   if (Object.keys(problems).some((key) => key !== "phone" && key !== "company")) showOwnAddressFields(); // the shopper must see what to fix
@@ -656,7 +677,8 @@ async function start() {
     if (total) for (const node of document.querySelectorAll("[data-total]")) node.textContent = total;
     // A gift card session and a subscription charge shipping as a line: Stripe has no shipping rate or methods for them, and the server's row stands.
     const shippingIsLine = root.dataset.giftCard === "1" || root.dataset.subscription === "1";
-    const shippingAmount = money(session.total?.shippingRate);
+    const selectedRate = session.shipping?.shippingOption ?? session.shippingOption;
+    const shippingAmount = selectedRate?.amount?.minorUnitsAmount === 0 && session.total?.shippingRate?.minorUnitsAmount === 0 ? "Free" : money(session.total?.shippingRate);
     if (!shippingIsLine && shippingAmount) $('[data-row="shipping"]').textContent = shippingAmount;
     const taxAmount = money(session.total?.taxExclusive);
     if (root.dataset.giftCard !== "1" && taxAmount) $('[data-row="tax"]').textContent = taxAmount;
@@ -664,7 +686,7 @@ async function start() {
       renderMethods(session);
       noteShipping(session);
     }
-    if (!paying) payButton.disabled = !paymentIsReady;
+    updatePay();
   };
 
   const renderMethods = (session) => {
@@ -689,7 +711,7 @@ async function start() {
       name.textContent = option.displayName;
       const price = document.createElement("span");
       price.className = "method-price";
-      price.textContent = money(option.amount);
+      price.textContent = option.amount?.minorUnitsAmount === 0 ? "Free" : money(option.amount) ?? "Not known";
       label.append(input, name, price);
       return label;
     }));
@@ -709,7 +731,7 @@ async function start() {
   // With the session id this page shows the way on by itself, so the adapter confirms in place where the method allows (Stripe: `redirect:
   // "if_required"`); without it the provider's own redirect stands.
   const confirm = async (extra) => {
-    if (paying || discountBusy) return;
+    if (paying || discountBusy || discountRefused || tipInvalid || phoneInvalid) return;
     showError("");
     if (adapter.session().canConfirm) track("payment_info_submitted"); // an incomplete form is answered by the provider, not counted as a submission
     setBusy(true);

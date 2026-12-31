@@ -6,14 +6,17 @@ import { AuthorizationPanel } from "../../orders/[id]/authorization-panel.tsx";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
-it("offers all capture methods and selects the persisted choice", () => {
+it("shows the saved capture method before opening the panel", () => {
   const html = renderToStaticMarkup(createElement(CaptureSettings, { capture: {
     method: "manual_on_fulfill", options: ["automatic", "manual", "manual_on_fulfill"], detail: "Capture on shipment",
   } }));
-  expect(html).toContain("Capture on shipment");
-  expect(html).toMatch(/value="manual_on_fulfill" selected/);
-  expect(html).toContain('value="manual"');
-  expect(html).toContain('value="automatic"');
+  expect(html).toContain("Payment capture");
+  expect(html).toContain("Automatically at first fulfillment");
+  for (const [method, label] of [["manual", "Manually"], ["automatic", "Automatically at checkout"]] as const) {
+    expect(renderToStaticMarkup(createElement(CaptureSettings, { capture: {
+      method, options: ["automatic", "manual", "manual_on_fulfill"], detail: "",
+    } }))).toContain(label);
+  }
 });
 
 it("shows the authorized amount, UTC deadline and actions only on writable orders", () => {

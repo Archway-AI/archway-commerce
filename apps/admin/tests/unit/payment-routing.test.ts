@@ -38,6 +38,15 @@ it("blocks repeated accounts, unknown targets, gaps and inverted ranges", () => 
   expect(create({ minTotalMinor: "9007199254740993", maxTotalMinor: "9007199254740992" }).error).toMatch(/Minimum/);
 });
 
+it("converts displayed routing totals without rounding or adding a currency condition", () => {
+  expect(create({ minTotal: "90071992547409.93", currency: "USD" }).body).toMatchObject({ minTotalMinor: "9007199254740993" });
+  expect(create({ minTotal: "25", currency: "JPY" }).body).toMatchObject({ minTotalMinor: "25" });
+  expect(create({ minTotal: "0.01", currency: "JPY" }).error).toMatch(/whole/);
+  expect(create({ minTotal: "10.01", maxTotal: "10.00", currency: "GBP" }).error).toMatch(/Minimum/);
+  expect(create({ minTotal: "9.99" }).body).toMatchObject({ minTotalMinor: "999" });
+  expect(create({ minTotal: "9.99" }).body).not.toHaveProperty("currency");
+});
+
 it("refuses a fallback in another payment mode", () => {
   const form = new FormData();
   form.set("primary", "m1");
@@ -65,7 +74,9 @@ it("renders daily MID rates, distinguishes unavailable fees from zero and links 
   }));
   expect(output).toContain("m1");
   expect(output).toContain("83.33%");
-  expect(output).toContain(">0</td>");
+  expect(output).toContain("<dt>Payments</dt><dd>10 of 12</dd>");
+  expect(output).toContain("<dt>Payments</dt><dd>0 of 0</dd>");
+  expect(output).toContain("0.00%");
   expect(output.match(/>—</g)).toHaveLength(2);
   expect(output).toContain("offset=40#acceptance");
   expect(output).toContain("offset=0#acceptance");

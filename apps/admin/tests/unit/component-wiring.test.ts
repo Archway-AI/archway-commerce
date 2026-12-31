@@ -82,7 +82,7 @@ const one = (tree: ReactNode, match: (el: ReactElement<Props>) => boolean, what:
 };
 const labelled = (label: string) => (el: ReactElement<Props>) => el.props["aria-label"] === label;
 const withText = (label: string) => (el: ReactElement<Props>) => typeof el.props.onClick === "function" && text(el) === label;
-const change = (props: Props, value: string) => (props.onChange as (e: unknown) => void)({ target: { value, checked: true } });
+const change = (props: Props, value: string) => typeof props.onCheckedChange === "function" ? props.onCheckedChange(true) : (props.onChange as (e: unknown) => void)({ target: { value, checked: true } });
 const click = (props: Props) => (props.onClick as () => unknown)();
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
 
@@ -137,19 +137,19 @@ describe("product editor bulk edit after filtering", () => {
       },
     } as Parameters<typeof ProductEditor>[0]);
   };
-  const price = (tree: ReactNode, title: string) => one(tree, labelled(`Grid price for ${title}`), `price of ${title}`).value;
+  const price = (tree: ReactNode, title: string) => one(tree, labelled(`Grid price for ${title}`), `price of ${title}`).children;
 
   it("selecting all four, filtering to Black and applying a price changes only the two rows shown, and the toolbar counts those two", () => {
     change(one(render(), labelled("Select all variants"), "select all"), "on");
-    change(one(render(), labelled("Filter by Color"), "color filter"), "Black");
+    (one(render(), labelled("Filter by Color"), "color filter").onValueChange as (value: string) => void)("v:Black");
     let tree = render();
     expect(text(one(tree, (el) => el.props.role === "toolbar", "bulk toolbar").children)).toContain("2 selected");
     click(one(tree, withText("Edit prices"), "Edit prices"));
     change(one(render(), labelled("Bulk price"), "bulk price"), "77.00");
     click(one(render(), withText("Apply"), "Apply"));
-    change(one(render(), labelled("Filter by Color"), "color filter"), "");
+    (one(render(), labelled("Filter by Color"), "color filter").onValueChange as (value: string) => void)("v:");
     tree = render();
-    expect([price(tree, "Black / S"), price(tree, "Black / M"), price(tree, "Cream / S"), price(tree, "Cream / M")]).toEqual(["77.00", "77.00", "50.00", "50.00"]);
+    expect([price(tree, "Black / S"), price(tree, "Black / M"), price(tree, "Cream / S"), price(tree, "Cream / M")]).toEqual(["$77.00", "$77.00", "$50.00", "$50.00"]);
   });
 });
 
@@ -172,7 +172,7 @@ describe("order edit Discard", () => {
     hooks.begin();
     return EditOrder({ orderId: "o1", orderNumber: 1001, currency: "USD", email: "a@example.com", cancelled: false });
   };
-  const dialog = (tree: ReactNode) => one(tree, (el) => el.type === ConfirmDialog, "discard confirmation");
+  const dialog = (tree: ReactNode) => one(tree, (el) => el.type === ConfirmDialog && el.props.confirmLabel === "Discard draft", "discard confirmation");
   const discardCalls = () => api.calls.filter((c) => c.endsWith("/discard"));
 
   async function resumeAndAskToDiscard() {
@@ -182,6 +182,38 @@ describe("order edit Discard", () => {
     click(one(render(), withText("Discard"), "Discard button"));
     return render();
   }
+
+  it("names the selected way to collect an outstanding balance", async () => {
+    const read = api.handler;
+    api.handler = path => path.endsWith("/edit-sessions")
+      ? { ...read(path), data: { calculatedOrders: [{ ...draft, balance: { kind: "owed", amountMinor: "400" } }] } }
+      : read(path);
+    render();
+    hooks.runEffects();
+    await settle();
+    expect(one(render(), el => el.type === "span" && text(el) === "Creates a payment link. Send it separately.", "link")).toBeDefined();
+    change(one(render(), el => typeof el.props.onCheckedChange === "function", "notify"), "");
+    click(one(render(), withText("Update order"), "email order update"));
+    const confirmation = one(render(), el => el.type === ConfirmDialog && el.props.open === true, "email confirmation");
+    expect(confirmation.confirmLabel).toBe("Update order");
+    expect(confirmation.description).toContain("Send the payment link separately");
+    (confirmation.onOpenChange as (open: boolean) => void)(false);
+    const select = one(render(), labelled("Collect the balance"), "collect choice");
+    (select.onValueChange as (value: string) => void)("later");
+    expect(one(render(), el => el.type === "span" && text(el) === "Collect the balance later.", "deferred balance")).toBeDefined();
+  });
+
+  it("names the email recipient before updating an order", async () => {
+    render();
+    hooks.runEffects();
+    await settle();
+    expect(one(render(), withText("Update order"), "settled order")).toBeDefined();
+    change(one(render(), el => typeof el.props.onCheckedChange === "function", "notify"), "");
+    click(one(render(), withText("Update order"), "email order update"));
+    const confirm = one(render(), el => el.type === ConfirmDialog && el.props.open === true, "email confirmation");
+    expect(confirm.description).toContain("a@example.com");
+    expect(api.calls.some(call => call.endsWith("/commit"))).toBe(false);
+  });
 
   it("asks before deleting the resumed draft and names who started it", async () => {
     const tree = await resumeAndAskToDiscard();

@@ -1,8 +1,13 @@
 "use client";
 
+import { Disclosure } from "@archwayai/ui/ui";
+
 // Small form, dialog and menu parts shared by the customer form, the address book, the consent and tax card and the account card.
 // Kept in one file of the customers folder so the shared admin components stay untouched.
 
+import { DialogFooter } from "@archwayai/ui/ui";
+import { StatusBadge } from "../../../components/ui.tsx";
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { Ellipsis, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { callAdminApi } from "../../../components/governed-notice.tsx";
@@ -15,10 +20,11 @@ import {
   type Tone,
 } from "../../../lib/customer-form-helpers.ts";
 import { NativeSelect } from "../../../components/ui/native-select.tsx";
+import { SimpleSelect } from "../../../components/ui/select.tsx";
 
 // ---- look ----------------------------------------------------------------------------------------------------------------------------------
 
-const BTN = "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-3 min-h-8 py-1 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50";
+const BTN = "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-3 min-h-8 py-1 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-50";
 export const btnPrimary = `${BTN} bg-primary text-on-primary hover:bg-primary-hover`;
 export const btnSecondary = `${BTN} border border-line-strong bg-surface text-fg hover:bg-hover`;
 export const btnDanger = `${BTN} bg-danger text-white hover:opacity-90`;
@@ -29,17 +35,8 @@ const inputClass = (invalid: boolean) =>
     invalid ? "border-danger" : "border-line-strong"
   }`;
 
-const TONE_CLASSES: Record<Tone, string> = {
-  neutral: "border-line bg-surface-strong text-fg",
-  success: "border-success/30 bg-success/10 text-success",
-  warning: "border-warning/30 bg-warning/10 text-warning",
-  danger: "border-danger/30 bg-danger/10 text-danger",
-  info: "border-info/30 bg-info/10 text-info",
-};
-
-/** A status pill in sentence case (the shared StatusBadge capitalises every word). */
 export function Badge({ label, tone = "neutral" }: { label: string; tone?: Tone | undefined }) {
-  return <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES[tone]}`}>{label}</span>;
+  return <StatusBadge label={label} tone={tone} capitalize={false} />;
 }
 
 // ---- fields --------------------------------------------------------------------------------------------------------------------------------
@@ -66,12 +63,12 @@ function FieldFrame({
 }) {
   return (
     <div>
-      <label htmlFor={id} className={hideLabel ? "sr-only" : "mb-1 block text-xs font-medium text-muted"}>
+      <label htmlFor={id} className={hideLabel ? "sr-only" : "mb-1 block text-[13px] font-medium text-fg"}>
         {label}
       </label>
       {children}
       {hint && !error && (
-        <p id={`${id}-hint`} className="mt-1 text-xs text-dim">
+        <p id={`${id}-hint`} className="mt-1 text-[13px] text-muted">
           {hint}
         </p>
       )}
@@ -145,6 +142,7 @@ export function TextAreaField({
   onChange,
   error,
   hint,
+  placeholder,
   rows = 4,
   maxLength,
   hideLabel,
@@ -154,6 +152,7 @@ export function TextAreaField({
   onChange: (value: string) => void;
   error?: string | undefined;
   hint?: string | undefined;
+  placeholder?: string | undefined;
   rows?: number | undefined;
   maxLength?: number | undefined;
   hideLabel?: boolean | undefined;
@@ -164,6 +163,7 @@ export function TextAreaField({
       <textarea
         id={id}
         value={value}
+        placeholder={placeholder}
         rows={rows}
         maxLength={maxLength}
         onChange={(e) => onChange(e.target.value)}
@@ -176,6 +176,7 @@ export function TextAreaField({
 }
 
 export function SelectField({
+  inPage = false,
   label,
   value,
   onChange,
@@ -189,6 +190,7 @@ export function SelectField({
   value: string;
   onChange: (value: string) => void;
   options: readonly { value: string; label: string }[];
+  inPage?: boolean;
   error?: string | undefined;
   hint?: string | undefined;
   placeholder?: string | undefined;
@@ -197,6 +199,10 @@ export function SelectField({
   const id = useId();
   return (
     <FieldFrame id={id} label={label} hint={hint} error={error}>
+      {inPage ? <SimpleSelect id={id} value={value} disabled={disabled} ariaLabel={label}
+        onValueChange={onChange} className={inputClass(!!error)}
+        invalid={Boolean(error)} describedBy={describedBy(!!hint && !error && `${id}-hint`, `${id}-error`)}
+        options={placeholder === undefined ? options : [{ value: "", label: placeholder }, ...options]} /> : (
       <NativeSelect
         id={id}
         value={value}
@@ -213,6 +219,7 @@ export function SelectField({
           </option>
         ))}
       </NativeSelect>
+      )}
     </FieldFrame>
   );
 }
@@ -236,12 +243,11 @@ export function CheckboxField({
   return (
     <div>
       <div className="flex items-start gap-2">
-        <input
+        <SharedCheckbox
           id={id}
-          type="checkbox"
           checked={checked}
           disabled={disabled}
-          onChange={(e) => onChange(e.target.checked)}
+          onCheckedChange={selectedValue => onChange(selectedValue === true)}
           aria-describedby={describedBy(!!hint && `${id}-hint`, !!error && `${id}-error`)}
           className="mt-0.5 size-4 rounded border-line-strong accent-[var(--color-primary)] disabled:opacity-50"
         />
@@ -250,7 +256,7 @@ export function CheckboxField({
         </label>
       </div>
       {hint && (
-        <p id={`${id}-hint`} className="ml-6 mt-1 text-xs text-dim">
+        <p id={`${id}-hint`} className="ml-6 mt-1 text-[13px] text-muted">
           {hint}
         </p>
       )}
@@ -279,7 +285,7 @@ export function SwitchField({
   return (
     <div>
       <div className="flex items-center justify-between gap-3">
-        <p id={`${id}-label`} className="text-sm font-medium text-fg">
+        <p id={`${id}-label`} className="text-sm font-normal text-fg">
           {label}
         </p>
         <button
@@ -301,7 +307,7 @@ export function SwitchField({
         </button>
       </div>
       {description && (
-        <p id={`${id}-desc`} className="mt-1 text-xs text-muted">
+        <p id={`${id}-desc`} className="mt-1 text-[13px] text-muted">
           {description}
         </p>
       )}
@@ -330,6 +336,7 @@ export function ErrorList({ messages }: { messages: readonly string[] }) {
  * Look up errors by `${errorPrefix}${field}`.
  */
 export function AddressFields({
+  inPage = false,
   values,
   onChange,
   errors,
@@ -338,6 +345,7 @@ export function AddressFields({
   loaded,
 }: {
   values: AddressFormValues;
+  inPage?: boolean;
   onChange: (patch: Partial<AddressFormValues>) => void;
   errors: Record<string, string>;
   errorPrefix?: string | undefined;
@@ -347,37 +355,49 @@ export function AddressFields({
   const err = (k: keyof AddressFormValues) => errors[`${errorPrefix}${k}`];
   const country = countries.find((c) => c.code === values.countryCode);
   const provinces = loaded && country ? country.provinces.map((p) => ({ value: p, label: p })) : [];
-  return (
-    <div className="grid gap-4 sm:grid-cols-2">
+  const names = (<>
+      <TextField label="First name" value={values.firstName} onChange={(v) => onChange({ firstName: v })} error={err("firstName")} autoComplete="off" />
+      <TextField label="Last name" value={values.lastName} onChange={(v) => onChange({ lastName: v })} error={err("lastName")} autoComplete="off" />
+  </>);
+  const countryField = (
       <div className="sm:col-span-2">
-        <SelectField
-          label="Country/region"
+        <SelectField inPage={inPage}
+          label="Country"
           value={values.countryCode}
           onChange={(v) => onChange({ countryCode: v, provinceCode: "" })}
           options={countries.map((c) => ({ value: c.code, label: c.name }))}
-          placeholder="Select a country or region"
+          placeholder="Country"
           error={err("countryCode")}
         />
       </div>
-      <TextField label="First name" value={values.firstName} onChange={(v) => onChange({ firstName: v })} error={err("firstName")} autoComplete="off" />
-      <TextField label="Last name" value={values.lastName} onChange={(v) => onChange({ lastName: v })} error={err("lastName")} autoComplete="off" />
+  );
+  return (
+    <div className={inPage ? "grid gap-4 sm:grid-cols-2" : "grid grid-cols-1 gap-3 [&>*]:col-span-1!"}>
+      {inPage && countryField}
+      {!inPage && names}
       <div className="sm:col-span-2">
-        <TextField label="Company" value={values.company} onChange={(v) => onChange({ company: v })} error={err("company")} autoComplete="off" />
+        <TextField label="Address" placeholder="Street and number" value={values.address1} onChange={(v) => onChange({ address1: v })} error={err("address1")} autoComplete="off" />
       </div>
-      <div className="sm:col-span-2">
-        <TextField label="Address" value={values.address1} onChange={(v) => onChange({ address1: v })} error={err("address1")} autoComplete="off" />
-      </div>
-      <div className="sm:col-span-2">
-        <TextField label="Apartment, suite, etc." value={values.address2} onChange={(v) => onChange({ address2: v })} error={err("address2")} autoComplete="off" />
-      </div>
-      <TextField label="City" value={values.city} onChange={(v) => onChange({ city: v })} error={err("city")} autoComplete="off" />
+      <TextField label="City" placeholder="City" value={values.city} onChange={(v) => onChange({ city: v })} error={err("city")} autoComplete="off" />
+      <TextField label="Postal code" placeholder="Postal code" value={values.zip} onChange={(v) => onChange({ zip: v })} error={err("zip")} autoComplete="off" />
+      {!inPage && countryField}
       {provinces.length > 0 ? (
-        <SelectField label="Province or state" value={values.provinceCode} onChange={(v) => onChange({ provinceCode: v })} options={provinces} placeholder="Select" error={err("provinceCode")} />
+        <SelectField inPage={inPage} label="Province or state" value={values.provinceCode} onChange={(v) => onChange({ provinceCode: v })} options={provinces} placeholder="Select" error={err("provinceCode")} />
       ) : (
         <TextField label="Province or state" value={values.provinceCode} onChange={(v) => onChange({ provinceCode: v })} error={err("provinceCode")} autoComplete="off" />
       )}
-      <TextField label="Postal code" value={values.zip} onChange={(v) => onChange({ zip: v })} error={err("zip")} autoComplete="off" />
-      <TextField label="Phone" type="tel" inputMode="tel" value={values.phone} onChange={(v) => onChange({ phone: v })} error={err("phone")} autoComplete="off" />
+      <Disclosure className="sm:col-span-2" summary="More" openOnError>
+        <div className="grid gap-3">
+          {inPage && names}
+          <div className="sm:col-span-2">
+            <TextField label="Company" value={values.company} onChange={(v) => onChange({ company: v })} error={err("company")} autoComplete="off" />
+          </div>
+          <div className="sm:col-span-2">
+            <TextField label="Apartment, suite, etc." value={values.address2} onChange={(v) => onChange({ address2: v })} error={err("address2")} autoComplete="off" />
+          </div>
+          <TextField label="Phone" type="tel" inputMode="tel" value={values.phone} onChange={(v) => onChange({ phone: v })} error={err("phone")} autoComplete="off" />
+        </div>
+      </Disclosure>
     </div>
   );
 }
@@ -415,10 +435,10 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
         if (downOnBackdrop.current && e.target === e.currentTarget) e.currentTarget.close();
         downOnBackdrop.current = false;
       }}
-      className="m-auto max-h-[90vh] w-[min(34rem,calc(100vw-2rem))] overflow-y-auto rounded-[var(--radius-lg)] border border-line bg-surface p-0 text-fg shadow-xl backdrop:bg-black/50"
+      className="m-auto max-h-[90vh] w-[min(30rem,calc(100vw-2rem))] overflow-y-auto rounded-[var(--radius-lg)] border border-line bg-surface p-0 text-fg shadow-xl backdrop:bg-dialog-scrim"
     >
-      <div className="flex items-center justify-between border-b border-line px-5 py-3">
-        <h2 id={titleId} className="text-sm font-semibold">
+      <div className="flex items-center justify-between px-5 pt-5">
+        <h2 id={titleId} className="text-lg font-semibold">
           {title}
         </h2>
         <button
@@ -437,7 +457,7 @@ export function Dialog({ title, onClose, children }: { title: string; onClose: (
 
 /** Buttons at the foot of a dialog: Cancel on the left of the main action. */
 export function DialogActions({ children }: { children: ReactNode }) {
-  return <div className="mt-5 flex flex-wrap items-center justify-end gap-2">{children}</div>;
+  return <DialogFooter className="[--aui-dialog-pad:1.25rem]">{children}</DialogFooter>;
 }
 
 export function ConfirmDialog({

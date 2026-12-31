@@ -20,7 +20,7 @@ async function inventoryScreenRow(page: Page, locationId: string, sku: string): 
   const headers = await table.getByRole("columnheader").allInnerTexts();
   const cells = row.getByRole("cell");
   const at = async (header: string) => Number(await cells.nth(headers.findIndex((h) => h.trim() === header)).innerText());
-  return { onHand: await at("On hand"), incoming: await at("Incoming") };
+  return { onHand: await at("In stock"), incoming: await at("On the way") };
 }
 
 /** A location of its own, so other specs moving stock in the shared shop cannot change the numbers a spec checks. */
@@ -46,8 +46,11 @@ test.describe("INV purchase orders", () => {
     // The list, reached from the inventory tabs.
     await page.goto("/inventory");
     await page.getByRole("link", { name: "Purchase orders" }).first().click();
-    await expect(page.getByRole("heading", { name: "Purchase orders", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Products", level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Inventory views" }).getByRole("link", { name: "Purchase orders", exact: true })).toHaveAttribute("aria-current", "page");
+    await page.getByRole("button", { name: /^(More|Draft|Closed)$/ }).click();
     for (const tab of ["All", "Draft", "Ordered", "Partially received", "Received", "Closed"]) await expect(page.getByRole("tab", { name: tab, exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
 
     // Create: supplier, destination, CAD as the supplier's currency, two products with quantity and unit cost.
     await page.getByRole("link", { name: "Create purchase order" }).first().click();
@@ -55,7 +58,7 @@ test.describe("INV purchase orders", () => {
     await page.getByLabel("Supplier", { exact: true }).fill(supplier);
     await page.getByLabel("Supplier email").fill("orders@acme.example");
     await page.getByLabel("Destination").selectOption({ label: dockName });
-    await page.getByLabel("Supplier currency").selectOption("CAD");
+    await page.getByLabel("Currency").selectOption("CAD");
     await page.getByLabel("Search products").fill("MUG-12");
     await page.getByRole("option", { name: /Ceramic Mug/ }).first().getByRole("button").click();
     await page.getByLabel("Search products").fill("TOTE-N");
@@ -83,7 +86,7 @@ test.describe("INV purchase orders", () => {
     await expect(page.getByRole("table", { name: "Items on this purchase order" })).toContainText("CA$3.25");
     await expect(page.getByLabel("Supplier", { exact: true }).last()).toContainText(supplier);
     await expect(page.getByLabel("Summary")).toContainText("Net 30");
-    await expect(page.getByLabel("Summary")).toContainText("Dec 20");
+    await expect(page.getByLabel("Summary")).toContainText("20 Dec");
     await expect(page.getByLabel("Summary")).toContainText("PW-PO-1");
     await expect(page.getByLabel("Summary")).toContainText(dockName);
     await shoot(page, "purchase-orders-detail-draft");
@@ -93,11 +96,11 @@ test.describe("INV purchase orders", () => {
 
     // Edit the draft: mugs 10 -> 8.
     await page.getByRole("link", { name: "Edit" }).click();
-    await expect(page.getByRole("heading", { name: `Edit ${name}`, level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: `Edit draft ${name}`, level: 1 })).toBeVisible();
     await expect(page.getByLabel(/^Quantity of Ceramic Mug/)).toHaveValue("10");
     await page.getByLabel(/^Quantity of Ceramic Mug/).fill("8");
     await shoot(page, "purchase-orders-edit");
-    await page.getByRole("button", { name: "Save changes" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(name);
     await expect(page.getByRole("table", { name: "Items on this purchase order" }).getByRole("row", { name: /Ceramic Mug/ })).toContainText("8");
 
@@ -119,7 +122,12 @@ test.describe("INV purchase orders", () => {
     await shoot(page, "purchase-orders-receive");
     await dialog.getByRole("button", { name: "Receive items" }).click();
     await expect(page.getByText("Partially received", { exact: true }).first()).toBeVisible();
-    await expect(page.getByText("5 of 14 units received")).toBeVisible();
+    const received = page.getByRole("heading", { name: "Received", exact: true });
+    await expect(received).toBeVisible();
+    await expect(received.locator("..").getByText("5 of 14 · 1 rejected", { exact: true })).toBeVisible();
+    const progress = page.getByRole("progressbar", { name: "Received", exact: true });
+    await expect(progress).toHaveAttribute("aria-valuenow", "5");
+    await expect(progress).toHaveAttribute("aria-valuemax", "14");
     await expect(page.getByRole("row", { name: /Ceramic Mug/ }).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "5");
     const mugMid = await levelOf(dock, "MUG-12");
     expect(mugMid.onHand).toBe(mugBefore.onHand + 5);
@@ -175,7 +183,7 @@ test.describe("INV purchase orders", () => {
     // Close: from More actions, with a confirm; the incoming units go away.
     await page.goto(`/inventory/purchase-orders/${ordered.id}`);
     await expect(page.getByRole("heading", { name: ordered.name, level: 1 })).toBeVisible();
-    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
     await page.getByRole("menuitem", { name: "Close purchase order" }).click();
     const confirm = page.getByRole("dialog", { name: `Close ${ordered.name}` });
     await expect(confirm).toContainText("stop counting as incoming");
@@ -187,12 +195,15 @@ test.describe("INV purchase orders", () => {
 
     // Filter: the Draft tab holds the draft and not the closed one.
     await page.goto("/inventory/purchase-orders");
+    await page.getByRole("button", { name: /^(More|Draft|Closed)$/ }).click();
     await page.getByRole("tab", { name: "Draft", exact: true }).click();
     await expect(page).toHaveURL(/status=DRAFT/);
     await expect(page.getByRole("row", { name: new RegExp(draft.name) })).toBeVisible();
     await expect(page.getByRole("row", { name: new RegExp(ordered.name) })).toHaveCount(0);
+    await page.getByRole("button", { name: /^(More|Draft|Closed)$/ }).click();
     await page.getByRole("tab", { name: "Closed", exact: true }).click();
     await expect(page.getByRole("row", { name: new RegExp(ordered.name) })).toContainText("Closed");
+    await page.getByRole("button", { name: /^(More|Draft|Closed)$/ }).click();
     await page.getByRole("tab", { name: "All", exact: true }).click();
     await expect(page.getByRole("row", { name: new RegExp(ordered.name) })).toBeVisible();
     await expect(page.getByRole("row", { name: new RegExp(draft.name) })).toBeVisible();
@@ -200,11 +211,12 @@ test.describe("INV purchase orders", () => {
 
     // Delete the draft: it leaves the list.
     await page.getByRole("link", { name: draft.name }).click();
-    await page.getByRole("button", { name: "More actions" }).click();
+    await expect(page.getByRole("heading", { name: draft.name, exact: true, level: 1 })).toBeVisible();
+    await page.getByRole("button", { name: "More", exact: true }).click();
     await page.getByRole("menuitem", { name: "Delete draft" }).click();
     await page.getByRole("dialog", { name: `Delete ${draft.name}` }).getByRole("button", { name: "Delete draft" }).click();
     // Level 1: an owner's own delete either runs or waits for approval; both are shown in plain words.
-    await expect(page.getByText(/Needs approval from an owner/).or(page.getByRole("heading", { name: "Purchase orders", level: 1 }))).toBeVisible();
+    await expect(page.getByText(/Needs approval from an owner/).or(page.getByRole("navigation", { name: "Inventory views" }).getByRole("link", { name: "Purchase orders", exact: true }).and(page.locator('[aria-current="page"]')))).toBeVisible();
     if (page.url().endsWith("/inventory/purchase-orders")) await expect(page.getByRole("row", { name: new RegExp(draft.name) })).toHaveCount(0);
 
     // Tidy up: the dock holds no stock now, so it can be switched off.

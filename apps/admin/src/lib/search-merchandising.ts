@@ -31,7 +31,7 @@ export function parseTerms(text: string): string[] {
 
 /** Why a list of terms is refused, or null when the engine would take it. */
 export function termsProblem(terms: readonly string[]): string | null {
-  if (terms.length < MIN_TERMS) return `Enter at least ${MIN_TERMS} different words or phrases, one per line or separated by commas.`;
+  if (terms.length < MIN_TERMS) return "Enter at least two different words.";
   if (terms.length > MAX_TERMS) return `A group holds at most ${MAX_TERMS} terms.`;
   const long = terms.find((t) => t.length > MAX_TERM_CHARS);
   if (long) return `"${long.slice(0, 20)}…" is longer than ${MAX_TERM_CHARS} characters.`;

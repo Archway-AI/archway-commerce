@@ -1,18 +1,19 @@
+import { PeriodMenu } from "./period-menu.tsx";
+import { ReportCategories } from "./categories.tsx";
 import type { Metadata } from "next";
 import Link from "next/link";
-import { BarChart3, Download, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
-import { EmptyState, StatusBadge } from "../../../components/ui.tsx";
+import { EmptyState } from "../../../components/ui.tsx";
 import {
   buildReportQueryString,
   DATE_PRESETS,
-  formatCalendarDate,
   resolveDateRange,
 } from "../../../lib/analytics-helpers.ts";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { CustomReportRecord, ReportCatalogResponse } from "../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../lib/principal.ts";
-import { NativeSelect } from "../../../components/ui/native-select.tsx";
+
 
 export const metadata: Metadata = { title: "Reports" };
 export const dynamic = "force-dynamic";
@@ -46,6 +47,7 @@ export default async function ReportsLibraryPage({
   const allReports = catalogRes.ok ? catalogRes.data.reports : [];
   const customReports = customRes.ok ? customRes.data.reports : [];
 
+  const order = ["sales-over-time", "sales-by-product", "sales-by-variant", "sales-by-channel", "sales-by-discount", "profit-by-product", "tax-liability", "orders-over-time", "inventory-value", "inventory-sell-through", "low-stock", "average-order-value", "returning-customer-rate", "customer-cohorts", "conversion-funnel", "sessions"];
   const filtered = allReports.filter((r) => {
     if (activeCategory !== "All" && r.category !== activeCategory) return false;
     if (q) {
@@ -57,7 +59,7 @@ export default async function ReportsLibraryPage({
       );
     }
     return true;
-  });
+  }).sort((a, b) => (order.includes(a.slug) ? order.indexOf(a.slug) : order.length) - (order.includes(b.slug) ? order.indexOf(b.slug) : order.length));
 
   const dateQuery = buildReportQueryString({ from, to });
   const rangeParams = new URLSearchParams();
@@ -76,19 +78,14 @@ export default async function ReportsLibraryPage({
   return (
     <Page
       title="Reports"
-      subtitle={`${allReports.length} reports · Date window ${formatCalendarDate(from)} – ${formatCalendarDate(to)}`}
-      primary={
-        <Link href={`/analytics?preset=${encodeURIComponent(preset)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`} prefetch={false} className={BUTTON_PRIMARY}>
-          <BarChart3 className="size-4" aria-hidden="true" />
-          Analytics overview
-        </Link>
-      }
+      breadcrumb={[{ label: "Analytics", href: `/analytics?${rangeParams}` }]}
+      primary={<Link href="/reports/custom/new" prefetch={false} className={BUTTON_PRIMARY}>New custom report</Link>}
       secondary={[
-        <Link key="new" href="/reports/custom/new" prefetch={false} className={BUTTON_SECONDARY}>New custom report</Link>,
         <Link key="briefing" href="/reports/briefing" prefetch={false} className={BUTTON_SECONDARY}>Traffic and orders</Link>,
       ]}
     >
     <div className="space-y-5">
+      {!customRes.ok && <p role="alert">Could not load custom reports. {customRes.error}</p>}
       {!catalogRes.ok && (
         <div role="alert" className="banner banner-err">
           Could not load reports: {catalogRes.error}
@@ -96,28 +93,9 @@ export default async function ReportsLibraryPage({
       )}
 
       {/* The toolbar combines view tabs, search and the date range. */}
-      <section className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-        <div className="flex flex-col gap-3 border-b border-line p-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Report categories">
-            {CATEGORIES.map((cat) => {
-              const active = cat === activeCategory;
-              return (
-                <Link
-                  key={cat}
-                  href={tabHref(cat)}
-                  prefetch={false}
-                  role="tab"
-                  aria-selected={active}
-                  className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
-                    active ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover hover:text-fg"
-                  }`}
-                >
-                  {cat}
-                </Link>
-              );
-            })}
-          </div>
-
+      <section>
+        <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <ReportCategories value={tabHref(activeCategory)} options={CATEGORIES.map(label => ({ label, value: tabHref(label) }))} />
           <form method="get" className="flex flex-wrap items-center gap-2">
             {activeCategory !== "All" && <input type="hidden" name="category" value={activeCategory} />}
             <div className="relative min-w-[200px] flex-1 sm:flex-initial">
@@ -127,8 +105,8 @@ export default async function ReportsLibraryPage({
                 name="q"
                 defaultValue={q}
                 aria-label="Search reports"
-                placeholder="Search reports…"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-xs text-fg placeholder:text-dim"
+                placeholder="Search reports"
+                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-[13px] text-fg placeholder:text-dim"
               />
             </div>
             {preset === "custom" && (
@@ -137,28 +115,13 @@ export default async function ReportsLibraryPage({
                 <input type="hidden" name="to" value={to} />
               </>
             )}
-            <NativeSelect
-              name="preset"
-              defaultValue={preset}
-              aria-label="Date window"
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-xs text-fg"
-            >
-              {DATE_PRESETS.filter((p) => p.key !== "custom" || preset === "custom").map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.label}
-                </option>
-              ))}
-            </NativeSelect>
-            <button
-              type="submit"
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
-            >
-              Apply
-            </button>
+            <input type="hidden" name="preset" value={preset} />
+            <PeriodMenu field="preset" value={preset} options={DATE_PRESETS.filter(p => p.key !== "custom" || preset === "custom")} params={params} />
           </form>
         </div>
 
-        {filtered.length === 0 ? (
+
+      {!catalogRes.ok ? null : filtered.length === 0 ? (
           <div className="p-6">
             <EmptyState
               title="No matching reports"
@@ -175,14 +138,14 @@ export default async function ReportsLibraryPage({
             />
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto rounded-lg border border-line">
             <table className="w-full border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+                <tr className="border-b border-line text-xs text-muted [&_th]:font-normal">
                   <th className="px-4 py-2.5">Name</th>
                   <th className="px-4 py-2.5">Category</th>
                   <th className="hidden px-4 py-2.5 md:table-cell">Summary</th>
-                  <th className="px-4 py-2.5 text-right">Export</th>
+                  <th className="px-4 py-2.5 text-right"><span className="sr-only">Export</span></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -196,21 +159,21 @@ export default async function ReportsLibraryPage({
                         <Link href={openHref} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">
                           {report.name}
                         </Link>
+                        <p className="mt-1 text-[13px] text-muted md:hidden">{report.description}</p>
                       </td>
                       <td className="whitespace-nowrap px-4 py-2.5">
-                        <StatusBadge label={report.category} tone="neutral" />
+                        {report.category}
                       </td>
-                      <td className="hidden max-w-md px-4 py-2.5 text-xs text-muted md:table-cell">
+                      <td className="hidden max-w-md px-4 py-2.5 text-[13px] text-muted md:table-cell" title={report.description}>
                         {report.description}
                       </td>
                       <td className="whitespace-nowrap px-4 py-2.5 text-right">
                         <a
                           href={csvHref}
                           download
-                          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+                          className="text-[13px] font-medium underline"
                         >
-                          <Download className="size-3.5 text-muted" aria-hidden="true" />
-                          Export CSV
+                          Export
                         </a>
                       </td>
                     </tr>
@@ -224,23 +187,18 @@ export default async function ReportsLibraryPage({
 
       <section id="custom-reports" className="mt-5 overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
         <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
-          <h2 className="text-sm font-semibold text-fg">Custom reports</h2>
-          <Link href="/reports/custom/new" prefetch={false} className="text-xs font-medium text-muted hover:text-fg">New custom report</Link>
+          <h2 className="text-sm font-medium text-fg">Custom reports</h2>
         </div>
-        {customReports.length === 0 ? (
+        {!customRes.ok ? null : customReports.length === 0 ? (
           <p className="px-4 py-4 text-xs text-muted">No saved custom reports. Build one from sales, orders, products or inventory.</p>
         ) : (
-          <ul className="divide-y divide-line">
-            {customReports.map((r) => (
-              <li key={r.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
-                <div className="min-w-0">
-                  <Link href={`/reports/custom/${r.id}`} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">{r.name}</Link>
-                  {r.description && <p className="truncate text-xs text-muted">{r.description}</p>}
-                </div>
-                <StatusBadge label={r.dataset} tone="neutral" />
-              </li>
-            ))}
-          </ul>
+          <div className="overflow-x-auto"><table className="w-full text-left text-sm">
+            <thead className="border-b border-line text-xs text-muted [&_th]:px-4 [&_th]:py-2.5 [&_th]:font-normal"><tr><th>Name</th><th>Data</th><th>Summary</th><th><span className="sr-only">Open</span></th></tr></thead>
+            <tbody className="divide-y divide-line">{customReports.map(r => <tr key={r.id}>
+              <td className="px-4 py-2.5">{r.name}</td><td className="px-4 py-2.5 capitalize">{r.dataset}</td><td className="px-4 py-2.5 text-muted">{r.description ?? "—"}</td>
+              <td className="px-4 py-2.5 text-right"><Link href={`/reports/custom/${r.id}`} prefetch={false} aria-label={`Open ${r.name}`} className="underline">Open</Link></td>
+            </tr>)}</tbody>
+          </table></div>
         )}
       </section>
     </div>

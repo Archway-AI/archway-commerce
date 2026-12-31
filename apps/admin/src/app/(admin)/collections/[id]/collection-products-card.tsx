@@ -1,5 +1,6 @@
 "use client";
 
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
@@ -23,6 +24,7 @@ export function CollectionProductsCard({
   onRemove,
   onMove,
   hint,
+  sort,
 }: {
   products: CollectionProduct[];
   total: number;
@@ -32,35 +34,40 @@ export function CollectionProductsCard({
   onAdd: () => void;
   onRemove: (p: CollectionProduct) => void;
   onMove: (p: CollectionProduct, newPosition: number) => void;
+  sort?: ReactNode;
   hint?: string | undefined;
 }) {
+  const [limit, setLimit] = useState(4);
+  const shown = smart ? products.slice(0, limit) : products;
   return (
     <div>
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-        <h3 className="text-sm font-semibold text-fg">{smart ? "Products in this collection" : "Products"}</h3>
+      <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
+        <h3 className="mr-auto text-sm font-medium text-fg">Products in this collection</h3>
+        {sort}
         {!smart && (
-          <button type="button" onClick={onAdd} disabled={busy} className={btn.secondary}>
+          <button type="button" aria-describedby="collection-membership-scope" onClick={onAdd} disabled={busy} className={btn.secondary}>
             <Plus className="size-3.5" aria-hidden />
             Add products
           </button>
         )}
       </div>
       {!smart && (
-        <p data-testid="collection-membership-scope" className="px-4 pb-2 text-xs text-muted">
+        <p id="collection-membership-scope" data-testid="collection-membership-scope" className="px-4 py-2 text-xs text-muted">
           Adding, removing, or reordering products saves immediately. Title, details, sort order, and collection type save when you click Save.
         </p>
       )}
-      {hint ? <p className="px-4 pb-2 text-xs text-muted">{hint}</p> : null}
+      {hint ? <p className="px-4 py-2 text-xs text-muted">{hint}</p> : null}
       {products.length === 0 ? (
         <div className="border-t border-line px-4 py-8 text-center">
           <p className="text-sm font-medium text-fg">{smart ? "No products match these conditions yet" : "There are no products in this collection"}</p>
           <p className="mt-1 text-sm text-muted">{smart ? "Change the conditions and save to see matching products." : "Add products so customers can find them here."}</p>
         </div>
       ) : (
+        <>
+        <div className="flex justify-between px-4 py-2 text-xs text-dim"><span>Product</span><span>Status</span></div>
         <ul aria-label="Products in this collection" className="divide-y divide-line border-t border-line">
-          {products.map((p, i) => (
+          {shown.map((p, i) => (
             <li key={p.id} className="flex items-center gap-3 px-4 py-2">
-              <span className="w-5 shrink-0 text-xs tabular-nums text-muted">{i + 1}</span>
               <ProductThumb url={p.imageUrl} />
               <Link href={`/products/${p.id}`} className="min-w-0 flex-1 truncate text-sm font-medium text-fg hover:underline">
                 {p.title}
@@ -70,6 +77,7 @@ export function CollectionProductsCard({
                 <span className="flex shrink-0">
                   <button
                     type="button"
+                    aria-describedby="collection-membership-scope"
                     aria-label={`Move ${p.title} up`}
                     disabled={busy || i === 0}
                     onClick={() => onMove(p, i - 1)}
@@ -79,6 +87,7 @@ export function CollectionProductsCard({
                   </button>
                   <button
                     type="button"
+                    aria-describedby="collection-membership-scope"
                     aria-label={`Move ${p.title} down`}
                     disabled={busy || i === products.length - 1}
                     onClick={() => onMove(p, i + 1)}
@@ -91,6 +100,7 @@ export function CollectionProductsCard({
               {!smart && (
                 <button
                   type="button"
+                  aria-describedby="collection-membership-scope"
                   aria-label={`Remove ${p.title} from collection`}
                   disabled={busy}
                   onClick={() => onRemove(p)}
@@ -102,10 +112,11 @@ export function CollectionProductsCard({
             </li>
           ))}
         </ul>
+        </>
       )}
-      <p className="border-t border-line px-4 py-2 text-xs text-muted">
-        {plural(total, "product")}
-        {total > products.length ? `, showing the first ${products.length}` : ""}
+      <p className="flex items-center justify-between border-t border-line px-4 py-3 text-[13px] text-muted">
+        <span>{shown.length} of {plural(total, "product")}</span>
+        {shown.length < products.length && <button type="button" className={btn.secondary} onClick={() => setLimit(n => n + 20)}>Show more</button>}
       </p>
     </div>
   );

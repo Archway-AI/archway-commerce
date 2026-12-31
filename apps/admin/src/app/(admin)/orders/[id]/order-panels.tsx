@@ -1,16 +1,19 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useState, type FormEvent, type ReactNode } from "react";
+import { SidePanel, Disclosure, DialogFooter } from "@archwayai/ui/ui";
+import { countryOptions } from "../../../../lib/general-form.ts";
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { ChevronDown, MoreHorizontal, Pencil, X } from "lucide-react";
+import { Pencil, X } from "lucide-react";
 import Link from "next/link";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_QUIET, BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { useGovernedAction } from "../../../../components/use-governed-action.ts";
 import { useRecordVersion } from "../../../../components/record-version.tsx";
-import { Badge } from "../../../../components/ui/badge.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
 import {
+  ConfirmDialog,
   Dialog as UiDialog,
   DialogContent,
   DialogHeader,
@@ -24,6 +27,7 @@ import {
 } from "../../../../components/ui/dropdown-menu.tsx";
 import { Input, Textarea } from "../../../../components/ui/input.tsx";
 import { SimpleSelect } from "../../../../components/ui/select.tsx";
+import { lockedBody } from "../../../../lib/held-request.ts";
 import { fulfillBody } from "../../../../lib/fulfill-form.ts";
 import type { AddressForm } from "../../../../lib/draft-input.ts";
 import type { MailingAddress } from "../../../../lib/engine-types.ts";
@@ -126,7 +130,7 @@ export function Dialog({ id, title, locked = false, children }: { id: string; ti
   return (
     <UiDialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="max-w-md p-0"
+        className="max-w-[30rem]"
         showClose={!locked}
         onCloseAutoFocus={(event) => {
           if (id !== "cancel" && id !== "archive") return;
@@ -142,7 +146,7 @@ export function Dialog({ id, title, locked = false, children }: { id: string; ti
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
-        <div className="p-4 text-[13px]">{typeof children === "function" ? children(close) : children}</div>
+        <div className="pt-3 text-[13px]">{typeof children === "function" ? children(close) : children}</div>
       </DialogContent>
     </UiDialog>
   );
@@ -155,49 +159,92 @@ export function PrintButton({ label = "Print packing slip", className = BUTTON_Q
 }
 
 /** The fulfillment card groups actions in a dropdown menu and a split button. */
-export function FulfillActions({ unfulfilled }: { unfulfilled: boolean }) {
+type PrintProps = { failed?: boolean; number: number; imported: boolean };
+
+function PrintLinks({ number, imported, failed }: PrintProps) {
   return (
-    <div className="flex items-center gap-1.5">
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <button
-            type="button"
-            aria-label="Fulfillment actions"
-            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] hover:bg-hover"
-          >
-            <MoreHorizontal className="size-4" aria-hidden />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => window.print()} data-archway-action="orders.print">
-            Print packing slip
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {unfulfilled && (
-        <span className="inline-flex items-stretch">
-          <a href="#fulfill" data-archway-action="cm.fulfillment.create" className="inline-flex items-center rounded-l-[var(--radius-sm)] bg-primary px-3 py-1 text-[13px] font-semibold text-on-primary hover:bg-primary-hover">
-            Mark as fulfilled
-          </a>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="More fulfillment options"
-                className="inline-flex cursor-pointer items-center rounded-r-[var(--radius-sm)] border-l border-on-primary/30 bg-primary px-1.5 text-on-primary hover:bg-primary-hover"
-              >
-                <ChevronDown className="size-3.5" aria-hidden />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem asChild>
-                <a href="#fulfill">Fulfill items</a>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </span>
-      )}
+    <>
+      <DropdownMenuItem asChild>
+        <a href={`/api/packing-slips?document=invoice&orders=${number}`} target="_blank" rel="noreferrer">Print invoice</a>
+      </DropdownMenuItem>
+      {!imported && failed && <DropdownMenuItem disabled>Packing slips unavailable</DropdownMenuItem>}
+      {!imported && !failed && <DropdownMenuItem asChild>
+        <a href={`/api/packing-slips?orders=${number}&fromOrder=1`} target="_blank" rel="noreferrer">Print packing slip</a>
+      </DropdownMenuItem>}
+      {!imported && <DropdownMenuItem onSelect={() => window.print()} data-archway-action="orders.print">
+        Print order page
+      </DropdownMenuItem>}
+    </>
+  );
+}
+
+export function PrintOrder(props: PrintProps) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild><button className="rounded-sm border border-line-strong px-3 py-1.5 text-[13px] font-medium">Print</button></DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-50 [&_[role=menuitem]]:font-medium [&_[role=menuitem]]:text-muted"><PrintLinks {...props} /></DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function HistoryEvent({ label, detail }: { label: string; detail?: string | undefined }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!detail) return <span className="min-w-0 wrap-anywhere">{label}</span>;
+  return (
+    <div className="min-w-0 wrap-anywhere">
+      <button type="button" className="cursor-pointer text-left hover:underline" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{label}</button>
+      <p hidden={!expanded} className="text-xs text-muted">{detail}</p>
     </div>
+  );
+}
+
+const sections = {
+  "order-payment": "Payment details",
+  "order-history": "Order history",
+  "order-customer": "Customer and order details",
+};
+
+export function OrderSectionLinks() {
+  return Object.entries(sections).map(([id, label]) => (
+    <a key={id} href={`#${id}`} className={BUTTON_QUIET}>{label}</a>
+  ));
+}
+
+export function OrderDetails({ children, id, initiallyOpen = false }: {
+  children: ReactNode; id: keyof typeof sections; initiallyOpen?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const details = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    function openLinkedDetails() {
+      const target = document.getElementById(window.location.hash.slice(1));
+      if (!target || !details.current?.contains(target)) return;
+      setExpanded(true);
+      requestAnimationFrame(() => {
+        target.scrollIntoView({ block: "start" });
+        target.focus({ preventScroll: true });
+      });
+    }
+    openLinkedDetails();
+    window.addEventListener("hashchange", openLinkedDetails);
+    return () => window.removeEventListener("hashchange", openLinkedDetails);
+  }, []);
+  return (
+    <div id={id} ref={details} tabIndex={-1} aria-label={sections[id]}
+      className={`scroll-mt-32 ${expanded || initiallyOpen ? "" : "max-sm:hidden"} print:block`}>
+      {children}
+    </div>
+  );
+}
+
+export function FulfillActions({ unfulfilled }: { unfulfilled: boolean }) {
+  if (!unfulfilled) return null;
+  return (
+        <span className="inline-flex items-stretch">
+          <a href="#fulfill" data-archway-action="cm.fulfillment.create" className="inline-flex flex-1 justify-center items-center rounded-[var(--radius-sm)] bg-primary px-3 py-2 max-sm:min-h-11 text-[13px] font-medium text-on-primary hover:bg-primary-hover">
+            Mark as shipped
+          </a>
+        </span>
   );
 }
 
@@ -278,16 +325,18 @@ export function FulfillForm({ orderId, orderNumber, lines, email, close }: {
         <Input className="mt-1" type="url" placeholder="https://" value={url} onChange={(e) => setUrl(e.target.value)} />
       </label>
       <label className="flex items-start gap-2 text-[13px] text-fg">
-        <input type="checkbox" className="mt-0.5" checked={notify && hasEmail} disabled={!hasEmail} onChange={(e) => setNotify(e.target.checked)} />
+        <SharedCheckbox className="mt-0.5" checked={notify && hasEmail} disabled={!hasEmail} onCheckedChange={selectedValue => setNotify(selectedValue === true)} />
         <span>
           Send shipment details to your customer now
           <span className="block text-xs text-muted">{hasEmail ? `Asks the shop to email ${email}.` : "This order has no email address."}</span>
         </span>
       </label>
-      <Button type="submit" disabled={busy || chosen.length === 0} data-archway-action="cm.fulfillment.create">
-        {busy ? "Fulfilling..." : "Fulfill items"}
-      </Button>
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+      <DialogFooter>
+        <Button type="submit" disabled={busy || chosen.length === 0} data-archway-action="cm.fulfillment.create">
+          {busy ? "Fulfilling..." : "Fulfill items"}
+        </Button>
+      </DialogFooter>
     </form>
   );
 }
@@ -352,16 +401,18 @@ function ReturnForm({ orderId, orderNumber, lines }: { orderId: string; orderNum
       <label className="block text-xs font-medium text-muted">Note
         <Input className="mt-1" value={note} onChange={(e) => setNote(e.target.value)} />
       </label>
-      <Button type="submit" disabled={busy} data-archway-action="cm.return.request">
-        {busy ? "Requesting..." : "Request return"}
-      </Button>
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+      <DialogFooter>
+        <Button type="submit" disabled={busy} data-archway-action="cm.return.request">
+          {busy ? "Requesting..." : "Request return"}
+        </Button>
+      </DialogFooter>
     </form>
   );
 }
 
 const CANCEL_REASONS = [
-  { value: "customer", label: "Customer changed/canceled order" },
+  { value: "customer", label: "Customer asked to cancel" },
   { value: "fraud", label: "Fraudulent order" },
   { value: "inventory", label: "Items unavailable" },
   { value: "declined", label: "Payment declined" },
@@ -369,56 +420,89 @@ const CANCEL_REASONS = [
   { value: "other", label: "Other" },
 ] as const;
 
-export function CancelPanel({ orderId, orderNumber, hasSubscription, staffName }: { orderId: string; orderNumber: number; hasSubscription: boolean; staffName: string }) {
+type Cancellation = { orderId: string; orderNumber: number; hasSubscription: boolean; staffName: string; cancelled: boolean };
+
+export function CancelPanel(props: Cancellation) {
+  const title = props.cancelled ? `Order ${props.orderNumber} cancelled` : `Cancel order ${props.orderNumber}?`;
   return (
-    <Dialog id="cancel" title="Cancel order">
-      {() => <CancelForm orderId={orderId} orderNumber={orderNumber} hasSubscription={hasSubscription} staffName={staffName} />}
+    <Dialog id="cancel" title={title}>
+      {close => <CancelForm close={close} {...props} />}
     </Dialog>
   );
 }
 
-function CancelForm({ orderId, orderNumber, hasSubscription, staffName }: { orderId: string; orderNumber: number; hasSubscription: boolean; staffName: string }) {
+export function CancelForm({ close, orderId, orderNumber, hasSubscription, staffName, cancelled }: Cancellation & { close: () => void }) {
   const keyPrefix = `ui-cancel-${orderId}`;
-  const { feedback, startOver, busy, run } = useGovernedAction([{ keyPrefix, subject: "the cancellation" }]);
+  const { feedback, startOver, busy, run, unsettled } = useGovernedAction([{ keyPrefix, subject: "the cancellation" }]);
   const [reason, setReason] = useState("customer");
   const [restock, setRestock] = useState(true);
   const [cancelSub, setCancelSub] = useState(false);
+
+  // A refresh can see cancellation before the browser gets the answer. Only the held request can be replayed.
+  if (cancelled && !unsettled) {
+    return (
+      <>
+        <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+        <p>Refund any payment separately. You cannot undo cancellation.</p>
+        <DialogFooter><Button type="button" onClick={close}>Close</Button></DialogFooter>
+      </>
+    );
+  }
+  const previous = unsettled ? lockedBody<{ reason: string; restock: boolean; cancelSubscription?: boolean }>(keyPrefix) : null;
+  const choices = previous ?? { reason, restock, cancelSubscription: hasSubscription ? cancelSub : undefined };
   function submit(e: FormEvent) {
     e.preventDefault();
-    const body = { reason, restock, by: staffName, ...(hasSubscription ? { cancelSubscription: cancelSub } : {}) };
+    const body = { reason: choices.reason, restock: choices.restock, by: staffName, cancelSubscription: choices.cancelSubscription };
     void run({
       keyPrefix, fingerprint: JSON.stringify(body), subject: "the cancellation", noun: "order",
       call: (key) => callAdminApi(`/orders/${orderId}/cancel`, { method: "POST", body, idempotencyKey: key }),
-      ok: `Order #${orderNumber} cancelled${hasSubscription && cancelSub ? ", with its subscription" : ""}.`,
+      ok: `Order #${orderNumber} cancelled.${choices.cancelSubscription ? " Check the linked subscription for its current status." : ""}`,
     });
   }
   return (
     <form onSubmit={submit} className="space-y-3">
-      <div className="text-xs font-medium text-muted">
-        <span className="mb-1 block">Reason</span>
-        <SimpleSelect ariaLabel="Cancel reason" value={reason} onValueChange={setReason} options={CANCEL_REASONS} />
-      </div>
-      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={restock} onChange={(e) => setRestock(e.target.checked)} /> Restock items</label>
-      {hasSubscription && (
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={cancelSub} onChange={(e) => setCancelSub(e.target.checked)} /> Also cancel the subscription</label>
+      <p className="text-sm">Refund any payment separately. You cannot undo cancellation. Cancelling moves no money but can release a payment hold.</p>
+      {previous ? (
+        <dl className="space-y-2 text-sm">
+          <div><dt>Reason</dt><dd>{CANCEL_REASONS.find(r => r.value === previous.reason)?.label ?? previous.reason}</dd></div>
+          <div><dt>Restock items</dt><dd>{previous.restock ? "Yes" : "No"}</dd></div>
+          {previous.cancelSubscription !== undefined && <div><dt>Also cancel the subscription</dt><dd>{previous.cancelSubscription ? "Yes" : "No"}</dd></div>}
+        </dl>
+      ) : (
+        <>
+          {unsettled && <p className="text-sm">The earlier choices are no longer stored. {hasSubscription
+            ? "Choose the same reason, restock option and subscription option as before."
+            : "Choose the same reason and restock option as before."}</p>}
+          <div className="text-xs font-medium text-muted">
+            <span className="mb-1 block">Reason</span>
+            <SimpleSelect ariaLabel="Cancel reason" value={reason} onValueChange={setReason} options={CANCEL_REASONS} />
+          </div>
+          <label className="flex items-center gap-2 text-sm"><SharedCheckbox checked={restock} onCheckedChange={selectedValue => setRestock(selectedValue === true)} /> Restock items</label>
+          {hasSubscription && (
+            <label className="flex items-center gap-2 text-sm"><SharedCheckbox checked={cancelSub} onCheckedChange={selectedValue => setCancelSub(selectedValue === true)} /> Also cancel the subscription</label>
+          )}
+        </>
       )}
-      <Button type="submit" variant="destructive-outline" disabled={busy} data-archway-action="cm.order.cancel">
-        {busy ? "Cancelling..." : "Cancel order"}
-      </Button>
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+      <DialogFooter>
+        <Button type="button" variant="secondary" disabled={busy} onClick={close}>{cancelled ? "Close" : "Keep order"}</Button>
+        <Button type="submit" variant="destructive" disabled={busy} data-archway-action="cm.order.cancel">
+          {busy ? "Cancelling..." : cancelled ? "Confirm previous cancellation" : "Cancel order"}
+        </Button>
+      </DialogFooter>
     </form>
   );
 }
 
 export function ArchiveOrderPanel({ orderId, orderNumber, closed }: { orderId: string; orderNumber: number; closed: boolean }) {
   return (
-    <Dialog id="archive" title={closed ? "Unarchive order" : "Archive order"}>
-      {() => <ArchiveForm orderId={orderId} orderNumber={orderNumber} closed={closed} />}
+    <Dialog id="archive" title={`${closed ? "Unarchive" : "Archive"} order ${orderNumber}?`}>
+      {close => <ArchiveForm close={close} orderId={orderId} orderNumber={orderNumber} closed={closed} />}
     </Dialog>
   );
 }
 
-function ArchiveForm({ orderId, orderNumber, closed }: { orderId: string; orderNumber: number; closed: boolean }) {
+export function ArchiveForm({ close, orderId, orderNumber, closed }: { close: () => void; orderId: string; orderNumber: number; closed: boolean }) {
   // Archive and Unarchive are two actions with two keys: the dialog turns from one into the other when the page is re-read after a lost answer.
   const keyPrefix = `ui-${closed ? "open" : "close"}-${orderId}`;
   const subject = closed ? "unarchiving the order" : "archiving the order";
@@ -437,38 +521,63 @@ function ArchiveForm({ orderId, orderNumber, closed }: { orderId: string; orderN
       <p className="text-xs text-muted">
         {closed
           ? `Move order #${orderNumber} back to the open orders list.`
-          : `Archive order #${orderNumber}. Archived orders stay searchable under the Archived tab.`}
+          : "This moves the order to Archived. You can reopen it from there. This does not cancel the order or refund any payment."}
       </p>
-      <Button type="submit" disabled={busy} data-archway-action={closed ? "cm.order.open" : "cm.order.close"}>
-        {busy ? "Working..." : closed ? "Unarchive order" : "Archive order"}
-      </Button>
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+      <DialogFooter>
+        <Button type="button" variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
+        <Button type="submit" disabled={busy} data-archway-action={closed ? "cm.order.open" : "cm.order.close"}>
+          {busy ? "Working..." : closed ? "Unarchive order" : "Archive order"}
+        </Button>
+      </DialogFooter>
     </form>
   );
 }
 
-export function HoldPanel({ orderId, orderNumber, staffName }: { orderId: string; orderNumber: number; staffName: string }) {
+export function HoldPanel({ orderId, orderNumber, staffName, reason, captured }: { captured?: string; reason?: string | null | undefined; orderId: string; orderNumber: number; staffName: string }) {
+  const [open, setOpen] = useState(false);
   const keyPrefix = `ui-hold-${orderId}`;
   const { feedback, startOver, busy, run } = useGovernedAction([{ keyPrefix, subject: "closing the hold" }]);
   const [note, setNote] = useState("");
-  // "Refund and close hold" moves money: a lost answer is retried under the same key, and the other button waits until it is settled.
+  const [decision, setDecision] = useState<"released" | "refunded" | null>(null);
+  const cancel = decision === "refunded";
   const resolve = (resolution: "released" | "refunded") => {
     const body = { resolution, by: staffName, note: note.trim() || `Hold ${resolution} via Commerce Admin` };
     void run({
-      keyPrefix, fingerprint: JSON.stringify(body), subject: resolution === "refunded" ? "the refund" : "releasing the hold", noun: "order",
+      keyPrefix, fingerprint: JSON.stringify(body), subject: resolution === "refunded" ? "closing the hold" : "releasing the hold", noun: "order",
       call: (key) => callAdminApi(`/orders/${orderId}/hold`, { method: "POST", body, idempotencyKey: key }),
-      ok: `Order #${orderNumber} hold ${resolution}.`,
+      ok: resolution === "released" ? `Order #${orderNumber} hold released.` : `Order #${orderNumber} cancelled and hold closed.`,
     });
   };
   return (
-    <div className="space-y-2 rounded-[var(--radius-lg)] border border-warning/40 bg-surface p-4">
-      <p className="text-sm font-semibold text-fg">This order is on hold</p>
-      <Input aria-label="Resolution note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why you are releasing or refunding the hold" />
-      <div className="flex gap-2">
-        <button type="button" disabled={busy} data-archway-action="cm.order.release_hold" onClick={() => resolve("released")} className={BUTTON_PRIMARY}>Release hold</button>
-        <button type="button" disabled={busy} data-archway-action="cm.payment.refund" onClick={() => resolve("refunded")} className={BUTTON_SECONDARY}>Refund and close hold</button>
-      </div>
-      <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-subtle p-3 text-sm">
+      <strong>Order on hold</strong>
+      {reason && <span>{reason}</span>}
+      <button type="button" className={`ml-auto ${BUTTON_SECONDARY}`} onClick={() => setOpen(true)}>Review hold</button>
+      {open && <SidePanel title="Order on hold" recordKey={orderId} onClose={() => { if (!busy && !decision) setOpen(false); }} footer={
+        <div className="flex w-full justify-end gap-2">
+          <button type="button" className={BUTTON_SECONDARY} disabled={busy} onClick={() => setOpen(false)}>Cancel</button>
+          <button type="button" disabled={busy} data-archway-action="cm.order.release_hold" onClick={() => setDecision("released")} className={BUTTON_PRIMARY}>Release hold</button>
+        </div>
+      }>
+        <div className="space-y-4 text-sm">
+          {reason && <p>{reason}</p>}
+          <label className="block">Resolution note
+            <Input aria-label="Resolution note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why you are ending the hold" />
+          </label>
+          <dl className="flex justify-between"><dt>Captured payment</dt><dd>{captured ?? "Not known"}</dd></dl>
+          <p>Releasing the hold allows the order confirmation email to go out.</p>
+          <p>To cancel, void the authorization or complete any refund first. Closing the hold does not refund a payment.</p>
+          <button type="button" disabled={busy} data-archway-action="cm.payment.refund" onClick={() => setDecision("refunded")} className={BUTTON_SECONDARY + " w-full text-danger"}>Cancel order and close hold</button>
+          <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+        </div>
+      </SidePanel>}
+      <ConfirmDialog open={decision !== null} onOpenChange={open => { if (!open) setDecision(null); }}
+        title={cancel ? `Cancel order #${orderNumber} and close the hold?` : `Release the hold on order #${orderNumber}?`}
+        description={cancel ? "This releases stock and discount uses. It does not send a refund." : "The order can proceed and the confirmation email can go to the customer."}
+        danger={cancel} confirmLabel={cancel ? "Cancel order and close hold" : "Release hold"}
+        onConfirm={() => { if (decision) resolve(decision); setDecision(null); }} />
+      {!open && <GovernedFeedback feedback={feedback} onStartOver={startOver} />}
     </div>
   );
 }
@@ -510,7 +619,7 @@ export function OrderNotesCard({
   }
 
   return (
-    <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3" data-testid="order-notes-card">
+    <div className="rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] p-3" data-testid="order-notes-card">
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <h2 className="text-[13px] font-semibold text-fg">Notes</h2>
         {!editing && (
@@ -547,7 +656,7 @@ export function OrderNotesCard({
       ) : (
         <p className="text-xs text-muted">No notes from customer</p>
       )}
-      <div className="mt-2"><GovernedFeedback feedback={feedback} /></div>
+      <div className="empty:hidden mt-2"><GovernedFeedback feedback={feedback} /></div>
     </div>
   );
 }
@@ -555,7 +664,7 @@ export function OrderNotesCard({
 const ADDRESS_FIELDS: { key: keyof AddressForm; label: string; wide?: boolean }[] = [
   { key: "firstName", label: "First name" }, { key: "lastName", label: "Last name" }, { key: "company", label: "Company", wide: true },
   { key: "address1", label: "Address", wide: true }, { key: "address2", label: "Apartment, suite, etc.", wide: true }, { key: "city", label: "City" },
-  { key: "provinceCode", label: "Province or state code" }, { key: "zip", label: "Postal code" }, { key: "countryCode", label: "Country code" }, { key: "phone", label: "Phone", wide: true },
+  { key: "provinceCode", label: "Province or state code" }, { key: "zip", label: "Postal code" }, { key: "phone", label: "Phone" }, { key: "countryCode", label: "Country", wide: true },
 ];
 
 /**
@@ -567,12 +676,16 @@ export function OrderShippingAddress({
   address,
   initialVersion,
   editable,
+  draft = false,
+  orderLabel,
   fallbackCountry,
 }: {
   orderId: string;
   address: MailingAddress | null;
   initialVersion: number;
   editable: boolean;
+  draft?: boolean;
+  orderLabel: string;
   fallbackCountry: string;
 }) {
   const router = useRouter();
@@ -591,10 +704,12 @@ export function OrderShippingAddress({
     const body = { shippingAddress: built.address, expectedVersion: version };
     let returnedVersion: number | undefined;
     const result = await run({
-      keyPrefix: `ui-order-shipping-address-${orderId}`, fingerprint: JSON.stringify(body), subject: "the shipping address", noun: "order", durable: false,
+      keyPrefix: `ui-${draft ? "draft" : "order"}-shipping-address-${orderId}`, fingerprint: JSON.stringify(body), subject: "the shipping address", noun: "order", durable: false,
       call: async (key) => {
-        const res = await callAdminApi<{ order?: { version?: number } }>(`/orders/${orderId}`, { method: "PATCH", body, idempotencyKey: key });
-        if (res.ok && typeof res.data?.order?.version === "number") returnedVersion = res.data.order.version;
+        const path = draft ? "/draft-orders" : "/orders";
+        const res = await callAdminApi<{ order?: { version?: number }; draftOrder?: { version?: number } }>(
+          `${path}/${encodeURIComponent(orderId)}`, { method: "PATCH", body, idempotencyKey: key });
+        if (res.ok) returnedVersion = draft ? res.data?.draftOrder?.version : res.data?.order?.version;
         return res;
       },
       ok: "Shipping address saved.",
@@ -609,54 +724,64 @@ export function OrderShippingAddress({
   return (
     // The title and the address stay siblings: the browser tests find the address as the title's following <address>.
     <div data-testid="order-shipping-address" className="relative">
-      <p className="text-xs font-semibold text-fg">Shipping address</p>
+      <p className={draft ? "-mx-4 mb-3 border-b border-line px-4 pb-3 text-sm font-medium" : "mb-2 text-sm font-semibold text-fg"}>{draft ? "Shipping address" : "Ship to"}</p>
       {editable && !editing && (
         <button
           type="button"
           aria-label="Edit shipping address"
           onClick={() => { setForm(orderAddressForm(address, fallbackCountry)); setEditing(true); }}
-          className="absolute right-0 top-0 inline-flex size-6 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg cursor-pointer"
+          className="absolute right-0 top-0 inline-flex underline h-5 text-[13px] items-center justify-center rounded-[var(--radius-sm)] font-medium text-fg hover:bg-hover hover:text-fg cursor-pointer"
         >
-          <Pencil className="size-3.5" aria-hidden />
+          Edit
         </button>
       )}
-      {editing ? (
-        <form onSubmit={save} className="mt-1 space-y-2">
+      {editing && <UiDialog open onOpenChange={open => { if (!open && !busy) { setError(null); setEditing(false); } }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Edit shipping address</DialogTitle><p className="text-xs text-muted">{orderLabel}</p></DialogHeader>
+        <form onSubmit={save} className="mt-3 space-y-3">
           <div className="grid grid-cols-2 gap-1.5">
             {ADDRESS_FIELDS.map((f) => (
-              <Input
-                key={f.key}
+              <label key={f.key} className={f.wide ? "col-span-2" : undefined}>
+                <span className="text-[13px] font-medium">{f.label}</span>
+                {f.key === "countryCode" ? (
+                  <SimpleSelect ariaLabel="Country" options={countryOptions(form.countryCode)} value={form.countryCode}
+                    onValueChange={countryCode => setForm({ ...form, countryCode })} />
+                ) : <Input
                 aria-label={f.label}
                 placeholder={f.label}
                 value={form[f.key]}
                 onChange={(e) => setForm({ ...form, [f.key]: e.target.value })}
-                className={f.wide ? "col-span-2" : undefined}
-              />
+                />}
+                {error && f.key === (error.includes("country") ? "countryCode" : "address1") && <span role="alert" className="block text-xs text-danger">{error}</span>}
+              </label>
             ))}
           </div>
-          {leavesRegion(address, form) && (
+          {draft && <p role="note" className="text-xs text-muted">Saving may change the estimated tax and draft total. Check the total before creating the order.</p>}
+          {!draft && leavesRegion(address, form) && (
             <p role="note" className="text-xs text-muted">
               This address is in another region. The tax and shipping this order was charged are not worked out again.
             </p>
           )}
-          {error && <p role="alert" className="text-xs text-danger">{error}</p>}
-          <div className="flex justify-end gap-1.5">
+          <GovernedFeedback feedback={feedback} />
+          <DialogFooter>
             <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => { setError(null); setEditing(false); }}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={busy} data-archway-action="cm.order.update">
+            <Button type="submit" size="sm" disabled={busy} data-archway-action={draft ? "cm.draft_order.update" : "cm.order.update"}>
               {busy ? "Saving..." : "Save"}
             </Button>
-          </div>
+          </DialogFooter>
         </form>
-      ) : lines.length ? (
+        </DialogContent>
+      </UiDialog>}
+      {lines.length ? (
         <address className="text-[13px] not-italic text-fg">
-          {lines.map((line, i) => <span key={i} className="block">{line}</span>)}
+          {draft ? lines.map((line, i) => <span key={i} className="block">{line}</span>) : lines.join(", ")}
         </address>
       ) : (
         <p className="text-xs text-muted">No address provided</p>
       )}
-      <GovernedFeedback feedback={feedback} />
+      {!editing && <GovernedFeedback feedback={feedback} />}
     </div>
   );
 }
@@ -707,8 +832,30 @@ export function OrderTagsCard({
   }
 
   return (
-    <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-3" data-testid="order-tags-card">
-      <h2 className="mb-2 text-[13px] font-semibold text-fg">Tags</h2>
+    <div className="rounded-[var(--radius-lg)] border border-line bg-[var(--ds-card)] p-4" id="order-tags" tabIndex={-1} data-testid="order-tags-card">
+      <h2 className="mb-2 text-sm font-semibold text-fg">Tags</h2>
+      <div className="flex flex-wrap items-center gap-2">
+      {tags.length > 0 && (
+        <ul className="flex flex-wrap gap-1.5">
+          {tags.map((t) => (
+            <li key={t}>
+              <span className="inline-flex items-center gap-1 rounded bg-surface-subtle px-2 py-1 text-xs font-medium text-muted wrap-anywhere">
+                <span>{t}</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={`Remove order tag ${t}`}
+                  onClick={() => void persist(tags.filter((x) => x !== t))}
+                  className="rounded-full p-0.5 hover:bg-hover cursor-pointer"
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Disclosure className="text-xs [&_summary]:font-medium! [&_summary]:text-fg!" summary="Add tag">
       <form onSubmit={addDraft} className="flex gap-1.5">
         <Input
           aria-label="Add order tag"
@@ -721,30 +868,9 @@ export function OrderTagsCard({
         <Button type="submit" variant="secondary" size="sm" disabled={busy || !draft.trim()} data-archway-action="cm.order.update">
           Add
         </Button>
-      </form>
-      {tags.length > 0 ? (
-        <ul className="mt-2 flex flex-wrap gap-1.5">
-          {tags.map((t) => (
-            <li key={t}>
-              <Badge variant="neutral" className="pr-1">
-                <span>{t}</span>
-                <button
-                  type="button"
-                  disabled={busy}
-                  aria-label={`Remove order tag ${t}`}
-                  onClick={() => void persist(tags.filter((x) => x !== t))}
-                  className="rounded-full p-0.5 hover:bg-hover cursor-pointer"
-                >
-                  <X className="size-3" aria-hidden />
-                </button>
-              </Badge>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="mt-2 text-xs text-muted">No tags</p>
-      )}
-      <div className="mt-2"><GovernedFeedback feedback={feedback} /></div>
+      </form></Disclosure>
+      </div>
+      <div className="empty:hidden mt-2"><GovernedFeedback feedback={feedback} /></div>
     </div>
   );
 }
@@ -766,14 +892,15 @@ export function CommentBox({ orderId, orderNumber }: { orderId: string; orderNum
     if (result?.outcome.kind === "done") setText("");
   }
   return (
-    <form onSubmit={post}>
-      <div className="rounded-[var(--radius-lg)] border border-line bg-surface">
-        <textarea aria-label="Leave a comment" value={text} onChange={(e) => setText(e.target.value)} rows={2} maxLength={5000} placeholder="Leave a comment..." className="w-full resize-none rounded-t-[var(--radius-lg)] bg-transparent px-3 py-2 text-[13px] text-fg outline-none" />
-        <div className="flex justify-end rounded-b-[var(--radius-lg)] bg-surface-strong px-3 py-1.5">
+    <form onSubmit={post} className="group">
+      <label htmlFor="order-comment" className="mb-1 block text-[13px] font-medium">Add a note for the team</label>
+      <div className="rounded-[var(--radius-sm)] border border-line-strong bg-[var(--ds-card)] focus-within:ring-2 focus-within:ring-focus">
+        <textarea id="order-comment" aria-label="Leave a comment" value={text} onChange={(e) => setText(e.target.value)} rows={text ? 3 : 1} maxLength={5000} className="w-full resize-none rounded-t-[var(--radius-lg)] bg-transparent px-3 py-2 text-[13px] text-fg outline-none" />
+        <div className={`${text ? "flex" : "hidden group-focus-within:flex"} justify-end px-3 py-1.5`}>
           <Button type="submit" size="sm" disabled={busy || !text.trim()} data-archway-action="cm.order.comment_add">Post</Button>
         </div>
       </div>
-      <p className="mt-1 text-right text-xs text-muted">Only you and other staff can see comments</p>
+      <p className={`${text ? "" : "hidden group-focus-within:block"} mt-1 text-right text-xs text-muted`}>Only you and other staff can see comments</p>
       <GovernedFeedback feedback={feedback} />
     </form>
   );

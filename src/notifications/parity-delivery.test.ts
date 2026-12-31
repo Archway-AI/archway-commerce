@@ -56,8 +56,8 @@ describe("notifications parity delivery", () => {
       const [plain] = mailTo("invitee@example.com").filter((m) => m.subject === "Join Test shop");
       assert.ok(plain, "the shop's template subject is used");
       assert.match(plain.text, /We kept your order history for you\./);
-      assert.match(plain.text, /Activate your account: https:\/\/store\.example\.test\/account/);
-      assert.match(plain.html, /<h1 style="font-size:24px;margin:0 0 8px;">Activate your account<\/h1>/);
+      assert.match(plain.text, /Open your account: https:\/\/store\.example\.test\/account/);
+      assert.match(plain.html, /<h1 style="font-size:18px;margin:0 0 8px;">You're invited<\/h1>/);
 
       await w.ok("POST", `/customers/${order.customerId}/send-invite`, { email: { subject: "A personal invitation" } });
       await flush();
@@ -82,8 +82,8 @@ describe("notifications parity delivery", () => {
     assert.equal(mail.subject, `Payment dispute on order #${order.number} (15.00 CAD)`);
     assert.match(mail.text, /A chargeback was opened on order #\d+\./);
     assert.match(mail.text, /Amount: 15\.00 CAD/);
-    assert.match(mail.text, /Reason: fraudulent/);
-    assert.match(mail.text, /Respond by: 2027-01-15/);
+    assert.match(mail.text, /Reason: Suspected fraud/);
+    assert.match(mail.text, /Respond by: Jan 15, 2027/);
 
     await w.ok("PATCH", "/notifications/staff_order_dispute_update", { enabled: false });
     try {

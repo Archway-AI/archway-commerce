@@ -1,7 +1,9 @@
 "use client";
 
+import { Disclosure } from "@archwayai/ui/ui";
 import { useState } from "react";
-import { Check, Copy, RefreshCw, ShieldCheck, ShieldAlert, Globe } from "lucide-react";
+import { CopyButton } from "../../../../components/shown-once.tsx";
+import { ShieldCheck, ShieldAlert, Globe } from "lucide-react";
 import { callAdminApi } from "../../../../components/admin-api.ts";
 import { Pill, SectionCard } from "../../../../components/settings-screen.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
@@ -33,6 +35,8 @@ type DomainRow = {
   host: string;
   primary: boolean;
   verified: boolean;
+  checkedAt?: string | null;
+  challenge?: { name: string } | null;
   records: { type: "CNAME" | "ALIAS"; name: string; value: string | null }[];
 };
 
@@ -46,7 +50,7 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
   const [results, setResults] = useState<Record<string, DomainDiagnosis>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busyHost, setBusyHost] = useState<string | null>(null);
-  const [copied, setCopied] = useState<string | null>(null);
+
 
   if (domains.length === 0) return null;
 
@@ -62,7 +66,7 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
         method: "POST",
         body: { host },
       });
-      if (!res.ok || !res.data) {
+      if (!res.ok || res.data?.host !== host) {
         setErrors((prev) => ({ ...prev, [host]: res.error ?? "Diagnostic check failed." }));
       } else {
         setResults((prev) => ({ ...prev, [host]: res.data! }));
@@ -78,17 +82,13 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
     }
   }
 
-  function copyValue(key: string, value: string) {
-    void navigator.clipboard?.writeText(value).catch(() => {});
-    setCopied(key);
-    setTimeout(() => setCopied((cur) => (cur === key ? null : cur)), 1800);
-  }
-
-  return (
+  const domain = domains.length === 1 ? domains[0] : undefined;
+  const diag = domain && results[domain.host];
+  const diagnostics = (
     <SectionCard
-      title="Live DNS and TLS diagnostics"
+      title={domain ? "DNS and TLS" : "Checks"}
       description="Run a live check of DNS propagation and HTTPS certificate status for your store domains."
-      actions={
+      actions={domains.length > 1 &&
         <Button
           type="button"
           size="sm"
@@ -97,7 +97,6 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
           onClick={() => void diagnoseAll()}
           data-testid="diagnose-all-domains"
         >
-          <RefreshCw className={`mr-1.5 size-3.5 ${busyHost ? "animate-spin" : ""}`} aria-hidden />
           {busyHost ? "Checking..." : "Check all domains"}
         </Button>
       }
@@ -109,8 +108,13 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
           const checking = busyHost === d.host;
           return (
             <div key={d.host} className="space-y-2.5 py-3 first:pt-0 last:pb-0">
+              {!domain && <dl className="grid grid-cols-2 gap-2 text-sm">
+                <dt>Ownership record</dt><dd>{d.verified ? "Verified" : "Not verified"}</dd>
+                <dt>Address record</dt><dd>{diag?.dns.message ?? "Not known"}</dd>
+                <dt>Certificate</dt><dd>{diag?.tls.message ?? "Not known"}</dd>
+              </dl>}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <Globe className="size-4 text-muted" aria-hidden />
                   <span className="font-medium text-fg">{d.host}</span>
                   {d.primary && <Pill tone="info">Primary</Pill>}
@@ -123,7 +127,6 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
                   onClick={() => void diagnoseOne(d.host)}
                   data-testid={`diagnose-domain-${d.host}`}
                 >
-                  <RefreshCw className={`mr-1.5 size-3.5 ${checking ? "animate-spin" : ""}`} aria-hidden />
                   {checking ? "Checking..." : "Check DNS & TLS"}
                 </Button>
               </div>
@@ -149,14 +152,7 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
                         <span className="truncate">
                           {diag.expectedRecord.type} &rarr; {diag.expectedRecord.value}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => copyValue(`${d.host}-target`, diag.expectedRecord.value!)}
-                          aria-label={`Copy expected DNS target for ${d.host}`}
-                          className="shrink-0 text-muted hover:text-fg"
-                        >
-                          {copied === `${d.host}-target` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                        </button>
+                        <CopyButton value={diag.expectedRecord.value} label={`Copy expected DNS target for ${d.host}`} iconOnly />
                       </div>
                     )}
                     {(diag.dns.cname.length > 0 || diag.dns.a.length > 0 || diag.dns.aaaa.length > 0) && (
@@ -207,5 +203,24 @@ export function DomainDiagnostics({ domains }: { domains: readonly DomainRow[] }
         })}
       </div>
     </SectionCard>
+  );
+
+  if (!domain) return diagnostics;
+  const awaitingProof = domain.challenge && domain.checkedAt;
+  const certificatePending = !domain.verified && (!diag || diag.tls.status === "unavailable");
+  return (
+    <>
+      <SectionCard title="Checks">
+        <dl className="grid grid-cols-[auto_1fr] items-start gap-x-3 gap-y-3 text-[13px] text-muted [&>dd]:text-right">
+          <dt>Ownership record</dt>
+          <dd><Pill tone={domain.verified ? "success" : "warning"}>{domain.verified ? "Verified" : awaitingProof ? "Not found yet" : "Not verified"}</Pill></dd>
+          <dt>Address record</dt>
+          <dd><Pill tone={diag?.dns.status === "missing" ? "warning" : diag ? dnsTone(diag.dns.status) : "neutral"}>{diag?.dns.status === "missing" ? "Not found yet" : diag?.dns.message ?? "Not known"}</Pill></dd>
+          <dt>Certificate</dt>
+          <dd><Pill tone={diag ? tlsTone(diag.tls.status) : "neutral"}>{certificatePending ? "Starts after the records are found" : diag?.tls.message ?? "Not known"}</Pill></dd>
+        </dl>
+      </SectionCard>
+      <Disclosure summary="For developers">{diagnostics}</Disclosure>
+    </>
   );
 }

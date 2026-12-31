@@ -1,13 +1,15 @@
 "use client";
 
+import { ChevronDown } from "lucide-react";
+import { Popover, PopoverTrigger, PopoverContent } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
-import { Redo2, Undo2 } from "lucide-react";
+
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { SaveBar } from "../../../../components/save-bar.tsx";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { Checkbox, SelectField } from "@archwayai/ui/ui";
 import { collectionRowPatch, type CollectionBulkRow } from "../../../../lib/resource-bulk.ts";
 
 const SORT_OPTIONS = [
@@ -24,9 +26,11 @@ export function CollectionBulkEditor({ initialRows }: { initialRows: readonly Co
   const [rows, setRows] = useState<CollectionBulkRow[]>([...initialRows]);
   const [past, setPast] = useState<CollectionBulkRow[][]>([]);
   const [future, setFuture] = useState<CollectionBulkRow[][]>([]);
+  const [columns, setColumns] = useState({ sortOrder: false, seoTitle: false, seoDescription: true });
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
+  const [waiting, setWaiting] = useState<Record<string, Extract<ActionFeedback, { kind: "pending" }>>>({});
   const patches = useMemo(
     () =>
       rows.flatMap((row) => {
@@ -69,6 +73,7 @@ export function CollectionBulkEditor({ initialRows }: { initialRows: readonly Co
   }
 
   async function save() {
+    if (busy) return;
     setBusy(true);
     setFeedback(null);
     let savedCount = 0;
@@ -79,20 +84,27 @@ export function CollectionBulkEditor({ initialRows }: { initialRows: readonly Co
         const res = await callAdminApi<{ version?: number }>(`/collections/${encodeURIComponent(item.id)}`, {
           method: "PATCH",
           body: item.patch,
-        });
-        if (res.ok) {
+        }).catch(() => null);
+        if (!res) {
+          failed.push(`${item.title} could not be confirmed. Check the collection before retrying.`);
+        } else if (res.pending) {
+          const approval = res.pending;
+          setWaiting(current => ({ ...current, [item.id]: { kind: "pending", ...approval } }));
+          const index = rows.findIndex(row => row.id === item.id);
+          nextBase[index] = rows[index]!;
+        } else if (res.ok && res.data?.version !== undefined) {
           savedCount++;
           const idx = nextBase.findIndex((b) => b.id === item.id);
           const updated = rows.find((r) => r.id === item.id);
           if (idx >= 0 && updated) {
-            nextBase[idx] = { ...updated, version: res.data?.version ?? nextBase[idx]!.version + 1 };
+            nextBase[idx] = { ...updated, version: res.data.version };
           }
         } else {
-          failed.push(`${item.title}: ${res.error ?? "failed"}`);
+          failed.push(`${item.title}: ${res.error ?? "Save not confirmed. Check the collection before retrying."}`);
         }
       }
       setBase(nextBase);
-      setRows((cur) => cur.map((r) => nextBase.find((b) => b.id === r.id) ?? r));
+      setRows(rows.map((row, index) => ({ ...row, version: nextBase[index]!.version })));
       setPast([]);
       setFuture([]);
       if (failed.length > 0) {
@@ -110,28 +122,45 @@ export function CollectionBulkEditor({ initialRows }: { initialRows: readonly Co
     <div className="space-y-3">
       <SaveBar
         dirty={dirty}
+        alwaysVisible
+        secondary={
+        <div className="flex items-center gap-2 max-sm:gap-1 max-sm:[&>button]:px-1.5!">
+          <button type="button" onClick={undo} disabled={busy || past.length === 0} aria-label="Undo" className={BUTTON_SECONDARY}>
+            Undo
+          </button>
+          <button type="button" onClick={redo} disabled={busy || future.length === 0} aria-label="Redo" className={BUTTON_SECONDARY}>
+            Redo
+          </button>
+          <Popover>
+            <PopoverTrigger asChild>
+              <button type="button" className={BUTTON_SECONDARY}>Columns <ChevronDown className="size-4" aria-hidden /></button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-52 space-y-2 p-3">
+            {([["sortOrder", "Sort order"], ["seoTitle", "SEO title"], ["seoDescription", "SEO description"]] as const).map(([key, label]) =>
+              <label key={key} className="flex items-center gap-2">
+                <Checkbox checked={columns[key]} disabled={(columns[key] && dirty) || busy}
+                  onCheckedChange={() => setColumns(old => ({ ...old, [key]: !old[key] }))} />
+                {label}
+              </label>)}
+            {dirty && <p className="text-xs text-muted">Save or discard changes before hiding columns.</p>}
+            </PopoverContent>
+          </Popover>
+        </div>
+        }
         saving={busy}
         onSave={() => void save()}
         onDiscard={discard}
-        note={`${patches.length} ${patches.length === 1 ? "collection" : "collections"} modified`}
         action="cm.collection.update"
       />
+      {dirty && <p className="text-[13px] text-muted">
+        <span className="mr-2 text-sm font-medium text-fg">{patches.length} {patches.length === 1 ? "collection" : "collections"} modified</span>
+        Editing {rows.length} {rows.length === 1 ? "collection" : "collections"}.
+      </p>}
       <GovernedFeedback feedback={feedback} />
 
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-xs text-muted">
-          Editing {rows.length} {rows.length === 1 ? "collection" : "collections"}.
-        </p>
-        <div className="flex items-center gap-2">
-          <button type="button" onClick={undo} disabled={past.length === 0} aria-label="Undo" className={BUTTON_SECONDARY}>
-            <Undo2 className="size-3.5" aria-hidden />
-          </button>
-          <button type="button" onClick={redo} disabled={future.length === 0} aria-label="Redo" className={BUTTON_SECONDARY}>
-            <Redo2 className="size-3.5" aria-hidden />
-          </button>
-        </div>
-      </div>
-
+      {Object.entries(waiting).map(([id, approval]) => (
+        <div key={id}>{rows.find(row => row.id === id)?.title}<GovernedFeedback feedback={approval} /></div>
+      ))}
       {rows.length === 0 ? (
         <div className="rounded-[var(--radius-lg)] border border-line bg-surface p-8 text-center text-sm text-muted">
           No collections selected for bulk editing.{" "}
@@ -141,40 +170,43 @@ export function CollectionBulkEditor({ initialRows }: { initialRows: readonly Co
         </div>
       ) : (
         <div className="relative min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-lg)] border border-line bg-surface [contain:inline-size]">
-          <table className="w-full min-w-[44rem] border-collapse text-left text-[13px]">
+          <p className="sticky left-0 border-b border-line px-3 py-2 text-[13px] text-muted md:hidden">Scroll sideways to see all columns.</p>
+          <table className="w-full min-w-[44rem] table-fixed border-collapse text-left text-[13px]">
             <thead>
-              <tr className="border-b border-line bg-surface-strong text-xs text-muted">
+              <tr className="border-b border-line text-xs text-muted">
+                <th className="px-3 py-2 font-medium">Collection</th>
                 <th className="px-3 py-2 font-medium">Title</th>
-                <th className="px-3 py-2 font-medium">Handle</th>
-                <th className="px-3 py-2 font-medium">Sort order</th>
-                <th className="px-3 py-2 font-medium">SEO title</th>
-                <th className="px-3 py-2 font-medium">SEO description</th>
+                <th className="px-3 py-2 font-medium">Web address</th>
+                <th hidden={!columns.sortOrder} className="px-3 py-2 font-medium">Sort order</th>
+                <th hidden={!columns.seoTitle} className="px-3 py-2 font-medium">SEO title</th>
+                <th hidden={!columns.seoDescription} className="px-3 py-2 font-medium">Description</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {rows.map((r) => (
                 <tr key={r.id} className="hover:bg-hover/40">
-                  <td className="px-2 py-1">
-                    <input aria-label={`Title for ${r.handle}`} value={r.title} onChange={(e) => updateCell(r.id, "title", e.target.value)} className="w-full rounded border border-transparent bg-transparent px-2 py-1 font-medium hover:border-line focus:border-line-strong focus:bg-bg" />
+                  <th scope="row" className="px-3 py-2 text-left font-medium">{base.find(item => item.id === r.id)?.title}</th>
+                  <td className="px-2 py-2">
+                    <input disabled={busy || Boolean(waiting[r.id])} aria-label={`Title for ${r.handle}`} value={r.title} onChange={(e) => updateCell(r.id, "title", e.target.value)} className="w-full max-w-48 rounded border border-line-strong bg-transparent px-2 py-1 font-medium hover:border-line focus:border-line-strong focus:bg-bg" />
                   </td>
-                  <td className="px-2 py-1">
-                    <input aria-label={`Handle for ${r.title}`} value={r.handle} onChange={(e) => updateCell(r.id, "handle", e.target.value)} className="w-full rounded border border-transparent bg-transparent px-2 py-1 font-mono text-xs hover:border-line focus:border-line-strong focus:bg-bg" />
+                  <td className="px-2 py-2">
+                    <input disabled={busy || Boolean(waiting[r.id])} aria-label={`Handle for ${r.title}`} value={r.handle} onChange={(e) => updateCell(r.id, "handle", e.target.value)} className="w-full max-w-48 rounded border border-line-strong bg-transparent px-2 py-1 font-sans text-xs hover:border-line focus:border-line-strong focus:bg-bg" />
                   </td>
-                  <td className="px-2 py-1">
-                    <NativeSelect aria-label={`Sort order for ${r.title}`} value={r.sortOrder} onChange={(e) => updateCell(r.id, "sortOrder", e.target.value)} className="w-full rounded border border-line-strong bg-bg px-2 py-1 text-xs text-fg">
-                      {SORT_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                    </NativeSelect>
+                  <td hidden={!columns.sortOrder} className="px-2 py-2">
+                    <SelectField disabled={busy || Boolean(waiting[r.id])} aria-label={`Sort order for ${r.title}`} value={r.sortOrder}
+                      onValueChange={value => updateCell(r.id, "sortOrder", value)} options={[...SORT_OPTIONS]} />
                   </td>
-                  <td className="px-2 py-1">
-                    <input aria-label={`SEO title for ${r.title}`} value={r.seoTitle} onChange={(e) => updateCell(r.id, "seoTitle", e.target.value)} className="w-full rounded border border-transparent bg-transparent px-2 py-1 hover:border-line focus:border-line-strong focus:bg-bg" />
+                  <td hidden={!columns.seoTitle} className="px-2 py-2">
+                    <input disabled={busy || Boolean(waiting[r.id])} aria-label={`SEO title for ${r.title}`} value={r.seoTitle} onChange={(e) => updateCell(r.id, "seoTitle", e.target.value)} className="w-full max-w-48 rounded border border-line-strong bg-transparent px-2 py-1.5 hover:border-line focus:border-line-strong focus:bg-bg" />
                   </td>
-                  <td className="px-2 py-1">
-                    <input aria-label={`SEO description for ${r.title}`} value={r.seoDescription} onChange={(e) => updateCell(r.id, "seoDescription", e.target.value)} className="w-full rounded border border-transparent bg-transparent px-2 py-1 hover:border-line focus:border-line-strong focus:bg-bg" />
+                  <td hidden={!columns.seoDescription} className="px-2 py-2">
+                    <input disabled={busy || Boolean(waiting[r.id])} aria-label={`SEO description for ${r.title}`} value={r.seoDescription} onChange={(e) => updateCell(r.id, "seoDescription", e.target.value)} className="w-full max-w-48 rounded border border-line-strong bg-transparent px-2 py-1.5 hover:border-line focus:border-line-strong focus:bg-bg" />
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          <p className="border-t border-line px-3 py-3 text-[13px] text-muted">{rows.length} of {rows.length} {rows.length === 1 ? "collection" : "collections"}</p>
         </div>
       )}
     </div>

@@ -1,32 +1,34 @@
 "use client";
 
+import { eventLabel } from "./model.ts";
+
 // One dialog creates and edits webhooks. Creation sets the event, format and API version.
 // Edits keep the event fixed and can change the URL, fields, filter and name.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { Dialog } from "radix-ui";
+import { SidePanel } from "@archwayai/ui/ui";
 import { Check, ChevronDown, ChevronRight, X } from "lucide-react";
-import { INPUT, LABEL } from "../../../../../components/form-styles.ts";
+import { INPUT } from "../../../../../components/form-styles.ts";
 import { NoticeBanner, type Notice } from "../../apps/apps-ui.tsx";
 import { webhookAction } from "./actions.ts";
 import { EMPTY_FORM, canSubmitWebhookForm, filterTopics, formFor, groupTopics, hasErrors, validateForm } from "./model.ts";
 import type { CatalogueTopic, FormErrors, SubscriptionView, WebhookFormValues } from "./model.ts";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../../components/page.tsx";
-import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
+import { SettingsSelect } from "../../../../../components/settings-select.tsx";
 
 function Field({ id, label, error, hint, children }: { id: string; label: string; error?: string | undefined; hint?: ReactNode; children: ReactNode }) {
   return (
     <div>
-      <label htmlFor={id} className={LABEL}>
+      <label htmlFor={id} className="mb-1.5 block text-[13px] font-medium text-fg">
         {label}
       </label>
       {children}
       {error ? (
-        <p id={`${id}-error`} className="mt-1 text-xs text-danger">
+        <p role="alert" id={`${id}-error`} className="mt-1 text-[13px] text-danger">
           {error}
         </p>
       ) : (
         hint && (
-          <p id={`${id}-hint`} className="mt-1 text-xs text-muted">
+          <p id={`${id}-hint`} className="mt-1 text-[13px] text-muted">
             {hint}
           </p>
         )
@@ -120,7 +122,7 @@ function EventCombobox({
           aria-invalid={error ? true : undefined}
           aria-describedby={describedBy}
           placeholder="Select or search an event (e.g. products/update)"
-          value={open ? query : value}
+          value={open ? query : eventLabel(value)}
           onFocus={() => {
             setOpen(true);
             setQuery(value);
@@ -235,7 +237,7 @@ function EventCombobox({
                     >
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5 font-medium">
-                          <span>{entry.topic}</span>
+                          <span>{eventLabel(entry.topic)}</span>
                           {entry.status === "reserved" && <span className="text-xs font-normal text-muted">(not sent yet)</span>}
                         </div>
                         <p className="truncate text-xs text-muted">{entry.description}</p>
@@ -287,15 +289,16 @@ export function WebhookFormDialog({ mode, topics, apiVersion, subscription, numb
     setErrors((current) => ({ ...current, [key]: undefined }));
   };
 
-  const selected = topics.find((entry) => entry.topic === values.topic);
+  const addressError = errors.callbackUrl || (values.callbackUrl.trim() ? validateForm(values, mode).callbackUrl : undefined);
   const canSubmit = canSubmitWebhookForm(values, mode);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy) return;
     const found = validateForm(values, mode);
     setErrors(found);
     if (hasErrors(found)) {
-      if (found.name || found.includeFields) setMore(true);
+      if (found.name || found.includeFields || found.filter) setMore(true);
       return;
     }
     setBusy(true);
@@ -306,6 +309,11 @@ export function WebhookFormDialog({ mode, topics, apiVersion, subscription, numb
         : await webhookAction({ kind: "update", id: number ?? "", values });
     setBusy(false);
     if (!res.ok) {
+      if (res.notice.kind === "error" && /^URL /i.test(res.notice.message)) {
+        setErrors({ callbackUrl: res.notice.message });
+        document.getElementById(id("url"))?.focus();
+        return;
+      }
       if (res.notice.kind === "pending") return onDone({ kind: "pending" });
       return setNotice(res.notice.kind === "conflict" ? { kind: "conflict" } : res.notice);
     }
@@ -313,117 +321,109 @@ export function WebhookFormDialog({ mode, topics, apiVersion, subscription, numb
   }
 
   return (
-    <Dialog.Root open onOpenChange={(open) => !open && !busy && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-black/50" />
-        <Dialog.Content
-          onEscapeKeyDown={(event) => {
-            if (eventListOpenRef.current || skipDialogEscapeRef.current) {
-              skipDialogEscapeRef.current = false;
-              event.preventDefault();
-            }
-          }}
-          className="fixed left-1/2 top-1/2 z-50 max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[var(--radius-lg)] border border-line bg-surface p-5 shadow-xl"
-        >
-          <Dialog.Title className="text-base font-semibold text-fg">{mode === "create" ? "Create webhook" : "Edit webhook"}</Dialog.Title>
-          <Dialog.Description className="mt-1 text-sm text-muted">
-            {mode === "create" ? "We send a message to your URL each time the event happens in your store." : "Change where and how this webhook is sent. The event cannot change."}
-          </Dialog.Description>
+    <SidePanel
+      title={mode === "create" ? "New event destination" : "Edit webhook"}
+      recordKey={number ?? mode}
+      onClose={() => {
+        if (!busy && !eventListOpenRef.current && !skipDialogEscapeRef.current) onClose();
+      }}
+      footer={
+        <div className="flex flex-wrap justify-end gap-2 pt-1">
+          <button type="button" className={BUTTON_SECONDARY} onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button type="submit" form={id("form")} className={BUTTON_PRIMARY} disabled={busy || !canSubmit}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      }
+    >
+      {mode === "edit" && <p className="text-sm text-muted">Change where and how this webhook is sent. The event cannot change.</p>}
+      <form id={id("form")} onSubmit={submit} noValidate className="space-y-4">
+        <NoticeBanner notice={notice} />
 
-          <form onSubmit={submit} noValidate className="mt-4 space-y-4">
-            <NoticeBanner notice={notice} />
+        {mode === "create" ? (
+          <Field id={id("topic")} label="Event" error={errors.topic}>
+            <EventCombobox
+              id={id("topic")}
+              topics={topics}
+              value={values.topic}
+              error={errors.topic}
+              describedBy={errors.topic ? `${id("topic")}-error` : undefined}
+              onChange={(topic) => set("topic", topic)}
+              onOpenChange={handleEventListOpenChange}
+              onEscapeClose={() => { skipDialogEscapeRef.current = true; queueMicrotask(() => { skipDialogEscapeRef.current = false; }); }}
+            />
+          </Field>
+        ) : (
+          <Field id={id("topic")} label="Event">
+            <input id={id("topic")} className={`${INPUT} bg-hover`} value={eventLabel(values.topic)} readOnly />
+          </Field>
+        )}
 
-            {mode === "create" ? (
-              <Field id={id("topic")} label="Event" error={errors.topic} hint={selected?.description}>
-                <EventCombobox
-                  id={id("topic")}
-                  topics={topics}
-                  value={values.topic}
-                  error={errors.topic}
-                  describedBy={errors.topic ? `${id("topic")}-error` : selected?.description ? `${id("topic")}-hint` : undefined}
-                  onChange={(topic) => set("topic", topic)}
-                  onOpenChange={handleEventListOpenChange}
-                  onEscapeClose={() => { skipDialogEscapeRef.current = true; }}
+        <Field id={id("url")} label="Destination address" error={addressError}>
+          <input
+            id={id("url")}
+            className={`${INPUT} aria-invalid:border-danger`}
+            inputMode="url"
+            autoComplete="off"
+            spellCheck={false}
+            value={values.callbackUrl}
+            onChange={(e) => set("callbackUrl", e.target.value)}
+            placeholder="https://example.com/webhooks"
+            aria-invalid={addressError ? true : undefined}
+            aria-describedby={addressError ? `${id("url")}-error` : undefined}
+          />
+        </Field>
+
+        <div className="grid gap-4 ">
+          <Field id={id("format")} label="Format" hint="Only JSON is supported. XML is not supported.">
+            <SettingsSelect id={id("format")} value="JSON" aria-describedby={`${id("format")}-hint`}>
+              <option value="JSON">JSON</option>
+            </SettingsSelect>
+          </Field>
+        </div>
+        <div>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-sm font-medium text-fg hover:underline"
+            disabled={Boolean(errors.name || errors.includeFields || errors.filter)}
+            aria-expanded={more}
+            aria-controls={id("more")}
+            onClick={() => setMore((open) => !open)}
+          >
+            {more ? <ChevronDown className="size-4" aria-hidden /> : <ChevronRight className="size-4" aria-hidden />}
+            More
+          </button>
+          {more && (
+            <div id={id("more")} className="mt-3 space-y-4">
+          <Field id={id("version")} label="Webhook API version" hint="Set by the store. It cannot be changed here.">
+            <SettingsSelect id={id("version")} value={apiVersion} disabled aria-describedby={`${id("version")}-hint`}>
+              <option value={apiVersion}>{apiVersion}</option>
+            </SettingsSelect>
+          </Field>
+
+              <Field id={id("name")} label="Name (optional)" error={errors.name} hint="Shown in the list and sent with each notification.">
+                <input id={id("name")} className={INPUT} value={values.name} onChange={(e) => set("name", e.target.value)} maxLength={150} aria-invalid={errors.name ? true : undefined} />
+              </Field>
+              <Field id={id("fields")} label="Fields to include (optional)" error={errors.includeFields} hint="Separate field names with commas. Leave empty to send every field.">
+                <input
+                  id={id("fields")}
+                  className={INPUT}
+                  value={values.includeFields}
+                  onChange={(e) => set("includeFields", e.target.value)}
+                  placeholder="id, title, updated_at"
+                  aria-invalid={errors.includeFields ? true : undefined}
                 />
               </Field>
-            ) : (
-              <Field id={id("topic")} label="Event">
-                <input id={id("topic")} className={`${INPUT} bg-hover`} value={values.topic} readOnly />
-              </Field>
-            )}
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field id={id("format")} label="Format" hint="Only JSON is supported. XML is not supported.">
-                <NativeSelect id={id("format")} className={INPUT} value="JSON" onChange={() => undefined} aria-describedby={`${id("format")}-hint`}>
-                  <option value="JSON">JSON</option>
-                </NativeSelect>
-              </Field>
-              <Field id={id("version")} label="Webhook API version" hint="Set by the store. It cannot be changed here.">
-                <NativeSelect id={id("version")} className={`${INPUT} bg-hover`} value={apiVersion} disabled aria-describedby={`${id("version")}-hint`}>
-                  <option value={apiVersion}>{apiVersion}</option>
-                </NativeSelect>
+              <Field id={id("filter")} label="Filter (optional)" error={errors.filter} hint="Only send notifications that match. For example: status:active">
+                <input id={id("filter")} className={INPUT} value={values.filter} onChange={(e) => set("filter", e.target.value)} spellCheck={false} />
               </Field>
             </div>
+          )}
+        </div>
 
-            <Field id={id("url")} label="URL" error={errors.callbackUrl} hint="The address that receives the notifications. It must start with https://">
-              <input
-                id={id("url")}
-                className={INPUT}
-                inputMode="url"
-                autoComplete="off"
-                spellCheck={false}
-                value={values.callbackUrl}
-                onChange={(e) => set("callbackUrl", e.target.value)}
-                placeholder="https://example.com/webhooks"
-                aria-invalid={errors.callbackUrl ? true : undefined}
-                aria-describedby={errors.callbackUrl ? `${id("url")}-error` : `${id("url")}-hint`}
-              />
-            </Field>
-
-            <div>
-              <button
-                type="button"
-                className="inline-flex items-center gap-1 text-sm font-medium text-fg hover:underline"
-                aria-expanded={more}
-                aria-controls={id("more")}
-                onClick={() => setMore((open) => !open)}
-              >
-                {more ? <ChevronDown className="size-4" aria-hidden /> : <ChevronRight className="size-4" aria-hidden />}
-                More options
-              </button>
-              {more && (
-                <div id={id("more")} className="mt-3 space-y-4">
-                  <Field id={id("name")} label="Name (optional)" error={errors.name} hint="Shown in the list and sent with each notification.">
-                    <input id={id("name")} className={INPUT} value={values.name} onChange={(e) => set("name", e.target.value)} maxLength={150} aria-invalid={errors.name ? true : undefined} />
-                  </Field>
-                  <Field id={id("fields")} label="Fields to include (optional)" error={errors.includeFields} hint="Separate field names with commas. Leave empty to send every field.">
-                    <input
-                      id={id("fields")}
-                      className={INPUT}
-                      value={values.includeFields}
-                      onChange={(e) => set("includeFields", e.target.value)}
-                      placeholder="id, title, updated_at"
-                      aria-invalid={errors.includeFields ? true : undefined}
-                    />
-                  </Field>
-                  <Field id={id("filter")} label="Filter (optional)" error={errors.filter} hint="Only send notifications that match. For example: status:active">
-                    <input id={id("filter")} className={INPUT} value={values.filter} onChange={(e) => set("filter", e.target.value)} spellCheck={false} />
-                  </Field>
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap justify-end gap-2 pt-1">
-              <button type="button" className={BUTTON_SECONDARY} onClick={onClose} disabled={busy}>
-                Cancel
-              </button>
-              <button type="submit" className={BUTTON_PRIMARY} disabled={busy || !canSubmit}>
-                {busy ? "Saving…" : mode === "create" ? "Create webhook" : "Save"}
-              </button>
-            </div>
-          </form>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+      </form>
+    </SidePanel>
   );
 }

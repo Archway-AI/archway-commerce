@@ -1,9 +1,12 @@
 "use client";
 
+import { EditorPanel } from "../../../../components/editor-panel.tsx";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Copy, Plus } from "lucide-react";
+import { Disclosure, DialogFooter } from "@archwayai/ui/ui";
+import { Plus } from "lucide-react";
+import { SectionCard } from "../../../../components/settings-screen.tsx";
 import { PlainBadge } from "../../../../components/badges.tsx";
 import { ModalDialog } from "../../../../components/modal-dialog.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
@@ -67,81 +70,76 @@ export function ChannelsManager({ initialChannels, storefrontDomain, canEdit }: 
   }
 
   async function copy(path: string, label: string) {
-    await navigator.clipboard?.writeText(path).catch(() => {});
-    setBanner({ tone: "ok", text: `Copied the ${label} feed address. Fetch it with your Storefront access token (the X-Shopify-Storefront-Access-Token header or a token parameter).` });
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch {
+      setBanner({ tone: "err", text: "Could not copy the feed address. Check your clipboard permissions and try again." });
+      return;
+    }
+    setBanner({ tone: "ok", text: `Copied the ${label} feed address. Fetch it with your Storefront access token.` });
   }
 
   return (
-    <div className="space-y-3">
+    <EditorPanel title="Sales channels" back="/settings/apps" busy={!!busy || adding} footer={<Button variant="secondary" disabled={!!busy || adding} onClick={() => router.push("/settings/apps")}>Done</Button>}>
       {banner ? <div role={banner.tone === "err" ? "alert" : "status"} className={`banner banner-${banner.tone}`}>{banner.text}</div> : null}
-      <section aria-label="Sales channels" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-        <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-line text-xs text-muted">
-                <th scope="col" className="px-4 py-2 font-medium">Channel</th>
-                <th scope="col" className="px-2 py-2 font-medium">Products</th>
-                <th scope="col" className="px-2 py-2 font-medium">Active</th>
-                <th scope="col" className="px-2 py-2 font-medium">Auto-publish</th>
-                <th scope="col" className="px-2 py-2 font-medium"><span className="sr-only">Feed</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {channels.map((channel) => {
-                const isStore = channel.kind === "online_store";
-                return (
-                  <tr key={channel.handle} className="border-b border-line last:border-b-0">
-                    <td className="min-w-0 px-4 py-3">
-                      <p className="font-medium text-fg">{channel.name} {!channel.enabled ? <PlainBadge label="Inactive" /> : null}</p>
-                      <p className="break-words text-xs text-muted">
-                        {isStore ? (storefrontDomain ? `Storefront at ${storefrontDomain}` : "Storefront domain: Not set") : channelHint(channel.kind)}
-                      </p>
-                      {isStore ? <Link href="/settings/sales-channels/preferences" className="text-xs font-medium text-fg underline underline-offset-4">Preferences</Link> : null}
-                    </td>
-                    <td className="px-2 py-3 align-top tabular-nums">{channel.publishedProductCount}</td>
-                    <td className="px-2 py-3 align-top">
-                      <Switch
-                        aria-label={`${channel.name} active`}
-                        checked={channel.enabled}
-                        // The storefront stays up whatever this says; the switch is for the feed channels.
-                        disabled={!canEdit || isStore || busy === channel.handle}
-                        onCheckedChange={(enabled) => void toggle(channel, { enabled })}
-                      />
-                    </td>
-                    <td className="px-2 py-3 align-top">
-                      <Switch
-                        aria-label={`${channel.name} auto-publish`}
-                        checked={channel.autoPublish}
-                        // Online Store stays auto-published so existing storefront products cannot be hidden in bulk.
-                        disabled={!canEdit || isStore || busy === channel.handle}
-                        onCheckedChange={(next) => void toggle(channel, { autoPublish: next })}
-                      />
-                      <p className="mt-1 max-w-[14rem] text-xs text-muted">
-                        {isStore ? "Always on for the Online Store." : channel.autoPublish ? "Includes all active products unless explicitly unpublished." : "Lists only explicitly published products."}
-                      </p>
-                    </td>
-                    <td className="px-2 py-3 text-right align-top">
-                      {channel.feed ? (
-                        <Button type="button" variant="ghost" size="sm" onClick={() => void copy(channel.feed!.csv, channel.name)} aria-label={`Copy ${channel.name} feed address`}>
-                          <Copy className="size-3.5" aria-hidden /> Copy feed URL
-                        </Button>
-                      ) : null}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+      <section aria-label="Sales channels" >
+        <ul className="space-y-4">
+          {channels.map((channel) => (
+            <li key={channel.handle}>
+              <SectionCard title={channel.kind === "online_store" ? "Online store" : channel.name}
+                actions={<>
+                  {channel.kind === "online_store" && <Link href="/settings/sales-channels/preferences" className="rounded-md border border-line px-3 py-1.5 text-sm">Preferences</Link>}
+                  {channel.feed && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => void copy(channel.feed!.csv, channel.name)} aria-label={`Copy ${channel.name} feed address`}>
+                      Copy feed URL
+                    </Button>
+                  )}
+                </>}>
+                <dl className="grid grid-cols-[1fr_auto] gap-3 text-sm text-muted">
+                  <dt>Status</dt><dd className="text-right"><PlainBadge tone={channel.enabled ? "success" : "neutral"} label={channel.enabled ? "Active" : "Inactive"} /></dd>
+                  <dt>Publish new products</dt><dd className="text-right text-fg">{channel.autoPublish ? "On" : "Off"}</dd>
+                </dl>
+              </SectionCard>
+            </li>
+          ))}
+        </ul>
       </section>
-      <p className="text-xs text-muted">With auto-publish on, new products reach the channel unless you unpublish them. With it off, a product reaches the channel only when you publish it.</p>
-      {canEdit ? (
-        <Button type="button" variant="outline" onClick={() => { setAdding(true); setFormError(null); }}>
-          <Plus className="size-4" aria-hidden /> Add custom channel
-        </Button>
-      ) : null}
+      <Disclosure summary="More">
+        <div className="space-y-4 py-3 text-sm">
+          {channels.map((channel) => {
+            const isStore = channel.kind === "online_store";
+            return (
+              <section key={channel.handle} aria-label={channel.name} className="space-y-2">
+                <strong>{isStore ? "Online store" : channel.name}</strong>
+                <p>{isStore ? storefrontDomain ?? "Storefront domain not set" : channelHint(channel.kind)}</p>
+                {isStore && <Link href="/settings/domains" className="underline">View domains</Link>}
+                <p>{channel.publishedProductCount} products</p>
+                <div className="flex justify-between">Active
+                  <Switch aria-label={`${channel.name} active`} checked={channel.enabled} disabled={!canEdit || isStore || !!busy}
+                    onCheckedChange={(enabled) => void toggle(channel, { enabled })} />
+                </div>
+                <div className="flex justify-between">Auto-publish
+                  <Switch aria-label={`${channel.name} auto-publish`} checked={channel.autoPublish} disabled={!canEdit || isStore || !!busy}
+                    onCheckedChange={(next) => void toggle(channel, { autoPublish: next })} />
+                </div>
+                <p className="text-xs text-muted">
+                  {isStore ? "Always on for the online store." : channel.autoPublish ? "Includes all active products unless explicitly unpublished." : "Lists only explicitly published products."}
+                </p>
+              </section>
+            );
+          })}
+          {canEdit && (
+            <Button type="button" variant="outline" onClick={() => { setAdding(true); setFormError(null); }}>
+              <Plus className="size-4" aria-hidden /> Add custom channel
+            </Button>
+          )}
+          {channels.some(channel => channel.feed) && <Disclosure summary="For developers">
+            Fetch the feed with your Storefront access token in the X-Shopify-Storefront-Access-Token header.
+          </Disclosure>}
+        </div>
+      </Disclosure>
       <ModalDialog open={adding} onClose={() => setAdding(false)} title="Add custom channel">
-        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+        <form className="space-y-3 [--aui-dialog-pad:1.25rem]" onSubmit={(e) => { e.preventDefault(); void add(); }}>
           <label className="block text-sm">
             <span className="mb-1 block font-medium">Channel name</span>
             <input className={inputCls} value={name} maxLength={120} onChange={(e) => setName(e.target.value)} placeholder="Kiosk app" />
@@ -151,12 +149,12 @@ export function ChannelsManager({ initialChannels, storefrontDomain, canEdit }: 
             <Switch checked={autoPublish} onCheckedChange={setAutoPublish} aria-label="Auto-publish new products" /> Auto-publish products to this channel
           </label>
           {formError ? <p role="alert" className="text-sm text-danger">{formError}</p> : null}
-          <div className="flex justify-end gap-2">
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setAdding(false)}>Cancel</Button>
             <Button type="submit" disabled={busy === "new"}>Add channel</Button>
-          </div>
+          </DialogFooter>
         </form>
       </ModalDialog>
-    </div>
+    </EditorPanel>
   );
 }

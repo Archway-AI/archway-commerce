@@ -1,10 +1,12 @@
+import MetaobjectsPage from "../page.tsx";
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Page } from "../../../../../components/page.tsx";
+import { BUTTON_SECONDARY, Page } from "../../../../../components/page.tsx";
 import { Card } from "../../../../../components/ui.tsx";
 import type { MetaobjectDefinitionView } from "../../../../../lib/custom-data.ts";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import { requireServerSession } from "../../../../../lib/principal.ts";
+import { EditorPanel } from "../../../../../components/editor-panel.tsx";
 import { MetaobjectEntryForm } from "../metaobject-entry-form.tsx";
 
 export const metadata: Metadata = { title: "New metaobject entry" };
@@ -32,43 +34,47 @@ export default async function NewMetaobjectEntryPage({
 
   if (!selected) {
     return (
-      <Page title="Choose a definition" breadcrumb={back}>
+      <>
+      <MetaobjectsPage searchParams={Promise.resolve({})} />
+        <EditorPanel title="Choose a content type" back="/content/metaobjects" footer={<Link href="/content/metaobjects" className={BUTTON_SECONDARY}>Cancel</Link>}>
         {definitions.length === 0 ? (
           <Card>
-            <p className="text-sm text-muted">Create a metaobject definition first before adding entries.</p>
-            <Link href="/settings/custom-data/metaobjects/new" className="mt-2 inline-block text-sm font-medium underline">
+            <p className="text-sm text-muted">Create a definition before adding entries.</p>
+            <Link href="/content/metaobjects?definition=new" className="mt-2 inline-block text-sm font-medium underline">
               Add definition
             </Link>
           </Card>
         ) : (
-          <Card title="Select content type">
-            <ul className="divide-y divide-line">
+          <>
+            <ul>
               {definitions.map((def) => (
-                <li key={def.id} className="flex items-center justify-between gap-3 py-2.5">
+                <li key={def.id} title={def.type} className="flex items-center justify-between gap-3 py-2.5">
                   <div>
-                    <Link href={`/content/metaobjects/new?type=${encodeURIComponent(def.type)}`} className="font-medium text-fg hover:underline">
+                    <Link href={`/content/metaobjects/new?type=${encodeURIComponent(def.type)}`} className="text-sm text-fg hover:underline">
                       {def.name}
                     </Link>
-                    <p className="font-mono text-xs text-muted">{def.type}</p>
+
                   </div>
                   <Link
                     href={`/content/metaobjects/new?type=${encodeURIComponent(def.type)}`}
-                    className="text-xs font-medium text-fg underline underline-offset-4"
+                    className={BUTTON_SECONDARY}
                   >
-                    Create entry
+                    Add entry
                   </Link>
                 </li>
               ))}
             </ul>
-          </Card>
+          </>
         )}
-      </Page>
+        </EditorPanel>
+      </>
     );
   }
 
   return (
-    <Page title={`Add ${selected.name} entry`} breadcrumb={back}>
+    <>
+      <MetaobjectsPage searchParams={Promise.resolve({})} />
       <MetaobjectEntryForm mode="create" definition={selected} />
-    </Page>
+    </>
   );
 }

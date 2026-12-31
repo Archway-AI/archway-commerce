@@ -10,11 +10,16 @@ import { maskAddress } from "../email/transport.ts";
 
 export function renderLoginCode(m: { shopName: string; code: string }): Rendered {
   const shop = m.shopName || "the shop";
+  const code = esc(m.code).replace(/^(\d{3})(\d{3})$/, '$1<span style="padding-left:.3em">$2</span>');
   return {
-    subject: `Your sign-in code for ${shop.replace(/[\r\n]+/g, " ")}`,
-    html: `<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#1a1d21"><p>Your sign-in code for ${esc(shop)} is:</p>
-<p style="font-size:28px;letter-spacing:6px;font-weight:700">${esc(m.code)}</p>
-<p>It works once, for 10 minutes. If you did not ask for it, you can ignore this email.</p></body></html>`,
+    subject: `Your ${shop.replace(/[\r\n]+/g, " ")} sign-in code`,
+    html: `<!doctype html><html><body style="font:14px/1.45 system-ui,Arial,sans-serif;color:#1a1d21;background:#f6f6f5"><main style="background:#fff;border:1px solid #e6e6e5;border-radius:12px;max-width:20.25rem;margin:2.5rem auto;padding:1rem;overflow-wrap:anywhere">
+<div>${esc(shop)}</div>
+<h1 style="font-size:18px;font-weight:500">Sign in to your account</h1>
+<p>Your code is ${code}. It works once, for 10 minutes.</p>
+<p>If you didn’t ask for a code, ignore this email.</p>
+<footer style="margin:9rem -1rem 0;border-top:1px solid #e6e6e5;padding:1rem 1rem 0">${esc(shop)}</footer>
+</main></body></html>`,
     text: `Your sign-in code for ${shop} is ${m.code}.\nIt works once, for 10 minutes. If you did not ask for it, you can ignore this email.\n`,
   };
 }

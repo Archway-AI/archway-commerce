@@ -43,13 +43,15 @@ describe("the order status page", () => {
     return { status: res.status, html: await res.text(), csp: res.headers.get("content-security-policy") };
   };
 
-  test("is the thank-you page's two columns, with the thank-you page's order summary", async () => {
+  test("groups delivery above the shared order summary", async () => {
     const order = await placed();
     const { status, html, csp } = await open(order);
     assert.equal(status, 200);
     assert.match(html, /<div class="layout thanks"/);
+    assert.match(html, /Delivery[\s\S]*<h2>Items<\/h2>/);
     assert.match(html, /<aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">/);
-    assert.ok(html.includes(`<span class="thumb"><img src="${IMAGE}" alt="A tee" width="64" height="64" loading="lazy"><span class="qty"><span class="sr-only">Quantity </span>2</span></span>`), "thumbnail and quantity badge");
+    assert.ok(html.includes(`<span class="thumb"><img src="${IMAGE}" alt="A tee" width="64" height="64" loading="lazy"></span>`), "thumbnail");
+    assert.match(html, /Qty.*<span class="qty"><span class="sr-only">Quantity <\/span>2<\/span>/s);
     assert.match(html, /<span class="name">Tee<\/span><\/span>/, "the product's name, and no variant line for Default Title");
     assert.ok(!html.includes("Default Title"), "never the words Default Title, in the summary or a shipment");
     assert.match(html, /<dl class="totals">[\s\S]*Subtotal[\s\S]*Shipping[\s\S]*Taxes[\s\S]*Total/);

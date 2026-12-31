@@ -1,5 +1,3 @@
-// Typed engine reads for the INV screens (server only). Each returns the data or null; a missing or refused read shows the screen's empty or
-// "not found" state instead of a developer message.
 import type { SessionData } from "../session.ts";
 import { invFetch } from "./engine.ts";
 import type { AdjustmentsResponse, InventoryItem, ItemsResponse, Location, ShopDetails, Transfer, WaitlistRow } from "./types.ts";
@@ -28,7 +26,8 @@ export async function getItems(session: SessionData, query: ItemsQuery = {}): Pr
   if (query.includeUnstocked) params.set("includeUnstocked", "true");
   params.set("limit", String(query.limit ?? 50));
   const res = await invFetch<ItemsResponse>(session, `/inventory/items?${params.toString()}`);
-  return res.ok ? res.data : { items: [], pageInfo: { nextCursor: null } };
+  if (!res.ok) throw new Error("Could not load inventory.");
+  return res.data;
 }
 
 /** Items by id using the engine's batched `ids=` filter (up to 250 per call). */
@@ -54,14 +53,16 @@ export async function getAdjustments(session: SessionData, itemId: string, opts:
   const params = new URLSearchParams({ inventoryItemId: itemId, limit: String(opts.limit ?? 25) });
   if (opts.before) params.set("before", opts.before);
   const res = await invFetch<AdjustmentsResponse>(session, `/inventory/adjustments?${params.toString()}`);
-  return res.ok ? res.data : { adjustments: [], pageInfo: { nextCursor: null } };
+  if (!res.ok) throw new Error("Could not load inventory.");
+  return res.data;
 }
 
 export async function getTransfers(session: SessionData, status?: string): Promise<Transfer[]> {
   const params = new URLSearchParams({ limit: "250" });
   if (status) params.set("status", status);
   const res = await invFetch<{ inventoryTransfers: Transfer[] }>(session, `/inventory/transfers?${params.toString()}`);
-  return res.ok ? res.data.inventoryTransfers : [];
+  if (!res.ok) throw new Error("Could not load inventory.");
+  return res.data.inventoryTransfers;
 }
 
 export async function getTransfer(session: SessionData, id: string): Promise<Transfer | null> {
@@ -72,5 +73,6 @@ export async function getTransfer(session: SessionData, id: string): Promise<Tra
 /** Waitlist demand per variant, most waiting shoppers first (counts only: no addresses are asked for). */
 export async function getWaitlist(session: SessionData): Promise<WaitlistRow[]> {
   const res = await invFetch<{ waitlist: WaitlistRow[] }>(session, "/inventory/waitlist?limit=200");
-  return res.ok ? res.data.waitlist : [];
+  if (!res.ok) throw new Error("Could not load inventory.");
+  return res.data.waitlist;
 }

@@ -89,7 +89,7 @@ describe("the delivery fields as HTML", () => {
     assert.match(html, /autocomplete="postal-code"[^>]*/);
     assert.match(html, />ZIP code</);
     assert.match(html, /<input[^>]*type="tel"[^>]*name="phone"[^>]*autocomplete="tel"/);
-    assert.match(html, /<label[^>]*for="f-phone"[^>]*>Phone<\/label>/);
+    assert.match(html, /<label[^>]*for="f-phone"[^>]*>Mobile number<\/label>/);
     assert.match(html, /<input[^>]*type="tel"[^>]*name="phone"[^>]*required aria-required="true"/);
   });
   test("a value is escaped", () => {

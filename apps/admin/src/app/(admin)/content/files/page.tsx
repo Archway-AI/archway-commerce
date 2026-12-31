@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Page } from "../../../../components/page.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { AdminFileItem } from "../../../../lib/files-editor.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
@@ -16,14 +15,5 @@ export default async function ContentFilesPage() {
     getShopTimezone(session),
   ]);
 
-  return (
-    <Page title="Files">
-      {!res.ok && (
-        <div role="alert" className="banner banner-err mb-4">
-          Could not load files: {res.error}
-        </div>
-      )}
-      <FilesManager files={res.ok ? res.data.files : []} timeZone={timeZone} />
-    </Page>
-  );
+  return <FilesManager files={res.ok ? res.data.files : []} timeZone={timeZone} loadError={res.ok ? null : res.error} />;
 }

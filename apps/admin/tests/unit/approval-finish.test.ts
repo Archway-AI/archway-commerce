@@ -5,6 +5,11 @@ import { interpretApprovalExecution } from "../../src/lib/approval-execution.ts"
 import type { ApprovalItem } from "../../src/lib/engine-types.ts";
 import { canExecuteApproval } from "../../src/lib/format.ts";
 
+vi.mock("../../src/app/(admin)/approvals/review-panel.tsx", () => ({
+  ReviewPanel: ({ children }: { children: React.ReactNode }) => children,
+  DecisionActions: ({ children }: { children: React.ReactNode }) => children,
+}));
+
 vi.mock("next/navigation", () => ({ usePathname: () => "/",
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
@@ -18,7 +23,9 @@ vi.mock("../../src/lib/shop-timezone.ts", () => ({ getShopTimezone: async () => 
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: async (_session: unknown, path: string) => ({
     ok: true,
-    data: {
+    data: path === "/gift-cards/card-1" ? {
+      giftCard: { id: "card-1", lastCharacters: "1234", enabled: true, version: 1 }, canReissueCode: true,
+    } : {
       approval: {
         id: "req-unknown-1",
         action: "cm.payment.refund",
@@ -36,6 +43,9 @@ vi.mock("../../src/lib/engine.ts", () => ({
         outcome: { unknown: true, reason: "Stripe timed out" },
         createdAt: "2026-12-07T13:00:00Z",
         expiresAt: "2026-12-14T13:00:00Z",
+        ...(path.endsWith("/failed") ? {
+          id: "failed", status: "failed", approverId: "staff", outcome: { ok: false, error: "Payment refused" },
+        } : {}),
         ...(path.endsWith("/reissue") ? {
           id: "reissue", action: "cm.giftcard.reissue_code", status: "approved", params: { id: "card-1" },
           requester: { id: "owner-2", display: "Second Owner", kind: "person" },
@@ -254,4 +264,30 @@ describe("approvals page Finish control for unfinished requests (REFUNDUI1)", ()
     expect(cardOnly.onceValues).toEqual([]);
     expect(cardOnly.summaryRows.some((r) => r.value.includes("Card (Stripe)"))).toBe(true);
   });
+});
+
+it("shows the reservation exception next to the matching approved reissue", async () => {
+  const { default: GiftCardPage } = await import("../../src/app/(admin)/gift-cards/[id]/page.tsx");
+  const page = await GiftCardPage({ params: Promise.resolve({ id: "card-1" }), searchParams: Promise.resolve({ approval: "reissue" }) });
+  const markup = renderToStaticMarkup(page);
+  expect(markup).toContain("Checkouts that already reserved gift card funds can still complete");
+  expect(markup).toContain("Finish code reissue");
+});
+
+it("keeps the approval after a failed refund without offering another decision", async () => {
+  const html = renderToStaticMarkup(await ApprovalDetailPage({ params: Promise.resolve({ id: "failed" }) }));
+  expect(html).toMatch(/Failed.*Refund failed.*The approval is saved.*Payment refused/s);
+  expect(html).not.toContain(">Approved<");
+  expect(html).not.toContain('id="decision-note"');
+});
+
+it("does not infer rejection from a successful transport response", () => {
+  expect(interpretApprovalExecution("reject", { ok: true, data: {}, error: null }).feedback.kind).toBe("unknown");
+});
+
+it("shows the recorded decision separately from the failed run in the review panel", async () => {
+  const { ApprovalReview } = await import("../../src/app/(admin)/approvals/[id]/approval-review.tsx");
+  const html = renderToStaticMarkup(await ApprovalReview({ id: "failed", closeHref: "/approvals" }));
+  expect(html).toMatch(/Approved.*Full review.*Refund failed.*The approval is saved.*Payment refused/s);
+  expect(html).not.toContain('id="decision-note"');
 });

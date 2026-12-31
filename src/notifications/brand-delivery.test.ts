@@ -32,8 +32,8 @@ describe("the checkout theme in delivered mail, previews and test emails", () =>
     await flush();
     const [mail] = mailTo("plain@example.test");
     assert.ok(mail);
-    assert.match(mail.html, /<body style="margin:0;padding:24px 12px;background:#f4f4f2;font-family:Arial,Helvetica,sans-serif;/);
-    assert.match(mail.html, /<p style="margin:0 0 16px;font-size:14px;letter-spacing:\.04em;text-transform:uppercase;color:#4a4a4a;">Test shop<\/p>/);
+    assert.match(mail.html, /<body style="margin:0;background:#ffffff;font-family:Arial,Helvetica,sans-serif;/);
+    assert.match(mail.html, /<p style="margin:0 0 12px;font-size:14px;font-weight:500;color:#1a1a1a;">Test shop<\/p>/);
   });
 
   test("a themed shop's confirmation has its header, logo, link colour and notes", async () => {

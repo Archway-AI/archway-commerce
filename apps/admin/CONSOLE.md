@@ -12,13 +12,15 @@ Admin accepts standalone staff keys by default. Browser sign-in needs both Admin
 | `CONSOLE_OIDC_CLIENT_ID` | Registered OAuth client ID. |
 | `CONSOLE_OIDC_CLIENT_SECRET` | Optional. Only for a client that Console gave a secret; leave it out for a public PKCE client. |
 | `CONSOLE_OIDC_REDIRECT_URI` | Register the exact public Admin URL ending in `/api/auth/console/callback`. |
-| `CONSOLE_SWITCHER_URL` | Optional canonical URL to the store picker, without a query or fragment. Only Console sessions see this link. |
+| `CONSOLE_SWITCHER_URL` | Optional canonical URL to the store picker, without a query or fragment. For Console sessions, this overrides the default store picker at the configured issuer’s `/stores?app=commerce-admin`. |
 | `COMMERCE_ENGINE_URL` | The trusted Commerce engine origin. |
 | `ADMIN_SESSION_SECRET` | A private random session secret shared by all Admin instances. |
 
 Use HTTPS. The issuer, callback and switcher allow HTTP only on loopback outside production. An existing bearer-only installation can omit all three OAuth client settings, including the redirect URI.
 
 ## The shared menu
+
+For a Console session, choose **Account → Switch store in Console**. Console lists the stores available to the account. Standalone keys apply to one store. Owners can open **General settings** and anyone using a key can sign out before entering a different key.
 
 A person who signs in through Console sees their current organization, their other apps, and links back to Console in the menu. The browser asks Admin's own `/api/console/frame`, and Admin asks Console with the access token of that sign-in.
 

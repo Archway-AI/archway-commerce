@@ -2,6 +2,8 @@
 
 // Settings > Languages: one table of the store's languages across its markets. Adding a language, changing which markets use it and removing it
 // update each affected market immediately.
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
+import { ChevronRight } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -9,16 +11,15 @@ import { saveSettings, type SaveOutcome } from "../../../../components/settings-
 import { SettingsFrame } from "../../../../components/settings-screen.tsx";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, ConfirmDialog } from "../../../../components/ui/dialog.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
-import { EmptyState, StatusBadge } from "../../../../components/ui.tsx";
+import { EmptyState } from "../../../../components/ui.tsx";
 import { RowMenu, type RowMenuItem } from "../apps/row-menu.tsx";
 import { buildRows, languageName, marketCount, MAX_LANGUAGES_PER_MARKET, pickerOptions, webPresenceAfter, type LanguageRow, type MarketLanguages } from "./languages-model.ts";
 import { translatePath } from "./[locale]/translate-model.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 
 type Notice = { kind: "ok" | "pending" | "error"; message: string };
 type DialogState = { mode: "add" } | { mode: "manage"; code: string } | null;
 
-const SELECT = "w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg";
 
 /** Saves the language to or from each market in turn. Stops at the first market that does not take it and says which ones did. */
 async function applyToMarkets(markets: readonly MarketLanguages[], code: string, wanted: ReadonlySet<string>): Promise<{ notice: Notice; changed: boolean }> {
@@ -77,33 +78,32 @@ function LanguageDialog({ state, markets, rows, onClose, onDone }: {
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
-      <DialogContent>
+      <DialogContent className="max-w-[30rem]">
         <DialogHeader>
           <DialogTitle>{manage ? `Manage markets for ${name}` : "Add language"}</DialogTitle>
-          <DialogDescription>{manage ? "Choose the markets where shoppers can use this language." : "Choose a language and the markets where shoppers can use it."}</DialogDescription>
+          <DialogDescription>{manage ? "Choose markets to show this language." : "Choose a language and the markets where shoppers can use it."} Each market can show up to {MAX_LANGUAGES_PER_MARKET} languages.</DialogDescription>
         </DialogHeader>
-        <div className="space-y-4 px-4 py-4">
+        <div className="space-y-4">
           {!manage && (
             <div>
               <label htmlFor="language-code" className="mb-1 block text-xs font-medium text-fg">Language</label>
-              <NativeSelect id="language-code" className={SELECT} value={code} disabled={busy} onChange={(e) => setCode(e.target.value)}>
+              <SettingsSelect id="language-code" value={code} disabled={busy} onValueChange={(selected) => setCode(selected)}>
                 <option value="">Select a language</option>
                 {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-              </NativeSelect>
+              </SettingsSelect>
             </div>
           )}
-          <fieldset className="space-y-2">
-            <legend className="mb-1 text-xs font-medium text-fg">Markets</legend>
-            {markets.map((market) => {
+          <fieldset className="space-y-2.5">
+            <legend className="sr-only">Markets</legend>
+            {[...markets].sort((a, b) => a.name.localeCompare(b.name)).map((market) => {
               const isDefault = market.defaultLocale === code;
               return (
                 <label key={market.uuid} className="flex items-start gap-2.5 text-sm text-fg">
-                  <input
-                    type="checkbox"
+                  <SharedCheckbox
                     className="mt-0.5 h-4 w-4 accent-[var(--ds-primary,currentColor)]"
                     checked={isDefault || chosen.has(market.uuid)}
                     disabled={busy || isDefault}
-                    onChange={(e) => setChosen((prev) => { const next = new Set(prev); if (e.target.checked) next.add(market.uuid); else next.delete(market.uuid); return next; })}
+                    onCheckedChange={selectedValue => setChosen((prev) => { const next = new Set(prev); if (selectedValue === true) next.add(market.uuid); else next.delete(market.uuid); return next; })}
                   />
                   <span>
                     {market.name}
@@ -160,7 +160,7 @@ export function LanguagesScreen({ markets, truncated }: { markets: readonly Mark
   ];
 
   return (
-    <SettingsFrame title="Languages" actions={add}>
+    <SettingsFrame title="Languages" wide actions={add}>
       {notice && (
         <div role={notice.kind === "error" ? "alert" : "status"} className={notice.kind === "ok" ? "banner banner-ok" : notice.kind === "pending" ? "banner banner-warn" : "banner banner-err"}>
           <p className="text-sm font-medium text-fg">{notice.message}</p>
@@ -179,26 +179,27 @@ export function LanguagesScreen({ markets, truncated }: { markets: readonly Mark
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-line text-xs text-muted">
-                  <th scope="col" className="px-4 py-2 font-medium">Language</th>
-                  <th scope="col" className="px-4 py-2 font-medium">Status</th>
-                  <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Markets</th>
-                  <th scope="col" className="w-12 px-2 py-2"><span className="sr-only">Actions</span></th>
+                  <th scope="col" className="px-4 py-2 font-medium lg:w-1/2">Language</th>
+                  <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell lg:w-[27%]">Markets</th>
+                  <th scope="col" className="px-1 py-2 font-medium sm:px-3">Use</th>
+                  <th scope="col" className="w-36 px-2 py-2 sm:w-40"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
                 {rows.map((row) => (
                   <tr key={row.code}>
-                    <td className="min-w-0 px-4 py-3">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-fg">{row.name}</span>
-                        {row.isDefault && <StatusBadge label="Default" tone="info" />}
-                        {!row.isDefault && <Link href={translatePath(row.code)} className="text-xs font-medium text-fg underline underline-offset-4" aria-label={`Translate into ${row.name}`}>Translate</Link>}
-                      </span>
+                    <td className="px-2 py-2 sm:px-4">
+                      <span className="font-medium">{row.name}</span>
                       <span className="block text-xs text-muted sm:hidden">{marketCount(row.markets.length)}</span>
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top"><StatusBadge label={row.published ? "Published" : "Unpublished"} tone={row.published ? "success" : "neutral"} /></td>
-                    <td className="hidden px-4 py-3 align-top text-fg sm:table-cell">{marketCount(row.markets.length)}</td>
-                    <td className="px-2 py-3 text-right align-top"><RowMenu label={`More actions for ${row.name}`} items={menu(row)} /></td>
+                    <td className="hidden px-4 py-2 text-fg sm:table-cell">{row.markets.map(m => m.name).join(", ") || marketCount(0)}</td>
+                    <td className="whitespace-nowrap px-1 py-2 text-[13px] sm:px-3 sm:text-sm">{row.isDefault ? "Default" : row.published ? "Also shown" : "Unpublished"}</td>
+                    <td className="px-1 py-2 text-right sm:px-3">
+                      <div className="flex items-center justify-end gap-1 sm:gap-2">
+                        {!row.isDefault && <Link href={translatePath(row.code)} className={`${BUTTON_SECONDARY} shrink-0 whitespace-nowrap`} aria-label={`Translate into ${row.name}`}>Translate</Link>}
+                        <RowMenu label={`More actions for ${row.name}`} items={menu(row)} />
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -206,6 +207,10 @@ export function LanguagesScreen({ markets, truncated }: { markets: readonly Mark
           </div>
         </section>
       )}
+      <Link href="/markets" className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface p-4 text-sm">
+        <span className="font-medium">Markets<span className="block text-[13px] font-normal text-muted">Add a language to a market to show it there.</span></span>
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-muted" />
+      </Link>
       {truncated && <p className="text-xs text-muted">This list shows the languages of the first {markets.length} markets.</p>}
       {dialog && <LanguageDialog key={dialog.mode === "manage" ? dialog.code : "add"} state={dialog} markets={markets} rows={rows} onClose={() => setDialog(null)} onDone={finish} />}
       <ConfirmDialog

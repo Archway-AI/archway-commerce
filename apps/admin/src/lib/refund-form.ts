@@ -2,7 +2,7 @@
 // payment. The engine takes Shopify's RefundInput: refundLineItems (with a restock type), shipping, transactions and a note.
 
 export type RefundFormLine = {
-  id: string; productTitle: string; variantTitle: string; sku: string | null; quantity: number; fulfilledQuantity: number; refundedQuantity: number;
+  id: string; imageUrl?: string | null; productTitle: string; variantTitle: string; sku: string | null; quantity: number; fulfilledQuantity: number; refundedQuantity: number;
   unitPriceMinor: string; discountMinor: string; addedByReturn?: string | null;
 };
 export type CardStatus = "unfulfilled" | "fulfilled";
@@ -108,4 +108,16 @@ export function canConfirmRefund(args: {
   if (args.busy || args.totalMinor <= 0) return false;
   if (args.over && !args.unsettled) return false;
   return isQuoteFresh(args.quote, args.currentKey);
+}
+
+/** A draft belongs to the merchant. Only the suggested value expires with its quote. */
+export function refundAmountInput(suggestion: string, draft: string | undefined, fresh: boolean): string {
+  return draft ?? (fresh ? suggestion : "");
+}
+
+export function excessRefundNotice(total: number, quoted: number | null, money: (minor: number) => string, hasSelection = true): string | null {
+  if (!hasSelection && quoted === 0 && total > 0) return `${money(total)} refund without selected items or shipping.`;
+  return quoted !== null && total > quoted
+    ? `${money(total)} is more than the selected items, ${money(quoted)}.`
+    : null;
 }

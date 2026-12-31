@@ -2,7 +2,7 @@
 // One save round trip on an Archway page with a plain setting (Hosting and URLs, Checkout URL), the add-user modal with its one-time key,
 // and structure checks elsewhere. Nothing here types a real secret. Each test restores what it changed, so the file passes when run again.
 import { expect, test, type Page } from "@playwright/test";
-import { loadFixture, signIn } from "./helpers.ts";
+import { chooseOption, menuColumn, loadFixture, signIn } from "./helpers.ts";
 
 const bar = (page: Page) => page.getByRole("region", { name: "Unsaved changes" });
 const saved = (page: Page) => page.getByRole("status").filter({ hasText: /^Saved$/ });
@@ -47,7 +47,7 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
   test("Archway Commerce pages: section cards, one save bar, real agentic and backup controls", async ({ page }) => {
     await signIn(page, loadFixture().keys.owner);
     await page.goto("/settings/archway/hosting");
-    await expect(page.locator("section:not(nav section) > div h2")).toHaveText(["Deployment health", "Addresses", "Headless storefront revalidation"]);
+    await expect(page.getByRole("main").getByRole("heading", { level: 3 })).toHaveText(["Deployment health", "Addresses", "Headless storefront revalidation"]);
     await page.getByLabel("Checkout URL", { exact: true }).fill("https://checkout-x.setd-e.example");
     await expect(bar(page)).toHaveCount(1);
     await bar(page).getByRole("button", { name: "Discard" }).click();
@@ -83,9 +83,11 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     test(`${heading}: real figures, no placeholder and no payment control`, async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
       await page.goto(url);
-      await expect(page.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: heading === "Payouts" ? heading : "Plan and billing", level: 1 })).toBeVisible();
       await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(0);
-      const card = page.locator("section[aria-label]").first();
+      if (heading !== "Payouts") await expect(page.getByRole("tab", { name: heading === "Partner billing" ? "Partner charges" : heading, selected: true })).toBeVisible();
+      const card = page.getByRole("main").locator("section[aria-label]").first();
+      await expect(card).toBeVisible();
       await expect(card.locator("button, input, select, textarea, form")).toHaveCount(0);
     });
   }
@@ -93,8 +95,9 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
   test("Users and permissions: tabs, columns, and the add-user modal shows the key once", async ({ page }) => {
     await signIn(page, loadFixture().keys.owner);
     await page.goto("/keys");
-    await expect(page.getByRole("heading", { name: "Users and permissions", level: 1 })).toBeVisible();
-    await expect(page.getByRole("tab")).toHaveText(["All", "Active", "Agents"]);
+    await expect(page.getByRole("heading", { name: "People and access", level: 1 })).toBeVisible();
+    await expect(page.getByRole("tab")).toHaveText(["People", "Agent keys", "All", "Active", "Agents"]);
+    await page.getByRole("tab", { name: "All", exact: true }).click();
     await expect(page.getByRole("columnheader")).toHaveText(["User", "Status", "Role", "Actions"]);
     await expect(page.getByTestId("key-row").filter({ hasText: "Olive Owner" })).toContainText("Owner");
     // The signed-in owner cannot revoke themselves, and the old always-open mint card and signed-in card are gone.
@@ -107,15 +110,16 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await page.getByRole("tab", { name: "All" }).click();
 
     // Cancel closes the modal without adding anything.
-    await page.getByRole("button", { name: "Add users" }).click();
-    let dialog = page.getByRole("dialog", { name: "Add users" });
+    await page.getByRole("button", { name: "Add API key" }).click();
+    let dialog = page.getByRole("dialog", { name: "Add API or agent key" });
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
 
     const name = `Settings E ${Date.now()}`;
-    await page.getByRole("button", { name: "Add users" }).click();
-    dialog = page.getByRole("dialog", { name: "Add users" });
+    await page.getByRole("button", { name: "Add API key" }).click();
+    dialog = page.getByRole("dialog", { name: "Add API or agent key" });
+    await chooseOption(page, dialog.getByLabel("Type", { exact: true }), "Person");
     await dialog.getByLabel("Name", { exact: true }).fill(name);
     await dialog.getByRole("button", { name: "Add user", exact: true }).click();
     const key = dialog.getByTestId("minted-key");
@@ -129,6 +133,7 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await expect(dialog).toHaveCount(0);
     expect(await page.evaluate((s) => document.documentElement.innerHTML.includes(s), secret)).toBe(false);
     await page.reload();
+    await page.getByRole("tab", { name: "All", exact: true }).click();
     expect(await page.evaluate((s) => document.documentElement.innerHTML.includes(s), secret)).toBe(false);
 
     // Revoke it from the row's "..." menu, after a confirmation.
@@ -147,7 +152,7 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await signIn(page, loadFixture().keys.owner);
     await page.goto("/approvals");
     await expect(page.getByRole("heading", { name: "Approvals", level: 1 })).toBeVisible();
-    await expect(page.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Approvals" })).toBeVisible();
+    await expect(menuColumn(page).getByRole("link", { name: /^Approvals/ })).toBeVisible();
     await expect(page.getByRole("link", { name: "View" }).first()).toBeVisible();
     await expect(page.getByText(/^(pending|approved|rejected|executed|failed|expired)$/)).toHaveCount(0);
   });
@@ -158,13 +163,13 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await page.goto("/settings/general");
     const menu = page.getByRole("navigation", { name: "Settings", exact: true });
     await expect(menu.getByRole("link", { name: "General" })).toBeVisible();
-    for (const label of ["Organization", "Users and permissions", "Payouts", "Partner billing"]) {
+    for (const label of ["Organization", "Users and permissions", "People and access", "Plan and billing", "Payouts", "Partner billing"]) {
       await expect(menu.getByRole("link", { name: label, exact: true })).toHaveCount(0);
     }
     for (const url of ["/keys", "/settings/plan", "/settings/billing", "/settings/payouts", "/settings/partner-billing"]) {
       await page.goto(url);
       await expect(page.getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Add users" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Add API key" })).toHaveCount(0);
     }
 
     await signIn(page, fx.keys.agent);

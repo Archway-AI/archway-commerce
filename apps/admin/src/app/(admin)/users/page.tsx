@@ -18,6 +18,7 @@ export default async function UsersPage() {
   return (
     <StaffManager
       records={keys}
+      partial={keysRes.ok && !!keysRes.data.pageInfo?.hasNextPage}
       error={keysRes.ok ? undefined : keysRes.error}
       currentPrincipalId={keys.find((k) => k.id === principal.id)?.principalId ?? principal.id}
       currentUserName={principal.name}

@@ -61,7 +61,7 @@ const STALE = /^Version conflict\b/;
 
 /** Merchant text for engine refusals that arrive as a bare code, never as a sentence. Keyed by the code. */
 const REFUSALS: Record<string, string> = {
-  request_failed: "The engine could not complete that request. Reload the order to see where it stands before you try again.",
+  request_failed: "The engine could not complete that request. Reload the page to see where it stands before you try again.",
   request_rejected: "An approver rejected this request.",
   request_expired: "This request expired before it ran. Start it again.",
   request_closed: "This request was closed without running.",

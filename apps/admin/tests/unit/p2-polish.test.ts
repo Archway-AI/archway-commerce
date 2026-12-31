@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { MetricsStrip } from "../../src/components/metrics-strip.tsx";
+import { OrderMetrics } from "../../src/app/(admin)/orders/order-metrics.tsx";
 import { effectiveGiftCardStatus, giftCardStatusBadge } from "../../src/lib/gift-cards.ts";
 
 vi.mock("next/navigation", () => ({
@@ -12,20 +12,16 @@ vi.mock("next/navigation", () => ({
 
 
 describe("P2 polish: 1280px metric legibility, Settings return-arrow label, and effective gift-card status", () => {
-  it("does not apply single-line truncate to MetricsStrip labels so long labels remain legible at 1280px", () => {
+  it("does not apply single-line truncate to MetricStrip labels so long labels remain legible at 1280px", () => {
     const html = renderToStaticMarkup(
-      createElement(MetricsStrip, {
-        range: "30d",
-        ranges: [{ key: "30d", label: "Last 30 days" }],
-        basePath: "/orders",
-        params: {},
-        metrics: [
-          { label: "Orders", value: "25", spark: [1, 2] },
-          { label: "Order to fulfillment time", value: "No data", empty: true },
-        ],
+      createElement(OrderMetrics, {
+        range: "Last 30 days",
+        refunds: 2, checks: 4, summary: { openUnfulfilledCount: 6, ordersCount: 25, itemsOrdered: 89, returnsCount: 3, fulfilledCount: 19, daily: [] },
       }),
     );
-    expect(html).toContain("Order to fulfillment time");
+    for (const [label, value] of [["To pack", 6], ["Refund waiting", 2], ["Payments to check", 4]]) {
+      expect(html).toMatch(new RegExp(`>${label}</dt>.*?>${value}</span></dd>`));
+    }
     expect(html).not.toMatch(/<dt[^>]*class="[^"]*\btruncate\b/);
   });
 
@@ -39,4 +35,10 @@ describe("P2 polish: 1280px metric legibility, Settings return-arrow label, and 
     expect(giftCardStatusBadge("active")).toEqual({ label: "Enabled", tone: "success" });
     expect(giftCardStatusBadge("disabled")).toEqual({ label: "Disabled", tone: "neutral" });
   });
+});
+
+it("keeps partial approval reads and unfinished payment checks unknown", () => {
+  const html = renderToStaticMarkup(createElement(OrderMetrics, { range: "Today", summary: null, refunds: null, checks: null }));
+  expect(html).not.toContain(">0<");
+  expect(html).toContain("Refund waiting");
 });

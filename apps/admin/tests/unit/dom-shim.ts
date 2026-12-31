@@ -13,6 +13,9 @@ export class NodeShim {
   scrollTop = 0;
   style: Record<string, string> = {};
   constructor(doc: DocShim) { this.ownerDocument = doc; }
+  closest(tag: string): NodeShim | null {
+    return this.tagName.toLowerCase() === tag.toLowerCase() ? this : this.parentNode?.closest(tag) ?? null;
+  }
   get firstChild(): NodeShim | null { return this.childNodes[0] ?? null; }
   get lastChild(): NodeShim | null { return this.childNodes.at(-1) ?? null; }
   get nextSibling(): NodeShim | null {

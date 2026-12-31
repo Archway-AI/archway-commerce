@@ -22,6 +22,9 @@ async function handle(
     return NextResponse.json({ error: problem.error }, { status: problem.status });
   }
   const reqUrl = new URL(request.url);
+  const spreadsheet = request.method === "GET" && path.length === 2 && path[0] === "orders" &&
+    path[1] === "export.csv" && reqUrl.searchParams.get("adminEncoding") === "utf8-bom";
+  if (spreadsheet) reqUrl.searchParams.delete("adminEncoding");
   const enginePath = `/${path.map(encodeURIComponent).join("/")}${reqUrl.search}`;
 
   // Pass multipart uploads straight through to the engine (used by POST /media/upload).
@@ -44,6 +47,7 @@ async function handle(
     const headers: Record<string, string> = {};
     const reqId = upstream.headers.get("x-governance-request");
     if (reqId) headers["x-governance-request"] = reqId;
+    if (upstream.status === 204) return new NextResponse(null, { status: 204, headers });
     return NextResponse.json(json ?? { error: `Engine returned HTTP ${upstream.status}` }, { status: upstream.status, headers });
   }
 
@@ -54,7 +58,13 @@ async function handle(
         void upstream.body?.cancel().catch(() => {});
         return NextResponse.json({ error: `Engine returned HTTP ${upstream.status}` }, { status: upstream.status });
       }
-      return new Response(upstream.body, {
+      // Spreadsheet readers use a UTF-8 signature to detect the encoding. Keep every escaped cell intact.
+      const stream = spreadsheet && upstream.body
+        ? upstream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+            start(controller) { controller.enqueue(Uint8Array.of(0xef, 0xbb, 0xbf)); },
+          }))
+        : upstream.body;
+      return new Response(stream, {
         status: upstream.status,
         headers: {
           "cache-control": "private, no-store",
@@ -97,6 +107,7 @@ async function handle(
     );
   }
 
+  if (result.status === 204) return new NextResponse(null, { status: 204, headers });
   return NextResponse.json(result.data, { status: result.status, headers });
 }
 

@@ -1,0 +1,5 @@
+.commerce-login .aui-lone { justify-content: center; }
+.commerce-login .aui-lone header { justify-content: center; padding-bottom: 0; }
+.commerce-login .aui-lone header svg { width: 40px; height: 40px; padding: 7px; border-radius: 8px; background: var(--ds-foreground); color: var(--ds-ground); }
+.commerce-login .aui-lone main { margin: 0 auto; width: min(27rem, 100%); }
+.commerce-login .aui-lone main > div { margin-top: 0; }

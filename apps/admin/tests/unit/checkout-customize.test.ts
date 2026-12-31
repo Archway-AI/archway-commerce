@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { moveBlock, type CheckoutBlock } from "../../src/app/(admin)/settings/checkout/theme/checkout-blocks.ts";
 import { Preview } from "../../src/app/(admin)/settings/checkout/theme/checkout-preview.tsx";
 import { asValues, contrastIssue, themeBody } from "../../src/app/(admin)/settings/checkout/theme/theme-model.ts";
@@ -95,4 +95,26 @@ it("keeps checkout blocks on the people-only GET and PUT routes", () => {
   }
   expect(proxyPathProblem(["checkout-blocks"], "PATCH", "owner")?.status).toBe(403);
   expect(proxyPathProblem(["checkout-blocks", "other"], "GET", "owner")?.status).toBe(403);
+});
+
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
+
+it("shows the page blocks in Look with select controls for the theme", async () => {
+  const { ThemeForm } = await import("../../src/app/(admin)/settings/checkout/theme/theme-form.tsx");
+  const theme = { ...light, colorScheme: "light" as const };
+  const html = renderToStaticMarkup(createElement(ThemeForm, {
+    data: { theme, defaultTheme: theme, version: 1 }, placements: { blocks: [grid], version: 1 },
+  }));
+  expect(html).toContain("Blocks on this page");
+  expect(html).toContain('id="theme-colorScheme"');
+  expect(html).toContain("Buttons and links");
+  expect(html).not.toContain("Live preview");
+});
+
+it("offers only installed checkout providers with order access", async () => {
+  const { providerOptions } = await import("../../src/app/(admin)/settings/checkout/theme/checkout-blocks.ts");
+  const apps = [null, ["read_products"], ["read_orders"], ["write_orders"]].map((scopes, i) => ({
+    id: String(i), title: "Provider " + i, appUrl: "https://example.com", installation: scopes ? { grantedScopes: scopes } : null,
+  }));
+  expect(providerOptions(apps)).toEqual([{ value: "2", label: "Provider 2" }, { value: "3", label: "Provider 3" }]);
 });

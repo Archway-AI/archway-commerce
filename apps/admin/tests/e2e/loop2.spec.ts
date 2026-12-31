@@ -11,25 +11,25 @@ test.describe("LOOP2 products and discounts", () => {
     await page.goto("/products/new");
     await page.getByLabel("Title", { exact: true }).fill("Loop2 Mug");
     await page.getByLabel(/^Price for/).fill("19.99");
-    await page.getByLabel(/^Compare-at price for/).fill("24.99");
+    await page.getByLabel(/^Before price for/).fill("24.99");
     await page.getByLabel(/^Cost per item for/).fill("8.00");
     await page.getByLabel(/^SKU for/).fill("LOOP2-MUG");
     await page.getByLabel(/^Barcode for/).fill("0123456789012");
     await page.getByLabel(/^Shipping weight for/).fill("350");
     await page.getByLabel(/^Quantity at Warehouse/).fill("12");
-    await page.getByRole("button", { name: "Create product" }).click();
+    await page.getByRole("button", { name: "Create active product", exact: true }).click();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+$/);
     await expect(page.getByLabel(/^Price for/)).toHaveValue("19.99");
-    await expect(page.getByLabel(/^Compare-at price for/)).toHaveValue("24.99");
+    await expect(page.getByLabel(/^Before price for/)).toHaveValue("24.99");
     await expect(page.getByLabel(/^Cost per item for/)).toHaveValue("8.00");
     await expect(page.getByLabel(/^SKU for/)).toHaveValue("LOOP2-MUG");
     await expect(page.getByLabel(/^Barcode for/)).toHaveValue("0123456789012");
-    await expect(page.getByLabel(/^Available for/)).toHaveValue("12");
+    await expect(page.getByLabel(/^Ready to sell at Warehouse for/)).toHaveValue("12");
     await shoot(page, "loop2-product-saved", page.url());
 
-    // The list says "12 in stock".
+    // The list says "12 ready to sell".
     await page.goto("/products");
-    await expect(page.getByRole("row", { name: /Loop2 Mug/ })).toContainText("12 in stock");
+    await expect(page.getByRole("row", { name: /Loop2 Mug/ })).toContainText("12 ready to sell");
   });
 
   test("Add product with options sends every variant's price and stock", async ({ page }) => {
@@ -38,36 +38,43 @@ test.describe("LOOP2 products and discounts", () => {
     await page.getByLabel("Title", { exact: true }).fill("Loop2 Tee");
     await page.getByLabel(/^Price for/).fill("30.00");
     await page.getByRole("button", { name: "Add options like size or color" }).click();
-    await page.getByLabel(/^Add value for/).fill("S, M");
-    await page.getByRole("button", { name: "Add", exact: true }).click();
+    await page.getByLabel("Option values").fill("S, M");
+    await page.getByLabel("Option values").press("Enter");
     await expect(page.getByTestId("variant-grid")).toContainText("S");
-    await page.getByLabel("Grid price for M").fill("32.00");
     await page.getByRole("button", { name: "M", exact: true }).click();
-    await page.getByLabel(/^Quantity at Warehouse for M/).fill("4");
-    await page.getByRole("button", { name: "Create product" }).click();
+    const variant = page.getByRole("dialog", { name: "Loop2 Tee, M" });
+    await variant.getByLabel("Price for M", { exact: true }).fill("32.00");
+    await variant.getByRole("button", { name: "Done" }).click();
+    await page.getByLabel("Grid quantity at Warehouse for M", { exact: true }).fill("4");
+    await page.getByRole("button", { name: "Create active product", exact: true }).click();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+$/);
-    await expect(page.getByLabel("Grid price for S")).toHaveValue("30.00");
-    await expect(page.getByLabel("Grid price for M")).toHaveValue("32.00");
-    await expect(page.getByLabel("Grid available for M")).toHaveValue("4");
+    await expect(page.getByLabel("Grid price for S")).toHaveText("$30.00");
+    await expect(page.getByLabel("Grid price for M")).toHaveText("$32.00");
+    await expect(page.getByLabel("Ready to sell in grid for M")).toHaveText("4");
   });
 
   test("media: add by URL, caption, reorder, remove", async ({ page }) => {
     await signIn(page, fx.keys.owner);
     await page.goto("/products/new");
     await page.getByLabel("Title", { exact: true }).fill("Loop2 Lamp");
-    await page.getByRole("button", { name: "Add from URL" }).click();
+    await page.getByLabel(/^Price for/).fill("0");
+    const photos = page.getByRole("dialog", { name: "Photos" });
     for (const n of [1, 2]) {
-      if (n === 2) await page.getByRole("button", { name: "Add from URL" }).click();
+      await page.getByRole("button", { name: "Add media" }).click();
+      await photos.getByRole("button", { name: "Add from URL" }).click();
       await page.getByLabel("Image URL").fill(`https://cdn.example.com/lamp-${n}.png`);
       await page.getByRole("button", { name: "Add", exact: true }).click();
+      if (n === 1) await photos.getByRole("button", { name: "Done" }).click();
     }
-    await page.getByLabel("Alt text for image 2").fill("Side view");
-    await page.getByRole("button", { name: "Move image 2 earlier" }).click();
-    await page.getByRole("button", { name: "Create product" }).click();
+    await photos.getByLabel("Alt text for photo 2").fill("Side view");
+    await photos.getByRole("button", { name: "Move up" }).click();
+    await photos.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("button", { name: "Create active product", exact: true }).click();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+$/);
     await expect(page.getByTestId("media-tile")).toHaveCount(2);
-    await expect(page.getByLabel("Alt text for image 1")).toHaveValue("Side view");
-    await page.getByRole("button", { name: "Remove image 1" }).click();
+    await page.getByTestId("media-tile").first().getByRole("button", { name: /Edit photos/ }).click();
+    await expect(photos.getByLabel("Alt text for photo 1")).toHaveValue("Side view");
+    await photos.getByRole("button", { name: "Remove", exact: true }).click();
     await expect(page.getByTestId("media-tile")).toHaveCount(1);
   });
 
@@ -87,16 +94,18 @@ test.describe("LOOP2 products and discounts", () => {
     await page.getByLabel("Discount value").fill("15");
     await page.getByLabel("Search products").fill("Heavyweight");
     await page.getByRole("option", { name: /Heavyweight Cotton Tee/ }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Additional limits", exact: true }).click();
     await page.getByText("Minimum quantity of items").click();
     await page.getByLabel("Minimum quantity", { exact: true }).fill("2");
-    await page.getByText("Limit number of times this discount can be used in total").click();
+    await page.getByText("Limit how often it can be used").click();
     await page.getByLabel("Total uses").fill("5");
-    await page.getByText("Limit to one use per customer").click();
+    await page.getByText("Once per customer").click();
+    await page.getByText(/Works with other discounts/).click();
     await page.getByText("Order discounts").click();
-    await page.getByText("Set end date").click();
     await page.getByLabel("End date and time").fill("2031-01-31T12:00");
     await expect(page.getByTestId("discount-summary")).toContainText("Minimum purchase of 2 items");
-    await page.getByRole("button", { name: "Save discount" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
     await expect(page.getByRole("heading", { name: "LOOP2TEE" })).toBeVisible();
     await expect(page.getByTestId("picker-products")).toContainText("Heavyweight Cotton Tee");
@@ -110,11 +119,12 @@ test.describe("LOOP2 products and discounts", () => {
     await signIn(page, fx.keys.owner);
     await page.goto("/discounts/new?type=shipping");
     await page.locator("#disc-code").fill("LOOP2SHIP");
-    await page.getByText("Selected countries").click();
+    await page.getByLabel("Countries", { exact: true }).click();
+      await page.getByRole("option", { name: "Selected countries" }).click();
     await page.getByLabel("Country codes").fill("ca, us");
     await page.getByText("Exclude shipping rates over a certain amount").click();
     await page.getByLabel("Maximum shipping rate").fill("20");
-    await page.getByRole("button", { name: "Save discount" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
     await expect(page.getByLabel("Country codes")).toHaveValue("CA, US");
     await expect(page.getByLabel("Maximum shipping rate")).toHaveValue("20.00");
@@ -126,16 +136,17 @@ test.describe("LOOP2 products and discounts", () => {
     await page.getByRole("option", { name: /Heavyweight Cotton Tee/ }).click();
     await page.getByLabel("Search products to get").fill("Heavyweight");
     await page.getByRole("option", { name: /Heavyweight Cotton Tee/ }).click();
-    await page.getByRole("button", { name: "Save discount" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
+    await page.getByRole("button", { name: "Edit Customer buys" }).click();
     await expect(page.getByLabel("Buy quantity")).toHaveValue("2");
 
     await page.goto("/discounts/new?type=order");
     await page.locator("#disc-code").fill("LOOP2ORDER");
     await page.getByLabel("Discount value").fill("10");
-    await page.getByText("Minimum purchase amount").click();
+    await page.getByText(/Order is at least/).click();
     await page.getByLabel("Minimum amount").fill("50");
-    await page.getByRole("button", { name: "Save discount" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
     await expect(page.getByLabel("Minimum amount")).toHaveValue("50.00");
   });

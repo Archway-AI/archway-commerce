@@ -20,15 +20,22 @@ export async function GET(request: Request) {
   if (invoice && (orders.includes(",") || only)) return NextResponse.json({ error: "Choose one order." }, { status: 400 });
   const target = invoice ? `/orders/${encodeURIComponent(orders)}/invoice`
     : !orders.includes(",") ? `/orders/${encodeURIComponent(orders)}/packing-slip.html${only ? `?fulfillmentOrderId=${only}` : ""}` : `/packing-slips/print?orders=${encodeURIComponent(orders)}`;
+  function failed(status: number, error: string) {
+    if (!invoice && !only && /^\d+$/.test(orders) && url.searchParams.get("fromOrder") === "1" &&
+        (status === 404 || status >= 500)) {
+      return new Response(null, { status: 303, headers: { Location: `/orders/${orders}?packingSlips=failed`, "Cache-Control": "no-store" } });
+    }
+    return NextResponse.json({ error }, { status });
+  }
   let res: Response;
   try {
     res = await engineOrgRequest(session, target, { accept: "text/html", signal: request.signal });
   } catch {
-    return NextResponse.json({ error: "Commerce engine is unreachable." }, { status: 503 });
+    return failed(503, "Commerce engine is unreachable.");
   }
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null;
-    return NextResponse.json({ error: body?.error ?? `Engine returned ${res.status}` }, { status: res.status });
+    return failed(res.status, body?.error ?? `Engine returned ${res.status}`);
   }
   return new Response(await res.text(), {
     status: 200,

@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+
 import { notFound, redirect } from "next/navigation";
 import { CONTENT_AREAS, isContentArea } from "@/lib/cms.ts";
 import { readContentList } from "@/lib/cms-reads.ts";
@@ -18,16 +18,7 @@ export default async function ContentIndex({ params, searchParams }: {
 }) {
   const { area } = await params;
   if (area === "articles") redirect("/content/blog-posts");
-  if (isSiteTab(area)) return (
-    <>
-      <SiteList tab={area} searchParams={await searchParams} />
-      {area === "menus" && (
-        <nav aria-label="Menu tools" className="mt-3 text-right text-[13px]">
-          <Link href="/content/redirects" className="font-medium underline underline-offset-4">Manage URL redirects</Link>
-        </nav>
-      )}
-    </>
-  );
+  if (isSiteTab(area)) return <SiteList tab={area} searchParams={await searchParams} />;
   if (!isContentArea(area)) notFound();
   const session = await requireServerSession();
   const items = await readContentList(session, area === "landing-pages" ? area : CONTENT_AREAS[area].resource);

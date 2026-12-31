@@ -48,10 +48,11 @@ describe("staff roles (db/0868)", () => {
 
   it("summarises an owner, a legacy staff key and a scoped key", () => {
     expect(accessSummary(rec({ id: "o", role: "owner", display: "O" })).label).toBe("Full access");
-    expect(accessSummary(rec({ id: "s", role: "staff", display: "S" }))).toEqual({ label: "Full staff access", scopes: [] });
-    expect(accessSummary(rec({ id: "f", role: "staff", display: "F", scopes: ["finance"] }))).toEqual({ label: "Full staff access", scopes: ["finance"] });
+    expect(accessSummary(rec({ id: "s", role: "staff", display: "S" }))).toEqual({ label: "Admin", scopes: [] });
+    expect(accessSummary(rec({ id: "f", role: "staff", display: "F", scopes: ["finance"] }))).toEqual({ label: "Admin", scopes: ["finance"] });
     expect(accessSummary(rec({ id: "p", role: "staff", display: "P", permissionMode: "scoped", scopes: ["read_orders", "read_customers", "read_products", "read_fulfillments"] })).label).toBe("Customer support (read-only)");
-    expect(accessSummary(rec({ id: "c", role: "staff", display: "C", permissionMode: "scoped", scopes: ["read_reports"] }))).toEqual({ label: "Custom scopes", scopes: ["read_reports"] });
+    expect(accessSummary(rec({ id: "c", role: "staff", display: "C", permissionMode: "scoped", scopes: ["read_reports"] }))).toEqual({ label: "Custom, reports", scopes: ["read_reports"] });
+    expect(accessSummary(rec({ id: "d", role: "staff", display: "D", permissionMode: "scoped", scopes: ["read_orders", "write_orders", "finance"] })).label).toBe("Custom, sales, finance");
   });
 
   it("shows each member's permission mode and scopes in a horizontally scrollable table", async () => {
@@ -60,16 +61,45 @@ describe("staff roles (db/0868)", () => {
       records: [
         rec({ id: "k1", principalId: "p1", role: "owner", display: "Olive Owner" }),
         rec({ id: "k2", principalId: "p2", role: "staff", display: "Lee Legacy" }),
+        rec({ id: "k4", principalId: "p4", role: "staff", display: "Lee Legacy", keyPrefix: "unique_4" }),
         rec({ id: "k3", principalId: "p3", role: "staff", display: "Pat Packer", permissionMode: "scoped", scopes: ["read_orders", "write_orders", "read_fulfillments", "write_fulfillments", "read_inventory"] }),
       ],
       currentPrincipalId: "p1", currentUserName: "Olive Owner", currentUserRole: "owner", storeName: "Archway Goods",
     }));
     expect(out).toMatch(/<div class="[^"]*\boverflow-x-auto\b[^"]*" data-testid="staff-table-scroll"><table[^>]*data-testid="staff-table"/);
-    expect(out).toContain(">Access</th>");
+    expect(out).toMatch(/>Person<.*>Access<.*>Stores<.*Archway Goods/s);
+    expect(out).toContain("OO");
+    expect(out).toContain("People 4");
+    expect(out).toContain("Agent keys 0");
+    expect(out).toContain('aria-expanded="false"');
+    expect(out).toMatch(/<details[^>]*>.*For developers.*cmk_ · Created 2026-01-01 00:00:00 UTC.*<\/details>/);
+    expect(out).toContain('class="block text-xs text-muted">unique_4 · Created 2026-01-01 00:00:00 UTC</span>');
     expect(out).toContain("Full access");
-    expect(out).toContain("Full staff access</span><span class=\"ml-1 text-xs text-muted\">(All staff areas)");
-    expect(out).toContain("Orders &amp; fulfillment packer</span><span class=\"ml-1 text-xs text-muted\">(Scoped)");
+    expect(out).toContain("Admin</span><div hidden=\"\"><span class=\"text-xs text-muted\">Staff · All staff areas");
+    expect(out).toContain("Orders &amp; fulfillment packer</span><div hidden=\"\"><span class=\"text-xs text-muted\">Staff · Scoped");
     expect(out).toContain("Fulfillments and shipping labels: edit");
     expect(out).toContain('aria-label="Scopes for Pat Packer"');
   });
+});
+
+it("keeps every scope available in aligned permission cards", async () => {
+  const { AccessEditor } = await import("../../src/app/(admin)/users/access-editor.tsx");
+  const out = html(createElement(AccessEditor, { detail: true, choice: "custom", scopes: [], onChange: () => {} }));
+  expect(out).not.toContain("<details");
+  for (const scope of RESOURCE_SCOPES) expect(out).toContain(`data-scope="${scope}"`);
+  expect(out).toContain("Sensitive actions");
+  expect(out).toContain("Agent keys only");
+});
+
+it("shows all retained Finance analyst grants when adding staff with custom access", async () => {
+  const { AccessEditor } = await import("../../src/app/(admin)/users/access-editor.tsx");
+  const { ROLE_PRESETS } = await import("../../src/lib/staff-roles.ts");
+  const out = html(createElement(AccessEditor, { choice: "custom", scopes: ROLE_PRESETS.finance_analyst.scopes, onChange: () => {} }));
+  expect(out).not.toContain("<details");
+  expect(out).toContain('group-count-orders">1 of 4');
+  expect(out).toContain('group-count-content">1 of 3');
+  expect(out).toMatch(/Sensitive actions.*1 of 1.*aria-label="Finance"/);
+  for (const scope of ["read_orders", "read_reports", "finance"]) {
+    expect(out).toMatch(new RegExp(`<button(?=[^>]*aria-checked="true")[^>]*data-scope="${scope}"`));
+  }
 });

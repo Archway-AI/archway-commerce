@@ -6,6 +6,7 @@ import {
   filterQuery,
   nextServerSort,
   pageHrefs,
+  visiblePage,
   parseServerSort,
   tabHrefWithSort,
 } from "../../src/lib/index-query.ts";
@@ -94,4 +95,17 @@ describe("server-side sort helpers", () => {
     expect(tabHrefWithSort("/orders", "", "total_desc")).toBe("/orders?sort=total_desc");
     expect(tabHrefWithSort("/orders", "status=open", undefined)).toBe("/orders?status=open");
   });
+});
+
+it("grows a complete local list without losing filters or saving the display limit", () => {
+  const results = Array.from({ length: 12 }, (_, index) => index + 1);
+  const first = visiblePage(results, "/discounts", { status: "active" }, 5);
+  expect(first.items).toEqual([1, 2, 3, 4, 5]);
+  expect(first.moreHref).toBe("/discounts?status=active&shown=10");
+  const last = visiblePage(results, "/discounts", { status: "active", shown: "15" }, 5);
+  expect(last.items).toEqual(results);
+  expect(last.moreHref).toBeUndefined();
+  expect(filterQuery({ status: "active", shown: "10" })).toBe("status=active");
+  expect(visiblePage(results, "/discounts", { shown: "-7" }, 5).items).toEqual(first.items);
+  expect(visiblePage(results, "/discounts", { cursor: "5" }, 5).items).toEqual(results.slice(5));
 });

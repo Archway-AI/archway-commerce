@@ -2,10 +2,9 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
-import { SaveNotice, saveSettings, useSettingsForm, type SaveOutcome } from "../../../../components/settings-kit.tsx";
-import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
+import Link from "next/link";
+import { PolicyEditor } from "./[type]/policy-editor.tsx";
 import { SectionCard } from "../../../../components/settings-screen.tsx";
-import { SaveBar } from "../../../../components/save-bar.tsx";
 import { Badge } from "../../../../components/ui/badge.tsx";
 import { POLICY_ORDER, type PolicyType } from "../../../../lib/settings-form.ts";
 import type { PolicyListResponse } from "../../../../lib/settings-types.ts";
@@ -19,24 +18,10 @@ export function openedValues(list: PolicyListResponse): Values {
   return out;
 }
 
-async function saveAll(current: Values, changed: PolicyType[]): Promise<SaveOutcome> {
-  let outcome: SaveOutcome = { kind: "saved" };
-  const applied: string[] = [];
-  for (const type of changed) {
-    const result = await saveSettings("/policies", "PUT", { type, body: current[type] });
-    if (result.kind === "saved") applied.push(type);
-    if (result.kind !== "saved" && outcome.kind === "saved") outcome = result;
-    if (result.kind === "error") return { ...result, applied };
-    if (result.kind === "conflict") return result;
-  }
-  return outcome;
-}
-
 /** Each written policy links to its dedicated routed editor where Save commits and publishes directly. */
-export function PoliciesForm({ policies }: { policies: PolicyListResponse }) {
+export function PoliciesForm({ policies, combined = false, selected }: { policies: PolicyListResponse; combined?: boolean; selected?: string | undefined }) {
   const router = useRouter();
   const saved = openedValues(policies);
-  const form = useSettingsForm<Values>(saved, (current, changed) => saveAll(current, changed as PolicyType[]));
 
   // Deep links from Customer privacy (#policy-privacy_policy) navigate straight into that policy's routed editor.
   useEffect(() => {
@@ -44,29 +29,36 @@ export function PoliciesForm({ policies }: { policies: PolicyListResponse }) {
     if (type) router.replace(policyHref(type));
   }, [router]);
 
+  const active = WRITTEN_POLICIES.find(({ type }) => type.toLowerCase() === selected);
+  function rows(entries: typeof WRITTEN_POLICIES) {
+    return entries.map(({ type, title }) => {
+      const published = saved[type].trim() !== "";
+      return (
+        <li key={type}>
+          <Link href={combined ? `/settings/return-policy?policy=${type.toLowerCase()}` : policyHref(type)}
+            className="flex items-center gap-3 px-4 py-3 text-sm hover:bg-hover">
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium">{title}</span>
+              <span className="block text-[13px] text-muted">{published ? "Last updated · Not known" : "Not written"}</span>
+            </span>
+            <Badge variant={published ? "success" : "neutral"}>{published ? "Published" : "Not published"}</Badge>
+            <span className="rounded border border-line px-3 py-1 text-[13px] font-medium">{published ? "Edit" : "Write"}</span>
+          </Link>
+        </li>
+      );
+    });
+  }
+
   return (
-    <div className="space-y-4">
-      <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.policy.set" />
-      <SaveNotice outcome={form.outcome} onReload={form.reload} />
-      <SectionCard
-        title="Written policies"
-        description="Select a policy to edit and publish it directly to your online store footer and checkout."
-      >
-        <SummaryList label="Written policies">
-          {WRITTEN_POLICIES.map(({ type, title, help }) => {
-            const published = saved[type].trim() !== "";
-            return (
-              <SummaryRow
-                key={type}
-                label={title}
-                value={help}
-                aside={<Badge variant={published ? "success" : "neutral"}>{published ? "Published" : "No policy set"}</Badge>}
-                href={policyHref(type)}
-              />
-            );
-          })}
-        </SummaryList>
+    <>
+      <SectionCard title="Written policies" description="Linked in the store footer and at checkout" actions={combined && (
+        <Link className="text-[13px] font-medium text-muted hover:underline" href="/settings/policies">All policies</Link>
+      )}>
+        <ul aria-label="Written policies" className="settings-rows divide-y divide-line">
+          {rows(combined ? WRITTEN_POLICIES.slice(0, 4) : WRITTEN_POLICIES)}
+        </ul>
       </SectionCard>
-    </div>
+      {active && <PolicyEditor key={active.type} back="/settings/return-policy" type={active.type} title={active.title} initialBody={saved[active.type]} />}
+    </>
   );
 }

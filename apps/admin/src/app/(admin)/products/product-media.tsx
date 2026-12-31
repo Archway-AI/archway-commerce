@@ -2,13 +2,14 @@
 
 // Upload images, videos and 3D models or add them by URL, then edit alt text and posters, reorder or remove them.
 import { useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
-import { ArrowLeft, ArrowRight, Box, Download, ExternalLink, Film, Plus, Upload, X } from "lucide-react";
+import { SidePanel } from "@archwayai/ui/ui";
+import { Box, Download, ExternalLink, Film, Plus, Upload } from "lucide-react";
 import { Badge } from "../../../components/ui/badge.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import { Input } from "../../../components/ui/input.tsx";
 import type { ProductMediaItem } from "../../../lib/engine-types.ts";
 import {
-  addExternalVideo, addMediaUrl, featuredIndex, isExternalVideoUrl, MEDIA_ACCEPT, mediaKind, mediaKindName, mediaPreviewUrl, mediaThumbUrl, moveMedia, POSTER_ERROR,
+  addExternalVideo, addMediaUrl, featuredIndex, isExternalVideoUrl, MEDIA_ACCEPT, mediaKind, mediaKindName, mediaPreviewUrl, mediaThumbUrl, POSTER_ERROR,
   posterUrl, setMediaAlt, setMediaPoster,
 } from "../../../lib/media-list.ts";
 
@@ -64,6 +65,7 @@ function MediaBody({ item, title }: { item: ProductMediaItem; title: string }) {
 const KIND_BADGE = { video: "Video", external_video: "External video", model_3d: "3D model" } as const;
 
 export function ProductMedia({
+  onDraft,
   items,
   title,
   uploading,
@@ -79,6 +81,7 @@ export function ProductMedia({
   saveMode?: "immediate" | "deferred" | undefined;
   onFiles: (e: ChangeEvent<HTMLInputElement>) => void;
   /** The list changed on screen. */
+  onDraft?: (dirty: boolean) => void;
   onChange: (items: ProductMediaItem[]) => void;
   /** The list is final (an add, move or removal, or an alt text left): save it. */
   onCommit: (items: ProductMediaItem[]) => void;
@@ -88,12 +91,19 @@ export function ProductMedia({
   const [url, setUrl] = useState("");
   const [poster, setPoster] = useState("");
   const [adding, setAdding] = useState<"url" | "video" | null>(null);
+  const [selected, setSelected] = useState<number | null>(null);
   const featured = featuredIndex(items);
 
   const commit = (next: ProductMediaItem[]) => {
     onChange(next);
     onCommit(next);
   };
+  function move(from: number, to: number) {
+    const next = [...items];
+    next.splice(to, 0, ...next.splice(from, 1));
+    commit(next);
+    setSelected(to);
+  }
   function addUrl() {
     const result = adding === "video" ? addExternalVideo(items, url, poster, title) : addMediaUrl(items, url, title);
     if (!result.ok) {
@@ -103,11 +113,13 @@ export function ProductMedia({
     setUrl("");
     setPoster("");
     setAdding(null);
+    onDraft?.(false);
     commit(result.items);
   }
   function openForm(form: "url" | "video") {
     setUrl("");
     setPoster("");
+    onDraft?.(false);
     setAdding((open) => (open === form ? null : form));
   }
   function commitPoster(item: ProductMediaItem) {
@@ -122,9 +134,9 @@ export function ProductMedia({
   };
 
   return (
-    <div className="space-y-2" aria-label="Media" data-testid="product-media">
+    <div className="space-y-2 rounded-lg border border-line bg-[var(--ds-card)] p-4" aria-label="Photos" data-testid="product-media">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[13px] font-semibold text-fg">Media</span>
+        <span className={saveMode === "immediate" ? "text-sm font-semibold text-fg" : "text-sm font-medium text-fg"}>{saveMode === "immediate" ? "Photos" : "Media"}</span>
         <span className="text-xs text-muted" data-testid="media-save-scope">
           {saveMode === "immediate"
             ? "Media changes save immediately and are not undone by Discard."
@@ -136,7 +148,7 @@ export function ProductMedia({
           const kind = mediaKind(m);
           const name = `${mediaKindName(m)} ${idx + 1}`;
           return (
-          <div key={`${m.url}-${idx}`} className={`${kind === "video" ? "w-56" : "w-28"} space-y-1`} data-testid="media-tile" data-media-kind={kind}>
+          <div key={`${m.url}-${idx}`} className={`${kind === "video" ? "w-56" : "w-24"} space-y-1`} data-testid="media-tile" data-media-kind={kind}>
             <div className="group relative overflow-hidden rounded-[var(--radius-md)] border border-line bg-surface">
               <MediaBody item={m} title={title} />
               <div className="pointer-events-none absolute left-1 top-1 flex flex-col items-start gap-1">
@@ -144,91 +156,77 @@ export function ProductMedia({
                   <Badge variant="neutral" className="bg-bg/90 text-[10px] font-medium">{KIND_BADGE[kind]}</Badge>
                 )}
                 {idx === featured && (
-                  <Badge variant="neutral" data-testid="featured-media-badge" className="bg-bg/90 text-[10px] font-medium">Featured</Badge>
+                  <Badge variant="neutral" data-testid="featured-media-badge" className="sr-only">Featured</Badge>
                 )}
               </div>
-              <button
-                type="button"
-                aria-label={`Remove ${name}`}
-                onClick={() => commit(items.filter((_, i) => i !== idx))}
-                className="absolute right-1 top-1 flex size-5 cursor-pointer items-center justify-center rounded-full bg-fg/80 text-bg"
-              >
-                <X className="size-3" aria-hidden />
-              </button>
-            </div>
-            <Input
-              aria-label={`Alt text for ${name}`}
-              placeholder="Alt text"
-              value={m.alt ?? ""}
-              onChange={(e) => onChange(setMediaAlt(items, idx, e.target.value))}
-              onBlur={() => onCommit(items)}
-              className="h-7 text-xs"
-            />
-            {kind !== "image" && (
-              <Input
-                aria-label={`Poster URL for ${name}`}
-                placeholder="Poster URL"
-                value={m.previewUrl ?? ""}
-                onChange={(e) => onChange(setMediaPoster(items, idx, e.target.value))}
-                onBlur={() => commitPoster(m)}
-                className="h-7 text-xs"
-              />
-            )}
-            <div className="flex justify-between">
-              <button
-                type="button"
-                aria-label={`Move ${name} earlier`}
-                disabled={idx === 0}
-                onClick={() => commit(moveMedia(items, idx, -1))}
-                className="cursor-pointer rounded p-0.5 text-muted hover:text-fg disabled:opacity-30"
-              >
-                <ArrowLeft className="size-3.5" aria-hidden />
-              </button>
-              <button
-                type="button"
-                aria-label={`Move ${name} later`}
-                disabled={idx === items.length - 1}
-                onClick={() => commit(moveMedia(items, idx, 1))}
-                className="cursor-pointer rounded p-0.5 text-muted hover:text-fg disabled:opacity-30"
-              >
-                <ArrowRight className="size-3.5" aria-hidden />
+              <button type="button" disabled={uploading} aria-label={`Edit photos · ${name}`} onClick={() => setSelected(idx)}
+                className={kind === "image" ? "absolute inset-0 cursor-pointer" : "absolute right-1 top-1 rounded bg-bg px-2 text-xs"}>
+                {kind !== "image" && "Edit"}
               </button>
             </div>
           </div>
           );
         })}
-        <input ref={fileRef} type="file" accept={MEDIA_ACCEPT} multiple aria-label="Upload product media" onChange={onFiles} className="sr-only" />
-        <div className="flex gap-2">
+        <input disabled={uploading} ref={fileRef} type="file" accept={MEDIA_ACCEPT} multiple aria-label="Upload product media" onChange={onFiles} className="sr-only" />
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             disabled={uploading}
-            onClick={() => fileRef.current?.click()}
+            onClick={() => setSelected(items.length)}
             data-archway-action="cm.file.create"
             aria-label="Add media"
             className="flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--radius-sm)] border border-dashed border-line-strong bg-surface text-xs text-muted hover:border-fg hover:bg-hover hover:text-fg disabled:opacity-50"
           >
             {uploading ? <Upload className="size-4 animate-pulse" aria-hidden /> : <Plus className="size-5" aria-hidden />}
-            <span>{uploading ? "Uploading..." : "Upload new"}</span>
+
           </button>
+        </div>
+      </div>
+      {selected !== null && (
+        <SidePanel title="Photos" onClose={() => setSelected(null)}
+          footer={<Button type="button" onClick={() => setSelected(null)}>Done</Button>}>
+          <fieldset disabled={uploading} aria-busy={uploading} className="min-w-0 space-y-4">
+            {saveMode === "immediate" && <p className="text-sm text-muted">Media changes save immediately and are not undone by Discard.</p>}
+            {items[selected] && <>
+              <MediaBody item={items[selected]} title={title} />
+              <label className="grid gap-1 text-[13px] font-medium [&_input]:font-normal">Alt text
+                <Input aria-label={`Alt text for photo ${selected + 1}`} value={items[selected].alt ?? ""}
+                  onChange={e => onChange(setMediaAlt(items, selected, e.target.value))} onBlur={() => onCommit(items)} />
+              </label>
+              {mediaKind(items[selected]) !== "image" && <label className="grid gap-1 text-sm">Poster URL
+                <Input value={items[selected].previewUrl ?? ""}
+                  onChange={e => onChange(setMediaPoster(items, selected, e.target.value))}
+                  onBlur={() => commitPoster(items[selected]!)} />
+              </label>}
+              <div className="flex flex-wrap gap-2">
+                {mediaKind(items[selected]) === "image" && selected !== featured &&
+                  <Button variant="secondary" type="button" onClick={() => move(selected, 0)}>Choose primary photo</Button>}
+                {selected > 0 && <Button variant="secondary" type="button" onClick={() => move(selected, selected - 1)}>Move up</Button>}
+                {selected < items.length - 1 && <Button variant="secondary" type="button" onClick={() => move(selected, selected + 1)}>Move down</Button>}
+                <Button variant="secondary" type="button" onClick={() => {
+                  commit(items.filter((_, i) => i !== selected));
+                  setSelected(null);
+                }}>Remove</Button>
+              </div>
+            </>}
+            <Button type="button" variant="secondary" disabled={uploading} onClick={() => fileRef.current?.click()}>Upload photo</Button>
+      <div className="flex flex-wrap gap-3">
           <button
             type="button"
             onClick={() => openForm("url")}
             aria-expanded={adding === "url"}
-            className="flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--radius-sm)] border border-dashed border-line-strong bg-surface text-xs text-muted hover:border-fg hover:bg-hover hover:text-fg"
+            className="text-xs text-muted underline hover:text-fg"
           >
-            <Plus className="size-5" aria-hidden />
             <span>Add from URL</span>
           </button>
           <button
             type="button"
             onClick={() => openForm("video")}
             aria-expanded={adding === "video"}
-            className="flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--radius-sm)] border border-dashed border-line-strong bg-surface text-xs text-muted hover:border-fg hover:bg-hover hover:text-fg"
+            className="text-xs text-muted underline hover:text-fg"
           >
-            <Film className="size-5" aria-hidden />
             <span>Add video link</span>
           </button>
-        </div>
       </div>
       {adding && (
         <div className="flex max-w-xl flex-wrap gap-1.5 sm:flex-nowrap">
@@ -236,7 +234,7 @@ export function ProductMedia({
             aria-label={adding === "video" ? "Video link" : "Image URL"}
             placeholder={adding === "video" ? "https://www.youtube.com/watch?v=... or https://vimeo.com/..." : "https://example.com/image.jpg"}
             value={url}
-            onChange={(e) => setUrl(e.target.value)}
+            onChange={(e) => { setUrl(e.target.value); onDraft?.(Boolean(e.target.value || poster)); }}
             onKeyDown={onEnter}
           />
           {adding === "video" && (
@@ -244,7 +242,7 @@ export function ProductMedia({
               aria-label="Poster URL (optional)"
               placeholder="Poster URL (optional)"
               value={poster}
-              onChange={(e) => setPoster(e.target.value)}
+              onChange={(e) => { setPoster(e.target.value); onDraft?.(Boolean(e.target.value || url)); }}
               onKeyDown={onEnter}
             />
           )}
@@ -254,6 +252,9 @@ export function ProductMedia({
         </div>
       )}
       <p className="text-xs text-muted">Accepts images (PNG, JPEG, WebP, GIF, AVIF) up to 5 MiB, videos (MP4, WebM) up to 25 MiB, 3D models (GLB, USDZ) up to 20 MiB, and YouTube or Vimeo links.</p>
+          </fieldset>
+        </SidePanel>
+      )}
     </div>
   );
 }

@@ -7,6 +7,8 @@ import {
 import { ALLOWED_PREFIXES, proxyPathProblem } from "../../src/lib/proxy-prefixes.ts";
 import type { SessionData } from "../../src/lib/session.ts";
 
+vi.mock("../../src/app/(admin)/settings/apps/page.tsx", () => ({ default: () => "Installed apps" }));
+vi.mock("../../src/components/editor-panel.tsx", () => ({ EditorPanel: ({ children }: { children: unknown }) => children }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => undefined, refresh: () => undefined }), usePathname: () => "/settings/bulk-operations" }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: vi.fn() }));
 
@@ -56,7 +58,7 @@ describe("a run's row", () => {
 
   it("shows objects, file size and times in plain text, with a dash for what is missing", () => {
     const done = bulkOperationRow(op({}), "UTC");
-    expect(done).toMatchObject({ objects: "1,200 / 300", fileSize: "2.0 KB", created: "Dec 1, 2026, 10:00 AM UTC", completed: "Dec 1, 2026, 10:02 AM UTC", cancelable: false });
+    expect(done).toMatchObject({ objects: "1,200 / 300", fileSize: "2.0 KB", created: "1 Dec 2026, 10:00", completed: "1 Dec 2026, 10:02", cancelable: false });
     expect(bulkOperationRow(op({ status: "running", fileSize: null, completedAt: null }), "UTC")).toMatchObject({ fileSize: "—", completed: "—", cancelable: true });
   });
 
@@ -71,7 +73,7 @@ describe("a run's row", () => {
   it("gives every status a tone", () => {
     expect(statusTone("completed")).toBe("success");
     expect(statusTone("failed")).toBe("danger");
-    expect(statusTone("running")).toBe("info");
+    expect(statusTone("running")).toBe("warning");
   });
 });
 
@@ -116,11 +118,13 @@ describe("the Bulk operations page", () => {
       ],
     }));
     // The title bar takes the page title from <Page>; the page draws no heading or menu of its own.
-    expect(html.match(/<tr class="align-top">/g)).toHaveLength(4);
-    expect(html.match(/>Cancel<\/button>/g)).toHaveLength(2);
+    expect(html.match(/<li class="rounded-lg border border-line text-sm">/g)).toHaveLength(4);
+    expect(html.match(/<dt>Rows<\/dt>/g)).toHaveLength(2);
+    expect(html.match(/>Cancel run<\/button>/g)).toHaveLength(2);
     expect(html).toContain("1,200 / 300");
     expect(html).toContain("INTERNAL_SERVER_ERROR");
-    expect(html).toContain("<details>");
+    expect(html).toContain(">Download</button>");
+    expect(html).toContain('data-slot="disclosure"');
     expect(html).toContain(LONG_QUERY);
     expect(html).not.toContain("<h1");
   });
@@ -129,7 +133,7 @@ describe("the Bulk operations page", () => {
     const { html } = await render(Response.json({ bulkOperations: [] }));
     expect(html).toContain("No bulk operations yet");
     expect(html).toContain("app, staff member, or agent");
-    expect(html).not.toContain("<table");
+    expect(html).not.toContain('class="divide-y divide-line"');
   });
 
   it("keeps the cancel confirmation modal locked while the cancel request is in flight", async () => {
@@ -142,8 +146,14 @@ describe("the Bulk operations page", () => {
     const down = await render(new Error("connect ECONNREFUSED"));
     expect(down.html).toContain('role="alert"');
     expect(down.html).toContain("Something went wrong on our side. Try again in a moment.");
-    expect(down.html).not.toContain("<table");
+    expect(down.html).not.toContain('class="divide-y divide-line"');
     const garbled = await render(Response.json({ nope: true }));
     expect(garbled.html).toContain("The bulk operations could not be read.");
   });
+});
+
+it("distinguishes missing row counts from an empty export", () => {
+  const runs = readBulkOperations({ bulkOperations: [{ ...op({}), objectCount: undefined }, op({ objectCount: 0 })] })!;
+  expect(bulkOperationRow(runs[0]!).objects).toBe("— / 300");
+  expect(bulkOperationRow(runs[1]!).objects).toBe("0 / 300");
 });

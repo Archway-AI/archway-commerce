@@ -86,7 +86,7 @@ describe("notification templates admin API and live delivery", () => {
     assert.equal(otherRes.status, 200);
     const otherBody = await otherRes.json() as { notification: { customized: boolean; subject: string } };
     assert.equal(otherBody.notification.customized, false);
-    assert.equal(otherBody.notification.subject, "Order {{ name }} cancelled");
+    assert.equal(otherBody.notification.subject, "Order {{ name }} was canceled");
 
     // Clean up order_cancelled override
     await w.ok("POST", "/notifications/order_cancelled/revert", {});

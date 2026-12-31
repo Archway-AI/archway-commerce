@@ -1,7 +1,10 @@
 "use client";
 
+import { DialogFooter } from "@archwayai/ui/ui";
 import Link from "next/link";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { AnnounceMerge } from "../merge-result.tsx";
+import { useContext, useEffect, useId, useState } from "react";
 import { X } from "lucide-react";
 import { Card } from "../../../../components/ui.tsx";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
@@ -21,7 +24,10 @@ import {
   type AddressLike,
   type MergeChoices,
 } from "../../../../lib/customer-depth-helpers.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { Button } from "../../../../components/ui/button.tsx";
+import { Combobox } from "../../../../components/ui/combobox.tsx";
+import { TitleSlot } from "../../../../components/frame-page.tsx";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
 
 type ListedCustomer = {
   id: string;
@@ -65,9 +71,9 @@ const LIST_PAGES = 5;
 const MAX_TAGS = 250;
 
 const plainButton =
-  "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50";
+  "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-[13px] font-medium text-fg hover:bg-hover disabled:opacity-50";
 const primaryButton =
-  "rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50";
+  "rounded-[var(--radius-sm)] bg-primary px-3 min-h-8 py-1 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50";
 const inputClass =
   "w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-sm text-fg placeholder:text-dim";
 
@@ -97,6 +103,8 @@ export function MergeClient({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [submittedQuery, setSubmittedQuery] = useState<string | null>(null);
+  const announce = useContext(AnnounceMerge);
+  const router = useRouter();
   const [done, setDone] = useState<{ keptId: string; keptName: string; removedName: string; moved: string[] } | null>(null);
 
   // The customers to pick from: up to five pages of 100. A customer that was redacted has no name, so it is left out.
@@ -124,6 +132,7 @@ export function MergeClient({
           const one = await callAdminApi<CustomerDetail>(`/customers/${encodeURIComponent(seedId)}`);
           if (cancelled) return;
           if (one.ok && one.data && !one.data.redacted) all.push(one.data);
+          else setListError("A selected customer is unavailable. Choose a different customer.");
         }
       }
       all.sort((x, y) => customerLabel(x).localeCompare(customerLabel(y)));
@@ -221,11 +230,13 @@ export function MergeClient({
     setSubmittedQuery(null);
   }
 
-  const kept = preview && a && b ? (preview.resultingCustomerId === a.id ? a : b) : null;
+  const kept = preview && a && b ? (preview.resultingCustomerId === a.id ? a : preview.resultingCustomerId === b.id ? b : null) : null;
   const removed = kept && a && b ? (kept === a ? b : a) : null;
   const { blockers, needsChoice } = splitMergeErrors(preview?.customerMergeErrors ?? []);
   const canMerge =
     Boolean(preview && kept && removed) &&
+    (!noteTouched || choices.note === noteDraft) &&
+    (!tagDraft || tagDraft.length <= MAX_TAGS) &&
     !refreshing &&
     !shown?.error &&
     !busy &&
@@ -233,7 +244,7 @@ export function MergeClient({
     submittedQuery !== previewQuery;
 
   async function merge() {
-    if (!kept || !removed || busy) return;
+    if (!kept || !removed || !canMerge) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -255,12 +266,27 @@ export function MergeClient({
         setPreviewTick((n) => n + 1);
         return;
       }
-      setDone({
-        keptId: res.data.resultingCustomerId,
-        keptName: customerLabel(kept),
-        removedName: customerLabel(removed),
+      const survivor = res.data.resultingCustomerId === kept.id ? kept : res.data.resultingCustomerId === removed.id ? removed : null;
+      if (!survivor || res.status === 202) {
+        setFeedback({ kind: "unknown", message: "Could not confirm which customer was kept. Check Customers before trying again." });
+        return;
+      }
+      setCustomers(current => current?.filter(c => c.id !== (survivor === kept ? removed : kept).id) ?? null);
+      const result = {
+        keptId: survivor.id,
+        keptName: customerLabel(survivor).replace(/ \(([^()]+)\)$/, ", $1"),
+        removedName: customerLabel(survivor === kept ? removed : kept),
         moved: describeMoved(res.data.moved),
-      });
+      };
+      setDone(result);
+      if (announce) {
+        announce(result);
+        router.replace("/customers");
+        router.refresh();
+      }
+    } catch {
+      setConfirmOpen(false);
+      setFeedback({ kind: "unknown", message: "Merge unconfirmed. Check Customers before trying again." });
     } finally {
       setBusy(false);
     }
@@ -276,19 +302,20 @@ export function MergeClient({
   if (done) {
     return (
       <div className="space-y-4">
-        <div role="status" className="banner banner-ok">
+        <div role="status" className="banner banner-ok flex flex-wrap items-center gap-3">
           <p className="font-medium text-fg">Customers merged</p>
           <p className="mt-0.5 text-xs text-muted">
-            {done.removedName} was merged into {done.keptName}.
+            Kept {done.keptName}. Merged from {done.removedName}.
             {done.moved.length > 0 && ` Moved over: ${done.moved.join(", ")}.`}
           </p>
           <Link
             href={`/customers/${done.keptId}`}
-            className="mt-2 inline-block text-xs font-medium text-fg underline underline-offset-4"
+            className={`ml-auto ${plainButton}`}
           >
-            View {customerName(kept ?? {})}
+            Open customer
           </Link>
         </div>
+        <Link href="/customers" className="mr-4 text-sm underline">All customers</Link>
         <button type="button" onClick={startOver} className={plainButton}>
           Merge two more customers
         </button>
@@ -297,7 +324,8 @@ export function MergeClient({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
+      <LeaveGuard dirty={noteTouched || tagDraft !== null || Object.keys(choices).length > 0} />
       <Card title="1. Choose two customers" description="The customer you keep takes over the other one's orders, addresses, store credit and consent history.">
         {listError && (
           <p role="alert" className="text-xs text-danger">
@@ -342,10 +370,11 @@ export function MergeClient({
         </div>
       )}
 
+      {a && b && preview && !kept && <p role="alert">The preview did not identify a customer to keep.</p>}
       {a && b && preview && kept && removed && (
         <>
-          <div role="status" className="banner banner-info">
-            <p className="font-medium text-fg">{customerLabel(kept)} will be kept.</p>
+          <div role="status" className="rounded-lg border border-line bg-surface-subtle p-3 text-sm">
+            <strong>{customerLabel(kept)} will be kept.</strong>
             <p className="mt-0.5 text-xs">
               {customerLabel(removed)} will be deleted. Choosing the other customer&apos;s email below keeps that customer instead.
             </p>
@@ -363,24 +392,24 @@ export function MergeClient({
           )}
 
           <Card
+            flush
             title="2. Choose what to keep"
-            description="Where the two customers differ, pick the value for the merged customer."
             className={refreshing ? "opacity-70" : ""}
           >
             <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-              <table className="w-full min-w-[34rem] text-left text-sm">
+              <table className="w-full table-fixed sm:min-w-[34rem] wrap-anywhere [&_tr>:first-child]:pl-4 [&_tr>:last-child]:pr-4 text-left text-sm">
                 <thead>
                   <tr className="border-b border-line text-xs text-muted">
-                    <th scope="col" className="w-28 py-2 pr-3 font-medium">
+                    <th scope="col" className="w-[28%] py-2 pr-3 font-medium sm:w-44">
                       Field
                     </th>
                     <th scope="col" className="py-2 pr-3 font-medium">
                       {customerName(a)}
-                      {kept === a && <span className="ml-2 rounded-full border border-line px-1.5 py-0.5 text-[10px]">Kept</span>}
+                      {kept === a && ", kept"}
                     </th>
                     <th scope="col" className="py-2 font-medium">
                       {customerName(b)}
-                      {kept === b && <span className="ml-2 rounded-full border border-line px-1.5 py-0.5 text-[10px]">Kept</span>}
+                      {kept === b && ", kept"}
                     </th>
                   </tr>
                 </thead>
@@ -462,7 +491,7 @@ export function MergeClient({
           </Card>
 
           <Card title="3. What will happen">
-            <ul className="list-disc space-y-1 pl-5 text-sm text-fg">
+            <ul className="space-y-1 text-sm text-fg">
               <li>Orders, draft orders and subscriptions of {customerName(removed)} move to {customerName(kept)}.</li>
               <li>Saved addresses move over. An address that already exists is not copied twice.</li>
               <li>Store credit balances add together.</li>
@@ -477,37 +506,34 @@ export function MergeClient({
 
           <GovernedFeedback feedback={feedback} />
 
-          <div className="flex flex-wrap items-center justify-end gap-2">
+          <TitleSlot>
             <Link href="/customers" className={`inline-flex items-center justify-center ${plainButton}`}>
               Cancel
             </Link>
             <button type="button" disabled={!canMerge} onClick={() => setConfirmOpen(true)} className={primaryButton}>
               Merge customers
             </button>
-          </div>
+          </TitleSlot>
         </>
       )}
 
       {!preview && feedback && <GovernedFeedback feedback={feedback} />}
 
-      <ModalDialog open={confirmOpen} onClose={() => (busy ? undefined : setConfirmOpen(false))} title="Merge these customers?">
+      <ModalDialog open={confirmOpen} onClose={() => (busy ? undefined : setConfirmOpen(false))} title="Merge customers?">
         {kept && removed && (
           <div>
-            <p className="text-sm text-fg">
-              {customerLabel(removed)} will be deleted and {customerLabel(kept)} will be kept.
+            <p className="text-sm text-muted wrap-anywhere">
+              Orders, addresses, store credit and consent history move before {customerLabel(removed)} is deleted. You cannot undo this. The merge needs an owner&apos;s approval and may have to wait.
             </p>
-            <p className="mt-2 text-xs text-muted">
-              Orders, addresses, store credit and consent history move to {customerName(kept)}. This cannot be undone. Merging
-              needs an owner&apos;s approval, so it may wait for one.
-            </p>
-            <div className="mt-4 flex justify-end gap-2">
+            <MergeIdentities kept={kept} removed={removed} />
+            <DialogFooter>
               <button type="button" disabled={busy} onClick={() => setConfirmOpen(false)} className={plainButton}>
                 Cancel
               </button>
-              <button type="button" disabled={busy} onClick={merge} className={primaryButton}>
+              <Button type="button" variant="destructive" disabled={!canMerge} onClick={merge}>
                 {busy ? "Merging…" : "Merge customers"}
-              </button>
-            </div>
+              </Button>
+            </DialogFooter>
           </div>
         )}
       </ModalDialog>
@@ -528,49 +554,12 @@ function CustomerPicker({
   otherId: string;
   onChange: (id: string) => void;
 }) {
-  const uid = useId();
-  const [filter, setFilter] = useState("");
-  const options = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    const matches = q ? customers.filter((c) => customerLabel(c).toLowerCase().includes(q)) : customers;
-    const selected = customers.find((c) => c.id === value);
-    return selected && !matches.includes(selected) ? [selected, ...matches] : matches;
-  }, [customers, filter, value]);
-
   return (
-    <div>
-      <label htmlFor={`${uid}-search`} className="mb-1 block text-xs font-medium text-fg">
-        {title}
-      </label>
-      <input
-        id={`${uid}-search`}
-        type="search"
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-        placeholder="Search by name or email"
-        className={inputClass}
-      />
-      <label htmlFor={`${uid}-list`} className="sr-only">
-        {title}: choose a customer
-      </label>
-      <NativeSelect
-        id={`${uid}-list`}
-        size={6}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="mt-2 w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg p-1 text-sm text-fg"
-      >
-        {options.length === 0 && (
-          <option value="" disabled>
-            No customers match
-          </option>
-        )}
-        {options.map((c) => (
-          <option key={c.id} value={c.id} disabled={c.id === otherId}>
-            {customerLabel(c)}
-          </option>
-        ))}
-      </NativeSelect>
+    <div className="min-w-0 space-y-1">
+      <p className="text-[13px] font-medium">{title}</p>
+      <Combobox ariaLabel={title} value={value} onChange={onChange} placeholder="Choose a customer"
+        searchPlaceholder="Search by name or email" emptyText="No customers match"
+        options={customers.filter(c => c.id !== otherId).map(c => ({ value: c.id, label: customerLabel(c) }))} />
     </div>
   );
 }
@@ -603,22 +592,22 @@ function ChoiceRow({
   const asks = forceChoice || (differs && (!bothRequired || (Boolean(aValue?.trim()) && Boolean(bValue?.trim()))));
   return (
     <tr>
-      <th scope="row" className="py-3 pr-3 align-top text-xs font-medium text-muted">
+      <th scope="row" className="py-3 pr-3 align-top text-sm font-medium! text-fg">
         {label}
         {hint && <span className="mt-1 block text-[11px] font-normal text-dim">{hint}</span>}
       </th>
       {asks ? (
         [a, b].map((c) => (
           <td key={c.id} className="py-3 pr-3 align-top">
-            <label className="flex cursor-pointer items-start gap-2">
+            <label className="flex cursor-pointer items-start gap-2 max-sm:flex-col max-sm:gap-1">
               <input
                 type="radio"
                 name={`choice-${label}`}
                 checked={selected === c.id}
                 onChange={() => onChoose(c.id)}
-                className="mt-1"
+                className="mt-1 accent-primary"
               />
-              <span className="min-w-0 break-words text-fg">
+              <span className="min-w-0 max-w-full wrap-anywhere text-fg">
                 {(c === a ? aValue : bValue)?.trim() || <span className="text-muted">Not set</span>}
                 <span className="sr-only">
                   {" "}
@@ -660,7 +649,7 @@ function NoteRow({
   const bNote = b.note?.trim() ?? "";
   return (
     <tr>
-      <th scope="row" className="py-3 pr-3 align-top text-xs font-medium text-muted">
+      <th scope="row" className="py-3 pr-3 align-top text-sm font-medium! text-fg">
         Note
       </th>
       {clash ? (
@@ -682,7 +671,7 @@ function NoteRow({
           <button type="button" onClick={() => onDraft([aNote, bNote].filter(Boolean).join("\n\n"))} className={`${plainButton} mt-2`}>
             Keep both notes
           </button>
-          <label htmlFor={`${id}-note`} className="mb-1 mt-3 block text-xs font-medium text-fg">
+          <label htmlFor={`${id}-note`} className="mb-1 mt-3 block text-[13px] font-medium text-fg">
             Note for the merged customer
           </label>
           <textarea
@@ -696,7 +685,7 @@ function NoteRow({
         </td>
       ) : (
         <td colSpan={2} className="py-3 text-fg">
-          {resulting?.trim() ? <span className="whitespace-pre-wrap break-words">{resulting}</span> : <span className="text-muted">No note</span>}
+          {resulting?.trim() ? <span className="whitespace-pre-wrap break-words">{resulting}</span> : <span className="text-[13px] text-muted">No note</span>}
         </td>
       )}
     </tr>
@@ -719,7 +708,7 @@ function TagsRow({
   const list = tooMany ? editable : resulting;
   return (
     <tr>
-      <th scope="row" className="py-3 pr-3 align-top text-xs font-medium text-muted">
+      <th scope="row" className="py-3 pr-3 align-top text-sm font-medium! text-fg">
         Tags
       </th>
       <td colSpan={2} className="py-3">
@@ -759,5 +748,16 @@ function TagsRow({
         )}
       </td>
     </tr>
+  );
+}
+
+export function MergeIdentities({ kept, removed }: { kept: ListedCustomer; removed: ListedCustomer }) {
+  return (
+    <dl className="mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 px-4 text-[13px] [overflow-wrap:anywhere]">
+      <dt className="text-muted">Keep</dt>
+      <dd className="text-right text-sm">{customerLabel(kept)}</dd>
+      <dt className="text-muted">Merge from</dt>
+      <dd className="text-right text-sm">{customerLabel(removed)}</dd>
+    </dl>
   );
 }

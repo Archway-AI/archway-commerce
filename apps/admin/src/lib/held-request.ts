@@ -69,7 +69,10 @@ function storage(): Storage | null {
 
 /** The stored text of a hold. Storage when it has one; the copy in memory when it has none, which is what a full or blocked storage leaves after a write was refused. */
 function readRaw(prefix: string): string | null {
-  const slot = slotOf(prefix);
+  return readSlot(slotOf(prefix));
+}
+
+function readSlot(slot: string): string | null {
   const s = storage();
   if (s) {
     try {
@@ -80,18 +83,30 @@ function readRaw(prefix: string): string | null {
   return mirror.get(slot) ?? null;
 }
 
+function writeSlot(slot: string, held: Held | null) {
+  const raw = held ? JSON.stringify(held) : null;
+  if (raw) mirror.set(slot, raw); else mirror.delete(slot);
+  const s = storage();
+  if (s) {
+    try { if (raw) s.setItem(slot, raw); else s.removeItem(slot); } catch { /* the copy in memory holds it */ }
+  }
+  for (const listener of listeners) listener();
+}
+
+// Capture the signed-in scope before an asynchronous write. The active store
+// may have changed by the time its reply arrives.
+export function heldSlot(prefix: string) {
+  const slot = slotOf(prefix);
+  return {
+    id: slot,
+    get: () => parseHeld(readSlot(slot)),
+    set: (held: Held | null) => writeSlot(slot, held),
+  };
+}
+
 export const sharedStore: HeldStore = {
   get: (prefix) => parseHeld(readRaw(prefix)),
-  set(prefix, held) {
-    const slot = slotOf(prefix);
-    const raw = held ? JSON.stringify(held) : null;
-    if (raw) mirror.set(slot, raw); else mirror.delete(slot);
-    const s = storage();
-    if (s) {
-      try { if (raw) s.setItem(slot, raw); else s.removeItem(slot); } catch { /* the copy in memory holds it */ }
-    }
-    for (const listener of listeners) listener();
-  },
+  set: (prefix, held) => writeSlot(slotOf(prefix), held),
 };
 
 // What a sign-out leaves of a request's details: a digest, enough to know the same request again and nothing a reader of storage can read.
@@ -108,9 +123,10 @@ function digest(text: string): string {
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
 }
+export const redactedFingerprint = (text: string) => REDACTED + digest(text);
 export const isRedacted = (fingerprint: string) => fingerprint.startsWith(REDACTED);
 /** Is `sent` the request a hold's fingerprint stands for? True for the same text, and for the digest a sign-out left in its place. */
-export const sameFingerprint = (stored: string, sent: string) => stored === sent || (isRedacted(stored) && stored === `${REDACTED}${digest(sent)}`);
+export const sameFingerprint = (stored: string, sent: string) => stored === sent || (isRedacted(stored) && stored === redactedFingerprint(sent));
 
 /**
  * Takes the readable request out of every hold of this tab (the sign-in page runs it on the way in: after a sign-out, an expired session, or a first visit).
@@ -120,7 +136,7 @@ export const sameFingerprint = (stored: string, sent: string) => stored === sent
 export function redactHeldBodies() {
   const redact = (raw: string | null): string | null => {
     const h = parseHeld(raw);
-    return h && !isRedacted(h.fingerprint) ? JSON.stringify({ ...h, fingerprint: `${REDACTED}${digest(h.fingerprint)}` }) : null;
+    return h && !isRedacted(h.fingerprint) ? JSON.stringify({ ...h, fingerprint: redactedFingerprint(h.fingerprint) }) : null;
   };
   for (const [slot, raw] of [...mirror]) {
     const next = redact(raw);

@@ -1,5 +1,6 @@
+import { inDeliveryPanel, productAction } from "./product-delivery.ts";
 import { expect, test, type Page } from "@playwright/test";
-import { ENGINE, engine, loadFixture, proxy, signIn } from "./helpers.ts";
+import { customerTool, ENGINE, engine, loadFixture, proxy, signIn } from "./helpers.ts";
 
 async function storefront(page: Page, query: string, variables: Record<string, unknown> = {}) {
   const response = await page.request.post(`${ENGINE}/api/2026-10/graphql.json`, {
@@ -31,43 +32,56 @@ for (const width of [1440, 1280, 640]) {
       await page.goto(`/products/${product.json.id}`);
       const title = page.getByRole("textbox", { name: "Title", exact: true });
       const bars = page.getByRole("region", { name: "Unsaved changes" });
-      const physical = page.getByRole("switch", { name: /This is a physical product/ });
+      const physical = page.getByRole("checkbox", { name: /This is a physical product/ });
       const care = page.getByRole("textbox", { name: "custom.care value", exact: true });
       await title.fill("");
       await bars.getByRole("button", { name: "Save" }).click();
-      await expect(page.getByText("Add a title and a URL handle.")).toBeVisible();
+      await expect(page.getByText("Add a title and a web address.")).toBeVisible();
       await title.fill(`Knit cap ${tag}`);
-      await physical.click();
+      await inDeliveryPanel(page, () => physical.click());
+      await productAction(page, "Custom fields");
       await page.getByRole("region", { name: "Product metafields" }).getByRole("button", { name: "Add metafield" }).click();
       await page.getByLabel("Metafield key").fill("care");
       await care.fill("Cold wash");
-      await expect(bars).toHaveCount(2);
-      const details = bars.filter({ hasText: "product details" });
+      const done = page.getByRole("dialog").getByRole("button", { name: "Done", exact: true });
+      await done.click();
+      await expect(bars).toHaveCount(1);
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await expect(page.getByRole("menuitem", { name: /^Save .* only$/ })).toHaveCount(2);
+      const details = page.getByRole("menuitem", { name: "Save product details only" });
       const refreshed = page.waitForResponse((response) => response.url().includes(product.json.id) && response.request().headers().rsc === "1");
-      await details.getByRole("button", { name: "Save" }).click();
+      await details.click();
       await refreshed;
-      await expect(page.getByText("Saved product changes.")).toBeVisible();
+      await expect(page.getByText("Changes saved.")).toBeVisible();
       await expect(details).toHaveCount(0);
       await expect(bars).toHaveCount(1);
-      await expect(bars).toContainText(/shipping.*metafields/i);
+      await expect(page.getByTestId("save-bar-note")).toContainText(/shipping.*metafields/i);
+      await productAction(page, "Custom fields");
       await expect(care).toHaveValue("Cold wash");
-      await expect(physical).toHaveAttribute("aria-checked", "false");
+      await done.click();
+      await inDeliveryPanel(page, () => expect(physical).toHaveAttribute("aria-checked", "false"));
       await bars.getByRole("button", { name: "Save" }).press("Enter");
       await expect(bars).toHaveCount(0);
       await page.reload();
+      await productAction(page, "Custom fields");
       await expect(care).toHaveValue("Cold wash");
-      await expect(physical).toHaveAttribute("aria-checked", "false");
+      await done.click();
+      await inDeliveryPanel(page, () => expect(physical).toHaveAttribute("aria-checked", "false"));
       await expect(title).toHaveValue(`Knit cap ${tag}`);
+      await productAction(page, "Custom fields");
       await care.fill("Do not wash");
+      await done.click();
       await title.fill("Another cap");
-      await bars.filter({ hasText: "metafields" }).getByRole("button", { name: "Discard" }).click();
+      await productAction(page, "Discard product settings only");
+      await productAction(page, "Custom fields");
       await expect(care).toHaveValue("Cold wash");
+      await done.click();
       await expect(title).toHaveValue("Another cap");
-      await details.getByRole("button", { name: "Discard" }).click();
+      await bars.getByRole("button", { name: "Discard" }).click();
       await expect(title).toHaveValue(`Knit cap ${tag}`);
     });
 
-    test("17 both product save bars share successful writes and refuse an unseen edit", async ({ page }) => {
+    test("17 both product save actions share successful writes and refuse an unseen edit", async ({ page }) => {
       const tag = crypto.randomUUID().slice(0, 8);
       const product = await proxy(page.request, "post", "/products", {
         title: `Voucher ${tag}`, handle: `voucher-${tag}`, variants: [{ priceMinor: 1500 }],
@@ -76,22 +90,24 @@ for (const width of [1440, 1280, 640]) {
       const path = `/products/${product.json.id}`;
       await page.goto(path);
       const title = page.getByRole("textbox", { name: "Title", exact: true });
-      const gift = page.getByRole("switch", { name: "This product is a gift card" });
+      const gift = page.getByRole("checkbox", { name: "This product is a gift card" });
       const bars = page.getByRole("region", { name: "Unsaved changes" });
-      const details = bars.filter({ hasText: "product details" });
-      const inventory = bars.filter({ hasText: "gift card status" });
-      await gift.click();
+      const details = page.getByRole("menuitem", { name: "Save product details only" });
+      const inventory = page.getByTestId("save-bar-note").filter({ hasText: "gift card status" });
+      await inDeliveryPanel(page, () => gift.click());
       await title.fill(`Gift ${tag}`);
-      await details.getByRole("button", { name: "Save", exact: true }).click();
+      await productAction(page, "Save product details only");
+      await expect(page.getByText("Changes saved.")).toBeVisible();
       await expect(details).toHaveCount(0);
-      await expect(gift).toHaveAttribute("aria-checked", "true");
-      await inventory.getByRole("button", { name: "Save", exact: true }).click();
+      await inDeliveryPanel(page, () => expect(gift).toHaveAttribute("aria-checked", "true"));
+      await expect(inventory).toBeVisible();
+      await bars.getByRole("button", { name: "Save", exact: true }).click();
       await expect(inventory).toHaveCount(0);
       await title.fill(`Credit ${tag}`);
-      await details.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(details).toHaveCount(0);
+      await bars.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(bars).toHaveCount(0);
       await page.reload();
-      await expect(gift).toHaveAttribute("aria-checked", "true");
+      await inDeliveryPanel(page, () => expect(gift).toHaveAttribute("aria-checked", "true"));
       await expect(title).toHaveValue(`Credit ${tag}`);
       const latest = await proxy(page.request, "get", path);
       const external = await page.request.patch(`/api/admin${path}`, {
@@ -99,13 +115,14 @@ for (const width of [1440, 1280, 640]) {
         data: { title: `Revised ${tag}`, expectedVersion: latest.json.version },
       });
       expect(external.status()).toBe(200);
-      await gift.click();
+      await inDeliveryPanel(page, () => gift.click());
       const refused = page.waitForResponse((response) => response.url().endsWith(path) && response.request().method() === "PATCH");
-      await inventory.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(inventory).toBeVisible();
+      await bars.getByRole("button", { name: "Save", exact: true }).click();
       expect((await refused).status()).toBe(409);
       await page.getByRole("alert").getByRole("button", { name: "Reload" }).click();
       await expect(title).toHaveValue(`Revised ${tag}`);
-      await expect(gift).toHaveAttribute("aria-checked", "true");
+      await inDeliveryPanel(page, () => expect(gift).toHaveAttribute("aria-checked", "true"));
     });
 
     test("17 a shipping refresh cannot let a stale details draft overwrite another writer's vendor", async ({ page }) => {
@@ -125,23 +142,24 @@ for (const width of [1440, 1280, 640]) {
         vendor, expectedVersion: product.json.version,
       });
       expect(other.status).toBe(200);
-      await page.getByRole("switch", { name: /This is a physical product/ }).click();
+      await inDeliveryPanel(page, () => page.getByRole("checkbox", { name: /This is a physical product/ }).click());
       const bars = page.getByRole("region", { name: "Unsaved changes" });
-      const inventory = bars.filter({ hasText: "gift card status" });
+      const inventory = page.getByTestId("save-bar-note").filter({ hasText: "gift card status" });
       const refreshed = page.waitForResponse((r) => r.url().includes(path) && r.request().headers().rsc === "1");
-      await inventory.getByRole("button", { name: "Save", exact: true }).click();
+      await productAction(page, "Save product settings only");
       expect((await refreshed).ok()).toBe(true);
       await expect(inventory).toHaveCount(0);
       await expect(title).toHaveValue(`Draft ${tag}`);
 
       const saved = page.waitForResponse((r) => r.url().endsWith(path) && r.request().method() === "PATCH");
-      await bars.filter({ hasText: "product details" }).getByRole("button", { name: "Save", exact: true }).click();
+      await bars.getByRole("button", { name: "Save", exact: true }).click();
       const response = await saved;
       const latest = await proxy(page.request, "get", path);
       expect({
         expectedVersion: response.request().postDataJSON().expectedVersion, status: response.status(), vendor: latest.json.vendor,
       }).toEqual({ expectedVersion: product.json.version, status: 409, vendor });
-      await expect(page.getByText("This product changed since you opened it")).toBeVisible();
+      await expect(page.getByText("This product changed", { exact: true })).toBeVisible();
+      await expect(page.getByRole("alert").filter({ hasText: "This product changed" })).toContainText("Reload the latest values to replace your draft, or keep editing.");
       await expect(page.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
     });
 
@@ -156,9 +174,15 @@ for (const width of [1440, 1280, 640]) {
       const [small, large] = product.json.variants;
       await page.goto(path);
       const inventory = page.getByRole("region", { name: "Inventory settings" });
+      const done = page.getByRole("dialog").getByRole("button", { name: "Done", exact: true });
+      const largeButton = page.getByRole("button", { name: "Large", exact: true });
+      await page.getByRole("button", { name: "Small", exact: true }).click();
       await inventory.getByLabel(/Barcode.*Small/).fill("111");
+      await done.click();
+      await largeButton.click();
       const second = inventory.getByLabel(/Barcode.*Large/);
       await second.fill("222");
+      await done.click();
       const writes: string[] = [];
       await page.route("**/api/inv/variants/*", async (route) => {
         const id = new URL(route.request().url()).pathname.split("/").pop()!;
@@ -167,15 +191,17 @@ for (const width of [1440, 1280, 640]) {
           await route.fulfill({ status: 422, json: { error: "Check the large barcode." } });
         } else await route.continue();
       });
-      const bar = page.getByRole("region", { name: "Unsaved changes" }).filter({ hasText: "shipping" });
+      const bar = page.getByRole("region", { name: "Unsaved changes" });
       const save = bar.getByRole("button", { name: "Save", exact: true });
       const refreshed = page.waitForResponse((r) => r.url().includes(path) && r.request().headers().rsc === "1");
       await save.click();
       await expect(page.getByText("Check the large barcode.")).toBeVisible();
       await refreshed;
       expect(writes).toEqual([small, large]);
+      await largeButton.click();
       await expect(second).toHaveValue("222");
       await second.fill("333");
+      await done.click();
       const retry = page.waitForResponse((r) => r.url().includes("/api/inv/variants/") && r.request().method() === "PATCH");
       await save.click();
       expect({ status: (await retry).status(), writes }).toEqual({ status: 200, writes: [small, large, large] });
@@ -208,22 +234,29 @@ for (const width of [1440, 1280, 640]) {
         await page.getByRole("searchbox", { name: "Search or type..." }).fill(`${field} ${tag}`);
         await page.keyboard.press("Enter");
       }
-      await page.getByLabel("Tags", { exact: true }).fill("Holiday");
-      await page.keyboard.press("Enter");
+      await productAction(page, "Category and tags");
+      const tags = page.getByLabel("Tags", { exact: true });
+      await tags.click();
+      await tags.fill("Holiday");
+      await tags.press("Enter");
       const description = page.getByLabel("Description", { exact: true });
-      await description.fill("Soft wool");
-      await description.press("Control+a");
+      await description.click();
+      await page.keyboard.type("Soft wool");
+      await description.press("ControlOrMeta+a");
+      await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe("Soft wool");
       await page.getByRole("button", { name: "Bold", exact: true }).click();
+      await expect(description.locator("strong")).toHaveText("Soft wool");
       await box("Status").click();
       await page.getByRole("option", { name: "Draft", exact: true }).click();
       const price = page.getByRole("textbox", { name: "Price for Default Title", exact: true });
       await price.fill("18.50");
       await page.getByRole("region", { name: "Unsaved changes" }).getByRole("button", { name: "Save" }).click();
-      await expect(page.getByText("Saved product changes.")).toBeVisible();
+      await expect(page.getByText("Changes saved.")).toBeVisible();
       await page.reload();
       await expect(box("Vendor")).toHaveText(`Vendor ${tag}`);
       await expect(box("Product type")).toHaveText(`Product type ${tag}`);
       await expect(box("Status")).toHaveText("Draft");
+      await productAction(page, "Category and tags");
       await expect(page.getByRole("button", { name: "Remove tag Holiday" })).toBeVisible();
       await expect(description.locator("strong")).toHaveText("Soft wool");
       await expect(price).toHaveValue("18.50");
@@ -247,13 +280,19 @@ for (const width of [1440, 1280, 640]) {
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByRole("link", { name: email })).toBeVisible();
       const dialog = page.getByRole("dialog");
-      const saveAddress = dialog.getByRole("button", { name: "Save" });
+      const saveAddress = dialog.getByRole("button", { name: "Add address" });
       const address = (street: string) => page.locator("address").filter({ hasText: street, visible: true });
       for (const street of ["1 First Street", "2 Second Street"]) {
-        await page.getByRole("button", { name: "Add address" }).click();
+        const actionsMenu = page.getByRole("button", { name: "Address actions" });
+        if (await actionsMenu.isVisible()) {
+          await actionsMenu.click();
+          await page.getByRole("menuitem", { name: "Add address" }).click();
+        } else {
+          await page.getByRole("button", { name: "Add address" }).click();
+        }
         await saveAddress.click();
         await expect(dialog.getByText("Enter an address.")).toBeVisible();
-        await dialog.getByLabel("Country/region").selectOption("CA");
+        await dialog.getByLabel("Country").selectOption("CA");
         await dialog.getByLabel("Address", { exact: true }).fill(street);
         await dialog.getByLabel("City").fill("Ottawa");
         await dialog.getByLabel("Province or state").selectOption("ON");
@@ -268,11 +307,15 @@ for (const width of [1440, 1280, 640]) {
       await actions.click();
       await page.getByRole("menuitem", { name: "Edit" }).click();
       await dialog.getByLabel("Address", { exact: true }).fill("3 Third Street");
-      await saveAddress.click();
+      await dialog.getByRole("button", { name: "Save", exact: true }).click();
       await expect(address("3 Third Street")).toContainText("Default");
+      await page.getByRole("button", { name: "Actions for 3 Third Street" }).click();
+      await expect(page.getByRole("menuitem", { name: "Delete" })).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await customerTool(page, "Notes and history");
       await page.getByRole("button", { name: "Edit customer notes" }).click();
       await page.getByLabel("Customer note", { exact: true }).fill("Deliver on Friday");
-      await page.getByTestId("customer-notes-card").getByRole("button", { name: "Save" }).click();
+      await page.getByTestId("customer-notes-card").getByRole("button", { name: "Save note", exact: true }).click();
       await expect(page.getByText("Customer note saved.")).toBeVisible();
       await page.getByLabel("Add customer tag").fill("local, Local");
       await page.getByLabel("Add customer tag").press("Enter");
@@ -281,6 +324,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByRole("link", { name: email })).toBeVisible();
       await expect(address("3 Third Street")).toContainText("Default");
       await expect(address("1 First Street")).not.toContainText("Default");
+      await customerTool(page, "Notes and history");
       await expect(page.getByTestId("customer-notes-card").filter({ visible: true })).toContainText("Deliver on Friday");
       await expect(page.getByRole("button", { name: /Remove customer tag local/i })).toHaveCount(1);
     });
@@ -292,8 +336,10 @@ for (const width of [1440, 1280, 640]) {
       expect(first.status).toBe(201);
       expect(second.status).toBe(201);
       await page.goto(`/customers/${first.json.id}`);
-      await page.getByRole("link", { name: "Merge", exact: true }).click();
-      await page.locator("select").nth(1).selectOption(second.json.id);
+      await page.getByRole("button", { name: "More actions" }).click();
+      await page.getByRole("menuitem", { name: "Merge", exact: true }).click();
+      await page.getByRole("combobox", { name: "Second customer" }).click();
+      await page.getByRole("option", { name: `second.${tag}@example.com` }).click();
       await expect(page.getByText("What will happen")).toBeVisible();
       await page.getByRole("radio", { name: new RegExp(`first.${tag}@example.com`) }).check();
       await expect(page.getByText(`first.${tag}@example.com will be kept.`)).toBeVisible();
@@ -305,9 +351,11 @@ for (const width of [1440, 1280, 640]) {
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
       await merge.press("Enter");
+      await expect(dialog.locator("dd").first()).toContainText(`first.${tag}@example.com`);
+      await expect(dialog).toContainText("You cannot undo this");
       await dialog.getByRole("button", { name: "Merge customers" }).click();
       await expect(page.getByText("Customers merged")).toBeVisible();
-      await page.getByRole("link", { name: `View first.${tag}@example.com` }).click();
+      await page.getByRole("button", { name: "Open customer" }).click();
       await expect(page).toHaveURL(new RegExp(`/customers/${first.json.id}$`));
       await page.reload();
       await expect(page.getByRole("link", { name: `first.${tag}@example.com` })).toBeVisible();
@@ -321,6 +369,8 @@ for (const width of [1440, 1280, 640]) {
       await page.goto(`/customers?q=${tag}`);
       await page.getByRole("link", { name: email, exact: true }).click();
       const details = page.getByRole("complementary", { name: "Details" });
+
+      await customerTool(page, "Privacy requests");
       const reason = details.getByLabel("Audit reason");
       await reason.fill(`Export ${tag}`);
       await page.getByRole("button", { name: "Record data request" }).click();
@@ -329,14 +379,14 @@ for (const width of [1440, 1280, 640]) {
       await page.reload();
       await expect(exportReason).toBeVisible();
       await reason.fill(`Erasure ${tag}`);
-      const redact = page.getByRole("button", { name: "Redact customer", exact: true });
+      const redact = page.getByRole("button", { name: "Erase personal details", exact: true });
       await redact.click();
-      await expect(page.getByRole("dialog")).toContainText("cannot be undone");
+      await expect(page.getByRole("dialog")).toContainText("cannot undo this");
       await page.keyboard.press("Escape");
       await expect(redact).toBeFocused();
       await redact.press("Enter");
-      await page.getByRole("dialog").getByRole("button", { name: "Redact customer" }).click();
-      const unavailable = page.getByRole("paragraph").filter({ hasText: "This customer's details are not available" });
+      await page.getByRole("dialog").getByRole("button", { name: "Erase personal details" }).click();
+      const unavailable = page.getByText("Personal details erased", { exact: true });
       await expect(unavailable).toBeVisible();
       await page.reload();
       await expect(unavailable).toBeVisible();
@@ -369,13 +419,15 @@ for (const width of [1440, 1280, 640]) {
       expect(product.status).toBe(201);
       await page.goto(`/products/${product.json.id}`);
       const category = page.getByRole("combobox", { name: "Category" });
+      await productAction(page, "Category and tags");
       await category.click();
       await page.getByRole("searchbox", { name: "Search categories..." }).fill("Arm");
       await page.getByRole("option", { name: "Arm Warmers & Sleeves" }).press("Enter");
       await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.getByText("Saved product changes.")).toBeVisible();
+      await expect(page.getByRole("status").getByText("Changes saved.", { exact: true })).toBeVisible();
       await page.reload();
-      await expect(category).toHaveText("Arm Warmers & Sleeves");
+      await productAction(page, "Category and tags");
+      await expect(category).toHaveText("Apparel & Accessories > Clothing Accessories > Arm Warmers & Sleeves");
       const saved = await page.request.get(`/api/admin/products/${product.json.id}`, { maxRetries: 1 });
       expect(saved.ok()).toBe(true);
       expect((await saved.json()).categoryId).toBe("aa-2-1");
@@ -383,7 +435,7 @@ for (const width of [1440, 1280, 640]) {
 
     test("27 all discount types save and activation controls a real cart", async ({ page }) => {
       test.setTimeout(120_000);
-      const create = page.getByRole("button", { name: "Create discount", exact: true });
+      const create = page.getByRole("button", { name: "New discount", exact: true });
       const open = async (type: string) => {
         await page.goto("/discounts");
         await create.click();
@@ -392,14 +444,14 @@ for (const width of [1440, 1280, 640]) {
         await expect(create).toBeFocused();
         await create.press("Enter");
         await page.getByRole("menuitem", { name: new RegExp(type) }).click();
-        await page.getByRole("button", { name: "Generate random code" }).click();
+        await page.getByRole("button", { name: "Make a code" }).click();
         expect((await page.locator("#disc-code").inputValue()).length).toBe(10);
       };
-      const save = page.getByRole("button", { name: "Save discount", exact: true });
+      const save = page.getByRole("button", { name: "Save", exact: true });
       const saveNew = async () => {
         await save.click();
         await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
-        await expect(page.getByRole("button", { name: "Save changes" })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
         await page.reload();
         await expect(page.locator("#disc-code:visible")).toBeDisabled();
       };
@@ -412,40 +464,44 @@ for (const width of [1440, 1280, 640]) {
       await save.click();
       await expect(page.getByText("Choose the products this discount applies to.")).toBeVisible();
       await pickProduct("Search products");
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Additional limits", exact: true }).click();
       await page.getByText("Minimum quantity of items").click();
       await page.getByRole("spinbutton", { name: "Minimum quantity", exact: true }).fill("2");
-      await page.getByText("Limit number of times this discount can be used in total").click();
-      await page.getByRole("spinbutton", { name: "Total uses", exact: true }).fill("5");
-      await page.getByText("Limit to one use per customer").click();
+      await page.getByText("Limit how often it can be used").click();
+      await page.getByRole("spinbutton", { name: /Total uses/ }).fill("5");
+      await page.getByText("Once per customer").click();
+      await page.getByText(/Works with other discounts/).click();
       await page.getByRole("checkbox", { name: /Order discounts/ }).check();
-      await page.getByText("Set end date").click();
       const end = page.getByLabel("End date and time").filter({ visible: true });
       await end.fill("2036-01-31T12:00");
       await saveNew();
       await expect(page.getByRole("spinbutton", { name: "Minimum quantity", exact: true })).toHaveValue("2");
-      await expect(page.getByRole("spinbutton", { name: "Total uses", exact: true })).toHaveValue("5");
+      await expect(page.getByRole("spinbutton", { name: /Total uses/ })).toHaveValue("5");
       await expect(end).toHaveValue("2036-01-31T12:00");
       const summary = page.getByTestId("discount-summary").filter({ visible: true });
       await expect(summary).toContainText("Combines with order discounts");
       await expect(summary).toContainText("One use per customer");
 
-      await open("Buy X get Y");
+      await open("Buy one and get one");
       await page.getByRole("spinbutton", { name: "Buy quantity", exact: true }).fill("2");
       await pickProduct("Search products to buy");
       await pickProduct("Search products to get");
       await saveNew();
+      await page.getByRole("button", { name: "Edit Customer buys" }).click();
       await expect(page.getByRole("spinbutton", { name: "Buy quantity", exact: true })).toHaveValue("2");
 
       await open("Free shipping");
-      await page.getByText("Selected countries").click();
+      await page.getByLabel("Countries", { exact: true }).click();
+      await page.getByRole("option", { name: "Selected countries" }).click();
       await page.getByRole("textbox", { name: "Country codes", exact: true }).fill("ca, us");
       await saveNew();
       await expect(page.getByRole("textbox", { name: "Country codes", exact: true })).toHaveValue("CA, US");
 
-      await open("Amount off order");
+      await open("Amount off the order");
       const code = await page.locator("#disc-code").inputValue();
       await page.getByLabel("Discount value").fill("10");
-      await page.getByRole("radio", { name: /Minimum purchase amount/ }).check();
+      await page.getByText(/Order is at least/).click();
       await page.getByLabel("Minimum amount").fill("30");
       await saveNew();
       const cart = async (quantity: number) => {
@@ -461,7 +517,7 @@ for (const width of [1440, 1280, 640]) {
       const active = page.getByRole("checkbox", { name: "Active", exact: true });
       for (const enabled of [false, true]) {
         await active.setChecked(enabled);
-        await page.getByRole("button", { name: "Save changes" }).click();
+        await page.getByRole("button", { name: enabled ? "Save and enable discount" : "Save and disable discount", exact: true }).click();
         await expect(page.getByText("Discount saved.")).toBeVisible();
         await page.reload();
         await expect(active).toBeChecked({ checked: enabled });
@@ -469,7 +525,7 @@ for (const width of [1440, 1280, 640]) {
         expect(result.discountCodes[0].applicable).toBe(enabled);
         expect(Number(result.cost.totalAmount.amount) - Number(discounted.cost.totalAmount.amount)).toBe(enabled ? 0 : 4);
       }
-      await expect(page.getByRole("radio", { name: "Automatic discount" })).toBeDisabled();
+      await expect(page.getByRole("radio", { name: "It applies by itself" })).toBeDisabled();
     });
 
     test("28 expiry and deactivation retain the gift card balance on list and detail", async ({ page }) => {
@@ -489,8 +545,9 @@ for (const width of [1440, 1280, 640]) {
       await expect(row).toContainText("Expired");
       await expect(row).toContainText("$37.00");
       await row.getByRole("link").press("Enter");
+      await expect(page).toHaveURL(new RegExp(`/gift-cards/${id}$`));
       await expect(page.getByText("Expired", { exact: true })).toBeVisible();
-      const balance = page.getByRole("paragraph").filter({ hasText: /^Balance: \$37\.00$/ });
+      const balance = page.getByText("Balance", { exact: true }).locator("+ p").filter({ hasText: /^\$37\.00$/ });
       await expect(balance).toBeVisible();
       const details = await proxy(page.request, "get", `/gift-cards/${id}`);
       expect(details.json.giftCard.enabled).toBe(true);
@@ -509,8 +566,9 @@ for (const width of [1440, 1280, 640]) {
 
     test("28 the seeded contract pauses and resumes, and a validated plan persists", async ({ page }) => {
       await page.goto("/subscriptions");
-      await page.getByRole("tab", { name: /Selling plan groups/ }).press("Enter");
-      const create = page.getByRole("button", { name: "Create selling plan group" });
+      await page.getByRole("tab", { name: /Selling plans/ }).press("Enter");
+      await page.getByRole("button", { name: "New selling plan group" }).click();
+      const create = page.getByRole("button", { name: "Save plan" });
       await create.click();
       const group = page.getByLabel("Group name");
       await expect(group).toBeFocused();
@@ -520,20 +578,27 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByText("Selling plan group created.")).toBeVisible();
       await page.reload();
       await expect(page.getByText(name, { exact: true }).filter({ visible: true })).toBeVisible();
-      await page.getByRole("tab", { name: /Contracts/ }).click();
+      await page.getByRole("tab", { name: /Subscriptions/ }).click();
       await page.getByRole("row").filter({ hasText: "Heavyweight Cotton Tee" }).getByRole("link").first().click();
+      await page.getByText("For developers", { exact: true }).click();
       await expect(page.getByText("succeeded", { exact: true })).toBeVisible();
-      const pause = page.getByRole("button", { name: "Pause", exact: true });
+      const more = page.getByRole("button", { name: "More", exact: true });
+      const pause = page.getByRole("menuitem", { name: "Pause", exact: true });
       const resume = page.getByRole("button", { name: "Resume", exact: true });
       const initiallyPaused = await resume.isVisible();
       const first = initiallyPaused ? resume : pause;
       const second = initiallyPaused ? pause : resume;
+      if (first === pause) await more.click();
       await first.click();
+      if (second === pause) await more.click();
       await expect(second).toBeVisible();
       await page.reload();
+      if (second === pause) await more.click();
       await second.press("Enter");
+      if (first === pause) await more.click();
       await expect(first).toBeVisible();
       await page.reload();
+      if (first === pause) await more.click();
       await expect(first).toBeVisible();
     });
 
@@ -543,22 +608,25 @@ for (const width of [1440, 1280, 640]) {
       await expect(page).toHaveURL(/\/content\/pages$/);
       const tag = crypto.randomUUID().slice(0, 8);
       const title = page.getByRole("textbox", { name: "Title", exact: true });
-      const save = page.getByRole("button", { name: "Save", exact: true });
+      const save = page.getByRole("button", { name: /^(Save|Save draft|Publish)$/ });
       const preview = page.getByRole("button", { name: "Preview", exact: true });
-      const visibility = page.getByRole("combobox", { name: "Visibility", exact: true });
+      const visibility = (name: string) => page.getByRole("radio", { name, exact: true });
       for (const kind of ["page", "blog post"]) {
         const post = kind === "blog post";
         const handle = `${post ? "story" : "guide"}-${tag}`;
         if (post) await page.goto("/content/blog-posts");
-        await page.getByRole("link", { name: `Add ${kind}`, exact: true }).first().click();
+        await page.getByRole("link", { name: post ? "New post" : "New page", exact: true }).first().click();
         await expect(save).toBeDisabled();
         await title.fill(handle);
-        await page.getByLabel("Content", { exact: true }).fill("<p>Summer sale</p>");
+        await page.getByRole("button", { name: "Show HTML" }).click();
+        await page.getByLabel("Content HTML", { exact: true }).fill("<p>Summer sale</p>");
         if (post) {
-          await page.getByLabel("Blog", { exact: true }).selectOption({ label: "News" });
+          await page.getByRole("combobox", { name: "Blog" }).click();
+          await page.getByRole("option", { name: "News", exact: true }).click();
           await page.getByLabel("Tags", { exact: true }).fill("summer, sale");
-          await visibility.selectOption("Scheduled");
-          await page.getByLabel("Publish at (UTC)").fill("2036-05-02T13:15");
+          await page.getByRole("button", { name: "Change visibility" }).click();
+          await expect(page.getByText("Time is in UTC.", { exact: false })).toBeVisible();
+          await page.getByLabel("Publish at").fill("2036-05-02T13:15");
         }
         await save.click();
         await expect(page.getByRole("heading", { name: handle })).toBeVisible();
@@ -570,22 +638,23 @@ for (const width of [1440, 1280, 640]) {
         };
         expect(await read()).toBeNull();
         await page.reload();
-        await expect(visibility).toHaveValue(post ? "Scheduled" : "Draft");
-        if (post) await expect(page.getByLabel("Publish at (UTC)").filter({ visible: true })).toHaveValue("2036-05-02T13:15");
+        if (post) await expect(page.getByText("Hidden until the publication time above.")).toBeVisible();
+        else await expect(visibility("Draft")).toBeChecked();
+        if (post) await expect(page.getByLabel("Publish at").filter({ visible: true })).toHaveValue("2036-05-02T13:15");
         await title.fill("Unsaved title");
         await expect(preview).toBeDisabled();
         await page.getByRole("button", { name: "Discard" }).press("Enter");
         await expect(title).toHaveValue(handle);
         await preview.click();
         await expect(page.getByRole("region", { name: "Saved content preview" })).toContainText("Summer sale");
-        await visibility.selectOption("Published");
+        await visibility("Published").check();
         await save.click();
         await expect(page.getByRole("button", { name: "Discard", exact: true })).toHaveCount(0);
         await page.reload();
-        await expect(visibility).toHaveValue("Published");
+        await expect(page.getByRole("radio", { name: post ? /^Published Since / : /^Published$/ })).toBeChecked();
         expect((await read()).title).toBe(handle);
         await page.goto(post ? "/content/blog-posts" : "/content/pages");
-        await page.getByRole("combobox", { name: "Visibility view" }).selectOption("Published");
+        await page.getByText("Published", { exact: true }).first().click();
         await page.getByRole("searchbox", { name: post ? "Search blog posts" : "Search pages" }).fill(tag);
         await expect(page.getByRole("link", { name: handle })).toBeVisible();
       }
@@ -594,23 +663,27 @@ for (const width of [1440, 1280, 640]) {
     test("29 nested menu links reorder and resolve against saved destinations", async ({ page }) => {
       const handle = `spring-${crypto.randomUUID().slice(0, 8)}`;
       await page.goto("/content/menus");
-      await page.getByRole("textbox", { name: "Menu title" }).fill(handle);
-      await page.getByRole("textbox", { name: "Handle", exact: true }).fill(handle);
-      await page.getByRole("button", { name: "Create menu" }).click();
+  await page.getByRole("button", { name: "Create menu" }).click();
+      await page.getByRole("textbox", { name: "Title" }).fill(handle);
+      await page.getByRole("textbox", { name: "Web address", exact: true }).fill(handle);
+      await page.getByRole("dialog").getByRole("button", { name: "Create menu" }).click();
       await expect(page.getByText("Menu created.")).toBeVisible();
       await page.goto(`/content/menus?q=${handle}`);
       await page.getByRole("link", { name: handle }).click();
       for (const [kind, destination] of [["page", "About Archway"], ["collection", "Sale items"]] as const) {
         await page.getByRole("button", { name: "Add menu item" }).click();
-        const dialog = page.getByRole("dialog", { name: "Add menu item" });
+        const dialog = page.getByRole("form", { name: "Add menu item" });
         await dialog.getByLabel("Label", { exact: true }).fill(destination);
-        await dialog.getByLabel("Link type").selectOption(kind.toUpperCase());
+        await dialog.getByRole("combobox", { name: "Link type" }).click();
+        await page.getByRole("option", { name: kind === "page" ? "Page" : "Collection", exact: true }).click();
         await dialog.getByRole("button", { name: `Choose ${kind}` }).click();
         await dialog.getByRole("searchbox").fill(destination);
         await dialog.getByRole("button", { name: destination, exact: true }).click();
         await dialog.getByRole("button", { name: "Add item" }).click();
       }
+      await page.getByRole("button", { name: "Drag Sale items" }).press("Enter");
       await page.getByRole("button", { name: "Move Sale items up" }).press("Enter");
+      await page.getByRole("button", { name: "Drag About Archway" }).press("Enter");
       await page.getByRole("button", { name: "Indent About Archway" }).press("Enter");
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByText("Changes saved.", { exact: true })).toBeVisible();
@@ -632,7 +705,7 @@ for (const width of [1440, 1280, 640]) {
       const file = await proxy(page.request, "post", "/files", { url, alt, mimeType: "image/svg+xml" });
       expect(file.status).toBe(201);
       await page.goto("/content/files");
-      const search = page.getByRole("searchbox", { name: "Search", exact: true });
+      const search = page.getByRole("searchbox", { name: "Search files", exact: true });
       await expect(search).toHaveAttribute("placeholder", /alt text/i);
       await search.fill(alt);
       await search.press("Enter");
@@ -642,9 +715,11 @@ for (const width of [1440, 1280, 640]) {
       await expect(image).toHaveJSProperty("naturalWidth", 32);
       await expect(page.getByText(alt, { exact: true }).filter({ visible: true }).first()).toBeVisible();
       await page.reload();
+      await expect(search).toHaveValue(alt);
       await expect(page.getByRole("img", { name: alt, exact: true })).toBeVisible();
       await page.goto("/content/menus");
-      await page.getByRole("link", { name: "Manage URL redirects" }).click();
+      await page.getByRole("link", { name: "Manage redirects" }).click();
+      await page.getByRole("button", { name: "New redirect" }).click();
       const path = `/spring-${tag}`;
       await page.getByLabel("From path").fill(path);
       await page.getByLabel("Target path or URL").fill("/pages/about-archway");
@@ -660,11 +735,13 @@ for (const width of [1440, 1280, 640]) {
       const title = `Summer news ${crypto.randomUUID().slice(0, 8)}`;
       await page.goto("/content/landing-pages/new");
       await page.getByRole("textbox", { name: "Title", exact: true }).fill(title);
-      const save = page.getByRole("button", { name: "Save", exact: true });
+      const save = page.getByRole("button", { name: "Save draft", exact: true });
       await save.click();
       await expect(page.getByRole("heading", { name: title })).toBeVisible();
-      await page.getByRole("button", { name: "Create section" }).click();
-      await page.getByLabel("Section type").selectOption("section_newsletter_signup");
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Create section" }).click();
+      await page.getByLabel("Section type").click();
+      await page.getByRole("option", { name: "Newsletter signup", exact: true }).click();
       await page.getByLabel("Heading", { exact: true }).fill(`Subscribe to ${title}`);
       await page.getByRole("button", { name: "Save section" }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -684,9 +761,13 @@ for (const width of [1440, 1280, 640]) {
       await page.goto("/subscriptions");
       await page.getByRole("row").filter({ hasText: "Heavyweight Cotton Tee" }).getByRole("link").first().click();
       const cancel = page.getByRole("button", { name: "Cancel subscription", exact: true });
-      const status = page.getByRole("button", { name: /^(Pause|Resume)$/ });
+      const more = page.getByRole("button", { name: "More", exact: true });
+      const status = page.getByRole("button", { name: "Resume", exact: true }).or(page.getByRole("menuitem", { name: "Pause", exact: true }));
+      await expect(more.or(status)).toBeVisible();
+      if (await more.isVisible()) await more.click();
       await expect(status).toBeVisible();
       const initial = await status.innerText();
+      if (initial === "Pause") await page.keyboard.press("Escape");
       let requests = 0;
       await page.route("**/api/admin/subscription-contracts/*/cancel", route => {
         requests++;
@@ -695,6 +776,8 @@ for (const width of [1440, 1280, 640]) {
       const dialog = page.getByRole("dialog", { name: "Cancel subscription?" });
       await cancel.click();
       await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText("This stops future renewals. You cannot resume a cancelled subscription.");
+      await expect(dialog.getByRole("button", { name: "Keep subscription" })).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(cancel).toBeFocused();
       await cancel.press("Enter");
@@ -706,6 +789,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByText("Subscription status changed.")).toBeVisible();
       expect(requests).toBe(1);
       await page.reload();
+      if (initial === "Pause") await more.click();
       await expect(status).toHaveText(initial);
     });
 
@@ -717,7 +801,7 @@ for (const width of [1440, 1280, 640]) {
       expect(product.status).toBe(201);
       const read = async () => (await storefront(page, "query ($handle: String!) { product(handle: $handle) { title } }", { handle })).product;
       await page.goto(`/products/${product.json.id}`);
-      const more = page.getByRole("button", { name: "More actions" });
+      const more = page.getByRole("button", { name: "More", exact: true });
       await more.click();
       await page.getByRole("menuitem", { name: "Delete product" }).click();
       await expect(page.getByRole("dialog", { name: "Delete product?" })).toBeVisible();
@@ -741,23 +825,28 @@ for (const width of [1440, 1280, 640]) {
       const customer = await proxy(page.request, "post", "/customers", { email });
       expect(customer.status).toBe(201);
       await page.goto("/discounts");
-      const create = page.getByRole("button", { name: "Create discount", exact: true });
+      const create = page.getByRole("button", { name: "New discount", exact: true });
       await create.click();
+      await expect(page.getByRole("menuitem")).toHaveCount(4);
+      await expect(page.getByRole("menu")).toBeVisible();
+      await page.getByRole("menuitem", { name: /Buy one and get one/ }).hover();
       await page.mouse.click(8, 8);
       await expect(page.getByRole("menuitem")).toHaveCount(0);
       await create.press("Enter");
       await expect(page.getByRole("menuitem").first()).toBeFocused();
       await page.keyboard.press("ArrowDown");
-      await expect(page.getByRole("menuitem", { name: /Buy X get Y/ })).toBeFocused();
+      await expect(page.getByRole("menuitem", { name: /Buy one and get one/ })).toBeFocused();
       await page.keyboard.press("ArrowDown");
-      await expect(page.getByRole("menuitem", { name: /Amount off order/ })).toBeFocused();
+      await expect(page.getByRole("menuitem", { name: /Amount off the order/ })).toBeFocused();
       await page.keyboard.press("Enter");
-      await page.getByRole("radio", { name: "Automatic discount" }).check();
+      await page.getByRole("radio", { name: "It applies by itself" }).check();
       await page.getByLabel("Title", { exact: true }).fill(`Autumn ${tag}`);
       await page.getByLabel("Discount value").fill("8");
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Additional limits", exact: true }).click();
       await page.getByRole("combobox", { name: "Eligibility" }).click();
       await page.getByRole("option", { name: "Specific customers" }).click();
-      const save = page.getByRole("button", { name: "Save discount", exact: true });
+      const save = page.getByRole("button", { name: "Save", exact: true });
       await save.click();
       await expect(page.getByText("Choose the customers who can use this discount.")).toBeVisible();
       await page.getByLabel("Search customers", { exact: true }).fill(email);
@@ -767,7 +856,7 @@ for (const width of [1440, 1280, 640]) {
       await save.click();
       await expect(page).toHaveURL(/\/discounts\/[0-9a-f-]+$/);
       await page.reload();
-      await expect(page.getByRole("radio", { name: "Automatic discount" })).toBeChecked();
+      await expect(page.getByRole("radio", { name: "It applies by itself" })).toBeChecked();
       await expect(start).toHaveValue("2035-09-01T10:00");
       await expect(page.getByTestId("discount-summary").filter({ visible: true })).toContainText("1 customer");
       await expect(page.getByTestId("picker-customers").filter({ visible: true })).toContainText(email);
@@ -784,16 +873,18 @@ for (const width of [1440, 1280, 640]) {
       });
       expect(landing.status).toBe(201);
       await page.goto(`/content/landing-pages/${landing.json.id}`);
-      await page.getByRole("button", { name: "Create section" }).click();
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Create section" }).click();
       const dialog = page.getByRole("dialog");
-      await dialog.getByLabel("Section type").selectOption("section_image_with_text");
+      await dialog.getByLabel("Section type").click();
+      await page.getByRole("option", { name: "Image with text", exact: true }).click();
       await dialog.getByLabel("Heading", { exact: true }).fill(`Location ${tag}`);
       await dialog.getByRole("button", { name: "Choose image" }).click();
       await dialog.getByRole("searchbox").fill(tag);
       await dialog.getByRole("button", { name: alt }).click();
       await dialog.getByRole("button", { name: "Save section" }).click();
       await expect(dialog).toHaveCount(0);
-      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await page.getByRole("button", { name: "Save draft", exact: true }).click();
       await expect(page.getByRole("button", { name: "Preview" })).toBeEnabled();
       await page.reload();
       await page.getByRole("button", { name: "Edit", exact: true }).press("Enter");

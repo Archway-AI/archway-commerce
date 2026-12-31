@@ -28,25 +28,35 @@ export function DefinitionRowActions({ id, version, name, pinned }: { id: string
 }
 
 /** A delete with a confirm step, because deleting a definition also hides its values. */
-export function DeleteDefinition({ path, version, name, after, warning }: { path: string; version: number; name: string; after: string; warning: string }) {
+export function DeleteDefinition({ path, version, name, after, warning, details, onConfirmingChange }: { onConfirmingChange?: (open: boolean) => void; path: string; version: number; name: string; after: string; warning: string; details?: React.ReactNode }) {
   const { run, busy, notice } = useSettingsWrite();
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setOpen] = useState(false);
+  function setConfirming(open: boolean) {
+    setOpen(open);
+    onConfirmingChange?.(open);
+  }
   async function remove() {
     const result = await run(path, { method: "DELETE", body: { expectedVersion: version } });
     if (result.kind === "ok") window.location.assign(after);
   }
   return (
     <Dialog open={confirming} onOpenChange={open => { if (!busy) setConfirming(open); }}>
-      <button type="button" onClick={() => setConfirming(true)} className={dangerButton}>Delete definition</button>
-      <DialogContent role="alertdialog" showClose={false}>
-        <DialogHeader>
+      <button type="button" aria-label="Delete definition" onClick={() => setConfirming(true)} className={details ? secondaryButton : dangerButton}>{details ? "Delete" : "Delete definition"}</button>
+      <DialogContent role="alertdialog" showClose={false} onKeyDownCapture={event => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        // The enclosing phone panel can consume Escape before the confirmation sees it.
+        event.preventDefault();
+        if (!busy) setConfirming(false);
+      }}>
+        <DialogHeader className="pr-0">
           <DialogTitle>Delete {name}?</DialogTitle>
-          <DialogDescription>{warning}</DialogDescription>
+          <DialogDescription>This deletes the field definition. Review any stored values before confirming. {warning}</DialogDescription>
+          {details}
         </DialogHeader>
         <NoticeBanner notice={notice} />
         <DialogFooter>
           <button type="button" disabled={busy} onClick={() => setConfirming(false)} className={secondaryButton}>Cancel</button>
-          <button type="button" disabled={busy} onClick={remove} className={dangerButton}>{busy ? "Deleting…" : "Delete"}</button>
+          <button type="button" disabled={busy} onClick={remove} className="rounded-md bg-danger px-3 py-2 text-sm font-medium text-white disabled:opacity-50">{busy ? "Deleting…" : "Delete definition"}</button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

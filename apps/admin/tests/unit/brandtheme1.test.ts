@@ -3,6 +3,8 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
+import { SaveBar } from "../../src/components/save-bar.tsx";
+import { Button } from "@archwayai/ui/ui";
 import { NotificationEditor } from "../../src/app/(admin)/settings/notifications/[handle]/notification-editor.tsx";
 import type { NotificationDetailResponse, NotificationView } from "../../src/lib/engine-types.ts";
 import { proxyPathProblem } from "../../src/lib/proxy-prefixes.ts";
@@ -25,7 +27,7 @@ vi.mock("react", async (original) => ({
   useState: hooks.useState,
   useCallback: (fn: unknown) => fn,
   useEffect: () => {},
-  useRef: () => ({ current: null }),
+  useRef: (current: unknown) => ({ current }),
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh() {} }), usePathname: () => "/settings/notifications/order_confirmation" }));
 
@@ -67,9 +69,10 @@ it("shows a field for each piece of copy, with the default wording as its placeh
 
   find(first, (n) => n.type === "input" && n.props.id === "notification-copy-heading")!.props.onChange!({ target: { value: "Thanks a lot" } });
   const dirty = render();
-  const save = find(dirty, (n) => n.type === "button" && Children.toArray(n.props.children).join("") === "Save")!;
+  const bar = find(dirty, n => n.type === SaveBar)!;
+  const save = find(SaveBar(bar.props as Parameters<typeof SaveBar>[0]), n => n.type === Button && n.props.children === "Save")!;
   await save.props.onClick!();
-  expect(sent[0]).toEqual({ subject: "Order {{ name }} confirmed", heading: "Thanks a lot", introText: null, ctaLabel: null, footerText: "Saved closing line", expectedVersion: 3 });
+  expect(sent[0]).toEqual({ heading: "Thanks a lot", expectedVersion: 3 });
 });
 
 it("the admin proxy opens /checkout-theme to people, and refuses an agent's key", () => {

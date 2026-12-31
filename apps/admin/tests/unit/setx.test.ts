@@ -75,7 +75,7 @@ describe("store settings pages never show provider plumbing", () => {
 
   it("Payments links to provider credentials instead of rendering a credentials form", () => {
     const payments = readFileSync(join(SETTINGS_DIR, "payments/page.tsx"), "utf8");
-    expect(payments).toContain('href="/settings/archway/payment-provider"');
+    expect(payments).toContain('href="/settings/archway/payment-provider?connection=1"');
     expect(() => statSync(join(SETTINGS_DIR, "payments/payments-forms.tsx"))).toThrow();
   });
 });

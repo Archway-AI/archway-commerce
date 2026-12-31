@@ -276,6 +276,7 @@ export type ContentListItem = {
 };
 
 export type MenuRecord = {
+  items?: { title: string }[];
   id: string;
   handle: string;
   title: string;
@@ -673,7 +674,7 @@ export type ProductSummary = {
   tags?: string[];
   imageUrl?: string | null;
   /** GET /products lists each product with its variants (price in minor units, as text). */
-  variants?: { id: string; title?: string; sku?: string | null; priceMinor?: string | number; currency?: string; version?: number; onHand?: number | null; committed?: number | null; reserved?: number | null; available?: number | null }[];
+  variants?: { id: string; legacyResourceId?: string; title?: string; sku?: string | null; priceMinor?: string | number; currency?: string; version?: number; onHand?: number | null; committed?: number | null; reserved?: number | null; available?: number | null }[];
   version: number;
 };
 export type ProductListResponse = { products: ProductSummary[]; pageInfo: PageInfo };
@@ -1390,6 +1391,8 @@ export type SalesByProductReportResponse = {
   to: string | null;
   rows: ProductSalesRow[];
   totals: {
+    total_sales?: number | null;
+    orders?: number | null;
     quantity_ordered: number;
     quantity_returned: number;
     units_sold: number;

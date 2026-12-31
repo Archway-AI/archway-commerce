@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { SessionData } from "../../src/lib/session.ts";
 
 const calls: string[] = [];
-let openUnfulfilledCount = 142;
+let openUnfulfilledCount: number | undefined = 142;
 
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: vi.fn(async (_session: SessionData, path: string) => {
@@ -103,9 +103,14 @@ describe("AdminGroupLayout uncapped Orders badge", () => {
     expect(element.props.consoleStoreId).toBe("store_shadow_1");
   });
 
-  it("omits the Orders sidebar badge when openUnfulfilledCount is zero", async () => {
+  it("keeps an unavailable order count distinct from a known zero", async () => {
+    openUnfulfilledCount = undefined;
+    expect((await AdminGroupLayout({ children: null })).props.openOrdersCount).toBeUndefined();
+  });
+
+  it("passes zero for the Orders sidebar badge when openUnfulfilledCount is zero", async () => {
     openUnfulfilledCount = 0;
     const element = await AdminGroupLayout({ children: null });
-    expect(element.props.openOrdersCount).toBeUndefined();
+    expect(element.props.openOrdersCount).toBe(0);
   });
 });

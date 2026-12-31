@@ -199,9 +199,9 @@ describe("the cards", () => {
   it("points to the provider settings when no provider is connected", () => {
     const out = card({ data: data({ providerConfigured: false }) });
     expect(out).toContain(`href="${SHIPPING_PROVIDERS_HREF}"`);
-    expect(out).not.toContain("Buy shipping label");
-    expect(card({})).toContain("Buy shipping label");
-    expect(card({ canBuy: false })).not.toContain("Buy shipping label");
+    expect(out).not.toContain("Buy a label");
+    expect(card({})).toContain("Buy a label");
+    expect(card({ canBuy: false })).not.toContain("Buy a label");
   });
 
   it("shows carrier surcharges and credits with the reason and the weight correction", () => {

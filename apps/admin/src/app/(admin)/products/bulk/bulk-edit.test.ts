@@ -19,29 +19,31 @@ import {
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
-const variant = { id: "red", title: "Red", sku: "S-1", version: 2, priceMinor: "105", compareAtMinor: "250", currency: "CAD", taxable: true, hsCode: "1234" };
+const variant = { id: "red", title: "Red", sku: "S-1", inventoryTracked: true, requiresShipping: true, weightGrams: null, costMinor: null, barcode: null, version: 2, priceMinor: "105", compareAtMinor: "250", currency: "CAD", taxable: true, hsCode: "1234" };
 const products: BulkProduct[] = [
-  { id: "shirt", title: "Shirt", handle: "shirt", version: 3, status: "active",
+  { id: "shirt", title: "Shirt", handle: "shirt", seoTitle: null, seoDescription: null, categoryId: null, tags: [], version: 3, status: "active",
     variants: [variant, { ...variant, id: "blue", title: "Blue", version: 7, currency: "JPY" }] },
   { id: "hat", title: "Hat", handle: "hat", version: 8, status: "draft", variants: [] },
 ];
 const rows = gridRows(products);
 
 describe("bulk product editor", () => {
-  it("renders one pinned Product title column with thumbnails, semantic status pills, currency suffix, and right-aligned prices", () => {
+  it("renders one pinned Product title column with thumbnails, status choices, currency labels and left-aligned prices with symbols", () => {
     const html = renderToStaticMarkup(createElement(BulkEditor, { products }));
     expect(html.match(/data-field="title"/g)).toHaveLength(2);
     expect(html.match(/data-field="priceMinor"/g)).toHaveLength(2);
-    expect(html).toContain("Editing 2 products");
+    expect(html).toContain("Columns (5 of 18)");
     expect(html).toContain("Price · Shirt · Blue · JPY");
-    expect(html).toContain(">Active</option>");
-    expect(html).toContain(">Draft</option>");
-    expect(html).toContain("text-right tabular-nums");
+    expect(html).toContain(">Active</span>");
+    expect(html).toContain(">Draft</span>");
+    expect(html).toContain("text-left tabular-nums");
+    expect(html).toContain(">$</span>");
+    expect(html).toContain(">¥</span>");
     expect(html).not.toContain("Unsaved changes");
     expect(html).not.toContain("<fieldset");
     expect(html).toContain("min-w-0 max-w-full overflow-x-auto");
     // Only one Product title header (pinned first column), never duplicated.
-    expect(html.match(/>Product title</g)).toHaveLength(1);
+    expect(html.match(/>Product</g)).toHaveLength(1);
 
     const singleCurrency: BulkProduct[] = [
       {
@@ -52,13 +54,13 @@ describe("bulk product editor", () => {
     ];
     const singleHtml = renderToStaticMarkup(createElement(BulkEditor, { products: singleCurrency }));
     expect(singleHtml).toContain('src="https://cdn.example.test/shirt.jpg"');
-    expect(singleHtml).toContain(">USD</span>");
+    expect(singleHtml).toContain("Price · Shirt · Red · USD");
   });
 
-  it("defaults to the clean 5-column Shopify set with all other columns hidden by default", () => {
+  it("defaults to the product, status, price, SKU, category and tags with all other columns hidden by default", () => {
     const defaultVisible = columns.filter((col) => !DEFAULT_HIDDEN_COLUMNS.includes(col));
-    expect(defaultVisible).toEqual(["title", "status", "categoryId", "vendor", "priceMinor"]);
-    expect(DEFAULT_HIDDEN_COLUMNS).toHaveLength(columns.length - 5);
+    expect(defaultVisible).toEqual(["title", "status", "priceMinor", "sku", "categoryId", "tags"]);
+    expect(DEFAULT_HIDDEN_COLUMNS).toHaveLength(columns.length - 6);
   });
 
   it("renders human-readable taxonomy category labels while preserving valid categoryId edits", () => {
@@ -79,7 +81,7 @@ describe("bulk product editor", () => {
       { id: "me-1-1", name: "Children's Books" },
     ]);
     const html = renderToStaticMarkup(createElement(BulkEditor, { products: categorized, categories }));
-    expect(html).toContain('value="me-1-1" selected=""');
+    expect(html).toContain('data-value="me-1-1"');
     expect(html).toContain("Children&#x27;s Books");
     expect(html).toContain('title="Media &gt; Books &gt; Children&#x27;s Books"');
     expect(html).toContain('aria-label="Clear category for Shirt"');
@@ -212,4 +214,14 @@ describe("bulk product editor", () => {
     expect(single.applied).toBe(0);
     expect(COLUMN_GROUPS.flatMap((g) => g.fields)).toHaveLength(columns.length);
   });
+});
+
+it("keeps omitted tracking and shipping fields unknown even on paste", () => {
+  const partial = { ...variant };
+  Reflect.deleteProperty(partial, "inventoryTracked");
+  Reflect.deleteProperty(partial, "requiresShipping");
+  const grid = gridRows([{ ...products[0]!, variants: [partial] }]);
+  expect(grid[0]!.values.inventoryTracked).toBeUndefined();
+  expect(prepareBatch(grid, { 0: { inventoryTracked: "No", requiresShipping: "No", sku: "ABC" } }).body?.rows[0]?.variants)
+    .toEqual([{ variantId: "red", expectedVersion: 2, sku: "ABC" }]);
 });

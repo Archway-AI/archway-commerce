@@ -58,7 +58,7 @@ test.describe("ADMINPARITY3 item 16: Product > View activity", () => {
     const title = page.getByRole("textbox", { name: "Title", exact: true });
     await title.fill(`Unsaved ${tag}`);
 
-    const more = page.getByRole("button", { name: "More actions" });
+    const more = page.getByRole("button", { name: "More", exact: true });
     await more.focus();
     await page.keyboard.press("Enter");
     await page.getByRole("menuitem", { name: "View activity" }).focus();
@@ -117,13 +117,14 @@ test.describe("ADMINPARITY3 item 16: Product > View activity", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`);
     await page.route("**/api/admin/products/*/activity", (r) => r.abort());
-    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
     await page.getByRole("menuitem", { name: "View activity" }).click();
     const dialog = page.getByRole("dialog", { name: "Product activity" });
-    await expect(dialog.getByRole("alert")).toContainText("could not be loaded");
+    const failure = page.getByRole("dialog", { name: "Activity could not load" });
+    await expect(failure.getByRole("alert")).toContainText("could not be loaded");
     await shots(page, "16-product-activity-error");
     await page.unroute("**/api/admin/products/*/activity");
-    await dialog.getByRole("button", { name: "Try again" }).click();
+    await failure.getByRole("button", { name: "Try again" }).click();
     await expect(dialog.getByTestId("product-activity-table").locator("tbody tr")).toHaveCount(1);
   });
 });
@@ -134,7 +135,7 @@ test.describe("ADMINPARITY3 item 20: shared dialogs, menus and keyboard", () => 
     const productId = await newProduct(request, Math.random().toString(36).slice(2, 7));
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${productId}`);
-    const more = page.getByRole("button", { name: "More actions" });
+    const more = page.getByRole("button", { name: "More", exact: true });
     for (const [w, h] of [...WIDTHS, [390, 844]] as const) {
       await page.setViewportSize({ width: w, height: h });
       await more.focus();
@@ -148,7 +149,7 @@ test.describe("ADMINPARITY3 item 20: shared dialogs, menus and keyboard", () => 
       expect(await page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("menuitem");
       await page.keyboard.press("ArrowDown");
       expect(await page.evaluate(() => document.activeElement?.getAttribute("role"))).toBe("menuitem");
-      expect(await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "")).not.toBe(first);
+      await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim() ?? "")).not.toBe(first);
       await page.screenshot({ path: path.join(SHOTS_DIR, `20-more-actions-menu-${w}.png`) });
       await page.keyboard.press("Escape");
       await expect(menu).toBeHidden();
@@ -157,6 +158,8 @@ test.describe("ADMINPARITY3 item 20: shared dialogs, menus and keyboard", () => 
     await page.setViewportSize({ width: 1440, height: 900 });
     await more.click();
     await expect(page.getByRole("menu")).toBeVisible();
+    await inViewport(page, page.getByRole("menu"));
+    await expect(page.getByRole("menu")).toBeFocused();
     await page.mouse.click(5, 450);
     await expect(page.getByRole("menu")).toBeHidden();
 
@@ -182,6 +185,10 @@ test.describe("ADMINPARITY3 item 20: shared dialogs, menus and keyboard", () => 
     await signIn(page, fx.keys.owner);
     await page.goto("/orders");
     await page.setViewportSize({ width: 390, height: 500 });
+    const tools = page.getByRole("button", { name: "Search, filters and totals" });
+    await expect(tools).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByRole("group", { name: "Order tasks", exact: true })).toBeVisible();
+    await tools.click();
     await page.getByRole("button", { name: "Choose columns" }).click();
     const menu = page.getByRole("menu");
     await expect(menu).toBeVisible();
@@ -209,13 +216,15 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
         const head = t.querySelector("thead tr")!.getBoundingClientRect().height;
         const row = t.querySelector("tbody tr")!.getBoundingClientRect().height;
         const scroller = t.querySelector(".overflow-x-auto")!;
-        const clipped = [...document.querySelectorAll("main *")].filter((el) => el.children.length === 0 && el.textContent?.trim() && getComputedStyle(el).overflow === "hidden" && el.scrollWidth > el.clientWidth + 1 && !el.getAttribute("title")).map((el) => el.textContent!.trim());
+        const clipped = [...document.querySelectorAll("main *")].filter((el) => !el.classList.contains("sr-only") && el.children.length === 0 && el.textContent?.trim() && getComputedStyle(el).overflow === "hidden" && el.scrollWidth > el.clientWidth + 1 && !el.getAttribute("title")).map((el) => el.textContent!.trim());
         return { headerPx: head, rowPx: row, pageOverflows: document.documentElement.scrollWidth > window.innerWidth, tableScrolls: scroller.scrollWidth > scroller.clientWidth, clippedWithoutTitle: clipped };
       });
       const m = measures[w] as { pageOverflows: boolean; clippedWithoutTitle: string[] };
       expect(m.pageOverflows, `the page itself does not scroll sideways at ${w}`).toBe(false);
       expect(m.clippedWithoutTitle, `no label is clipped without its full text at ${w}`).toEqual([]);
-      await expect(table.locator("tbody tr").first().locator('[data-slot="badge"]').first()).toBeVisible();
+      const packed = table.getByRole("row", { name: /Select order #1002 / }).getByRole("cell", { name: "Pack", exact: true });
+      await expect(packed).toBeVisible();
+      await expect(packed.locator('span[aria-hidden="true"]')).toBeVisible();
       await shots(page, "21-orders-index", [[w, h]]);
     }
     mkdirSync(SHOTS_DIR, { recursive: true });
@@ -223,7 +232,7 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
 
     // The strip's date range is not a filter: All stays selected and nothing offers to save it as a view.
     await page.goto("/orders?range=7d");
-    await expect(page.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: "All", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.getByRole("button", { name: "Save as view" })).toHaveCount(0);
 
     // A server sort is shown on its column.
@@ -236,9 +245,32 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
     await table.locator("tbody tr").first().getByRole("checkbox").check();
     await expect(table.getByRole("toolbar", { name: "Bulk actions" })).toContainText("1 selected on this page");
     if ((await table.locator("tbody tr").count()) > 1) {
-      expect(await table.getByRole("checkbox", { name: "Select all on page" }).evaluate((el) => (el as HTMLInputElement).indeterminate)).toBe(true);
+      await expect(table.getByRole("checkbox", { name: "Select all rows" })).toBeChecked({ indeterminate: true });
     }
     await shots(page, "21-orders-selection");
+  });
+
+  test("shows cancellation consequences and undoes only the orders actually archived", async ({ page }) => {
+    await signIn(page, loadFixture().keys.owner);
+    await page.goto("/orders");
+    const rows = page.getByTestId("index-orders").locator("tbody tr");
+    await rows.first().getByRole("checkbox").check();
+    await rows.nth(1).getByRole("checkbox").check();
+    await page.getByRole("button", { name: "More bulk actions" }).click();
+    await page.getByText("Cancel orders", { exact: true }).first().click();
+    await expect(page.getByRole("dialog")).toContainText("Items will be restocked. Refund payments separately. Active subscriptions will continue.");
+    await page.keyboard.press("Escape");
+    const calls: { action: string; ids: string[] }[] = [];
+    await page.route("**/api/admin/orders/bulk-status", async route => {
+      const body = route.request().postDataJSON();
+      calls.push(body);
+      await route.fulfill({ json: { action: body.action, updated: 1, ids: [body.ids[0]] } });
+    });
+    await page.getByRole("button", { name: "Archive orders", exact: true }).click();
+    await page.getByRole("button", { name: "Undo", exact: true }).click();
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[0]!.ids).toHaveLength(2);
+    expect(calls[1]).toEqual({ action: "open", ids: [calls[0]!.ids[0]] });
   });
 
   test("a bulk action that gets no answer says so, keeps the selection and moves focus to the message", async ({ page }) => {
@@ -248,7 +280,7 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
     const table = page.getByTestId("index-orders");
     await table.locator("tbody tr").first().getByRole("checkbox").check();
     await page.route("**/api/admin/orders/bulk-status", (r) => r.abort());
-    await table.getByRole("button", { name: "Archive orders", exact: true }).click();
+    await page.getByRole("button", { name: "Archive orders", exact: true }).click();
     await expect(page.getByRole("alert").filter({ hasText: "did not get an answer" })).toBeVisible();
     await expect(table.locator("tbody tr").first().getByRole("checkbox")).toBeChecked();
     expect(await activeTag(page)).not.toBe("BODY");
@@ -270,14 +302,14 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
     await page.keyboard.type(tag);
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(new RegExp(`tag=${tag}`));
-    await expect(page.getByText("No results match these filters.")).toBeVisible();
+    await expect(page.getByText("No orders match")).toBeVisible();
     await expect(page.getByRole("link", { name: "Clear filters" })).toBeVisible();
     await shots(page, "21-orders-filter-empty");
 
     await page.getByRole("button", { name: "Save as view" }).click();
-    const save = page.getByRole("button", { name: "Save", exact: true });
+    const save = page.getByRole("button", { name: "Save view", exact: true });
     await expect(save).toBeDisabled();
-    await page.getByRole("textbox", { name: "View name" }).fill(`View ${tag}`);
+    await page.getByRole("textbox", { name: "Saved view" }).fill(`View ${tag}`);
     let posts = 0;
     await page.route("**/api/views", async (r) => {
       if (r.request().method() === "POST") { posts += 1; await new Promise((f) => setTimeout(f, 400)); }
@@ -285,7 +317,7 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
     });
     await save.click();
     await page.getByRole("button", { name: /Sav/ }).last().click({ force: true }).catch(() => {});
-    await expect(page.getByRole("tab", { name: `View ${tag}` })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: `View ${tag}` })).toBeVisible();
     expect(posts).toBe(1);
     await page.unroute("**/api/views");
 
@@ -300,16 +332,18 @@ test.describe("ADMINPARITY3 item 21: shared index tables at 1440 and 1280", () =
     await page.screenshot({ path: path.join(SHOTS_DIR, "20-confirm-dialog-390.png") });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("tab", { name: `View ${tag}` })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: `View ${tag}` })).toBeVisible();
 
     await page.route("**/api/views", (r) => (r.request().method() === "DELETE" ? r.fulfill({ status: 500, json: { error: "views store down" } }) : r.continue()));
     await page.getByRole("button", { name: `Delete view View ${tag}` }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Delete view" }).click();
-    await expect(page.getByRole("alert").filter({ hasText: "views store down" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: `View ${tag}` })).toBeVisible();
+    const notice = page.getByRole("status").filter({ hasText: "views store down" });
+    await expect(notice).toBeVisible();
+    await expect(notice.getByRole("button", { name: "Reload views" })).toBeEnabled();
+    await expect(page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: `View ${tag}` })).toBeVisible();
     await page.unroute("**/api/views");
     await page.getByRole("button", { name: `Delete view View ${tag}` }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Delete view" }).click();
-    await expect(page.getByRole("tab", { name: `View ${tag}` })).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Saved views" }).getByRole("link", { name: `View ${tag}` })).toHaveCount(0);
   });
 });

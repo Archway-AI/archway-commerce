@@ -20,10 +20,10 @@ describe("relativeDate", () => {
     expect(calendarDaysAgo(new Date("2026-12-06T04:30:00Z"), NOW, NY)).toBe(1);
     expect(calendarDaysAgo(new Date("2026-12-06T04:30:00Z"), NOW, "UTC")).toBe(0);
   });
-  it("shows Dec 3 for this year and adds the year for another one", () => {
-    expect(relativeDate("2026-12-03T15:00:00Z", NOW, NY)).toBe("Dec 3");
-    expect(relativeDate("2026-12-03T15:00:00Z", NOW, NY, { withTime: true })).toBe("Dec 3 at 10:00 am");
-    expect(relativeDate("2025-12-03T15:00:00Z", NOW, NY)).toBe("Dec 3, 2025");
+  it("shows 3 Dec for this year and adds the year for another one", () => {
+    expect(relativeDate("2026-12-03T15:00:00Z", NOW, NY)).toBe("3 Dec");
+    expect(relativeDate("2026-12-03T15:00:00Z", NOW, NY, { withTime: true })).toBe("3 Dec at 10:00 am");
+    expect(relativeDate("2025-12-03T15:00:00Z", NOW, NY)).toBe("3 Dec 2025");
   });
   it("falls back to UTC for a missing or unknown zone and to a dash for bad input", () => {
     expect(relativeDate("2026-12-06T19:24:00Z", NOW, null)).toBe("Today at 7:24 pm");
@@ -53,7 +53,7 @@ describe("formatters", () => {
 
 describe("labels", () => {
   it("never shows an engine code", () => {
-    expect(reasonLabel("movement_received")).toBe("Incoming stock received");
+    expect(reasonLabel("movement_received")).toBe("Stock received");
     expect(reasonLabel("cycle_count_available")).toBe("Cycle count");
     expect(reasonLabel("some_new_reason")).toBe("Some new reason");
   });
@@ -66,11 +66,11 @@ describe("labels", () => {
   });
   it("describes what a ledger row changed", () => {
     const base = { onHandDelta: 0, committedDelta: 0, incomingDelta: 0, unavailableName: null, unavailableDelta: null };
-    expect(adjustmentChanges({ ...base, onHandDelta: 5 })).toEqual([{ label: "Available", delta: 5 }]);
-    expect(adjustmentChanges({ ...base, unavailableName: "quality_control", unavailableDelta: -2 })).toEqual([{ label: "Quality control", delta: -2 }]);
+    expect(adjustmentChanges({ ...base, onHandDelta: 5 })).toEqual([{ label: "In stock", delta: 5 }]);
+    expect(adjustmentChanges({ ...base, unavailableName: "quality_control", unavailableDelta: -2 })).toEqual([{ label: "In stock", delta: -2 }, { label: "Quality control", delta: -2 }]);
     expect(adjustmentChanges({ ...base, onHandDelta: -8, incomingDelta: 8 })).toEqual([
-      { label: "Available", delta: -8 },
-      { label: "Incoming", delta: 8 },
+      { label: "In stock", delta: -8 },
+      { label: "On the way", delta: 8 },
     ]);
   });
   it("reads the quantity of a state from a level", () => {

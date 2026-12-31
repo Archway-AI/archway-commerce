@@ -1,3 +1,5 @@
+import { EmptyState } from "@archwayai/ui/ui";
+import { Landmark } from "lucide-react";
 import Link from "next/link";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
 import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
@@ -41,8 +43,11 @@ export default async function PayoutsPage() {
           <SummaryRow label="Pending balance" value={moneyList(pendingBalance)} />
         </SummaryList>
       </SectionCard>
-      <SectionCard title="Recent payouts" actions={<Link href="/finance/payouts" className="text-xs font-medium text-fg underline underline-offset-4">All payouts</Link>}>
-        {recent.length ? (
+      {!recent.length ? (
+        <EmptyState icon={<Landmark aria-hidden />} title="No payouts yet"
+          description="Payouts appear here when your payment provider sends them."
+          primaryHref="/finance/payouts" primaryLabel="All payouts" />
+      ) : <SectionCard title="Recent payouts" actions={<Link href="/finance/payouts" className="text-xs font-medium text-fg underline underline-offset-4">All payouts</Link>}>
           <div className="min-w-0 max-w-full overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead><tr className="text-xs text-muted"><th scope="col" className="py-1.5 font-medium">Arrival</th><th scope="col" className="py-1.5 font-medium">Status</th><th scope="col" className="py-1.5 text-right font-medium">Amount</th></tr></thead>
@@ -60,8 +65,7 @@ export default async function PayoutsPage() {
             </tbody>
           </table>
           </div>
-        ) : <p className="text-sm text-muted">No payouts yet. They appear here once Stripe sends the first one.</p>}
-      </SectionCard>
+      </SectionCard>}
     </SettingsFrame>
   );
 }

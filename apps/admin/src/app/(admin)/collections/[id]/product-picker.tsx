@@ -1,5 +1,6 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { FormDialog } from "../../../../components/inv-ui/form-dialog.tsx";
@@ -30,6 +31,8 @@ export function ProductPicker({
   onAdd: (products: PickerProduct[]) => void | Promise<void>;
 }) {
   const [q, setQ] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [results, setResults] = useState<PickerProduct[] | null>(null);
   const [picked, setPicked] = useState<Map<string, PickerProduct>>(new Map());
 
@@ -37,14 +40,18 @@ export function ProductPicker({
     if (!open) return;
     let alive = true;
     const timer = setTimeout(async () => {
+      setFailed(false);
+      setResults(null);
       const res = await invRead<{ products: PickerProduct[] }>(`/catalog/product-search?q=${encodeURIComponent(q)}&limit=25`);
-      if (alive) setResults(res?.products ?? []);
+      if (!alive) return;
+      if (res?.products) setResults(res.products);
+      else setFailed(true);
     }, q ? 250 : 0);
     return () => {
       alive = false;
       clearTimeout(timer);
     };
-  }, [open, q]);
+  }, [open, q, attempt]);
 
   function toggle(p: PickerProduct) {
     setPicked((prev) => {
@@ -73,9 +80,10 @@ export function ProductPicker({
       }}
       submitLabel={picked.size > 0 ? `Add ${picked.size} ${picked.size === 1 ? "product" : "products"}` : "Add products"}
       busy={busy}
-      wide
+      wide="medium"
       banner={<NoticeBanner notice={notice} />}
     >
+      <p className="text-sm text-muted">Changes to membership save separately from collection details. Adding products saves immediately and Discard cannot undo it.</p>
       <div className="relative">
         <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted" aria-hidden />
         <input
@@ -87,7 +95,10 @@ export function ProductPicker({
           className={`${input} !pl-8`}
         />
       </div>
-      <ul role="listbox" aria-label="Products" aria-multiselectable className="max-h-72 divide-y divide-line overflow-y-auto rounded-[var(--radius-md)] border border-line">
+      <div className="overflow-hidden rounded-[var(--radius-md)] border border-line">
+      <div className="flex justify-between border-b border-line px-4 py-2 text-xs text-dim"><span className="pl-9">Product</span><span className="w-20 sm:w-24">Status</span></div>
+      {failed ? <div role="alert">Could not load products. <button type="button" className="underline" onClick={() => setAttempt(n => n + 1)}>Try again</button></div> :
+      <ul role="listbox" aria-label="Products" aria-multiselectable className="max-h-72 divide-y divide-line overflow-y-auto">
         {results === null ? (
           <li className="px-3 py-6 text-center text-sm text-muted">Searching…</li>
         ) : results.length === 0 ? (
@@ -96,27 +107,27 @@ export function ProductPicker({
           results.map((p) => {
             const inside = existing.has(p.id);
             return (
-              <li key={p.id} role="option" aria-selected={picked.has(p.id)} className="flex items-center gap-3 px-3 py-2">
-                <input
-                  type="checkbox"
+              <li key={p.id} role="option" aria-selected={picked.has(p.id)} className="flex items-center gap-3 px-4 py-3">
+                <SharedCheckbox
                   id={`pick-${p.id}`}
                   checked={inside || picked.has(p.id)}
                   disabled={inside}
-                  onChange={() => toggle(p)}
+                  onCheckedChange={() => toggle(p)}
                   aria-label={`Select ${p.title}`}
                   className="size-4"
                 />
                 <label htmlFor={`pick-${p.id}`} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
-                  <ProductThumb url={p.imageUrl} />
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{p.title}</span>
+                  {p.imageUrl && <ProductThumb url={p.imageUrl} />}
+                  <span className="min-w-0 flex-1 text-sm font-medium text-fg [overflow-wrap:anywhere]">{p.title}</span>
                 </label>
-                {inside ? <span className="text-xs text-muted">Already added</span> : null}
-                <StatusBadge label={productStatusLabel(p.status)} tone={PRODUCT_STATUS_TONE[p.status as keyof typeof PRODUCT_STATUS_TONE] ?? "neutral"} />
+                {inside ? <span className="text-[13px] text-muted">Already added</span> : null}
+                <span className="w-20 shrink-0 sm:w-24 [&_[data-slot=badge]]:text-[13px]! [&_[data-slot=badge]]:font-normal!"><StatusBadge label={productStatusLabel(p.status)} tone={PRODUCT_STATUS_TONE[p.status as keyof typeof PRODUCT_STATUS_TONE] ?? "neutral"} /></span>
               </li>
             );
           })
         )}
-      </ul>
+      </ul>}
+      </div>
     </FormDialog>
   );
 }

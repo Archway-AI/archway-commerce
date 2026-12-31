@@ -2,7 +2,7 @@ import Link from "next/link";
 import { FileText } from "lucide-react";
 import { Page } from "../../../../components/page.tsx";
 import { IndexTable, type EmptyIcon, type IndexColumn, type IndexRow } from "../../../../components/index-table.tsx";
-import { Card } from "../../../../components/ui.tsx";
+
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { MenuRecord, RedirectRecord } from "../../../../lib/engine-types.ts";
 import { relativeDate } from "../../../../lib/relative.ts";
@@ -45,14 +45,15 @@ export async function SiteList({ tab, searchParams }: { tab: SiteTab; searchPara
     const items = (res.ok ? res.data.menus : []).filter((m) => !q || matchesNeedle(q, m.title, m.handle));
     const paged = slicePage(items, params, 15);
     nextCursor = paged.nextCursor;
-    columns = [{ key: "title", label: "Menu" }, { key: "handle", label: "Handle" }, { key: "items", label: "Items", align: "right" }];
+    columns = [{ key: "title", label: "Menu" }, { key: "links", label: "Items" }, { key: "items", label: "Item count", align: "right", defaultHidden: true }];
     rows = paged.items.map((m) => ({
       id: m.id,
       label: m.title,
       version: m.version,
       cells: {
-        title: <Link className="font-semibold hover:underline" href={`/content/menus/${m.id}`}>{m.title}</Link>,
-        handle: <span className="font-mono text-xs text-muted">{m.handle}</span>,
+        title: <><Link className="font-medium hover:underline" href={`/content/menus/${m.id}`}>{m.title}</Link>
+          <span className="block text-xs text-muted">{m.handle}</span></>,
+        links: <span className="line-clamp-2">{m.items?.map(item => item.title).join(", ") || (m.itemCount == null ? "—" : `${m.itemCount} items`)}</span>,
         items: <span className="tabular-nums text-xs text-muted">{m.itemCount}</span>,
       },
     }));
@@ -70,7 +71,7 @@ export async function SiteList({ tab, searchParams }: { tab: SiteTab; searchPara
       cells: {
         path: <span className="font-mono text-xs">{r.path}</span>,
         target: <span className="font-mono text-xs text-muted">{r.target}</span>,
-        action: <DeleteRedirectButton id={r.id} version={r.version} />,
+        action: <DeleteRedirectButton id={r.id} version={r.version} path={r.path} target={r.target} />,
       },
     }));
     bulk = [{ label: "Delete redirects", action: "cm.redirect.delete", method: "DELETE", path: "/redirects/{id}?expectedVersion={version}", tone: "danger", confirm: "Delete {n} redirect(s)?" }];
@@ -120,12 +121,8 @@ export async function SiteList({ tab, searchParams }: { tab: SiteTab; searchPara
   const { prevHref, nextHref } = pageHrefs(path, params, nextCursor);
 
   return (
-    <Page title={TITLES[tab]}>
-      {NEW_TITLE[tab] && (
-        <Card title={NEW_TITLE[tab]} className="mb-4">
-          <ContentWriteForms tab={tab as "menus" | "redirects"} />
-        </Card>
-      )}
+    <Page title={TITLES[tab]} primary={NEW_TITLE[tab] ? <ContentWriteForms tab={tab as "menus" | "redirects"} /> : null}
+      secondary={tab === "menus" ? [<Link key="redirects" className="cms-button text-[13px]!" href="/content/redirects">Manage redirects</Link>] : []}>
       <IndexTable
         resource={`content-${tab}`}
         staffId={session.principal.id}

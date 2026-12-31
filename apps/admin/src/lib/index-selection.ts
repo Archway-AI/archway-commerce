@@ -1,6 +1,7 @@
 export type StoreSelectedItem = {
   id: string;
   version: number;
+  label?: string | undefined;
   linkValue?: string | undefined;
 };
 
@@ -45,7 +46,14 @@ export function extractStorePageItems(
     const version = typeof rec.version === "number" && Number.isFinite(rec.version) ? rec.version : 1;
     const rawLink = config.linkField ? rec[config.linkField] : undefined;
     const linkValue = rawLink !== undefined && rawLink !== null ? String(rawLink) : undefined;
-    items.push({ id, version, ...(linkValue ? { linkValue } : {}) });
+    let label: string | undefined;
+    if (config.responseKey === "customers") {
+      label = [rec.firstName, rec.lastName, rec.email].filter(v => typeof v === "string" && v).join(" · ");
+    } else if (config.responseKey === "giftCards" && typeof rec.lastCharacters === "string") {
+      const balance = rec.balance as { amount?: string; currencyCode?: string } | undefined;
+      label = `Ending ${rec.lastCharacters}` + (balance?.amount && balance.currencyCode ? ` · ${balance.amount} ${balance.currencyCode}` : "");
+    }
+    items.push({ id, version, ...(label ? { label } : {}), ...(linkValue ? { linkValue } : {}) });
   }
   const pageInfo = data.pageInfo as { nextCursor?: unknown; hasNextPage?: unknown } | undefined;
   const nextCursor =

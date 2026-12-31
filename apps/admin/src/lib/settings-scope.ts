@@ -9,15 +9,24 @@ export const menuScope = (group: string): SettingsScope => (group === "parity" ?
 const NOT_IN_MENU: ReadonlySet<string> = new Set(["brand", "markets", "organization"]);
 
 const MENU_TITLES: Readonly<Record<string, string>> = {
-  apps: "Apps",
-  "custom-data": "Metafields and metaobjects",
+  taxes: "Taxes",
+  data: "Data and imports",
+  apps: "Apps and services",
+  "custom-data": "Custom fields",
+  "api-access": "Outside tools",
+  users: "People and access",
+  plan: "Plan and billing",
+  shipping: "Shipping and locations",
+  "return-policy": "Returns and policies",
+  search: "Search",
+  "customer-events": "Events and pixels",
 };
 
 const MENU_HREFS: Readonly<Record<string, string>> = {
   users: "/users",
-  shipping: "/settings?section=shipping",
-  taxes: "/settings?section=taxes",
-  filters: "/settings?section=filters",
+  shipping: "/settings/shipping",
+  taxes: "/settings/taxes",
+  filters: "/settings/search#filters",
 };
 
 /** Resolves the Admin route a Settings menu entry opens, keeping Staff & Roles (/users) separate from API keys (/keys). */
@@ -25,6 +34,7 @@ export const settingsMenuHref = (id: string, registryHref: string): string => ME
 
 /** Pages the admin adds to the menu itself, each right after the page it belongs with. An engine whose registry lists the page keeps its own entry. */
 const ADMIN_MENU_PAGES: readonly { after: string; item: SettingsMenuItem }[] = [
+  { after: "data", item: { id: "import", scope: "store", label: "Import from Shopify", href: "/settings/migrate-from-shopify" } },
   { after: "apps", item: { id: "bulk-operations", scope: "store", label: "Bulk operations", href: "/settings/bulk-operations" } },
 ];
 

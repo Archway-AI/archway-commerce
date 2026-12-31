@@ -14,15 +14,15 @@ const item: InventoryItem = {
   sku: "MUG-12",
   imageUrl: null,
   tracked: true,
-  totals: { available: 10, onHand: 15, committed: 2, reserved: 0, incoming: 4, unavailable: { total: 3, damaged: 1, qualityControl: 1, safetyStock: 1, other: 0 } },
+  totals: { available: 10, onHand: 19, committed: 2, reserved: 4, incoming: 4, unavailable: { total: 3, damaged: 1, qualityControl: 1, safetyStock: 1, other: 0 } },
   levels: [
     {
       locationId: "loc-1",
       locationName: "Main Warehouse",
       available: 10,
-      onHand: 15,
+      onHand: 19,
       committed: 2,
-      reserved: 0,
+      reserved: 4,
       incoming: 4,
       lowStockThreshold: 5,
       version: 1,
@@ -36,13 +36,15 @@ describe("inventory levels table UX controls", () => {
     const html = renderToStaticMarkup(
       createElement(LevelsTable, { items: [item], locationId: "loc-1", locationName: "Main Warehouse", emptyText: "Empty" }),
     );
+    const values = [...html.matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(cell => cell[1]!.replace(/<[^>]*>/g, "").trim());
+    expect(values.slice(4, 6)).toEqual(["2", "4"]);
     expect(html).toContain('aria-label="Select all inventory items on page"');
     expect(html).toContain('aria-label="Select Ceramic Mug, 12 oz"');
-    expect(html).toContain('aria-label="Unavailable breakdown, Ceramic Mug, 12 oz"');
-    expect(html).toContain('aria-label="Committed details, Ceramic Mug, 12 oz"');
-    expect(html).toContain('aria-label="Available, Ceramic Mug, 12 oz"');
-    expect(html).toContain('aria-label="Adjust or set available, Ceramic Mug, 12 oz"');
-    expect(html).toContain('aria-label="Adjust or set on hand, Ceramic Mug, 12 oz"');
+    expect(html).toContain('aria-label="Set aside breakdown, Ceramic Mug, 12 oz"');
+    expect(html).toContain('aria-label="For orders details, Ceramic Mug, 12 oz"');
+    expect(html).toContain('aria-label="Ready to sell, Ceramic Mug, 12 oz"');
+    expect(html).toContain('aria-label="Adjust or set Ready to sell, Ceramic Mug, 12 oz"');
+    expect(html).toContain('aria-label="Adjust or set In stock, Ceramic Mug, 12 oz"');
   });
 
   it("keeps all-locations totals read-only while still allowing row selection", () => {
@@ -50,6 +52,22 @@ describe("inventory levels table UX controls", () => {
       createElement(LevelsTable, { items: [item], locationId: null, locationName: null, emptyText: "Empty" }),
     );
     expect(html).toContain('aria-label="Select Ceramic Mug, 12 oz"');
-    expect(html).not.toContain('aria-label="Adjust or set available, Ceramic Mug, 12 oz"');
+    expect(html).not.toContain('aria-label="Adjust or set Ready to sell, Ceramic Mug, 12 oz"');
   });
+});
+
+it("names the location and product when summarizing one product", () => {
+  const html = renderToStaticMarkup(
+    createElement(LevelsTable, { items: [item], locationId: "loc-1", locationName: "Main Warehouse", emptyText: "Empty" }),
+  );
+  expect(html).toContain("Ceramic Mug at Main Warehouse");
+});
+
+it("keeps mixed-product totals available through the summary view", () => {
+  const props = {
+    items: [item, { ...item, productId: "prod-2", inventoryItemId: "inv-2", productTitle: "Plate" }],
+    locationId: "loc-1", locationName: "Main Warehouse", emptyText: "Empty",
+  };
+  expect(renderToStaticMarkup(createElement(LevelsTable, props))).not.toContain("Stock on this page");
+  expect(renderToStaticMarkup(createElement(LevelsTable, { ...props, summary: true }))).toContain("Stock on this page");
 });

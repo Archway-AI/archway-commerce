@@ -34,8 +34,9 @@ export function RiskCard({ orderId, risk }: { orderId: string; risk: OrderRisk |
       {risk ? (
         <>
           <div className="flex items-center justify-between">
-            <StatusBadge label={LABEL[risk.riskLevel]} tone={TONE[risk.riskLevel]} />
-            <span className="text-xs text-muted">Fraud analysis</span>
+            {risk.riskLevel === "LOW" ? (
+              <span className="inline-flex items-center gap-2"><Check className="size-4 text-success" aria-hidden />Low</span>
+            ) : <StatusBadge label={LABEL[risk.riskLevel]} tone={TONE[risk.riskLevel]} />}
           </div>
           <ul className="space-y-2">
             {risk.facts.map((f) => (
@@ -53,7 +54,7 @@ export function RiskCard({ orderId, risk }: { orderId: string; risk: OrderRisk |
       )}
       <button
         type="button" onClick={reassess} disabled={busy}
-        className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
+        className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
       >
         {busy ? "Checking…" : "Check again"}
       </button>

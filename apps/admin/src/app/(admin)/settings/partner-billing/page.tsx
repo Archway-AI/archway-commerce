@@ -1,3 +1,4 @@
+import { SettingsTabs } from "../../../../components/settings-tabs.tsx";
 import Link from "next/link";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
 import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
@@ -13,11 +14,13 @@ export default async function PartnerBillingPage() {
   const gate = await settingsSession(metadata.title, { ownerOnly: true });
   if (gate.denied) return gate.denied;
   const res = await engineOrgFetch<BillingView>(gate.session, "/billing");
-  if (!res.ok) return <SettingsFrame title={metadata.title}><LoadError what="Partner billing" /></SettingsFrame>;
+  if (!res.ok) return <SettingsFrame title="Plan and billing">
+      <SettingsTabs group="billing" active="/settings/partner-billing" /><LoadError what="Partner billing" /></SettingsFrame>;
   const { shipping, platformApps } = res.data;
   const account = shipping.account;
   return (
-    <SettingsFrame title={metadata.title}>
+    <SettingsFrame title="Plan and billing">
+      <SettingsTabs group="billing" active="/settings/partner-billing" />
       <SectionCard title="Partner expenses" description="Charges from partners that run on this store: Archway Shipping labels and platform apps.">
         <SummaryList>
           {account ? (

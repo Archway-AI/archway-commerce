@@ -44,14 +44,14 @@ export default async function ReturnOrderPage({ params }: { params: Promise<{ id
   const variants: ExchangeVariant[] = [];
 
   return (
-    <Page title="Return items" breadcrumb={[back]} subtitle={`Order #${order.number} for ${order.email}`}>
+    <Page title={`Return and exchange, order ${order.number}`} breadcrumb={[{ label: "Orders", href: "/orders" }]} secondary={[{ label: "Cancel", variant: "outline", action: "return.cancel", href: back.href }]}>
       <ReturnOrder
         orderId={order.id}
         orderNumber={order.number}
         currency={order.currency}
         lines={lines
           .filter((l) => !l.addedByReturn)
-          .map((l) => ({ id: l.id, title: l.productTitle, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: l.unitPriceMinor, quantity: l.quantity }))}
+          .map((l) => ({ id: l.id, imageUrl: l.imageUrl ?? null, title: l.productTitle, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: l.unitPriceMinor, quantity: l.quantity }))}
         variants={variants}
         policy={policyRes.ok ? policyRes.data.returnPolicy : null}
       />

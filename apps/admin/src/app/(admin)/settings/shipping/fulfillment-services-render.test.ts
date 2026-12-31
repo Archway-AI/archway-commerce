@@ -66,7 +66,7 @@ describe("fulfillment services on Shipping and delivery", () => {
   it("links to the shipping providers page and reads no settings or secrets itself", async () => {
     engine({ fulfillmentServices: [] });
     const out = html(await ShippingAndDelivery({ session }));
-    expect(out).toContain('href="/settings/archway/shipping-providers"');
+    expect(out).toContain('href="/settings/archway/shipping-providers#shipping-providers"');
     expect(out).toContain("General profile");
     expect(read.mock.calls.map((c) => c[1]).sort()).toEqual(["/fulfillment-services", "/locations?first=100", "/packages", "/shipping", "/shipping-profiles", "/shipping/managed", "/shop"]);
   });

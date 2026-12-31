@@ -1,7 +1,7 @@
 "use client";
 
-import { ChevronDown } from "lucide-react";
-import { Checkbox } from "../../../components/ui/checkbox.tsx";
+import { Checkbox } from "@archwayai/ui/ui";
+import { SectionCard } from "../../../components/settings-screen.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
 import {
   ACCESS_CHOICES,
@@ -16,16 +16,20 @@ import {
   type Scope,
 } from "../../../lib/staff-roles.ts";
 
-const LABEL = "mb-1 block text-xs font-medium text-fg";
+const LABEL = "mb-1.5 block text-[13px] font-medium text-fg";
 
 /** A staff member's access: a role preset, or custom scopes grouped hierarchically with selected counts. */
 export function AccessEditor({
   choice,
+  detail = false,
+  storeName,
   scopes,
   onChange,
   disabled,
 }: {
   choice: AccessChoice;
+  detail?: boolean;
+  storeName?: string | undefined;
   scopes: readonly Scope[];
   onChange: (choice: AccessChoice, scopes: Scope[]) => void;
   disabled?: boolean | undefined;
@@ -58,33 +62,33 @@ export function AccessEditor({
     />
   );
 
-  return (
-    <div className="space-y-3" data-testid="access-editor">
+  const role = (
       <div>
-        <span className={LABEL}>Access</span>
-        <SimpleSelect ariaLabel="Access" value={choice} onValueChange={pick} disabled={disabled} options={ACCESS_CHOICES.map((c) => ({ value: c.value, label: c.label }))} />
+        <span className={LABEL}>{detail ? "Role" : "Access"}</span>
+        <SimpleSelect className="text-sm!" ariaLabel={detail ? "Role" : "Access"} value={choice} onValueChange={pick} disabled={disabled} options={ACCESS_CHOICES.map((c) => ({ value: c.value, label: c.value === "custom" ? "Custom access" : c.label }))} />
         <p className="mt-1 text-xs text-muted">
           {fullStaff
             ? "Every store area staff can reach today. Owner-only settings stay with owners."
             : choice === "custom"
               ? "Tick what this person may view or edit. Editing includes viewing."
-              : "Limited to the areas below. Choose Custom scopes to adjust them."}
+              : "Limited to the areas below. Choose Custom access to adjust them."}
+          {detail && <> {storeName && <>Access applies only to {storeName}. </>}You can grant only access you have yourself.</>}
         </p>
       </div>
-      <div className="space-y-2" data-testid="scope-grid">
+  );
+  const sensitive = SENSITIVE_ROWS.filter(row => row.staff);
+  const permissions = (
+    <>
+      <div className="space-y-4" data-testid="scope-grid">
         {PERMISSION_GROUPS.map((group) => {
           const { selected, total } = groupSelectionCount(group, shown, fullStaff);
           const allOn = selected === total;
           return (
-            <details key={group.id} open className="group rounded-[var(--radius-md)] border border-line bg-bg">
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-semibold text-fg">
-                <span className="flex items-center gap-2">
-                  <ChevronDown className="size-3.5 text-muted transition-transform group-open:rotate-0 -rotate-90" aria-hidden />
-                  <span>{group.label}</span>
-                </span>
+            <SectionCard key={group.id} title={({ orders: "Orders", catalog: "Products", customers: "Customers" } as Record<string, string>)[group.id] ?? group.label}
+              actions={
                 <span className="flex items-center gap-2">
                   <span className="tabular-nums font-normal text-muted" data-testid={`group-count-${group.id}`}>
-                    {selected}/{total}
+                    {selected} of {total}
                   </span>
                   {editable && (
                     <button
@@ -99,34 +103,38 @@ export function AccessEditor({
                     </button>
                   )}
                 </span>
-              </summary>
-              <div className="relative min-w-0 max-w-full overflow-x-auto border-t border-line px-3 py-1.5 [contain:inline-size]">
-                <table className="w-full border-collapse text-left text-xs">
+              }>
+              <div className="settings-rows min-w-0 max-w-full overflow-x-auto">
+                <table className="w-full table-fixed border-collapse text-left text-sm [&_th]:py-2 [&_th]:text-xs [&_th]:font-normal">
                   <thead>
                     <tr className="border-b border-line text-muted">
-                      <th scope="col" className="pb-1.5 pr-3 font-medium">Area</th>
-                      <th scope="col" className="pb-1.5 pr-3 text-center font-medium">View</th>
-                      <th scope="col" className="pb-1.5 text-center font-medium">Edit</th>
+                      <th scope="col" className="pl-4">Area</th>
+                      <th scope="col" className="w-16 text-center sm:w-24">View</th>
+                      <th scope="col" className="w-16 text-center sm:w-24">Edit</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
                     {group.rows.map((r) => (
                       <tr key={r.read}>
-                        <td className="py-1.5 pr-3 text-fg">{r.label}</td>
-                        <td className="py-1.5 pr-3 text-center">{box(r.read, `${r.label}: view`)}</td>
-                        <td className="py-1.5 text-center">{r.write ? box(r.write, `${r.label}: edit`) : <span className="text-muted" aria-label="View only">–</span>}</td>
+                        <td className="py-2.5 pl-4 text-fg">{r.label}</td>
+                        <td className="py-2.5 text-center">{box(r.read, `${r.label}: view`)}</td>
+                        <td className="py-2.5 text-center">{r.write ? box(r.write, `${r.label}: edit`) : <span className="text-muted" aria-label="View only">–</span>}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            </details>
+            </SectionCard>
           );
         })}
       </div>
-      <div className="space-y-2">
+      <SectionCard title="Sensitive actions" actions={
+        <span className="tabular-nums font-normal text-muted">
+          {sensitive.filter(row => shown.includes(row.scope)).length} of {sensitive.length}
+        </span>
+      }>
         {SENSITIVE_ROWS.map((r) => (
-          <label key={r.scope} className="flex items-start gap-2 text-xs">
+          <label key={r.scope} className="flex items-start gap-2 text-sm">
             <Checkbox
               aria-label={r.label}
               className="mt-0.5"
@@ -137,11 +145,18 @@ export function AccessEditor({
             />
             <span>
               <span className="font-medium text-fg">{r.label}</span>
-              <span className="block text-muted">{r.hint}</span>
+              <span className="block text-xs text-muted">{r.hint}</span>
             </span>
           </label>
         ))}
-      </div>
+      </SectionCard>
+    </>
+  );
+
+  return (
+    <div className="space-y-4" data-testid="access-editor">
+      {detail ? <SectionCard title="Access">{role}</SectionCard> : role}
+      {permissions}
     </div>
   );
 }

@@ -8,19 +8,28 @@ import { Card } from "../../../../components/ui.tsx";
 import { appHref, compactScopes, parseUrlLines } from "../../../../lib/apps.ts";
 import type { AppKind, AppView, ScopeView } from "../../../../lib/engine-types.ts";
 import { appRequest, NoticeBanner, type Notice } from "./apps-ui.tsx";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 import { ScopePicker } from "./scope-picker.tsx";
-import { INPUT, LABEL } from "../../../../components/form-styles.ts";
+import { INPUT } from "../../../../components/form-styles.ts";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../components/page.tsx";
-import { SaveBar } from "../../../../components/save-bar.tsx";
+import { EditorPanel } from "../../../../components/editor-panel.tsx";
+import { requestLeave, SaveBar } from "../../../../components/save-bar.tsx";
+
+const LABEL = "mb-1.5 block text-[13px] font-medium text-fg";
 
 type Values = { title: string; developerName: string; kind: AppKind; appUrl: string; redirectUrls: string; scopes: string[] };
 
 const sameValues = (a: Values, b: Values) =>
+  a.kind === b.kind &&
   a.title === b.title &&
   a.developerName === b.developerName &&
   a.appUrl === b.appUrl &&
   a.redirectUrls === b.redirectUrls &&
   [...a.scopes].sort().join(",") === [...b.scopes].sort().join(",");
+
+function FormSection({ plain, ...props }: React.ComponentProps<typeof Card> & { plain: boolean }) {
+  return plain ? <>{props.children}</> : <Card {...props} />;
+}
 
 export function AppForm({
   mode,
@@ -82,8 +91,8 @@ export function AppForm({
     router.refresh();
   }
 
-  return (
-    <form onSubmit={submit} className="space-y-4" noValidate>
+  const fields = (
+    <form id="app-settings" onSubmit={submit} className="space-y-4" noValidate>
       {mode === "edit" && (
         <SaveBar
           dirty={dirty}
@@ -95,11 +104,11 @@ export function AppForm({
       )}
       <NoticeBanner notice={notice} />
 
-      <Card title="App details">
-        <div className="grid gap-4 sm:grid-cols-2">
+      <FormSection plain={mode === "create"} title="App details">
+        <div className="grid gap-4">
           <div>
             <label htmlFor="app-title" className={LABEL}>
-              App name
+              Name
             </label>
             <input
               id="app-title"
@@ -125,24 +134,13 @@ export function AppForm({
           </div>
 
           {mode === "create" && (
-            <fieldset className="sm:col-span-2">
+            <fieldset>
               <legend className={LABEL}>App type</legend>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {(
-                  [
-                    ["custom", "Custom app", "Made for this store only. You install it here and get an Admin API access token."],
-                    ["oauth", "App with an install screen", "Made by a developer. It sends the owner to an install screen to approve its access."],
-                  ] as const
-                ).map(([kind, name, hint]) => (
-                  <label key={kind} className={`flex cursor-pointer gap-2 rounded-[var(--radius-md)] border p-3 ${values.kind === kind ? "border-primary bg-hover" : "border-line"}`}>
-                    <input type="radio" name="app-kind" value={kind} checked={values.kind === kind} onChange={() => set("kind", kind)} className="mt-0.5" />
-                    <span>
-                      <span className="block text-sm font-medium text-fg">{name}</span>
-                      <span className="block text-xs text-muted">{hint}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
+              <SettingsSelect aria-label="App type" value={values.kind} onValueChange={value => set("kind", value === "oauth" ? "oauth" : "custom")}>
+                <option value="custom">Custom app</option>
+                <option value="oauth">App with an install screen</option>
+              </SettingsSelect>
+              <p className="text-[13px] text-muted">{values.kind === "custom" ? "Made for this store only. You install it here and get an Admin API access token." : "The owner approves access on the app’s install screen."}</p>
             </fieldset>
           )}
 
@@ -150,48 +148,54 @@ export function AppForm({
             <>
               <div>
                 <label htmlFor="app-url" className={LABEL}>
-                  App URL
+                  App address
                 </label>
                 <input id="app-url" className={INPUT} type="url" value={values.appUrl} onChange={(e) => set("appUrl", e.target.value)} placeholder="https://app.example.com" />
               </div>
               <div>
+                <h3 className="mb-2 text-sm font-medium">For developers</h3>
                 <label htmlFor="app-redirects" className={LABEL}>
-                  Allowed redirection URLs
+                  Allowed return address
                 </label>
                 <textarea
                   id="app-redirects"
-                  className={`${INPUT} min-h-20 font-mono text-xs`}
+                  rows={values.redirectUrls.includes("\n") ? 3 : 1}
+                  className={`${INPUT} block resize-y text-sm`}
                   value={values.redirectUrls}
                   onChange={(e) => set("redirectUrls", e.target.value)}
                   placeholder={"https://app.example.com/auth/callback"}
                   aria-describedby="app-redirects-hint"
                 />
-                <p id="app-redirects-hint" className="mt-1 text-xs text-muted">
+                <p id="app-redirects-hint" className="mt-1 text-[13px] text-muted">
                   One address per line. The app may send people back only to these.
                 </p>
               </div>
             </>
           )}
         </div>
-      </Card>
+      </FormSection>
 
-      <Card
+      <FormSection plain={mode === "create"}
         title="API access"
         description={mode === "edit" && app?.installation ? "Changes to the access an installed app asks for take effect when they are applied on the Overview page." : "Choose what the app may read and change. You can change this later."}
       >
-        <ScopePicker scopes={scopes} value={values.scopes} onChange={(next) => set("scopes", next)} />
-      </Card>
+        <ScopePicker compact={mode === "create"} scopes={scopes} value={values.scopes} onChange={(next) => set("scopes", next)} />
+      </FormSection>
 
-      {mode === "create" && (
-        <div className="flex flex-wrap justify-end gap-2">
-          <button type="button" className={BUTTON_SECONDARY} onClick={() => router.push("/settings/apps/develop")} disabled={busy}>
+    </form>
+  );
+  return mode === "create" ? (
+    <EditorPanel title="Create app" back="/settings/apps/develop" dirty={!sameValues(values, baseline)} busy={busy} footer={
+        <div className="flex w-full flex-wrap justify-end gap-2">
+          <button type="button" className={BUTTON_SECONDARY} onClick={() => requestLeave(() => router.push("/settings/apps/develop"))} disabled={busy}>
             Cancel
           </button>
-          <button type="submit" className={BUTTON_PRIMARY} disabled={busy}>
+          <button type="submit" form="app-settings" className={BUTTON_PRIMARY} disabled={busy}>
             {busy ? "Creating…" : "Create app"}
           </button>
         </div>
-      )}
-    </form>
-  );
+      }>
+      {fields}
+    </EditorPanel>
+  ) : fields;
 }

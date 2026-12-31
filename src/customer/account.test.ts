@@ -453,7 +453,7 @@ describe("customer account", () => {
       await t.db.insert(fulfillmentLines).values({ orgId: shop.orgId, fulfillmentId: id, orderId: order.id, orderLineId: line.id, quantity: 1 });
       await t.db.update(orders).set({ fulfillmentStatus: "fulfilled" }).where(and(eq(orders.orgId, shop.orgId), eq(orders.id, order.id)));
       const html = await (await c.app.request(path)).text();
-      assert.match(html, /data-testid="fulfillment-status">Shipped</);
+      assert.match(html, /data-testid="fulfillment-status">On its way</);
       assert.match(html, /UPS 1Z999/);
       assert.ok(!html.includes("javascript:"));
     });

@@ -25,6 +25,7 @@ export function RichTextEditor({
   placeholder = "Write a product description...",
   ariaLabel = "Description",
   preserveSource = false,
+  wordToolbar = false,
 }: {
   id?: string | undefined;
   value: string;
@@ -32,7 +33,9 @@ export function RichTextEditor({
   placeholder?: string | undefined;
   ariaLabel?: string | undefined;
   preserveSource?: boolean;
+  wordToolbar?: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [sourceMode, setSourceMode] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
@@ -53,7 +56,7 @@ export function RichTextEditor({
         "aria-multiline": "true",
         "aria-label": ariaLabel,
         "data-testid": "rich-text-content",
-        class: "tiptap-editor min-h-[150px] px-3 py-2.5 text-[13px] text-fg outline-none",
+        class: `tiptap-editor min-h-[150px] px-3 py-2.5 ${wordToolbar ? "text-sm" : "text-[13px]"} text-fg outline-none`,
       },
     },
     onCreate({ editor: ed }) {
@@ -106,8 +109,24 @@ export function RichTextEditor({
   const tbBtn = (active: boolean) =>
     cn(
       "inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 cursor-pointer",
+      wordToolbar && "w-auto px-1.5 text-[13px] text-fg",
       active && "bg-surface-strong text-fg",
     );
+
+  const bulletList = (
+    <SimpleTooltip label="Bullet list">
+      <button
+        type="button"
+        aria-label="Bullet list"
+        aria-pressed={editor?.isActive("bulletList") ?? false}
+        disabled={sourceMode || !editor}
+        onClick={() => editor?.chain().focus().toggleBulletList().run()}
+        className={tbBtn(editor?.isActive("bulletList") ?? false)}
+      >
+        {wordToolbar ? "List" : <List className="size-3.5" aria-hidden />}
+      </button>
+    </SimpleTooltip>
+  );
 
   return (
     <div className="overflow-hidden rounded-[var(--radius-sm)] border border-line-strong bg-bg focus-within:border-fg focus-within:ring-2 focus-within:ring-focus/20">
@@ -116,6 +135,7 @@ export function RichTextEditor({
         aria-label="Formatting"
         className="flex flex-wrap items-center gap-1 border-b border-line bg-surface px-2 py-1"
       >
+        {(!wordToolbar || expanded) && <>
         <div className="w-32">
           <SimpleSelect
             ariaLabel="Text format"
@@ -127,6 +147,7 @@ export function RichTextEditor({
           />
         </div>
         <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
+        </>}
         <SimpleTooltip label="Bold">
           <button
             type="button"
@@ -136,7 +157,7 @@ export function RichTextEditor({
             onClick={() => editor?.chain().focus().toggleBold().run()}
             className={tbBtn(editor?.isActive("bold") ?? false)}
           >
-            <Bold className="size-3.5" aria-hidden />
+            {wordToolbar ? <strong className="font-semibold">Bold</strong> : <Bold className="size-3.5" aria-hidden />}
           </button>
         </SimpleTooltip>
         <SimpleTooltip label="Italic">
@@ -148,9 +169,10 @@ export function RichTextEditor({
             onClick={() => editor?.chain().focus().toggleItalic().run()}
             className={tbBtn(editor?.isActive("italic") ?? false)}
           >
-            <Italic className="size-3.5" aria-hidden />
+            {wordToolbar ? <em>Italic</em> : <Italic className="size-3.5" aria-hidden />}
           </button>
         </SimpleTooltip>
+        {(!wordToolbar || expanded) && <>
         <SimpleTooltip label="Underline">
           <button
             type="button"
@@ -164,18 +186,7 @@ export function RichTextEditor({
           </button>
         </SimpleTooltip>
         <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
-        <SimpleTooltip label="Bullet list">
-          <button
-            type="button"
-            aria-label="Bullet list"
-            aria-pressed={editor?.isActive("bulletList") ?? false}
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().toggleBulletList().run()}
-            className={tbBtn(editor?.isActive("bulletList") ?? false)}
-          >
-            <List className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
+        {!wordToolbar && bulletList}
         <SimpleTooltip label="Numbered list">
           <button
             type="button"
@@ -189,6 +200,7 @@ export function RichTextEditor({
           </button>
         </SimpleTooltip>
         <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
+        </>}
         <Popover
           open={linkOpen}
           onOpenChange={(next) => {
@@ -206,7 +218,7 @@ export function RichTextEditor({
               disabled={sourceMode || !editor}
               className={tbBtn(editor?.isActive("link") ?? false)}
             >
-              <Link2 className="size-3.5" aria-hidden />
+              {wordToolbar ? "Link" : <Link2 className="size-3.5" aria-hidden />}
             </button>
           </PopoverTrigger>
           <PopoverContent className="w-72 space-y-2 p-2.5" align="start">
@@ -245,7 +257,8 @@ export function RichTextEditor({
             </div>
           </PopoverContent>
         </Popover>
-        <SimpleTooltip label="Clear formatting">
+        {wordToolbar && bulletList}
+        {(!wordToolbar || expanded) && <SimpleTooltip label="Clear formatting">
           <button
             type="button"
             aria-label="Clear formatting"
@@ -255,7 +268,9 @@ export function RichTextEditor({
           >
             <RemoveFormatting className="size-3.5" aria-hidden />
           </button>
-        </SimpleTooltip>
+        </SimpleTooltip>}
+        {wordToolbar && <button type="button" aria-label="Additional formatting" aria-expanded={expanded}
+          className={tbBtn(expanded)} onClick={() => setExpanded(!expanded)}>…</button>}
         <span className="ml-auto" />
         <SimpleTooltip label={sourceMode ? "Show rich editor" : "Show HTML"}>
           <button
@@ -268,9 +283,9 @@ export function RichTextEditor({
               }
               setSourceMode((s) => !s);
             }}
-            className={tbBtn(sourceMode)}
+            className={cn(tbBtn(sourceMode), wordToolbar && !sourceMode && "text-muted")}
           >
-            <Code2 className="size-3.5" aria-hidden />
+            {wordToolbar ? "HTML" : <Code2 className="size-3.5" aria-hidden />}
           </button>
         </SimpleTooltip>
       </div>

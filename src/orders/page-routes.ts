@@ -62,7 +62,7 @@ export function page(c: Context, body: Html, status: 200 | 400 | 401 | 403 | 404
   c.header("Referrer-Policy", "same-origin");
   c.header("X-Content-Type-Options", "nosniff");
   c.header("X-Frame-Options", "DENY");
-  c.header("Content-Security-Policy", `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${formTargets.map((o) => ` ${o}`).join("")}; base-uri 'none'; frame-ancestors 'none'`);
+  c.header("Content-Security-Policy", `default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; form-action 'self'${formTargets.map((o) => ` ${o}`).join("")}; base-uri 'none'; frame-ancestors 'none'`);
   return c.html(body.value, status);
 }
 

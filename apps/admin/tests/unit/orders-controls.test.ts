@@ -62,12 +62,20 @@ import { engineOrgFetch } from "../../src/lib/engine.ts";
 import OrdersPage from "../../src/app/(admin)/orders/page.tsx";
 
 describe("Orders page controls and default columns", () => {
-  it("shows Fulfill by and Delivery status columns by default without hiding them", async () => {
+  it("omits unsourced Fulfill by and Delivery status columns and keeps fulfillment available in the column picker", async () => {
     const element = await OrdersPage({ searchParams: Promise.resolve({}) });
     const html = renderToStaticMarkup(createElement(TooltipProvider, null, element));
-    expect(html).toContain(">Fulfill by<");
-    expect(html).toContain(">Delivery status<");
-    expect(html).not.toContain("<select");
+    expect(html).not.toContain(">Fulfill by<");
+    expect(html).not.toContain(">Fulfillment<");
+    expect(html).toContain(">Next step<");
+    expect(html).toMatch(/data-phone="state"[^>]*>[^<]*<span[^>]*><span aria-hidden="true"[^>]*><\/span>Pack/);
+    expect(html).toMatch(/whitespace-nowrap[^>]*><span[^>]*warning-dot[^>]*><\/span>Pack/);
+    expect(html).not.toContain(">Delivery<");
+    expect(html).not.toContain(">Channel<");
+    expect(html).not.toContain(">Delivery status<");
+    expect(html).not.toMatch(/<select(?![^>]*aria-hidden="true")/);
+    expect(html).toContain('aria-label="Date range"');
+    expect(html).toContain('aria-label="More order actions"');
   });
 
   it("forwards server-side sort param to the engine and preserves sort across built-in view tabs", async () => {
@@ -77,6 +85,7 @@ describe("Orders page controls and default columns", () => {
     const ordersCall = vi.mocked(engineOrgFetch).mock.calls.find(([, path]) => path.startsWith("/orders?"));
     expect(ordersCall?.[1]).toContain("sort=total_desc");
     expect(ordersCall?.[1]).toContain("cursor=abc");
-    expect(html).toContain('href="/orders?status=open&amp;sort=total_desc"');
+    expect(html).toContain(">Open<");
+    expect(html).toMatch(/<a [^>]*href="\/orders\?status=open&amp;sort=total_desc"[^>]*>Open<\/a>/);
   });
 });

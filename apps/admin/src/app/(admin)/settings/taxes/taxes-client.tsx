@@ -1,13 +1,14 @@
 "use client";
 
+import { CardDescription, CardHeader, CardTitle, Checkbox as SharedCheckbox, Disclosure } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, ChevronRight, Plus, Search, Trash2, X } from "lucide-react";
-import { ConfirmDialog, Dialog, DialogContent, DialogHeader, DialogTitle } from "../../../../components/ui/dialog.tsx";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { AlertTriangle, ChevronRight, Search, Trash2, X } from "lucide-react";
+import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../../components/ui/dialog.tsx";
 import { Tabs, TabsList, TabsTrigger } from "../../../../components/ui/tabs.tsx";
 import { unknownOutcomeMessage } from "../../../../lib/settings-write.ts";
-import { BUTTON_PRIMARY, Page } from "../../../../components/page.tsx";
+import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../../components/page.tsx";
 import { callAdminApi } from "../../../../components/governed-notice.tsx";
 import { Card, EmptyState, StatusBadge } from "../../../../components/ui.tsx";
 import type {
@@ -29,7 +30,8 @@ import {
   getSubdivisionsForCountry,
   registrationStateFor,
 } from "./regions-data.ts";
-import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { SaveBar } from "../../../../components/save-bar.tsx";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 
 type StatusTab = "all" | "active" | "scheduled" | "expired";
 
@@ -48,7 +50,10 @@ type OriginFormState = {
 };
 
 type Props = {
-  initialTaxMode: "none" | "stripe_tax";
+  service?: React.ReactNode;
+  marketPrices?: React.ReactNode;
+  taxLabel?: string;
+  initialTaxMode: "none" | "stripe_tax" | null;
   configured: boolean;
   initialRegistrations: TaxRegistrationRecord[];
   initialOrigin: OriginAddress | null;
@@ -163,6 +168,23 @@ const STATUS_TABS: readonly { id: StatusTab; label: string }[] = [
   { id: "expired", label: "Expired" },
 ];
 
+function TaxDetailRow({ initiallyOpen = false, label, description, aside, children }: {
+  initiallyOpen?: boolean; label: string; description: string; aside: string | number; children: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(initiallyOpen);
+  return (
+    <div>
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+        className="flex w-full items-center gap-2 px-4 py-3.5 text-left hover:bg-hover">
+        <span className="flex-1 font-medium">{label}<span className="block text-[13px] font-normal text-muted">{description}</span></span>
+        <span className="text-[13px] text-muted">{aside}</span>
+        <ChevronRight aria-hidden className={`size-4 text-muted ${expanded ? "rotate-90" : ""}`} />
+      </button>
+      <div hidden={!expanded} className="p-2">{children}</div>
+    </div>
+  );
+}
+
 function DutiesLink() {
   return (
     <Link href="/settings/archway/payment-provider" className="block text-sm text-fg underline underline-offset-4">
@@ -185,7 +207,7 @@ export function TaxProviderBanner({ provider }: { provider: "avalara" | "anrok" 
 }
 
 export function TaxesAndDutiesClient({
-  initialTaxMode,
+  service, marketPrices, taxLabel = "Not known", initialTaxMode,
   configured,
   initialRegistrations,
   initialOrigin,
@@ -198,12 +220,13 @@ export function TaxesAndDutiesClient({
 }: Props) {
   const router = useRouter();
 
-  const [taxMode, setTaxMode] = useState<"none" | "stripe_tax">(initialTaxMode);
-  const [togglingTax, setTogglingTax] = useState(false);
+  const taxMode = initialTaxMode;
 
   const [registrations, setRegistrations] = useState<TaxRegistrationRecord[]>(initialRegistrations);
   const [statusTab, setStatusTab] = useState<StatusTab>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [expandedRegion, setExpandedRegion] = useState<string | null>(null);
   const [nexusSearch, setNexusSearch] = useState("");
   const [showAllNexus, setShowAllNexus] = useState(false);
 
@@ -215,10 +238,14 @@ export function TaxesAndDutiesClient({
   const [savingOrigin, setSavingOrigin] = useState(false);
 
   const [overrides, setOverrides] = useState<TaxOverrideRecord[]>(initialOverrides);
+  const [editing, setEditing] = useState<TaxOverrideRecord | null>(null);
   const [overrideOpen, setOverrideOpen] = useState(false);
   const [overrideKind, setOverrideKind] = useState<"collection" | "shipping">("collection");
   const [overrideCountry, setOverrideCountry] = useState("US");
   const [overrideRegion, setOverrideRegion] = useState("");
+  const OTHER_REGION = "other.region";
+  const [customRegion, setCustomRegion] = useState(false);
+  const overrideRegions = getSubdivisionsForCountry(overrideCountry);
   const [overrideCollectionId, setOverrideCollectionId] = useState(() => collections[0]?.id ?? "");
   const [overrideRatePct, setOverrideRatePct] = useState("0");
   const [overrideLabel, setOverrideLabel] = useState("");
@@ -258,6 +285,8 @@ export function TaxesAndDutiesClient({
     [registrations],
   );
 
+  const placesToCheck = initialNexus?.states.filter(st => !st.noSalesTax && !activeUsStateCodes.has(st.stateCode) &&
+    (st.orderCount > 0 || st.status === "exceeded" || st.status === "approaching")) ?? [];
   const filteredNexusStates = useMemo(() => {
     if (!initialNexus) return [];
     const needle = nexusSearch.trim().toLowerCase();
@@ -328,6 +357,7 @@ export function TaxesAndDutiesClient({
   }, [registrations, statusTab, searchQuery]);
 
   const taxStatusBadge = useMemo(() => {
+    if (taxMode === null) return { label: "Not known", tone: "warning" as const };
     if (!configured) return { label: "Not connected", tone: "neutral" as const };
     if (taxMode === "none") return { label: "Off", tone: "neutral" as const };
     if (originStatus === "active") return { label: "Active", tone: "success" as const };
@@ -374,46 +404,81 @@ export function TaxesAndDutiesClient({
     setAddOpen(true);
   }
 
-  async function handleCreateOverride(e: FormEvent) {
+  function openOverride(record: TaxOverrideRecord | null) {
+    setEditing(record);
+    setOverrideError(null);
+    setOverrideKind(record?.kind ?? (collections.length ? "collection" : "shipping"));
+    setOverrideCollectionId(record?.collectionId ?? collections[0]?.id ?? "");
+    setCustomRegion(false);
+    setOverrideCountry(record?.countryCode ?? "US");
+    setOverrideRegion(record?.regionCode ?? "");
+    setOverrideRatePct(record ? String(record.rateBp / 100) : "0");
+    setOverrideLabel(record?.label ?? "");
+    setOverrideOpen(true);
+  }
+
+  async function handleSaveOverride(e: FormEvent) {
     e.preventDefault();
     setOverrideError(null);
     const pct = Number(overrideRatePct);
-    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+    if (!editing && !TAX_COUNTRIES.some(country => country.code === overrideCountry)) {
+      setOverrideError("Choose a country.");
+      return;
+    }
+    if (customRegion && !overrideRegion.trim()) {
+      setOverrideError("Enter a region code or choose All regions.");
+      return;
+    }
+    if (!/^[A-Z0-9_-]{0,64}$/i.test(overrideRegion.trim())) {
+      setOverrideError("Use up to 64 letters, digits, hyphens or underscores for the region code.");
+      return;
+    }
+    if (!overrideRatePct.trim() || !Number.isFinite(pct) || pct < 0 || pct > 100) {
       setOverrideError("Enter a tax rate between 0% and 100%.");
       return;
     }
-    if (overrideKind === "collection" && !overrideCollectionId) {
+    if (!editing && overrideKind === "collection" && !overrideCollectionId) {
       setOverrideError("Choose a collection for this override.");
       return;
     }
     setSavingOverride(true);
     try {
-      const body: Record<string, unknown> = {
-        kind: overrideKind,
-        countryCode: overrideCountry.trim().toUpperCase(),
-        ...(overrideRegion.trim() ? { regionCode: overrideRegion.trim().toUpperCase() } : {}),
-        ...(overrideKind === "collection" ? { collectionId: overrideCollectionId } : {}),
+      const changes = {
+        regionCode: overrideRegion.trim().toUpperCase() || null,
         rateBp: Math.round(pct * 100),
         label: overrideLabel.trim(),
-        active: true,
       };
-      const res = await callAdminApi<{ override?: TaxOverrideRecord }>("/tax/overrides", {
-        method: "POST",
-        body,
-      }).catch(() => null);
-      if (!res) return setOverrideError(unknownOutcomeMessage(false));
+      const res = await callAdminApi<{ override?: TaxOverrideRecord }>(
+        editing ? `/tax/overrides/${encodeURIComponent(editing.id)}` : "/tax/overrides",
+        editing ? {
+          method: "PATCH",
+          body: { expectedVersion: editing.version, ...changes },
+        } : {
+          method: "POST",
+          body: {
+            ...changes,
+            kind: overrideKind,
+            countryCode: overrideCountry.trim().toUpperCase(),
+            ...(overrideKind === "collection" ? { collectionId: overrideCollectionId } : {}),
+            active: true,
+          },
+        },
+      ).catch(() => null);
+      if (!res || res.status >= 500) return setOverrideError(unknownOutcomeMessage(false));
       if (res.pending) {
         setOverrideOpen(false);
         setFeedback({ kind: "pending", requestId: res.pending.requestId });
       } else if (!res.ok) {
-        setOverrideError(sanitizeMerchantError(res.error ?? "Could not create tax override."));
+        setOverrideError(sanitizeMerchantError(res.error ?? "Could not save tax override."));
       } else {
-        if (res.data?.override) setOverrides((prev) => [...prev, res.data!.override!]);
+        const saved = res.data?.override;
+        if (!saved) return setOverrideError(unknownOutcomeMessage(false));
+        setOverrides((prev) => editing ? prev.map(item => item.id === editing.id ? saved : item) : [...prev, saved]);
         setOverrideOpen(false);
         setOverrideLabel("");
         setOverrideRegion("");
         setOverrideRatePct("0");
-        setFeedback({ kind: "ok", message: "Tax override created." });
+        setFeedback({ kind: "ok", message: editing ? "Tax override updated." : "Tax override created." });
         router.refresh();
       }
     } finally {
@@ -482,39 +547,6 @@ export function TaxesAndDutiesClient({
     setAddType(nextType);
     setAddError(null);
     setAddState(registrationStateFor(selectedAddCountryConfig.code, nextType, addState));
-  }
-
-  async function handleToggleTaxMode() {
-    const nextMode: "none" | "stripe_tax" = taxMode === "stripe_tax" ? "none" : "stripe_tax";
-    setFeedback(null);
-    setTogglingTax(true);
-    try {
-      const res = await callAdminApi<{ taxMode: "none" | "stripe_tax" }>("/tax", {
-        method: "PUT",
-        body: { mode: nextMode },
-      }).catch(() => null);
-      if (!res) return setFeedback({ kind: "error", message: unknownOutcomeMessage(false) });
-      if (res.pending) {
-        setFeedback({ kind: "pending", requestId: res.pending.requestId });
-      } else if (!res.ok) {
-        setFeedback({
-          kind: "error",
-          message: sanitizeMerchantError(res.error ?? "Could not update tax calculation."),
-        });
-      } else {
-        setTaxMode(res.data?.taxMode ?? nextMode);
-        setFeedback({
-          kind: "ok",
-          message:
-            nextMode === "stripe_tax"
-              ? "Automatic tax calculation turned on."
-              : "Automatic tax calculation turned off.",
-        });
-        router.refresh();
-      }
-    } finally {
-      setTogglingTax(false);
-    }
   }
 
   async function handleAddRegistration(e: FormEvent) {
@@ -654,90 +686,23 @@ export function TaxesAndDutiesClient({
 
   return (
     <Page
-      title="Taxes and duties"
-      primary={
+      title="Taxes"
+      primary={originDirty ? undefined :
         <button type="button" disabled={!configured} onClick={() => openAddDialog()} className={BUTTON_PRIMARY}>
-          <Plus className="size-4" aria-hidden="true" />
-          Add registration
+
+          Add region
         </button>
       }
     >
-    <div className="space-y-6">
-      <DutiesLink />
-      {/* Contextual save bar */}
-      {originDirty && (
-        <div
-          role="region"
-          aria-label="Unsaved changes"
-          className="sticky top-2 z-30 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-line-strong bg-surface px-4 py-2.5 shadow-md"
-        >
-          <p className="text-sm font-medium text-fg">Unsaved changes</p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={savingOrigin}
-              onClick={handleDiscardOrigin}
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-            >
-              Discard
-            </button>
-            <button
-              type="button"
-              disabled={savingOrigin}
-              onClick={() => void handleSaveOrigin()}
-              className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-            >
-              {savingOrigin ? "Saving…" : "Save"}
-            </button>
-          </div>
-        </div>
-      )}
-
+    <div className="max-w-[760px] space-y-5 [overflow-wrap:anywhere]">
+      {service}
+      <SaveBar dirty={originDirty} saving={savingOrigin} onSave={handleSaveOrigin} onDiscard={handleDiscardOrigin} action="cm.tax.set_origin" />
       <TaxFeedbackBanner feedback={feedback} onDismiss={() => setFeedback(null)} />
 
-      {/* Section 1: Tax calculation */}
-      <Card>
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 id="calc-tax-label" className="text-sm font-semibold text-fg">
-                Calculate tax automatically
-              </h2>
-              <StatusBadge label={taxStatusBadge.label} tone={taxStatusBadge.tone} />
-            </div>
-            <p className="text-xs text-muted">
-              Powered by Stripe Tax. Automatically calculate sales tax, VAT, and GST at checkout based on your registered regions.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={taxMode === "stripe_tax"}
-              aria-labelledby="calc-tax-label"
-              disabled={togglingTax}
-              onClick={() => void handleToggleTaxMode()}
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50 ${
-                taxMode === "stripe_tax"
-                  ? "border-primary bg-primary"
-                  : "border-line-strong bg-surface-strong"
-              }`}
-            >
-              <span
-                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-bg shadow-xs transition-transform ${
-                  taxMode === "stripe_tax" ? "translate-x-5" : "translate-x-1"
-                }`}
-              />
-            </button>
-            <span className="text-xs font-medium text-fg">
-              {taxMode === "stripe_tax" ? "On" : "Off"}
-            </span>
-          </div>
-        </div>
-
+      {originMissingFields.length > 0 && <p role="status" className="text-sm text-warning">Missing required details in Origin address: {originMissingFields.join(", ")}.</p>}
+      {(!service || (taxMode !== "none" && taxStatusBadge.tone !== "success")) && <StatusBadge capitalize={false} label={taxStatusBadge.label} tone={taxStatusBadge.tone} />}
         {taxMode === "stripe_tax" && configured && originStatus !== "active" && (
-          <div className="mt-4 rounded-[var(--radius-md)] border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-fg">
+          <div className="mt-4 py-2 text-xs text-fg">
             Add your business origin address below to activate automatic tax calculation.
           </div>
         )}
@@ -747,41 +712,53 @@ export function TaxesAndDutiesClient({
             Connect Stripe Tax for your store to manage tax registrations and business origin settings.
           </div>
         )}
-      </Card>
 
-      {/* Section 2: Tax regions (IndexTable pattern: no outer card title, tabs + search on one line) */}
+
       <section
         aria-label="Tax regions"
         className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 sm:flex-nowrap">
-          <Tabs value={statusTab} onValueChange={(value) => setStatusTab(value as StatusTab)}>
-            <TabsList aria-label="Filter tax regions" className="flex-wrap">
-              {STATUS_TABS.map((tab) => (
-                <TabsTrigger key={tab.id} value={tab.id} className="gap-1.5 text-xs">
-                  {tab.label}
-                  <span className="text-[11px] text-dim">{tabCounts[tab.id]}</span>
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search tax regions"
-              aria-label="Search tax regions"
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-xs text-fg placeholder:text-muted"
-            />
+        <CardHeader className="flex-row items-center justify-between gap-2">
+          <div>
+            <CardTitle>Tax regions</CardTitle>
+            <CardDescription>Where you collect and remit tax</CardDescription>
           </div>
-        </div>
+          <button type="button" aria-label="Filter tax regions" aria-expanded={filtersOpen}
+            className="flex items-center gap-1.5 text-xs text-muted" onClick={() => setFiltersOpen(!filtersOpen)}>
+            {(statusTab !== "all" || searchQuery) && "Filtered"}
+            <Search className="size-4" aria-hidden />
+          </button>
+        </CardHeader>
+        <div hidden={!filtersOpen}>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 sm:flex-nowrap">
+            <Tabs value={statusTab} onValueChange={(value) => setStatusTab(value as StatusTab)}>
+              <TabsList aria-label="Filter tax regions" className="flex-wrap">
+                {STATUS_TABS.map((tab) => (
+                  <TabsTrigger key={tab.id} value={tab.id} className="gap-1.5 text-xs">
+                    {tab.label}
+                    <span className="text-[11px] text-dim">{tabCounts[tab.id]}</span>
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
 
+            <div className="relative w-full sm:w-64">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search tax regions"
+                aria-label="Search tax regions"
+                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-xs text-fg placeholder:text-muted"
+              />
+            </div>
+          </div>
+
+        </div>
         {filteredRegistrations.length === 0 ? (
           <div className="p-4">
             <EmptyState
@@ -802,7 +779,7 @@ export function TaxesAndDutiesClient({
                     onClick={() => openAddDialog()}
                     className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover"
                   >
-                    Add registration
+                    Add region
                   </button>
                 ) : searchQuery || statusTab !== "all" ? (
                   <button
@@ -823,58 +800,48 @@ export function TaxesAndDutiesClient({
           <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
             <table className="w-full border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
-                  <th className="px-4 py-2">Tax region</th>
-                  <th className="px-4 py-2">Collecting</th>
-                  <th className="px-4 py-2">Tax type</th>
-                  <th className="px-4 py-2">Effective</th>
-                  <th className="px-4 py-2 text-right">
-                    <span className="sr-only">Actions</span>
-                  </th>
+                <tr className="border-b border-line text-xs text-dim [&>th]:px-2 [&>th]:py-2.5 [&>th]:font-normal sm:[&>th]:px-4">
+                  <th className="sm:w-[42%]">Region</th>
+                  <th className="sm:w-[28%]">Tax number</th>
+                  <th>Collecting</th>
+                  <th><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
                 {filteredRegistrations.map((reg) => {
                   const badge = collectingBadge(reg.status);
-                  const regionLabel = formatRegionName(reg.country, reg.state);
-                  const codePill = reg.state ? `${reg.country}-${reg.state}` : reg.country;
-                  const canExpire = reg.status === "active" || reg.status === "scheduled";
-
+                  const label = formatRegionName(reg.country, reg.state);
+                  const region = reg.state && reg.country === "US" ? `${label.split(", ").at(-1)}, US` : label;
+                  const code = reg.state ? `${reg.country}-${reg.state}` : reg.country;
+                  const expanded = expandedRegion === reg.id;
                   return (
-                    <tr key={reg.id} className="hover:bg-hover">
-                      <td className="whitespace-nowrap px-4 py-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-fg">{regionLabel}</span>
-                          <span className="shrink-0 whitespace-nowrap rounded bg-surface-strong px-1.5 py-0.5 text-[11px] font-medium text-muted">
-                            {codePill}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2">
-                        <StatusBadge label={badge.label} tone={badge.tone} />
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2 text-xs text-fg">
-                        {formatRegistrationType(reg.type)}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2 text-xs text-muted">
-                        {reg.status === "expired" && reg.expiresAt
-                          ? `Ended ${formatEffectiveDate(reg.expiresAt)}`
-                          : formatEffectiveDate(reg.activeFrom)}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2 text-right">
-                        {canExpire ? (
-                          <button
-                            type="button"
-                            onClick={() => setExpireTarget(reg)}
-                            className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
-                          >
-                            Stop collecting
+                    <Fragment key={reg.id}>
+                      <tr className="[&>td]:px-2 [&>td]:py-3 sm:[&>td]:px-4">
+                        <td>{region}<span className="sr-only"> {code}</span></td>
+                        <td>—</td>
+                        <td className="whitespace-nowrap"><StatusBadge capitalize={false} label={badge.label} tone={reg.status === "expired" ? "warning" : badge.tone} /></td>
+                        <td className="w-8 text-right sm:w-12">
+                          <button type="button" aria-label={`Details for ${region}`} aria-expanded={expanded} aria-controls={`region-${reg.id}`}
+                            className="inline-flex items-center align-middle" onClick={() => setExpandedRegion(expanded ? null : reg.id)}>
+                            <ChevronRight className={`size-4 text-muted ${expanded ? "rotate-90" : ""}`} aria-hidden />
                           </button>
-                        ) : (
-                          <span className="text-xs text-dim">—</span>
-                        )}
-                      </td>
-                    </tr>
+                        </td>
+                      </tr>
+                      <tr id={`region-${reg.id}`} hidden={!expanded}>
+                        <td colSpan={4} className="px-4 py-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                            {code} · {formatRegistrationType(reg.type)} · {reg.status === "expired" && reg.expiresAt
+                              ? `Ended ${formatEffectiveDate(reg.expiresAt)}` : formatEffectiveDate(reg.activeFrom)}
+                            {(reg.status === "active" || reg.status === "scheduled") && (
+                              <button type="button" onClick={() => setExpireTarget(reg)}
+                                className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 font-medium text-fg hover:bg-hover">
+                                Stop collecting
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -885,415 +852,452 @@ export function TaxesAndDutiesClient({
 
       {/* Section 2b: US economic nexus & liability thresholds */}
       {initialNexus && (
-        <Card
-          title="US economic nexus & liability thresholds"
-          description={`Trailing ${initialNexus.windowDays}-day non-cancelled US sales compared against state economic nexus thresholds.`}
-          actions={
-            <div className="flex items-center gap-2 text-xs">
-              {initialNexus.summary.exceeded > 0 && (
-                <StatusBadge label={`${initialNexus.summary.exceeded} exceeded`} tone="danger" />
-              )}
-              {initialNexus.summary.approaching > 0 && (
-                <StatusBadge label={`${initialNexus.summary.approaching} approaching`} tone="warning" />
-              )}
-              <button
-                type="button"
-                onClick={() => setShowAllNexus((v) => !v)}
-                className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
-              >
-                {showAllNexus ? "Show active states" : `Show all ${initialNexus.summary.monitored} states`}
-              </button>
-            </div>
-          }
-        >
-          <div className="space-y-3" data-testid="us-nexus-panel">
-            <div className="relative max-w-xs">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" aria-hidden />
-              <input
-                type="search"
-                value={nexusSearch}
-                onChange={(e) => setNexusSearch(e.target.value)}
-                placeholder="Search US state"
-                aria-label="Search US nexus states"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-xs text-fg placeholder:text-muted"
-              />
-            </div>
-
-            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-line bg-surface-strong font-medium text-muted">
-                    <th className="px-3 py-2">State</th>
-                    <th className="px-3 py-2">Trailing 12m sales</th>
-                    <th className="px-3 py-2">Threshold</th>
-                    <th className="px-3 py-2">Liability &amp; registration</th>
-                    <th className="px-3 py-2 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {filteredNexusStates.map((st) => {
-                    const registered = activeUsStateCodes.has(st.stateCode);
-                    const needsId = !st.noSalesTax && !registered && (st.status === "exceeded" || st.status === "approaching");
-                    return (
-                      <tr key={st.stateCode} className="hover:bg-hover">
-                        <td className="whitespace-nowrap px-3 py-2 font-medium text-fg">
-                          {st.stateName}{" "}
-                          <span className="rounded bg-surface-strong px-1.5 py-0.5 text-[11px] text-muted">US-{st.stateCode}</span>
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 tabular-nums text-fg">
-                          {formatMoney(st.salesMinor, "USD")}{" "}
-                          <span className="text-muted">({st.orderCount} {st.orderCount === 1 ? "order" : "orders"})</span>
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-muted">
-                          {st.noSalesTax ? (
-                            "No state sales tax"
-                          ) : (
-                            <div className="space-y-1">
-                              <div>
-                                {st.salesThresholdMinor ? formatMoney(String(st.salesThresholdMinor), "USD") : "—"}
-                                {st.orderThreshold ? ` or ${st.orderThreshold} orders` : ""}
-                              </div>
-                              <div className="h-1.5 w-28 overflow-hidden rounded-full bg-surface-strong">
-                                <div
-                                  className={`h-full rounded-full ${
-                                    st.status === "exceeded"
-                                      ? "bg-danger"
-                                      : st.status === "approaching"
-                                        ? "bg-warning"
-                                        : "bg-primary"
-                                  }`}
-                                  style={{ width: `${Math.min(100, st.pctOfThreshold)}%` }}
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {st.noSalesTax ? (
-                              <StatusBadge label="No state sales tax" tone="neutral" />
-                            ) : st.status === "exceeded" ? (
-                              <StatusBadge label="Threshold exceeded" tone="danger" />
-                            ) : st.status === "approaching" ? (
-                              <StatusBadge label={`Approaching (${st.pctOfThreshold}%)`} tone="warning" />
-                            ) : (
-                              <StatusBadge label={`${st.pctOfThreshold}% of threshold`} tone="neutral" />
-                            )}
-                            {registered && <StatusBadge label="Collecting" tone="success" />}
-                            {needsId && (
-                              <span className="inline-flex items-center gap-1 rounded bg-danger/10 px-1.5 py-0.5 text-[11px] font-medium text-danger">
-                                <AlertTriangle className="size-3" aria-hidden />
-                                Missing registration ID
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-right">
-                          {!st.noSalesTax && !registered && configured ? (
-                            <button
-                              type="button"
-                              onClick={() => openAddDialog(st.stateCode)}
-                              className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
-                            >
-                              Collect tax
-                            </button>
-                          ) : (
-                            <span className="text-muted">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
+        <Card title="Places to check" description={`US sales in the last ${initialNexus.windowDays} days, excluding canceled orders.`}>
+          {!initialNexus.states.length ? (
+            <p className="text-sm text-muted">No US state thresholds were returned.</p>
+          ) : (
+            <>
+              {placesToCheck.length > 0 ? (
+                <dl className="space-y-2.5 text-[13px]">
+                  {placesToCheck.map(st => (
+                    <div key={st.stateCode} className="flex items-start justify-between gap-3">
+                      <dt className="text-muted">{st.stateName}, US</dt>
+                      <dd className="text-right tabular-nums">
+                        {st.salesThresholdMinor !== null && <span>{formatMoney(st.salesMinor, "USD").replace(/\.00$/, "")} of {formatMoney(st.salesThresholdMinor, "USD").replace(/\.00$/, "")} sales limit</span>}
+                        {st.orderThreshold !== null && <span className="block">{st.orderCount} of {st.orderThreshold} orders</span>}
+                        {st.salesThresholdMinor === null && st.orderThreshold === null && "Not known"}
+                        {(st.status === "exceeded" || st.status === "approaching") && <span className="block font-medium text-warning">
+                          {st.status === "exceeded" ? "Threshold exceeded" : "Approaching threshold"} · Missing registration ID
+                        </span>}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : <p className="text-sm text-muted">No additional US states to check.</p>}
+            </>
+          )}
         </Card>
       )}
 
-      {/* Section 2c: Tax overrides */}
-      <Card
-        title="Tax overrides"
-        description="Override automatic tax rates for specific product collections or shipping in a country or state."
-        actions={
-          <button
-            type="button"
-            onClick={() => {
-              setOverrideError(null);
-              setOverrideKind(collections.length > 0 ? "collection" : "shipping");
-              setOverrideCollectionId(collections[0]?.id ?? "");
-              setOverrideOpen(true);
-            }}
-            className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
-            data-testid="add-tax-override-btn"
-          >
-            <Plus className="size-3.5" aria-hidden />
-            Add override
-          </button>
-        }
-      >
-        {overrides.length === 0 ? (
-          <p className="text-xs text-muted">
-            No tax overrides configured. Add a collection or shipping override to apply custom or 0% exempt rates.
-          </p>
-        ) : (
-          <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-            <table className="w-full border-collapse text-left text-xs" data-testid="tax-overrides-table">
-              <thead>
-                <tr className="border-b border-line bg-surface-strong font-medium text-muted">
-                  <th className="px-3 py-2">Target</th>
-                  <th className="px-3 py-2">Region</th>
-                  <th className="px-3 py-2">Rate</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {overrides.map((ov) => (
-                  <tr key={ov.id} className="hover:bg-hover">
-                    <td className="px-3 py-2">
-                      <div className="font-medium text-fg">
-                        {ov.kind === "shipping" ? "Shipping" : `Collection: ${ov.collectionTitle ?? "Collection"}`}
-                      </div>
-                      {ov.label && <div className="text-[11px] text-muted">{ov.label}</div>}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 text-fg">
-                      {formatRegionName(ov.countryCode, ov.regionCode)}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 font-medium tabular-nums text-fg">
-                      {(ov.rateBp / 100).toFixed(2)}%
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2">
-                      <StatusBadge label={ov.active ? "Active" : "Paused"} tone={ov.active ? "success" : "neutral"} />
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleOverrideActive(ov)}
-                          className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2 py-1 text-xs font-medium text-fg hover:bg-hover"
-                        >
-                          {ov.active ? "Pause" : "Enable"}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete override ${ov.label || ov.kind}`}
-                          onClick={() => setDeleteOverrideTarget(ov)}
-                          className="inline-flex items-center rounded-[var(--radius-sm)] border border-line-strong bg-bg p-1 text-muted hover:text-danger"
-                        >
-                          <Trash2 className="size-3.5" aria-hidden />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
-
-      {/* Section 3: Business origin address */}
-      <Card
-        title="Business origin address"
-        description="The primary address your store operates and ships from. Used to determine tax obligations."
-        actions={
-          configured ? (
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
-              <input
-                type="checkbox"
-                checked={autoSaveOrigin}
-                onChange={(e) => setAutoSaveOrigin(e.target.checked)}
-                className="size-3.5 accent-[var(--color-primary)]"
-              />
-              <span>Auto-save{savingOrigin && autoSaveOrigin ? " (saving…)" : ""}</span>
-            </label>
-          ) : undefined
-        }
-      >
-        {originMissingFields.length > 0 && (
-          <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-[var(--radius-md)] border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-fg">
-            <AlertTriangle className="size-3.5 shrink-0 text-warning" aria-hidden />
-            <span className="font-medium">Missing required details:</span>
-            {originMissingFields.map((f) => (
-              <span key={f} className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px]">{f}</span>
-            ))}
-          </div>
-        )}
-        <form onSubmit={(e) => void handleSaveOrigin(e)} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="origin-country" className="mb-1 block text-xs font-medium text-fg">
-                Country or region
-              </label>
-              <NativeSelect
-                id="origin-country"
-                disabled={!configured || savingOrigin}
-                value={originForm.country}
-                onChange={(e) =>
-                  setOriginForm((prev) => ({
-                    ...prev,
-                    country: e.target.value,
-                    state: "",
-                  }))
-                }
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
+      <section className="divide-y divide-line rounded-[var(--radius-lg)] border border-line bg-surface text-sm">
+        <TaxDetailRow label="Tax overrides" description="Another rate for a collection" aside={loadError && !overrides.length ? "—" : overrides.length}>
+          <Card
+            title="Tax overrides"
+            description="Override automatic tax rates for specific product collections or shipping in a country or state."
+            actions={
+              <button
+                type="button"
+                onClick={() => openOverride(null)}
+                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+                data-testid="add-tax-override-btn"
               >
-                {TAX_COUNTRIES.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.name}
-                  </option>
-                ))}
-              </NativeSelect>
-            </div>
 
-            <div>
-              <label htmlFor="origin-line1" className="mb-1 block text-xs font-medium text-fg">
-                Street address
-              </label>
-              <input
-                id="origin-line1"
-                type="text"
-                disabled={!configured || savingOrigin}
-                value={originForm.line1}
-                onChange={(e) =>
-                  setOriginForm((prev) => ({ ...prev, line1: e.target.value }))
-                }
-                placeholder="548 Market St"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="origin-line2" className="mb-1 block text-xs font-medium text-fg">
-                Apartment, suite, etc.
-              </label>
-              <input
-                id="origin-line2"
-                type="text"
-                disabled={!configured || savingOrigin}
-                value={originForm.line2}
-                onChange={(e) =>
-                  setOriginForm((prev) => ({ ...prev, line2: e.target.value }))
-                }
-                placeholder="Suite 200"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="origin-city" className="mb-1 block text-xs font-medium text-fg">
-                City
-              </label>
-              <input
-                id="origin-city"
-                type="text"
-                disabled={!configured || savingOrigin}
-                value={originForm.city}
-                onChange={(e) =>
-                  setOriginForm((prev) => ({ ...prev, city: e.target.value }))
-                }
-                placeholder="San Francisco"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="origin-state" className="mb-1 block text-xs font-medium text-fg">
-                {originForm.country === "US"
-                  ? "State"
-                  : originForm.country === "CA"
-                    ? "Province or territory"
-                    : "State or region"}
-              </label>
-              {originSubdivisions.length > 0 ? (
-                <NativeSelect
-                  id="origin-state"
-                  disabled={!configured || savingOrigin}
-                  value={originForm.state}
-                  onChange={(e) =>
-                    setOriginForm((prev) => ({ ...prev, state: e.target.value }))
-                  }
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
-                >
-                  <option value="">Select…</option>
-                  {originSubdivisions.map((s) => (
-                    <option key={s.code} value={s.code}>
-                      {s.name}
-                    </option>
-                  ))}
-                </NativeSelect>
-              ) : (
-                <input
-                  id="origin-state"
-                  type="text"
-                  disabled={!configured || savingOrigin}
-                  value={originForm.state}
-                  onChange={(e) =>
-                    setOriginForm((prev) => ({ ...prev, state: e.target.value }))
-                  }
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
-                />
-              )}
-            </div>
-
-            <div>
-              <label htmlFor="origin-postal" className="mb-1 block text-xs font-medium text-fg">
-                Postal / ZIP code
-              </label>
-              <input
-                id="origin-postal"
-                type="text"
-                disabled={!configured || savingOrigin}
-                value={originForm.postalCode}
-                onChange={(e) =>
-                  setOriginForm((prev) => ({ ...prev, postalCode: e.target.value }))
-                }
-                placeholder="94104"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
-              />
-            </div>
-          </div>
-        </form>
-      </Card>
-
-      {/* Section 4: Global tax settings */}
-      <Card title="Global tax settings">
-        <div className="divide-y divide-line">
-          <div className="pb-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-sm font-medium text-fg">Include tax in prices</p>
-              <StatusBadge label="All prices exclude tax" tone="neutral" />
-            </div>
-            <p className="mt-1 text-xs text-muted">
-              Taxes are calculated on top of product prices and shipping rates at checkout. Tax-inclusive pricing is not currently enabled for this store.
-            </p>
-          </div>
-
-          <div className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <p className="text-sm font-medium text-fg">Customer tax exemptions</p>
-              <p className="mt-1 text-xs text-muted">
-                Individual customers can be marked tax-exempt on their customer profile. Verified tax-exempt customers do not pay tax at checkout.
+                Add override
+              </button>
+            }
+          >
+            {overrides.length === 0 ? (
+              <p className="text-xs text-muted">
+                No tax overrides configured. Add a collection or shipping override to apply custom or 0% exempt rates.
               </p>
-            </div>
-            <Link
-              href="/customers"
-              className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
+            ) : (
+              <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+                <table className="w-full border-collapse text-left text-xs" data-testid="tax-overrides-table">
+                  <thead>
+                    <tr className="border-b border-line bg-surface-strong font-medium text-muted">
+                      <th className="px-3 py-2">Target</th>
+                      <th className="px-3 py-2">Region</th>
+                      <th className="px-3 py-2">Rate</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {overrides.map((ov) => (
+                      <tr key={ov.id} className="hover:bg-hover">
+                        <td className="px-3 py-2">
+                          <div className="font-medium text-fg">
+                            {ov.kind === "shipping" ? "Shipping" : `Collection: ${ov.collectionTitle ?? "Collection"}`}
+                          </div>
+                          {ov.label && <div className="text-[11px] text-muted">{ov.label}</div>}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-fg">
+                          {formatRegionName(ov.countryCode, ov.regionCode)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 font-medium tabular-nums text-fg">
+                          {(ov.rateBp / 100).toFixed(2)}%
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2">
+                          <StatusBadge label={ov.active ? "Active" : "Paused"} tone={ov.active ? "success" : "neutral"} />
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button type="button" className={BUTTON_SECONDARY} aria-label={`Edit override ${ov.label || ov.kind}`}
+                              onClick={() => openOverride(ov)}>Edit</button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleOverrideActive(ov)}
+                              className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2 py-1 text-xs font-medium text-fg hover:bg-hover"
+                            >
+                              {ov.active ? "Pause" : "Enable"}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete override ${ov.label || ov.kind}`}
+                              onClick={() => setDeleteOverrideTarget(ov)}
+                              className="inline-flex items-center rounded-[var(--radius-sm)] border border-line-strong bg-bg p-1 text-muted hover:text-danger"
+                            >
+                              <Trash2 className="size-3.5" aria-hidden />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
+        </TaxDetailRow>
+        <TaxDetailRow initiallyOpen={originMissingFields.length > 0} label="Origin address" description={[savedOrigin.city, savedOrigin.line1].filter(Boolean).join(", ") || "Not known"} aside="Edit">
+          <Card
+            title="Business origin address"
+            description="The primary address your store operates and ships from. Used to determine tax obligations."
+            actions={
+              configured ? (
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
+                  <SharedCheckbox
+                    checked={autoSaveOrigin}
+                    onCheckedChange={selectedValue => setAutoSaveOrigin(selectedValue === true)}
+                    className="size-3.5 accent-[var(--color-primary)]"
+                  />
+                  <span>Auto-save{savingOrigin && autoSaveOrigin ? " (saving…)" : ""}</span>
+                </label>
+              ) : undefined
+            }
+          >
+            {originMissingFields.length > 0 && (
+              <div className="mb-3 flex flex-wrap items-center gap-1.5 py-2 text-xs text-fg">
+                <AlertTriangle className="size-3.5 shrink-0 text-warning" aria-hidden />
+                <span className="font-medium">Missing required details:</span>
+                {originMissingFields.map((f) => (
+                  <span key={f} className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px]">{f}</span>
+                ))}
+              </div>
+            )}
+            <form onSubmit={(e) => void handleSaveOrigin(e)} className="space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="origin-country" className="mb-1 block text-xs font-medium text-fg">
+                    Country or region
+                  </label>
+                  <SettingsSelect
+                    id="origin-country"
+                    disabled={!configured || savingOrigin}
+                    value={originForm.country}
+                    onValueChange={(selected) =>
+                      setOriginForm((prev) => ({
+                        ...prev,
+                        country: selected,
+                        state: "",
+                      }))
+                    }
+                  >
+                    {TAX_COUNTRIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </SettingsSelect>
+                </div>
+
+                <div>
+                  <label htmlFor="origin-line1" className="mb-1 block text-xs font-medium text-fg">
+                    Street address
+                  </label>
+                  <input
+                    id="origin-line1"
+                    type="text"
+                    disabled={!configured || savingOrigin}
+                    value={originForm.line1}
+                    onChange={(e) =>
+                      setOriginForm((prev) => ({ ...prev, line1: e.target.value }))
+                    }
+                    placeholder="548 Market St"
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="origin-line2" className="mb-1 block text-xs font-medium text-fg">
+                    Apartment, suite, etc.
+                  </label>
+                  <input
+                    id="origin-line2"
+                    type="text"
+                    disabled={!configured || savingOrigin}
+                    value={originForm.line2}
+                    onChange={(e) =>
+                      setOriginForm((prev) => ({ ...prev, line2: e.target.value }))
+                    }
+                    placeholder="Suite 200"
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="origin-city" className="mb-1 block text-xs font-medium text-fg">
+                    City
+                  </label>
+                  <input
+                    id="origin-city"
+                    type="text"
+                    disabled={!configured || savingOrigin}
+                    value={originForm.city}
+                    onChange={(e) =>
+                      setOriginForm((prev) => ({ ...prev, city: e.target.value }))
+                    }
+                    placeholder="San Francisco"
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="origin-state" className="mb-1 block text-xs font-medium text-fg">
+                    {originForm.country === "US"
+                      ? "State"
+                      : originForm.country === "CA"
+                        ? "Province or territory"
+                        : "State or region"}
+                  </label>
+                  {originSubdivisions.length > 0 ? (
+                    <SettingsSelect
+                      id="origin-state"
+                      disabled={!configured || savingOrigin}
+                      value={originForm.state}
+                      onValueChange={(selected) =>
+                        setOriginForm((prev) => ({ ...prev, state: selected }))
+                      }
+                    >
+                      <option value="">Select…</option>
+                      {originSubdivisions.map((s) => (
+                        <option key={s.code} value={s.code}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </SettingsSelect>
+                  ) : (
+                    <input
+                      id="origin-state"
+                      type="text"
+                      disabled={!configured || savingOrigin}
+                      value={originForm.state}
+                      onChange={(e) =>
+                        setOriginForm((prev) => ({ ...prev, state: e.target.value }))
+                      }
+                      className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <label htmlFor="origin-postal" className="mb-1 block text-xs font-medium text-fg">
+                    Postal / ZIP code
+                  </label>
+                  <input
+                    id="origin-postal"
+                    type="text"
+                    disabled={!configured || savingOrigin}
+                    value={originForm.postalCode}
+                    onChange={(e) =>
+                      setOriginForm((prev) => ({ ...prev, postalCode: e.target.value }))
+                    }
+                    placeholder="94104"
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg disabled:opacity-50"
+                  />
+                </div>
+              </div>
+            </form>
+          </Card>
+
+        </TaxDetailRow>
+        <Link className="flex items-center justify-between gap-2 p-4" href="/markets">
+          <span><span className="block text-sm font-medium">{taxLabel === "—" ? "Tax on prices" : taxLabel}</span>
+            <span className="block text-[13px] text-muted">This is set for each market.</span>
+          </span>
+          <span className="text-[13px] font-medium underline">Markets</span>
+        </Link>
+      </section>
+      <Disclosure summary="More">
+        <div className="space-y-4">
+          {initialNexus && initialNexus.states.length > 0 && (
+            <Card title="US sales thresholds"
+              description={`Trailing ${initialNexus.windowDays}-day non-cancelled US sales compared against state economic nexus thresholds.`}
+              actions={
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {initialNexus.summary.exceeded > 0 && (
+                    <StatusBadge label={`${initialNexus.summary.exceeded} exceeded`} tone="danger" />
+                  )}
+                  {initialNexus.summary.approaching > 0 && (
+                    <StatusBadge label={`${initialNexus.summary.approaching} approaching`} tone="warning" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowAllNexus((v) => !v)}
+                    className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+                  >
+                    {showAllNexus ? "Show active states" : `Show all ${initialNexus.summary.monitored} states`}
+                  </button>
+                </div>
+              }
             >
-              Manage customer tax exemptions
-              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </Link>
-          </div>
+              <div className="space-y-3" data-testid="us-nexus-panel">
+                <div className="relative max-w-xs">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" aria-hidden />
+                  <input
+                    type="search"
+                    value={nexusSearch}
+                    onChange={(e) => setNexusSearch(e.target.value)}
+                    placeholder="Search US state"
+                    aria-label="Search US nexus states"
+                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1 pl-8 pr-2.5 text-xs text-fg placeholder:text-muted"
+                  />
+                </div>
+                <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-line bg-surface-strong font-medium text-muted">
+                        <th className="px-3 py-2">State</th>
+                        <th className="px-3 py-2">Sales in the last {initialNexus.windowDays} days</th>
+                        <th className="px-3 py-2">Threshold</th>
+                        <th className="px-3 py-2">Liability &amp; registration</th>
+                        <th className="px-3 py-2 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {filteredNexusStates.map((st) => {
+                        const registered = activeUsStateCodes.has(st.stateCode);
+                        const needsId = !st.noSalesTax && !registered && (st.status === "exceeded" || st.status === "approaching");
+                        return (
+                          <tr key={st.stateCode} className="hover:bg-hover">
+                            <td className="whitespace-nowrap px-3 py-2 font-medium text-fg">
+                              {st.stateName}{" "}
+                              <span className="rounded bg-surface-strong px-1.5 py-0.5 text-[11px] text-muted">US-{st.stateCode}</span>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 tabular-nums text-fg">
+                              {formatMoney(st.salesMinor, "USD")}{" "}
+                              <span className="text-muted">({st.orderCount} {st.orderCount === 1 ? "order" : "orders"})</span>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-muted">
+                              {st.noSalesTax ? (
+                                "No state sales tax"
+                              ) : (
+                                <div className="space-y-1">
+                                  <div>
+                                    {st.salesThresholdMinor ? formatMoney(String(st.salesThresholdMinor), "USD") : "—"}
+                                    {st.orderThreshold ? ` or ${st.orderThreshold} orders` : ""}
+                                  </div>
+                                  <div className="h-1.5 w-28 overflow-hidden rounded-full bg-surface-strong">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        st.status === "exceeded"
+                                          ? "bg-danger"
+                                          : st.status === "approaching"
+                                            ? "bg-warning"
+                                            : "bg-primary"
+                                      }`}
+                                      style={{ width: `${Math.min(100, st.pctOfThreshold)}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {st.noSalesTax ? (
+                                  <StatusBadge label="No state sales tax" tone="neutral" />
+                                ) : st.status === "exceeded" ? (
+                                  <StatusBadge label="Threshold exceeded" tone="danger" />
+                                ) : st.status === "approaching" ? (
+                                  <StatusBadge label={`Approaching (${st.pctOfThreshold}%)`} tone="warning" />
+                                ) : (
+                                  <StatusBadge label={`${st.pctOfThreshold}% of threshold`} tone="neutral" />
+                                )}
+                                {registered && <StatusBadge label="Collecting" tone="success" />}
+                                {needsId && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-danger">
+                                    <AlertTriangle className="size-3" aria-hidden />
+                                    Missing registration ID
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right">
+                              {!st.noSalesTax && !registered && configured ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openAddDialog(st.stateCode)}
+                                  className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+                                >
+                                  Collect tax
+                                </button>
+                              ) : (
+                                <span className="text-muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </Card>
+          )}
+          <Link className="block text-sm underline" href="/settings/archway/payment-provider">Tax provider setup</Link>
+          {marketPrices}
+          <DutiesLink />
+          <Card title="Global tax settings">
+            <div className="divide-y divide-line">
+              <div className="pb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm font-medium text-fg">Include tax in prices</p>
+                  <StatusBadge capitalize={false} label={taxLabel === "Prices include tax" ? "All prices include tax"
+                    : taxLabel === "Tax added at checkout" ? "All prices exclude tax" : taxLabel} tone="neutral" />
+                </div>
+                <p className="mt-1 text-xs text-muted">
+                  The tax setting for each market determines whether tax is added at checkout.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-medium text-fg">Customer tax exemptions</p>
+                  <p className="mt-1 text-xs text-muted">
+                    Individual customers can be marked tax-exempt on their customer profile. Verified tax-exempt customers do not pay tax at checkout.
+                  </p>
+                </div>
+                <Link
+                  href="/customers"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
+                >
+                  Manage customer tax exemptions
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+            </div>
+          </Card>
+
         </div>
-      </Card>
+      </Disclosure>
 
       <Dialog open={addOpen} onOpenChange={(open) => { if (!addingReg) setAddOpen(open); }}>
         <DialogContent showClose={!addingReg} aria-describedby={undefined}>
           <DialogHeader>
             <DialogTitle>Add tax registration</DialogTitle>
           </DialogHeader>
-          <form onSubmit={(e) => void handleAddRegistration(e)} className="space-y-4 p-5">
+          <form onSubmit={(e) => void handleAddRegistration(e)} className="space-y-4">
             {addError && (
               <div role="alert" className="banner banner-err text-xs">
                 {addError}
@@ -1304,37 +1308,35 @@ export function TaxesAndDutiesClient({
               <label htmlFor="add-reg-country" className="mb-1 block text-xs font-medium text-fg">
                 Country or region
               </label>
-              <NativeSelect
+              <SettingsSelect
                 id="add-reg-country"
                 value={addCountry}
-                onChange={(e) => handleAddCountryChange(e.target.value)}
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+                onValueChange={(selected) => handleAddCountryChange(selected)}
               >
                 {TAX_COUNTRIES.map((c) => (
                   <option key={c.code} value={c.code}>
                     {c.name}
                   </option>
                 ))}
-              </NativeSelect>
+              </SettingsSelect>
             </div>
 
             <div>
               <label htmlFor="add-reg-type" className="mb-1 block text-xs font-medium text-fg">
                 Registration type
               </label>
-              <NativeSelect
+              <SettingsSelect
                 id="add-reg-type"
                 aria-describedby={selectedAddCountryConfig.code === "CA" ? "add-reg-type-help" : undefined}
                 value={addType}
-                onChange={(e) => handleAddTypeChange(e.target.value)}
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+                onValueChange={(selected) => handleAddTypeChange(selected)}
               >
                 {selectedAddCountryConfig.types.map((t) => (
                   <option key={t.value} value={t.value}>
                     {t.label}
                   </option>
                 ))}
-              </NativeSelect>
+              </SettingsSelect>
               {selectedAddCountryConfig.code === "CA" && (
                 <p id="add-reg-type-help" className="mt-1 text-xs text-muted">{CA_REGISTRATION_HELP}</p>
               )}
@@ -1345,158 +1347,154 @@ export function TaxesAndDutiesClient({
                 <label htmlFor="add-reg-state" className="mb-1 block text-xs font-medium text-fg">
                   {selectedAddCountryConfig.stateLabel ?? "State or province"}
                 </label>
-                <NativeSelect
+                <SettingsSelect
                   id="add-reg-state"
                   value={addState}
-                  onChange={(e) => setAddState(e.target.value)}
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+                  onValueChange={(selected) => setAddState(selected)}
                 >
                   {addSubdivisions.map((s) => (
                     <option key={s.code} value={s.code}>
                       {s.name}
                     </option>
                   ))}
-                </NativeSelect>
+                </SettingsSelect>
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2 border-t border-line pt-4">
-              <button
-                type="button"
-                disabled={addingReg}
-                onClick={() => setAddOpen(false)}
-                className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={addingReg}
-                className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-              >
-                {addingReg ? "Saving…" : "Collect tax"}
-              </button>
-            </div>
+            <DialogFooter>
+              <button type="button" disabled={addingReg} onClick={() => setAddOpen(false)} className={BUTTON_SECONDARY}>Cancel</button>
+              <button type="submit" disabled={addingReg} className={BUTTON_PRIMARY}>{addingReg ? "Saving…" : "Collect tax"}</button>
+            </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
 
       <Dialog open={overrideOpen} onOpenChange={(open) => { if (!savingOverride) setOverrideOpen(open); }}>
-        <DialogContent showClose={!savingOverride} aria-describedby={undefined}>
+        <DialogContent className="max-w-[30rem]" showClose={!savingOverride}>
           <DialogHeader>
-            <DialogTitle>Add tax override</DialogTitle>
+            <DialogTitle>{editing ? "Edit tax override" : "Add tax override"}</DialogTitle>
+            <DialogDescription>Choose the region and the rate for this override.</DialogDescription>
           </DialogHeader>
-          <form onSubmit={(e) => void handleCreateOverride(e)} className="space-y-4 p-5">
+          <form onSubmit={(e) => void handleSaveOverride(e)} className="space-y-2.5 [&_button[role=combobox]]:text-left [&_button[role=combobox]>span]:truncate">
             {overrideError && (
               <div role="alert" className="banner banner-err text-xs">
                 {overrideError}
               </div>
             )}
 
-            <div>
-              <label htmlFor="override-kind" className="mb-1 block text-xs font-medium text-fg">
-                Override type
-              </label>
-              <NativeSelect
-                id="override-kind"
-                value={overrideKind}
-                onChange={(e) => setOverrideKind(e.target.value as "collection" | "shipping")}
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
-              >
-                <option value="collection">Product collection override</option>
-                <option value="shipping">Shipping tax override</option>
-              </NativeSelect>
-            </div>
-
-            {overrideKind === "collection" && (
+            {editing ? (
+              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 px-4 py-3 text-[13px] text-muted [&_dd]:text-right [&_dd]:text-fg">
+                <dt>Type</dt><dd>{overrideKind === "collection" ? "Product collection override" : "Shipping tax override"}</dd>
+                {overrideKind === "collection" && <>
+                  <dt>Collection</dt><dd>{collections.find(c => c.id === overrideCollectionId)?.title ?? editing.collectionTitle ?? "Not known"}</dd>
+                </>}
+                <dt>Country</dt><dd>{formatRegionName(overrideCountry, null)}</dd>
+              </dl>
+            ) : <>
               <div>
-                <label htmlFor="override-collection" className="mb-1 block text-xs font-medium text-fg">
-                  Collection
+                <label htmlFor="override-kind" className="mb-1.5 block text-[13px] font-medium text-fg">
+                  Type
                 </label>
-                <NativeSelect
-                  id="override-collection"
-                  value={overrideCollectionId}
-                  onChange={(e) => setOverrideCollectionId(e.target.value)}
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+                <SettingsSelect
+                  id="override-kind"
+                  value={overrideKind}
+                  onValueChange={(selected) => setOverrideKind(selected as "collection" | "shipping")}
                 >
-                  {collections.length === 0 ? (
-                    <option value="">No collections available</option>
-                  ) : (
-                    collections.map((c) => (
-                      <option key={c.id} value={c.id}>{c.title}</option>
-                    ))
-                  )}
-                </NativeSelect>
+                  <option value="collection">Product collection override</option>
+                  <option value="shipping">Shipping tax override</option>
+                </SettingsSelect>
               </div>
-            )}
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="override-country" className="mb-1 block text-xs font-medium text-fg">
-                  Country
-                </label>
-                <NativeSelect
-                  id="override-country"
-                  value={overrideCountry}
-                  onChange={(e) => {
-                    setOverrideCountry(e.target.value);
-                    setOverrideRegion("");
-                  }}
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
-                >
-                  {TAX_COUNTRIES.map((c) => (
-                    <option key={c.code} value={c.code}>{c.name}</option>
-                  ))}
-                </NativeSelect>
-              </div>
-              <div>
-                <label htmlFor="override-region" className="mb-1 block text-xs font-medium text-fg">
-                  State or province (optional)
-                </label>
-                {getSubdivisionsForCountry(overrideCountry).length > 0 ? (
-                  <NativeSelect
-                    id="override-region"
-                    value={overrideRegion}
-                    onChange={(e) => setOverrideRegion(e.target.value)}
-                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+              {overrideKind === "collection" && (
+                <div>
+                  <label htmlFor="override-collection" className="mb-1.5 block text-[13px] font-medium text-fg">
+                    Collection
+                  </label>
+                  <SettingsSelect
+                    id="override-collection"
+                    value={overrideCollectionId}
+                    onValueChange={(selected) => setOverrideCollectionId(selected)}
                   >
-                    <option value="">All regions in {overrideCountry}</option>
-                    {getSubdivisionsForCountry(overrideCountry).map((s) => (
-                      <option key={s.code} value={s.code}>{s.name}</option>
+                    {collections.length === 0 ? (
+                      <option value="">No collections available</option>
+                    ) : (
+                      collections.map((c) => (
+                        <option key={c.id} value={c.id}>{c.title}</option>
+                      ))
+                    )}
+                  </SettingsSelect>
+                </div>
+              )}
+
+                <div>
+                  <label htmlFor="override-country" className="mb-1.5 block text-[13px] font-medium text-fg">
+                    Country
+                  </label>
+                  <SettingsSelect
+                    id="override-country"
+                    value={overrideCountry}
+                    onValueChange={(selected) => {
+                      setCustomRegion(false);
+                      setOverrideCountry(selected);
+                      setOverrideRegion("");
+                    }}
+                  >
+                    {TAX_COUNTRIES.map((c) => (
+                      <option key={c.code} value={c.code}>{c.name}</option>
                     ))}
-                  </NativeSelect>
-                ) : (
-                  <input
-                    id="override-region"
-                    type="text"
-                    value={overrideRegion}
-                    onChange={(e) => setOverrideRegion(e.target.value)}
-                    placeholder="Optional region code"
-                    className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
-                  />
+                  </SettingsSelect>
+                </div>
+            </>}
+            <div className="grid gap-3">
+              <div>
+                <label htmlFor="override-region" className="mb-1.5 block text-[13px] font-medium text-fg">
+                  Region
+                </label>
+                <SettingsSelect
+                  id="override-region"
+                  value={customRegion ? OTHER_REGION : overrideRegion}
+                  onValueChange={selected => {
+                    setCustomRegion(selected === OTHER_REGION);
+                    setOverrideRegion(selected === OTHER_REGION ? "" : selected);
+                  }}
+                >
+                  <option value="">All regions</option>
+                  {editing?.regionCode && !overrideRegions.some(s => s.code === editing.regionCode) && (
+                    <option value={editing.regionCode}>{editing.regionCode}</option>
+                  )}
+                  {overrideRegions.map(s => <option key={s.code} value={s.code}>{s.name}</option>)}
+                  {overrideRegions.length === 0 && <option value={OTHER_REGION}>Other region</option>}
+                </SettingsSelect>
+                {customRegion && (
+                  <label className="mt-3 block text-[13px] font-medium">
+                    Region code
+                    <input required value={overrideRegion} onChange={event => setOverrideRegion(event.target.value)}
+                      className="mt-1.5 block h-9 w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 text-sm font-normal" />
+                  </label>
                 )}
               </div>
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3">
               <div>
-                <label htmlFor="override-rate" className="mb-1 block text-xs font-medium text-fg">
-                  Override tax rate (%)
+                <label htmlFor="override-rate" className="mb-1.5 block text-[13px] font-medium text-fg">
+                  Rate (%)
                 </label>
                 <input
                   id="override-rate"
-                  type="number"
+                  type="number" aria-describedby="override-range"
                   min={0}
                   max={100}
                   step="0.01"
                   value={overrideRatePct}
                   onChange={(e) => setOverrideRatePct(e.target.value)}
-                  className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
+                  className="[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-sm text-fg"
                 />
+                <p id="override-range" className="mt-1.5 text-[13px] text-dim">From 0 to 100.</p>
               </div>
               <div>
-                <label htmlFor="override-label" className="mb-1 block text-xs font-medium text-fg">
-                  Label (optional)
+                <label htmlFor="override-label" className="mb-1.5 block text-[13px] font-medium text-fg">
+                  Label
                 </label>
                 <input
                   id="override-label"
@@ -1510,23 +1508,10 @@ export function TaxesAndDutiesClient({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-line pt-4">
-              <button
-                type="button"
-                disabled={savingOverride}
-                onClick={() => setOverrideOpen(false)}
-                className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={savingOverride}
-                className="rounded-[var(--radius-sm)] bg-primary px-3.5 min-h-8 py-1 text-xs font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50"
-              >
-                {savingOverride ? "Saving…" : "Save override"}
-              </button>
-            </div>
+            <DialogFooter>
+              <button type="button" disabled={savingOverride} onClick={() => setOverrideOpen(false)} className={BUTTON_SECONDARY}>Cancel</button>
+              <button type="submit" disabled={savingOverride} className={BUTTON_PRIMARY}>{savingOverride ? "Saving…" : "Save override"}</button>
+            </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>

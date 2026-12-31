@@ -1,5 +1,6 @@
 "use client";
 
+import { adjustedQuantity } from "../../lib/inv/stock-change.ts";
 import { useState } from "react";
 import { ADJUST_REASON_OPTIONS, MOVE_REASON_OPTIONS, STATE_OPTIONS, stateLabel, stateQuantity, type StateName } from "../../lib/inv/labels.ts";
 import type { Unavailable } from "../../lib/inv/types.ts";
@@ -7,9 +8,17 @@ import { FormDialog } from "./form-dialog.tsx";
 import { NoticeBanner, type Notice } from "./notices.tsx";
 import { input, label } from "./styles.ts";
 import { useInvWrite } from "./use-invwrite.ts";
-import { NativeSelect } from "../ui/native-select.tsx";
+import { SimpleSelect } from "../ui/select.tsx";
 
 /** What a dialog needs to know about one level of one item: names for the title, ids for the request, counts for the choices. */
+type Adjustment = {
+  inventoryAdjustmentGroup: { changes: { name: StateName; quantityAfterChange: number }[] };
+};
+
+function confirmedCounts(data: Adjustment) {
+  return data?.inventoryAdjustmentGroup?.changes?.map(c => `${stateLabel(c.name)}: ${c.quantityAfterChange}`).join(", ") ?? "";
+}
+
 export type LevelTarget = {
   inventoryItemId: string;
   locationId: string;
@@ -17,6 +26,7 @@ export type LevelTarget = {
   title: string;
   variant: string | null;
   available: number;
+  onHand: number;
   unavailable: Unavailable;
   lowStockThreshold: number | null;
 };
@@ -44,10 +54,10 @@ function MoveForm({ target, onClose, onSaved }: { target: LevelTarget; onClose: 
     if (!Number.isInteger(n) || n < 1) return setProblem({ kind: "error", message: "Enter a whole number of at least 1." });
     if (n > stateQuantity(target, from)) return setProblem({ kind: "error", message: `Only ${stateQuantity(target, from)} units are in ${stateLabel(from)}.` });
     const side = (name: StateName) => ({ locationId: target.locationId, inventoryItemId: target.inventoryItemId, name });
-    const res = await run("/inventory/moves", { method: "POST", body: { reason, changes: [{ quantity: n, from: side(from), to: side(to) }] } }, "Quantities moved.");
+    const res = await run<Adjustment>("/inventory/moves", { method: "POST", body: { reason, changes: [{ quantity: n, from: side(from), to: side(to) }] } }, "Quantities moved.");
     if (res.kind === "ok") {
       onClose();
-      onSaved("Quantities moved.");
+      onSaved(`Quantities moved. ${confirmedCounts(res.data)}`);
     }
   }
 
@@ -69,25 +79,15 @@ function MoveForm({ target, onClose, onSaved }: { target: LevelTarget; onClose: 
               <label htmlFor="mv-from" className={label}>
                 From
               </label>
-              <NativeSelect id="mv-from" value={from} onChange={(e) => setFrom(e.target.value as StateName)} className={input}>
-                {STATE_OPTIONS.map((s) => (
-                  <option key={s.value} value={s.value}>
-                    {s.label} ({stateQuantity(target, s.value)})
-                  </option>
-                ))}
-              </NativeSelect>
+              <SimpleSelect id="mv-from" value={from} onValueChange={v => setFrom(v as StateName)} className="w-full"
+                options={STATE_OPTIONS.map(s => ({ value: s.value, label: `${s.label} (${stateQuantity(target, s.value)})` }))} />
             </div>
             <div>
               <label htmlFor="mv-to" className={label}>
                 To
               </label>
-              <NativeSelect id="mv-to" value={to} onChange={(e) => setTo(e.target.value as StateName)} className={input}>
-                {STATE_OPTIONS.map((s) => (
-                  <option key={s.value} value={s.value}>
-                    {s.label} ({stateQuantity(target, s.value)})
-                  </option>
-                ))}
-              </NativeSelect>
+              <SimpleSelect id="mv-to" value={to} onValueChange={v => setTo(v as StateName)} className="w-full"
+                options={STATE_OPTIONS.map(s => ({ value: s.value, label: `${s.label} (${stateQuantity(target, s.value)})` }))} />
             </div>
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -95,85 +95,79 @@ function MoveForm({ target, onClose, onSaved }: { target: LevelTarget; onClose: 
               <label htmlFor="mv-qty" className={label}>
                 Quantity
               </label>
-              <input id="mv-qty" type="number" min={1} step={1} value={quantity} onChange={(e) => setQuantity(e.target.value)} className={`${input} tabular-nums`} />
+              <input id="mv-qty" type="number" min={1} step={1} value={quantity} onChange={(e) => setQuantity(e.target.value)} className={`${input} tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none`} />
             </div>
             <div>
               <label htmlFor="mv-reason" className={label}>
                 Reason
               </label>
-              <NativeSelect id="mv-reason" value={reason} onChange={(e) => setReason(e.target.value)} className={input}>
-                {MOVE_REASON_OPTIONS.map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-              </NativeSelect>
+              <SimpleSelect id="mv-reason" value={reason} onValueChange={setReason} className="w-full text-sm! font-normal!"
+                options={MOVE_REASON_OPTIONS} />
             </div>
           </div>
+          {from !== to && Number.isSafeInteger(Number(quantity)) && Number(quantity) > 0 && Number(quantity) <= stateQuantity(target, from) && (
+            <p className="text-[13px] text-muted" role="status">
+              After the move, {stateQuantity(target, from) - Number(quantity)} {stateLabel(from).toLowerCase()} and {stateQuantity(target, to) + Number(quantity)} {stateLabel(to).toLowerCase()}.
+            </p>
+          )}
         </>
       )}
     </FormDialog>
   );
 }
 
-/** Set the available quantity at one location: type the new number, see the change, pick a reason. Saved as one inventoryAdjustQuantities change. */
+/** Adjust the available quantity at one location: type the change, see the new number, pick a reason. Saved as one inventoryAdjustQuantities change. */
 export function AdjustQuantityDialog({ target, onClose, onSaved }: { target: LevelTarget | null; onClose: () => void; onSaved: (message: string) => void }) {
   return target ? <AdjustForm target={target} onClose={onClose} onSaved={onSaved} /> : null;
 }
 
 function AdjustForm({ target, onClose, onSaved }: { target: LevelTarget; onClose: () => void; onSaved: (message: string) => void }) {
   const { run, busy, notice } = useInvWrite();
-  const [next, setNext] = useState(String(target.available));
+  const [change, setChange] = useState("");
   const [reason, setReason] = useState<string>("correction");
   const [problem, setProblem] = useState<Notice | null>(null);
 
 
-  const delta = target ? Number(next) - target.available : 0;
+  const delta = Number(change);
+  const after = adjustedQuantity(target.available, change);
 
   async function submit() {
     setProblem(null);
-    const n = Number(next);
-    if (!Number.isInteger(n) || n < 0) return setProblem({ kind: "error", message: "Enter a whole number, zero or more." });
+    if (after === null) return setProblem({ kind: "error", message: "Enter a whole number that leaves zero or more ready to sell." });
     if (delta === 0) return setProblem({ kind: "error", message: "Change the quantity first." });
-    const res = await run(
+    const res = await run<Adjustment>(
       "/inventory/adjustments",
       { method: "POST", body: { reason, name: "available", changes: [{ delta, inventoryItemId: target.inventoryItemId, locationId: target.locationId }] } },
       "Quantity updated.",
     );
     if (res.kind === "ok") {
       onClose();
-      onSaved("Quantity updated.");
+      onSaved(`Quantity updated. ${confirmedCounts(res.data)}`);
     }
   }
 
   return (
-    <FormDialog open title="Adjust available" onClose={onClose} onSubmit={submit} submitLabel="Save" busy={busy} banner={<NoticeBanner notice={problem ?? notice} />}>
+    <FormDialog open title="Adjust stock" onClose={onClose} onSubmit={submit} submitLabel="Save adjustment" busy={busy} banner={<NoticeBanner notice={problem ?? notice} />}>
       {(
         <>
-          <p className="text-sm text-muted">{heading(target)}</p>
-          <div className="grid grid-cols-2 gap-3">
+          <p className="text-sm text-muted">Review the current and projected quantities for {target.locationName}. {target.title}{target.variant && ` · ${target.variant}`}</p>
+          <div className="grid gap-3">
             <div>
-              <label htmlFor="adj-qty" className={label}>
-                Available
-              </label>
-              <input id="adj-qty" type="number" min={0} step={1} value={next} onChange={(e) => setNext(e.target.value)} className={`${input} tabular-nums`} />
-              <p className="mt-1 text-xs text-muted">
-                Now {target.available}
-                {Number.isFinite(delta) && delta !== 0 ? `, change ${delta > 0 ? "+" : "−"}${Math.abs(delta)}` : ""}
-              </p>
+              <label htmlFor="adj-qty" className={label}>Change</label>
+              <input id="adj-qty" type="number" min={-target.available} step={1} required value={change} onChange={e => setChange(e.target.value)} className={`${input} tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none`} />
+              <p className="mt-1 text-[13px] text-dim">At least zero must remain ready to sell.</p>
             </div>
             <div>
               <label htmlFor="adj-reason" className={label}>
                 Reason
               </label>
-              <NativeSelect id="adj-reason" value={reason} onChange={(e) => setReason(e.target.value)} className={input}>
-                {ADJUST_REASON_OPTIONS.map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-              </NativeSelect>
+              <SimpleSelect id="adj-reason" value={reason} onValueChange={setReason} className="w-full text-sm! font-normal!"
+                options={ADJUST_REASON_OPTIONS} />
             </div>
+            <dl className="space-y-2 px-3 text-sm tabular-nums [&_dt]:text-[13px] [&_dt]:text-muted">
+              <div className="flex justify-between"><dt>In stock now</dt><dd>{target.onHand}</dd></div>
+              <div className="flex justify-between"><dt>After adjustment</dt><dd>{after === null ? "Not known" : adjustedQuantity(target.onHand, change) ?? "Not known"}</dd></div>
+            </dl>
           </div>
         </>
       )}
@@ -215,10 +209,10 @@ function ThresholdForm({ target, onClose, onSaved }: { target: LevelTarget; onCl
           <p className="text-sm text-muted">{heading(target)}</p>
           <div>
             <label htmlFor="th-qty" className={label}>
-              Alert when available is at or below
+              Alert when Ready to sell is at or below
             </label>
-            <input id="th-qty" type="number" min={0} step={1} value={value} onChange={(e) => setValue(e.target.value)} placeholder="No alert" className={`${input} tabular-nums`} />
-            <p className="mt-1 text-xs text-muted">Leave empty to turn the alert off. Currently {target.available} available.</p>
+            <input id="th-qty" type="number" min={0} step={1} value={value} onChange={(e) => setValue(e.target.value)} placeholder="No alert" className={`${input} tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none`} />
+            <p className="mt-1 text-[13px] text-dim">Leave empty to turn the alert off. Currently {target.available} ready to sell.</p>
           </div>
         </>
       )}

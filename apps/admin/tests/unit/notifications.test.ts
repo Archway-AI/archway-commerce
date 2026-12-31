@@ -87,3 +87,24 @@ describe("Settings > Notifications UI helpers", () => {
     expect(commandsForRole("agent").some((c) => c.id === "cmd-notifications")).toBe(false);
   });
 });
+
+it("keeps both email destinations and webhooks in notification navigation", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { SettingsTabs } = await import("../../src/components/settings-tabs.tsx");
+  const html = renderToStaticMarkup(createElement(SettingsTabs, { group: "notifications", active: "/settings/notifications" }));
+  expect(html).toMatch(/Customer emails.*Staff emails.*Webhooks/);
+  expect(html).toContain('href="/settings/notifications/staff"');
+  expect(html).toContain('href="/settings/notifications/webhooks"');
+});
+
+it("shows a searchable index with refund immediately after confirmation and status filters", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { createElement } = await import("react");
+  const { NotificationsList } = await import("../../src/app/(admin)/settings/notifications/notifications-list.tsx");
+  const templates = [sample({ handle: "order_cancelled", title: "Order canceled" }), sample({ handle: "order_refund", title: "Order refund" }), sample({})];
+  const html = renderToStaticMarkup(createElement(NotificationsList, { notifications: templates }));
+  expect(html).toContain("Search email templates");
+  expect(html).toMatch(/>Filter</);
+  expect(html).toMatch(/Order confirmation.*Order refund.*Order canceled/s);
+});

@@ -12,7 +12,6 @@ import {
   type MetafieldDraft,
 } from "../../../../lib/inv/product-cards.ts";
 
-/** Product and variant metafield rows pair a name on the left with an editable value on the right. */
 export function MetafieldsCard({
   title,
   drafts,
@@ -64,16 +63,15 @@ function MetafieldRow({ draft: d, onChange, onRemove }: { draft: MetafieldDraft;
   return (
     <li className="space-y-2 border-t border-line px-4 py-3 first:border-t-0">
       {d.isNew ? (
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className="grid gap-2">
           <input aria-label="Metafield namespace" placeholder="Namespace" value={d.namespace} onChange={(e) => onChange({ namespace: e.target.value })} className={input} />
           <input aria-label="Metafield key" placeholder="Key" value={d.key} onChange={(e) => onChange({ key: e.target.value })} className={input} />
           <SimpleSelect ariaLabel="Metafield type" value={d.type} onValueChange={(type) => onChange({ type, value: type === "boolean" ? "true" : d.value })} options={EDITABLE_TYPES.map((t) => ({ value: t.value, label: t.label }))} />
         </div>
       ) : (
-        <p className="text-sm font-medium text-fg sm:hidden">{name}</p>
+        <p className="text-[13px] font-medium text-fg">{name}</p>
       )}
       <div className="flex items-start gap-2 sm:gap-4">
-        {!d.isNew && <p className="hidden w-48 shrink-0 pt-1.5 text-sm font-medium text-fg sm:block">{name}</p>}
         <div className="min-w-0 flex-1">
           {editable ? <ValueInput draft={d} name={name} onChange={(value) => onChange({ value })} /> : <p className="break-all pt-1.5 text-sm text-muted">{d.value}</p>}
         </div>
@@ -90,9 +88,14 @@ function MetafieldRow({ draft: d, onChange, onRemove }: { draft: MetafieldDraft;
 
 function ValueInput({ draft: d, name, onChange }: { draft: MetafieldDraft; name: string; onChange: (value: string) => void }) {
   const aria = `${name} value`;
+  if (d.choices) {
+    const choices = d.value && !d.choices.includes(d.value) ? [d.value, ...d.choices] : d.choices;
+    return <SimpleSelect className="h-9 text-sm font-normal" ariaLabel={aria} value={d.value} onValueChange={onChange}
+      options={[{ value: "", label: "Not set" }, ...choices.map(value => ({ value, label: value }))]} />;
+  }
   if (d.type === "boolean") {
     return (
-      <SimpleSelect ariaLabel={aria} value={d.value} onValueChange={onChange} options={[{ value: "", label: "Not set" }, { value: "true", label: "True" }, { value: "false", label: "False" }]} />
+      <SimpleSelect className="h-9 text-sm font-normal" ariaLabel={aria} value={d.value} onValueChange={onChange} options={[{ value: "", label: "Not set" }, { value: "true", label: "True" }, { value: "false", label: "False" }]} />
     );
   }
   if (d.type === "multi_line_text_field") return <textarea aria-label={aria} value={d.value} onChange={(e) => onChange(e.target.value)} rows={3} className={input} />;

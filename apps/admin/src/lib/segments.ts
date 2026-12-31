@@ -1,3 +1,4 @@
+import { formatMoney } from "./format.ts";
 import type { CustomerSummary } from "./engine-types.ts";
 
 export const FILTERS = {
@@ -40,17 +41,17 @@ export function group(predicate: Predicate): QueryAst {
 export const SEGMENT_TEMPLATES: SegmentDraft[] = [
   {
     name: "Email subscribers",
-    description: "Customers who opted in to email marketing.",
+    description: "Customers who agreed to get marketing emails.",
     queryAst: group({ field: "email_marketing_state", op: "eq", value: "subscribed" }),
   },
   {
     name: "Repeat buyers",
-    description: "Customers who placed at least two orders.",
+    description: "Customers with two orders or more.",
     queryAst: group({ field: "orders_count", op: "gte", value: 2 }),
   },
   {
     name: "Unsubscribed customers",
-    description: "Customers who opted out of email marketing.",
+    description: "Customers who stopped marketing emails.",
     queryAst: group({ field: "email_marketing_state", op: "eq", value: "unsubscribed" }),
   },
   {
@@ -60,14 +61,27 @@ export const SEGMENT_TEMPLATES: SegmentDraft[] = [
   },
 ];
 
-export function summarizeQuery(query: QueryAst | null): string {
+export function knownRule(rule: Predicate) {
+  return Object.hasOwn(FILTERS, rule.field) && FILTERS[rule.field].ops.some(op => op === rule.op);
+}
+
+export function summarizeQuery(query: QueryAst | null, compact = false, currency?: string): string {
   if (!query) return "Definition hidden";
   return query.predicates.map((item) => {
-    if ("predicates" in item) return `(${summarizeQuery(item)})`;
+    if ("predicates" in item) return `(${summarizeQuery(item, compact, currency)})`;
+    if (!knownRule(item)) return JSON.stringify(item);
+    if (compact && item.field === "email_marketing_state" && item.op === "eq" && item.value === "subscribed") return "gets email";
+    if (compact && item.field === "orders_count" && item.op === "gte") return `Orders is at least ${item.value}`;
+    if (compact && item.field === "country_code") return `Country is ${item.value}`;
+    if (compact && currency && item.field === "amount_spent_minor" && /^\d+$/.test(String(item.value))) {
+      return `Amount spent is at ${item.op === "gte" ? "least" : "most"} ${formatMoney(String(item.value), currency)}`;
+    }
     const op = item.field.startsWith("created_") ? "" : ` ${OPERATORS[item.op]}`;
+    if (item.field === "tax_exempt") return item.value ? "Customer is tax exempt" : "Customer pays tax";
+    if (item.field === "tag") return `Customer ${OPERATORS[item.op]} the tag “${item.value}”`;
     const value = Array.isArray(item.value) ? item.value.join(", ") : String(item.value);
     return `${FILTERS[item.field].label}${op} ${item.field.endsWith("_state") ? value.replaceAll("_", " ") : value}`;
-  }).join(query.combinator === "all" ? " AND " : " OR ");
+  }).join(query.combinator === "all" ? " and " : " or ");
 }
 
 const API = "/api/admin/customer-segments";
@@ -95,11 +109,17 @@ type Result = { kind: "approval" } | { kind: "saved"; segment: CustomerSegment }
 
 export async function saveSegmentChange(change: Change, send: typeof fetch = fetch): Promise<Result> {
   const { before } = change;
+  const draft = change.kind === "save" ? change.draft : null;
+  const fields = draft && before ? {
+    ...(draft.name !== before.name && { name: draft.name }),
+    ...(draft.description !== before.description && { description: draft.description }),
+    ...(JSON.stringify(draft.queryAst) !== JSON.stringify(before.queryAst) && { queryAst: draft.queryAst }),
+  } : draft;
   const response = await send(before ? `${API}/${encodeURIComponent(before.id)}` : API, {
     method: change.kind === "delete" ? "DELETE" : before ? "PATCH" : "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      ...(change.kind === "save" ? change.draft : {}),
+      ...fields,
       ...(before ? { expectedVersion: before.version } : {}),
     }),
   });

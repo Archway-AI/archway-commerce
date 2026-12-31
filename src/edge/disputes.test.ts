@@ -167,8 +167,8 @@ describe("CHK-24 disputes and chargebacks", () => {
     assert.equal(mail.length, 1);
     assert.equal(mail[0].to, "orders@shop.example");
     assert.match(mail[0].text, /15\.0 CAD/);
-    assert.match(mail[0].text, /fraudulent/);
-    assert.match(mail[0].text, /2027-01-1\d/);
+    assert.match(mail[0].text, /Reason: Suspected fraud/);
+    assert.match(mail[0].text, /Respond by: Jan 16, 2027/);
     await deliverEmails(t.db, deps);
     assert.equal(transport.sent.filter((m) => /dispute/i.test(m.subject)).length, 1, "sent once");
   });

@@ -16,11 +16,12 @@ test.describe("INV transfers", () => {
     });
     expect(seeded.status).toBe(201);
     await page.goto("/inventory/transfers");
-    await expect(page.getByRole("heading", { name: "Transfers" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Products", level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Inventory views" }).getByRole("link", { name: "Transfers", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.getByRole("row", { name: new RegExp(tag) })).toContainText("Draft");
     await expect(page.getByRole("row", { name: new RegExp(tag) })).toContainText("Downtown store");
     await expect(page.getByRole("row", { name: new RegExp(tag) })).toContainText("Brooklyn warehouse");
-    await expect(page.getByRole("row", { name: new RegExp(tag) })).toContainText("2 items");
+    await expect(page.getByRole("row", { name: new RegExp(tag) }).getByRole("cell", { name: "2", exact: true })).toBeVisible();
     await shoot(page, "transfers-list");
 
     // Create: Brooklyn warehouse to Downtown store, two products.
@@ -51,7 +52,7 @@ test.describe("INV transfers", () => {
     await expect(page.getByRole("heading", { name: `Edit ${name}` })).toBeVisible();
     await page.getByLabel(/^Quantity of Canvas Tote Bag/).fill("5");
     await shoot(page, "transfers-edit");
-    await page.getByRole("button", { name: "Save changes" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(name);
     await expect(page.getByRole("table", { name: "Items in this transfer" }).getByRole("row", { name: /Canvas Tote Bag/ })).toContainText("5");
 
@@ -59,7 +60,8 @@ test.describe("INV transfers", () => {
     const before = await engine<{ items: { levels: { onHand: number; incoming: number }[] }[] }>("GET", `/inventory/items?locationId=${fx.locations.downtown}&q=Canvas`);
     const incomingBefore = before.body.items[0]?.levels[0]?.incoming ?? 0;
     const onHandBefore = before.body.items[0]?.levels[0]?.onHand ?? 0;
-    await page.getByRole("button", { name: "Mark as in transit" }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Mark in transit" }).click();
     await expect(page.getByText("In transit", { exact: true }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Receive inventory" })).toBeVisible();
     const after = await engine<{ items: { levels: { incoming: number }[] }[] }>("GET", `/inventory/items?locationId=${fx.locations.downtown}&q=Canvas`);
@@ -86,7 +88,7 @@ test.describe("INV transfers", () => {
     expect(level.body.items[0]?.levels[0]?.incoming).toBe(incomingBefore + 5 - 4);
 
     // Cancel the rest: what was not received goes back to Brooklyn.
-    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
     await page.getByRole("menuitem", { name: "Cancel transfer" }).click();
     const cancel = page.getByRole("dialog", { name: `Cancel ${name}` });
     await cancel.getByRole("button", { name: "Cancel transfer" }).click();
@@ -107,11 +109,12 @@ test.describe("INV transfers", () => {
     await signIn(page, fx.keys.owner);
     await page.goto(`/inventory/transfers/${id}`);
     await expect(page.getByRole("heading", { name })).toBeVisible();
-    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("button", { name: "More", exact: true }).click();
     await page.getByRole("menuitem", { name: "Delete transfer" }).click();
     await page.getByRole("dialog", { name: `Delete ${name}` }).getByRole("button", { name: "Delete transfer" }).click();
     // Level 1, but the owner acts directly: the transfer is gone and the list is shown again.
-    await expect(page.getByRole("heading", { name: "Transfers" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Products", level: 1 })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Inventory views" }).getByRole("link", { name: "Transfers", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.getByRole("row", { name: new RegExp(tag) })).toHaveCount(0);
     expect((await engine("GET", `/inventory/transfers/${id}`)).status).toBe(404);
   });

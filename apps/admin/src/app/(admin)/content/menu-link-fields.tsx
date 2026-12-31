@@ -2,10 +2,10 @@
 
 import type { MenuDraftItem, MenuItemType } from "@/lib/menu.ts";
 import { ReferencePicker, type ReferenceKind } from "./reference-picker.tsx";
-import { NativeSelect } from "../../../components/ui/native-select.tsx";
+import { SelectField } from "@archwayai/ui/ui";
 
 type LinkChoice = { label: string; picker?: ReferenceKind };
-const links: Record<MenuItemType, LinkChoice> = {
+export const links: Record<MenuItemType, LinkChoice> = {
   FRONTPAGE: { label: "Home page" },
   PRODUCT: { label: "Product", picker: "products" },
   COLLECTION: { label: "Collection", picker: "collections" },
@@ -46,11 +46,10 @@ export function MenuLinkFields({ item, onChange }: { item: MenuDraftItem; onChan
   const choice = links[item.type];
   return <>
     <label className="cms-field">Link type
-      <NativeSelect aria-label="Link type" value={item.type} onChange={event => onChange({ ...item, type: event.target.value as MenuItemType,
-        resourceId: null, resourceTitle: null, url: null, tags: [] })}>
-        {Object.entries(links).filter(([type]) => type !== "METAOBJECT" || item.type === "METAOBJECT").map(([type, link]) =>
-          <option key={type} value={type}>{link.label}</option>)}
-      </NativeSelect>
+      <SelectField aria-label="Link type" value={item.type} onValueChange={type => onChange({ ...item, type: type as MenuItemType,
+        resourceId: null, resourceTitle: null, url: null, tags: [] })}
+        options={Object.entries(links).filter(([type]) => type !== "METAOBJECT" || item.type === "METAOBJECT")
+          .map(([value, link]) => ({ value, label: link.label }))} />
     </label>
     {item.type === "HTTP" && <label className="cms-field">Web address
       <input type="url" maxLength={2048} placeholder="https://example.com" value={item.url ?? ""}

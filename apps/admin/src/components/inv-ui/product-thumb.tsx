@@ -23,7 +23,7 @@ export function ProductThumb({ url, size = 32, alt = "", showPlaceholderIcon = t
   );
 }
 
-/** Show the variant beside the product title unless it is the default variant. */
+/** Show the variant below the product title unless it is the default variant. */
 export function ProductCell({
   url,
   title,
@@ -48,11 +48,11 @@ export function ProductCell({
     <div className="flex min-w-0 items-center gap-3">
       <ProductThumb url={url} />
       <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+        <div className="flex flex-col items-start">
           {name}
-          {variant ? <span className="rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-xs text-muted">{variant}</span> : null}
+          {variant ? <span className="text-[13px] text-muted">{variant}</span> : null}
         </div>
-        {sku ? <p className="text-xs text-muted">SKU: {sku}</p> : null}
+        {sku ? <p className="text-xs text-muted">SKU {sku}</p> : null}
       </div>
     </div>
   );

@@ -5,6 +5,8 @@ import {
   applyQuoteResponse,
   canConfirmRefund,
   isQuoteFresh,
+  refundAmountInput,
+  excessRefundNotice,
   refundBody,
   refundCards,
   restockLock,
@@ -79,6 +81,14 @@ describe("refund request body", () => {
     expect(refundBody({ picks: [], shippingMinor: 0, reason: "goodwill", notify: false, transactions: [{ gateway: "", amountMinor: 300 }] }).transactions)
       .toEqual([{ kind: "REFUND", amountMinor: 300 }]);
   });
+});
+
+it("hides stale amounts and preserves the merchant's edits when a quote arrives", () => {
+  expect(refundAmountInput("0.00", undefined, false)).toBe("");
+  expect(refundAmountInput("0.00", undefined, true)).toBe("0.00");
+  expect(refundAmountInput("10.00", "8.42", false)).toBe("8.42");
+  expect(refundAmountInput("10.00", "8.42", true)).toBe("8.42");
+  expect(refundAmountInput("10.00", "", true)).toBe("");
 });
 
 describe("refund quote freshness guard", () => {
@@ -184,6 +194,8 @@ describe("restock on a cancelled order", () => {
         expect(box).toContain("checked");
         expect(box).not.toContain("disabled");
       }
+      expect(html).toContain("locations that reserved these items");
+      expect(html).toContain("Refund to");
       expect(html).not.toContain("already restocked");
     }
   });
@@ -195,4 +207,14 @@ describe("restock on a cancelled order", () => {
     });
     expect(body.refundLineItems).toEqual([{ lineItemId: "u", quantity: 1, restockType: "NO_RESTOCK" }]);
   });
+});
+
+it("compares the draft only with a current quote", () => {
+  const money = (minor: number) => "$" + (minor / 100).toFixed(2);
+  expect(excessRefundNotice(5000, 3000, money)).toBe("$50.00 is more than the selected items, $30.00.");
+  expect(excessRefundNotice(2000, 0, money, false)).toBe("$20.00 refund without selected items or shipping.");
+  expect(excessRefundNotice(2000, 0, money, true)).toContain("more than");
+  expect(excessRefundNotice(5000, null, money)).toBeNull();
+  expect(excessRefundNotice(3000, 3000, money)).toBeNull();
+  expect(excessRefundNotice(2000, 3000, money)).toBeNull();
 });

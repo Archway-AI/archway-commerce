@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { SectionRichText } from "./section-rich-text.tsx";
 import { ReferencePicker } from "./reference-picker.tsx";
 import { callAdminApi } from "@/components/governed-notice.tsx";
 import { contentWriteError, type SectionChoice, type SectionDefinition, type SectionReferences } from "@/lib/cms.ts";
-import { NativeSelect } from "../../../components/ui/native-select.tsx";
+import { SidePanel, SelectField } from "@archwayai/ui/ui";
 
 function values(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -22,7 +22,7 @@ export function SectionEditor({ initial, definitions, references, onReference, o
   onReference: (kind: keyof SectionReferences, item: { gid: string; title: string }) => void;
   onSave: (item: SectionChoice) => void; onClose: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const formId = useId();
   const [type, setType] = useState(initial?.typeKey ?? definitions[0]?.type ?? "");
   const [published, setPublished] = useState(initial?.published ?? false);
   const [fields, setFields] = useState(initial?.fields ?? {});
@@ -30,7 +30,6 @@ export function SectionEditor({ initial, definitions, references, onReference, o
   const [conflict, setConflict] = useState(false);
   const [busy, setBusy] = useState(false);
   const definition = definitions.find(d => d.type === type);
-  useEffect(() => { dialog.current?.showModal(); }, []);
   const change = (key: string, value: string) => setFields(old => ({ ...old, [key]: value }));
 
   async function save(event: FormEvent) {
@@ -59,13 +58,19 @@ export function SectionEditor({ initial, definitions, references, onReference, o
     finally { setBusy(false); }
   }
 
-  return <dialog ref={dialog} onCancel={onClose} aria-labelledby="section-editor-heading" className="cms-dialog max-h-[90vh] overflow-y-auto sm:max-w-lg">
-    <form className="space-y-4" onSubmit={save}>
-      <h2 id="section-editor-heading">{initial ? `Edit ${initial.title}` : "Create section"}</h2>
+  const dirty = type !== (initial?.typeKey ?? definitions[0]?.type ?? "") || published !== (initial?.published ?? false)
+    || JSON.stringify(fields) !== JSON.stringify(initial?.fields ?? {});
+  return <SidePanel title={initial ? `Edit ${initial.title}` : "Create section"}
+    footer={<div className="flex justify-end gap-2">
+      <button type="button" className="cms-button" disabled={busy} onClick={onClose}>Discard</button>
+      <button form={formId} type="submit" className="cms-primary" disabled={busy || !definition}>{busy ? "Saving…" : "Save section"}</button>
+    </div>}
+    onClose={() => { if (!busy && (!dirty || window.confirm("Discard unsaved section changes?"))) onClose(); }}>
+    <form id={formId} className="space-y-4" onSubmit={save}>
       {initial && <p className="text-muted">Changes to this section apply to every page that uses it.</p>}
       {message && <p role="status" className="banner banner-warn">{message}{conflict && <button type="button" className="ml-2 underline" onClick={() => window.location.reload()}>Reload</button>}</p>}
-      <label className="cms-field">Section type<NativeSelect aria-label="Section type" value={type} disabled={!!initial || busy} onChange={e => { setType(e.target.value); setFields({}); }}>
-        {definitions.map(d => <option key={d.type} value={d.type}>{d.name}</option>)}</NativeSelect></label>
+      <label className="cms-field">Section type<SelectField aria-label="Section type" value={type} disabled={!!initial || busy} onValueChange={value => { setType(value); setFields({}); }}
+        options={definitions.map(d => ({ value: d.type, label: d.name }))} /></label>
       <fieldset disabled={busy} className="space-y-3">
         {definition?.fieldDefinitions.map(field => {
           const raw = fields[field.key] ?? "";
@@ -79,7 +84,7 @@ export function SectionEditor({ initial, definitions, references, onReference, o
             return <fieldset key={field.key} className="cms-field"><legend>{field.name}</legend>
               <ul>{selected.map(id => {
                 const title = references[ref].find(option => option.gid === id)?.title ?? id;
-                return <li key={id}>{title} <button type="button" aria-label={`Remove ${title}`} onClick={() => select(selected.filter(g => g !== id))}>Remove</button></li>;
+                return <li key={id} className="flex items-center justify-between gap-3 text-sm font-normal"><span className="wrap-anywhere">{title}</span> <button className="shrink-0 text-[13px] font-medium text-muted underline" type="button" aria-label={`Remove ${title}`} onClick={() => select(selected.filter(g => g !== id))}>Remove</button></li>;
               })}</ul>
               <ReferencePicker kind={ref} label={`Choose ${field.name.toLowerCase()}`} excluded={selected} onPick={item => {
                 onReference(ref, item);
@@ -100,11 +105,9 @@ export function SectionEditor({ initial, definitions, references, onReference, o
           }
           return <label className="cms-field" key={field.key}><span>{field.name}</span>{input}</label>;
         })}
-        <label className="cms-field">Section visibility<NativeSelect aria-label="Section visibility" value={published ? "Published" : "Draft"} onChange={e => setPublished(e.target.value === "Published")}>
-          <option>Draft</option><option>Published</option></NativeSelect></label>
+        <label className="cms-field">Section visibility<SelectField aria-label="Section visibility" value={published ? "Published" : "Draft"} onValueChange={value => setPublished(value === "Published")}
+          options={["Draft", "Published"].map(value => ({ label: value, value }))} /></label>
       </fieldset>
-      <div className="flex justify-end gap-2"><button type="button" className="cms-button" disabled={busy} onClick={onClose}>Discard</button>
-        <button className="cms-primary" disabled={busy || !definition}>{busy ? "Saving…" : "Save section"}</button></div>
     </form>
-  </dialog>;
+  </SidePanel>;
 }

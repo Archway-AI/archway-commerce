@@ -1,9 +1,10 @@
 "use client";
 
+import { Button } from "@archwayai/ui/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
-import { NoticeBanner, Row, SectionCard, Toggle, primaryButton, secondaryButton } from "../../../../components/settings-screen.tsx";
+import { NoticeBanner, Row, SectionCard, Toggle, secondaryButton } from "../../../../components/settings-screen.tsx";
 import type { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import {
   LIST_VALIDATION_FIELDS, VALIDATION_FIELDS, splitType, typeLabel, validationToText,
@@ -44,7 +45,7 @@ export function StandardDefinition({ definition, owner, readOnly, write }: {
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4">
+    <form onSubmit={submit} className="space-y-4 [&_dt]:text-[13px] [&_dt]:font-normal [&_h2]:font-medium">
       <NoticeBanner notice={notice} />
       <SectionCard title={definition.name} description={definition.description}>
         <dl className="[overflow-wrap:anywhere]">
@@ -59,7 +60,7 @@ export function StandardDefinition({ definition, owner, readOnly, write }: {
             );
           })}
         </dl>
-        <p className="text-xs text-muted">The standard definition sets the name, description, type and rules for all {owner.plural.toLowerCase()}.</p>
+        <p className="text-[13px] text-muted">The standard definition sets the name, description, type and rules for all {owner.plural.toLowerCase()}.</p>
       </SectionCard>
       {unavailable ? (
         <div role="status" className="banner banner-info">
@@ -85,9 +86,9 @@ export function StandardDefinition({ definition, owner, readOnly, write }: {
         <div className="flex gap-2">
           <Link href={listPath} className={secondaryButton}>{readOnly || unavailable ? "Back" : "Cancel"}</Link>
           {canSave && (
-            <button type="submit" disabled={disabled} className={primaryButton}>
+            <Button type="submit" disabled={disabled} variant="primary" size="sm">
               {activating ? busy ? "Activating…" : "Activate definition" : busy ? "Saving…" : "Save"}
-            </button>
+            </Button>
           )}
         </div>
       </div>

@@ -278,7 +278,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.route("/", ucpRoutes(db, hydrogen, checkout, defaults.ops.ucp, limiter, customer));
   app.route("/", acpRoutes(db, checkout, defaults.ops.acp, limiter));
   app.route("/", customerRoutes(db, requestDeps(() => current().customerRoutes), limiter));
-  app.route("/", digitalDownloadRoutes(db, signing, privateStorage, limiter));
+  app.route("/", digitalDownloadRoutes(db, () => ({ ...signing(), storefrontUrl: checkout.storefrontUrl }), privateStorage, limiter));
   app.route("/", bulkOperationFileRoutes(db, signing, privateStorage));
   app.route("/", backupDownloadRoutes(db, backupDeps, limiter));
   app.route("/", customerMcpRoutes(db, customer, shop));

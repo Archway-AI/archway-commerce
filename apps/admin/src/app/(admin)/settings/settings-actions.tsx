@@ -1,39 +1,54 @@
 "use client";
 
-import { ArrowDown, ArrowUp, MoreHorizontal } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { ChevronDown, GripVertical } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BUTTON_SECONDARY } from "../../../components/page.tsx";
 import { SaveBar } from "../../../components/save-bar.tsx";
 import { RadioGroup, SaveNotice, saveSettingsWithAnswer, useSettingsForm } from "../../../components/settings-kit.tsx";
-import { SummaryList, SummaryRow } from "../../../components/settings-patterns.tsx";
 import { NoticeBanner, SectionCard } from "../../../components/settings-screen.tsx";
 import { Button } from "../../../components/ui/button.tsx";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
 import { Switch } from "../../../components/ui/switch.tsx";
 import { useSettingsWrite } from "../../../components/use-settings-write.ts";
-import { INPUT } from "../../../components/form-styles.ts";
 import type { SettingsRetry } from "../../../lib/settings-write.ts";
 
 type TaxMode = "none" | "stripe_tax";
 
-/**
- * Manage opens the tax service dialog. Selecting a service saves it immediately.
- * `status` says in words where the service stands; the page works it out from the tax mode and what Stripe reports.
- */
-export function TaxServiceRow({ mode, status, detail }: { mode: TaxMode; status: string; detail?: string | undefined }) {
+export function TaxServiceRow({ mode, status, detail }: { mode: TaxMode | null; status: string; detail?: string | undefined }) {
   const [open, setOpen] = useState(false);
+  const router = useRouter();
+  const [savedMode, setSavedMode] = useState<TaxMode | null>(null);
+  // A successful write can be followed by another edit before the refresh arrives.
+  const [lastMode, setLastMode] = useState(mode);
+  if (lastMode !== mode) {
+    setLastMode(mode);
+    if (savedMode !== mode) setSavedMode(null);
+  }
+  const current = mode && (savedMode ?? mode);
   return (
-    <>
-      <SummaryList>
-        <SummaryRow label="Stripe Tax" value={<>Automatically calculates tax at checkout{detail ? <><br />{detail}</> : null}</>} aside={status} onClick={() => setOpen(true)} />
-      </SummaryList>
-      {open && <TaxServiceDialog mode={mode} close={() => setOpen(false)} />}
-    </>
+    <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+      <div>
+        <h2 className="font-medium">Tax service</h2>
+        <p className="text-[13px] text-muted">Works out tax at checkout.</p>
+        <p className={status === "Active" ? "sr-only" : "text-xs text-muted"}>{status}{detail && ` · ${detail}`}</p>
+      </div>
+      <div className="flex items-center gap-2">
+        {status === "Not known" && <button type="button" className={BUTTON_SECONDARY} onClick={() => router.refresh()}>Try again</button>}
+        {current && <button type="button" aria-haspopup="dialog" className={BUTTON_SECONDARY} onClick={() => setOpen(true)}>
+          {current === "stripe_tax" ? "Stripe Tax" : "None"} <ChevronDown className="size-3 text-muted" aria-hidden />
+        </button>}
+      </div>
+      {savedMode && savedMode === mode && <p role="status" className="text-xs text-muted">
+        Automatic tax calculation turned {mode === "stripe_tax" ? "on" : "off"}.
+      </p>}
+      {open && current && <TaxServiceDialog mode={current} onSaved={setSavedMode} close={() => setOpen(false)} />}
+    </div>
   );
 }
 
-function TaxServiceDialog({ mode, close }: { mode: TaxMode; close: () => void }) {
+function TaxServiceDialog({ mode, close, onSaved }: { mode: TaxMode; close: () => void; onSaved: (mode: TaxMode) => void }) {
   const retry = useRef<SettingsRetry["current"]>(null);
   const { run, busy, notice } = useSettingsWrite(retry);
   const [choice, setChoice] = useState<TaxMode>(mode);
@@ -42,8 +57,8 @@ function TaxServiceDialog({ mode, close }: { mode: TaxMode; close: () => void })
     <Dialog open onOpenChange={(o) => { if (!o) close(); }}>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader><DialogTitle>Tax service</DialogTitle></DialogHeader>
-        <form onSubmit={(e) => { e.preventDefault(); if (!busy) void run("/tax", { method: "PUT", body: { mode: choice } }).then((r) => { if (r.kind === "ok") close(); }); }}>
-          <div className="space-y-3 p-4">
+        <form onSubmit={(e) => { e.preventDefault(); if (!busy) void run("/tax", { method: "PUT", body: { mode: choice } }).then((r) => { if (r.kind === "ok") { onSaved(choice); close(); } }); }}>
+          <div className="space-y-3">
             {notice && <NoticeBanner notice={notice} />}
             {!pending && (
               <RadioGroup<TaxMode> name="tax-service" legend="Calculate tax at checkout with" value={choice} onChange={setChoice} options={[
@@ -130,7 +145,9 @@ export function FilterList({ filters }: { filters: FilterRow[] }) {
   }, [form.dirty, setDirty]);
   const list = form.values.filters;
   const update = (next: FilterRow[]) => form.set("filters", next);
+  const [target, setTarget] = useState<number | null>(null);
   const move = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= list.length) return;
     const next = [...list];
     const [item] = next.splice(from, 1);
     next.splice(to, 0, item!);
@@ -140,23 +157,39 @@ export function FilterList({ filters }: { filters: FilterRow[] }) {
     <div className="space-y-4">
       <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.filter.configure" />
       <SaveNotice outcome={form.outcome} onReload={form.reload} />
-      <SectionCard id="filters" title="Collection and search filters" description="Choose which filters shoppers see on collection and search pages, and in what order.">
-      <ul className="divide-y divide-line overflow-hidden rounded-[var(--radius-md)] border border-line">
+      <SectionCard id="filters" title="Filters on collection and search pages" actions={<AddDefaultFilters />}>
+      <ul className="settings-rows divide-y divide-line">
         {list.map((f, i) => (
-          <li key={f.key} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
-            <div className="min-w-0 basis-full space-y-1 sm:flex-1 sm:basis-48">
-              <input aria-label={`Label for ${filterSource(f.key)}`} className={INPUT} value={f.label} maxLength={100}
+          <li key={f.key} data-filter-index={i} className={`flex items-center gap-2 px-3 py-2 ${target === i ? "bg-hover" : ""}`}>
+            <button type="button" className="flex size-8 shrink-0 touch-none items-center justify-center text-muted cursor-grab active:cursor-grabbing"
+              aria-label={`Move ${f.label}`} title="Drag or use the up and down arrow keys to move this filter"
+              onKeyDown={e => {
+                if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+                e.preventDefault();
+                move(i, i + (e.key === "ArrowUp" ? -1 : 1));
+              }}
+              onPointerDown={e => { if (e.button === 0) e.currentTarget.setPointerCapture(e.pointerId); }}
+              onPointerMove={e => {
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                const row = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-filter-index]");
+                setTarget(row ? Number(row.dataset.filterIndex) : null);
+              }}
+              onPointerUp={e => {
+                if (e.currentTarget.hasPointerCapture(e.pointerId) && target !== null) move(i, target);
+                setTarget(null);
+              }}
+              onLostPointerCapture={() => setTarget(null)}>
+              <GripVertical aria-hidden className="size-4" />
+            </button>
+            <div className="min-w-0 flex-1">
+              <span className="block px-1 text-sm font-medium text-fg [overflow-wrap:anywhere]">
+                {f.key === "availability" ? "In stock" : f.key === "type" ? "Product type" : filterSource(f.key)}
+              </span>
+              <input aria-label={`Label for ${filterSource(f.key)}`} title={filterSource(f.key)} placeholder={filterSource(f.key)}
+                className="w-full rounded bg-transparent px-1 py-1 text-sm font-medium hover:bg-hover focus:bg-bg" value={f.label} maxLength={100}
                 onChange={(e) => update(list.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
-              <p className="text-xs text-muted">{filterSource(f.key)}</p>
             </div>
-            <label className="flex items-center gap-2 text-xs text-muted">
-              <Switch checked={f.enabled} aria-label={`${f.label} enabled`} onCheckedChange={(on) => update(list.map((x, j) => (j === i ? { ...x, enabled: on } : x)))} />
-              Enabled
-            </label>
-            <div className="flex items-center">
-              <button type="button" aria-label={`Move ${f.label} up`} disabled={i === 0} onClick={() => move(i, i - 1)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"><ArrowUp className="size-4" aria-hidden /></button>
-              <button type="button" aria-label={`Move ${f.label} down`} disabled={i === list.length - 1} onClick={() => move(i, i + 1)} className="inline-flex size-9 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg disabled:opacity-40"><ArrowDown className="size-4" aria-hidden /></button>
-            </div>
+            <Switch checked={f.enabled} aria-label={`${f.label} enabled`} onCheckedChange={(on) => update(list.map((x, j) => (j === i ? { ...x, enabled: on } : x)))} />
           </li>
         ))}
       </ul>
@@ -182,7 +215,7 @@ export function AddDefaultFilters({ primary }: { primary?: boolean }) {
       ) : (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button type="button" className={BUTTON_SECONDARY} disabled={busy}>More actions <MoreHorizontal className="size-3.5" aria-hidden /></button>
+            <button type="button" className={BUTTON_SECONDARY} disabled={busy}>Add filter</button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem onSelect={add} disabled={dirty} data-archway-action="cm.filter.configure">Add default filters</DropdownMenuItem>

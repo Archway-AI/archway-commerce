@@ -18,7 +18,7 @@ export type CollectionDraft = {
   matchAll: boolean;
 };
 
-/** Formats an ISO timestamp for <input type="datetime-local"> (UTC YYYY-MM-DDTHH:mm), or "" when published immediately. */
+/** Formats an ISO timestamp for the UTC publish field, or "" when published immediately. */
 export function toPublishDateInput(publishedAt: string | null | undefined): string {
   if (!publishedAt) return "";
   const d = new Date(publishedAt);
@@ -26,12 +26,13 @@ export function toPublishDateInput(publishedAt: string | null | undefined): stri
   return d.toISOString().slice(0, 16);
 }
 
-/** Converts a datetime-local value back to an ISO string for PATCH /collections/:id, or null to publish immediately. */
+/** Converts a UTC date and time back to an ISO string for PATCH /collections/:id, or null to publish immediately. */
 export function fromPublishDateInput(value: string): string | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const d = new Date(trimmed.endsWith("Z") ? trimmed : `${trimmed}Z`);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  const trimmed = value.trim().replace(" ", "T");
+  if (!/^\d{4}-\d\d-\d\d(T\d\d:\d\d)?$/.test(trimmed)) return null;
+  const iso = trimmed.length === 10 ? trimmed + "T00:00" : trimmed;
+  const date = new Date(iso + "Z");
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(iso) ? date.toISOString() : null;
 }
 
 export function summarizeCollectionRuleSet(
@@ -66,7 +67,7 @@ export function collectionChannelSummary(
     const at = new Date(publishedAt);
     if (!Number.isNaN(at.getTime()) && at.getTime() > now.getTime()) {
       const dateStr = at.toISOString().slice(0, 10);
-      return { channel: "Online Store", status: "scheduled", label: `Scheduled (${dateStr})` };
+      return { channel: "Online Store", status: "scheduled", label: `Scheduled (${dateStr} UTC)` };
     }
   }
   return { channel: "Online Store", status: "published", label: "Published" };

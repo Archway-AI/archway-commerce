@@ -4,8 +4,12 @@ import { engine, loadFixture, signIn } from "./inv-helpers.ts";
 test.use({ trace: "off" });
 
 async function dismissAction(page: Page, name: string) {
-  const more = page.getByRole("button", { name: "More actions" });
+  const more = page.getByRole("button", { name: "More", exact: true });
   await more.press("ArrowDown");
+  if (name === "Cancel transfer") {
+    await expect(page.getByRole("menuitem", { name: "Mark in transit" })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+  }
   const item = page.getByRole("menuitem", { name });
   await expect(item).toBeFocused();
   await page.keyboard.press("Escape");
@@ -51,20 +55,28 @@ for (const width of [1440, 1280, 640]) {
         const name = "inventoryTransfer" in created.body ? created.body.inventoryTransfer.name : created.body.purchaseOrder.name;
         await signIn(page, fx.keys.owner);
         await page.goto("/inventory");
-        await page.getByRole("navigation", { name: "Inventory views" }).getByRole("link", { name: kind }).click();
+        const view = page.getByRole("navigation", { name: "Inventory views" }).getByRole("link", { name: kind });
+        await view.click();
+        await expect(view).toHaveAttribute("aria-current", "page");
+        await expect(page.getByRole("searchbox", { name: `Search ${kind.toLowerCase()}` })).toBeVisible();
+        await page.getByRole("button", { name: /^(More|Draft|Closed)$/ }).click();
         await page.getByRole("tab", { name: "Draft" }).click();
+        await page.getByRole("button", { name: "Draft", exact: true }).click();
         await expect(page.getByRole("tab", { name: "Draft", selected: true })).toBeVisible();
+        await page.keyboard.press("Escape");
         const search = page.getByRole("searchbox", { name: `Search ${kind.toLowerCase()}` });
         await search.fill(tag);
         await search.press("Enter");
         await expect(page).toHaveURL(/q=Dock/);
+        await page.getByRole("button", { name: /^(More|Draft|Closed)$/ }).click();
         await expect(page.getByRole("tab", { name: "Draft", selected: true })).toBeVisible();
+        await page.keyboard.press("Escape");
         await page.getByRole("link", { name, exact: true }).press("Enter");
         await page.getByRole("link", { name: "Edit", exact: true }).click();
         const destination = page.getByLabel("Destination", { exact: true });
         await expect(destination).toHaveValue(brooklyn);
         await destination.selectOption(downtown);
-        const save = page.getByRole("button", { name: "Save changes" });
+        const save = page.getByRole("button", { name: "Save", exact: true });
         if (transfer) {
           await save.click();
           await expect(page.getByRole("alert").filter({ hasText: "different locations" })).toBeVisible();
@@ -73,7 +85,8 @@ for (const width of [1440, 1280, 640]) {
         await save.click();
         await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
         await dismissAction(page, transfer ? "Cancel transfer" : "Delete draft");
-        await page.getByRole("button", { name: transfer ? "Mark as in transit" : "Mark as ordered" }).click();
+        if (transfer) await page.getByRole("button", { name: "More", exact: true }).click();
+        await page.getByRole(transfer ? "menuitem" : "button", { name: transfer ? "Mark in transit" : "Mark as ordered" }).click();
         const receive = transfer ? "Receive inventory" : "Receive items";
         const trigger = page.getByRole("button", { name: receive });
         await trigger.click();
@@ -90,7 +103,16 @@ for (const width of [1440, 1280, 640]) {
         await dialog.getByRole("button", { name: receive }).click();
         await expect(page.getByText("Partially received", { exact: true }).first()).toBeVisible();
         await page.reload();
-        await expect(page.getByRole("main").getByText("1 of 3 units received")).toBeVisible();
+        if (transfer) {
+          await expect(page.getByRole("main").getByText("1 of 3 units received")).toBeVisible();
+        } else {
+          const received = page.getByRole("heading", { name: "Received", exact: true });
+          await expect(received).toBeVisible();
+          const progress = page.getByRole("progressbar", { name: "Received", exact: true });
+          await expect(progress).toHaveAttribute("aria-valuenow", "1");
+          await expect(progress).toHaveAttribute("aria-valuemax", "3");
+          await expect(received.locator("..").getByText("1 of 3", { exact: true })).toBeVisible();
+        }
         expect(await onHand(downtown, "MUG-8")).toBe(before + 1);
         await trigger.click();
         await expect(accept).toHaveValue("2");

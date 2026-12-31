@@ -1,4 +1,4 @@
-// The pages a shopper sees after paying: the thank-you page (laid out like checkout: details on the left, the order summary on the right) and
+// The pages a shopper sees after paying: the thank-you page (order confirmation and summary before optional signup) and
 // the "confirming your payment" page that stands in for it until the order exists. Server-rendered HTML, one stylesheet, and a script only where
 // noted (the analytics hook on a paid order's page, the loader on the pending page).
 import { addressLines } from "../orders/address.ts";
@@ -6,7 +6,7 @@ import type { MailingAddress } from "../orders/address.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { describePaymentMethod } from "./payment-method.ts";
 import type { PaymentMethod } from "./payment-method.ts";
-import { ASSET_PATH, esc, formatMoney, page, summaryHtml } from "./pages.ts";
+import { ASSET_PATH, esc, formatMoney, page, summaryHtml, warningIcon } from "./pages.ts";
 import { subtractMinor, sumMinor } from "../money/money.ts";
 import type { Brand } from "./pages.ts";
 import type { AnalyticsCheckout } from "./analytics-data.ts";
@@ -152,7 +152,7 @@ function firstName(order: ThanksOrder): string | null {
 
 // ---- the thank-you page -------------------------------------------------------------------------
 
-function detailsHtml(order: ThanksOrder): string {
+function detailsHtml(order: ThanksOrder, stage: ReturnType<typeof thanksStage>): string {
   const m = (minor: bigint) => esc(formatMoney(minor, order.currency));
   const row = (label: string, value: string, cls = "") => `<div${cls ? ` class="${cls}"` : ""}><dt>${label}</dt><dd>${value}</dd></div>`;
   // The contact row spans both columns on a wide screen (checkout.css), so an ordinary email is not broken across lines.
@@ -161,8 +161,9 @@ function detailsHtml(order: ThanksOrder): string {
   if (shipTo.length) rows.push(row("Shipping address", lines(shipTo)));
   const method = order.shippingMethod as { title?: string; amountMinor?: string } | null | undefined;
   if (method?.title) {
-    const cost = method.amountMinor !== undefined && BigInt(method.amountMinor) > 0n ? ` &middot; ${m(BigInt(method.amountMinor))}` : " &middot; Free";
-    rows.push(row("Shipping method", `${esc(method.title)}${cost}`));
+    const amount = method.amountMinor;
+    const cost = amount && /^\d+$/.test(amount) ? (BigInt(amount) === 0n ? "Free" : m(BigInt(amount))) : "Not known";
+    rows.push(row("Shipping method", `${esc(method.title)} &middot; ${cost}`));
   }
   // The payment: each tender, what it was made with when we know, and what it took. Nothing is said of money that was not taken.
   const gifts = order.giftCards ?? [];
@@ -174,7 +175,10 @@ function detailsHtml(order: ThanksOrder): string {
     const how = order.paymentMethod ? esc(describePaymentMethod(order.paymentMethod)) : "";
     tenders.push([how, charged > 0n ? m(charged) : ""].filter(Boolean).join(" &middot; "));
   }
-  if (tenders.length) rows.push(row("Payment method", tenders.join("<br>")));
+  if (tenders.length) {
+    const amountLabel = stage === "confirmed" ? "Amount charged" : "Amount";
+    rows.push(row(order.paymentMethod || gifts.length || storeCredit ? "Payment method" : amountLabel, tenders.join("<br>")));
+  }
   const bought = order.purchasedGiftCards ?? [];
   if (bought.length) rows.push(row("Gift cards you bought", bought.map((g) => `<code>${esc(g.code)}</code> &middot; ${m(g.amountMinor)}`).join("<br>")));
   const billTo = addressLines(order.billingAddress);
@@ -190,11 +194,10 @@ export function downloadsHtml(downloads: ThanksOrder["downloads"], id = "downloa
   return `<section class="box" aria-labelledby="${id}"><h2 id="${id}">Your downloads</h2><ul class="plain-list" data-testid="downloads">${items.join("")}</ul></section>`;
 }
 
-const TICK = '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false"><path d="M5.5 12.5l4.2 4.2L18.5 7.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
 export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
   const stage = thanksStage(order);
   const name = firstName(order);
+  const signup = stage === "confirmed" && ctx.blocks?.html.thank_you_after_details?.includes(" data-sms=");
   const total = esc(formatMoney(order.totalMinor, order.currency));
   const summary = summaryHtml({
     currency: order.currency,
@@ -210,20 +213,27 @@ export function thanksPage(order: ThanksOrder, ctx: ThanksContext): string {
     : `Need help? Contact the shop and quote order ${esc(displayOrderName(order))}.`;
   const pixels = ctx.analytics && ctx.pixels?.pixels.length ? ctx.pixels : null;
   const analytics = ctx.blocks?.events.length ? { ...ctx.analytics, blockPlacements: ctx.blocks.events } : ctx.analytics;
+  const afterDetails = ctx.blocks?.html.thank_you_after_details ?? "";
   const body = `<div class="layout thanks" id="thanks-root"${ctx.analytics ? ` data-analytics="${esc(JSON.stringify(analytics))}" data-email="${esc(order.email ?? "")}"${ctx.assumeConsent ? ` data-assume-consent="1"` : ""}${ctx.consentMode === "opt_out" ? ` data-consent-mode="opt_out"` : ""}${pixels ? ` data-pixels="${esc(JSON.stringify(pixels))}"` : ""}` : ""}>
 <main id="main" class="form-col"><div class="thanks-col">
-<header class="thanks-head"><span class="tick">${TICK}</span><div><p class="eyebrow">Confirmation ${esc(displayOrderName(order))}</p><h1>${name ? `Thank you, ${esc(name)}!` : "Thank you!"}</h1></div></header>
-<section class="box" aria-labelledby="status-h"><h2 id="status-h">${STAGE_TITLE[stage]}</h2><p class="lead">${thanksLead(order)}</p>${mail}</section>
-<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${ctx.blocks?.html.thank_you_after_details ?? ""}
-<div class="thanks-foot"><p class="help">${help}</p><a class="button primary" href="${esc(ctx.storefrontUrl)}">Continue shopping</a></div>
-</div></main>
+${signup ? `<h1>Thank you for your order</h1>
+<section class="box"><h2>Order ${esc(displayOrderName(order))}</h2><dl class="totals">
+<div><dt>Payment</dt><dd class="confirmed">Confirmed</dd></div><div><dt>Total</dt><dd>${total}</dd></div></dl>
+<p class="hint">${thanksLead(order)}</p>${mail}</section>${afterDetails}` : `<section class="box receipt-status" aria-labelledby="status-h">
+<h1>${name ? `Thank you, ${esc(name)}!` : "Thank you!"}</h1>
+<h2 id="status-h">${STAGE_TITLE[stage]}</h2>
+<p>Confirmation ${esc(displayOrderName(order))}</p><p class="lead">${thanksLead(order)}</p>${mail}</section>`}
 <aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
-<input type="checkbox" id="summary-check" class="summary-check sr-only"><label for="summary-check" class="summary-toggle"><span class="toggle-label"><span class="when-closed">Show order summary</span><span class="when-open">Hide order summary</span></span><strong>${total}</strong></label>
-<div class="summary-body"><h2 class="sr-only">Order summary</h2>${summary}</div>
+${signup ? "" : `<input type="checkbox" id="summary-check" checked class="summary-check sr-only"><label for="summary-check" class="summary-toggle"><span class="toggle-label"><span class="when-closed">Show order summary</span><span class="when-open">Hide order summary</span></span><strong>${total}</strong></label>`}
+<div class="summary-body"><h2${signup ? ' class="sr-only"' : ""}>Order summary</h2>${summary}</div>
 </aside>
+<section class="box" aria-labelledby="details-h"><h2 id="details-h">Order details</h2>${detailsHtml(order, stage)}${ctx.receiptUrl ? `<p><a href="${esc(ctx.receiptUrl)}">Print receipt</a></p>` : ""}</section>${downloadsHtml(order.downloads)}${signup ? "" : afterDetails}
+<div class="thanks-foot"><p class="help">${help}</p><a class="button ${signup ? "secondary" : "primary"}" href="${esc(ctx.storefrontUrl)}">Continue shopping</a></div>
+</div></main>
+
 </div>`;
   return page(`Order ${displayOrderName(order)}`, body, {
-    shopName: ctx.shopName, logoUrl: ctx.logoUrl, homeUrl: ctx.storefrontUrl, bodyClass: "checkout",
+    shopName: ctx.shopName, logoUrl: ctx.logoUrl, homeUrl: ctx.storefrontUrl, shopNavigation: signup ? "guest" : undefined, bodyClass: "checkout",
     // pixels.js first: module scripts run in order, so its listener is there for the event thanks.js sends as it starts.
     head: `${pixels ? `<script type="module" src="${ASSET_PATH}/pixels.js"></script>` : ""}${ctx.analytics || ctx.blocks?.interactive ? `<script type="module" src="${ASSET_PATH}/thanks.js"></script>` : ""}${ctx.themeStyle ?? ""}${ctx.blocks?.style ?? ""}`,
   });
@@ -260,10 +270,15 @@ const PAGE_COPY = {
  */
 export const pendingPage = (storefrontUrl: string, brand: Brand, kind: PendingKind, sessionId: string, cartUrl = `${storefrontUrl}/cart`, themeStyle = "") => page(PAGE_COPY[kind].title,
   `<main id="main" class="narrow"><div class="card" id="pending-root" data-session-id="${esc(sessionId)}">
-<span class="spinner-lg" aria-hidden="true"></span>
-<h1 id="pending-title">${esc(PAGE_COPY[kind].title)}</h1><p id="pending-text" role="status">${esc(PAGE_COPY[kind].text)}</p>
+<h1>${kind === "confirming" ? "Confirm your payment" : "Payment status"}</h1>
+<div class="shop-alert">${kind === "processing" ? "" : warningIcon}<strong id="pending-title">${esc(PAGE_COPY[kind].title)}</strong>
+<a class="button" href="?${/^[a-f0-9]{64}$/.test(sessionId) ? "checkout_handle" : "session_id"}=${esc(encodeURIComponent(sessionId))}">Check again</a></div>
+<p id="pending-text" role="status">${esc(PAGE_COPY[kind].text)}</p>
+${kind === "paid" ? `<dl class="totals"><div><dt>Status</dt><dd id="pending-status">Paid</dd></div></dl>` : ""}
 <p id="pending-auto" class="hint" hidden>This page updates by itself.</p>
-<noscript><p><a class="button" href="?${/^[a-f0-9]{64}$/.test(sessionId) ? "checkout_handle" : "session_id"}=${esc(encodeURIComponent(sessionId))}">Reload this page to check again</a></p></noscript>
+${kind === "paid" ? "" : `<section class="box"><h2>Items</h2><p>Not known</p></section>
+<section class="box"><h2>Payment</h2><dl class="totals"><div><dt>Amount</dt><dd>Not known</dd></div>
+<div><dt>Status</dt><dd id="pending-status">Awaiting confirmation</dd></div></dl></section>`}
 <p id="pending-cart"${kind === "confirming" || kind === "unknown" ? "" : " hidden"}><a href="${esc(cartUrl)}">Return to cart</a></p>
 <p><a href="${esc(storefrontUrl)}">Continue shopping</a></p></div></main>`,
-  { ...brand, homeUrl: storefrontUrl, head: `<script type="module" src="${ASSET_PATH}/pending.js"></script>${themeStyle}` });
+  { ...brand, homeUrl: storefrontUrl, shopNavigation: "guest", head: `<script type="module" src="${ASSET_PATH}/pending.js"></script>${themeStyle}` });

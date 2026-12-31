@@ -43,41 +43,44 @@ test.describe("ADMINPARITY4 Item 10: Customers > Segments", () => {
 
     await signIn(page, fx.keys.staff);
     await page.goto("/segments");
-    await expect(page.getByRole("heading", { name: "Segments", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Customers", exact: true })).toBeVisible();
 
     // Open builder and verify empty results state first
     await page.getByTestId("create-segment-btn").click();
     const builder = page.getByTestId("segment-builder");
     await expect(builder).toBeVisible();
     await builder.getByLabel("Customer tag").fill(`nonexistent-${tag}`);
-    await expect(builder.getByTestId("segment-empty-results")).toBeVisible();
+    await expect(page.getByTestId("segment-empty-results")).toBeVisible();
 
     // Define matching segment (subscribed + tag) and preview live
-    await builder.getByLabel("Segment name").fill(segName);
-    await builder.getByRole("button", { name: "Add condition" }).click();
-    await builder.getByLabel("Filter field").last().selectOption("email_marketing_state");
-    await builder.getByLabel("Email marketing status").selectOption("subscribed");
+    await builder.getByLabel("Group name").fill(segName);
+    await builder.getByRole("button", { name: "Add condition", exact: true }).click();
+    await builder.getByRole("combobox", { name: "Filter field" }).last().click();
+    await page.getByRole("option", { name: "Gets email" }).click();
+    await expect(builder.getByRole("combobox", { name: "Email marketing status" })).toHaveText("Yes");
     await builder.getByLabel("Customer tag").fill(tag);
-    await expect(builder.getByTestId("segment-query-preview")).toContainText(`Customer tag has ${tag}`);
-    await builder.getByTestId("preview-segment-btn").click();
-    await expect(builder.getByTestId("segment-preview-results")).toContainText(c1Email);
-    await expect(builder.getByTestId("segment-preview-results")).not.toContainText(c2Email);
+    await builder.getByText("For developers", { exact: true }).click();
+    await expect(builder.getByTestId("segment-query-preview")).toContainText(`Customer has the tag “${tag}”`);
+    await page.getByTestId("preview-segment-btn").click();
+    await expect(page.getByTestId("segment-preview-results").locator(`a[href="/customers/${c1Id}"]`)).toHaveAttribute("title", c1Email);
+    await expect(page.getByTestId("segment-preview-results").getByTitle(c2Email)).toHaveCount(0);
     await shots(page, "item10-segments-builder");
 
     // Save segment
-    await builder.getByTestId("save-segment-btn").click();
-    await expect(page.getByTestId("segments-banner")).toContainText(`Saved segment "${segName}"`);
+    await page.getByTestId("save-segment-btn").click();
+    await expect(page.getByRole("heading", { level: 1, name: segName })).toBeVisible();
+    await expect(page.getByTestId("segments-banner")).toContainText(`Saved group "${segName}"`);
 
     // Reload and reopen the saved segment
     await page.goto("/segments");
     const savedTable = page.getByTestId("saved-segments-table");
     await expect(savedTable).toContainText(segName);
-    await expect(savedTable).toContainText(`Customer tag has ${tag}`);
+    await expect(savedTable).toContainText(`Customer has the tag “${tag}”`);
     await shots(page, "item10-segments-list");
 
     await savedTable.getByRole("button", { name: segName, exact: true }).click();
     await expect(page.getByTestId("segment-builder")).toBeVisible();
-    await expect(page.getByTestId("segment-preview-results")).toContainText(c1Email);
+    await expect(page.getByTestId("segment-preview-results").locator(`a[href="/customers/${c1Id}"]`)).toHaveAttribute("title", c1Email);
 
     // Mutate customer c2 to add the segment tag via engine API, then click Preview & refresh
     const c2Current = await engine(request, fx.keys.owner, fx.orgId, "get", `/customers/${c2Id}`);
@@ -92,8 +95,8 @@ test.describe("ADMINPARITY4 Item 10: Customers > Segments", () => {
     expect(patchRes.status(), await patchRes.text()).toBe(200);
 
     await page.getByTestId("preview-segment-btn").click();
-    await expect(page.getByTestId("segment-preview-results")).toContainText(c1Email);
-    await expect(page.getByTestId("segment-preview-results")).toContainText(c2Email);
-    await expect(page.getByTestId("segment-preview-results")).toContainText("Matching customers (2");
+    await expect(page.getByTestId("segment-preview-results").locator(`a[href="/customers/${c1Id}"]`)).toHaveAttribute("title", c1Email);
+    await expect(page.getByTestId("segment-preview-results").locator(`a[href="/customers/${c2Id}"]`)).toHaveAttribute("title", c2Email);
+    await expect(page.getByTestId("segment-preview-results")).toContainText("2 customers match");
   });
 });

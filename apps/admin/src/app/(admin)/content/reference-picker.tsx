@@ -1,5 +1,8 @@
 "use client";
 
+import { EmptyState } from "@archwayai/ui/ui";
+import { BUTTON_PRIMARY } from "@/components/page.tsx";
+import { TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { callAdminApi } from "@/components/governed-notice.tsx";
 import type { LandingSection, SectionReferences } from "@/lib/cms.ts";
@@ -17,6 +20,7 @@ export function ReferencePicker({ kind, label, excluded, onPick }: {
   const [query, setQuery] = useState("");
   const [cursors, setCursors] = useState<string[]>([]);
   const [page, setPage] = useState<Page | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState(false);
   const after = cursors.at(-1);
   useEffect(() => {
@@ -35,20 +39,28 @@ export function ReferencePicker({ kind, label, excluded, onPick }: {
     }
     const timer = setTimeout(load, query ? 180 : 0);
     return () => { current = false; clearTimeout(timer); };
-  }, [open, query, kind, after]);
+  }, [open, query, kind, after, attempt]);
 
   function reset() { setPage(null); setError(false); }
   return <div className="space-y-2">
     <button type="button" className="cms-button" aria-expanded={open} onClick={() => {
-      reset(); setQuery(""); setCursors([]); setOpen(!open);
+      reset(); setCursors([]); setOpen(!open);
     }}>{label}</button>
     {open && <div>
       <input type="search" className="cms-input" aria-label={`Search ${label}`} value={query} onChange={event => {
         setQuery(event.target.value); setCursors([]); reset();
       }} />
-      {error ? <p role="alert">Could not load choices. Close the picker and try again.</p> : !page ? <p role="status">Loading…</p> : <>
+      {error ? (
+        <EmptyState role="alert" icon={<TriangleAlert aria-hidden />} title="Content reference could not load"
+          description="Try opening the entry again.">
+          <button type="button" className={BUTTON_PRIMARY} onClick={() => {
+            reset();
+            setAttempt(n => n + 1);
+          }}>Try again</button>
+        </EmptyState>
+      ) : !page ? <p role="status">Loading…</p> : <>
         <ul>{page.items.map(item => <li key={item.gid}><button type="button" disabled={excluded.includes(item.gid)}
-          onClick={() => { onPick(item, page.references); setOpen(false); }}>{item.title}</button></li>)}</ul>
+          onClick={() => { onPick(item, page.references); setQuery(""); setOpen(false); }}>{item.title}</button></li>)}</ul>
         {!page.items.length && <p>No matching choices.</p>}
         {!!after && <button className="cms-button" type="button" onClick={() => { reset(); setCursors(c => c.slice(0, -1)); }}>Previous choices</button>}
         {page.next && <button className="cms-button" type="button" onClick={() => { reset(); setCursors(c => [...c, page.next!]); }}>Next choices</button>}

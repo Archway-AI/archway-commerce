@@ -126,7 +126,11 @@ export async function GET(request: NextRequest) {
       rawPrincipalName && rawPrincipalName !== verified.identity.subject
         ? rawPrincipalName
         : (verified.identity.name?.trim() || verified.identity.email?.trim() || rawPrincipalName || "Console user");
-    const value = sealSession({ key, principal: { ...principal, name: resolvedName, via: "console", consoleStoreId: verified.identity.storeId } }, now, undefined, exp);
+    const email = verified.identity.email?.trim();
+    const value = sealSession({
+      key,
+      principal: { ...principal, name: resolvedName, ...(email ? { email } : {}), via: "console", consoleStoreId: verified.identity.storeId },
+    }, now, undefined, exp);
     const response = reply(303, null, { location: tx.returnTo });
     const maxAge = Math.floor((exp - now) / 1000);
     response.cookies.set({ ...sessionCookieOptions(maxAge), value });

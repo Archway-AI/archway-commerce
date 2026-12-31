@@ -1,3 +1,4 @@
+import { StorefrontFilters } from "./filters.tsx";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
 import { SettingsFrame } from "../../../../components/settings-screen.tsx";
@@ -12,17 +13,19 @@ export default async function SearchSettingsPage() {
   const gate = await settingsSession("Search and discovery");
   if (gate.denied) return gate.denied;
   const { session } = gate;
-  const [synonyms, boosts] = await Promise.all([
+  const [synonyms, boosts, filters] = await Promise.all([
     engineOrgFetch<SynonymListResponse>(session, "/search/synonyms"),
     engineOrgFetch<BoostListResponse>(session, "/search/boosts"),
+    StorefrontFilters({ session }),
   ]);
   return (
     <SettingsFrame
-      title="Search and discovery"
-      subtitle="Shape what shoppers find when they search your storefront. Only products that are active and published are ever shown."
+      title="Search"
+      wide
     >
       {synonyms.ok ? <SynonymSection groups={synonyms.data.synonyms} limit={synonyms.data.limit} /> : <LoadError what="The synonym groups" />}
       {boosts.ok ? <BoostSection rules={boosts.data.boosts} limit={boosts.data.limit} /> : <LoadError what="The product boosts" />}
+      {filters}
     </SettingsFrame>
   );
 }

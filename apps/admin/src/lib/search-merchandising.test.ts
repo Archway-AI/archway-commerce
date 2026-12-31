@@ -13,7 +13,7 @@ describe("terms", () => {
 
   it("are refused as the engine refuses them: 2 to 20 terms of 64 characters, each with a letter or digit", () => {
     expect(termsProblem(["sneakers", "trainers"])).toBeNull();
-    expect(termsProblem(["sneakers"])).toMatch(/at least 2/);
+    expect(termsProblem(parseTerms("bowl, Bowl"))).toBe("Enter at least two different words.");
     expect(termsProblem(Array.from({ length: 21 }, (_, i) => `t${i}`))).toMatch(/at most 20/);
     expect(termsProblem(Array.from({ length: 20 }, (_, i) => `t${i}`))).toBeNull();
     expect(termsProblem(["ok", "x".repeat(65)])).toMatch(/longer than 64/);

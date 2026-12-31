@@ -268,7 +268,8 @@ export function buildMarketPayload(
     return { ok: false, error: "Exchange rate must be a positive number with up to 10 decimal places." };
   }
 
-  const adjNum = draft.adjustmentPercent.trim() === "" ? 0 : Number(draft.adjustmentPercent);
+  if (!draft.adjustmentPercent.trim()) return { ok: false, error: "Enter a price adjustment. Use 0 for no change." };
+  const adjNum = Number(draft.adjustmentPercent);
   const maxAdj = draft.adjustmentType === "PERCENTAGE_DECREASE" ? 90 : 1000;
   if (!Number.isFinite(adjNum) || adjNum < 0 || adjNum > maxAdj) {
     return { ok: false, error: `Price adjustment must be between 0% and ${maxAdj}%.` };
@@ -301,4 +302,37 @@ export function buildMarketPayload(
   }
 
   return { ok: true, body };
+}
+
+export function marketChanges(body: Record<string, unknown>, market: MarketRecord, storedRate?: string) {
+  const before: Record<string, unknown> = {
+    name: market.name, status: market.status, regions: market.regions.map(({ countryCode }) => ({ countryCode })),
+    currencySettings: { baseCurrency: market.currencySettings.baseCurrency },
+    priceInclusions: market.priceInclusions, priceAdjustment: market.priceAdjustment,
+    rounding: market.rounding.toUpperCase(), webPresence: { defaultLocale: market.webPresence.defaultLocale },
+    ...(storedRate && { exchangeRate: { rate: formatExchangeRate(storedRate), source: "manual" } }),
+  };
+  const patch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (JSON.stringify(value) !== JSON.stringify(before[key])) patch[key] = value;
+  }
+  if (patch.webPresence) patch.webPresence = { ...patch.webPresence, alternateLocales: market.webPresence.alternateLocales };
+  return patch;
+}
+
+export function marketCountries(search: string, selected: readonly string[]) {
+  const query = search.trim().toLowerCase();
+  const codes = new Set([...COMMON_COUNTRIES.map(country => country.code), ...selected]);
+  return Array.from(codes, code => ({ code, name: countryLabel(code) }))
+    .filter(country => `${country.name} ${country.code}`.toLowerCase().includes(query));
+}
+
+export function marketTaxLabel(markets: readonly { priceInclusions?: { taxPricingStrategy?: string } }[]): string {
+  const strategies = new Set(markets.map(market => market.priceInclusions?.taxPricingStrategy));
+  if (!strategies.size) return "—";
+  for (const strategy of strategies) {
+    if (strategy !== "INCLUDES_TAXES_IN_PRICE" && strategy !== "ADD_TAXES_AT_CHECKOUT") return "—";
+  }
+  if (strategies.size > 1) return "Differs by market";
+  return strategies.has("INCLUDES_TAXES_IN_PRICE") ? "Prices include tax" : "Tax added at checkout";
 }

@@ -1,10 +1,15 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
+import { SettingsSelect } from "../../../../components/settings-select.tsx";
 import Link from "next/link";
+import { Switch } from "@archwayai/ui/ui";
+import { ChevronDown } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "../../../../components/ui/popover.tsx";
 import { useMemo, useState } from "react";
 import { SaveBar } from "../../../../components/save-bar.tsx";
 import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
-import { Field, NoticeBanner, SectionCard, Toggle, inputClass } from "../../../../components/settings-screen.tsx";
+import { Field, NoticeBanner, SectionCard, inputClass } from "../../../../components/settings-screen.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import { Badge } from "../../../../components/ui/badge.tsx";
 import {
@@ -20,6 +25,34 @@ import {
 import type { BannerPosition, BannerTheme, PrivacySettingsResponse } from "../../../../lib/settings-types.ts";
 import { fieldError } from "../../../../lib/settings-write.ts";
 
+function Toggle({ id, label, checked, onChange, disabled }: { id: string; label: string; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+  return <Switch id={id} aria-label={label} checked={checked} onCheckedChange={onChange} disabled={!!disabled} />;
+}
+
+function Regions({ value, readOnly, onChange }: { value: string[]; readOnly: boolean; onChange: (regions: string[]) => void }) {
+  return (
+    <div className="space-y-1">
+      <div className="text-[13px] font-medium">Regions</div>
+      <Popover>
+        <PopoverTrigger disabled={readOnly} aria-label="Regions"
+          className="flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-1.5 text-left text-sm">
+          {summarizeRegions(value).replace(" (EEA)", "")}
+          <ChevronDown aria-hidden className="size-4 shrink-0 text-muted" />
+        </PopoverTrigger>
+        <PopoverContent className="max-h-[var(--radix-popover-content-available-height)] space-y-2 overflow-y-auto">
+          {PRIVACY_REGION_OPTIONS.map(region => (
+            <label key={region.code} className="flex items-center gap-2 text-sm">
+              <SharedCheckbox checked={value.includes(region.code)} disabled={readOnly}
+                onCheckedChange={() => onChange(toggleRegion(value, region.code))} />
+              {region.label}
+            </label>
+          ))}
+        </PopoverContent>
+      </Popover>
+    </div>
+  );
+}
+
 export function PrivacySettingsClient({
   initial,
   policyPublished,
@@ -31,6 +64,7 @@ export function PrivacySettingsClient({
 }) {
   const [saved, setSaved] = useState<PrivacySettingsResponse>(initial);
   const [draft, setDraft] = useState<PrivacySettingsResponse>(initial);
+  const [editPage, setEditPage] = useState(false);
   const [previewTab, setPreviewTab] = useState<"banner" | "preferences">("banner");
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
   const write = useSettingsWrite();
@@ -51,8 +85,9 @@ export function PrivacySettingsClient({
       "Customer privacy settings saved.",
     );
     if (result.kind === "ok") {
-      setSaved(result.data);
-      setDraft(result.data);
+      const next = result.data.bannerEnabled == null ? draft : result.data;
+      setSaved(next);
+      setDraft(next);
       setLocalErrors({});
     }
   }
@@ -65,6 +100,9 @@ export function PrivacySettingsClient({
 
   const err = (field: string) => localErrors[field] ?? fieldError(write.errors, field);
 
+  const editingPage = draft.optOutEnabled || editPage || err("optOutHeading") || err("optOutBody");
+  const lightBanner = draft.bannerTheme === "light";
+  const editingLabels = previewTab === "banner" || err("bannerAcceptLabel") || err("bannerDeclineLabel") || err("bannerPreferencesLabel");
   const placementHint =
     draft.bannerPosition === "center_modal"
       ? "items-center justify-center"
@@ -76,175 +114,98 @@ export function PrivacySettingsClient({
 
   return (
     <div className="space-y-4">
-      <SaveBar
+      <SaveBar alwaysVisible
         dirty={dirty && !readOnly}
         saving={write.busy}
         onSave={() => void save()}
         onDiscard={discard}
-        action="privacy.save"
+        action="cm.privacy.settings_update"
         gutter="settings"
       />
       <NoticeBanner notice={write.notice} />
 
-      <SectionCard title="Privacy settings">
+      <SectionCard>
         <SummaryList>
           <SummaryRow
             label="Privacy policy"
-            value="Tell customers what personal data you collect and how you use it"
-            aside={<Badge variant={policyPublished ? "success" : "neutral"}>{policyPublished ? "Published" : "No policy set"}</Badge>}
+            value={policyPublished ? "Published" : "Not published"}
+            aside="Edit"
             href="/settings/policies#policy-privacy_policy"
           />
           <SummaryRow
-            label="Customer data requests"
-            value="Open a customer and find Privacy requests. Only an owner can record a request or redact personal data."
+            label="Customer data requests" aside="Open"
+            value="Export or erase one customer. Only an owner can record a request or redact personal data."
             href="/customers"
-          />
-          <SummaryRow
-            label="Cookie banner"
-            value={draft.bannerEnabled ? `Shown in ${summarizeRegions(draft.bannerRegions)}` : "Off"}
-            aside={<Badge variant={draft.bannerEnabled ? "success" : "neutral"}>{draft.bannerEnabled ? "Active" : "Off"}</Badge>}
-            href="#cookie-banner"
-          />
-          <SummaryRow
-            label="Data sharing opt-out page"
-            value={draft.optOutEnabled ? `Active at /pages/${draft.optOutPageSlug} (${summarizeRegions(draft.optOutRegions)})` : "Off"}
-            aside={<Badge variant={draft.optOutEnabled ? "success" : "neutral"}>{draft.optOutEnabled ? "Active" : "Off"}</Badge>}
-            href="#data-sharing-opt-out"
           />
         </SummaryList>
       </SectionCard>
 
       <SectionCard
         id="cookie-banner"
+        className="[&>div:first-child]:flex-nowrap"
         title="Cookie banner"
-        description="Ask customers for consent to analytics, marketing, and preference cookies in selected regions."
-      >
-        <Toggle
+        description="Asks for consent to analytics, marketing and preference cookies"
+        actions={<Toggle
           id="privacy-banner-enabled"
           checked={draft.bannerEnabled}
           disabled={readOnly}
           onChange={(bannerEnabled) => setDraft((prev) => ({ ...prev, bannerEnabled }))}
           label="Show cookie banner on storefront"
-        />
-
-        <div className="grid gap-4 lg:grid-cols-2">
+        />}
+      >
+        <div className="grid gap-4">
           <div className="space-y-3">
-            <fieldset disabled={readOnly} className="space-y-2">
-              <legend className="text-xs font-medium text-fg">Regions</legend>
-              <div className="grid grid-cols-2 gap-1.5 rounded-[var(--radius-md)] border border-line p-2.5">
-                {PRIVACY_REGION_OPTIONS.map((region) => {
-                  const checked = draft.bannerRegions.includes(region.code);
-                  return (
-                    <label key={region.code} className="flex cursor-pointer items-center gap-2 text-xs text-fg">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setDraft((prev) => ({ ...prev, bannerRegions: toggleRegion(prev.bannerRegions, region.code) }))
-                        }
-                        className="size-3.5 accent-[var(--color-primary)]"
-                      />
-                      <span>{region.label}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </fieldset>
+            <Regions value={draft.bannerRegions} readOnly={readOnly}
+              onChange={bannerRegions => setDraft(prev => ({ ...prev, bannerRegions }))} />
 
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Placement" htmlFor="privacy-banner-position">
-                <select
+                <SettingsSelect
                   id="privacy-banner-position"
                   value={draft.bannerPosition}
                   disabled={readOnly}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, bannerPosition: e.target.value as BannerPosition }))}
-                  className={inputClass}
+                  onValueChange={(selected) => setDraft((prev) => ({ ...prev, bannerPosition: selected as BannerPosition }))}
                 >
                   {BANNER_POSITION_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    <option key={opt.value} value={opt.value}>{opt.value === "bottom_bar" ? "Bottom" : opt.label}</option>
                   ))}
-                </select>
+                </SettingsSelect>
               </Field>
 
               <Field label="Appearance" htmlFor="privacy-banner-theme">
-                <select
+                <SettingsSelect
                   id="privacy-banner-theme"
                   value={draft.bannerTheme}
                   disabled={readOnly}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, bannerTheme: e.target.value as BannerTheme }))}
-                  className={inputClass}
+                  onValueChange={(selected) => setDraft((prev) => ({ ...prev, bannerTheme: selected as BannerTheme }))}
                 >
                   {BANNER_THEME_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                   ))}
-                </select>
+                </SettingsSelect>
               </Field>
             </div>
 
-            {draft.bannerTheme === "custom" && (
-              <div className="grid gap-3 sm:grid-cols-3">
-                <Field label="Background" htmlFor="privacy-banner-bg" error={err("bannerBgHex")}>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      aria-label="Background color picker"
-                      value={/^#[0-9a-fA-F]{6}$/.test(draft.bannerBgHex) ? draft.bannerBgHex : "#ffffff"}
-                      disabled={readOnly}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, bannerBgHex: e.target.value }))}
-                      className="h-9 w-9 shrink-0 cursor-pointer rounded border border-line bg-surface p-0.5"
-                    />
-                    <input
-                      id="privacy-banner-bg"
-                      type="text"
-                      value={draft.bannerBgHex}
-                      disabled={readOnly}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, bannerBgHex: e.target.value }))}
-                      className={inputClass}
-                    />
-                  </div>
-                </Field>
-                <Field label="Text" htmlFor="privacy-banner-text" error={err("bannerTextHex")}>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      aria-label="Text color picker"
-                      value={/^#[0-9a-fA-F]{6}$/.test(draft.bannerTextHex) ? draft.bannerTextHex : "#111827"}
-                      disabled={readOnly}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, bannerTextHex: e.target.value }))}
-                      className="h-9 w-9 shrink-0 cursor-pointer rounded border border-line bg-surface p-0.5"
-                    />
-                    <input
-                      id="privacy-banner-text"
-                      type="text"
-                      value={draft.bannerTextHex}
-                      disabled={readOnly}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, bannerTextHex: e.target.value }))}
-                      className={inputClass}
-                    />
-                  </div>
-                </Field>
-                <Field label="Button" htmlFor="privacy-banner-button" error={err("bannerButtonHex")}>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      aria-label="Button color picker"
-                      value={/^#[0-9a-fA-F]{6}$/.test(draft.bannerButtonHex) ? draft.bannerButtonHex : "#111827"}
-                      disabled={readOnly}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, bannerButtonHex: e.target.value }))}
-                      className="h-9 w-9 shrink-0 cursor-pointer rounded border border-line bg-surface p-0.5"
-                    />
-                    <input
-                      id="privacy-banner-button"
-                      type="text"
-                      value={draft.bannerButtonHex}
-                      disabled={readOnly}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, bannerButtonHex: e.target.value }))}
-                      className={inputClass}
-                    />
-                  </div>
-                </Field>
-              </div>
-            )}
+            <div className="grid gap-3 sm:grid-cols-3">
+              {([
+                ["Background", "bannerBgHex", colors.bg],
+                ["Text", "bannerTextHex", colors.text],
+                ["Button", "bannerButtonHex", colors.button],
+              ] as const).map(([label, key, preset]) => {
+                const custom = draft.bannerTheme === "custom";
+                const update = (value: string) => setDraft(prev => ({ ...prev, [key]: value }));
+                return (
+                  <Field key={key} label={label} htmlFor={key} error={err(key)}>
+                    <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2 py-1.5 focus-within:ring-2">
+                      <input type="color" aria-label={`${label} color picker`} value={preset} disabled={readOnly || !custom}
+                        onChange={event => update(event.target.value)} className="size-5 shrink-0 rounded border border-line bg-transparent enabled:cursor-pointer [&::-webkit-color-swatch-wrapper]:p-0 [&::-webkit-color-swatch]:border-0" />
+                      <input id={key} value={custom ? draft[key] : preset.toUpperCase()} disabled={readOnly || !custom}
+                        onChange={event => update(event.target.value)} className="min-w-0 flex-1 bg-transparent font-mono! text-[13px]! outline-none" />
+                    </div>
+                  </Field>
+                );
+              })}
+            </div>
 
             <Field label="Heading" htmlFor="privacy-banner-heading" error={err("bannerHeading")}>
               <input
@@ -261,7 +222,7 @@ export function PrivacySettingsClient({
             <Field label="Message" htmlFor="privacy-banner-body" error={err("bannerBody")}>
               <textarea
                 id="privacy-banner-body"
-                rows={3}
+                rows={2}
                 maxLength={1000}
                 value={draft.bannerBody}
                 disabled={readOnly}
@@ -270,104 +231,40 @@ export function PrivacySettingsClient({
               />
             </Field>
 
-            <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Accept button" htmlFor="privacy-banner-accept" error={err("bannerAcceptLabel")}>
-                <input
-                  id="privacy-banner-accept"
-                  type="text"
-                  maxLength={60}
-                  value={draft.bannerAcceptLabel}
-                  disabled={readOnly}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, bannerAcceptLabel: e.target.value }))}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Decline button" htmlFor="privacy-banner-decline" error={err("bannerDeclineLabel")}>
-                <input
-                  id="privacy-banner-decline"
-                  type="text"
-                  maxLength={60}
-                  value={draft.bannerDeclineLabel}
-                  disabled={readOnly}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, bannerDeclineLabel: e.target.value }))}
-                  className={inputClass}
-                />
-              </Field>
-              <Field label="Preferences button" htmlFor="privacy-banner-prefs" error={err("bannerPreferencesLabel")}>
-                <input
-                  id="privacy-banner-prefs"
-                  type="text"
-                  maxLength={60}
-                  value={draft.bannerPreferencesLabel}
-                  disabled={readOnly}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, bannerPreferencesLabel: e.target.value }))}
-                  className={inputClass}
-                />
-              </Field>
-            </div>
           </div>
-
-          <div className="flex flex-col rounded-[var(--radius-md)] border border-line bg-surface-subtle p-3">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-fg">Live preview</span>
-              <div className="inline-flex rounded-[var(--radius-sm)] border border-line bg-surface p-0.5 text-xs" role="tablist" aria-label="Cookie preview mode">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={previewTab === "banner"}
-                  onClick={() => setPreviewTab("banner")}
-                  className={`rounded px-2.5 py-1 font-medium ${previewTab === "banner" ? "bg-primary text-on-primary" : "text-muted hover:text-fg"}`}
-                >
-                  Banner
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={previewTab === "preferences"}
-                  onClick={() => setPreviewTab("preferences")}
-                  className={`rounded px-2.5 py-1 font-medium ${previewTab === "preferences" ? "bg-primary text-on-primary" : "text-muted hover:text-fg"}`}
-                >
-                  Preferences
-                </button>
-              </div>
-            </div>
-
-            <div className={`flex min-h-[260px] flex-1 rounded-[var(--radius-md)] border border-dashed border-line bg-bg p-3 ${placementHint}`}>
-              {previewTab === "banner" ? (
+          <div className="flex min-w-0 flex-col">
+            <div className={`flex min-h-32 flex-1 rounded-[var(--radius-md)] border border-line bg-surface-subtle ${placementHint}`}>
+              {editingLabels ? (
                 <div
                   data-testid="cookie-banner-preview"
-                  style={{
+                  style={lightBanner ? undefined : {
                     backgroundColor: colors.bg,
                     color: colors.text,
                     borderColor: colors.border,
                   }}
-                  className={`rounded-[var(--radius-md)] border p-3.5 shadow-sm ${
+                  className={`rounded-[var(--radius-md)] p-3.5 ${
                     draft.bannerPosition === "bottom_bar" ? "w-full" : "w-full max-w-xs"
                   }`}
                 >
-                  <p className="text-xs font-semibold">{draft.bannerHeading || "We value your privacy"}</p>
-                  <p className="mt-1 text-[11px] leading-relaxed" style={{ color: colors.muted }}>
+                  <p className="text-sm font-medium">{draft.bannerHeading || "We value your privacy"}</p>
+                  <p className="mt-2 text-[13px] leading-relaxed text-muted" style={lightBanner ? undefined : { color: colors.muted }}>
                     {draft.bannerBody || "We use cookies to improve your browsing experience."}
                   </p>
                   <div className="mt-3 flex flex-wrap gap-1.5">
-                    <span
-                      style={{ backgroundColor: colors.button, color: colors.buttonText }}
-                      className="inline-flex items-center rounded px-2.5 py-1 text-[11px] font-medium"
-                    >
-                      {draft.bannerAcceptLabel || "Accept all"}
-                    </span>
-                    <span
-                      style={{ borderColor: colors.border, color: colors.text }}
-                      className="inline-flex items-center rounded border px-2.5 py-1 text-[11px] font-medium"
-                    >
-                      {draft.bannerDeclineLabel || "Decline"}
-                    </span>
-                    <span
-                      style={{ color: colors.text }}
-                      className="inline-flex items-center px-1.5 py-1 text-[11px] underline underline-offset-2"
-                    >
-                      {draft.bannerPreferencesLabel || "Preferences"}
-                    </span>
+                    {([
+                      ["Accept button", "bannerAcceptLabel"],
+                      ["Decline button", "bannerDeclineLabel"],
+                      ["Preferences button", "bannerPreferencesLabel"],
+                    ] as const).map(([label, key]) => (
+                      <div key={key} className="min-w-0">
+                        <input aria-label={label} maxLength={60} value={draft[key]} disabled={readOnly}
+                          onChange={event => setDraft(prev => ({ ...prev, [key]: event.target.value }))}
+                          aria-invalid={!!err(key)} placeholder={label}
+                          style={lightBanner ? undefined : key === "bannerAcceptLabel" ? { backgroundColor: colors.button, color: colors.buttonText } : { borderColor: colors.border }}
+                          className={`max-w-full rounded px-2.5 py-1 text-[13px]! font-medium [field-sizing:content] ${key === "bannerPreferencesLabel" ? "bg-transparent " + (lightBanner ? "text-muted" : "") : "border border-line bg-surface"}`} />
+                        {err(key) && <p role="alert" className="text-xs text-danger">{err(key)}</p>}
+                      </div>
+                    ))}
                   </div>
                 </div>
               ) : (
@@ -395,16 +292,22 @@ export function PrivacySettingsClient({
                       <span className="opacity-75">Optional</span>
                     </div>
                     <div className="flex items-center justify-between gap-2">
-                      <span>Personalization</span>
+                      <span>Preferences</span>
                       <span className="opacity-75">Optional</span>
                     </div>
                   </div>
-                  <div className="mt-3 flex justify-end gap-1.5">
+                  <div className="mt-3 flex flex-wrap justify-end gap-1.5">
                     <span
                       style={{ borderColor: colors.border, color: colors.text }}
                       className="inline-flex items-center rounded border px-2.5 py-1 text-[11px] font-medium"
                     >
                       {draft.bannerDeclineLabel || "Decline"}
+                    </span>
+                    <span
+                      style={{ borderColor: colors.border, color: colors.text }}
+                      className="inline-flex items-center rounded border px-2.5 py-1 text-[11px] font-medium"
+                    >
+                      {draft.bannerAcceptLabel || "Accept all"}
                     </span>
                     <span
                       style={{ backgroundColor: colors.button, color: colors.buttonText }}
@@ -416,51 +319,32 @@ export function PrivacySettingsClient({
                 </div>
               )}
             </div>
+            <button type="button" className="mt-1 self-end text-xs text-muted hover:underline"
+              onClick={() => setPreviewTab(editingLabels ? "preferences" : "banner")}
+              disabled={!!(err("bannerAcceptLabel") || err("bannerDeclineLabel") || err("bannerPreferencesLabel"))}>
+              {editingLabels ? "Preview preferences" : "Preview banner"}
+            </button>
           </div>
         </div>
       </SectionCard>
 
       <SectionCard
         id="data-sharing-opt-out"
+        className="[&>div:first-child]:flex-nowrap"
         title="Data sharing opt-out page"
-        description="Let customers opt out of the sale or sharing of personal information for targeted advertising."
-      >
-        <Toggle
+        description="Customers can opt out of the sale or sharing of their data for ads"
+        actions={<Toggle
           id="privacy-optout-enabled"
           checked={draft.optOutEnabled}
           disabled={readOnly}
           onChange={(optOutEnabled) => setDraft((prev) => ({ ...prev, optOutEnabled }))}
           label="Enable data sharing opt-out page"
-        />
-
-        <div className="grid gap-4 lg:grid-cols-2">
-          <div className="space-y-3">
-            <fieldset disabled={readOnly} className="space-y-2">
-              <legend className="text-xs font-medium text-fg">Regions</legend>
-              <div className="grid grid-cols-2 gap-1.5 rounded-[var(--radius-md)] border border-line p-2.5">
-                {PRIVACY_REGION_OPTIONS.map((region) => {
-                  const checked = draft.optOutRegions.includes(region.code);
-                  return (
-                    <label key={region.code} className="flex cursor-pointer items-center gap-2 text-xs text-fg">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setDraft((prev) => ({ ...prev, optOutRegions: toggleRegion(prev.optOutRegions, region.code) }))
-                        }
-                        className="size-3.5 accent-[var(--color-primary)]"
-                      />
-                      <span>{region.label}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </fieldset>
-
+        />}
+      >
             <Field
-              label="Page URL handle"
+              label="Page address"
               htmlFor="privacy-optout-slug"
-              hint={`Customers can visit /pages/${draft.optOutPageSlug || "do-not-sell"}`}
+              hint={`${draft.optOutEnabled ? "Customers visit" : "When enabled, customers visit"} /pages/${draft.optOutPageSlug || "do-not-sell"}`}
               error={err("optOutPageSlug")}
             >
               <input
@@ -473,6 +357,14 @@ export function PrivacySettingsClient({
                 className={inputClass}
               />
             </Field>
+        {!editingPage && <button type="button" onClick={() => setEditPage(true)} className="text-xs text-muted hover:underline">Edit page</button>}
+        {editingPage && (
+        <div className="grid gap-4">
+          <div className="space-y-3">
+            <Regions value={draft.optOutRegions} readOnly={readOnly}
+              onChange={optOutRegions => setDraft(prev => ({ ...prev, optOutRegions }))} />
+
+
 
             <Field label="Heading" htmlFor="privacy-optout-heading" error={err("optOutHeading")}>
               <input
@@ -514,14 +406,13 @@ export function PrivacySettingsClient({
             </div>
           </div>
         </div>
+        )}
       </SectionCard>
 
       <SectionCard
-        title="Marketing settings"
-        description="Control whether customers see an email marketing consent checkbox during checkout."
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Toggle
+        title="Email sign-up at checkout"
+        description={<>Show a consent checkbox for email marketing. <Link className="underline" href="/settings/checkout">Edit label and preselected regions</Link></>}
+        actions={<Toggle
             id="privacy-checkout-email-marketing"
             checked={draft.checkoutEmailMarketingEnabled}
             disabled={readOnly}
@@ -529,15 +420,10 @@ export function PrivacySettingsClient({
               setDraft((prev) => ({ ...prev, checkoutEmailMarketingEnabled }))
             }
             label="Show email marketing sign-up checkbox at checkout"
-          />
-          <Link
-            href="/settings/checkout"
-            className="text-xs font-medium text-fg underline underline-offset-4 hover:text-muted"
-          >
-            Edit checkout checkbox label and preselected regions
-          </Link>
-        </div>
-      </SectionCard>
+          />}
+        className="[&>div:first-child]:flex-nowrap [&>div:last-child]:hidden"
+      />
+
     </div>
   );
 }

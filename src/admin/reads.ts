@@ -219,7 +219,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     const { items, pageInfo } = pageOf(rows, limit);
     if (!items.length) return { products: [], pageInfo };
     const vs = await db.select({
-      id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, barcode: variants.barcode,
+      id: variants.id, legacyId: variants.legacyId, productId: variants.productId, title: variants.title, sku: variants.sku, barcode: variants.barcode,
       priceMinor: variants.priceMinor, currency: variants.currency, version: variants.version,
       compareAtMinor: variants.compareAtMinor, costMinor: variants.costMinor, taxable: variants.taxable,
       inventoryTracked: variants.inventoryTracked, requiresShipping: variants.requiresShipping, inventoryPolicy: variants.inventoryPolicy,
@@ -241,7 +241,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
         updatedAt: p.updatedAt, imageUrl: p.imageUrl,
         ...(selection ? { seoTitle: p.seoTitle, seoDescription: p.seoDescription } : {}),
         variants: (byProduct.get(p.id) ?? []).map(v => ({
-          id: v.id, title: v.title, sku: v.sku, currency: v.currency, version: v.version,
+          id: v.id, legacyResourceId: String(v.legacyId), title: v.title, sku: v.sku, currency: v.currency, version: v.version,
           ...(selection ? {
             barcode: v.barcode,
             compareAtMinor: v.compareAtMinor === null ? null : String(v.compareAtMinor),

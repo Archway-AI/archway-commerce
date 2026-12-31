@@ -77,3 +77,10 @@ describe("wave 3a zero-DDL admin UX wiring", () => {
     expect(columns).toContain("requiresShipping");
   });
 });
+
+it("keeps names and balances for confirmations that include other pages", () => {
+  expect(extractStorePageItems({ giftCards: [{ id: "a", lastCharacters: "45AB", balance: { amount: "10.00", currencyCode: "USD" } }] },
+    { listPath: "/gift-cards", responseKey: "giftCards" }).items[0]?.label).toBe("Ending 45AB · 10.00 USD");
+  expect(extractStorePageItems({ customers: [{ id: "b", firstName: "A", email: "a@example.org" }] },
+    { listPath: "/customers", responseKey: "customers" }).items[0]?.label).toContain("a@example.org");
+});

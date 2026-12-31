@@ -20,7 +20,7 @@ test("updates send only the edited segment and its own expected version", async 
   const result = await saveSegmentChange({ kind: "save", draft: update, before }, async (url, init) => {
     expect(url).toBe("/api/admin/customer-segments/segment");
     expect(init?.method).toBe("PATCH");
-    expect(JSON.parse(String(init?.body))).toEqual({ ...update, expectedVersion: 4 });
+    expect(JSON.parse(String(init?.body))).toEqual({ name: update.name, expectedVersion: 4 });
     return Response.json({ segment });
   });
   expect(result).toEqual({ kind: "saved", segment });

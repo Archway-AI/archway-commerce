@@ -3,12 +3,13 @@
 // Small pieces both webhook screens use: the signing secret line, the notice for a person who can look and not change, and the table cells.
 import { useState, type ReactNode } from "react";
 import Link from "next/link";
-import { Eye, EyeOff } from "lucide-react";
+import { EyeOff } from "lucide-react";
 import { CopyButton, NoticeBanner, type Notice } from "../../apps/apps-ui.tsx";
+import { disabledNotice } from "./model.ts";
 import { webhookAction } from "./actions.ts";
 import { BUTTON_SECONDARY } from "../../../../../components/page.tsx";
 
-const HIDDEN_SECRET = "whsec_••••••••••••••••••••••••••••••••";
+const HIDDEN_SECRET = "••••••••••••";
 
 /** Fetch the signing secret only when the owner asks to reveal it. */
 export function SigningSecretLine({ owner }: { owner: boolean }) {
@@ -25,17 +26,17 @@ export function SigningSecretLine({ owner }: { owner: boolean }) {
     setSecret(res.data.signingSecret);
   }
 
-  if (!owner) {
-    return <p className="text-sm text-muted">Your webhooks are signed with a secret. Only an owner can see it.</p>;
-  }
   return (
-    <div className="space-y-2" data-testid="signing-secret">
+    <div className="space-y-4" data-testid="signing-secret">
       <NoticeBanner notice={notice} />
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
-        <p className="text-sm text-fg">Your webhooks will be signed with</p>
-        <code className="min-w-0 break-all rounded-[var(--radius-md)] border border-line-strong bg-bg px-2.5 py-1 font-mono text-xs text-fg" data-testid="signing-secret-value">
+      <div className="space-y-2">
+        <p className="text-[13px] font-medium">Webhook signing secret</p>
+        <code className={`block break-all rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 py-2 ${secret ? "text-[13px]" : "font-sans text-sm"}`} data-testid="signing-secret-value">
           {secret ?? HIDDEN_SECRET}
         </code>
+      </div>
+      {!owner && <p className="text-[13px] text-muted">Only the owner can reveal this value.</p>}
+      <div className="flex gap-2">
         {secret ? (
           <>
             <CopyButton value={secret} />
@@ -45,16 +46,12 @@ export function SigningSecretLine({ owner }: { owner: boolean }) {
             </button>
           </>
         ) : (
-          <button type="button" className={BUTTON_SECONDARY} onClick={reveal} disabled={busy}>
-            <Eye className="size-3.5" aria-hidden />
+          <button type="button" className={`${BUTTON_SECONDARY} w-full justify-center`} onClick={reveal} disabled={busy || !owner}>
             {busy ? "Loading…" : "Reveal"}
           </button>
         )}
       </div>
-      <p className="text-xs text-muted">
-        To make a new secret, replace the webhook signing key in{" "}
-        <Link href="/settings/archway/api-access" className="font-medium text-fg underline underline-offset-4">API and MCP access</Link>.
-      </p>
+      <Link href="/settings/archway/api-access?connection=1" className={`${BUTTON_SECONDARY} w-full justify-center`}>API settings</Link>
     </div>
   );
 }
@@ -74,7 +71,7 @@ export function ReadOnlyNotice({ what }: { what: string }) {
 
 export function HeaderRow({ columns, labels }: { columns: string; labels: readonly (string | null)[] }) {
   return (
-    <div role="row" className={`hidden border-b border-line bg-surface-strong px-4 py-2 text-xs font-medium text-muted xl:grid xl:gap-x-3 sm:px-5 ${columns}`}>
+    <div role="row" className={`hidden border-b border-line bg-surface-strong px-4 py-2 text-xs text-dim xl:grid xl:gap-x-3 sm:px-5 ${columns}`}>
       {labels.map((label, index) => (
         <div key={index} role="columnheader" className={label ? undefined : "sr-only"}>
           {label ?? "Actions"}
@@ -100,4 +97,9 @@ export function Cell({ label, children, className = "" }: { label?: string; chil
       {children}
     </div>
   );
+}
+
+export function DestinationNotice({ at }: { at: string | null | undefined }) {
+  const notice = disabledNotice(at);
+  return notice ? <p className="text-[13px] leading-[18px] text-danger">{notice}</p> : null;
 }

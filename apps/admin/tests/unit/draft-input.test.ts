@@ -37,3 +37,8 @@ test("shipping needs a name and a price together", () => {
   expect(buildDraftInput(base({ shippingPrice: "4.00" }))).toEqual({ ok: false, error: "Shipping needs a name and a price such as 4.00." });
   expect(buildDraftInput(base({ shippingTitle: "Courier", shippingPrice: "4.00" }))).toMatchObject({ ok: true, body: { shippingLine: { title: "Courier", price: "4.00" } } });
 });
+
+test.each([["JPY", "12.5"], ["USD", "9.999"], ["USD", ""]])("checks custom items and shipping in %s (%s)", (currency, price) => {
+  expect(buildDraftInput(base({ lines: [{ kind: "custom", title: "Wrap", variantId: "", quantity: "1", price }] }), currency).ok).toBe(false);
+  expect(buildDraftInput(base({ shippingTitle: "Courier", shippingPrice: price }), currency).ok).toBe(false);
+});

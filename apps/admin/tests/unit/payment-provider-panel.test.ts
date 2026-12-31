@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup as html } from "react-dom/server";
 import { expect, it, vi } from "vitest";
+import { connectionSections } from "../../src/app/(admin)/settings/archway/[page]/connection-sections.ts";
 import { PaymentProviderPanel, type PaymentProviderStatus } from "../../src/app/(admin)/settings/archway/[page]/payment-provider-panel.tsx";
 import TaxesAndDutiesPage from "../../src/app/(admin)/settings/taxes/page.tsx";
 
@@ -11,6 +12,7 @@ vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ 
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: async () => ({ principal: { role: sessionRole.current } }) }));
 vi.mock("../../src/components/frame-page.tsx", () => ({
+  TitleSlot: ({ children }: { children: unknown }) => children,
   FramePage(props: { title: string; back?: { label: string; href?: string } }) {
     frameCalls.push(props);
     return null;
@@ -83,14 +85,16 @@ it.each(["Avalara", "Anrok"])("shows %s on Taxes without reading Stripe registra
   expect(out).not.toContain("Powered by Stripe Tax");
 });
 
-it("keeps Stripe Tax registrations and origin on the existing tax page", async () => {
+it.each([[true, true], [false, true], [true, false]])("tax mode loads=%s, service configured=%s", async (loaded, configured) => {
   read.mockReset()
-    .mockResolvedValueOnce({ ok: true, data: { taxMode: "stripe_tax" } })
-    .mockResolvedValueOnce({ ok: true, data: { configured: true, registrations: [] } })
-    .mockResolvedValueOnce({ ok: true, data: { configured: true, origin: null, status: "active" } })
+    .mockResolvedValueOnce(loaded ? { ok: true, data: { taxMode: "stripe_tax" } } : { ok: false, status: 503 })
+    .mockResolvedValueOnce({ ok: true, data: { configured, registrations: [] } })
+    .mockResolvedValueOnce({ ok: true, data: { configured, origin: null, status: "active" } })
     .mockResolvedValueOnce({ ok: true, data: { windowDays: 365, summary: { exceeded: 0, approaching: 0, activeSalesStates: 0, monitored: 0 }, states: [] } })
     .mockResolvedValueOnce({ ok: true, data: { overrides: [] } })
-    .mockResolvedValueOnce({ ok: true, data: { collections: [] } });
+    .mockResolvedValueOnce({ ok: true, data: { collections: [] } })
+    .mockResolvedValueOnce({ ok: true, data: { configured: false } })
+    .mockResolvedValueOnce({ ok: true, data: { markets: [] } });
   const out = html(await TaxesAndDutiesPage());
   expect(read.mock.calls.map(call => call[1])).toEqual([
     "/tax",
@@ -99,9 +103,24 @@ it("keeps Stripe Tax registrations and origin on the existing tax page", async (
     "/tax/nexus",
     "/tax/overrides",
     "/collections?first=100",
+    "/tax/stripe-status",
+    "/markets",
   ]);
-  expect(out).toContain("Powered by Stripe Tax");
-  expect(out).toContain("Add registration");
+  if (!loaded) {
+    expect(out).toContain("Not known");
+    expect(out).not.toMatch(/class="[^"]*capitalize[^"]*">Not known/);
+    expect(out).toContain("Try again");
+  }
+  if (loaded) expect(out).toMatch(/Tax service.*Works out tax at checkout.*Stripe Tax.*Tax regions/s);
+  else expect(out).not.toContain('aria-haspopup="dialog">Stripe Tax');
+  expect(out).toMatch(/Tax regions.*More.*Tax provider setup/s);
+  expect(out).toContain('href="/settings/archway/payment-provider"');
+  if (!configured) {
+    expect(out).toContain("Not connected");
+    expect(out).not.toMatch(/class="[^"]*capitalize[^"]*">Not connected/);
+    return;
+  }
+  expect(out).toContain("Add region");
   expect(out).toContain("Business origin");
   expect(out).toContain("Configure Zonos DDP");
 });
@@ -111,12 +130,12 @@ it("gives Taxes and duties no Settings back link in the title bar, like the othe
   try {
     sessionRole.current = "agent";
     html(await TaxesAndDutiesPage());
-    expect(frameCalls.at(-1)).toEqual({ title: "Taxes and duties", back: undefined });
+    expect(frameCalls.at(-1)).toEqual({ title: "Taxes", back: undefined });
 
     sessionRole.current = "staff";
     read.mockReset().mockResolvedValueOnce({ ok: true, data: { taxMode: "none", activeTaxProvider: "avalara" } });
     html(await TaxesAndDutiesPage());
-    expect(frameCalls.at(-1)).toEqual({ title: "Taxes and duties", back: undefined });
+    expect(frameCalls.at(-1)).toEqual({ title: "Taxes", back: undefined });
 
     read.mockReset()
       .mockResolvedValueOnce({ ok: true, data: { taxMode: "stripe_tax" } })
@@ -124,10 +143,30 @@ it("gives Taxes and duties no Settings back link in the title bar, like the othe
       .mockResolvedValueOnce({ ok: true, data: { configured: true, origin: null, status: "active" } })
       .mockResolvedValueOnce({ ok: true, data: { windowDays: 365, summary: { exceeded: 0, approaching: 0, activeSalesStates: 0, monitored: 0 }, states: [] } })
       .mockResolvedValueOnce({ ok: true, data: { overrides: [] } })
-      .mockResolvedValueOnce({ ok: true, data: { collections: [] } });
+      .mockResolvedValueOnce({ ok: true, data: { collections: [] } })
+    .mockResolvedValueOnce({ ok: true, data: { configured: false } })
+    .mockResolvedValueOnce({ ok: true, data: { markets: [] } });
     html(await TaxesAndDutiesPage());
-    expect(frameCalls.at(-1)).toEqual({ title: "Taxes and duties", back: undefined });
+    expect(frameCalls.at(-1)).toEqual({ title: "Taxes", back: undefined });
   } finally {
     sessionRole.current = "staff";
   }
+});
+
+it("orders connection fields by account then keys and leaves method configuration outside", () => {
+  const sections = [
+    { title: "Keys", fields: [{ name: "stripe.secretKey", label: "Key", input: "secret" as const }] },
+    { title: "Methods", fields: [{ name: "stripe.paymentMethodConfiguration", label: "Methods", input: "text" as const }] },
+    { title: "Payouts", fields: [{ name: "stripe.settlementCurrency", label: "Currency", input: "text" as const }] },
+  ];
+  expect(connectionSections(sections, "stripe").map(section => section.title)).toEqual(["Payouts", "Keys"]);
+  expect(connectionSections(sections, "adyen")).toEqual([]);
+});
+
+it("keeps a saved payout code in the currency choices and allows the store default", async () => {
+  const { payoutOptions } = await import("../../src/app/(admin)/settings/archway/[page]/connection-sections.ts");
+  const options = payoutOptions("XYZ");
+  expect(options[0]?.value).toBe("");
+  expect(options.some(o => o.value === "XYZ")).toBe(true);
+  expect(options.filter(o => o.value === "USD")).toHaveLength(1);
 });

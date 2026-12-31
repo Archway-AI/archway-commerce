@@ -48,7 +48,7 @@ test.describe("a stale tab cannot overwrite another tab's change", () => {
     const b = await secondTab(browser);
     try {
       await page.goto("/settings/notifications/staff");
-      await expect(page.getByRole("heading", { name: "Staff notifications", level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Staff notifications", level: 3 })).toBeVisible();
       await b.page.goto("/settings/notifications/staff");
       await addRecipient(b.page, theirs);
       await expect(saved(b.page)).toBeVisible();
@@ -111,13 +111,13 @@ test.describe("a stale tab cannot overwrite another tab's change", () => {
   test("H2 Storefront filters: a rename in tab B, then a reorder in the stale tab A gets the conflict notice and the rename survives", async ({ page, browser }, info) => {
     const stamp = `${Date.now()}-${info.repeatEachIndex}`;
     const url = "/settings?section=filters";
-    const rows = (p: Page) => p.locator("section[aria-label='Collection and search filters'] ul > li");
+    const rows = (p: Page) => p.locator("section[aria-label='Filters on collection and search pages'] ul > li");
     const b = await secondTab(browser);
     let original = "";
     let renamed = false;
     try {
       await page.goto(url);
-      await expect(page.getByRole("heading", { name: "Storefront filters", level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Search", level: 1 })).toBeVisible();
       const defaults = page.getByRole("button", { name: "Add default filters" });
       if (await defaults.count()) await defaults.click();
       await expect(rows(page).first()).toBeVisible();
@@ -132,7 +132,7 @@ test.describe("a stale tab cannot overwrite another tab's change", () => {
       renamed = true;
 
       // Tab A still holds the old label. It moves the first filter down and saves.
-      await page.getByRole("button", { name: `Move ${original} down` }).click();
+      await page.getByRole("button", { name: `Move ${original}` }).press("ArrowDown");
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(conflict(page)).toBeVisible();
       await expect(conflict(page).getByRole("button", { name: "Reload" })).toBeVisible();

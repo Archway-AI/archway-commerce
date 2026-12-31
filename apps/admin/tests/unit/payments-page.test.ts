@@ -63,6 +63,8 @@ it("shows Not accepting payments and the missing publishable key sentence when S
 
   const html = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
   expect(html).toContain("Not accepting payments");
+  expect(html).toContain('href="/drafts"');
+  expect(html).toContain("only after receiving payment");
   expect(html).not.toContain("Accepting payments");
   expect(html).toContain("Save your Stripe publishable key for embedded checkout.");
 });
@@ -88,4 +90,19 @@ it("does not duplicate the live-payments-off notice beside the page's own warnin
   expect(html).toContain("Live payments are turned off where this store is hosted, so the live key is not used yet.");
   expect(html).not.toContain("Live payments are off for this deployment.");
   expect(html).toContain("Save your Stripe publishable key for embedded checkout.");
+});
+
+it.each(["staff", "owner"] as const)("explains payouts and respects %s access", async role => {
+  vi.mocked(requireServerSession).mockResolvedValue({ ...session, principal: { ...session.principal, role } });
+  stubPaymentsFetch({ provider: { name: "Provider" }, methods: [], capture: { method: "automatic", options: ["automatic"] } });
+  const out = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
+  expect(out.includes('href="/settings/payouts"')).toBe(role === "owner");
+  expect(out).toContain("payout currency and payout settings");
+});
+
+it("shows the selected capture method once and keeps the restrictions in its editor", async () => {
+  stubPaymentsFetch({ provider: { name: "Provider" }, methods: [], capture: { method: "automatic", options: ["automatic"], detail: "Automatically at checkout" } });
+  const out = renderToStaticMarkup(await PaymentsPage({ searchParams: Promise.resolve({}) }));
+  expect(out.match(/Automatically at checkout/g)).toHaveLength(1);
+  expect(out).toContain("Payment capture");
 });

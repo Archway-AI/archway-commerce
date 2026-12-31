@@ -1,5 +1,5 @@
 import type { Principal } from "./session.ts";
-import { safeTimeZone } from "./relative.ts";
+import { safeTimeZone, longDateTime, relativeDate } from "./relative.ts";
 import type { MailingAddress } from "./engine-types.ts";
 
 /** Zero-decimal ISO 4217 currencies: a copy of ISO_ZERO in the engine's src/money/currencies.ts (the admin app imports nothing from src/); keep the two in step. */
@@ -20,7 +20,28 @@ export function minorToInput(minor: string | number | bigint | null | undefined,
   return (amount / 10 ** digits).toFixed(digits);
 }
 
-/** Parses an editable numeric string in the currency's major unit into minor units (e.g. JPY "500" -> 500, USD "12.50" -> 1250). */
+export const PRICE_REQUIRED = "Enter a price. Use 0 for a free product.";
+
+/** Validate typed amounts before conversion. Never round a merchant's input. */
+export function minorUnits(value: string, currency: string) {
+  const digits = fractionDigitsForCurrency(currency);
+  if (!/^\d+(?:\.\d+)?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  if (fraction.length > digits) return null;
+  const amount = Number(whole + fraction.padEnd(digits, "0"));
+  return Number.isSafeInteger(amount) ? amount : null;
+}
+
+export function moneyProblem(value: string, currency: string, optional = false): string | null {
+  const text = value.trim();
+  if (!text) return optional ? null : "Enter an amount.";
+  if (minorUnits(text, currency) !== null) return null;
+  return fractionDigitsForCurrency(currency) === 0
+    ? `Enter a whole ${currency} amount of 0 or more.`
+    : `Enter a nonnegative ${currency} amount with up to 2 decimal places.`;
+}
+
+/** Convert wire amounts for display. For editable amounts use minorUnits, which rejects excess precision. */
 export function inputToMinor(value: string | number, currency = "USD"): number {
   const digits = fractionDigitsForCurrency(currency);
   return Math.round(Number(value) * 10 ** digits);
@@ -42,6 +63,12 @@ export function formatInt(value: number | bigint | null | undefined): string {
   if (typeof value === "bigint") return INTEGER_FORMATTER.format(value);
   if (!Number.isFinite(value)) return "—";
   return INTEGER_FORMATTER.format(Math.round(value));
+}
+
+export function formatShippingRate(minor: string | number | null | undefined, currency: string): string {
+  if (minor === 0 || minor === "0") return "Free";
+  if (typeof minor === "string" && !minor.trim()) return "—";
+  return formatMoney(minor, currency);
 }
 
 /** Formats minor units as currency text, e.g. ("4999", "USD") -> "$49.99", ("500", "JPY") -> "¥500". */
@@ -75,16 +102,7 @@ export function formatDateTime(iso: string | null | undefined, timeZone?: string
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const tz = safeTimeZone(timeZone);
-  return new Intl.DateTimeFormat("en-US", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZone: tz,
-    timeZoneName: "short",
-  }).format(d);
+  return longDateTime(iso, timeZone);
 }
 
 export function formatDateShort(iso: string | null | undefined, timeZone?: string): string {
@@ -92,7 +110,7 @@ export function formatDateShort(iso: string | null | undefined, timeZone?: strin
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   const tz = safeTimeZone(timeZone);
-  return new Intl.DateTimeFormat("en-US", {
+  return new Intl.DateTimeFormat("en-GB", {
     year: "numeric",
     month: "short",
     day: "numeric",
@@ -225,25 +243,8 @@ export function isTodayUtc(iso: string, now = new Date()): boolean {
   );
 }
 
-/** Relative dates for lists ("Today at 2:24 pm", "Yesterday", "Dec 3"). */
 export function formatRelativeDate(iso: string | null | undefined, now = new Date()): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const startOfDay = (x: Date) => Date.UTC(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate());
-  const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86_400_000);
-  const time = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "UTC" })
-    .format(d)
-    .toLowerCase();
-  if (diffDays === 0) return `Today at ${time}`;
-  if (diffDays === 1) return `Yesterday at ${time}`;
-  const sameYear = d.getUTCFullYear() === now.getUTCFullYear();
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    ...(sameYear ? {} : { year: "numeric" }),
-    timeZone: "UTC",
-  }).format(d);
+  return relativeDate(iso, now) || iso || "—";
 }
 
 /** The records either side of `current` in a list, for a detail page's previous/next arrows. */

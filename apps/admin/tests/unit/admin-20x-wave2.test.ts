@@ -1,3 +1,4 @@
+import CheckoutLinksPage from "../../src/app/(admin)/checkout-links/page.tsx";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +22,10 @@ vi.mock("../../src/lib/views.ts", () => ({ savedViewsFor: vi.fn(async () => []) 
 
 import { routeSession } from "../../src/lib/principal.ts";
 import { getItemsByIds } from "../../src/lib/inv/reads.ts";
+import DraftsPage from "../../src/app/(admin)/drafts/page.tsx";
+import ReturnDetailPage from "../../src/app/(admin)/returns/[id]/page.tsx";
+import ReturnsPage from "../../src/app/(admin)/returns/page.tsx";
+import GiftCardsPage from "../../src/app/(admin)/gift-cards/page.tsx";
 import CustomersPage from "../../src/app/(admin)/customers/page.tsx";
 import MarketingPage from "../../src/app/(admin)/marketing/page.tsx";
 import { TooltipProvider } from "../../src/components/ui/tooltip.tsx";
@@ -72,6 +77,99 @@ describe("Wave 2 Admin 20x optimizations", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("filters the loaded drafts by both status and tag", async () => {
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
+    jar.set(SESSION_COOKIE_NAME, sealSession({ key: SESSION.key, principal: PRINCIPAL }));
+    const draft = { created: "2026-12-01T12:00:00Z", status: "open", currency: "USD", lines: [], totals: { totalMinor: "0" }, tags: ["pickup"] };
+    engineRead.mockResolvedValue({ ok: true, data: { draftOrders: [
+      { ...draft, id: "one", name: "D101" },
+      { ...draft, id: "two", name: "D102", tags: ["delivery"] },
+      { ...draft, id: "three", name: "D103", status: "completed" },
+    ] } });
+    const page = await DraftsPage({ searchParams: Promise.resolve({ tag: "pickup", status: "open" }) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, page));
+    expect(html).toContain("D101");
+    expect(html).toContain("Select Draft D101");
+    expect(html).not.toMatch(/D102|D103/);
+    expect(html).toContain("Tagged with");
+  });
+
+  it("links a return and its order beside the refund balance", async () => {
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
+    jar.set(SESSION_COOKIE_NAME, sealSession({ key: SESSION.key, principal: PRINCIPAL }));
+    engineRead.mockResolvedValue({ ok: true, data: { returns: [
+      { id: "one", name: "100-R1", order: { number: 100 }, status: "REQUESTED", isExchange: false,
+        requestedAt: "2026-12-01T12:00:00Z", totalQuantity: 2, financialSummary: { netDifferenceMinor: "-1200", currency: "USD" } },
+    ], pageInfo: { nextCursor: null } } });
+    const page = await ReturnsPage({ searchParams: Promise.resolve({}) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, page));
+    expect(html).toContain('href="/returns/one"');
+    expect(html).toContain('href="/orders/100"');
+    expect(html).toContain("Refund $12.00");
+    expect(html).not.toContain("Approve returns");
+  });
+
+  it("keeps return prices, label failure and the approval decision visible together", async () => {
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
+    jar.set(SESSION_COOKIE_NAME, sealSession({ key: SESSION.key, principal: PRINCIPAL }));
+    engineRead.mockImplementation(async (_, path) => path === "/returns/one" ? { ok: true, data: {
+      id: "one", name: "100-R1", order: { id: "order", number: 100, name: "#100" }, status: "REQUESTED",
+      requestedBy: "Staff", requestedAt: "2026-12-01T12:00:00Z", totalQuantity: 1, settlements: [], exchangeLineItems: [],
+      returnLineItems: [{ id: "line", quantity: 1, returnReason: "OTHER", lineItem: { title: "Tee", unitPriceMinor: "1200" } }],
+      financialSummary: { currency: "USD", netDifferenceMinor: "-1200", returnValueMinor: "1200",
+        restockingFeeMinor: "0", returnShippingFeeMinor: "0", balanceDueMinor: "0", pendingChargeMinor: "0" },
+    } } : { ok: false, status: 503 });
+    const page = await ReturnDetailPage({ params: Promise.resolve({ id: "one" }) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, page));
+    expect(html).toMatch(/Product<.*Reason<.*Quantity<.*Value<.*Tee.*Other.*\$12.00/s);
+    expect(html).toContain("$12.00 each");
+    expect(html).toContain("Approve return");
+    expect(html).toContain("Shipping labels could not be loaded");
+    expect(html).toMatch(/>100<a [^>]*href="\/orders\/100"[^>]*>Open order<\/a>/);
+  });
+
+  it("gives each checkout link a copy action beside the address and a status filter", async () => {
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
+    jar.set(SESSION_COOKIE_NAME, sealSession({ key: SESSION.key, principal: PRINCIPAL }));
+    engineRead.mockResolvedValue({ ok: true, data: { checkoutLinks: [
+      { id: "one", title: "Bundle", slug: "bundle", enabled: true, tags: [], usesCount: 1, createdAt: "2025-10-03" },
+    ], pageInfo: { nextCursor: null } } });
+    const page = await CheckoutLinksPage({ searchParams: Promise.resolve({}) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, page));
+    expect(html).not.toContain('aria-label="Choose columns"');
+    expect(html).toMatch(/Search checkout links.*Add filter.*Bundle.*buy\/bundle.*Copy link for Bundle/s);
+  });
+
+  it("keeps export and ending search together without offering deactivation before selection", async () => {
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 204 }));
+    jar.set(SESSION_COOKIE_NAME, sealSession({ key: SESSION.key, principal: PRINCIPAL }));
+    engineRead.mockResolvedValue({ ok: true, data: { giftCards: [
+      { id: "one", lastCharacters: "12AB", enabled: true, expiresOn: null },
+    ], pageInfo: { nextCursor: null } } });
+    const page = await GiftCardsPage({ searchParams: Promise.resolve({ q: "12AB" }) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, page));
+    expect(html).toMatch(/Export.*Search gift cards.*Ending 12AB/s);
+    expect(html).toContain(">—<");
+    expect(html).not.toContain(">Unknown<");
+    expect(html).toMatch(/>Customer<.*data-phone="secondary">—</s);
+    expect(html).not.toContain("Deactivate gift cards");
+    expect(engineRead.mock.calls.some(([, path]) => path.includes("q=12AB"))).toBe(true);
+  });
+
+  it("excludes unknown order counts from customers with no orders", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
+    jar.set(SESSION_COOKIE_NAME, sealSession({ key: SESSION.key, principal: PRINCIPAL }));
+    engineRead.mockResolvedValue({ ok: true, status: 200, data: {
+      customers: [{ id: "a", email: "unknown@example.test" }, { id: "b", email: "none@example.test", ordersCount: 0 }],
+      pageInfo: { nextCursor: null },
+    } });
+    const el = await CustomersPage({ searchParams: Promise.resolve({ orders: "0" }) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, el));
+    expect(html).toContain("none@example.test");
+    expect(html).not.toContain("unknown@example.test");
+    expect(html).not.toContain('aria-label="Selection options"');
+  });
+
   it("CustomersPage uses single batched /customers?includeStats=true&includeDefaultAddress=true with zero N+1 or /orders?limit=100 calls", async () => {
     const fetchSpy = vi.fn(async () => new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchSpy);
@@ -106,6 +204,9 @@ describe("Wave 2 Admin 20x optimizations", () => {
     expect(paths.some((p) => p.includes("/orders"))).toBe(false);
     expect(paths.some((p) => p.includes("/customers/c1"))).toBe(false);
     expect(html).toContain("Ada Lovelace");
+    expect(html).toContain("ada@example.test");
+    expect(html).toContain("Gets email");
+    expect(html).toContain(">Yes<");
     expect(html).toContain("Austin, United States");
     expect(html).toContain("$420.00");
     expect(html).toContain(">14<");

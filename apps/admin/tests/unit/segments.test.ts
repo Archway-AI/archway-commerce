@@ -16,7 +16,7 @@ test("summaries preserve nesting, exact amounts and literal underscores", () => 
     ],
   };
   expect(summarizeQuery(query)).toBe(
-    "(Customer tag does not have vip_only AND Amount spent (minor units) at least 9223372036854775807) OR Email marketing status is one of not subscribed, pending",
+    "(Customer does not have the tag “vip_only” and Amount spent (minor units) at least 9223372036854775807) or Email marketing status is one of not subscribed, pending",
   );
 });
 
@@ -31,4 +31,18 @@ test("templates use the engine's marketing states and integer order counts", () 
     group({ field: "email_marketing_state", op: "eq", value: "unsubscribed" }),
     group({ field: "tag", op: "has", value: "vip" }),
   ]);
+});
+
+test.each([["orders_count", "neq"], ["future_field", "eq"]])("preserves unfamiliar %s %s rules as text", (field, op) => {
+  const rule = { field, op, value: 3 };
+  expect(summarizeQuery({ combinator: "all", predicates: [rule] } as QueryAst)).toBe(JSON.stringify(rule));
+});
+
+test("compact group definitions use shop money and country without changing rule values", () => {
+  const query: QueryAst = { combinator: "all", predicates: [
+    { field: "amount_spent_minor", op: "gte", value: "50000" },
+    { field: "country_code", op: "eq", value: "GB" },
+  ] };
+  expect(summarizeQuery(query, true, "USD")).toBe("Amount spent is at least $500.00 and Country is GB");
+  expect(summarizeQuery(query)).toContain("50000");
 });

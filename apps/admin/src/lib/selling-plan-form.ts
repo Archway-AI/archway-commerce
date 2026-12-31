@@ -4,14 +4,14 @@
 // A subscription plan bills on an interval. The two deferred categories take a deposit at checkout and collect the rest later, so they carry a
 // checkout charge, a remaining-balance trigger and a fulfillment trigger instead of an interval.
 import type { DeferredPlanView, SellingPlanView } from "./engine-types.ts";
-import { inputToMinor, minorToInput } from "./format.ts";
+import { moneyProblem, minorUnits, minorToInput } from "./format.ts";
 
 export const PLAN_CATEGORIES = ["SUBSCRIPTION", "PRE_ORDER", "TRY_BEFORE_YOU_BUY"] as const;
 export type PlanCategory = (typeof PLAN_CATEGORIES)[number];
 
 export const CATEGORY_LABEL: Record<PlanCategory, string> = {
   SUBSCRIPTION: "Subscription",
-  PRE_ORDER: "Pre-order",
+  PRE_ORDER: "Preorder",
   TRY_BEFORE_YOU_BUY: "Try before you buy",
 };
 
@@ -122,8 +122,10 @@ function checkoutCharge(form: PlanForm, currency: string): Built<{ type: Checkou
   }
   const amount = form.depositAmount.trim();
   if (amount !== "" && !/^\d+(\.\d+)?$/.test(amount)) return { problem: "Enter a deposit amount such as 20.00." };
-  const value = inputToMinor(amount === "" ? "0" : amount, currency);
-  if (!Number.isFinite(value) || value < 0) return { problem: "Enter a deposit amount such as 20.00." };
+  const problem = moneyProblem(amount, currency);
+  if (problem) return { problem: "Deposit. " + problem };
+  const value = minorUnits(amount, currency);
+  if (value === null) return { problem: "Enter a deposit amount such as 20.00." };
   return { body: { type: "PRICE", value } };
 }
 

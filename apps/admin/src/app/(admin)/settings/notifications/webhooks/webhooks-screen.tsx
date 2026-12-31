@@ -1,6 +1,9 @@
 "use client";
 
-// Settings > Notifications > Webhooks: the list of subscriptions with Create webhook, Send test notification, Edit and Delete. All of its state
+import { SidePanel } from "@archwayai/ui/ui";
+import { eventLabel } from "./model.ts";
+
+// Settings > Notifications > Webhooks: the list of subscriptions with Add destination, Send test notification, Edit and Delete. All of its state
 // (the notice, the open dialog, the webhook waiting for a delete) lives here, so one notice shows whichever control made it.
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -11,11 +14,12 @@ import { SectionCard, SETTINGS_WIDTH } from "../../../../../components/settings-
 import { ConfirmDialog, NoticeBanner, type Notice } from "../../apps/apps-ui.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../../../components/page.tsx";
 import { RowMenu } from "../row-menu.tsx";
+import { SettingsTabs } from "../../../../../components/settings-tabs.tsx";
 import { webhookAction } from "./actions.ts";
 import { WebhookFormDialog } from "./form-dialog.tsx";
 import { countLabel, describeTest, shorten, subscriptionHref, subscriptionNumber, topicNameOf } from "./model.ts";
 import type { CatalogueTopic, SubscriptionView, TestResult } from "./model.ts";
-import { Cell, HeaderRow, ReadOnlyNotice, Row, SigningSecretLine } from "./parts.tsx";
+import { Cell, DestinationNotice, HeaderRow, ReadOnlyNotice, Row, SigningSecretLine } from "./parts.tsx";
 
 const COLUMNS = "xl:grid-cols-[minmax(9rem,1.3fr)_4.5rem_minmax(8rem,2.2fr)_2.5rem]";
 
@@ -37,6 +41,7 @@ export function WebhooksScreen({
   const router = useRouter();
   const [notice, setNotice] = useState<Notice | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [developers, showDevelopers] = useState(false);
   const [deleting, setDeleting] = useState<SubscriptionView | null>(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
@@ -72,16 +77,16 @@ export function WebhooksScreen({
   return (
     <div className={SETTINGS_WIDTH}>
       <Page
-        title="Webhooks"
-        breadcrumb={[{ label: "Notifications", href: "/settings/notifications" }]}
+        title="Notifications"
         primary={
           owner ? (
             <button type="button" className={BUTTON_PRIMARY} onClick={() => setDialog({ kind: "create" })}>
-              Create webhook
+              Add destination
             </button>
           ) : undefined
         }
       />
+      <SettingsTabs group="notifications" active="/settings/notifications/webhooks" />
       {!owner && <ReadOnlyNotice what="the webhooks in this store" />}
       <div className="mb-4 space-y-3">
         <NoticeBanner notice={notice} />
@@ -93,7 +98,7 @@ export function WebhooksScreen({
       </div>
 
       <SectionCard
-        title={`Webhooks (${subscriptions.length})`}
+        title="Event destinations"
         description={`A webhook sends a message to your URL when something happens in your store, such as a new order. Notifications are sent as JSON (XML is not supported) with webhook API version ${apiVersion}.`}
       >
         {subscriptions.length === 0 && !loadError ? (
@@ -103,7 +108,7 @@ export function WebhooksScreen({
             action={
               owner ? (
                 <button type="button" className={BUTTON_SECONDARY} onClick={() => setDialog({ kind: "create" })}>
-                  Create webhook
+                  Add destination
                 </button>
               ) : undefined
             }
@@ -117,9 +122,10 @@ export function WebhooksScreen({
               return (
                 <Row key={subscription.id} columns={COLUMNS}>
                   <Cell label="Event">
-                    <Link href={subscriptionHref(subscription.id)} className="break-all font-medium text-fg hover:underline">
-                      {topic}
+                    <Link href={subscriptionHref(subscription.id)} className="break-all text-fg hover:underline">
+                      {eventLabel(topic)}
                     </Link>
+                    <DestinationNotice at={subscription.disabledAt} />
                     {subscription.name && <p className="truncate text-xs text-muted">{subscription.name}</p>}
                     {(subscription.filter || subscription.includeFields.length > 0) && (
                       <p className="truncate text-xs text-muted">
@@ -155,13 +161,11 @@ export function WebhooksScreen({
         )}
       </SectionCard>
 
-      <SectionCard
-        title="Signing secret"
-        description="Connected services use this secret to check that a webhook really came from your store, and that nobody changed it on the way."
-        className="mt-4"
-      >
+      <button type="button" className="mt-4 text-sm font-semibold underline" onClick={() => showDevelopers(true)}>For developers</button>
+      {developers && <SidePanel title="For developers" onClose={() => showDevelopers(false)}
+        footer={<div className="flex w-full"><button type="button" className={BUTTON_SECONDARY} onClick={() => showDevelopers(false)}>Done</button></div>}>
         <SigningSecretLine owner={owner} />
-      </SectionCard>
+      </SidePanel>}
 
       {dialog?.kind === "create" && <WebhookFormDialog mode="create" topics={topics} apiVersion={apiVersion} onClose={() => setDialog(null)} onDone={done} />}
       {dialog?.kind === "edit" && (

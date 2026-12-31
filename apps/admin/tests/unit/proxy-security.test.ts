@@ -118,3 +118,13 @@ test("a staff key identity lookup checks its session and never follows a redirec
   expect(init.redirect).toBe("error");
   expect(init.signal).toBeInstanceOf(AbortSignal);
 });
+
+test.each([true, false])("order export preserves escaped fields and filters with spreadsheet encoding %s", async spreadsheet => {
+  const csv = "name,quantity\r\n'=a,3\r\n";
+  const read = vi.fn<(url: string) => Promise<Response>>(async () => new Response(csv, { headers: { "content-type": "text/csv" } }));
+  vi.stubGlobal("fetch", read);
+  const request = new Request(origin + "?tag=vip" + (spreadsheet ? "&adminEncoding=utf8-bom" : ""));
+  const response = await GET(request, context("orders", "export.csv"));
+  expect(String(read.mock.calls[0]?.[0])).toMatch(/orders\/export\.csv\?tag=vip$/);
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(new TextEncoder().encode((spreadsheet ? "\uFEFF" : "") + csv));
+});

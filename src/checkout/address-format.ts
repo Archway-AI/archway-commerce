@@ -142,10 +142,13 @@ export function deliveryFieldsHtml(country: string, { values = {}, phone = "REQU
 } = {}): string {
   const f = formFormat(country, settings);
   const rows = f.rows.map((row) => `<div class="row row-${row.length}">${row.map((k) => field(f, k, values, compact)).join("")}</div>`).join("");
-  if (phone === "DONT_INCLUDE") return rows;
+  return rows + phoneField(phone, values.phone, compact);
+}
+
+export function phoneField(phone: ShippingPhone, value: string | null | undefined, compact: boolean): string {
+  if (phone === "DONT_INCLUDE") return "";
   const required = phone === "REQUIRED";
-  const phoneRow = `<div class="row row-1"><div class="field field-phone"><label for="f-phone">${required ? "Phone" : "Phone (optional)"}</label><input type="tel" id="f-phone" name="phone" autocomplete="tel" inputmode="tel"${compact ? ` placeholder=" "` : ""}${required ? ` required aria-required="true"` : ""} value="${esc(values.phone ?? "")}"><span class="field-error" id="e-phone" role="alert"></span></div></div>`;
-  return rows + phoneRow;
+  return `<div class="row row-1"><div class="field field-phone"><label for="f-phone">${required ? "Mobile number" : "Mobile number (optional)"}</label><input type="tel" id="f-phone" name="phone" autocomplete="tel" inputmode="tel"${compact ? ` placeholder=" "` : ""}${required ? ` required aria-required="true"` : ""} value="${esc(value ?? "")}"><span class="field-error" id="e-phone" role="alert"></span></div></div>`;
 }
 
 /** What the browser needs to validate a layout: the required fields, as one attribute. */

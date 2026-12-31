@@ -53,7 +53,7 @@ export default async function CollectionBulkPage({
   }));
 
   return (
-    <Page title="Bulk edit collections" breadcrumb={[{ label: "Collections", href: "/collections" }]} fullWidth>
+    <Page title={`Edit ${rows.length} ${rows.length === 1 ? "collection" : "collections"}`} breadcrumb={[{ label: "Collections", href: "/collections" }]} fullWidth>
       <CollectionBulkEditor initialRows={rows} />
     </Page>
   );

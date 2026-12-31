@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect as baseExpect, test, type Page } from "@playwright/test";
-import { ENGINE, loadFixture, SHOTS_DIR } from "./helpers";
+import { openDisclosure, ENGINE, loadFixture, SHOTS_DIR } from "./helpers";
 
 const expect = baseExpect.configure({ timeout: 30_000 });
 
@@ -74,6 +74,7 @@ test("a merchant edits a redirect, filters by date, exports the view, and bulk d
   for (const from of remove) await createRedirect(page, from, "/collections/sale");
   await page.goto("/content/redirects?q=" + encodeURIComponent(prefix));
   const row = page.getByRole("row").filter({ hasText: old });
+  await openDisclosure(row, "More");
   await row.getByRole("button", { name: "Edit", exact: true }).click();
   const edit = page.getByRole("dialog", { name: "Edit URL redirect" });
   await edit.getByLabel("Redirect from").fill(updated);
@@ -112,7 +113,9 @@ test("a stale redirect edit keeps the merchant's draft", async ({ page }) => {
   const from = `/archive-${Date.now().toString(36)}`;
   const item = await createRedirect(page, from, "/pages/original");
   await page.goto("/content/redirects?q=" + encodeURIComponent(from));
-  await page.getByRole("row").filter({ hasText: from }).getByRole("button", { name: "Edit", exact: true }).click();
+  const row = page.getByRole("row").filter({ hasText: from });
+  await openDisclosure(row, "More");
+  await row.getByRole("button", { name: "Edit", exact: true }).click();
   const edit = page.getByRole("dialog", { name: "Edit URL redirect" });
   await edit.getByLabel("Redirect from").fill(`${from}-draft`);
   await edit.getByLabel("Redirect to").fill("/pages/draft");
@@ -133,6 +136,7 @@ test("a stale redirect edit keeps the merchant's draft", async ({ page }) => {
   const saved = page.getByRole("row").filter({ hasText: `${from}-draft` });
   await expect(saved).toContainText("/pages/draft");
   expect(await storefront(page, from)).toEqual([{ path: `${from}-draft`, target: "/pages/draft" }]);
+  await openDisclosure(saved, "More");
   await saved.getByRole("button", { name: "Delete", exact: true }).click();
   const confirm = page.getByRole("dialog", { name: "Delete redirect" });
   await confirm.getByRole("button", { name: "Delete redirect" }).click();

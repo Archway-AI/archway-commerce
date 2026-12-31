@@ -40,8 +40,22 @@ describe("Wave UX-3b-2 Admin UI", () => {
       }),
     );
     expect(out).toContain("VIP tier");
+    expect(out).toContain("For developers");
+    expect(out).not.toContain("VIP tier (crm.tier)");
     expect(out).toContain("Gold");
     expect(out).toContain("/settings/custom-data/metafields/customers");
+  });
+
+  it("distinguishes empty US thresholds from active tax registrations", () => {
+    const out = html(createElement(TaxesAndDutiesClient, {
+      initialTaxMode: "stripe_tax", configured: true, initialOrigin: null, initialOriginStatus: "active", loadError: null,
+      initialRegistrations: [{ id: "reg", country: "GB", state: null, status: "active", type: "standard", activeFrom: 0, expiresAt: null, livemode: false }],
+      initialNexus: { windowDays: 365, states: [], summary: { monitored: 0, activeSalesStates: 0, approaching: 0, exceeded: 0 } },
+    }));
+    expect(out).toContain("United Kingdom");
+    expect(out).toContain("No US state thresholds were returned.");
+    expect(out).not.toContain("Show all 0 states");
+    expect(out).not.toContain("Search US nexus states");
   });
 
   it("renders US nexus thresholds, missing registration ID badges, and tax overrides", () => {
@@ -90,11 +104,15 @@ describe("Wave UX-3b-2 Admin UI", () => {
         loadError: null,
       }),
     );
-    expect(out).toContain("US economic nexus");
+    expect(out).toContain("Places to check");
     expect(out).toContain("California");
     expect(out).toContain("Threshold exceeded");
     expect(out).toContain("Missing registration ID");
+    expect(out.split(">More<")[0]).toMatch(/Places to check.*US sales in the last 365 days.*sales limit/s);
     expect(out).toContain("NY shipping exempt");
+    expect(out).toContain("Edit override NY shipping exempt");
     expect(out).toContain("postal_code");
+    expect(out).not.toContain("All prices exclude tax");
+    expect(out).toMatch(/<button[^>]*aria-expanded="true"[^>]*><span[^>]*>Origin address/);
   });
 });

@@ -5,7 +5,8 @@ import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { StatusBadge } from "../../../components/ui.tsx";
 import type { GiftCardSummary } from "../../../lib/engine-types.ts";
-import { formatDateShort, formatMoney, inputToMinor } from "../../../lib/format.ts";
+import { formatMoneyV2 } from "../../../lib/finance.ts";
+import { formatDateShort } from "../../../lib/format.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
@@ -16,12 +17,6 @@ import { effectiveGiftCardStatus, giftCardStatusBadge, giftCardStatusQueryParam 
 
 export const metadata: Metadata = { title: "Gift cards" };
 export const dynamic = "force-dynamic";
-
-const moneyOf = (m: { amount: string; currencyCode: string } | undefined, fallback: string) => {
-  if (!m) return "";
-  const cur = m.currencyCode || fallback;
-  return formatMoney(inputToMinor(m.amount, cur), cur);
-};
 
 export default async function GiftCardsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
@@ -35,17 +30,21 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
   const now = new Date();
   const rows: IndexRow[] = loaded.items.map((g) => {
     const badge = giftCardStatusBadge(effectiveGiftCardStatus(g, now));
+    const balance = formatMoneyV2(g.balance);
+    const balanceFact = balance === "—" ? "Not known" : balance;
+    const ending = g.lastCharacters ? `Ending ${g.lastCharacters}` : "Not known";
     return {
       id: g.id,
-      version: g.version ?? 1,
-      label: `gift card ending ${g.lastCharacters ?? ""}`,
+      version: g.version,
+      confirmationFacts: { "Gift card": ending, Balance: balanceFact },
+      label: `${ending} · Balance ${balanceFact}`,
       cells: {
-        code: <Link href={`/gift-cards/${g.id}`} className="font-medium hover:underline">Gift card ending {g.lastCharacters ?? "—"}</Link>,
-        status: <StatusBadge label={badge.label} tone={badge.tone} />,
-        customer: g.customerEmail ?? "",
-        balance: moneyOf(g.balance, session.principal.currency),
-        initial: moneyOf(g.initialValue, session.principal.currency),
-        expires: g.expiresOn ? formatDateShort(g.expiresOn, timeZone) : "Never",
+        code: <Link href={`/gift-cards/${g.id}`} className="font-medium hover:underline">{g.lastCharacters ? ending : "—"}</Link>,
+        status: g.enabled === undefined ? "—" : <StatusBadge label={badge.label} tone={badge.label === "Expired" ? "neutral" : badge.tone} />,
+        customer: g.customerEmail === null ? "No customer" : g.customerEmail ?? "—",
+        balance,
+        initial: formatMoneyV2(g.initialValue),
+        expires: g.expiresOn ? formatDateShort(g.expiresOn, timeZone) : g.expiresOn === null ? "Never" : "—",
       },
     };
   });
@@ -54,18 +53,20 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
   return (
     <Page
       title="Gift cards"
-      secondary={[
-        <ExportDialogButton
-          key="export"
-          resource="gift-cards"
-          entityPlural="gift cards"
-          params={{ ...params, enabled: "", status: statusParam }}
-          action="gift-cards.export"
-        />,
-      ]}
     >
       <IndexTable
+        controls={
+          <ExportDialogButton
+            key="export"
+            resource="gift-cards"
+            entityPlural="gift cards"
+            params={{ ...params, enabled: "", status: statusParam }}
+            action="gift-cards.export"
+          />
+        }
         resource="gift-cards"
+        searchPlaceholder="Search gift cards"
+        tableTotal={!params.cursor && !loaded.nextCursor && !loaded.error ? rows.length : undefined}
         staffId={session.principal.id}
         columns={[
           { key: "code", label: "Gift card" },
@@ -76,6 +77,11 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
           { key: "expires", label: "Expires" },
         ]}
         rows={rows}
+        tabs={[
+          { key: "enabled", label: "Enabled", query: "enabled=true" },
+          { key: "expired", label: "Expired", query: "enabled=expired" },
+          { key: "disabled", label: "Disabled", query: "enabled=false" },
+        ]}
         filters={[{
           key: "enabled",
           label: "Status",
@@ -100,7 +106,7 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
             method: "POST",
             path: "/gift-cards/{id}/disable?expectedVersion={version}",
             tone: "danger",
-            confirm: "Deactivate {n} gift card(s)? This cannot be undone.",
+            confirm: "Deactivate {n} gift card(s)? The remaining balances stay on the cards and cannot be used for new purchases. This cannot be undone.",
           },
         ]}
         prevHref={prevHref}

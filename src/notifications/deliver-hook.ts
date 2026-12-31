@@ -23,7 +23,7 @@ export type CustomerVars = { first_name: string; last_name: string; name: string
  * The facts about one message that its own row does not carry: the outbox row (named in a fallback ops notice), the shop's storefront link
  * (from the shop's own email settings, which the preview uses too) and the customer.
  */
-export type Delivery = { outboxId?: string; shopUrl?: string; publicUrl?: string; customer?: CustomerVars };
+export type Delivery = { canReply?: boolean; outboxId?: string; shopUrl?: string; publicUrl?: string; customer?: CustomerVars };
 
 export const customerVars = (first: string | null | undefined, last: string | null | undefined, email: string | null | undefined): CustomerVars => {
   const first_name = (first ?? "").trim();
@@ -335,6 +335,7 @@ export async function renderStaffNewOrderNotification(
   const highRisk = m.riskLevel === "HIGH";
   const order = { name, order_number: m.number, email, total_price: Number(m.totalMinor), currency: m.currency, "has_high_risks?": highRisk };
   return deliver(db, orgId, "staff_new_order", {
+    can_reply: Boolean(at.canReply), admin_url: adminLink(`/orders/${m.number}`),
     shop,
     order,
     currency: m.currency,
@@ -456,6 +457,7 @@ export async function renderStaffOrderDisputeNotification(
     evidence_due_by: m.dueBy ? m.dueBy.slice(0, 10) : "",
   };
   return deliver(db, orgId, "staff_order_dispute_update", {
+    can_reply: Boolean(at.canReply), admin_url: m.disputeId ? adminLink(`/finance/disputes/${encodeURIComponent(m.disputeId)}`) : "",
     shop,
     order: { name, order_number: m.number },
     name,
@@ -527,10 +529,17 @@ export async function renderAccountNotification(db: Db, orgId: string, m: Accoun
   }, { ...at, customer });
 }
 
+function adminLink(path: string): string {
+  const origin = process.env.ARCHWAY_ADMIN_ORIGIN;
+  const parsed = origin && URL.parse(origin);
+  return parsed && parsed.protocol === "https:" && parsed.origin === origin ? new URL(path, parsed).href : "";
+}
+
 type ReturnEventMail = {
+  returnId?: string;
   handle: "return_request_confirmation" | "staff_new_return_request" | "return_approved" | "return_declined" | "exchange_created" | "return_label_created";
   shopName?: string; number: number; displayName?: string | null; returnName: string;
-  lines: { title: string; quantity: number; reason?: string | null }[];
+  lines: { title: string; quantity: number; reason?: string | null; customerNote?: string | null }[];
   addItems?: { title: string; quantity: number }[];
   declineReason?: string | null; declineNote?: string | null;
   labelUrl?: string | null; trackingNumber?: string | null; trackingCompany?: string | null; trackingUrl?: string | null;
@@ -539,13 +548,22 @@ type ReturnEventMail = {
 export async function renderReturnEventNotification(db: Db, orgId: string, m: ReturnEventMail, at: Delivery = {}): Promise<DeliveredRender> {
   const shop = await shopContext(db, orgId, m.shopName ?? "");
   const name = displayOrderName(m);
-  const return_line_items = m.lines.map(({ title, quantity, reason }) => ({ title, quantity, reason: reason ?? "" }));
+  const staff = m.handle === "staff_new_return_request";
+  const return_line_items = m.lines.map(({ title, quantity, reason, customerNote }) => ({
+    title, quantity, reason: reason ?? "",
+    ...(staff ? { customer_note: customerNote ?? "" } : {}),
+  }));
   const items = { name: m.returnName, return_line_items };
   return deliver(db, orgId, m.handle, {
     shop,
     name,
     order: { name, order_number: m.number },
-    return: { ...items, decline_reason: m.declineReason ?? "", decline_note: m.declineNote ?? "" },
+    ...(staff ? { can_reply: Boolean(at.canReply) } : {}),
+    return: {
+      ...items,
+      ...(staff ? { review_url: m.returnId ? adminLink(`/returns/${encodeURIComponent(m.returnId)}`) : "" } : {}),
+      decline_reason: m.declineReason ?? "", decline_note: m.declineNote ?? "",
+    },
     exchange: { ...items, add_items: m.addItems?.map(({ title, quantity }) => ({ title, quantity })) ?? [] },
     return_label: { url: httpLink(m.labelUrl), tracking_url: httpLink(m.trackingUrl), tracking_number: m.trackingNumber ?? "", tracking_company: m.trackingCompany ?? "" },
   }, at);
@@ -620,7 +638,7 @@ export async function renderStaffNewDraftOrderNotification(
   db: Db,
   orgId: string,
   m: {
-    shopName?: string; name: string; totalMinor: bigint; currency: string;
+    draftId?: string; shopName?: string; name: string; totalMinor: bigint; currency: string;
     lines: { title: string; variantTitle?: string | null; quantity: number }[];
   },
   at: Delivery = {},
@@ -628,6 +646,7 @@ export async function renderStaffNewDraftOrderNotification(
   const shop = await shopContext(db, orgId, m.shopName ?? "", m.currency);
   const line_items = m.lines.map((line) => ({ title: line.title, variant_title: line.variantTitle ?? "", quantity: line.quantity }));
   return deliver(db, orgId, "staff_new_draft_order", {
+    can_reply: Boolean(at.canReply), admin_url: m.draftId ? adminLink(`/drafts/${encodeURIComponent(m.draftId)}`) : "",
     shop,
     name: m.name,
     currency: m.currency,

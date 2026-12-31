@@ -1,4 +1,4 @@
-import { formatMoney, inputToMinor } from "./format.ts";
+import { formatMoney, minorUnits } from "./format.ts";
 
 export const MAX_CSV_BYTES = 2 * 1024 * 1024;
 export const MAX_CSV_ROWS = 500;
@@ -180,9 +180,7 @@ export function slugifyHandle(input: string): string {
 function parseNonNegativeMoneyMinor(raw: string, currency: string): number | null {
   const cleaned = raw.replace(/[$,\s]/g, "");
   if (!cleaned || !/^\d+(?:\.\d{1,4})?$/.test(cleaned)) return null;
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return inputToMinor(num, currency);
+  return minorUnits(cleaned, currency);
 }
 
 type DraftVariant = {
@@ -300,7 +298,7 @@ export function parseProductsCsv(rawText: string, currency = "USD"): ParsedCsvRe
     if (rawCompare !== "") {
       const parsedCompare = parseNonNegativeMoneyMinor(rawCompare, currency);
       if (parsedCompare === null) {
-        errors.push({ row: row.rowNumber, key: handle, message: `Invalid compare-at price "${rawCompare}".` });
+        errors.push({ row: row.rowNumber, key: handle, message: `Invalid before price "${rawCompare}".` });
         continue;
       }
       compareAtMinor = parsedCompare;
@@ -411,7 +409,11 @@ export function parseProductsCsv(rawText: string, currency = "USD"): ParsedCsvRe
   return { items, errors, totalDataRows: rows.length, truncated };
 }
 
-export function parseCustomersCsv(rawText: string): ParsedCsvResult<ParsedCustomerImport> {
+export type CustomerCsvResult = ParsedCsvResult<ParsedCustomerImport> & {
+  columns?: { email: string | undefined; firstName: string | undefined; lastName: string | undefined };
+};
+
+export function parseCustomersCsv(rawText: string): CustomerCsvResult {
   if (rawText.includes("\0")) {
     return {
       items: [],
@@ -427,10 +429,16 @@ export function parseCustomersCsv(rawText: string): ParsedCsvResult<ParsedCustom
   const read = cellReader(headers);
   const errors: CsvRowError[] = [];
   const items: ParsedCustomerImport[] = [];
-  const seenEmails = new Set<string>();
+  const seenEmails = new Map<string, number>();
+  const column = (...aliases: string[]) => aliases.find((alias) => headers.includes(alias));
+  const columns = {
+    email: column("email", "email address", "customer email"),
+    firstName: column("first name", "first_name", "firstname"),
+    lastName: column("last name", "last_name", "lastname"),
+  };
 
   for (const row of rows) {
-    const rawEmail = read(row.values, "email", "email address", "customer email").toLowerCase();
+    const rawEmail = columns.email ? read(row.values, columns.email).toLowerCase() : "";
     if (!rawEmail || !EMAIL_RE.test(rawEmail) || rawEmail.length > 254) {
       errors.push({
         row: row.rowNumber,
@@ -439,18 +447,19 @@ export function parseCustomersCsv(rawText: string): ParsedCsvResult<ParsedCustom
       });
       continue;
     }
-    if (seenEmails.has(rawEmail)) {
+    const previousRow = seenEmails.get(rawEmail);
+    if (previousRow !== undefined) {
       errors.push({
         row: row.rowNumber,
         key: rawEmail,
-        message: "Duplicate email in this CSV (kept the earlier row).",
+        message: `Same email address as row ${previousRow}.`,
       });
       continue;
     }
-    seenEmails.add(rawEmail);
+    seenEmails.set(rawEmail, row.rowNumber);
 
-    const firstName = read(row.values, "first name", "first_name", "firstname") || undefined;
-    const lastName = read(row.values, "last name", "last_name", "lastname") || undefined;
+    const firstName = columns.firstName ? read(row.values, columns.firstName) || undefined : undefined;
+    const lastName = columns.lastName ? read(row.values, columns.lastName) || undefined : undefined;
     const rawPhone = unescapeSpreadsheetCell(read(row.values, "phone", "customer phone"));
     const phone = rawPhone || undefined;
     const note = read(row.values, "note", "notes") || undefined;
@@ -519,7 +528,7 @@ export function parseCustomersCsv(rawText: string): ParsedCsvResult<ParsedCustom
     });
   }
 
-  return { items, errors, totalDataRows: rows.length, truncated };
+  return { items, errors, totalDataRows: rows.length, truncated, columns };
 }
 
 export function sampleCsvFor(resource: CsvImportResource): string {

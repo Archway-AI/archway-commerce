@@ -1,20 +1,23 @@
 "use client";
 
+import { TriangleAlert } from "lucide-react";
 import Link from "next/link";
-import { usePathname, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type MouseEvent, type ReactNode } from "react";
-import { Search } from "lucide-react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { createContext, useContext, useRef, useState, useEffect, type MouseEvent, type ComponentProps, type ReactNode } from "react";
+import type { Role } from "../lib/session.ts";
 import type { ConsoleFrameStore } from "@archwayai/console-kit/frame";
-import { AppFrame, type FrameIconName, type FrameNav, type FrameNavItem } from "@archwayai/ui/frame";
+import { AppFrame, PageActions, type FrameIconName, type FrameNav, type FrameNavItem } from "@archwayai/ui/frame";
 import { findActiveEntry, isWithin } from "@archwayai/ui/helpers";
 import { THEME_STORAGE_KEY } from "@archwayai/ui/persistence";
 import type { ShellProps } from "@archwayai/ui/shell";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog.tsx";
+
+import { requestLeave } from "./save-bar.tsx";
 import { TooltipProvider } from "./ui/tooltip.tsx";
-import { FrameSlotsProvider, type FramePageState } from "./frame-page.tsx";
+import { FrameSlotsProvider, type PageNotice, type FramePageState } from "./frame-page.tsx";
 import { SettingsReturnProvider, useSettingsReturnHref } from "./settings-return.tsx";
 import { useConsoleFrame, type ConsoleFrameState } from "../lib/console-frame.ts";
-import { mergeCommandEntries, searchLiveRecords, type CommandEntry } from "../lib/command-search.ts";
+import { settingsCommands } from "../lib/settings-commands.ts";
+import { loadRecentRecords, mergeCommandEntries, searchLiveRecords, type CommandEntry } from "../lib/command-search.ts";
 import { formatInt } from "../lib/format.ts";
 import { titleBarForPath, type AdminNavGroup, type AdminNavIconName, type AdminNavItem } from "../lib/nav.ts";
 import { usePhoneLayout } from "../lib/phone-layout.ts";
@@ -60,10 +63,14 @@ function CustomNavGlyph({ name, paths }: { name: "tag" | "document"; paths: Reac
   );
 }
 
+// The frame accepts numeric counts only. Preserve the full accessible count when the rail is capped.
+const LargeCounts = createContext<Record<string, string>>({});
+
 // React 19: ref is a plain prop, so spreading props forwards it straight to next/link.
 // Every admin page is force-dynamic, so prefetch={false} prevents sidebar hover/mount from triggering
 // background SSR fetches across heavy analytics/marketing/order routes.
 function FrameLink({ href, onClick, children, className, ...rest }: ComponentProps<"a"> & { readonly href: string }) {
+  const countLabel = useContext(LargeCounts)[href];
   const isTopLevelNav =
     typeof className === "string" &&
     (className.includes("aui-frame__item") || className.includes("aui-frame-menu__row")) &&
@@ -83,6 +90,7 @@ function FrameLink({ href, onClick, children, className, ...rest }: ComponentPro
     >
       {customGlyph ? <CustomNavGlyph name={customGlyph.name} paths={customGlyph.paths} /> : null}
       {children}
+      {isTopLevelNav && countLabel && <span title={countLabel} aria-label={countLabel} className="ml-auto">999+</span>}
     </Link>
   );
 }
@@ -94,9 +102,12 @@ export type AdminShellClientProps = {
   /** Console store id bound to this session when signed in through Console. */
   consoleStoreId?: string | undefined;
   /** The signed-in person or key, and the store it works in. */
+  role?: Role;
+  organizationName?: string;
   accountName: string;
+  accountEmail?: string | undefined;
   storeName: string;
-  storeAction: { label: string; href: string };
+  storeAction: { label: string; href: string } | null;
   nav: readonly AdminNavGroup[];
   commands?: ShellProps["commands"];
   signOutAction: string;
@@ -105,190 +116,47 @@ export type AdminShellClientProps = {
   children: ReactNode;
 };
 
-function CommandSearchDialog({
-  open,
-  onOpenChange,
-  nav,
-  commands,
-  returnFocusRef,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  nav: readonly AdminNavGroup[];
-  commands: NonNullable<ShellProps["commands"]>;
-  returnFocusRef: React.RefObject<HTMLElement | null>;
-}) {
-  const resultRefs = useRef<(HTMLAnchorElement | null)[]>([]);
-  const [query, setQuery] = useState("");
-  const [activeIdx, setActiveIdx] = useState(0);
-  const [liveState, setLiveState] = useState<{ query: string; items: CommandEntry[]; loading: boolean }>({
-    query: "",
-    items: [],
-    loading: false,
-  });
+type Theme = "light" | "dark" | "auto";
+
+function storedTheme(): Theme {
+  try {
+    const mode = localStorage.getItem(THEME_STORAGE_KEY);
+    if (mode === "dark" || mode === "light") return mode;
+  } catch {
+    // Storage may be unavailable during rendering or in private browsing.
+  }
+  return "auto";
+}
+
+function useAccountTheme() {
+  const [value, setValue] = useState<Theme>(storedTheme);
+  useEffect(() => {
+    const system = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.dsMode = value === "auto" ? (system.matches ? "dark" : "light") : value;
+    };
+    apply();
+    if (value === "auto") system.addEventListener("change", apply);
+    return () => system.removeEventListener("change", apply);
+  }, [value]);
 
   useEffect(() => {
-    const trimmed = query.trim();
-    if (!open || trimmed.length < 2) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      setLiveState((prev) => ({ query: trimmed, items: prev.query === trimmed ? prev.items : [], loading: true }));
-      void searchLiveRecords(trimmed, controller.signal).then((items) => {
-        if (!controller.signal.aborted) setLiveState({ query: trimmed, items, loading: false });
-      });
-    }, 180);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
+    const sync = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY || event.key === null) setValue(storedTheme());
     };
-  }, [open, query]);
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, []);
 
-  const staticEntries = useMemo(() => {
-    const items: CommandEntry[] = [];
-    for (const g of nav) {
-      for (const item of g.items) {
-        items.push({ id: item.id, label: item.label, href: item.href, group: "Pages" });
-        for (const child of item.children ?? []) {
-          items.push({ id: child.id, label: `${item.label} / ${child.label}`, href: child.href, group: "Pages" });
-        }
-      }
+  function onChange(next: Theme) {
+    setValue(next);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // The choice still applies to this tab if storage is unavailable.
     }
-    for (const cmd of commands) {
-      items.push({ id: cmd.id, label: cmd.label, href: cmd.href, group: cmd.group ?? "Actions" });
-    }
-    return items;
-  }, [nav, commands]);
-
-  const trimmed = query.trim();
-  const searchingLive = trimmed.length >= 2 && (liveState.loading || liveState.query !== trimmed);
-  const entries = useMemo(() => {
-    const liveItems = trimmed.length >= 2 && liveState.query === trimmed ? liveState.items : [];
-    return mergeCommandEntries(staticEntries, liveItems, query);
-  }, [staticEntries, liveState.query, liveState.items, trimmed, query]);
-
-  const clampedIdx = entries.length === 0 ? -1 : Math.min(activeIdx, entries.length - 1);
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        onOpenChange(next);
-        if (!next) {
-          setQuery("");
-          setActiveIdx(0);
-          setLiveState({ query: "", items: [], loading: false });
-        }
-      }}
-    >
-      <DialogContent
-        className="max-w-lg p-0"
-        showClose={false}
-        onCloseAutoFocus={(e) => {
-          if (returnFocusRef.current?.isConnected) {
-            e.preventDefault();
-            returnFocusRef.current.focus();
-          }
-        }}
-      >
-        <DialogHeader className="sr-only">
-          <DialogTitle>Search store</DialogTitle>
-        </DialogHeader>
-        <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
-          <Search className="size-4 shrink-0 text-muted" aria-hidden />
-          <input
-            type="search"
-            autoFocus
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setActiveIdx(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                onOpenChange(false);
-                setQuery("");
-                setActiveIdx(0);
-                return;
-              }
-              if (e.key === "ArrowDown" && entries.length > 0) {
-                e.preventDefault();
-                setActiveIdx((i) => (i + 1) % entries.length);
-                return;
-              }
-              if (e.key === "ArrowUp" && entries.length > 0) {
-                e.preventDefault();
-                setActiveIdx((i) => (i - 1 + entries.length) % entries.length);
-                return;
-              }
-              if (e.key === "Enter" && clampedIdx >= 0 && resultRefs.current[clampedIdx]) {
-                e.preventDefault();
-                resultRefs.current[clampedIdx]!.click();
-              }
-            }}
-            placeholder="Search orders, products, customers, and pages..."
-            aria-label="Search store"
-            aria-activedescendant={clampedIdx >= 0 ? `cmd-search-opt-${entries[clampedIdx]!.id}` : undefined}
-            className="h-auto w-full bg-transparent text-sm text-fg placeholder:text-dim outline-none"
-          />
-          <kbd className="rounded border border-line px-1.5 py-0.5 font-mono text-[10px] text-muted">ESC</kbd>
-        </div>
-        <div className="max-h-80 overflow-y-auto p-1.5">
-          {entries.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-muted">
-              {searchingLive ? "Searching orders, products, and customers..." : "No matching orders, products, customers, or pages."}
-            </p>
-          ) : (
-            <ul role="listbox" aria-label="Search results" className="space-y-0.5">
-              {entries.map((entry, index) => {
-                const active = index === clampedIdx;
-                return (
-                  <li key={entry.id} id={`cmd-search-opt-${entry.id}`} role="option" aria-selected={active}>
-                    <Link
-                      href={entry.href}
-                      ref={(el: HTMLAnchorElement | null) => { resultRefs.current[index] = el; }}
-                      prefetch={false}
-                      onMouseEnter={() => setActiveIdx(index)}
-                      onNavigate={() => { onOpenChange(false); setQuery(""); setActiveIdx(0); }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[13px] text-fg cursor-pointer ${
-                        active ? "bg-hover" : "hover:bg-hover"
-                      }`}
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate">{entry.label}</span>
-                        {entry.subtitle && <span className="block truncate text-[11px] text-muted">{entry.subtitle}</span>}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-muted">{entry.group}</span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-          {searchingLive && entries.length > 0 && (
-            <p className="px-2.5 pt-1.5 text-[11px] text-muted" aria-live="polite">Searching live records...</p>
-          )}
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function subscribeTheme(notify: () => void) {
-  const observer = new MutationObserver(notify);
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ds-mode"] });
-  return () => observer.disconnect();
-}
-const isDark = () => document.documentElement.dataset.dsMode === "dark";
-
-function toggleTheme() {
-  const mode = isDark() ? "light" : "dark";
-  document.documentElement.dataset.dsMode = mode;
-  try {
-    localStorage.setItem(THEME_STORAGE_KEY, mode);
-  } catch {
-    // Keep the in-page choice even when the browser blocks persistence.
   }
+  return { value, onChange };
 }
 
 const PENDING_APPROVALS = "/approvals?status=pending";
@@ -303,15 +171,6 @@ export function resolveAccountDisplayName(name: string | null | undefined): stri
 export function formatNavCount(count: number | undefined): number | string | undefined {
   if (!count || count <= 0) return undefined;
   return count > 999 ? "999+" : count;
-}
-
-function navCountBadge(count: number | undefined, singular: string, plural: string): number | undefined {
-  const formatted = formatNavCount(count);
-  if (formatted === undefined) return undefined;
-  if (typeof formatted === "number") return formatted;
-  const exact = formatInt(count);
-  const label = `${exact} ${count === 1 ? singular : plural}`;
-  return (<span title={label} aria-label={label}>{formatted}</span>) as unknown as number;
 }
 
 /** Matches the active Commerce store inside Console's frame list, preferring exact Console store id then host/name. */
@@ -337,85 +196,123 @@ export function findActiveConsoleStore(
 
 function AdminShellFrame({
   nav,
-  commands = [],
+  commands = [], role,
   consoleSession,
   consoleStoreId,
   accountName,
+  accountEmail,
+  organizationName,
   storeName,
   storeAction,
   signOutAction,
   inSettings,
   openOrdersCount,
-  pendingApprovalsCount = 0,
+  pendingApprovalsCount,
   children,
 }: AdminShellClientProps & { inSettings: boolean }) {
   const pathname = usePathname() ?? "/";
-  const section = useSearchParams().get("section");
+  const searchParams = useSearchParams();
+  const section = searchParams.get("section");
   const phone = usePhoneLayout();
-  const dark = useSyncExternalStore(subscribeTheme, isDark, () => false);
+  const theme = useAccountTheme();
+  const recentPaths = useRef<string[]>([]);
+  useEffect(() => {
+    recentPaths.current = [pathname, ...recentPaths.current.filter(path => path !== pathname)].slice(0, 6);
+  }, [pathname]);
   const returnHref = useSettingsReturnHref();
   const consoleFrame = useConsoleFrame(consoleSession);
   const activeConsoleStore = findActiveConsoleStore(consoleFrame, storeName, consoleStoreId);
+  const showStore = consoleFrame !== "none" || (organizationName ?? storeName) !== storeName;
   const isShadowStore = activeConsoleStore?.isShadow === true;
+  const [notice, setNotice] = useState<PageNotice | null>(null);
   const [page, setPage] = useState<FramePageState | null>(null);
   const [settingsColumn, setSettingsColumn] = useState<HTMLElement | null>(null);
   const [settingsHref, setSettingsHref] = useState("/settings");
-  const [searchOpen, setSearchOpen] = useState(false);
-  const searchReturnFocusRef = useRef<HTMLElement | null>(null);
+  const [actions, setActions] = useState<HTMLDivElement | null>(null);
+  const [badges, setBadges] = useState<HTMLDivElement | null>(null);
+  const router = useRouter();
   const signOutForm = useRef<HTMLFormElement>(null);
 
-  const openSearch = useCallback(() => {
-    searchReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setSearchOpen(true);
-  }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (searchOpen) setSearchOpen(false);
-        else openSearch();
+  const palettes = useRef(new WeakMap<Element, Promise<CommandEntry[]>>());
+  async function search(query: string, signal: AbortSignal) {
+    const entries: CommandEntry[] = commands.map(cmd => ({ ...cmd, group: cmd.group ?? "Actions" }));
+    for (const item of nav.flatMap(group => group.items)) {
+      entries.push({ ...item, group: "Pages" });
+      for (const child of item.children ?? []) entries.push({ ...child, group: item.label });
+    }
+    entries.push(...settingsCommands(role));
+    if (!query.trim()) {
+      for (const path of recentPaths.current) {
+        const page = entries.find(item => item.href === path && item.group !== "Create");
+        if (page) entries.push({ ...page, group: "Recent" });
       }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [searchOpen, openSearch]);
+    }
+    // Cancel intermediate keystrokes before starting the list reads.
+    if (query.trim().length >= 2) await new Promise(resolve => setTimeout(resolve, 180));
+    if (signal.aborted) return [];
+    const palette = document.querySelector(".aui-frame-search");
+    let recent = palette ? palettes.current.get(palette) : undefined;
+    if (query.trim().length >= 2 && palette && !recent) {
+      recent = loadRecentRecords(nav.some(g => g.items.some(i => i.id === "finance")));
+      palettes.current.set(palette, recent);
+    }
+    const records = await searchLiveRecords(query, signal, recent);
+    const results = mergeCommandEntries(entries, records, query);
+    return results.map(entry => ({
+      id: entry.id, label: entry.label, detail: entry.subtitle, group: entry.group,
+      onSelect: () => requestLeave(() => router.push(entry.href)),
+    }));
+  }
 
   // A page gives its own title once it is here. Until then, and for the address before it, the title comes from the address.
   const given = page?.pathname === pathname ? page : undefined;
   const settingsIndex = pathname === "/settings" && !section;
   const bar = settingsIndex && phone ? { title: "Settings", back: undefined } : given ?? titleBarForPath(pathname, nav);
 
-  const ordersBadge = navCountBadge(openOrdersCount, "open unfulfilled order", "open unfulfilled orders");
-  const approvalsBadge = navCountBadge(pendingApprovalsCount, "pending approval", "pending approvals");
+  const ordersBadge = formatNavCount(openOrdersCount);
+  const approvalsBadge = formatNavCount(pendingApprovalsCount);
   const frameItem = (item: AdminNavItem): FrameNavItem => ({
     id: item.id,
     label: item.label,
     href: item.href,
+    ...(item.id === "finance" ? { pages: item.children?.filter(child => child.id === "payouts") ?? [] } : {}),
     ...(isCustomNavIcon(item.icon) ? {} : { icon: item.icon as FrameIconName }),
-    ...(item.id === "orders" && ordersBadge !== undefined ? { count: ordersBadge } : {}),
-    ...(item.children ? { pages: item.children } : {}),
+    ...(item.id === "orders" && openOrdersCount === undefined ? { countLoading: true } : {}),
+    ...(item.id === "orders" && typeof ordersBadge === "number" ? { count: ordersBadge } : {}),
+
   });
   const settingsItems = nav.filter((g) => g.group === "Settings").flatMap((g) => g.items);
   const settings = settingsItems.find((item) => item.id === "settings");
-  const approvals = pendingApprovalsCount > 0 || settingsItems.some((item) => item.id === "approvals");
+  const approvals = pendingApprovalsCount !== undefined && pendingApprovalsCount > 0 || settingsItems.some((item) => item.id === "approvals");
   const current = findActiveEntry([...nav], pathname, { homeHref: "/" });
 
+  const items = nav.filter(g => g.group !== "Settings").flatMap(g => g.items);
+  const group = (...ids: string[]) => ids.flatMap(id => items.filter(item => item.id === id).map(frameItem));
+  const parent = items.find(item => item.children?.some(child => isWithin(child.href, pathname)) || item.href === pathname);
+  const pages = parent?.children && parent.id !== "analytics" ? [
+    ...(parent.id === "content" ? [] : [{ id: parent.id, label: parent.id === "finance" ? "Summary" : parent.label, href: parent.href }]),
+    ...parent.children.map(child => child.id === given?.tabCount?.id ? { ...child, count: given.tabCount.value, showZero: true } : child),
+  ] : [];
+  const inventoryList = ["/inventory/levels", "/inventory/purchase-orders", "/inventory/transfers", "/inventory/waitlist"].includes(pathname);
+  const groupEditor = pathname === "/segments" && (searchParams.has("id") || searchParams.has("new"));
+  const tab = groupEditor || given?.hideTabs ? undefined : pages.find(item => item.href === (inventoryList ? "/inventory" : pathname));
   const frameNav: FrameNav = inSettings
     ? {
         kind: "list",
         label: "Settings",
         // On a phone the settings list is a page of its own, so a settings page goes back to it first.
-        back: phone && !settingsIndex ? { label: "Back to Settings", href: settingsHref } : { label: "Back to admin", href: returnHref },
+        back: phone && !settingsIndex ? { label: "Back to Settings", href: settingsHref } : { label: "Commerce", href: returnHref },
         children: <div ref={setSettingsColumn} className="h-full" />,
       }
     : {
         kind: "menu",
-        ...(current ? { currentId: current.id } : {}),
+        ...(pathname === "/approvals" ? { currentId: "home" } : (parent ?? current) ? { currentId: (parent ?? current)!.id } : {}),
         groups: [
-          { items: nav.filter((g) => g.group !== "Settings").flatMap((g) => g.items.map(frameItem)) },
+          { items: group("home", "orders", "products", "customers") },
+          { label: "Sell", items: group("discounts", "content", "markets", "marketing") },
+          { label: "Money", items: group("finance", "analytics") },
           ...(approvals
-            ? [{ items: [{ id: "approvals", label: "Approvals", href: pendingApprovalsCount > 0 ? PENDING_APPROVALS : "/approvals", icon: "check" as const, ...(approvalsBadge !== undefined ? { count: approvalsBadge } : {}) }] }]
+            ? [{ items: [{ id: "approvals", label: "Approvals", href: pendingApprovalsCount !== undefined && pendingApprovalsCount > 0 ? PENDING_APPROVALS : "/approvals", icon: "check" as const, countLoading: pendingApprovalsCount === undefined, ...(typeof approvalsBadge === "number" ? { count: approvalsBadge } : {}) }] }]
             : []),
         ],
         ...(settings ? { settings: { id: settings.id, label: "Store settings", href: settings.href } } : {}),
@@ -423,53 +320,53 @@ function AdminShellFrame({
 
   return (
     <TooltipProvider>
-      <FrameSlotsProvider setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore}>
+      <FrameSlotsProvider setNotice={setNotice} actions={actions} badges={badges} setPage={setPage} settingsColumn={settingsColumn} setSettingsHref={setSettingsHref} isShadowStore={isShadowStore}>
+        <LargeCounts.Provider value={{
+          ...(ordersBadge === "999+" ? { "/orders": `${formatInt(openOrdersCount)} open unfulfilled orders` } : {}),
+          ...(approvalsBadge === "999+" ? { [PENDING_APPROVALS]: `${formatInt(pendingApprovalsCount)} pending approvals` } : {}),
+        }}>
         <AppFrame
+          {...(notice && !isShadowStore && !notice.onDismiss ? { notice: { ...notice, text: [notice.lead, notice.text].filter(Boolean).join(" ") } } : {})}
           appSlug="commerce"
           appName="Commerce"
           console={consoleFrame}
           nav={frameNav}
-          title={bar.title}
-          {...(bar.back ? { back: bar.back } : {})}
-          store={{ kind: "fixed", name: storeName, host: "archway" }}
-          search={{ label: "Search store", shortcut: "⌘K", onOpen: openSearch }}
-          {...(pendingApprovalsCount > 0 ? { approvals: { href: PENDING_APPROVALS, count: pendingApprovalsCount } } : {})}
+          {...(consoleFrame === "loading" ? {} : { organizationName: organizationName ?? storeName })}
+          title={tab && parent && pathname !== "/subscriptions" ? parent.label : bar.title}
+          actions={{ content: <div ref={setActions} className="flex min-w-0 flex-wrap items-center justify-end gap-2 empty:hidden" /> }}
+          titleBadge={<div ref={setBadges} className="flex flex-wrap items-center gap-2 empty:hidden" />}
+          {...(tab ? { tabs: { pages, currentId: tab.id } } : {})}
+          {...(!tab && bar.back ? { back: bar.back } : {})}
+          {...(showStore ? { store: {
+            kind: "fixed" as const, name: activeConsoleStore?.name ?? storeName, host: activeConsoleStore?.host ?? "archway",
+          } } : {})}
+          search={{ label: "Search Commerce", shortcut: "⌘K", onSearchApp: search }}
+          {...(pendingApprovalsCount !== undefined && pendingApprovalsCount > 0 ? { approvals: { href: PENDING_APPROVALS, count: pendingApprovalsCount } } : {})}
           account={{
             name: resolveAccountDisplayName(accountName),
+            ...(accountEmail ? { email: accountEmail } : {}),
+            theme,
             items: [
-              storeAction,
-              { label: dark ? "Use light mode" : "Use dark mode", onSelect: toggleTheme },
-              { label: "Sign out", onSelect: () => signOutForm.current?.requestSubmit() },
+              ...(storeAction ? [{ ...storeAction, icon: "store" as const }] : []),
+              { label: "Sign out", icon: "arrow", onSelect: () => requestLeave(() => signOutForm.current?.requestSubmit()) },
             ],
           }}
           LinkComponent={FrameLink}
           mainId="admin-main"
         >
-          {isShadowStore && (
-            <div
-              role="status"
-              data-testid="shadow-store-banner"
-              className="mb-3 flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-warning/30 bg-[var(--ds-warning-soft)] px-3 py-2 text-xs text-warning"
-            >
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-warning/15 px-2 py-0.5 font-semibold tracking-tight text-warning">
-                <span className="size-1.5 rounded-full bg-[var(--ds-warning-dot)]" aria-hidden />
-                Shadow
-              </span>
-              <span className="font-medium">
-                Shadow store — live emails, shipments, and webhooks are fenced.
-              </span>
-            </div>
-          )}
+          {inSettings && !phone && !bar.back && <PageActions back={null} />}
+          {isShadowStore && <PageWarning lead="Test store" text="Live emails, shipments and events are paused." />}
+          {notice && (isShadowStore || notice.onDismiss) && <PageWarning {...notice} />}
           {children}
         </AppFrame>
+        </LargeCounts.Provider>
         <form ref={signOutForm} method="post" action={signOutAction} hidden />
-        <CommandSearchDialog open={searchOpen} onOpenChange={setSearchOpen} nav={nav} commands={commands} returnFocusRef={searchReturnFocusRef} />
       </FrameSlotsProvider>
     </TooltipProvider>
   );
 }
 
-const SETTINGS_PAGES = ["/settings", "/users", "/keys", "/approvals"];
+const SETTINGS_PAGES = ["/settings", "/users", "/keys"];
 
 export function AdminShell(props: AdminShellClientProps) {
   const pathname = usePathname() ?? "/";
@@ -478,5 +375,16 @@ export function AdminShell(props: AdminShellClientProps) {
     <SettingsReturnProvider inSettings={inSettings}>
       <AdminShellFrame {...props} inSettings={inSettings} />
     </SettingsReturnProvider>
+  );
+}
+
+function PageWarning({ lead, text, action, onDismiss }: PageNotice) {
+  return (
+    <div role="status" className="aui-frame__notice">
+      <TriangleAlert size={16} aria-hidden className="shrink-0 text-warning" />
+      <span>{lead && <strong>{lead}</strong>} {text}</span>
+      {action && <button type="button" className="aui-frame-button" disabled={action.disabled} onClick={() => action.onSelect()}>{action.label}</button>}
+      {onDismiss && <button type="button" className="aui-frame-button" onClick={onDismiss}>Dismiss</button>}
+    </div>
   );
 }

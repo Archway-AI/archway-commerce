@@ -1,7 +1,4 @@
-/**
- * When the person last chose a settings page or the way back to one, and the link in the title bar or menu they used. Users and permissions and
- * Approvals open under their own layout, which mounts a second settings list, so this is not a ref.
- */
+/** The frame and the settings menu can unmount across a navigation. Keep the pending focus request across layouts. */
 let choice: { at: number; link: Element | null } = { at: 0, link: null };
 
 export function markSettingsChoice(link: Element | null = null) {

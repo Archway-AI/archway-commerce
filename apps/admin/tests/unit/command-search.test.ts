@@ -13,9 +13,9 @@ describe("command search", () => {
       { id: "order:o1", label: "Order #1042", subtitle: "Ada Lovelace · $42.50", href: "/orders/1042", group: "Orders" },
     ]);
     expect(mapProductResults([
-      { id: "p1", title: "Storybook", status: "active", vendor: "Magic Story" },
+      { id: "p1", title: "Storybook", status: "active", vendor: "Studio North" },
     ])).toEqual([
-      { id: "product:p1", label: "Storybook", subtitle: "active · Magic Story", href: "/products/p1", group: "Products" },
+      { id: "product:p1", label: "Storybook", subtitle: "Active · Studio North", href: "/products/p1", group: "Products" },
     ]);
     expect(mapCustomerResults([
       { id: "c1", firstName: "Grace", lastName: "Hopper", email: "grace@example.com", redacted: false },
@@ -23,6 +23,12 @@ describe("command search", () => {
     ])).toEqual([
       { id: "customer:c1", label: "Grace Hopper", subtitle: "grace@example.com", href: "/customers/c1", group: "Customers" },
     ]);
+  });
+
+  it("offers create actions when the search is empty", () => {
+    const create = { id: "create", label: "Create discount", href: "/discounts/new", group: "Create" };
+    const page = { id: "all", label: "Discounts", href: "/discounts", group: "Pages" };
+    expect(mergeCommandEntries([page, create], [], " ")).toEqual([{ ...create, group: "Do" }]);
   });
 
   it("places live records ahead of matching pages when query has 2+ chars", () => {
@@ -45,4 +51,16 @@ describe("command search", () => {
     const results = await searchLiveRecords("ada", new AbortController().signal);
     expect(results.map((r) => r.id)).toEqual(["order:o1", "customer:c1"]);
   });
+});
+
+it("offers only available creation actions before typing", () => {
+  const create = { id: "new", href: "/products/new", label: "Add product", group: "Create" };
+  const page = { id: "home", href: "/", label: "Home", group: "Pages" };
+  expect(mergeCommandEntries([page, create], [], " ")).toEqual([{ ...create, group: "Do" }]);
+});
+
+it("empty search groups start actions under Do, while typed searches keep their kinds", () => {
+  const actions = [{ id: "create", label: "Create order", group: "Create", href: "/drafts/new" }];
+  expect(mergeCommandEntries(actions, [], " ")).toEqual([{ ...actions[0], group: "Do" }]);
+  expect(mergeCommandEntries(actions, [], "order")).toEqual(actions);
 });

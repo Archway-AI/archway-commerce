@@ -6,8 +6,8 @@ export type DiscountType = "product" | "bxgy" | "order" | "shipping";
 
 export const DISCOUNT_TYPES: readonly { type: DiscountType; label: string; hint: string }[] = [
   { type: "product", label: "Amount off products", hint: "Discount specific products or collections of products" },
-  { type: "bxgy", label: "Buy X get Y", hint: "Discount products based on a customer's purchase" },
-  { type: "order", label: "Amount off order", hint: "Discount the total order amount" },
+  { type: "bxgy", label: "Buy one and get one", hint: "Discount products based on a customer's purchase" },
+  { type: "order", label: "Amount off the order", hint: "Discount the total order amount" },
   { type: "shipping", label: "Free shipping", hint: "Offer free shipping on an order" },
 ];
 

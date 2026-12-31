@@ -16,8 +16,8 @@ export type BulkOperation = {
   status: BulkOperationStatus;
   errorCode: string | null;
   query: string;
-  objectCount: number;
-  rootObjectCount: number;
+  objectCount: number | null;
+  rootObjectCount: number | null;
   fileSize: number | null;
   appId: string | null;
   createdAt: string;
@@ -41,12 +41,12 @@ export function truncateQuery(query: string, max = QUERY_PREVIEW_LENGTH): string
 export const canCancel = (status: BulkOperationStatus): boolean => status === "created" || status === "running";
 
 export const statusTone = (status: BulkOperationStatus): BadgeTone => ({
-  created: "neutral", running: "info", canceling: "warning", canceled: "neutral", completed: "success", failed: "danger", expired: "warning",
+  created: "neutral", running: "warning", canceling: "warning", canceled: "neutral", completed: "success", failed: "danger", expired: "warning",
 } satisfies Record<BulkOperationStatus, BadgeTone>)[status];
 
 const isStatus = (value: unknown): value is BulkOperationStatus => BULK_OPERATION_STATUSES.includes(value as BulkOperationStatus);
 const orNull = (value: unknown): string | null => (typeof value === "string" ? value : null);
-const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
 /** The runs in the engine's answer, in its order. A shape that is not a list is null; an entry that is not a run is dropped. */
 export function readBulkOperations(data: unknown): BulkOperation[] | null {
@@ -72,6 +72,8 @@ export type BulkOperationRow = {
   /** Why a failed run failed, as the engine's code. */
   errorCode: string | null;
   objects: string;
+  rows: string;
+  started: string;
   fileSize: string;
   created: string;
   completed: string;
@@ -85,7 +87,9 @@ export const bulkOperationRow = (op: BulkOperation, timeZone?: string): BulkOper
   type: op.type,
   status: op.status,
   errorCode: op.errorCode,
-  objects: `${op.objectCount.toLocaleString("en-US")} / ${op.rootObjectCount.toLocaleString("en-US")}`,
+  objects: `${op.objectCount?.toLocaleString("en-US") ?? "—"} / ${op.rootObjectCount?.toLocaleString("en-US") ?? "—"}`,
+  rows: op.objectCount?.toLocaleString("en-US") ?? "—",
+  started: formatDateTime(op.startedAt, timeZone),
   fileSize: op.fileSize === null ? "—" : formatFileSize(op.fileSize),
   created: formatDateTime(op.createdAt, timeZone),
   completed: formatDateTime(op.completedAt, timeZone),

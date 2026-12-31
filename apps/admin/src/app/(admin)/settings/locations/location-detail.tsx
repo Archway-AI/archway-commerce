@@ -1,22 +1,21 @@
 "use client";
 
-import { MoreHorizontal } from "lucide-react";
+
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { Field, SaveNotice, SelectInput, TextInput, saveSettings, useSettingsForm } from "../../../../components/settings-kit.tsx";
-import { EditDialog, SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
-import { NoticeBanner, SectionCard } from "../../../../components/settings-screen.tsx";
+
+import { NoticeBanner, Pill, SectionCard } from "../../../../components/settings-screen.tsx";
 import { SaveBar } from "../../../../components/save-bar.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../../../components/ui/dialog.tsx";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../../components/ui/dropdown-menu.tsx";
 import { Switch } from "../../../../components/ui/switch.tsx";
 import { BUTTON_SECONDARY } from "../../../../components/page.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import type { Option } from "../../../../lib/general-form.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
 import { AddressFields } from "./address-fields.tsx";
-import { addressFields, addressLine, locationChanges, locationValues, type LocationValues } from "./location-values.ts";
+import { addressFields, locationChanges, locationValues, type LocationValues } from "./location-values.ts";
 
 export type LocationRecord = {
   id: string;
@@ -30,60 +29,67 @@ export type LocationRecord = {
 };
 
 /** The form keeps the address flat, one key per field, so the save bar can tell which field changed. */
-type Values = { name: string; fulfillsOnlineOrders: boolean } & LocationValues["address"];
+type Values = { phone: string; name: string; fulfillsOnlineOrders: boolean } & LocationValues["address"];
 const nested = (v: Values): LocationValues => ({
   name: v.name, fulfillsOnlineOrders: v.fulfillsOnlineOrders,
   address: Object.fromEntries(addressFields.map((key) => [key, v[key]])) as LocationValues["address"],
 });
-const flatten = (v: LocationValues): Values => ({ name: v.name, fulfillsOnlineOrders: v.fulfillsOnlineOrders, ...v.address });
+const flatten = (v: LocationValues): Values => ({ phone: "", name: v.name, fulfillsOnlineOrders: v.fulfillsOnlineOrders, ...v.address });
 
-export function LocationDetailForm({ location, countries }: { location: LocationRecord; countries: Option[] }) {
+export function LocationDetailForm({ location, countries, defaultName }: { location: LocationRecord; countries: Option[]; defaultName?: string | undefined }) {
   const opened = flatten(locationValues(location));
-  const form = useSettingsForm<Values>(opened, (current) =>
-    saveSettings(`/locations/${location.id}`, "PATCH", locationChanges(nested(current), nested(opened))));
+  const form = useSettingsForm<Values>(opened, (current, changed) => {
+    const patch = locationChanges(nested(current), nested(opened));
+    if (changed.includes("phone") && current.phone.trim()) patch.address = { ...patch.address, phone: current.phone.trim() };
+    return saveSettings(`/locations/${location.id}`, "PATCH", patch);
+  });
   const v = form.values;
   const err = form.fieldErrors;
-  const [editing, setEditing] = useState<Values | null>(null);
-  const countryName = countries.find((c) => c.value === v.countryCode && c.value !== "")?.label ?? "";
-  const cancel = () => {
-    if (editing) for (const key of addressFields) form.set(key, editing[key]);
-    setEditing(null);
-  };
   const addressError = err.address ?? err["address.countryCode"];
 
   return (
     <div className="space-y-4">
-      <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.location.update" />
+      <SaveBar alwaysVisible dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.location.update" />
       <SaveNotice outcome={form.outcome} onReload={form.reload} />
 
-      <SectionCard>
-        <Field id="location-name" label="Name" error={err.name}>
+      <SectionCard title="Details">
+        <Field id="location-name" label="Location name" error={err.name}>
           <TextInput id="location-name" value={v.name} onChange={(x) => form.set("name", x)} error={err.name} />
         </Field>
-        <SummaryList>
-          <SummaryRow label="Address" value={addressLine(v, countryName) || "No address"} onClick={() => setEditing(v)} />
-        </SummaryList>
+        <AddressFields expanded idPrefix="location-address" address={nested(v).address} countries={countries} error={(key) => (key === "countryCode" ? err["address.countryCode"] ?? null : err[`address.${key}`] ?? null)}
+          onChange={(key, value) => form.set(key, value)} />
+        <Field id="location-phone" label="Phone" help="Leave blank to keep the current number." error={err["address.phone"]}>
+          <input type="tel" id="location-phone" value={v.phone} className="w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm" onChange={e => form.set("phone", e.target.value)} />
+        </Field>
         {addressError ? <p role="alert" className="text-xs text-danger">{addressError}</p> : null}
+      </SectionCard>
+      <SectionCard title="Fulfillment">
         <div className="flex items-start justify-between gap-3">
           <label htmlFor="location-fulfills" className="min-w-0 cursor-pointer">
-            <span className="block text-sm font-medium text-fg">Fulfill online orders from this location</span>
-            <span className="block text-xs text-muted">Use inventory at this location to fulfill online orders</span>
+            <span className="block text-sm font-medium text-fg">Fulfills online orders</span>
+            <span className="block text-[13px] text-muted">Stock here can be sold online.</span>
           </label>
           <Switch id="location-fulfills" checked={v.fulfillsOnlineOrders} onCheckedChange={(on) => form.set("fulfillsOnlineOrders", on)} />
         </div>
+        <div className="flex items-center justify-between gap-3 border-t border-line pt-3 text-sm">
+          <div>
+            <p className="font-medium">Default location</p>
+            <p className="text-[13px] text-muted">Used when no other location is chosen.</p>
+          </div>
+          {location.isDefault || defaultName
+            ? <Pill tone="success">{location.isDefault ? "This is the default" : `${defaultName} is the default`}</Pill>
+            : <span>No</span>}
+        </div>
+        {location.isDefault && <p className="text-xs text-muted">To deactivate this location, first make another active location the default.</p>}
       </SectionCard>
 
-      <EditDialog open={editing !== null} title="Edit address" onCancel={cancel} onDone={() => setEditing(null)} wide>
-        <AddressFields idPrefix="location-address" address={nested(v).address} countries={countries} error={(key) => (key === "countryCode" ? err["address.countryCode"] ?? null : err[`address.${key}`] ?? null)}
-          onChange={(key, value) => form.set(key, value)} />
-      </EditDialog>
+
     </div>
   );
 }
 
 /**
- * The page's status actions. An active location that is not the default: "More actions" with Make default and Deactivate location.
- * An inactive location: Activate location. The default location has none (the engine refuses to deactivate it; another location is made default instead).
+ * Only active, non-default locations can be deactivated.
  * The page reloads after each change, so this stays mounted for every location: the answer to Make default or Activate shows here, and the
  * "Location deactivated." answer stays in its dialog until the user chooses Done.
  */
@@ -95,39 +101,35 @@ export function LocationActions({ location, targets = [] }: { location: Pick<Loc
   const [open, setOpen] = useState(false);
   // A location that holds stock moves it to the one chosen here (the engine's locationDeactivate refuses a location that holds stock when no destination is sent).
   const hasStock = onHand > 0;
-  const [destination, setDestination] = useState(targets[0]?.id ?? "");
+  const [destination, setDestination] = useState("");
   const { run, busy, notice } = useSettingsWrite(retry);
   const finished = notice?.kind === "ok" || notice?.kind === "pending";
   return (
     <div className="flex flex-wrap items-center justify-end gap-1.5">
       <NoticeBanner notice={status.notice} />
       {active && !isDefault && (
-        <DropdownMenu modal={false}>
-          <DropdownMenuTrigger asChild>
-            <button type="button" className={BUTTON_SECONDARY}>More actions <MoreHorizontal className="size-3.5" aria-hidden /></button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem data-archway-action="cm.location.set_default" disabled={status.busy}
-              onSelect={() => void status.run(`/locations/${id}/make-default`, { method: "POST", body: {} }, `${name} is now your default location.`)}>Make default</DropdownMenuItem>
-            <DropdownMenuItem destructive onSelect={() => setOpen(true)}>Deactivate location</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <>
+          <button type="button" className={BUTTON_SECONDARY} data-archway-action="cm.location.set_default" disabled={status.busy}
+            onClick={() => void status.run(`/locations/${id}/make-default`, { method: "POST", body: {} }, `${name} is now your default location.`)}>Make default</button>
+          <button type="button" className={BUTTON_SECONDARY} disabled={status.busy} onClick={() => setOpen(true)}>Deactivate</button>
+        </>
       )}
       {!active && (
         <Button type="button" variant="secondary" data-archway-action="cm.location.activate" disabled={status.busy}
           onClick={() => void status.run(`/locations/${id}/activate`, { method: "POST", body: {} }, "Location activated.")}>Activate location</Button>
       )}
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent aria-describedby={undefined}>
-          <DialogHeader><DialogTitle>Deactivate location</DialogTitle></DialogHeader>
-          <div className="space-y-3 p-4">
+        <DialogContent aria-describedby={undefined} showClose={false} className="max-w-[520px]">
+          <DialogHeader><DialogTitle>Deactivate {name}?</DialogTitle></DialogHeader>
+          <div className="space-y-3">
             {notice && <NoticeBanner notice={notice} />}
-            {!finished && <p className="text-sm">Deactivate {name}? This location will stop fulfilling orders.</p>}
+            {!finished && <p className="text-sm text-muted">{hasStock ? "Choose where to move the stock before deactivating." : "This location will stop fulfilling orders."}</p>}
             {!finished && hasStock && (targets.length > 0 ? (
-              <Field id="deactivate-destination" label={`Move its ${onHand.toLocaleString("en-US")} units on hand to`}>
-                <SelectInput id="deactivate-destination" value={destination} onChange={setDestination} options={targets.map((t) => ({ value: t.id, label: t.name }))} />
+              <Field id="deactivate-destination" label="Move stock to">
+                <SelectInput id="deactivate-destination" value={destination} onChange={setDestination} options={[{ value: "", label: "Choose an active location" }, ...targets.map((t) => ({ value: t.id, label: t.name }))]} />
               </Field>
             ) : <p className="text-sm text-danger">This location holds stock and no other location is active to take it. Activate another location first.</p>)}
+            {!finished && hasStock && <p className="flex justify-between px-4 py-3 text-[13px] text-muted">Units in stock <span className="text-fg">{onHand.toLocaleString("en-US")}</span></p>}
           </div>
           <DialogFooter className="flex-wrap">
             {finished ? (
@@ -136,7 +138,7 @@ export function LocationActions({ location, targets = [] }: { location: Pick<Loc
             ) : (
               <>
                 <Button type="button" variant="secondary" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
-                <Button type="button" variant="destructive" data-archway-action="cm.location.deactivate" disabled={busy || (hasStock && !destination)}
+                <Button type="button" variant="default" data-archway-action="cm.location.deactivate" disabled={busy || (hasStock && !targets.some(t => t.id === destination))}
                   onClick={() => void run(`/locations/${id}/deactivate`, { method: "POST", body: hasStock ? { destinationLocationId: destination } : {} }, "Location deactivated.")}>Deactivate</Button>
               </>
             )}

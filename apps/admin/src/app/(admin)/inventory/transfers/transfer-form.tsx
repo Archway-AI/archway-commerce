@@ -1,6 +1,8 @@
 "use client";
 
 import { Trash2 } from "lucide-react";
+import { TitleSlot } from "../../../../components/frame-page.tsx";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -33,9 +35,12 @@ export function TransferForm({
   const [origin, setOrigin] = useState(transfer?.originLocationId ?? locations[0]?.id ?? "");
   const [destination, setDestination] = useState(transfer?.destinationLocationId ?? "");
   const [lines, setLines] = useState<Line[]>(initialLines);
+  const [editSummary, setEditSummary] = useState(!transfer);
   const [reference, setReference] = useState(transfer?.referenceName ?? "");
   const [tags, setTags] = useState((transfer?.tags ?? []).join(", "));
   const [note, setNote] = useState(transfer?.note ?? "");
+  const draft = JSON.stringify({ origin, destination, reference, note, tags, lines });
+  const [original] = useState(draft);
   const [problem, setProblem] = useState<string | null>(null);
 
   const [search, setSearch] = useState("");
@@ -88,13 +93,23 @@ export function TransferForm({
   }
 
   return (
-    <form
+    <form id="transfer-draft"
       onSubmit={(e) => {
         e.preventDefault();
         void save();
       }}
       className="space-y-4"
     >
+      <LeaveGuard dirty={draft !== original} />
+      <TitleSlot>
+        <Link href={mode === "edit" && transfer ? `/inventory/transfers/${transfer.id}` : "/inventory/transfers"} className={btn.secondary}>
+          Discard
+        </Link>
+        <button form="transfer-draft" type="submit" disabled={busy} className={btn.primary}>
+          {busy ? "Saving…" : mode === "create" ? "Save transfer" : "Save"}
+        </button>
+      </TitleSlot>
+      <p className="text-sm text-muted">{transfer && <>Created {new Date(transfer.dateCreated).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}. </>}Saving a draft does not put stock in transit.</p>
       <NoticeBanner notice={notice} />
       {problem && (
         <div role="alert" className="banner banner-err">
@@ -104,7 +119,7 @@ export function TransferForm({
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <section className={`${card} p-4`}>
-            <h2 className="mb-3 text-sm font-semibold text-fg">Origin and destination</h2>
+            <h2 className="-mx-4 -mt-4 mb-3 border-b border-line px-4 py-3 text-sm font-medium text-fg">Origin and destination</h2>
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <label htmlFor="tf-origin" className={label}>
@@ -135,9 +150,9 @@ export function TransferForm({
           </section>
 
           <section className={card}>
-            <div className="border-b border-line p-4">
-              <h2 className="mb-3 text-sm font-semibold text-fg">Add products</h2>
-              <div className="relative">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
+              <h2 className="text-sm font-medium text-fg">Items</h2>
+              <div className="relative w-full sm:w-60">
                 <input
                   type="search"
                   aria-label="Search products"
@@ -155,7 +170,7 @@ export function TransferForm({
                       <li key={item.inventoryItemId} role="option" aria-selected={false}>
                         <button type="button" onClick={() => add(item)} className="flex w-full items-center justify-between gap-3 px-3 min-h-8 py-1 text-left hover:bg-hover">
                           <ProductCell url={item.imageUrl} title={item.productTitle} variant={hasRealVariant(item.variantTitle) ? item.variantTitle : null} sku={item.sku} />
-                          <span className="shrink-0 text-xs text-muted">{availableAtOrigin(item)} available</span>
+                          <span className="shrink-0 text-xs text-muted">{availableAtOrigin(item)} ready to sell</span>
                         </button>
                       </li>
                     ))}
@@ -169,10 +184,11 @@ export function TransferForm({
               <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
                 <table aria-label="Products to transfer" className="w-full border-collapse text-left text-sm">
                   <thead>
-                    <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">
+                    <tr className="border-b border-line whitespace-nowrap text-xs text-muted [&_th]:font-normal">
                       <th className="min-w-40 px-3 py-2">Product</th>
-                      <th className="px-3 py-2 text-right">Available at origin</th>
+                      <th className="px-3 py-2">SKU</th>
                       <th className="w-32 px-3 py-2 text-right">Quantity</th>
+                      {transfer && ["Received", "Rejected", "On the way"].map(label => <th key={label} className="px-2 py-2 text-right">{label}</th>)}
                       <th className="w-10 px-3 py-2">
                         <span className="sr-only">Remove</span>
                       </th>
@@ -181,12 +197,14 @@ export function TransferForm({
                   <tbody className="divide-y divide-line">
                     {lines.map((l) => {
                       const available = availableAtOrigin(l.item);
+                      const saved = transfer?.lineItems.find(row => row.inventoryItemId === l.item.inventoryItemId);
                       return (
                         <tr key={l.item.inventoryItemId}>
                           <td className="px-3 py-1.5">
-                            <ProductCell url={l.item.imageUrl} title={l.item.productTitle} variant={hasRealVariant(l.item.variantTitle) ? l.item.variantTitle : null} sku={l.item.sku} />
+                            <ProductCell url={l.item.imageUrl} title={l.item.productTitle} variant={hasRealVariant(l.item.variantTitle) ? l.item.variantTitle : null} />
+                            <span className="text-xs text-muted">{available} ready to sell at origin</span>
                           </td>
-                          <td className="px-3 py-1.5 text-right tabular-nums text-muted">{available}</td>
+                          <td className="px-3 py-1.5 whitespace-nowrap text-muted">{l.item.sku ?? "—"}</td>
                           <td className="px-3 py-1.5 text-right">
                             <input
                               type="number"
@@ -200,8 +218,13 @@ export function TransferForm({
                               }}
                               className={`${input} w-24 text-right tabular-nums`}
                             />
-                            {l.quantity > available ? <p className="mt-0.5 text-xs text-warning">More than is available</p> : null}
+                            {l.quantity > available ? <p className="mt-0.5 text-xs text-warning">More than is ready to sell</p> : null}
                           </td>
+                          {transfer && <>
+                            <td className="px-2 text-right">{saved?.receivedQuantity ?? "—"}</td>
+                            <td className="px-2 text-right">{saved?.rejectedQuantity ?? "—"}</td>
+                            <td className="px-2 text-right">{saved ? Math.max(0, saved.shippedQuantity - saved.receivedQuantity - saved.rejectedQuantity) : "—"}</td>
+                          </>}
                           <td className="px-3 py-1.5 text-right">
                             <button
                               type="button"
@@ -223,7 +246,22 @@ export function TransferForm({
         </div>
 
         <aside className={`${card} h-fit space-y-3 p-4`}>
-          <h2 className="text-sm font-semibold text-fg">Additional details</h2>
+          <h2 className="-mx-4 -mt-4 border-b border-line px-4 py-3 text-sm font-medium text-fg">Summary
+            {transfer && <button type="button" className="float-right text-[13px] text-muted" onClick={() => setEditSummary(!editSummary)}>
+              {editSummary ? "Done" : "Edit summary"}
+            </button>}
+          </h2>
+          <dl className="grid grid-cols-[auto_1fr] gap-2 text-sm [&_dt]:text-[13px] [&_dt]:text-muted [&_dd]:text-right">
+            <dt>Origin</dt><dd>{locations.find(l => l.id === origin)?.name ?? "Not known"}</dd>
+            <dt>Destination</dt><dd>{locations.find(l => l.id === destination)?.name ?? "Not known"}</dd>
+            <dt>Status</dt><dd>Draft</dd>
+            {!editSummary && <>
+              <dt>Reference number</dt><dd className="break-all">{reference || "—"}</dd>
+              <dt>Tags</dt><dd className="break-all">{tags || "—"}</dd>
+              <dt>Note</dt><dd className="break-all">{note || "—"}</dd>
+            </>}
+          </dl>
+          {editSummary && <>
           <div>
             <label htmlFor="tf-reference" className={label}>
               Reference number
@@ -242,17 +280,11 @@ export function TransferForm({
             </label>
             <textarea id="tf-note" value={note} onChange={(e) => setNote(e.target.value)} rows={3} className={input} />
           </div>
+          </>}
         </aside>
       </div>
 
-      <div className="flex justify-end gap-2">
-        <Link href={mode === "edit" && transfer ? `/inventory/transfers/${transfer.id}` : "/inventory/transfers"} className={btn.secondary}>
-          Discard
-        </Link>
-        <button type="submit" disabled={busy} className={btn.primary}>
-          {busy ? "Saving…" : mode === "create" ? "Save transfer" : "Save changes"}
-        </button>
-      </div>
+
     </form>
   );
 }

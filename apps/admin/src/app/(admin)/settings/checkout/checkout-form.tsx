@@ -1,8 +1,11 @@
 "use client";
 
+import { Disclosure, RadioGroup, Switch } from "@archwayai/ui/ui";
+import { TriangleAlert } from "lucide-react";
+import { expandDetails } from "../../../../components/expand-details.ts";
 import Link from "next/link";
-import { CheckboxRow, Field, SaveNotice, SelectInput, TextInput, saveSettings, saveVersioned, useHeldVersions, useSettingsForm, type SaveOutcome } from "../../../../components/settings-kit.tsx";
-import { SectionCard } from "../../../../components/settings-screen.tsx";
+import { CheckboxRow, Field, SaveNotice, SelectInput, TextInput, usePartSave, useHeldVersions, useSettingsForm } from "../../../../components/settings-kit.tsx";
+import { Pill, SectionCard, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { SaveBar } from "../../../../components/save-bar.tsx";
 import { Button } from "../../../../components/ui/button.tsx";
 import type { CheckoutSettingsResponse, CustomerAccountSettingsResponse, SettingsPageView } from "../../../../lib/settings-types.ts";
@@ -32,6 +35,13 @@ function basisPoints(input: string) {
   return match ? Number(match[1] + (match[2] ?? "").padEnd(2, "0")) : 0;
 }
 
+export function tipPresetError(text: string) {
+  const values = text.split(",").map(basisPoints);
+  if (values.length > 4 || new Set(values).size !== values.length || values.some(value => value < 1 || value > 5000)) {
+    return "Use up to four different percentages from 0.01 to 50.";
+  }
+}
+
 const percentage = (bps: string) => bps.padStart(3, "0").replace(/(\d{2})$/, ".$1").replace(/\.?0+$/, "");
 const checkoutKey = (key: keyof Values) => key !== "customerAccounts" && !key.startsWith("tipping");
 
@@ -54,33 +64,6 @@ export function checkoutPatch(current: Values, changed: (keyof Values)[], expect
   }
   return { ...patch, expectedVersion };
 }
-async function saveCheckout(current: Values, changed: (keyof Values)[], versions: Versions, onVersion: (which: keyof Versions, version: number) => void): Promise<SaveOutcome> {
-  const results: SaveOutcome[] = [];
-  const kept: string[] = [];
-  const step = async (keys: (keyof Values)[], run: () => Promise<SaveOutcome>) => {
-    const result = await run();
-    results.push(result);
-    if (result.kind === "saved" || result.kind === "approval") kept.push(...keys);
-    return result.kind === "saved" || result.kind === "approval";
-  };
-  let ok = true;
-  const checkoutKeys = changed.filter(checkoutKey);
-  const tippingKeys = changed.filter(key => key.startsWith("tipping"));
-  if (tippingKeys.length) {
-    ok = await step(tippingKeys, () => saveSettings("/settings", "PATCH", tippingPatch(current, tippingKeys)));
-  }
-  if (ok && checkoutKeys.length) {
-    ok = await step(checkoutKeys, () => saveVersioned("/checkout-settings", "PATCH", checkoutPatch(current, checkoutKeys, versions.checkout), "checkout", onVersion));
-  }
-  if (ok && changed.includes("customerAccounts") && current.customerAccounts && versions.accounts !== null) {
-    await step(["customerAccounts"], () => saveVersioned("/customer-account/settings", "PATCH", { customerAccounts: current.customerAccounts, expectedVersion: versions.accounts }, "accounts", onVersion));
-  }
-  const failed = results.find((r) => r.kind === "error" || r.kind === "conflict");
-  if (failed?.kind === "error") return kept.length ? { ...failed, applied: kept } : failed;
-  if (failed) return failed;
-  return results.find((r) => r.kind === "approval") ?? { kind: "saved" };
-}
-
 export function CheckoutForm({ settings, accounts, tipping }: { settings: CheckoutSettingsResponse; tipping: SettingsPageView["settings"] | null; accounts: CustomerAccountSettingsResponse | null }) {
   const { version, emailMarketingPreselectCountries, ...preferences } = settings;
   // The legacy preference was informational. Only shop settings authorize collecting tips.
@@ -97,48 +80,75 @@ export function CheckoutForm({ settings, accounts, tipping }: { settings: Checko
     ...(emailMarketingPreselectCountries ? { emailMarketingPreselectCountries: emailMarketingPreselectCountries.join(", ") } : {}),
   };
   const { held, onVersion } = useHeldVersions<Versions>({ checkout: version, accounts: accounts?.version ?? null });
-  const form = useSettingsForm<Values>(opened, (current, changed) => saveCheckout(current, changed, held, onVersion));
+  const save = usePartSave();
+  const form = useSettingsForm<Values>(opened, (current, changed) => save([
+    { label: "Tipping", keys: changed.filter(key => key.startsWith("tipping")), path: "/settings", body: tippingPatch(current, changed) },
+    { label: "Checkout", keys: changed.filter(checkoutKey), path: "/checkout-settings",
+      body: checkoutPatch(current, changed, held.checkout), version: next => onVersion("checkout", next) },
+    { label: "Sign-in", keys: changed.filter(key => key === "customerAccounts"), path: "/customer-account/settings",
+      body: { customerAccounts: current.customerAccounts, expectedVersion: held.accounts }, version: next => onVersion("accounts", next) },
+  ]));
   // Unticking goes back to what the form holds as saved, unless that is REQUIRED (then it is OPTIONAL): ticking and unticking from DISABLED is no edit.
   const saved = form.base.customerAccounts;
   const untick: Accounts = saved === "REQUIRED" || saved === null ? "OPTIONAL" : saved;
   const v = form.values;
   const actions = v.orderActions;
+  const presetError = form.changed.includes("tippingPresets") ? tipPresetError(v.tippingPresets ?? "") : undefined;
+  const tipError = presetError ?? form.fieldErrors["checkout.tippingPresets"];
+  const tipFailure = form.outcome?.kind === "error" && form.outcome.parts?.some(part => part === "Tipping refused" || part === "Tipping unconfirmed");
+  const remaining = form.outcome?.parts?.filter(part => !part.startsWith("Sign-in ") && !part.startsWith("Tipping ")) ?? [];
+  function sectionStatus(label: string) {
+    const part = form.outcome?.parts?.find(text => text.startsWith(label + " "));
+    if (!part) return null;
+    if (part === "Sign-in saved") return <div role="status"><Pill tone="success">Account settings saved</Pill></div>;
+    if (tipFailure && label === "Tipping" && form.outcome?.kind === "error") return (
+      <div role="alert" className="flex items-start gap-2 rounded-lg border border-line bg-hover p-3 text-sm">
+        <TriangleAlert aria-hidden className="mt-1 size-4 shrink-0 text-warning" />
+        <div className="flex-1">
+          <strong className="font-medium">{part === "Tipping refused" ? "Tipping changes could not be saved" : "Tipping changes could not be confirmed"}</strong>
+          <p className="text-xs text-muted">{form.outcome.message.replace("Retry the same change:", "Try again with the same change and")}</p>
+        </div>
+        <button type="button" className={secondaryButton} disabled={form.busy || !form.dirty} onClick={form.submit}>Try again</button>
+      </div>
+    );
+    return <p role="status" className={part.endsWith(" saved") ? "text-sm" : "text-sm font-medium text-warning"}>{part}</p>;
+  }
   return (
     <div className="space-y-4">
-      <SaveBar gutter="settings" dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.checkout.settings_update" />
-      <SaveNotice outcome={form.outcome} onReload={form.reload} />
+      <SaveBar gutter="settings" alwaysVisible disabled={!!presetError} dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.checkout.settings_update" />
+      {tipFailure ? (remaining.length > 0 && <p role="status" className="text-sm">{remaining.join(" · ")}</p>)
+        : <SaveNotice outcome={form.outcome ? { ...form.outcome, parts: remaining } : null} onReload={form.reload} />}
 
-      <SectionCard title="Checkout design" description="Edit colors, layout, content blocks and email notes."
+      <SectionCard title="Checkout design" className="[&>div:last-child:empty]:hidden" description="Colors, layout, content blocks and email notes. Saved changes apply immediately."
         actions={<Button variant="secondary" asChild><Link href="/settings/checkout/theme">Customize</Link></Button>} />
 
-      <SectionCard title="Customer contact method">
+      <SectionCard title="Customer contact method" className="[&>div:last-child]:flex [&>div:last-child]:flex-col [&>div:last-child]:gap-2.5 [&>div:last-child]:space-y-0">
         {v.contactMethod && (
-          <Field id="checkout-contact" label="Preferred contact method" help="Checkout still requires an email for receipts and sign-in. This preference does not enable phone-only checkout.">
-            <SelectInput id="checkout-contact" value={v.contactMethod}
+          <>
+            <RadioGroup legend={<span className="sr-only">Preferred contact method</span>} name="checkout-contact" value={v.contactMethod}
               options={[{ value: "EMAIL", label: "Email" }, { value: "PHONE_OR_EMAIL", label: "Phone number or email" }]}
-              onChange={(value) => form.set("contactMethod", value === "EMAIL" ? "EMAIL" : "PHONE_OR_EMAIL")} />
-          </Field>
+              onValueChange={value => form.set("contactMethod", value === "EMAIL" ? "EMAIL" : "PHONE_OR_EMAIL")} />
+            {!accounts && <p className="text-xs text-muted">Email is still required for receipts and sign-in.</p>}
+          </>
         )}
         {accounts ? (
           <CheckboxRow
             id="require-sign-in"
             checked={v.customerAccounts === "REQUIRED"}
             onChange={(x) => form.set("customerAccounts", x ? "REQUIRED" : untick)}
-            label="Require customers to sign in to their account before checkout"
+            label="Require customers to sign in before checkout"
             help={accounts.customerAccounts === "DISABLED"
-              ? "Customers are asked to sign in before they can check out. Customer accounts are off now; requiring sign-in turns them on."
-              : "Customers who are not signed in are asked to sign in before they can check out."}
+              ? "This turns off guest checkout and turns on customer accounts. Email is still required."
+              : "This turns off guest checkout. Email is still required."}
           />
         ) : (
           <div role="alert" className="banner banner-err">We could not load the sign-in setting.</div>
         )}
-        <p className="text-xs text-muted">
-          Manage sign-in links and methods in <Link href="/settings/customer-accounts" className="font-medium text-fg underline underline-offset-4">Customer accounts</Link>.
-        </p>
+        {sectionStatus("Sign-in")}
       </SectionCard>
 
       <SectionCard title="Customer information">
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3">
           {v.fullNameRequirement && (
             <Field id="checkout-name" label="Full name">
               <SelectInput id="checkout-name" value={v.fullNameRequirement}
@@ -146,21 +156,20 @@ export function CheckoutForm({ settings, accounts, tipping }: { settings: Checko
                 onChange={(value) => form.set("fullNameRequirement", value === "LAST_ONLY" ? "LAST_ONLY" : "FIRST_AND_LAST")} />
             </Field>
           )}
-          {([["companyField", "Company name"], ["addressLine2Field", "Apartment, suite, etc."], ["shippingPhone", "Shipping address phone number"]] as const).map(([key, label]) => {
-            const id = key === "shippingPhone" ? "checkout-shipping-phone" : `checkout-${key}`;
-            return v[key] && (
-              <Field key={key} id={id} label={label}>
-                <SelectInput id={id} value={v[key]} options={fieldOptions} onChange={(value) => form.set(key, value as Values["shippingPhone"])} />
-              </Field>
-            );
-          })}
         </div>
-        <p className="text-xs text-muted">Manage address autocomplete in <Link className="underline underline-offset-4" href="/settings/archway/payment-provider">Payment provider credentials</Link>.</p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          {v.companyField && <Field id="checkout-companyField" label="Company name">
+            <SelectInput id="checkout-companyField" value={v.companyField} options={fieldOptions} onChange={value => form.set("companyField", value as Values["companyField"])} />
+          </Field>}
+          {v.shippingPhone && <Field id="checkout-shipping-phone" label="Shipping address phone number">
+            <SelectInput id="checkout-shipping-phone" value={v.shippingPhone} options={fieldOptions} onChange={(value) => form.set("shippingPhone", value as Values["shippingPhone"])} />
+          </Field>}
+        </div>
       </SectionCard>
 
-      <SectionCard title="Marketing opt-in" description="Email marketing is unchecked by default outside the countries you list. Customers can change their choice.">
+      <SectionCard title="Marketing" description="Email marketing is unchecked by default outside the countries you list. Customers can change their choice.">
         {v.emailMarketingPreselectCountries !== undefined && (
-          <Field id="checkout-countries" label="Preselect email marketing in these countries" help="Use two-letter country codes separated by commas. Leave blank for none." error={form.fieldErrors.emailMarketingPreselectCountries}>
+          <Field id="checkout-countries" label="Preselect email marketing in these countries" help="Two letter country codes, separated by commas. Leave empty for none." error={form.fieldErrors.emailMarketingPreselectCountries}>
             <TextInput id="checkout-countries" value={v.emailMarketingPreselectCountries} placeholder="US, AU" error={form.fieldErrors.emailMarketingPreselectCountries}
               onChange={(value) => form.set("emailMarketingPreselectCountries", value)} />
           </Field>
@@ -171,7 +180,7 @@ export function CheckoutForm({ settings, accounts, tipping }: { settings: Checko
           </Field>
         )}
         {v.smsMarketingMode && (
-          <CheckboxRow id="checkout-sms" label="Show a text message opt-in at checkout" help="This preference does not send messages or enable an SMS campaign." checked={v.smsMarketingMode === "CHECKOUT_ONLY"}
+          <CheckboxRow id="checkout-sms" label="Show a text message option at checkout" help="This preference does not send messages or enable an SMS campaign." checked={v.smsMarketingMode === "CHECKOUT_ONLY"}
             onChange={(checked) => form.set("smsMarketingMode", checked ? "CHECKOUT_ONLY" : "DONT_SHOW")} />
         )}
         {v.smsMarketingMode === "CHECKOUT_ONLY" && v.smsMarketingLabel !== undefined && (
@@ -183,39 +192,56 @@ export function CheckoutForm({ settings, accounts, tipping }: { settings: Checko
 
       {actions && (
         <SectionCard title="Order actions" description="Save preferences for the order status page. Each action also needs support from your store.">
+          <div className="settings-rows divide-y divide-line">
           {([["buyAgain", "Buy again"], ["return", "Request a return"], ["cancel", "Cancel order"]] as const).map(([key, label]) => (
-            <CheckboxRow key={key} id={`checkout-${key}`} label={label} checked={actions[key]}
-              onChange={(checked) => form.set("orderActions", { ...actions, [key]: checked })} />
+            <label key={key} className="flex min-h-12 items-center justify-between gap-2 px-4 text-sm font-medium">
+              {label}
+              <Switch id={`checkout-${key}`} checked={actions[key]}
+                onCheckedChange={checked => form.set("orderActions", { ...actions, [key]: checked })} />
+            </label>
           ))}
+          </div>
         </SectionCard>
       )}
       {v.tippingEnabled === undefined ? (
         <div role="alert" className="banner banner-err">We could not load tipping settings.</div>
       ) : (
-        <SectionCard title="Tipping" description="Tips are optional. Percentages apply to merchandise after discounts, before shipping and taxes.">
-          <CheckboxRow id="checkout-tip" label="Allow customers to add a tip" checked={v.tippingEnabled} onChange={(checked) => form.set("tippingEnabled", checked)} />
-          {v.tippingEnabled && <>
-            <Field id="tip-presets" label="Suggested tips (%)" help="Enter up to four different percentages from 0.01 to 50, separated by commas." error={form.fieldErrors["checkout.tippingPresets"]}>
-              <TextInput id="tip-presets" value={v.tippingPresets ?? ""} onChange={value => form.set("tippingPresets", value)} error={form.fieldErrors["checkout.tippingPresets"]} />
-            </Field>
-            <Field id="tip-label" label="Heading (optional)" error={form.fieldErrors["checkout.tippingLabel"]}>
-              <TextInput id="tip-label" value={v.tippingLabel ?? ""} onChange={value => form.set("tippingLabel", value)} error={form.fieldErrors["checkout.tippingLabel"]} />
+        <SectionCard title="Tipping and cart" className="[&_input[aria-invalid=true]]:border-danger [&_input[aria-invalid=true]]:outline-danger" description="Tips are optional. Percentages apply to merchandise after discounts, before shipping and taxes.">
+          {sectionStatus("Tipping")}
+          <CheckboxRow id="checkout-tip" label="Let customers add a tip" checked={v.tippingEnabled} onChange={(checked) => form.set("tippingEnabled", checked)} />
+          {(v.tippingEnabled || tipError || form.fieldErrors["checkout.tippingMaxBps"]) && <>
+            <Field id="tip-presets" label="Suggested tips (%)" help="Up to four, from 0.01 to 50." error={tipError}>
+              <TextInput id="tip-presets" value={v.tippingPresets ?? ""} onChange={value => form.set("tippingPresets", value)} error={tipError} />
             </Field>
             <CheckboxRow id="tip-custom" label="Allow a custom tip" checked={!!v.tippingCustomEnabled} onChange={checked => form.set("tippingCustomEnabled", checked)} />
-            {v.tippingCustomEnabled && (
+            {(v.tippingCustomEnabled || form.fieldErrors["checkout.tippingMaxBps"]) && (
               <Field id="tip-cap" label="Maximum custom tip (%)" help="Enter a percentage from 0.01 to 50." error={form.fieldErrors["checkout.tippingMaxBps"]}>
                 <TextInput id="tip-cap" value={v.tippingMaxBps ?? ""} onChange={value => form.set("tippingMaxBps", value)} error={form.fieldErrors["checkout.tippingMaxBps"]} />
               </Field>
             )}
           </>}
+          {v.addToCartLimitEnabled !== undefined && <CheckboxRow id="checkout-limit" label="Limit how many items a customer can add to the cart" checked={v.addToCartLimitEnabled}
+            onChange={(checked) => form.set("addToCartLimitEnabled", checked)} />}
         </SectionCard>
       )}
-      {v.addToCartLimitEnabled !== undefined && (
+      {v.tippingEnabled === undefined && v.addToCartLimitEnabled !== undefined && (
         <SectionCard title="Cart">
-          <CheckboxRow id="checkout-limit" label="Limit the quantity customers can add to their cart" checked={v.addToCartLimitEnabled}
+          <CheckboxRow id="checkout-limit" label="Limit how many items a customer can add to the cart" checked={v.addToCartLimitEnabled}
             onChange={(checked) => form.set("addToCartLimitEnabled", checked)} />
         </SectionCard>
       )}
+      <Disclosure summary="More" openOnError ref={expandDetails(!!form.fieldErrors["checkout.tippingLabel"] || !!form.fieldErrors.addressLine2Field)}>
+        <div className="space-y-3 py-3">
+          {v.addressLine2Field && <Field id="checkout-addressLine2Field" label="Apartment, suite, etc." error={form.fieldErrors.addressLine2Field}>
+            <SelectInput id="checkout-addressLine2Field" value={v.addressLine2Field} options={fieldOptions} onChange={value => form.set("addressLine2Field", value as Values["addressLine2Field"])} />
+          </Field>}
+          {(v.tippingEnabled || form.fieldErrors["checkout.tippingLabel"]) && <Field id="tip-label" label="Tip heading (optional)" error={form.fieldErrors["checkout.tippingLabel"]}>
+            <TextInput id="tip-label" value={v.tippingLabel ?? ""} onChange={value => form.set("tippingLabel", value)} error={form.fieldErrors["checkout.tippingLabel"]} />
+          </Field>}
+          <p className="text-sm">Manage sign-in links in <Link href="/settings/customer-accounts" className="underline">Customer accounts</Link>.</p>
+          <p className="text-sm">Manage address autocomplete in <Link className="underline" href="/settings/archway/payment-provider">Payment provider credentials</Link>.</p>
+        </div>
+      </Disclosure>
     </div>
   );
 }

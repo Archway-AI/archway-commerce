@@ -186,6 +186,14 @@ function createSandboxedEngine(escapeHtml: boolean, strictVariables: boolean, pa
     });
   }
 
+  // These expiry days are calendar dates. Preserve timestamps and unfamiliar formats verbatim.
+  engine.registerFilter("calendar_day", (value: unknown) => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+    const day = new Date(value);
+    if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(value)) return value;
+    return day.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+  });
+
   engine.registerFilter("money", function (this: FilterThis, value: unknown, explicitCurrency?: unknown) {
     const currency = typeof explicitCurrency === "string" && /^[A-Za-z]{3}$/.test(explicitCurrency) ? explicitCurrency.toUpperCase() : currencyFromFilter(this);
     const minor = toMinor(value, currency);

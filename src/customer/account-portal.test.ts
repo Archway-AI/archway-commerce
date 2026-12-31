@@ -93,8 +93,8 @@ describe("hosted account portal", () => {
     assert.match(html, /1 active/);
 
     const credit = await (await get("/account/store-credit", cookie)).text();
-    assert.match(credit, /CAD: [^<]*25\.00 available/);
-    assert.match(credit, /<td>\s*Credit<\/td>/);
+    assert.match(credit, /Available.*CA\$25\.00/);
+    assert.match(credit, /<td>\s*Store credit added<\/td>/);
 
     const anonymous = await w.app.request(`/account?orgId=${w.shop.orgId}`);
     assert.equal(anonymous.status, 303, "no cookie is sent to sign in");
@@ -256,7 +256,7 @@ describe("hosted account portal", () => {
     const status = async () => (await w.t.db.select({ status: subscriptionContracts.status }).from(subscriptionContracts).where(eq(subscriptionContracts.id, contract.id)))[0].status;
     const page = await (await get("/account/subscriptions", cookie)).text();
     assert.ok(page.includes(`data-subscription="${contract.legacyId}"`));
-    assert.match(page, /Next billing date/);
+    assert.match(page, /Next charge/);
 
     const other = await signIn("intruder@example.com");
     for (const action of ["pause", "skip", "resume"]) {

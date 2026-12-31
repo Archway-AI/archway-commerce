@@ -112,13 +112,13 @@ test("routed Admin product reads check the key once per request and bind one tra
     discountable: true,
     tags: [], categoryId: null, version: p.version, updatedAt: p.updatedAt.toISOString(),
   });
-  const variant = (v: Pick<typeof A, "id" | "title">, priceMinor: string, onHand: number | null) => ({
-    id: v.id, title: v.title, sku: null, priceMinor, currency: "CAD", version: 1,
+  const variant = (v: Pick<typeof A, "id" | "title">, legacyResourceId: string, priceMinor: string, onHand: number | null) => ({
+    id: v.id, legacyResourceId, title: v.title, sku: null, priceMinor, currency: "CAD", version: 1,
     onHand, committed: onHand === null ? null : 0, reserved: onHand === null ? null : 0, available: onHand,
   });
   assert.deepEqual(await checkProductRead(() => get("products?first=1"), 2), {
     products: [{ ...row(tee), imageUrl: "https://example.test/1", variants: [
-      { ...variant(A, "2000", 6), available: 4 }, variant(B, "1000", 0), variant({ id: untracked, title: "Spare" }, "300", null),
+      { ...variant(A, "11", "2000", 6), available: 4 }, variant(B, "12", "1000", 0), variant({ id: untracked, title: "Spare" }, "13", "300", null),
     ] }],
     pageInfo: { hasNextPage: true, nextCursor: tee.id },
   });

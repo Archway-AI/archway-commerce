@@ -69,6 +69,8 @@ test("survey controls escape provider text and require a signed action", () => {
   const single = render(choice);
   assert.match(single, /<fieldset[^>]*><legend>/);
   assert.match(single, /Friends &amp; family/);
+  assert.ok(single.indexOf('role="status"') < single.indexOf('<button'));
+  assert.match(single, /<label>[^<]+\(optional\)<input type="text" name="otherText"/);
   assert.match(single, /maxlength="280"/);
   assert.equal(single.match(/type="radio"/g)?.length, 3);
   assert.match(single, />Submit<\/button>/);

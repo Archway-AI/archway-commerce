@@ -676,22 +676,27 @@ export async function writeCartMetafields(ctx: Ctx, gid: string, change: SetFiel
   });
 }
 
-export async function readCart(ctx: Ctx, gid: string, selectedShippingOptionId?: string | null): Promise<CartSnapshot | null> {
+/** Read the saved cart without running or recording app functions. Prices are provisional if functions are present. */
+export async function readSavedCart(ctx: Ctx, gid: string, selectedShippingOptionId?: string | null): Promise<CartSnapshot | null> {
   const credentials = parseCartId(gid);
   if (!credentials) return null;
   const now = new Date();
   const sessionNow = ctx.customerNow?.() ?? now;
-  const snapshot = await withTx(ctx.db, async tx => {
+  return withTx(ctx.db, async tx => {
     const cart = await loadCart(tx, ctx.orgId, credentials.token, hashKey(credentials.key), false);
     // A paid or expired cart is gone as far as the storefront is concerned, as with Shopify: its cookie then points at nothing and a new cart starts.
     if (!cart || cart.status === "completed" || (cart.expiresAt && cart.expiresAt <= now)) return null;
     return cartSnapshot(tx, ctx, cart, credentials, now, sessionNow, selectedShippingOptionId);
   }, { isolationLevel: "repeatable read", accessMode: "read only", orgId: ctx.orgId });
+}
+
+export async function readCart(ctx: Ctx, gid: string, selectedShippingOptionId?: string | null): Promise<CartSnapshot | null> {
+  const snapshot = await readSavedCart(ctx, gid, selectedShippingOptionId);
   if (!snapshot || snapshot.inputs.functions.length === 0) return snapshot;
   const transformed = await transformSnapshot(ctx.db, ctx.orgId, snapshot);
   const { pricing, runs } = await applySnapshotDiscountFunctions(ctx.orgId, transformed, ctx);
   await recordFunctionRuns(ctx.db, [...transformed.transformRuns, ...runs]);
-  return { ...transformed, credentials, pricing };
+  return { ...transformed, credentials: snapshot.credentials, pricing };
 }
 
 /** Copy only catalog references and quantities. Free text, codes and buyer credentials never cross carts. */

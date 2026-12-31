@@ -1,5 +1,9 @@
 "use client";
 
+import { expandDetails } from "../../../../components/expand-details.ts";
+import { Disclosure } from "@archwayai/ui/ui";
+import { ShippingEditor } from "./shipping-editor.tsx";
+
 // Add, edit and delete a custom fulfillment service. Each runs one governed write through the server action; a write that waits for an owner keeps the
 // dialog open with a link to the approval request, and a refusal keeps it open with the engine's words.
 import { useRouter } from "next/navigation";
@@ -31,17 +35,24 @@ export function useShippingWrite<Op>(onDone: () => void, send: (op: Op) => Promi
   return { busy, outcome, run, reload: () => router.refresh() };
 }
 
-export function ActionDialog({ open, onOpenChange, title, action, submitLabel, busyLabel, busy, outcome, onReload, danger, onSubmit, children }: {
+export function ActionDialog({ confirmation, open, onOpenChange, title, action, submitLabel, busyLabel, busy, outcome, onReload, danger, onSubmit, children }: {
   open: boolean; onOpenChange: (open: boolean) => void; title: string; action: string; submitLabel: string; busyLabel: string; busy: boolean;
-  outcome: SaveOutcome | null; onReload: () => void; danger?: boolean; onSubmit: () => void; children: ReactNode;
+  confirmation?: boolean; outcome: SaveOutcome | null; onReload: () => void; danger?: boolean; onSubmit: () => void; children: ReactNode;
 }) {
   const pending = outcome?.kind === "approval";
+  if (!danger && !confirmation) {
+    return open ? <ShippingEditor title={title} action={action} submitLabel={busy ? (busyLabel ?? "Saving…") : submitLabel}
+      busy={busy} pending={pending} onSubmit={onSubmit} onOpenChange={onOpenChange}
+      noValidate notice={<SaveNotice outcome={outcome?.kind === "saved" ? null : outcome} onReload={onReload} />}>
+      {children}
+    </ShippingEditor> : null;
+  }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader><DialogTitle>{title}</DialogTitle></DialogHeader>
         <form noValidate onSubmit={(e: FormEvent) => { e.preventDefault(); if (!busy && !pending) onSubmit(); }}>
-          <div className="space-y-3 p-4">
+          <div className="space-y-3">
             <SaveNotice outcome={outcome?.kind === "saved" ? null : outcome} onReload={onReload} />
             {!pending && children}
           </div>
@@ -92,21 +103,25 @@ export function ServiceDialog({ open, onOpenChange, service }: { open: boolean; 
       <Field id={`${id}-name`} label="Name" help={service ? `Handle ${service.handle} stays the same when you rename.` : "The handle is made from the name."} error={errorOf("name")}>
         <TextInput id={`${id}-name`} value={form.name} placeholder="Acme Fulfillment" error={errorOf("name")} onChange={(v) => set("name", v.slice(0, NAME_MAX + 1))} />
       </Field>
-      <Field id={`${id}-callback`} label={service ? "New callback URL" : "Callback URL"}
-        help={service
-          ? `${service.hasCallback ? `Current: ${service.maskedCallbackUrl ?? "set"}.` : "Not set."} Leave blank to keep the current callback URL. An https address without a user name or password.`
-          : "Where fulfillment requests are sent. An https address without a user name or password."}
-        error={errorOf("callbackUrl")}>
-        <TextInput id={`${id}-callback`} type="url" value={form.callbackUrl}
-          placeholder={service ? "Leave blank to keep the current callback URL" : "https://3pl.example.com/archway"} error={errorOf("callbackUrl")}
-          onChange={(v) => set("callbackUrl", v.slice(0, CALLBACK_MAX + 1))} />
-      </Field>
-      {service?.hasCallback && !form.callbackUrl.trim() && (
-        <CheckboxRow id={`${id}-remove-callback`} checked={form.removeCallback} onChange={(v) => set("removeCallback", v)} label="Remove the callback URL"
-          help="Fulfillment requests are no longer sent to this service." />
-      )}
-      <CheckboxRow id={`${id}-tracking`} checked={form.trackingSupport} onChange={(v) => set("trackingSupport", v)} label="Provides tracking numbers" help="The service adds tracking to the fulfillments it creates." />
+      <CheckboxRow id={`${id}-tracking`} checked={form.trackingSupport} onChange={(v) => set("trackingSupport", v)} label="Tracks shipments" help="The service adds tracking to the fulfillments it creates." />
       <CheckboxRow id={`${id}-optin`} checked={form.fulfillmentOrdersOptIn} onChange={(v) => set("fulfillmentOrdersOptIn", v)} label="Accepts fulfillment requests" help="Orders at its location can be submitted to it." />
+      <Disclosure summary="For developers" openOnError ref={expandDetails(!!errorOf("callbackUrl"))}>
+        <div className="space-y-3">
+          <Field id={`${id}-callback`} label={service ? "New fulfillment request address" : "Fulfillment request address"}
+            help={service
+              ? `${service.hasCallback ? `Current: ${service.maskedCallbackUrl ?? "set"}.` : "Not set."} Leave blank to keep the current callback URL. An https address without a user name or password.`
+              : "Where fulfillment requests are sent. An https address without a user name or password."}
+            error={errorOf("callbackUrl")}>
+            <TextInput id={`${id}-callback`} type="url" value={form.callbackUrl}
+              placeholder={service ? "Leave blank to keep the current callback URL" : "https://3pl.example.com/archway"} error={errorOf("callbackUrl")}
+              onChange={(v) => set("callbackUrl", v.slice(0, CALLBACK_MAX + 1))} />
+          </Field>
+          {service?.hasCallback && !form.callbackUrl.trim() && (
+            <CheckboxRow id={`${id}-remove-callback`} checked={form.removeCallback} onChange={(v) => set("removeCallback", v)} label="Remove the callback URL"
+              help="Fulfillment requests are no longer sent to this service." />
+          )}
+        </div>
+      </Disclosure>
     </ActionDialog>
   );
 }

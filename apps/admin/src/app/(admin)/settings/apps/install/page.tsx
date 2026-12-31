@@ -1,3 +1,4 @@
+import AppsPage from "../page.tsx";
 import type { Metadata } from "next";
 import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { requireServerSession } from "../../../../../lib/principal.ts";
@@ -23,12 +24,13 @@ export default async function InstallFromGithubPage() {
   const owner = session.principal.role === "owner";
 
   return (
-    <SettingsFrame title="Install from GitHub" back={BACK}>
+    <>
+      <AppsPage />
       {!owner ? (
         <ReadOnlyNotice what="installing apps from GitHub" />
       ) : (
         <GithubInstallFlow />
       )}
-    </SettingsFrame>
+    </>
   );
 }

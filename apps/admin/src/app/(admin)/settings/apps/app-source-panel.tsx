@@ -1,5 +1,6 @@
 "use client";
 
+import { Checkbox as SharedCheckbox } from "@archwayai/ui/ui";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Card, StatusBadge } from "../../../../components/ui.tsx";
@@ -144,10 +145,9 @@ export function AppSourcePanel({ app, owner }: { app: AppView; owner: boolean })
               <div className="space-y-2 pt-1">
                 {diff?.requiresReconsent && (
                   <label className="flex items-center gap-2 text-xs text-fg">
-                    <input
-                      type="checkbox"
+                    <SharedCheckbox
                       checked={reconsented}
-                      onChange={(e) => setReconsented(e.target.checked)}
+                      onCheckedChange={selectedValue => setReconsented(selectedValue === true)}
                     />
                     I have reviewed the added permissions, hosts, and code hash changes above.
                   </label>

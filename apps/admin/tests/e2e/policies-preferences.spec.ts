@@ -28,43 +28,44 @@ test.beforeEach(async ({ page }) => {
 test("a merchant can format a policy and publish its HTML to the Storefront", async ({ page, request }) => {
   await page.goto("/settings/policies");
   const title = "Purchase options cancellation policy";
-  const row = page.getByRole("button", { name: new RegExp(title, "i") });
-  const dialog = page.getByRole("dialog", { name: title });
+  const row = page.getByRole("link", { name: new RegExp(title, "i") });
+  const dialog = page.getByRole("dialog", { name: "Written policies" });
   const editor = dialog.getByRole("textbox", { name: `${title} text`, exact: true });
   const message = "Managing your subscription";
   await row.click();
+  await dialog.getByRole("button", { name: "Formatting", exact: true }).click();
   await editor.fill(message);
   await editor.press("ControlOrMeta+a");
   await dialog.getByRole("button", { name: "Bold", exact: true }).click();
   const html = `<p><strong>${message}</strong></p>`;
   await dialog.getByRole("button", { name: "Show HTML" }).click();
   await expect(dialog.getByRole("textbox", { name: `${title} text HTML` })).toHaveValue(html);
-  await dialog.getByRole("button", { name: "Done" }).click();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
   const shop = await storefrontShop(request, "subscriptionPolicy { id body }");
   expect(shop.subscriptionPolicy.body).toBe(html);
   expect(shop.subscriptionPolicy.id).toBeNull();
   await page.reload();
-  await row.click();
   await expect(editor.locator("strong")).toHaveText(message);
   await screenshot(page, "policy-editor");
 
   await editor.press("ControlOrMeta+a");
   await editor.press("Backspace");
-  await dialog.getByRole("button", { name: "Done" }).click();
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
   expect((await storefrontShop(request, "subscriptionPolicy { id }")).subscriptionPolicy).toBeNull();
-  await expect(row).toContainText("No policy set");
+  await expect(dialog.getByTestId("policy-publish-status")).toHaveText("No policy set");
+  await dialog.getByRole("link", { name: "Cancel" }).click();
+  await expect(row).toContainText("Not published");
   await screenshot(page, "policies");
 });
 
 test("Online Store preferences persist and the home description is public", async ({ page, request }) => {
   await page.goto("/settings/sales-channels");
-  await page.getByRole("row").filter({ hasText: "Online Store" }).getByRole("link", { name: "Preferences" }).click();
-  const title = page.getByLabel("Home page title");
-  const description = page.getByLabel("Meta description");
+  await page.getByRole("listitem").filter({ hasText: "Online Store" }).getByRole("link", { name: "Preferences" }).click();
+  const preferences = page.getByRole("dialog");
+  const title = preferences.getByLabel("Home page title", { exact: true });
+  const description = page.getByLabel("Description", { exact: true });
   const image = page.getByRole("img", { name: "Social sharing image preview" });
   const homeTitle = "Archway Goods | Everyday essentials";
   const homeDescription = "Explore everyday essentials from Archway Goods.";
@@ -76,7 +77,7 @@ test("Online Store preferences persist and the home description is public", asyn
   });
   await expect(image).toBeVisible();
   const preview = await image.evaluate((img: HTMLImageElement) => img.src);
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await preferences.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
   await page.reload();
   await expect(title).toHaveValue(homeTitle);

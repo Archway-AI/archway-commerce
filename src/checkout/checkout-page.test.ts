@@ -39,6 +39,13 @@ describe("the checkout page for a fixed checkout", () => {
     context: { shopName: "Test shop", policies, images: new Map(), legacy: new Map() },
   });
 
+  test("the text cart link follows payment on default and branded pages", () => {
+    for (const html of [policyPage(false), policyPage(true)]) {
+      assert.doesNotMatch(html.split("</header>")[0], /Return to cart/);
+      assert.match(html, /id="pay".*href="https:\/\/shop\.example\/cart">Return to cart/s);
+    }
+  });
+
   test("Pay now describes policies but leaves contact information in the footer", () => {
     const html = policyPage(false);
     const notice = /<button [^>]*id="pay"[^>]*aria-describedby="pay-policies"[^>]*>.*?<\/button>\s*<p id="pay-policies"[^>]*>(.*?)<\/p>/.exec(html)?.[1];
@@ -239,4 +246,55 @@ describe("the checkout page for a fixed checkout", () => {
     assert.ok(!page({ provider: "nofraud", live: false, sessionId: `"><script>x</script>` }).includes("<script>x"));
     assert.ok(!/signifyd|nofraud/.test(page(device(checkout))));
   });
+});
+
+test("discount and payment have separate submit actions in reading order", () => {
+  const html = render("payment");
+  assert.match(html, /id="checkout-form"[^]*?<\/form>[^]*?<h2>Order summary<\/h2>[^]*?id="discount-form"[^]*?<\/form>[^]*?id="payment-element"[^]*?id="pay"[^>]*disabled form="checkout-form"/);
+});
+
+test("pending payments offer a read-only recheck with or without JavaScript", async () => {
+  const { pendingPage } = await import("./thanks-page.ts");
+  for (const token of ["cs_test_example", "a".repeat(64)]) {
+    const html = pendingPage("/", {}, "processing", token);
+    assert.ok(html.includes(`href="?${token.length === 64 ? "checkout_handle" : "session_id"}=${token}">Check again</a>`));
+    assert.match(html, /Your bank has not confirmed/);
+    assert.doesNotMatch(html, /Pay now/);
+  }
+});
+
+test("the custom tip limit uses discounted merchandise without shipping", () => {
+  const html = render("payment", { ...fixture("payment"), discountMinor: 100n, tipping: {
+    tippingEnabled: true, tippingCustomEnabled: true, tippingPresets: [500], tippingMaxBps: 2000,
+  } });
+  assert.match(html, /Custom tip \(CAD, up to CA\$3\.80\)/);
+  assert.match(html, /data-limit="380" aria-describedby="tip-error"/);
+  assert.match(html, /id="tip-error" role="alert"/);
+});
+
+test("a custom tip shows the exact error limit and delivery keeps all country options", () => {
+  const html = render("payment", { ...fixture("payment"), shippingPhone: "REQUIRED", tipping: {
+    tippingEnabled: true, tippingCustomEnabled: true, tippingPresets: [500], tippingMaxBps: 2000,
+  } });
+  assert.match(html, /Mobile number.*for="f-country">Country<.*value="CA".*data-maximum="CA\$4.00"/s);
+});
+
+test("store credit keeps the destination read-only and shows the remaining charge", () => {
+  const page = render("payment", { ...fixture("payment"), useStoreCredit: true, storeCreditAvailableMinor: 1000n,
+    storeCreditMinor: 1000n, deliveryAddress: { address1: "14 Alder Road", city: "Toronto", zip: "M5V 1A1", countryCode: "CA" } });
+  assert.match(page, /Country<select disabled><option selected>Canada<\/option><\/select>/);
+  assert.match(page, /Delivery.*Address.*readonly.*14 Alder Road.*City.*Toronto.*Postal code.*M5V 1A1.*Country.*Canada/s);
+  assert.match(page, /class="label">Pay<.*data-total>CA\$15\.00/s);
+});
+
+test("only an offered zero shipping rate reads Free", () => {
+  const checkout = fixture("subscription");
+  checkout.offer!.options[0]!.amountMinor = "0";
+  checkout.shippingMinor = 0n;
+  assert.match(render("subscription", checkout), /class="method-price">Free</);
+  assert.match(render("subscription", checkout), /data-row="shipping">Free</);
+  const noRate = fixture("payment");
+  noRate.offer = null;
+  noRate.shippingMinor = 0n;
+  assert.doesNotMatch(render("payment", noRate), /data-row="shipping">Free</);
 });

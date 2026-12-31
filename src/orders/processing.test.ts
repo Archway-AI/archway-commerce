@@ -63,7 +63,7 @@ describe("Settings > Checkout and Customer accounts take effect", () => {
     await settings({ shippingPhone: "OPTIONAL" });
     const o = await open("phone-optional@example.com");
     assert.equal(o.session.params.phone_number_collection, undefined, "Stripe cannot make it optional, so the session collects none");
-    assert.match(o.html, /<label for="f-phone">Phone \(optional\)<\/label><input type="tel" id="f-phone" name="phone" autocomplete="tel" inputmode="tel" value=""/);
+    assert.match(o.html, /<label for="f-phone">Mobile number \(optional\)<\/label><input type="tel" id="f-phone" name="phone" autocomplete="tel" inputmode="tel" value=""/);
     assert.ok(o.html.includes('data-phone="OPTIONAL"'));
     assert.ok(!/data-required="[^"]*\bphone\b/.test(o.html), "phone is not among the required fields");
     assert.equal((await keep(o, "not a phone")).status, 400);
@@ -381,7 +381,7 @@ describe("Settings > Checkout and Customer accounts take effect", () => {
     const guest = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }]);
     const refused = await w.app.request(`/checkout/${guest.token}?key=${guest.key}`);
     assert.equal(refused.status, 403);
-    assert.match(await refused.text(), /Sign in to your account to check out/);
+    assert.match(await refused.text(), /Sign in to check out.*disabled>Pay now/s);
     const [{ id: customerId }] = await w.db.insert(customers).values({ orgId: w.shop.orgId, id: randomUUIDv7(), legacyId: 9100n, email: "member@example.com" }).returning({ id: customers.id });
     const member = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }]);
     const sessionId = randomUUIDv7();

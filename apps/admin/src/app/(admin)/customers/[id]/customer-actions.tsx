@@ -1,8 +1,10 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { SidePanel } from "@archwayai/ui/ui";
+import { createContext, useContext, useState, type FormEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { Pencil, X } from "lucide-react";
+import { LeaveGuard, requestLeave } from "../../../../components/save-bar.tsx";
+import { ChevronDown, Pencil, X } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { useRecordVersion } from "../../../../components/record-version.tsx";
 import { Card } from "../../../../components/ui.tsx";
@@ -13,6 +15,72 @@ import { Input, Textarea } from "../../../../components/ui/input.tsx";
 import { relativeDate } from "../../../../lib/customer-form-helpers.ts";
 import { useNow } from "../customer-ui.tsx";
 import type { PrivacyRequestRecord } from "../customer-data.ts";
+
+import Link from "next/link";
+import { TitleSlot } from "../../../../components/frame-page.tsx";
+import { BUTTON_OUTLINE } from "../../../../components/page.tsx";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../../components/ui/dropdown-menu.tsx";
+
+export const FieldFooter = createContext<HTMLDivElement | null>(null);
+export const CommentTarget = createContext<HTMLDivElement | null>(null);
+const Tools = createContext<{
+  active: string;
+  setCommentTarget: (node: HTMLDivElement | null) => void;
+  close: () => void;
+}>({ active: "", setCommentTarget: () => {}, close: () => {} });
+
+export function CustomerTools({ id, fullRecord, redacted, children }: {
+  id: string; fullRecord: boolean; redacted: boolean; children: ReactNode;
+}) {
+  const [active, setActive] = useState("");
+  const [comment, setComment] = useState<HTMLDivElement | null>(null);
+  const items = fullRecord ? ["Store credit", "Account", "Marketing and tax", "Custom fields"] : [];
+  items.push("Notes and history", "Privacy requests");
+  return (
+    <Tools.Provider value={{ active, setCommentTarget: setComment, close: () => setActive("") }}>
+      {!redacted && <TitleSlot>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" aria-label="More actions" className={BUTTON_OUTLINE}>More <ChevronDown size={14} /></button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {items.map(title => <DropdownMenuItem key={title} onSelect={() => requestLeave(() => setActive(title))}>{title}</DropdownMenuItem>)}
+            <DropdownMenuItem asChild>
+              <Link href={`/customers/merge?one=${encodeURIComponent(id)}`} data-archway-action="cm.customer.merge">Merge</Link>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </TitleSlot>}
+      <CommentTarget.Provider value={comment}>{children}</CommentTarget.Provider>
+    </Tools.Provider>
+  );
+}
+
+export function CustomerPanel({ title, customerId, children, inline, alwaysVisible }: {
+  title: string; customerId: string; children: ReactNode; inline?: boolean; alwaysVisible?: boolean;
+}) {
+  const tools = useContext(Tools);
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null);
+  const close = () => requestLeave(tools.close);
+  if (tools.active !== title && !alwaysVisible) return null;
+  if (inline) return <div ref={node => {
+    if (node && tools.active === title) node.scrollIntoView({ block: "nearest" });
+  }}>{children}</div>;
+  return (
+    <SidePanel title={title} recordKey={customerId} onClose={close} footer={title === "Custom fields" ? (
+      <div className="flex w-full items-center justify-end gap-2">
+        <button type="button" className="rounded border border-line px-3 py-1.5 text-sm" onClick={close}>Cancel</button>
+        <div ref={setFooter} />
+      </div>
+    ) : (
+      <button type="button" className="rounded border border-line px-3 py-1.5 text-sm" onClick={close}>Done</button>
+    )}>
+      <FieldFooter.Provider value={footer}>
+        <div className="space-y-4">{children}</div>
+      </FieldFooter.Provider>
+    </SidePanel>
+  );
+}
 
 /** Editable Tags card on Customer detail (PATCH /customers/:id, cm.customer.update). */
 export function CustomerTagsCard({
@@ -25,6 +93,7 @@ export function CustomerTagsCard({
   initialVersion: number;
 }) {
   const router = useRouter();
+  const { setCommentTarget } = useContext(Tools);
   const [tags, setTags] = useState<string[]>([...initialTags]);
   const [draft, setDraft] = useState("");
   const [version, setVersion] = useRecordVersion(initialVersion);
@@ -66,9 +135,10 @@ export function CustomerTagsCard({
   }
 
   return (
-    <section className="rounded-[var(--radius-lg)] border border-line bg-surface p-4" data-testid="customer-tags-card">
-      <h2 className="mb-2 text-sm font-semibold text-fg">Tags</h2>
-      <form onSubmit={addDraft} className="flex gap-1.5">
+    <section className="min-w-0" data-testid="customer-tags-card">
+      <div ref={setCommentTarget} className="mb-4 empty:hidden" />
+      <h2 className="mb-2 text-sm font-medium text-fg">Tags</h2>
+      <form onSubmit={addDraft} className="grid gap-3">
         <Input
           aria-label="Add customer tag"
           value={draft}
@@ -78,7 +148,7 @@ export function CustomerTagsCard({
           className="h-7 text-xs"
         />
         <Button type="submit" variant="secondary" size="sm" disabled={busy || !draft.trim()} data-archway-action="cm.customer.update">
-          Add
+          Add tag
         </Button>
       </form>
       {tags.length > 0 ? (
@@ -145,15 +215,23 @@ export function CustomerNotesCard({
         setFeedback({ kind: "ok", message: "Customer note saved." });
         router.refresh();
       }
+    } catch {
+      setFeedback({ kind: "unknown", message: "The note may have been saved. Reload to check before trying again." });
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <section className="rounded-[var(--radius-lg)] border border-line bg-surface p-4" data-testid="customer-notes-card">
+    <section className="min-w-0" data-testid="customer-notes-card">
       <div className="mb-2 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-fg">Notes</h2>
+        <LeaveGuard dirty={editing && note !== savedNote} />
+        <h2 className="text-sm text-fg">Note for staff</h2>
+        {editing && (
+          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setNote(savedNote); setEditing(false); }}>
+            Cancel
+          </Button>
+        )}
         {!editing && (
           <button
             type="button"
@@ -174,14 +252,9 @@ export function CustomerNotesCard({
             onChange={(e) => setNote(e.target.value)}
             placeholder="Add a note about this customer..."
           />
-          <div className="flex justify-end gap-1.5">
-            <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => { setNote(savedNote); setEditing(false); }}>
-              Cancel
-            </Button>
-            <Button type="submit" size="sm" disabled={busy} data-archway-action="cm.customer.update">
-              {busy ? "Saving..." : "Save"}
-            </Button>
-          </div>
+          <Button type="submit" variant="secondary" className="w-full" disabled={busy} data-archway-action="cm.customer.update">
+            {busy ? "Saving…" : "Save note"}
+          </Button>
         </form>
       ) : savedNote ? (
         <p className="whitespace-pre-wrap text-[13px] text-fg">{savedNote}</p>
@@ -201,6 +274,7 @@ function privacyKindLabel(kind: string): string {
 
 /** Privacy requests card: shows recorded requests (or empty state) and the governed export / redact actions. */
 export function PrivacyActions({
+  customerLabel = "this customer",
   customerId,
   principalName,
   requests = [],
@@ -210,6 +284,7 @@ export function PrivacyActions({
 }: {
   customerId: string;
   principalName: string;
+  customerLabel?: string;
   requests?: readonly PrivacyRequestRecord[] | undefined;
   redacted?: boolean | undefined;
   canManagePrivacy?: boolean | undefined;
@@ -251,13 +326,18 @@ export function PrivacyActions({
         <ConfirmDialog
           open={confirmRedact}
           onOpenChange={setConfirmRedact}
-          title="Redact customer?"
-          description="Redact this customer's personal data? This cannot be undone."
-          confirmLabel="Redact customer"
+          title="Erase personal details?"
+          description={`This permanently removes ${customerLabel}’s personal details. You cannot undo this.`}
+          confirmLabel="Erase personal details"
           danger
           busy={busy === "redact"}
           onConfirm={() => void privacyAction("redact")}
-        />
+        >
+          <label className="block pt-3 text-[13px] font-medium">Audit reason
+            <Input value={reason} disabled={busy !== null} onChange={e => setReason(e.target.value)} placeholder="Requested via Commerce Admin" />
+            {!reason.trim() && <span className="font-normal text-muted">Recorded as Requested via Commerce Admin.</span>}
+          </label>
+        </ConfirmDialog>
       )}
       <div className="space-y-3 text-[13px]">
         <GovernedFeedback feedback={feedback} />
@@ -272,7 +352,10 @@ export function PrivacyActions({
             ))}
           </ul>
         ) : (
-          <p className="text-muted">{redacted ? "Personal data erased." : "No privacy requests"}</p>
+          redacted ? <dl className="space-y-2">
+            <div className="flex justify-between gap-2"><dt>Request</dt><dd>Personal details erased.</dd></div>
+            <div className="flex justify-between gap-2"><dt>Received</dt><dd>Not known</dd></div>
+          </dl> : <p className="text-muted">No privacy requests</p>
         )}
         {!redacted && canManagePrivacy && (
           <div className="space-y-2 border-t border-line pt-3">
@@ -282,8 +365,10 @@ export function PrivacyActions({
               <Button data-archway-action="cm.customers.data_request" type="button" variant="secondary" size="sm" disabled={busy !== null} onClick={() => void privacyAction("data-request")}>
                 {busy === "data-request" ? "Requesting..." : "Record data request"}
               </Button>
+            </div>
+            <div className="mt-4 border-t border-line pt-4">
               <Button data-archway-action="cm.customers.redact" type="button" variant="destructive-outline" size="sm" disabled={busy !== null} onClick={() => setConfirmRedact(true)}>
-                {busy === "redact" ? "Redacting..." : "Redact customer"}
+                {busy === "redact" ? "Redacting..." : "Erase personal details"}
               </Button>
             </div>
           </div>

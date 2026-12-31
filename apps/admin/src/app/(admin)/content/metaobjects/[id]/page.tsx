@@ -1,9 +1,10 @@
+import MetaobjectsPage from "../page.tsx";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Page } from "../../../../../components/page.tsx";
 import type { MetaobjectDefinitionView } from "../../../../../lib/custom-data.ts";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
-import { entryDisplayName, type MetaobjectEntryView } from "../../../../../lib/metaobjects.ts";
+import { type MetaobjectEntryView } from "../../../../../lib/metaobjects.ts";
 import { requireServerSession } from "../../../../../lib/principal.ts";
 import { MetaobjectEntryForm } from "../metaobject-entry-form.tsx";
 
@@ -36,13 +37,8 @@ export default async function EditMetaobjectEntryPage({
   const definition = defsRes.data.definitions.find((d) => d.id === entry.definitionId || d.type === entry.type);
   if (!definition) notFound();
 
-  return (
-    <Page
-      title={entryDisplayName(entry, definition)}
-      subtitle={`${definition.name} (${definition.type})`}
-      breadcrumb={back}
-    >
-      <MetaobjectEntryForm mode="edit" definition={definition} entry={entry} />
-    </Page>
-  );
+  return <>
+    <MetaobjectsPage searchParams={Promise.resolve({})} />
+    <MetaobjectEntryForm mode="edit" definition={definition} entry={entry} />
+  </>;
 }

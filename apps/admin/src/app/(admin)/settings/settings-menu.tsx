@@ -1,73 +1,70 @@
 "use client";
 
+import { Disclosure } from "@archwayai/ui/ui";
 import {
   Banknote, ClipboardList, Handshake, Languages, MapPin, PanelsTopLeft, ShieldCheck, Store,
-  Bell, Blocks, Boxes, ListChecks, Braces, ChartNoAxesCombined, CheckCheck, CircleDollarSign,
+  Bell, Blocks, Boxes, ListChecks, RotateCcw, Braces, ChartNoAxesCombined, CheckCheck, CircleDollarSign,
   ContactRound, Container, CreditCard, Database, FileText, Globe, Globe2, Image, KeyRound,
-  Mail, Network, Receipt, Search, Settings, ShoppingCart, SlidersHorizontal, Truck, Users, Wallet, X,
+  Mail, Network, Receipt, Search, ShoppingCart, SlidersHorizontal, Truck, Users, Wallet, X,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useFrameSlots } from "../../../components/frame-page.tsx";
-import { StoreAvatar } from "../../../components/store-avatar.tsx";
+
 import { usePhoneLayout } from "../../../lib/phone-layout.ts";
-import { clearSettingsChoice, lastSettingsChoice, markSettingsChoice } from "../../../lib/settings-focus.ts";
+import { markSettingsChoice } from "../../../lib/settings-focus.ts";
 import {
   filterSettingsMenuItems,
   resolveActiveSettingsItem,
   type SettingsMenuItem,
-  type SettingsScope,
+
 } from "../../../lib/settings-rail.ts";
 
-type Scope = SettingsScope;
+
 export type MenuItem = SettingsMenuItem;
 
 const ICONS: Record<string, LucideIcon> = {
   payouts: Banknote, "partner-billing": Handshake, plan: ClipboardList, billing: PanelsTopLeft,
   locations: MapPin, "sales-channels": Store, languages: Languages, "customer-privacy": ShieldCheck,
-  users: Users, approvals: CheckCheck, general: Settings, payments: CreditCard, checkout: ShoppingCart,
+  users: Users, approvals: CheckCheck, general: Store, payments: CreditCard, checkout: ShoppingCart,
   "customer-accounts": ContactRound, shipping: Truck, taxes: Receipt, markets: Globe2, apps: Blocks, "bulk-operations": ListChecks,
   domains: Globe, "customer-events": ChartNoAxesCombined, notifications: Bell, "custom-data": Boxes,
-  policies: FileText, media: Image, email: Mail, "payment-provider": Wallet, hosting: Container,
+  "return-policy": RotateCcw, search: Search, policies: FileText, media: Image, email: Mail, "payment-provider": Wallet, hosting: Container,
   "server-events": Network, agentic: CircleDollarSign, "api-access": KeyRound, data: Database,
-  filters: SlidersHorizontal,
+  import: Database, filters: SlidersHorizontal,
 };
 
-const SCOPES: Scope[] = ["store", "platform"];
+const menuOrder = [
+  "general", "users", "plan", "domains", "languages", "payments", "checkout", "customer-accounts",
+  "shipping", "taxes", "return-policy", "notifications", "customer-privacy", "custom-data", "search",
+  "apps", "customer-events", "import",
+];
+function position(id: string) {
+  const rank = menuOrder.indexOf(id);
+  return rank < 0 ? menuOrder.length : rank;
+}
+
+const groups = [
+  { title: "Store", ids: menuOrder.slice(0, 5) },
+  { title: "Selling", ids: menuOrder.slice(5, 11) },
+  { title: "Messages and data", ids: menuOrder.slice(11, 15) },
+  { title: "Connect", ids: menuOrder.slice(15) },
+];
 const RAIL_SCROLL_KEY = "archway.settings.railScroll";
 
-/**
- * Focus is lost when it is on <body> or on an element that is no longer shown (the browser moves it to <body> a moment later). It is also lost when it
- * is still on the link that was chosen in the title bar: that link stays, but now leads somewhere else.
- */
-const focusLost = (chosen: Element | null) => {
-  const active = document.activeElement;
-  return !active || active === document.body || active === chosen || active.getClientRects().length === 0;
-};
+const MoreSlot = createContext<HTMLDivElement | null>(null);
 
-/**
- * A choice from the list hides the list on a phone, and the way back hides the page; either way focus falls to <body>. After such a choice, focus goes
- * to the title bar's heading, which now names the page that opened. A person who moves focus elsewhere is not pulled back.
- */
-function useFocusHeadingAfterChoice(route: string) {
-  useEffect(() => {
-    const { at, link } = lastSettingsChoice();
-    if (Date.now() - at > 15_000) return;
-    clearSettingsChoice();
-    if (!focusLost(link)) return;
-    const heading = document.querySelector("h1");
-    if (!heading) return;
-    // A heading is not focusable by default: tabindex -1 lets a script move focus to it without adding a tab stop.
-    heading.tabIndex = -1;
-    heading.focus();
-  }, [route]);
+export function SettingsMore({ children }: { children: ReactNode }) {
+  const slot = useContext(MoreSlot);
+  if (slot) return createPortal(children, slot);
+  return <Disclosure summary="More" className="md:hidden">{children}</Disclosure>;
 }
 
 export function SettingsMenu({
-  items, loadFailed, storeName, domain, children,
+  items, loadFailed, storeName, children,
 }: {
   items: MenuItem[];
   loadFailed: boolean;
@@ -75,6 +72,7 @@ export function SettingsMenu({
   domain: string | null;
   children: ReactNode;
 }) {
+  const [moreSlot, setMoreSlot] = useState<HTMLDivElement | null>(null);
   const pathname = usePathname();
   const params = useSearchParams();
   const phone = usePhoneLayout();
@@ -82,7 +80,10 @@ export function SettingsMenu({
   const route = `${pathname}?${params}`;
   const [filter, setFilter] = useState({ route, text: "" });
   if (filter.route !== route) setFilter({ route, text: "" });
-  const filtered = filterSettingsMenuItems(items, filter.text);
+  const filtered = filterSettingsMenuItems(items, filter.text)
+    .map(item => item.id === "search" ? { ...item, scope: "store" as const } : item)
+    .sort((a, b) => position(a.id) - position(b.id));
+  const results = filter.text ? filtered : filtered.filter(item => !menuOrder.includes(item.id));
   const section = params.get("section");
   const index = pathname === "/settings" && !section;
   const current = resolveActiveSettingsItem(items, pathname, section);
@@ -93,9 +94,8 @@ export function SettingsMenu({
   const inColumn = settingsColumn !== null && !phone;
   const railScrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  useFocusHeadingAfterChoice(route);
   useEffect(() => setSettingsHref(listHref), [setSettingsHref, listHref]);
-  const titles = { store: storeName, platform: "Archway Commerce" };
+
 
   // Preserve the Settings rail scroll position across group, child, and layout transitions (e.g. /users, /approvals).
   useLayoutEffect(() => {
@@ -127,7 +127,10 @@ export function SettingsMenu({
       const hash = window.location.hash.replace(/^#/, "");
       if (!hash) return;
       const target = document.getElementById(decodeURIComponent(hash));
-      if (target) target.scrollIntoView({ block: "start" });
+      if (!target) return;
+      const disclosure = target.closest("details");
+      if (disclosure) disclosure.open = true;
+      target.scrollIntoView({ block: "start" });
     };
     scrollToHash();
     window.addEventListener("hashchange", scrollToHash);
@@ -149,16 +152,48 @@ export function SettingsMenu({
     searchInputRef.current?.focus();
   };
 
+  const menuLink = ({ id, label, href }: MenuItem) => {
+    const Icon = ICONS[id] ?? Braces;
+    return (
+      <li key={id}>
+        <Link href={href} prefetch={false} aria-current={selected === id ? "page" : undefined}
+          onClick={() => { saveRailScroll(); markSettingsChoice(); }}
+          className="flex min-h-11 items-center gap-2 rounded-md px-2 py-1 text-sm text-muted hover:bg-hover aria-[current=page]:bg-surface-strong aria-[current=page]:font-medium aria-[current=page]:text-fg md:min-h-9">
+          <Icon className="size-4 shrink-0" aria-hidden />
+          {label}
+        </Link>
+      </li>
+    );
+  };
+
   const list = (
     <div className="flex h-full min-w-0 flex-col">
-      <div className="shrink-0 p-3">
+      <div
+        ref={railScrollRef}
+        onScroll={saveRailScroll}
+        data-testid="settings-rail-scroll"
+        className="min-h-0 flex-1 overflow-y-auto px-3 pb-3"
+      >
+        {!filter.text && groups.map(({ title, ids }) => {
+          const rows = filtered.filter(({ id }) => ids.includes(id));
+          return rows.length > 0 && (
+            <section key={title} aria-label={title} className="py-1.5">
+              <h2 className="px-2 py-1 text-xs font-medium text-muted">{title}</h2>
+              <ul>{rows.map(menuLink)}</ul>
+            </section>
+          );
+        })}
+        <Disclosure summary="More" className="px-2 py-2 text-sm"
+          key={route} open={items.some(item => item.id === selected && !menuOrder.includes(item.id))}
+          onToggle={event => { if (!event.currentTarget.open) setFilter({ route, text: "" }); }}>
+      <div className="py-2">
         <div className="flex min-h-9 items-center gap-2 rounded-md border border-line-strong bg-bg px-3 text-muted focus-within:ring-2 focus-within:ring-focus">
           <Search aria-hidden className="size-4 shrink-0" />
           <input
             ref={searchInputRef}
             type="search"
             aria-label="Search settings"
-            placeholder="Search settings"
+            placeholder="Search settings" title={storeName}
             value={filter.text}
             onChange={(event) => setFilter({ route, text: event.target.value })}
             onKeyDown={(event) => {
@@ -182,55 +217,10 @@ export function SettingsMenu({
           )}
         </div>
       </div>
-      <div
-        ref={railScrollRef}
-        onScroll={saveRailScroll}
-        data-testid="settings-rail-scroll"
-        className="min-h-0 flex-1 overflow-y-auto px-3 pb-3"
-      >
-        {SCOPES.map((scope) => {
-          const rows = filtered.filter((item) => item.scope === scope);
-          if (!rows.length) return null;
-          return (
-            <section
-              key={scope}
-              id={scope === "platform" ? "archway-commerce" : `settings-${scope}`}
-              aria-label={titles[scope]}
-              className="border-t border-line py-2"
-            >
-              <div className="flex min-h-11 items-center justify-between gap-2 px-2 py-1.5">
-                <div className="min-w-0">
-                  <h2 className="truncate text-sm font-semibold">{titles[scope]}</h2>
-                  {scope === "store" && domain && <p className="truncate text-xs text-muted" title={domain}>{domain}</p>}
-                </div>
-                {scope === "store" && <StoreAvatar name={storeName} />}
-              </div>
-              <ul>
-                {rows.map(({ id, label, href }) => {
-                  const Icon = ICONS[id] ?? Braces;
-                  return (
-                    <li key={id}>
-                      <Link
-                        href={href}
-                        prefetch={false}
-                        aria-current={selected === id ? "page" : undefined}
-                        onClick={() => {
-                          saveRailScroll();
-                          markSettingsChoice();
-                        }}
-                        className="flex min-h-11 items-center gap-3 rounded-md px-3 py-1.5 text-sm text-fg hover:bg-hover aria-[current=page]:bg-surface-strong aria-[current=page]:font-semibold"
-                      >
-                        <Icon className="size-4 shrink-0 text-muted" aria-hidden />
-                        {label}
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          );
-        })}
-        {loadFailed && <p role="alert" className="banner banner-err">The settings menu could not be loaded.</p>}
+          <div ref={setMoreSlot} hidden={!!filter.text} />
+          <ul id="archway-commerce">{results.map(menuLink)}</ul>
+        </Disclosure>
+        {loadFailed && <p role="alert" className="banner banner-err">The settings menu could not be loaded. <button className="underline" onClick={() => window.location.reload()}>Try again</button></p>}
         {!loadFailed && !filtered.length && (
           <div role="status" className="px-2 py-3 text-sm text-muted">
             <p>No matching settings.</p>
@@ -253,7 +243,7 @@ export function SettingsMenu({
     <>
       {inColumn && createPortal(list, settingsColumn)}
       {index && !inColumn && <nav aria-label="Settings" className="md:hidden">{list}</nav>}
-      <div className={index ? "hidden md:block" : undefined}>{children}</div>
+      <div className={index ? "hidden md:block" : undefined}><MoreSlot.Provider value={moreSlot}>{children}</MoreSlot.Provider></div>
     </>
   );
 }

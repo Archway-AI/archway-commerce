@@ -73,11 +73,14 @@ test.describe("ADMINPARITY4 Item 18: Collections list and merchandising", () => 
     expect(errors).toEqual([]);
 
     // Rich-text description editor (Tiptap, not raw HTML textarea)
+    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Format description" }).click();
     const editor = page.getByTestId("rich-text-content");
     await expect(editor).toBeVisible();
     await editor.click();
     await page.keyboard.type("Curated winter essentials");
     await page.getByRole("button", { name: "Bold" }).click();
+    await expect(editor).toBeFocused();
     await page.keyboard.type(" in warm wool");
 
     // Upload image via file input -> verifies /api/admin/media/upload succeeds and populates Image address
@@ -97,9 +100,11 @@ test.describe("ADMINPARITY4 Item 18: Collections list and merchandising", () => 
     await page.getByLabel("Meta description").fill(`Best winter collection ${tag}`);
 
     // Schedule publishing
-    await page.getByLabel("Schedule availability (UTC)").fill("2027-02-01T10:00");
+    await page.getByLabel("Publish date (UTC)").fill("2027-02-01T10:00");
     await expect(page.getByText("Theme template")).toBeVisible();
-    await expect(page.getByText("Default collection", { exact: true })).toBeVisible();
+    const template = page.getByRole("combobox", { name: "Theme template" });
+    await expect(template).toBeVisible();
+    await expect(template).toHaveValue("Default collection");
 
     // Save via contextual save bar
     await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -113,6 +118,6 @@ test.describe("ADMINPARITY4 Item 18: Collections list and merchandising", () => 
     await expect(page.getByLabel("Alt text")).toHaveValue(`Winter banner ${tag}`);
     await expect(page.getByLabel("Page title")).toHaveValue(`Shop Winter ${tag}`);
     await expect(page.getByLabel("Meta description")).toHaveValue(`Best winter collection ${tag}`);
-    await expect(page.getByLabel("Schedule availability (UTC)")).toHaveValue("2027-02-01T10:00");
+    await expect(page.getByLabel("Publish date (UTC)")).toHaveValue("2027-02-01T10:00");
   });
 });

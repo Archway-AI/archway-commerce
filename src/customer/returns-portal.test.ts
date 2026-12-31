@@ -161,7 +161,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     const getForm = await cApp.app.request(`/account/returns?orgId=${shop.orgId}`);
     assert.equal(getForm.status, 200);
     const lookupPage = await getForm.text();
-    assert.match(lookupPage, /Start a return or exchange/);
+    assert.match(lookupPage, /Request a return[\s\S]*Find order/);
     assert.ok(lookupPage.includes(`action="/account/returns/lookup?orgId=${shop.orgId}"`), "the form names the shop it was opened for");
 
     // 2. Wrong email refused with 404
@@ -176,6 +176,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     });
     assert.equal(lookupRes.status, 200);
     const html = await lookupRes.text();
+    assert.match(html, /Which item(?:s)?[\s\S]*Return policy[\s\S]*does not issue a refund[\s\S]*Request return/);
     assert.match(html, /21 days/);
     assert.match(html, /5%/);
     assert.match(html, /SIZE_TOO_LARGE/);
@@ -200,7 +201,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     assert.equal(submitRes.status, 201);
     const confirmHtml = await submitRes.text();
     assert.match(confirmHtml, new RegExp(`#${order.number}-R1`));
-    assert.match(confirmHtml, /REQUESTED/);
+    assert.match(confirmHtml, /Requested/);
 
     // 5. Status page shows the requested return + link to request another return
     const statusUrl = orderStatusLink(cApp.deps.publicUrl, SECRET, order, cApp.deps.now());
@@ -272,7 +273,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     const getForm = await cApp.app.request(`/account/returns?orgId=${shop.orgId}`);
     assert.equal(getForm.status, 200);
     const lookupPage = await getForm.text();
-    assert.match(lookupPage, /Start a return or exchange/);
+    assert.match(lookupPage, /Request a return[\s\S]*Find order/);
     assert.ok(lookupPage.includes(`action="/account/returns/lookup?orgId=${shop.orgId}"`), "the form names the shop it was opened for");
 
     // 2. Wrong email refused with 404
@@ -287,6 +288,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     });
     assert.equal(lookupRes.status, 200);
     const html = await lookupRes.text();
+    assert.match(html, /Which item(?:s)?[\s\S]*Return policy[\s\S]*does not issue a refund[\s\S]*Request return/);
     assert.match(html, /21 days/);
     assert.match(html, /5%/);
     assert.match(html, /SIZE_TOO_LARGE/);
@@ -312,7 +314,7 @@ describe("customer returns portal, status page, and GraphQL API", () => {
     assert.equal(submitRes.status, 201);
     const confirmHtml = await submitRes.text();
     assert.match(confirmHtml, new RegExp(`#${order.number}-R1`));
-    assert.match(confirmHtml, /REQUESTED/);
+    assert.match(confirmHtml, /Requested/);
 
     // 5. Status page shows the requested exchange + link to request another return
     const statusUrl = orderStatusLink(cApp.deps.publicUrl, SECRET, order, cApp.deps.now());

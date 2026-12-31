@@ -38,12 +38,14 @@ test.describe("ADMINPARITY4 Item 38: Settings > Locations", () => {
     // 2. Rejected create: blank name and explicitly blank country both show visible errors
     await addButton.click();
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel("Country/region")).toHaveValue("US");
+    const country = dialog.getByRole("combobox", { name: "Country/region" });
+    await expect(country).toHaveText("United States");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog.getByText(/Give a location name/).first()).toBeVisible();
 
     await dialog.getByLabel("Location name").fill(locName);
-    await dialog.getByLabel("Country/region").selectOption("");
+    await country.click();
+    await page.getByRole("option", { name: "Choose a country or region" }).click();
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog.getByText(/two-letter country code/i).first()).toBeVisible();
 
@@ -73,9 +75,11 @@ test.describe("ADMINPARITY4 Item 38: Settings > Locations", () => {
     await page.getByRole("button", { name: "Clear location search" }).click();
     await expect(search).toHaveValue("");
 
-    await page.getByLabel("Filter by online fulfillment").selectOption("offline");
+    await page.getByLabel("Filter by online fulfillment").click();
+    await page.getByRole("option", { name: "Offline only" }).click();
     await expect(page.getByRole("link", { name: new RegExp(locName) })).toBeVisible();
-    await page.getByLabel("Filter by online fulfillment").selectOption("all");
+    await page.getByLabel("Filter by online fulfillment").click();
+    await page.getByRole("option", { name: "All fulfillment" }).click();
 
     // Display options toggle for Status column
     await page.getByRole("button", { name: "Display" }).click();
@@ -91,17 +95,16 @@ test.describe("ADMINPARITY4 Item 38: Settings > Locations", () => {
     // 5. Detail page: rejected blank-name edit + country edit + deactivation confirmation
     await page.getByRole("link", { name: new RegExp(locName) }).click();
     await expect(page.getByRole("heading", { name: locName, level: 1 })).toBeVisible();
-    await expect(page.getByRole("switch", { name: /Fulfill online orders/ })).not.toBeChecked();
+    await expect(page.getByRole("switch", { name: /^Fulfills online orders / })).not.toBeChecked();
 
-    await page.getByLabel("Name", { exact: true }).fill("   ");
+    await page.getByLabel("Location name", { exact: true }).fill("   ");
     await page.getByRole("region", { name: "Unsaved changes" }).getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("alert").filter({ hasText: /Give a location name/i }).first()).toBeVisible();
     await page.getByRole("button", { name: "Discard" }).click();
 
     // Deactivate with confirmation dialog
-    await page.getByRole("button", { name: "More actions" }).click();
-    await page.getByRole("menuitem", { name: "Deactivate location" }).click();
-    const deactivateDialog = page.getByRole("dialog", { name: "Deactivate location" });
+    await page.getByRole("button", { name: "Deactivate", exact: true }).click();
+    const deactivateDialog = page.getByRole("dialog", { name: `Deactivate ${locName}?` });
     await expect(deactivateDialog).toBeVisible();
     await deactivateDialog.getByRole("button", { name: "Deactivate" }).click();
     await expect(deactivateDialog.getByText("Location deactivated.")).toBeVisible();

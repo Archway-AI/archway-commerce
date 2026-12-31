@@ -114,12 +114,16 @@ describe("an app installs and calls the Admin API with the official library", ()
       assert.equal(page.status, 200, await page.clone().text());
       const text = await page.text();
       assert.match(page.headers.get("content-security-policy")!, /form-action 'self' http:\/\/127\.0\.0\.1:\d+;/);
+      const form = /<form method="post" action="\/admin\/oauth\/authorize"[^>]*>([\s\S]*?)<\/form>/.exec(text)?.[1] ?? "";
+      assert.match(form, /<button type="submit" name="decision" value="install">(Allow access|Update app)<\/button>/);
+      assert.match(form, /type="submit" name="decision" value="cancel">Cancel<\/button>/);
       const q = new URL(authorize).searchParams;
+      const perUser = q.getAll("grant_options[]").includes("per-user") ? "1" : "0";
+      assert.equal(/<input type="hidden" name="per_user" value="([01])">/.exec(form)?.[1], perUser);
       back = await post(`${archway}/admin/oauth/authorize`, {
         client_id: q.get("client_id")!, scope: q.get("scope")!, redirect_uri: q.get("redirect_uri")!, state: q.get("state")!, shop: SHOP,
-        per_user: q.getAll("grant_options[]").includes("per-user") ? "1" : "0", decision: opts.decision ?? "install",
+        per_user: perUser, decision: opts.decision ?? "install",
       });
-      assert.ok(text.includes("Install") || text.includes("Update"));
     }
     assert.equal(back.status, 303, (await back.clone().text()).replace(/<style>[^]*?<\/style>/, ""));
     const returnTo = back.headers.get("location")!;

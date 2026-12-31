@@ -1,16 +1,16 @@
 import type { Metadata } from "next";
-import { PageFrame } from "../../../../../components/inv-ui/page-frame.tsx";
+import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { requireServerSession } from "../../../../../lib/principal.ts";
 import { LocationForm } from "../location-form.tsx";
 
-export const metadata: Metadata = { title: "Add location" };
+export const metadata: Metadata = { title: "New location" };
 export const dynamic = "force-dynamic";
 
 export default async function NewLocationPage() {
   await requireServerSession();
   return (
-    <PageFrame title="Add location" back={{ href: "/settings/locations", label: "Locations" }}>
+    <SettingsFrame title="New location" back={{ href: "/settings/shipping", label: "Shipping and locations" }}>
       <LocationForm mode="create" />
-    </PageFrame>
+    </SettingsFrame>
   );
 }

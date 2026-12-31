@@ -116,7 +116,7 @@ describe("what the merchant reads", () => {
       expect(text, error).not.toMatch(/request_|in_progress|some_code/);
       expect(text, error).not.toMatch(/\.\./);
     }
-    expect(refusalText({ error: "request_failed", status: 409, data: null })).toBe("The engine could not complete that request. Reload the order to see where it stands before you try again.");
+    expect(refusalText({ error: "request_failed", status: 409, data: null })).toBe("The engine could not complete that request. Reload the page to see where it stands before you try again.");
   });
 
   test("an engine sentence passes through with one full stop; a governance code gives way to its sentence", () => {

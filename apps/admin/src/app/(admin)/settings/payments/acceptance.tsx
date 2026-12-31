@@ -1,46 +1,65 @@
+"use client";
+
+import { Disclosure, SidePanel } from "@archwayai/ui/ui";
 import Link from "next/link";
+import { relativeDate } from "../../../../lib/relative.ts";
+import { useState } from "react";
 import { SectionCard, secondaryButton } from "../../../../components/settings-screen.tsx";
-import { pageSize, type AcceptancePage } from "./routing.ts";
+import { pageSize, providerLabel, type AcceptancePage, type RoutingSettings } from "./routing.ts";
 
 function pageLink(offset: number) {
   return `/settings/payments?offset=${offset}#acceptance`;
 }
 
-export function Acceptance({ rows, nextOffset, offset }: AcceptancePage & { offset: number }) {
+function rate(bps: number | null) {
+  return bps == null ? "—" : `${(bps / 100).toFixed(2)}%`;
+}
+
+export function Acceptance({ rows, nextOffset, offset, targets = [] }: AcceptancePage & { offset: number; targets?: RoutingSettings["targets"] }) {
   return (
-    <SectionCard id="acceptance" title="Acceptance telemetry" description="Daily authorization rates and effective fees by merchant account. A dash means the rate is unavailable.">
-      {rows.length ? (
-        <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-          <table className="w-full text-left text-xs tabular-nums">
-            <thead>
-              <tr>
-                <th className="pr-3">Day (UTC)</th>
-                <th>Merchant account</th>
-                <th>Currency</th>
-                <th className="text-right">Sales / attempts</th>
-                <th className="text-right">Auth rate</th>
-                <th className="text-right">Fee (bps)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={[row.day, row.paymentProvider, row.merchantAccountId, row.currency].join("/")} className="border-t border-line">
-                  <td className="whitespace-nowrap pr-3">{row.day}</td>
-                  <td className="py-2 pr-3">{row.paymentProvider}<div className="text-muted">{row.merchantAccountId ?? "Unassigned"}</div></td>
-                  <td>{row.currency}</td>
-                  <td className="text-right">{row.succeededSales} / {row.totalAttempts}</td>
-                  <td className="text-right">{row.acceptanceRateBps == null ? "—" : `${(row.acceptanceRateBps / 100).toFixed(2)}%`}</td>
-                  <td className="text-right">{row.effectiveFeeBps ?? "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : <p className="text-sm text-muted">No payment activity to show.</p>}
+    <div className="space-y-4">
+      {rows.length ? rows.map(row => {
+        const target = targets.find(t => t.merchantAccountId === row.merchantAccountId && t.paymentProvider === row.paymentProvider);
+        const provider = providerLabel(row.paymentProvider);
+        const title = target && target.name !== provider ? `${provider} · ${target.name}` : provider;
+        return (
+          <SectionCard key={[row.day, row.paymentProvider, row.merchantAccountId, row.currency].join("/")} title={title}>
+            <dl className="grid grid-cols-[1fr_auto] gap-2.5 text-[13px] tabular-nums [&>dt]:text-muted [&>dd]:text-right">
+              <dt>Date</dt><dd><time dateTime={row.day}>{relativeDate(row.day)}</time></dd>
+              <dt>Payments</dt><dd>{row.succeededSales} of {row.totalAttempts}</dd>
+              <dt>Acceptance</dt><dd>{rate(row.acceptanceRateBps)}</dd>
+              <dt>Fee rate</dt><dd>{rate(row.effectiveFeeBps)}</dd>
+            </dl>
+          </SectionCard>
+        );
+      }) : <p className="text-sm text-muted">No payment activity to show.</p>}
+      {rows.length > 0 && (
+        <Disclosure summary="For developers">
+          <p className="text-xs text-muted">Daily authorization and effective fee rates in basis points, by merchant account.</p>
+          {rows.map(row => (
+            <p className="mt-2 break-words text-xs" key={[row.day, row.paymentProvider, row.merchantAccountId, row.currency].join("/")}>
+              {row.day} UTC · {row.paymentProvider} · {row.merchantAccountId ?? "Unassigned"} · {row.currency} · Acceptance {row.acceptanceRateBps ?? "Not known"} · Fee {row.effectiveFeeBps ?? "Not known"}
+            </p>
+          ))}
+        </Disclosure>
+      )}
       <div className="flex justify-end gap-2">
         {offset > 0 && <Link className={secondaryButton} href={pageLink(Math.max(0, offset - pageSize))}>Previous</Link>}
         {nextOffset != null && <Link className={secondaryButton} href={pageLink(nextOffset)}>Next</Link>}
       </div>
-    </SectionCard>
+    </div>
+  );
+}
+
+export function AcceptancePanel({ children, paged }: { children: React.ReactNode; paged: boolean }) {
+  const [open, setOpen] = useState(paged);
+  return (
+    <>
+      <button id="acceptance" type="button" className={secondaryButton} onClick={() => setOpen(true)}>Payment acceptance</button>
+      {open && <SidePanel title="Payment acceptance" onClose={() => setOpen(false)}
+        footer={<button className={secondaryButton} onClick={() => setOpen(false)}>Done</button>}>
+        {children}
+      </SidePanel>}
+    </>
   );
 }

@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
 import { serve } from "@hono/node-server";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { queueAbandonedReminders } from "../../../src/abandoned/queue.ts";
 import { adminDepsFromEnv } from "../../../src/admin/routes.ts";
 import {
@@ -184,7 +184,7 @@ if (!plainOrder || !subOrder) throw new Error("Expected 2 seeded orders");
 
 // 4. Create an active subscription contract linked to subOrder (#1002).
 const contractId = randomUUIDv7();
-await db.insert(cm.subscriptionContracts).values({
+const contract = {
   orgId: shop.orgId,
   id: contractId,
   ...await registerBillingRoute(db, shop.orgId),
@@ -212,7 +212,20 @@ await db.insert(cm.subscriptionContracts).values({
   nextBillingAt: new Date(Date.now() + 30 * 24 * 3_600_000),
   lastPaymentStatus: "succeeded",
   cyclesBilled: 1,
-});
+};
+// The order cancellation test cancels #5001. Pause needs its own active contract.
+const pauseContractId = randomUUIDv7();
+await db.insert(cm.subscriptionContracts).values([contract, {
+  ...contract,
+  id: pauseContractId,
+  legacyId: 5002n,
+  stripeSubscriptionId: "sub_e2e_active_5002",
+  checkoutId: null,
+  originOrderId: null,
+}]);
+
+await db.update(cm.orders).set({ subscriptionContractId: contractId })
+  .where(and(eq(cm.orders.orgId, shop.orgId), eq(cm.orders.id, subOrder.id)));
 
 // 5. Seed one content page, one menu, one redirect, and two pending approvals via the real admin API.
 async function adminCall(key, method, path, body) {
@@ -321,6 +334,7 @@ const fixture = {
   variantAId: shop.A.id,
   variantBId: shop.B.id,
   contractId,
+  pauseContractId,
   staffApprovalId: staffPending.body.requestId,
   agentApprovalId: agentPending.body.requestId,
   articles: { edit: articleIds[0], keep: articleIds[1], remove: articleIds[2] },

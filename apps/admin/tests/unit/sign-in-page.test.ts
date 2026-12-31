@@ -63,9 +63,10 @@ describe("SignInPage Console handoff & error UX", () => {
 
     const signedOutHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ signed_out: "1" }) }));
     expect(redirect).not.toHaveBeenCalled();
-    expect(signedOutHtml).toContain("You have been signed out");
+    expect(signedOutHtml).toContain(">Signed out</h1>");
+    expect(signedOutHtml).toContain("You signed out of this browser");
     expect(signedOutHtml).toContain('href="/api/auth/console/start"');
-    expect(signedOutHtml).toContain("Sign in with Console");
+    expect(signedOutHtml).toContain("Continue with Archway");
 
     const incompleteHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ signout: "incomplete" }) }));
     expect(redirect).not.toHaveBeenCalled();
@@ -124,12 +125,23 @@ describe("SignInPage Console handoff & error UX", () => {
     vi.mocked(getPrincipal).mockResolvedValue(null);
   });
 
-  it("renders styled Archway banners for every allowlisted Console callback error code", async () => {
+  it("shows an expired Console link under the key and keeps connected sign-in available", async () => {
+    enableConsole();
+    const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ console: "expired" }) }));
+    expect(html).not.toContain('data-testid="console-signin-banner"');
+    expect(html).toMatch(/id="staff-key"[^>]*aria-invalid="true"[^>]*aria-describedby="key-error"/);
+    expect(html).toContain("This link expired. Ask the store owner for a new one.");
+    expect(html).toMatch(/<button type="submit"[^>]*disabled/);
+    expect(html).toContain("10 minutes");
+    expect(html).toContain('href="/api/auth/console/start"');
+  });
+
+  it("renders styled Archway banners for other allowlisted Console callback errors", async () => {
     enableConsole();
     for (const [code, snippet] of [
       ["store_refused", "Choose another store in Console"],
       ["cancelled", "Console sign-in was cancelled"],
-      ["expired", "expired"],
+
       ["role_required", "owner or admin"],
       ["store_unbound", "Manage stores in Console"],
       ["rate_limited", "Too many"],
@@ -139,6 +151,11 @@ describe("SignInPage Console handoff & error UX", () => {
       const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ console: code }) }));
       expect(html).toContain('data-testid="console-signin-banner"');
       expect(html.toLowerCase()).toContain(snippet.toLowerCase());
+      if (code === "role_required") {
+        expect(html).toContain("You do not have access to Commerce");
+        expect(html).toContain(`href="${ISSUER}"`);
+        expect(html).toContain("Console home");
+      }
       if (code === "store_unbound") {
         expect(html).toContain(`href="${ISSUER}/stores?app=commerce-admin"`);
       }
@@ -164,11 +181,12 @@ describe("SignInPage Console handoff & error UX", () => {
     expect(html).not.toContain('data-testid="console-store-required"');
     expect(html).not.toContain("/api/auth/console/start");
     expect(html).not.toContain("/stores?app=commerce-admin");
-    expect(html).toContain("Sign in to Commerce Admin");
+    expect(html).toContain("Sign in to Commerce");
 
     const plainHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({}) }));
     expect(redirect).not.toHaveBeenCalled();
-    expect(plainHtml).toContain("Sign in to Commerce Admin");
+    expect(plainHtml).toContain("Sign in to Commerce");
+    expect(plainHtml).toContain("Staff sign-in key");
   });
 
   it("does not throw if Console OIDC env vars are misconfigured, keeping staff-key sign-in usable", async () => {
@@ -177,7 +195,7 @@ describe("SignInPage Console handoff & error UX", () => {
     vi.mocked(redirect).mockClear();
     const html = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ console: "store_required" }) }));
     expect(redirect).not.toHaveBeenCalled();
-    expect(html).toContain("Sign in to Commerce Admin");
+    expect(html).toContain("Sign in to Commerce");
     expect(html).not.toContain('data-testid="console-store-required"');
   });
 });

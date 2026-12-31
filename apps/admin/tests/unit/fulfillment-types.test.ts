@@ -35,6 +35,9 @@ describe("3PL request actions", () => {
     for (const s of ["unsubmitted", "rejected", "closed", "cancellation_accepted"]) expect(requestActions(fo(s), svc)).toEqual(["request"]);
     expect(requestActions(fo("unsubmitted", "closed"), svc)).toEqual([]);
     expect(requestActions(fo("submitted"), svc)).toEqual(["accept", "reject"]);
+    expect(requestActions(fo("submitted", "closed"), svc)).toEqual([]);
+    expect(requestActions(fo("cancellation_requested", "cancelled"), svc)).toEqual([]);
+    expect(requestActions(fo("cancellation_requested", "in_progress"), svc)).toEqual(["accept_cancel", "reject_cancel"]);
     expect(requestActions(fo("accepted"), svc)).toEqual(["request_cancel", "close"]);
     expect(requestActions(fo("cancellation_requested"), svc)).toEqual(["accept_cancel", "reject_cancel"]);
     expect(requestActions(fo("cancellation_rejected"), svc)).toEqual(["close"]);

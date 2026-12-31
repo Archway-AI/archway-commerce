@@ -64,7 +64,7 @@ describe("buildSetupGuide — step states", () => {
       ["payments", "pending", false],
     ]);
     expect(guide.needed[0]!.detail).toBe("Publish an active product so shoppers have something to buy.");
-    expect(guide.needed[1]!.detail).toBeNull();
+    expect(guide.needed[1]!.detail).toBe("Connect a payment provider so customers can pay at checkout.");
   });
 
   it("ticks Add a product and highlights Take payments once an active product exists", () => {
@@ -75,7 +75,7 @@ describe("buildSetupGuide — step states", () => {
       ["product", "done", true, false],
       ["payments", "pending", false, true],
     ]);
-    expect(guide.needed[0]!.detail).toBeNull();
+    expect(guide.needed[0]!.detail).toBe("Publish an active product so shoppers have something to buy.");
     expect(guide.needed[1]!.ctaLabel).toBe("Set up payments");
     expect(guide.needed[1]!.detail).toBe("Connect a payment provider so customers can pay at checkout.");
   });
@@ -213,7 +213,7 @@ describe("buildSetupGuide — failed reads", () => {
     expect(guide.needsMet).toBe(false);
     expect(guide.readyMessage).toBeNull();
     expect(guide.needed.map((s) => [s.id, s.status, s.done, s.current, s.detail])).toEqual([
-      ["product", "done", true, false, null],
+      ["product", "done", true, false, "Publish an active product so shoppers have something to buy."],
       ["payments", "unknown", false, false, null],
     ]);
   });
@@ -275,15 +275,20 @@ describe("buildSetupGuide — roles and scopes", () => {
 });
 
 describe("SetupGuideCard markup", () => {
-  it("renders a tick with screen-reader text and no link for a done step, and a primary CTA for the next open step", () => {
+  it("keeps the description and no link for a done step, and a CTA for the next open step", () => {
     const guide = buildSetupGuide({ role: "owner", activeProductsCount: 1, payments: stripeLiveBlocked });
     const html = renderToStaticMarkup(createElement(SetupGuideCard, { guide }));
     expect(html).toContain('data-testid="setup-guide"');
+    expect(html).toContain("Get ready to sell");
     expect(html).toContain("Needed to sell");
     expect(html).toContain("When you are ready");
-    expect(html).toContain("1 of 2 complete");
+    expect(html).toContain("1 of 2 steps done");
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow="1"');
+    expect(html).toContain("Invite people");
     expect(html).toContain('data-step="product" data-state="done"');
-    expect(html).toContain('<span class="sr-only"> (complete)</span>');
+    expect(html).toContain(">Done</span>");
+    expect(html).toContain('Publish an active product so shoppers have something to buy.');
     expect(html).not.toContain('href="/products/new"');
     expect(html).toContain('data-step="payments" data-state="current"');
     expect(html).toContain('href="/settings/payments"');
@@ -297,10 +302,11 @@ describe("SetupGuideCard markup", () => {
   it("shows no tick, no progress bar and no alert when a read fails", () => {
     const guide = buildSetupGuide({ role: "owner", activeProductsCount: null, payments: null });
     const html = renderToStaticMarkup(createElement(SetupGuideCard, { guide }));
-    expect(html).toContain('data-testid="setup-guide-count">-<');
+    expect(html).toContain('data-testid="setup-guide-count">Progress unavailable<');
     expect(html).not.toContain('role="progressbar"');
     expect(html).not.toContain('role="alert"');
-    expect(html).not.toContain("(complete)");
+    expect(html).not.toContain(">Done<");
+    expect(html).not.toContain("data-state=\"done\"");
     expect(html).toContain('href="/products/new"');
     expect(html).toContain('href="/settings/payments"');
   });
@@ -389,7 +395,7 @@ describe("HomePage setup guide reads", () => {
     vi.unstubAllGlobals();
   });
 
-  it("collapses the guide to a quiet confirmation pill and makes no product or payment reads once the store has orders", async () => {
+  it("omits the active store pill and makes no product or payment reads once the store has orders", async () => {
     const paths: string[] = [];
     const ownOrder = sampleOrder(1001);
     const importedOrder = sampleOrder(1000, "2500");
@@ -406,10 +412,10 @@ describe("HomePage setup guide reads", () => {
 
     const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
     expect(html).not.toContain('data-testid="setup-guide"');
-    expect(html).toContain('data-testid="setup-guide-collapsed"');
-    expect(html).toContain("Store active");
-    expect(html).toContain("Inspect setup");
-    expect(html).toContain('href="/?setup=1"');
+    expect(html).not.toContain('data-testid="setup-guide-collapsed"');
+    expect(html).not.toContain("Store active");
+    expect(html).not.toContain("Inspect setup");
+    expect(html).not.toContain('href="/?setup=1"');
     expect(html).not.toContain("Take payments");
     expect(html).toContain("#1001");
     expect(html).toContain("#1000");
@@ -436,7 +442,7 @@ describe("HomePage setup guide reads", () => {
 
     const collapsedHtml = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
     expect(collapsedHtml).not.toContain('data-testid="setup-guide"');
-    expect(collapsedHtml).toContain('data-testid="setup-guide-collapsed"');
+    expect(collapsedHtml).not.toContain('data-testid="setup-guide-collapsed"');
     expect(collapsedHtml).not.toContain("Take payments");
     expect(collapsedHtml).toContain("$40.00");
     expect(collapsedHtml).toContain("#1002");
@@ -491,6 +497,7 @@ describe("HomePage setup guide reads", () => {
     expect(paths.some((p) => p.endsWith("/payments"))).toBe(true);
     expect(html).toContain('data-testid="setup-guide"');
     expect(html).toContain('data-step="product" data-state="done"');
+    expect(html).toContain(">Done</span>");
     expect(html).toContain('data-step="payments" data-state="unknown"');
     expect(html).not.toContain('role="alert"');
   });
@@ -540,3 +547,5 @@ describe("HomePage setup guide reads", () => {
     expect(paths.some((p) => p.includes("/payments"))).toBe(false);
   });
 });
+
+vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ push: vi.fn() }) }));

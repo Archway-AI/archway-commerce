@@ -18,14 +18,14 @@ export default async function MetafieldDefinitionPage({ params }: { params: Prom
   if (gate.denied) return gate.denied;
   const res = await engineOrgFetch<MetafieldDefinitionView>(gate.session, `/metafield-definitions/${encodeURIComponent(id)}`);
   if (!res.ok && res.status === 404) notFound();
-  const back = { href: `/settings/custom-data/metafields/${owner.slug}`, label: `${owner.label} metafield definitions` };
+  const back = { href: `/settings/custom-data/metafields/${owner.slug}`, label: "Custom fields" };
   if (!res.ok) return <SettingsFrame title="Metafield definition" back={back}><LoadError what="The definition" /></SettingsFrame>;
   if (res.data.ownerType !== owner.type) notFound();
   const { role, scopes } = gate.session.principal;
   const manageSettings = canWrite(role, scopes, "write_settings", true);
   const editable = res.data.standardTemplateId ? manageSettings : canWriteOwnerDefinition(role, scopes, owner);
   return (
-    <SettingsFrame title={res.data.name} subtitle={res.data.standardTemplateId ? undefined : `${res.data.namespace}.${res.data.key}`} back={back}>
+    <SettingsFrame title={res.data.name} back={back}>
       <MetafieldDefinitionForm owner={owner} initial={res.data} editable={editable} canDelete={manageSettings} />
     </SettingsFrame>
   );

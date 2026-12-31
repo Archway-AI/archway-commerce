@@ -38,8 +38,9 @@ for (const width of [1440, 390]) {
 
       // The in-page Settings control returns to the page the user came from, with its query and fragment.
       if (width === 390) await page.getByRole("link", { name: "Back to Settings", exact: true }).click();
-      await expect(page.getByRole("link", { name: "Back to admin", exact: true })).toHaveAttribute("href", "/orders?status=open#order-list");
-      await page.getByRole("link", { name: "Back to admin", exact: true }).click();
+      const back = (width === 390 ? page.getByRole("main") : settings).getByRole("link", { name: "Commerce", exact: true });
+      await expect(back).toHaveAttribute("href", "/orders?status=open#order-list");
+      await back.click();
       await expect(page).toHaveURL(/\/orders\?status=open#order-list$/);
       await expect(page.getByRole("heading", { name: "Orders", level: 1 })).toBeVisible();
 

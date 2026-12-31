@@ -33,3 +33,10 @@ describe("the Add product page sends its one variant, with price and stock, on t
     expect(row.qty).toEqual({ "loc-a": "7", "loc-b": "2" });
   });
 });
+
+it.each([["USD", ""], ["USD", "9.999"], ["JPY", "12.5"]])("requires an explicit exact %s price for new options (%s)", (currency, price) => {
+  const grid = generateVariantGrid([{ id: "o", name: "Size", values: ["S", "M"] }], [{ ...blankVariantRow(), price }]);
+  expect(() => productCreateVariants(grid, currency, true, locations)).toThrow(/Price for S/);
+  expect(productCreateVariants(grid.map(row => ({ ...row, price: "0" })), currency, true, locations)[0])
+    .toMatchObject({ priceMinor: 0, costMinor: null, compareAtMinor: null });
+});

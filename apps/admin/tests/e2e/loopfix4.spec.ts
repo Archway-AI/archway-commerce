@@ -58,12 +58,16 @@ async function openRefund(page: Page, orderId: string, amount: string) {
   await fillRefund(page, amount);
 }
 async function fillRefund(page: Page, amount: string) {
-  await page.getByLabel("Reason for refund").fill("Return");
-  await page.getByRole("textbox", { name: /^Refund amount/ }).fill(amount);
+  const tender = page.getByRole("textbox", { name: /^Refund amount/ });
+  await expect(tender).toBeVisible();
+  const reason = page.getByRole("textbox", { name: "Reason for refund", exact: true });
+  await reason.fill("Return");
+  await tender.fill(amount);
+  await expect(reason).toHaveValue("Return");
 }
 /** Presses "Refund $<amount>" and confirms it in the dialog. */
 async function sendRefund(page: Page) {
-  await page.locator('button[data-archway-action="cm.payment.refund"]').click();
+  await page.getByRole("main").locator('button[data-archway-action="cm.payment.refund"]').click();
   await page.getByRole("dialog").getByRole("button", { name: /^Refund \$/ }).click();
 }
 /** A refund the engine confirmed takes the page back to the order. */
@@ -72,9 +76,11 @@ const backOnOrder = (page: Page, orderId: string) => expect(page).toHaveURL(new 
 /** The Refund page has no dialog to close and reopen: the merchant goes back to the order and opens Refund again. The re-read is allowed to land first. */
 async function leaveAndReturn(page: Page, orderId: string) {
   await page.waitForLoadState("networkidle");
-  await page.getByRole("banner").getByRole("link", { name: /^Order #/ }).click();
+  await page.getByRole("main").getByRole("link", { name: "Cancel", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/orders/${orderId}$`));
-  await page.getByRole("link", { name: "Refund", exact: true }).click();
+  const refund = page.getByRole("link", { name: "Refund", exact: true });
+  await expect(refund).toHaveAttribute("href", `/orders/${orderId}/refund`);
+  await refund.press("Enter");
   await expect(page).toHaveURL(new RegExp(`/orders/${orderId}/refund$`));
 }
 
@@ -241,7 +247,7 @@ test.describe("a refund the engine has not settled is shown, and taken off what 
     await setRefundStatus(request, "pending");
     try {
       await openRefund(page, order.id, "12.00");
-      await expect(page.getByText("$45.00 available for refund")).toBeVisible();
+      await expect(page.getByRole("main").getByText("$45.00 available for refund")).toBeVisible();
       await sendRefund(page);
       await backOnOrder(page, order.id);
     } finally {
@@ -249,13 +255,19 @@ test.describe("a refund the engine has not settled is shown, and taken off what 
     }
     const rows = await refundRows(request, fx, order.id);
     expect(rows.map((r) => `${r.status}/${r.amountMinor}`), "the engine's order view carries the refund while it is pending").toEqual(["pending/1200"]);
+    const excess = await engine(request, fx.keys.owner, fx.orgId, "post", `/orders/${order.id}/refunds`, {
+      amountMinor: 3301, reason: "Price adjustment",
+    });
+    expect(excess.status, JSON.stringify(excess.json)).toBe(409);
+    expect(excess.json.error).toContain("USD 3300 (minor units) left to refund, not 3301");
+    expect(await refundRows(request, fx, order.id)).toEqual(rows);
     // Another tab (another device, in effect: its own sessionStorage) opens the order.
     const tab2 = await context.newPage();
     await tab2.goto(`/orders/${order.id}`);
-    await expect(tab2.getByTestId("refund-pending")).toContainText("$12.00");
+    await expect(tab2.getByRole("main").getByTestId("refund-pending")).toContainText("$12.00");
     // The Refund page names no settling refund itself; the order page's "Refund pending" row above is where the merchant sees it.
     await tab2.goto(`/orders/${order.id}/refund`);
-    await expect(tab2.getByText("$33.00 available for refund")).toBeVisible();
+    await expect(tab2.getByRole("main").getByText("$33.00 available for refund")).toBeVisible();
   });
 });
 
@@ -272,11 +284,11 @@ test.describe("the edit commit (finding 5)", () => {
     await page.getByLabel("Add a product").fill("Tee");
     await page.getByRole("button", { name: /Heavyweight Cotton Tee/ }).first().click();
     await expect(page.getByText("Amount to collect")).toBeVisible();
-    await page.getByRole("button", { name: "Update order" }).click();
+    await page.getByRole("button", { name: "Update order", exact: true }).click();
     await expect.soft(page.getByTestId("outcome-unknown")).toContainText(/could not confirm whether the order update went through/, { timeout: 3000 });
     // The next click sends the same request. The engine looks the key up before it reads the edit's terms (LOOPFIX5 FU1), so it recognises the retry of a
     // commit that already ran and answers with that commit: the page moves on to the edited order, with no conflict to explain.
-    await page.getByRole("button", { name: "Update order" }).click();
+    await page.getByRole("button", { name: "Update order", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/orders/${order.id}$`));
     expect.soft(sameKey(seen.keys), `both clicks sent one key: ${seen.keys.map((k) => k.slice(-8))}`).toBe(true);
     expect(clean(await page.locator("main").innerText())).not.toMatch(RAW);

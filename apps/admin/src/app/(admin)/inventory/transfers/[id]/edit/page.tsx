@@ -20,7 +20,7 @@ export default async function EditTransferPage({ params }: { params: Promise<{ i
     return item ? [{ item, quantity: l.totalQuantity }] : [];
   });
   return (
-    <PageFrame title={`Edit ${transfer.name}`} back={{ href: `/inventory/transfers/${id}`, label: transfer.name }}>
+    <PageFrame title={`Edit ${transfer.name}`} badges={<span className="text-sm text-muted">· Draft</span>} back={{ href: "/inventory/transfers", label: "Transfers" }}>
       <TransferForm mode="edit" transfer={transfer} locations={locations.map((l) => ({ id: l.id, name: l.name }))} initialLines={lines} />
     </PageFrame>
   );

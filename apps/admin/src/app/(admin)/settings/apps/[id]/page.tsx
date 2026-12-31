@@ -1,20 +1,20 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Card, StatusBadge } from "../../../../../components/ui.tsx";
-import type { BadgeTone } from "../../../../../components/ui.tsx";
+import { Disclosure } from "@archwayai/ui/ui";
+import { TriangleAlert } from "lucide-react";
+import { Card } from "../../../../../components/ui.tsx";
 import {
   accessChange,
   appHref,
   appState,
   describeScope,
   developerOf,
-  formatRelativeDate,
-  kindLabel,
   parseTab,
 } from "../../../../../lib/apps.ts";
-import type { AppState, AppTab } from "../../../../../lib/apps.ts";
-import type { AppView, ScopeView } from "../../../../../lib/engine-types.ts";
+import type { AppTab } from "../../../../../lib/apps.ts";
+import type { AppView } from "../../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../../lib/principal.ts";
+import { resourceLabel, splitHandle } from "../../../../../lib/apps.ts";
 import { ClientSecretControls, InstallControls, UninstallButton, UpdateAccessButton } from "../app-actions.tsx";
 import { AppForm } from "../app-form.tsx";
 import { AppFunctionSettings } from "../app-function-settings.tsx";
@@ -27,13 +27,7 @@ import { loadApp } from "../load.ts";
 export const metadata: Metadata = { title: "App" };
 export const dynamic = "force-dynamic";
 
-const BACK = { href: "/settings/apps", label: "Apps" };
-
-const STATE_BADGE: Record<AppState, { label: string; tone: BadgeTone }> = {
-  installed: { label: "Installed", tone: "success" },
-  access_changed: { label: "Access changed", tone: "warning" },
-  not_installed: { label: "Not installed", tone: "neutral" },
-};
+const BACK = { href: "/settings/apps", label: "Apps and services" };
 
 const TABS: readonly { id: AppTab; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -43,9 +37,9 @@ const TABS: readonly { id: AppTab; label: string }[] = [
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="min-w-0">
-      <dt className="text-xs text-muted">{label}</dt>
-      <dd className="mt-0.5 break-words text-sm text-fg">{children}</dd>
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] gap-3 text-[13px]">
+      <dt className="text-muted">{label}</dt>
+      <dd className="text-right text-fg [overflow-wrap:anywhere]">{children}</dd>
     </div>
   );
 }
@@ -64,40 +58,44 @@ function ScopeList({ handles }: { handles: string[] }) {
   );
 }
 
-function Overview({ app, scopes, owner }: { app: AppView; scopes: ScopeView[]; owner: boolean }) {
-  const state = appState(app, scopes);
-  const change = accessChange(app, scopes);
+function appDate(value: string, timeZone = "UTC") {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "Not known";
+  const year = new Intl.DateTimeFormat("en-GB", { timeZone, year: "numeric" });
+  return date.toLocaleDateString("en-GB", { timeZone, day: "numeric", month: "short",
+    ...(year.format(date) === year.format(new Date()) ? {} : { year: "numeric" }) }).replace("Sept", "Sep");
+}
+
+function Overview({ app, owner, timeZone }: { app: AppView; owner: boolean; timeZone: string | undefined }) {
   const installation = app.installation;
+  const areas = new Set([...(installation?.grantedScopes ?? []), ...app.requestedScopes].map(handle => splitHandle(handle).resource));
+  function access(handles: string[], area: string) {
+    const matches = handles.map(splitHandle).filter(scope => scope.resource === area);
+    if (matches.some(scope => scope.access === "write")) return "View and edit";
+    if (matches.some(scope => scope.access === "read")) return "View";
+    return matches.length ? "Granted" : "No access";
+  }
   return (
     <div className="space-y-4">
-      {state === "access_changed" && (
-        <div role="status" className="banner banner-warn space-y-2">
-          <p className="font-medium text-fg">This app asks for different access than it has.</p>
-          {change.added.length > 0 && <p className="text-xs text-muted">New access: {change.added.map(describeScope).join(", ").toLowerCase()}.</p>}
-          {change.removed.length > 0 && <p className="text-xs text-muted">No longer asked for: {change.removed.map(describeScope).join(", ").toLowerCase()}.</p>}
+      <Card title="Access the app asks for" className="[&>div:last-child]:p-0">
+        {!installation && <p className="px-4 pt-3 text-sm text-muted">No access granted yet.</p>}
+        <div className="min-w-0 max-w-full overflow-x-auto"><table className="w-full text-left text-sm [&_td]:px-4 [&_th]:px-4">
+          <thead className="border-b border-line text-xs text-dim [&_th]:py-2.5 [&_th]:font-normal"><tr><th>Area</th><th>Now</th><th>Asks for</th></tr></thead>
+          <tbody className="divide-y divide-line">
+            {[...areas].map(area => (
+              <tr key={area}><td className="py-3">{resourceLabel(area)}</td>
+                <td>{access(installation?.grantedScopes ?? [], area)}</td>
+                <td>{access(app.requestedScopes, area)}</td></tr>
+            ))}
+          </tbody>
+        </table></div>
+        <Disclosure summary="For developers" className="border-t border-line px-4 py-3 text-xs [overflow-wrap:anywhere]">
+          <p>Granted · {installation?.grantedScopes.join(", ") || "None"}</p>
+          <p>Requested · {app.requestedScopes.join(", ") || "None"}</p>
+        </Disclosure>
+      </Card>
+      {!installation && <Card title="Install">
           {app.kind === "custom" ? (
-            owner ? (
-              <UpdateAccessButton appId={app.id} scopes={app.requestedScopes} />
-            ) : (
-              <p className="text-xs text-muted">An owner applies this by updating the app&apos;s access.</p>
-            )
-          ) : (
-            <p className="text-xs text-muted">The app has to ask an owner to approve the new access. The owner sees it on the app&apos;s install screen, and the app keeps its current access until then.</p>
-          )}
-        </div>
-      )}
-
-      <Card title={installation ? "Installed" : "Install"}>
-        <div className="space-y-4">
-          {installation ? (
-            <dl className="grid gap-3 sm:grid-cols-3">
-              <Field label="Installed">{formatRelativeDate(installation.installedAt)}</Field>
-              <Field label="Installed by">{installation.installedBy ?? "—"}</Field>
-              <Field label="Access">
-                {installation.grantedScopes.length} {installation.grantedScopes.length === 1 ? "permission" : "permissions"}
-              </Field>
-            </dl>
-          ) : app.kind === "custom" ? (
             <p className="text-sm text-muted">
               This app is not installed. Installing it gives it the access you chose and makes its Admin API access token.
               {!owner && " An owner can install it."}
@@ -107,25 +105,25 @@ function Overview({ app, scopes, owner }: { app: AppView; scopes: ScopeView[]; o
               This app is not installed. A developer&apos;s app is installed when the app sends an owner of this store to its install screen and the owner approves the access it asks for.
             </p>
           )}
-          {/* One InstallControls for both states, so the token it shows after installing is not lost when the page reads again. */}
-          {owner && app.kind === "custom" && <InstallControls appId={app.id} installed={Boolean(installation)} mode="overview" />}
-          {owner && installation && <UninstallButton appId={app.id} title={app.title} />}
-        </div>
-      </Card>
+      </Card>}
+      {/* Keep the control mounted when installation refreshes so its one-time result survives. */}
+      {owner && app.kind === "custom" && <InstallControls app={app} installed={Boolean(installation)} mode="overview" />}
 
       <AppFunctionSettings app={app} owner={owner} />
       <AppSourcePanel app={app} owner={owner} />
 
-      <Card title="Access granted" description={installation ? "What the app may do in this store today." : "What the app will be granted when it is installed."}>
-        <ScopeList handles={installation ? installation.grantedScopes : app.requestedScopes} />
-      </Card>
-
       <Card title="Details">
-        <dl className="grid gap-3 sm:grid-cols-2">
+        <dl className="space-y-3">
           <Field label="Developer">{developerOf(app)}</Field>
-          <Field label="Type">{kindLabel(app.kind)}</Field>
-          <Field label="Created">{formatRelativeDate(app.createdAt)}</Field>
-          <Field label="App URL">{app.appUrl ?? "—"}</Field>
+          <Field label="Type">{app.kind === "custom" ? "Custom app" : "App with an install screen"}</Field>
+          {installation && <Field label="Installed by">{installation.installedBy ?? "Not known"}</Field>}
+          {installation && <Field label="Access">{installation.grantedScopes.length} {installation.grantedScopes.length === 1 ? "permission" : "permissions"}</Field>}
+          <Field label="Created">{appDate(app.createdAt, timeZone)}</Field>
+          <Field label="App URL">{app.appUrl ? <code>{app.appUrl}</code> : "Not known"}</Field>
+          <Field label="Admin API access token">Made when the owner installs</Field>
+          {installation && <>
+            <Field label="Installed">{appDate(installation.installedAt, timeZone)}</Field>
+          </>}
         </dl>
       </Card>
     </div>
@@ -138,7 +136,7 @@ function Credentials({ app, owner }: { app: AppView; owner: boolean }) {
       {app.kind === "custom" ? (
         <Card title="Admin API access token" description="The app sends this token with each request to the Admin API.">
           {owner ? (
-            <InstallControls appId={app.id} installed={Boolean(app.installation)} mode="token" />
+            <InstallControls app={app} installed={Boolean(app.installation)} mode="token" />
           ) : (
             <p className="text-sm text-muted">Only an owner can install this app and see its access token when it is made.</p>
           )}
@@ -211,20 +209,33 @@ export default async function AppDetailPage({
   }
 
   const { app, scopes } = await loadApp(session, id);
-  const badge = STATE_BADGE[appState(app, scopes)];
+  const changed = appState(app, scopes) === "access_changed";
+  const change = accessChange(app, scopes);
 
   return (
     <SettingsFrame
       title={app.title}
+      actions={owner && tab === "overview" && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <UninstallButton appId={app.id} title={app.title} installed={!!app.installation} />
+          {app.kind === "custom" && changed && <UpdateAccessButton app={app} />}
+        </div>
+      )}
       back={BACK}
-      context={
-        <span className="ml-2 flex flex-wrap items-center gap-1.5">
-          <StatusBadge label={badge.label} tone={badge.tone} />
-          <StatusBadge label={kindLabel(app.kind)} tone="neutral" />
-        </span>
-      }
     >
       {!owner && <ReadOnlyNotice what="this app" />}
+      {changed && (
+        <div role="status" className="flex items-start gap-3 rounded-lg border border-line bg-surface-subtle p-3 text-sm">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
+          <div>
+            <span className="font-medium">{change.added.length ? "This app asks for more access" : "This app asks for less access"}</span>{" "}
+            <span className="text-[13px] text-muted">{app.kind === "oauth"
+              ? "It keeps its old access until an owner approves on the app’s install screen."
+              : owner ? "It keeps its old access until you approve." : "It keeps its old access until an owner approves."}</span>
+            {change.removed.length > 0 && <p className="text-xs text-muted">No longer requested · {change.removed.map(describeScope).join(", ")}.</p>}
+          </div>
+        </div>
+      )}
 
       <nav aria-label="App sections" className="flex gap-1 overflow-x-auto border-b border-line">
         {TABS.map((item) => (
@@ -232,21 +243,21 @@ export default async function AppDetailPage({
             key={item.id}
             href={appHref(app, item.id)}
             aria-current={tab === item.id ? "page" : undefined}
-            className={`-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium ${tab === item.id ? "border-primary text-fg" : "border-transparent text-muted hover:text-fg"}`}
+            className={`-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-sm ${tab === item.id ? "font-medium border-primary text-fg" : "border-transparent text-muted hover:text-fg"}`}
           >
             {item.label}
           </Link>
         ))}
       </nav>
 
-      {tab === "overview" && <Overview app={app} scopes={scopes} owner={owner} />}
+      {tab === "overview" && <Overview app={app} owner={owner} timeZone={session.principal.timezone ?? undefined} />}
       {tab === "credentials" && <Credentials app={app} owner={owner} />}
       {tab === "configuration" &&
         (owner ? (
           <AppForm mode="edit" app={app} scopes={scopes} defaultDeveloper="" />
         ) : (
           <div className="space-y-4">
-            <Card title="Access the app asks for">
+            <Card title="Access the app asks for" className="[&>div:last-child]:p-0">
               <ScopeList handles={app.requestedScopes} />
             </Card>
           </div>

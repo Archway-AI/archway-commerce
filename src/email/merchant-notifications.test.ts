@@ -33,7 +33,7 @@ describe("merchant notifications", () => {
     const order = await w.place([{ variant: w.shop.B, quantity: 1 }]);
     await w.ok("POST", `/orders/${order.number}/cancel`, { reason: "customer", restock: true, by: "staff" });
     await flush();
-    assert.equal(messages(order.email, /cancelled/).length, 1);
+    assert.equal(messages(order.email, /was canceled/).length, 1);
     const returned = await w.place([{ variant: w.shop.B, quantity: 1 }]);
     const { rows: [line] } = await w.t.pool.query("select id from base.cm__order_lines where org_id=$1 and order_id=$2", [w.shop.orgId, returned.id]);
     const ret = (await w.ok("POST", `/orders/${returned.number}/returns`, {returnLineItems: [{lineItemId: line.id, quantity: 1, returnReason: "OTHER"}]}, 201)).return;

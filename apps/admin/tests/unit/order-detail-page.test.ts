@@ -4,6 +4,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../../src/components/ui/tooltip.tsx";
 
+// Expose menu contents in the static render (the browser mounts them in a portal).
+vi.mock("../../src/components/ui/dropdown-menu.tsx", async original => {
+  const actual = await original<typeof import("../../src/components/ui/dropdown-menu.tsx")>();
+  const inline = ({ children }: { children: React.ReactNode }) => children;
+  return { ...actual, DropdownMenu: inline, DropdownMenuContent: inline, DropdownMenuItem: inline, DropdownMenuTrigger: inline };
+});
+
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
   usePathname: () => "/orders/ord-1",
@@ -28,6 +35,8 @@ const address = {
   province: null, provinceCode: "ON", zip: "M5V 1A1", country: "Canada", countryCode: "CA", phone: "+14165550100",
 };
 const email = "ada@example.com";
+let taxReview = false;
+let restricted = false;
 let fulfillments: unknown[] = [];
 type Attribute = { key: string; value: string };
 const line = (over: Record<string, unknown> = {}) => ({ id: "l1", productId: null, variantId: null, productTitle: "Tee", variantTitle: "Large", sku: null, quantity: 2, unitPriceMinor: "1000", discountMinor: "0", taxMinor: "0", requiresShipping: true, attributes: [] as Attribute[], ...over });
@@ -48,11 +57,13 @@ vi.mock("../../src/lib/engine.ts", () => ({
           order: {
             id: "ord-1", number: 1001, legacyId: "1", placedAt: "2026-12-01T12:00:00Z", updatedAt: "2026-12-01T12:00:00Z", created: "2026-12-01T12:00:00Z",
             email, phone: null, customerName: "Ada Lovelace", currency: "USD", stripeAmountTotalMinor: "2000", status: orderStatus, financialStatus: "paid",
-            fulfillmentStatus: fulfillments.length ? "fulfilled" : "unfulfilled", attentionReason: null, hold: null, tags: [], note: null, attributes: orderAttributes,
+            amountRefundableByEditMinor: restricted ? "300" : "0",
+            fulfillmentStatus: fulfillments.length ? "fulfilled" : "unfulfilled", attentionReason: null, hold: restricted ? { reason: "Duplicate payment", resolution: null } : null, tags: [], note: null, attributes: orderAttributes,
             shippingAddress: address, billingAddress: { ...address, provinceCode: null, phone: null }, shippingMethod: null, version: 3, source,
             totals: { subtotalMinor: "2000", discountMinor: "0", shippingMinor: "0", taxMinor: "0", totalMinor: "2000", capturedMinor: "2000", refundedMinor: "0" },
             stripe: { checkoutSessionId: null, paymentIntentId: null, chargeId: null },
           },
+          fence: taxReview ? { edits: "Tax review required.", unitRefunds: "Tax review required." } : restricted ? { edits: "Check tax first.", unitRefunds: "Review tax totals." } : undefined,
           lines,
           discounts: [], paymentTransactions: [], refunds: [], customer: null, edits: [], fulfillments,
         },
@@ -82,10 +93,15 @@ describe("order-scoped reads", () => {
   beforeEach(() => { vi.mocked(engineOrgFetch).mockClear(); });
   afterEach(() => { metafields = []; metafieldError = null; });
 
+  it("puts the paid total and destination before shipping on small screens", async () => {
+    expect(await render()).toMatch(/Tee.*Total, paid.*1 Main St.*Mark as shipped/s);
+  });
+
   it("opens a private printable invoice beside the packing slip", async () => {
     const out = await render();
+    expect(out).toContain(">Print</button>");
     expect(out).toContain('href="/api/packing-slips?document=invoice&amp;orders=1001" target="_blank" rel="noreferrer">Print invoice</a>');
-    expect(out).toContain('href="/api/packing-slips?orders=1001"');
+    expect(out).toContain('href="/api/packing-slips?orders=1001&amp;fromOrder=1" target="_blank" rel="noreferrer">Print packing slip</a>');
   });
 
   it("requests only the first 50 contracts for this order and hides empty metafields", async () => {
@@ -133,10 +149,10 @@ describe("order-scoped reads", () => {
 
 describe("conversion summary", () => {
   afterEach(() => { metafields = []; orderAttributes = []; });
-  const card = (out: string) => out.slice(out.indexOf('data-testid="order-conversion-summary"'), out.indexOf("Order risk"));
+  const card = (out: string) => out.slice(out.indexOf('data-testid="order-conversion-summary"'), out.indexOf("</details>", out.indexOf('data-testid="order-conversion-summary"')));
 
-  it("keeps the empty message without attribution data", async () => {
-    expect(card(await render())).toContain("any conversion details available for this order");
+  it("hides empty attribution", async () => {
+    expect(await render()).not.toContain("order-conversion-summary");
   });
 
   it("shows attribution as text", async () => {
@@ -153,9 +169,11 @@ describe("conversion summary", () => {
 describe("order page, an order placed at checkout", () => {
   it("shows the customer's address on the shipping and billing cards: street, city, region, postcode, country", async () => {
     const out = await render();
-    const shipping = addressHtml(out, "Shipping address");
+    const shipping = addressHtml(out, "Ship to");
     for (const line of ["Ada Lovelace", "1 Main St", "Apt 2", "Toronto, ON M5V 1A1", "Canada", "+14165550100"]) expect(shipping).toContain(line);
-    const billing = addressHtml(out, "Billing address");
+    expect(out).toContain('href="#billing-address"');
+    const billing = addressHtml(out, 'id="billing-address"');
+    expect(billing).toContain("Billing address");
     expect(billing).toContain("Toronto, M5V 1A1");
     expect(out).not.toContain("No address provided");
   });
@@ -183,15 +201,15 @@ describe("order page, line properties and the order's additional details", () =>
     const item = out.slice(out.lastIndexOf("<li ", out.indexOf(sku)), out.indexOf("</li>", out.indexOf(sku)));
     expect(item).toContain("grid-cols-[2.25rem_minmax(0,1fr)]");
     expect(item).toContain("sm:flex");
-    expect(item).toMatch(/wrap-anywhere.*ABC.*col-span-full.*×/s);
+    expect(item).toMatch(/wrap-anywhere.*ABC.*col-span-full.*title="\$10.00 each".*>2<.*\$20.00/s);
   });
 
   it("shows a line's visible properties under the variant and folds its underscore properties into a details element", async () => {
     lines = [line({ attributes: props })];
     const out = await render();
     const item = out.slice(out.indexOf(">Tee<"), out.indexOf("</li>", out.indexOf(">Tee<")));
-    expect(item).toMatch(/Large<\/span>[\s\S]*Character:[\s\S]*Conrad &lt;b&gt;/);
-    expect(item).toMatch(/<details[^>]*><summary[^>]*>2 internal properties<\/summary>[\s\S]*_avatarId:[\s\S]*av_1[\s\S]*_storyTemplateId:[\s\S]*tpl_9[\s\S]*<\/details>/);
+    expect(item).toMatch(/Large<span class="sm:hidden">, 2<\/span><\/span>[\s\S]*Character:[\s\S]*Conrad &lt;b&gt;/);
+    expect(item).toMatch(/<details[^>]*><summary[^>]*>.*2 internal properties.*<\/summary>[\s\S]*_avatarId:[\s\S]*av_1[\s\S]*_storyTemplateId:[\s\S]*tpl_9[\s\S]*<\/details>/);
     expect(item).not.toContain("Blank");
   });
 
@@ -213,9 +231,9 @@ describe("order page, line properties and the order's additional details", () =>
   it("lists the order's attributes in an Additional details card, underscore keys folded the same way", async () => {
     orderAttributes = [{ key: "environment", value: "pilot" }, { key: "userEmail", value: "ada@example.com" }, { key: "_analytics_session_id", value: "s_42" }];
     const out = await render();
-    const card = out.slice(out.indexOf("Additional details"), out.indexOf("Customer</h2>"));
+    const card = out.slice(out.indexOf("Additional details"), out.indexOf("</details>", out.indexOf("Additional details")) + "</details>".length);
     expect(card).toMatch(/environment[\s\S]*pilot[\s\S]*userEmail[\s\S]*ada@example.com/);
-    expect(card).toMatch(/<details[^>]*><summary[^>]*>1 internal property<\/summary>[\s\S]*_analytics_session_id[\s\S]*s_42/);
+    expect(card).toMatch(/<details[^>]*><summary[^>]*>.*1 internal property.*<\/summary>[\s\S]*_analytics_session_id[\s\S]*s_42/);
   });
 
   it("shows no properties, details element or Additional details card when there is nothing to show", async () => {
@@ -250,23 +268,44 @@ describe("order page line images", () => {
   });
 });
 
-// Pilot QA, order #1014: a cancelled order read Unfulfilled with a Mark as fulfilled button while its fulfillment order card said Cancelled.
+// Pilot QA, order #1014: a cancelled order read Unfulfilled with a Mark as shipped button while its fulfillment order card said Cancelled.
 describe("order page, a cancelled order", () => {
   afterEach(() => { orderStatus = "open"; lines = [line()]; fulfillments = []; });
 
-  it("shows a red Cancelled fulfillment state in the header and the items card, and offers no Mark as fulfilled", async () => {
+  it("shows a red Cancelled fulfillment state in the header and the items card, and offers no Mark as shipped", async () => {
     orderStatus = "cancelled";
     const out = await render();
     expect(out).toContain(">Cancelled<");
     expect(out).not.toContain(">Unfulfilled<");
-    expect(out).not.toContain("Mark as fulfilled");
+    expect(out).not.toContain("Mark as shipped");
     expect(out).not.toContain('id="fulfill"');
   });
 
-  it("keeps Unfulfilled and Mark as fulfilled on an open order", async () => {
+  it("shows To ship once with Mark as shipped on an open order", async () => {
     const out = await render();
-    expect(out).toContain(">Unfulfilled<");
-    expect(out).toContain("Mark as fulfilled");
+    expect(out).toContain(">To ship<");
+    expect(out).not.toContain(">Unfulfilled<");
+    expect(out).toContain("Mark as shipped");
+    expect(out).toContain('id="order-tags"');
+    expect(out).toMatch(/data-archway-menu-actions="[^"]*cm.order.update/);
+    expect(out.indexOf(">Customer<")).toBeLessThan(out.indexOf(">Notes<"));
     expect(out).not.toContain(">Cancelled<");
   });
+});
+
+it("states both tax restrictions and separates hold cancellation from refunding", async () => {
+  restricted = true;
+  try {
+    const html = await render();
+    for (const fact of ["Refund due from edit", "Refund balance", "Check tax first.", "Review tax totals.", "Duplicate payment", "Order on hold", "Review hold"]) expect(html).toContain(fact);
+  } finally { restricted = false; }
+});
+
+it("keeps amount refunds available during item tax review", async () => {
+  taxReview = true;
+  try {
+    const html = await render();
+    expect(html).toContain("Editing, item refunds and returns are unavailable");
+    expect(html).toMatch(/data-archway-menu-actions="[^"]*cm.payment.refund/);
+  } finally { taxReview = false; }
 });

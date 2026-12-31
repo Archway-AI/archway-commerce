@@ -1,6 +1,6 @@
+import AppsPage from "../apps/page.tsx";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
-import { SettingsFrame } from "../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { SalesChannel } from "../../../../lib/channels.ts";
 import type { DomainAddresses } from "../../../../lib/settings-types.ts";
@@ -20,7 +20,8 @@ export default async function SalesChannelsPage() {
   const role = gate.session.principal.role;
 
   return (
-    <SettingsFrame title="Sales channels">
+    <>
+      <AppsPage />
       {!channels.ok ? (
         <LoadError what="Sales channels" />
       ) : (
@@ -30,6 +31,6 @@ export default async function SalesChannelsPage() {
           canEdit={role === "owner" || role === "staff"}
         />
       )}
-    </SettingsFrame>
+    </>
   );
 }

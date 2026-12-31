@@ -1,3 +1,4 @@
+import { PoliciesForm } from "../policies-form.tsx";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { SettingsGateNotice } from "../../../../../components/settings-gate.tsx";
@@ -24,14 +25,16 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ t
   const existing = res.ok ? res.data.policies.find((p) => p.type === type) : undefined;
 
   return (
-    <SettingsFrame title={meta.title} subtitle={meta.help} back={{ label: "Policies", href: "/settings/policies" }}>
+    <SettingsFrame title="Policies">
       {res.ok ? (
+        <>
+        <PoliciesForm policies={res.data} />
         <PolicyEditor
           type={type}
           title={meta.title}
           initialBody={existing?.bodyHtml ?? ""}
-          handle={existing?.handle ?? null}
         />
+        </>
       ) : (
         <div role="alert" className="banner banner-err">We could not load this policy. {res.error}</div>
       )}

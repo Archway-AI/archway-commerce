@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
+import { Button } from "@archwayai/ui/ui";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog.tsx";
 import Link from "next/link";
 import type { OnceValue } from "../lib/shown-once.ts";
 import { ShownOnce } from "./shown-once.tsx";
@@ -21,21 +23,24 @@ export function ReplacementCardDialog({ card, onDone }: { card: ReplacementCard;
   }, [code]);
 
   return (
-    <div role="dialog" aria-modal="true" aria-labelledby="replacement-card-title" data-testid="refund-replacement-card" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-      <div className="w-full max-w-md space-y-3 rounded-[var(--radius-lg)] bg-surface p-5 text-left shadow-lg">
-        <h2 id="replacement-card-title" className="text-base font-semibold text-fg">Replacement gift card</h2>
+    <Dialog open>
+      <DialogContent showClose={false} aria-describedby={undefined} data-testid="refund-replacement-card"
+        onEscapeKeyDown={event => event.preventDefault()} onInteractOutside={event => event.preventDefault()}>
+        <DialogHeader><DialogTitle>Replacement gift card</DialogTitle></DialogHeader>
+        <div className="py-3">
         {code ? (
           <ShownOnce label={code.label} value={code.value} warning={code.warning} codeTestId="replacement-gift-card-code" copyLabel="Copy code" />
         ) : (
-          <div role="status" className="banner banner-warn space-y-2">
-            <p>This refund funded a replacement gift card. This response contains no code. An owner can reissue the code on the card.</p>
-            <Link className="underline" href={`/gift-cards/${encodeURIComponent((card as { cardId: string }).cardId)}#reissue-code`}>Open replacement gift card</Link>
+          <div role="status" className="text-sm">
+            <p>The refund funded a replacement gift card. An owner can reissue the code.</p>
           </div>
         )}
-        <div className="flex justify-end">
-          <button type="button" onClick={onDone} className="rounded-[var(--radius-sm)] bg-fg px-4 min-h-8 py-1 text-sm font-medium text-bg">{code ? "I have copied it" : "Done"}</button>
         </div>
-      </div>
-    </div>
+        <DialogFooter>
+          <Button type="button" variant={code ? "primary" : "secondary"} onClick={onDone}>{code ? "I have copied it" : "Done"}</Button>
+          {"cardId" in card && <Link className="rounded-md bg-primary inline-flex min-h-8 items-center px-3 text-[13px] font-medium text-on-primary" href={`/gift-cards/${encodeURIComponent(card.cardId)}#reissue-code`}>Open gift card</Link>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

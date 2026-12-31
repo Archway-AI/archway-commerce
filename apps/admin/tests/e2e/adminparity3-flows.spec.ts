@@ -46,7 +46,7 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
       await expect(payment).toContainText("Flat rate");
       await expect(payment).toContainText(usd(d.totals.shippingMinor!));
       await expect(payment).toContainText(`Total${usd(d.totals.totalMinor!)}`);
-      await expect(page.getByText("No shipping address")).toBeVisible();
+      await expect(page.getByRole("complementary", { name: "Details" }).getByTestId("order-shipping-address").getByText("No address provided", { exact: true })).toBeVisible();
     }
     await shots(page, "22-draft-no-destination");
   });
@@ -59,7 +59,7 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     const id = idOf(made.json, "draftOrder", "id");
     await signIn(page, fx.keys.owner);
     await page.goto(`/drafts/${id}`);
-    const send = page.getByRole("button", { name: "Send payment link" });
+    const send = page.getByRole("button", { name: "Create payment link" });
     await expect(send).toBeDisabled();
     await expect(page.getByRole("button", { name: "Mark as paid" })).toBeDisabled();
     const add = page.getByRole("button", { name: "Add customer" });
@@ -74,8 +74,8 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     await expect(page.getByLabel("Payment link")).toHaveValue(/^https?:\/\//);
     await expect(page.getByRole("button", { name: "Copy payment link" })).toBeVisible();
     await page.reload();
-    await expect(page.getByText("Completed").first()).toBeVisible();
-    const view = page.getByRole("link", { name: /View order #\d+/ });
+    await expect(page.getByRole("main").getByText("Converted", { exact: true })).toBeVisible();
+    const view = page.getByRole("link", { name: /Open order #\d+/ });
     await expect(view).toBeVisible();
     await shots(page, "22-draft-link-sent");
     await view.click();
@@ -123,11 +123,11 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]{36}$/);
     await page.reload();
     await expect(page.getByText(/^Paid$/).first()).toBeVisible();
-    await expect(page.getByText("Timeline").first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: "History", exact: true }).first()).toBeVisible();
     await shots(page, "22-draft-converted-order");
     await page.goto(`/drafts/${draftId}`);
-    await expect(page.getByText("Completed").first()).toBeVisible();
-    await expect(page.getByRole("link", { name: /View order #\d+/ })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Converted", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: /Open order #\d+/ })).toBeVisible();
   });
 });
 
@@ -174,25 +174,29 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await page.getByRole("button", { name: "Request return" }).click();
     await expect(page).toHaveURL(/\/returns\/[0-9a-f-]{36}/);
     const returnUrl = page.url();
-    await expect(page.getByText("Return requested").first()).toBeVisible();
+    await expect(page.getByText("Requested", { exact: true }).first()).toBeVisible();
 
     // Decline opens a dialog with a destructive confirm; Escape cancels it and nothing changes.
     await page.getByRole("button", { name: "Decline" }).click();
     const decline = page.getByRole("dialog", { name: "Decline return request" });
     await expect(decline).toBeVisible();
+    await expect(decline).toContainText("may appear in the customer email");
+    await expect(decline.getByRole("textbox")).toHaveAttribute("maxlength", "1000");
     await expect(decline.getByRole("button", { name: "Decline request" })).toBeVisible();
     await shots(page, "24-return-decline-dialog");
     await page.keyboard.press("Escape");
     await expect(decline).toBeHidden();
     await expect(page.getByRole("button", { name: "Decline" })).toBeFocused();
-    await expect(page.getByText("Return requested").first()).toBeVisible();
+    await expect(page.getByText("Requested", { exact: true }).first()).toBeVisible();
 
     await page.getByRole("button", { name: /Approve return/ }).click();
-    await expect(page.getByText("Return in progress").first()).toBeVisible();
-    await page.getByRole("button", { name: /received/i }).first().click();
+    await expect(page.getByText("Open", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Mark received" }).click();
+    await page.getByRole("dialog", { name: "Mark return received?" }).getByRole("button", { name: "Mark received" }).click();
     await expect(page.getByText(/marked as received/i)).toBeVisible();
-    await page.getByRole("button", { name: /Restock/i }).first().click();
-    await expect(page.getByText(/restocked/i).first()).toBeVisible();
+    await page.getByRole("button", { name: "Restock items" }).click();
+    await page.getByRole("dialog", { name: "Restock items?" }).getByRole("button", { name: "Restock items" }).click();
+    await expect(page.getByText("Received items restocked to inventory.")).toBeVisible();
 
     const read = async () => (await engine(request, fx.keys.owner, fx.orgId, "get", `/returns/${returnUrl.split("/").pop()!.split("?")[0]}`)).json as { financialSummary: Record<string, string>; returnLineItems: { restockingFee?: { amountMinor: string } }[] };
     const r = await read();
@@ -217,15 +221,25 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await page.getByRole("checkbox").first().click();
     await page.getByRole("button", { name: "Create return" }).click();
     await expect(page).toHaveURL(/\/returns\//);
-    await page.getByRole("button", { name: "Close return" }).click();
-    const reopen = page.getByRole("button", { name: "Reopen return" });
+    const actions = page.getByTestId("page-actions");
+    const more = actions.getByRole("button", { name: "More", exact: true });
+    const menu = page.getByRole("menu");
+    await more.click();
+    await menu.getByRole("menuitem", { name: "Close return", exact: true }).click();
+    const reopen = page.getByRole("button", { name: "Reopen return", exact: true });
     await reopen.click();
-    const cancel = page.getByTestId("page-actions").getByRole("button", { name: "Cancel return" });
-    await cancel.click();
-    const dialog = page.getByRole("dialog", { name: /Cancel return/ });
+    const cancel = menu.getByRole("menuitem", { name: "Cancel return", exact: true });
+    const dialog = page.getByRole("dialog", { name: /^Cancel return .+\?$/ });
+    const openCancellation = async () => {
+      await more.click();
+      await cancel.click();
+      await expect(dialog).toBeVisible();
+    };
+    await openCancellation();
     await dialog.getByRole("button", { name: "Keep return open" }).click();
-    await expect(cancel).toBeFocused();
-    await cancel.click();
+    await expect(dialog).toBeHidden();
+    await expect(more).toBeFocused();
+    await openCancellation();
     // Another operator closes and reopens the return while this confirmation is on screen.
     const path = `/returns/${new URL(page.url()).pathname.split("/").pop()}`;
     for (const action of ["close", "reopen"]) {
@@ -235,7 +249,7 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await dialog.getByRole("button", { name: "Cancel return" }).click();
     await expect(page.getByText("This return changed since you opened it.")).toBeVisible();
     await page.reload();
-    await cancel.click();
+    await openCancellation();
     await dialog.getByRole("button", { name: "Cancel return" }).click();
     const timeline = page.getByRole("region", { name: "Timeline" });
     await expect(timeline).toContainText("Return canceled");
@@ -244,7 +258,9 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await expect(timeline).toContainText("Return canceled");
     await expect(page.getByRole("region", { name: "Summary" })).toContainText("No refund or payment is due");
     await expect(reopen).toHaveCount(0);
+    await expect(more).toHaveCount(0);
     await expect(cancel).toHaveCount(0);
+    await expect(actions.getByRole("button", { name: "Cancel return" })).toHaveCount(0);
     await page.goto("/returns?status=canceled");
     const row = page.getByRole("row").filter({ hasText: `#${order.number}-R` });
     await expect(row).toContainText("Canceled");
@@ -276,8 +292,8 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     await page.goto(`/orders/${order.id}/return`);
     await page.getByRole("checkbox").first().click();
     // The engine refuses exchanges for now (src/orders/fence.ts), so none is offered; the card says why instead of a silent disabled button.
-    await expect(page.getByRole("button", { name: "Add exchange item" })).toBeDisabled();
-    await expect(page.getByTestId("exchange-note")).toHaveText("Exchanges are not available for this order yet. The returned items will be refunded.");
+    await expect(page.getByRole("button", { name: "Add exchange item" })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Exchange items" }).getByTestId("exchange-note")).toHaveText("Exchanges are unavailable for this order. Creating a return does not issue a refund.");
     await expect(page.getByRole("button", { name: "Create return" })).toBeEnabled();
     await shots(page, "24-exchange-unavailable");
   });

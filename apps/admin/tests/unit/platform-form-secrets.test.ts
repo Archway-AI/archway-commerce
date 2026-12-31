@@ -14,14 +14,15 @@ const hooks = vi.hoisted(() => {
     useState(value: unknown) {
       const index = cursor++;
       if (!(index in state)) state[index] = value;
-      return [state[index], (next: unknown) => { state[index] = next; }];
+      return [state[index], (next: unknown) => { state[index] = typeof next === "function" ? next(state[index]) : next; }];
     },
   };
 });
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useState: hooks.useState, useCallback: (fn: unknown) => fn }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useState: hooks.useState, useRef: (current: unknown) => ({ current }), useCallback: (fn: unknown) => fn }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh() {} }) }));
 
 type Props = {
+  summary?: string; openOnError?: boolean; open?: boolean; onSave?: () => void; title?: string;
   children?: ReactNode;
   id?: string;
   value?: string;
@@ -98,4 +99,79 @@ it("keeps the refused Stripe key visible as an error after saving the other key"
   expect(signingSecret.includes("Saved. It is stored encrypted and is not shown again.")).toBe(true);
   expect(input(after.secretKey, "setting-stripe-secretKey")?.value).toBe("refused-example");
   expect(input(after.signingSecret, "setting-stripe-webhookSecret")).toBeUndefined();
+});
+
+it("asks before clearing the saved agent order limit", () => {
+  const name = "agentic.maxOrderMinor";
+  const draw = () => {
+    hooks.render();
+    return PlatformForm({ view: { ...view, id: "agentic", settings: { [name]: "50000" },
+      sections: [{ title: "Limits", fields: [{ name, label: "Maximum order total", input: "text" }] }] } });
+  };
+  find(draw(), el => !!el.props.onChange)!.props.onChange!("");
+  find(draw(), el => !!el.props.onSave)!.props.onSave!();
+  expect(find(draw(), el => el.props.title === "Remove the agent order limit?")!.props.open).toBe(true);
+});
+
+it("shows the consequences of replacing signing keys before entry", () => {
+  hooks.render();
+  const keys = ["webhooks.signingKey", "customer.secret"];
+  const page = PlatformForm({ view: { ...view, id: "api-access", secrets: Object.fromEntries(keys.map(name => [name, true])),
+    sections: [{ title: "Keys", fields: keys.map(name => ({ name, label: name, input: "secret" })) }] } });
+  const html = renderToStaticMarkup(find(page, el => el.props.title === "Keys")!);
+  expect(html).toContain("invalidates existing order status links");
+  expect(html).toContain("changes webhook signatures");
+});
+
+it("shows the endpoint under For developers and reveals invalid image delivery settings", () => {
+  hooks.render();
+  const page = PlatformForm({ panel: true, view: { ...view, id: "media", sections: [
+    { title: "Storage", fields: [
+      { name: "media.s3Bucket", label: "Bucket", input: "text" },
+      { name: "media.s3Endpoint", label: "Endpoint", input: "url" },
+    ] },
+    { title: "Delivery", fields: [{ name: "media.transform", label: "Image delivery", input: "text" }] },
+  ] } });
+  const storage = find(page, node => node.type === "section");
+  const html = renderToStaticMarkup(storage!);
+  expect(html).toMatch(/Bucket.*For developers.*Endpoint.*type="url"/s);
+  expect(html).not.toContain("<details");
+  expect(find(storage, node => !!node.props.summary)).toBeUndefined();
+  const delivery = find(page, node => node.props.summary === "Image delivery");
+  expect(delivery?.props.openOnError).toBe(true);
+});
+
+it("offers storage regions and keeps a provider-specific region editable", () => {
+  hooks.render();
+  const page = PlatformForm({ panel: true, view: { ...view, id: "media", settings: { "media.s3Region": "custom-west" },
+    sections: [{ title: "Storage", fields: [
+      { name: "media.s3Bucket", label: "Bucket", input: "text" },
+      { name: "media.s3Region", label: "Region", input: "text" },
+    ] }] } });
+  const field = find(page, node => node.props.value === "custom-west");
+  const html = renderToStaticMarkup(field!);
+  expect(html).toContain('role="combobox"');
+  expect(html).toContain("custom-west");
+});
+
+it("keeps hosting checks in the open panel outside any disclosure", () => {
+  hooks.render();
+  const page = PlatformForm({ panel: true, view: { ...view, id: "hosting", sections: [] }, status: "Domain check pending" });
+  const panel = find(page, node => node.props.title === "Storefront addresses");
+  const body = panel?.props.children;
+  expect(isValidElement<Props>(body) && body.type === "div" && Children.toArray(body.props.children)).toContain("Domain check pending");
+});
+
+it("opens the affected event destination when a saved field is ignored", () => {
+  hooks.render();
+  const serverEvents: SettingsPageView = {
+    ...view, id: "server-events", title: "Server events",
+    sections: [{ title: "Segment", fields: [{ name: "segment.source", label: "Source", input: "text" }] }],
+    ignored: { "segment.source": "invalid" },
+  };
+  const panel = PlatformForm({ view: serverEvents, panel: true });
+  const markup = renderToStaticMarkup(find(panel, node => node.type === "section")!);
+  expect(markup).toContain("Not in use: invalid");
+  expect(markup).toContain('aria-expanded="true"');
+  expect(markup).not.toContain('<div hidden=""><fieldset');
 });

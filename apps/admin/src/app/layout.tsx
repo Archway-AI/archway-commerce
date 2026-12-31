@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Geist_Mono, Instrument_Sans } from "next/font/google";
+import localFont from "next/font/local";
 import { headers } from "next/headers";
 import type { ReactNode } from "react";
 import { themePrePaintScript } from "@archwayai/ui/persistence";
@@ -7,8 +7,9 @@ import { PRODUCT_LOCKUP } from "../components/brand-mark.tsx";
 import "./globals.css";
 
 // @archwayai/ui reads these variables; next/font serves the files from this origin, so the CSP needs no font source.
-const sans = Instrument_Sans({ subsets: ["latin"], variable: "--font-instrument-sans" });
-const mono = Geist_Mono({ subsets: ["latin"], variable: "--font-geist-mono" });
+const sans = localFont({ src: "./fonts/instrument-sans-latin-wght-normal.woff2", weight: "400 700", variable: "--font-instrument-sans" });
+const mono = localFont({ src: "./fonts/geist-mono-latin-wght-normal.woff2", weight: "100 900", variable: "--font-geist-mono" });
+
 
 export const metadata: Metadata = {
   title: { default: PRODUCT_LOCKUP, template: `%s · ${PRODUCT_LOCKUP}` },

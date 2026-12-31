@@ -42,3 +42,11 @@ describe("fulfilment holds on the order page", () => {
     expect(html).not.toContain("Print packing slip");
   });
 });
+
+it("offers one review for a warehouse cancellation before deciding", () => {
+  const request: FulfillmentOrderView = { ...held, status: "in_progress", requestStatus: "cancellation_requested", holds: [] };
+  const html = renderToString(createElement(FulfillmentOrderCards, { orderId: "o1", orderNumber: 1001, fulfillmentOrders: [request], fulfillments: [], locations: [] }));
+  expect(html).toContain("Warehouse cancellation requested");
+  expect(html).toContain("Review cancellation");
+  expect(html).not.toContain("Reject cancellation");
+});

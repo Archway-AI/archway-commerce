@@ -1,6 +1,11 @@
 "use client";
 
+import { calendarLabel } from "@/lib/calendar-label.ts";
+
+import { Input as SharedInput } from "@archwayai/ui/ui";
 import { Trash2 } from "lucide-react";
+import { TitleSlot } from "../../../../components/frame-page.tsx";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -46,6 +51,8 @@ export function PurchaseOrderForm({
   const [note, setNote] = useState(po?.note ?? "");
   const [tags, setTags] = useState((po?.tags ?? []).join(", "));
   const [lines, setLines] = useState<DraftLine[]>(initialLines);
+  const draft = JSON.stringify({ supplierName, supplierEmail, supplierPhone, destination, currency, terms, expected, reference, note, tags, lines });
+  const [original] = useState(draft);
   const [problem, setProblem] = useState<string | null>(null);
 
   const [search, setSearch] = useState("");
@@ -105,13 +112,23 @@ export function PurchaseOrderForm({
   }
 
   return (
-    <form
+    <form id="purchase-draft"
       onSubmit={(e) => {
         e.preventDefault();
         void save();
       }}
       className="space-y-4"
     >
+      <LeaveGuard dirty={draft !== original} />
+      <TitleSlot>
+        <Link href={mode === "edit" && po ? `/inventory/purchase-orders/${po.id}` : "/inventory/purchase-orders"} className={btn.secondary}>
+          Cancel
+        </Link>
+        <button form="purchase-draft" type="submit" disabled={busy} className={btn.primary}>
+          {busy ? "Saving…" : mode === "create" ? "Save as draft" : "Save"}
+        </button>
+      </TitleSlot>
+      <p className="text-sm text-muted">{po ? `Draft for ${po.supplier.name}. ` : ""}Saving a draft does not place the order.</p>
       <NoticeBanner notice={notice} />
       {problem && (
         <div role="alert" className="banner banner-err">
@@ -121,9 +138,9 @@ export function PurchaseOrderForm({
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <section className={`${card} p-4`}>
-            <h2 className="mb-3 text-sm font-semibold text-fg">Supplier and destination</h2>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="sm:col-span-2">
+            <h2 className="-mx-4 -mt-4 mb-3 border-b border-line px-4 py-3 text-sm font-medium text-fg">Supplier and destination</h2>
+            <div className="grid gap-3">
+              <div>
                 <label htmlFor="po-supplier" className={label}>
                   Supplier
                 </label>
@@ -155,7 +172,7 @@ export function PurchaseOrderForm({
               </div>
               <div>
                 <label htmlFor="po-currency" className={label}>
-                  Supplier currency
+                  Currency
                 </label>
                 <NativeSelect
                   id="po-currency"
@@ -176,9 +193,9 @@ export function PurchaseOrderForm({
           </section>
 
           <section className={card}>
-            <div className="border-b border-line p-4">
-              <h2 className="mb-3 text-sm font-semibold text-fg">Add products</h2>
-              <div className="relative">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
+              <h2 className="text-sm font-medium text-fg">Items</h2>
+              <div className="relative w-full sm:w-60">
                 <input
                   type="search"
                   aria-label="Search products"
@@ -196,7 +213,7 @@ export function PurchaseOrderForm({
                       <li key={item.inventoryItemId} role="option" aria-selected={false}>
                         <button type="button" onClick={() => add(item)} className="flex w-full items-center justify-between gap-3 px-3 min-h-8 py-1 text-left hover:bg-hover">
                           <ProductCell url={item.imageUrl} title={item.productTitle} variant={hasRealVariant(item.variantTitle) ? item.variantTitle : null} sku={item.sku} />
-                          <span className="shrink-0 text-xs text-muted">{item.totals.onHand} on hand</span>
+                          <span className="shrink-0 text-xs text-muted">{item.totals.onHand} in stock</span>
                         </button>
                       </li>
                     ))}
@@ -210,10 +227,11 @@ export function PurchaseOrderForm({
               <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
                 <table aria-label="Products on this purchase order" className="w-full border-collapse text-left text-sm">
                   <thead>
-                    <tr className="border-b border-line bg-surface-strong/50 text-xs font-medium text-muted">
+                    <tr className="border-b border-line whitespace-nowrap text-xs text-muted max-sm:sr-only [&_th]:font-normal">
                       <th className="min-w-40 px-3 py-2">Product</th>
-                      <th className="w-28 px-3 py-2 text-right">Quantity</th>
+                      <th className="px-3 py-2">SKU</th>
                       <th className="w-32 px-3 py-2 text-right">Cost per unit</th>
+                      <th className="w-28 px-3 py-2 text-right">Quantity</th>
                       <th className="w-28 px-3 py-2 text-right">Total</th>
                       <th className="w-10 px-3 py-2">
                         <span className="sr-only">Remove</span>
@@ -225,11 +243,30 @@ export function PurchaseOrderForm({
                       const name = `${l.productTitle}${hasRealVariant(l.variantTitle) ? `, ${l.variantTitle}` : ""}`;
                       const line = draftTotals([l], currency);
                       return (
-                        <tr key={l.inventoryItemId}>
-                          <td className="px-3 py-1.5">
-                            <ProductCell url={l.imageUrl} title={l.productTitle} variant={hasRealVariant(l.variantTitle) ? l.variantTitle : null} sku={l.sku} />
+                        <tr key={l.inventoryItemId} className="max-sm:grid max-sm:grid-cols-[minmax(0,1fr)_5rem_minmax(0,1fr)_2.5rem] max-sm:items-center max-sm:[&_td]:px-1">
+                          <td className="px-3 py-1.5 max-sm:col-span-2">
+                            <ProductCell url={l.imageUrl} title={l.productTitle} variant={hasRealVariant(l.variantTitle) ? l.variantTitle : null} />
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap text-muted max-sm:whitespace-normal max-sm:[overflow-wrap:anywhere]">{l.sku ?? "—"}</td>
+                          <td className="px-3 py-1.5 text-right">
+                            <span className="block text-xs text-muted sm:hidden">Cost per unit</span>
+                            <div className="relative">
+                              {currency === "USD" && <span aria-hidden className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted">$</span>}
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                inputMode="decimal"
+                                aria-label={`Cost per unit of ${name}`}
+                                placeholder="0.00"
+                                value={l.unitCost}
+                                onChange={(e) => patch(l.inventoryItemId, { unitCost: e.target.value })}
+                                className={`${input} w-28 max-sm:w-full pl-5 text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none`}
+                              />
+                            </div>
                           </td>
                           <td className="px-3 py-1.5 text-right">
+                            <span className="block text-xs text-muted sm:hidden">Quantity</span>
                             <input
                               type="number"
                               min={1}
@@ -237,26 +274,14 @@ export function PurchaseOrderForm({
                               aria-label={`Quantity of ${name}`}
                               value={l.quantity}
                               onChange={(e) => patch(l.inventoryItemId, { quantity: e.target.value })}
-                              className={`${input} w-24 text-right tabular-nums`}
+                              className={`${input} w-24 max-sm:w-full text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none`}
                             />
                           </td>
-                          <td className="px-3 py-1.5 text-right">
-                            <input
-                              type="number"
-                              min={0}
-                              step="0.01"
-                              inputMode="decimal"
-                              aria-label={`Cost per unit of ${name}`}
-                              placeholder="0.00"
-                              value={l.unitCost}
-                              onChange={(e) => patch(l.inventoryItemId, { unitCost: e.target.value })}
-                              className={`${input} w-28 text-right tabular-nums`}
-                            />
-                          </td>
-                          <td className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums">
+                          <td className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums max-sm:col-span-2 max-sm:whitespace-normal max-sm:[overflow-wrap:anywhere]">
+                            <span className="block text-xs text-muted sm:hidden">Total</span>
                             <Money amount={minorToInput(line.costMinor, currency)} currency={currency} />
                           </td>
-                          <td className="px-3 py-1.5 text-right">
+                          <td className="px-3 py-1.5 text-right max-sm:col-start-4 max-sm:row-start-1">
                             <button
                               type="button"
                               aria-label={`Remove ${l.productTitle}`}
@@ -273,17 +298,13 @@ export function PurchaseOrderForm({
                 </table>
               </div>
             )}
-          </section>
-
-          <section className={`${card} p-4`} aria-label="Cost summary">
-            <h2 className="mb-3 text-sm font-semibold text-fg">Cost summary</h2>
-            <dl className="space-y-1.5 text-sm">
+            <dl aria-label="Cost summary" className="space-y-1.5 border-t border-line px-4 py-3 text-sm">
               <div className="flex justify-between">
-                <dt className="text-muted">Items</dt>
+                <dt className="text-[13px] text-muted">Items</dt>
                 <dd className="tabular-nums">{plural(totals.quantity, "unit")}</dd>
               </div>
-              <div className="flex justify-between font-semibold text-fg">
-                <dt>Total</dt>
+              <div className="flex justify-between text-fg">
+                <dt className="font-medium">Total</dt>
                 <dd>
                   <Money amount={minorToInput(totals.costMinor, currency)} currency={currency} />
                 </dd>
@@ -293,12 +314,15 @@ export function PurchaseOrderForm({
         </div>
 
         <aside className={`${card} h-fit space-y-3 p-4`}>
-          <h2 className="text-sm font-semibold text-fg">Shipment details</h2>
+          <h2 className="-mx-4 -mt-4 border-b border-line px-4 py-3 text-sm font-medium text-fg">Shipment details</h2>
           <div>
             <label htmlFor="po-expected" className={label}>
               Estimated arrival
             </label>
-            <input id="po-expected" type="date" value={expected} onChange={(e) => setExpected(e.target.value)} className={input} />
+            <div className="relative">
+              <SharedInput id="po-expected" placeholder="YYYY-MM-DD" value={expected} onChange={(e) => setExpected(e.target.value)} className={input + " peer"} />
+              {/^\d{4}-\d{2}-\d{2}$/.test(expected) && Number.isFinite(Date.parse(expected)) && new Date(expected).toISOString().startsWith(expected) && <span aria-hidden className="pointer-events-none absolute inset-px flex items-center rounded-sm bg-surface px-3 text-sm peer-focus:hidden">{calendarLabel(expected)}</span>}
+            </div>
           </div>
           <div>
             <label htmlFor="po-reference" className={label}>
@@ -334,14 +358,7 @@ export function PurchaseOrderForm({
         </aside>
       </div>
 
-      <div className="flex justify-end gap-2">
-        <Link href={mode === "edit" && po ? `/inventory/purchase-orders/${po.id}` : "/inventory/purchase-orders"} className={btn.secondary}>
-          Discard
-        </Link>
-        <button type="submit" disabled={busy} className={btn.primary}>
-          {busy ? "Saving…" : mode === "create" ? "Save as draft" : "Save changes"}
-        </button>
-      </div>
+
     </form>
   );
 }

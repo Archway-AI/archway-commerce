@@ -8,6 +8,9 @@ import CustomerPrivacyPage from "../../src/app/(admin)/settings/customer-privacy
 import PlatformSettingsPage from "../../src/app/(admin)/settings/archway/[page]/page.tsx";
 
 const { read, session } = vi.hoisted(() => ({ read: vi.fn(), session: vi.fn() }));
+vi.mock("../../src/app/(admin)/settings/apps/page.tsx", () => ({ default: () => "Installed apps" }));
+vi.mock("../../src/app/(admin)/settings/general/page.tsx", () => ({ default: () => "Store contact details" }));
+vi.mock("../../src/components/editor-panel.tsx", () => ({ EditorPanel: ({ children, footer }: { children: unknown; footer: unknown }) => [children, footer] }));
 vi.mock("next/navigation", () => ({ usePathname: () => "/", useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: session }));
@@ -28,14 +31,15 @@ describe("store settings", () => {
     expect(out).not.toContain("private phone");
   });
 
-  it("lists each language once with its default and published state, without market names", async () => {
+  it("lists each language once with its default and published state, with market names", async () => {
     read.mockResolvedValue({ ok: true, data: { markets: [
       { uuid: "a", version: 1, name: "Canada", enabled: true, webPresence: { defaultLocale: "FR", alternateLocales: ["EN"] } },
       { uuid: "b", version: 3, name: "Mexico", enabled: false, webPresence: { defaultLocale: "ES", alternateLocales: [] } },
     ] } });
     const out = html(await LanguagesPage());
-    for (const value of ["French", "Default", "English", "Spanish", "Published", "Unpublished"]) expect(out).toContain(value);
-    for (const value of ["Canada", "Mexico", "Draft"]) expect(out).not.toContain(value);
+    for (const value of ["French", "Default", "English", "Spanish", "Also shown", "Unpublished"]) expect(out).toContain(value);
+    for (const value of ["Canada", "Mexico"]) expect(out).toContain(value);
+    expect(out).not.toContain("Draft");
   });
 
   it("shows cursor navigation for /settings/locations", async () => {
@@ -70,7 +74,7 @@ describe("store settings", () => {
       : { ok: true, data: { primary: "store.example.com", domains: [] } });
     const out = html(await SalesChannelsPage());
     expect(out).toContain("store.example.com");
-    expect(out).toContain("Storefront at store.example.com");
+    expect(out).toContain("View domains");
     expect(out).toContain('href="/settings/sales-channels/preferences"');
   });
 
@@ -82,6 +86,7 @@ describe("store settings", () => {
   ])("renders the social sharing image preview for origin '%s'", async (origin, previewOrigin) => {
     const path = "/media/12345678-abcd-4533-9123-123456789abc/23456789-abcd-4533-9123-123456789abc.png";
     read.mockResolvedValue({ ok: true, data: { settings: { "onlineStore.socialSharingImageUrl": origin + path } } });
+    expect(html(await PreferencesPage())).toContain(">Cancel</button>");
     expect(html(await PreferencesPage())).toContain(`src="${previewOrigin}${path}"`);
   });
 
@@ -100,13 +105,13 @@ describe("store settings", () => {
   it("distinguishes a missing policy and storefront address from a failed read", async () => {
     read.mockResolvedValueOnce({ ok: true, data: { policies: [] } });
     read.mockResolvedValueOnce({ ok: true, data: {} });
-    expect(html(await CustomerPrivacyPage())).toContain("No policy set");
+    expect(html(await CustomerPrivacyPage())).toContain("Not published");
     read.mockReset();
     read.mockImplementation(async (_session: unknown, path: string) => path.startsWith("/channels")
       ? { ok: true, data: { channels: [{ id: null, handle: "online_store", name: "Online Store", kind: "online_store", enabled: true, autoPublish: true, builtIn: true, publishedProductCount: 3, feed: null }] } }
       : { ok: true, data: { primary: null, shopDomain: "api.example.com", domains: [] } });
     const out = html(await SalesChannelsPage());
-    expect(out).toContain("Storefront domain: Not set");
+    expect(out).toContain("Storefront domain not set");
     expect(out).not.toContain("api.example.com");
   });
 
@@ -143,4 +148,14 @@ describe("store settings", () => {
       expect(read).not.toHaveBeenCalled();
     });
   }
+});
+
+it("summarizes the current banner and opt-out page", async () => {
+  read.mockResolvedValueOnce({ ok: true, data: { policies: [] } });
+  read.mockResolvedValueOnce({ ok: true, data: { bannerEnabled: true, bannerRegions: ["CA"], optOutEnabled: true, optOutPageSlug: "choices" } });
+  const out = html(await CustomerPrivacyPage());
+  expect(out).toContain("Canada");
+  expect(out).toMatch(/aria-checked="true"[^>]*aria-label="Show cookie banner on storefront"/);
+  expect(out).toMatch(/aria-checked="true"[^>]*aria-label="Enable data sharing opt-out page"/);
+  expect(out).toContain("/pages/choices");
 });

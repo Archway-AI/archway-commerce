@@ -8,7 +8,7 @@ const ASSETS = new URL("./assets/", import.meta.url);
 
 type Session = Record<string, unknown>;
 /** A Stripe session in Checkout Elements' shape: amounts carry minorUnitsAmount, the divisor says how many minor units make one major. */
-const session = (option: { id: string; minor: number } | null, taxMinor: number, totalMinor: number): Session => ({
+const session = (option: { id: string; minor: number } | null, taxMinor: number, totalMinor: number) => ({
   minorUnitsAmountDivisor: 100,
   canConfirm: true,
   shippingOptions: [{ id: "shr_standard", displayName: "Standard", amount: { amount: "$5.99", minorUnitsAmount: 599 } }, { id: "shr_expedited", displayName: "Expedited", amount: { amount: "$12.99", minorUnitsAmount: 1299 } }],
@@ -57,7 +57,8 @@ async function runCheckout(opts: Options = {}) {
   const form = element({ elements: fields, addEventListener: (name: string, fn: (e: unknown) => void) => { (formListeners[name] ??= []).push(fn); } });
   const analytics = opts.analytics ?? { token: "t-1", currencyCode: "USD", subtotalPrice: { amount: 37 }, shippingLine: { price: { amount: 5.99 } }, totalTax: { amount: 0 }, totalPrice: { amount: 42.99 }, discountApplications: [], lineItems: [] };
   const root = element({ dataset: { publishableKey: "pk_test_x", clientSecret: "cs_test_x_secret_y", sessionId: "cs_test_x", shipping: "1", phone: "OPTIONAL", analytics: JSON.stringify(analytics), ...opts.dataset } });
-  const methods = element({ replaceChildren: (...labels: any[]) => { inputs.splice(0, inputs.length, ...labels.map((l) => l.input)); } });
+  const prices: string[] = [];
+  const methods = element({ replaceChildren: (...labels: any[]) => { prices.splice(0, prices.length, ...labels.map(l => l.price)); inputs.splice(0, inputs.length, ...labels.map((l) => l.input)); } });
   const bySelector: Record<string, unknown> = {
     "#checkout-form": form, "#delivery-fields": element({ dataset: { format: "US", required: "lastName address1 city province postalCode" } }),
     "#f-discount": field("discount", ""),
@@ -71,7 +72,7 @@ async function runCheckout(opts: Options = {}) {
     querySelector: (s: string) => (s === 'input[name="shipping-method"]:checked' ? inputs.find((i) => i.checked) ?? null : bySelector[s] ?? element()),
     querySelectorAll: () => [],
     createElement: (tag: string) => {
-      if (tag === "label") { const label: any = element({ input: null, append(input: any) { label.input ??= input; } }); return label; }
+      if (tag === "label") { const label: any = element({ input: null, append(input: any, _name: unknown, price: { textContent: string }) { label.input ??= input; label.price = price.textContent; } }); return label; }
       if (tag === "input") { const listeners: Record<string, () => unknown> = {}; return element({ listeners, addEventListener: (n: string, fn: () => unknown) => { listeners[n] = fn; } }); }
       return element();
     },
@@ -108,7 +109,7 @@ async function runCheckout(opts: Options = {}) {
   const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
   await flush();
   return {
-    events, flush, beacons, importError, stripeStarts: () => stripeStarts,
+    prices, events, flush, beacons, importError, stripeStarts: () => stripeStarts,
     /** Stripe reports a new state of the session. */
     change: async (next: Session) => { current = next; changeHandler(next); await flush(); },
     /** The shopper clicks a shipping method's radio. */
@@ -120,6 +121,13 @@ async function runCheckout(opts: Options = {}) {
 
 describe("checkout.js reports the session's live figures", () => {
   after(() => { for (const k of ["window", "document", "history", "location"]) delete (globalThis as any)[k]; });
+
+  test("a live zero rate reads Free without changing the other option", async () => {
+    const first = session({ id: "shr_standard", minor: 0 }, 0, 3700);
+    first.shippingOptions[0]!.amount = { amount: "$0.00", minorUnitsAmount: 0 };
+    const page = await runCheckout({ first });
+    assert.deepEqual(page.prices, ["Free", "$12.99"]);
+  });
 
   test("one click on another rate is one checkout_shipping_info_submitted, even when Stripe passes through a state with no rate selected", async () => {
     const page = await runCheckout();
@@ -182,12 +190,19 @@ describe("analytics can never stop the shopper paying", () => {
     Object.assign(globalThis, {
       document: {
         getElementById: () => ({ dataset: { analytics: JSON.stringify({ order: { id: "42" } }) } }),
-        querySelectorAll: (selector: string) => [{ addEventListener(name: string) { listeners.push(selector + " " + name); } }],
+        querySelectorAll: (selector: string) => [{
+          addEventListener(name: string) { listeners.push(selector + " " + name); },
+          querySelector(field: string) {
+            assert.equal(selector, "form[data-sms]");
+            assert.equal(field, '[type="tel"]');
+            return { addEventListener(name: string) { listeners.push("phone " + name); } };
+          },
+        }],
       },
       sessionStorage: { getItem() { throw new DOMException("Storage disabled", "SecurityError"); } },
     });
     await import(`${new URL("thanks.js", ASSETS).href}?run=${Math.random()}`);
-    assert.deepEqual(listeners, ["[data-offer] click", "form[data-sms] submit"]);
+    assert.deepEqual(listeners, ["[data-offer] click", "phone input", "form[data-sms] submit"]);
   });
 
   test("thank-you page: a bad cookie cannot lose checkout_completed; it is sent once and marked as sent only after", async () => {

@@ -97,6 +97,10 @@ describe("Archway New v3 KPI formatting and table/button polish", () => {
     engineFetch.mockImplementation(async (_s: unknown, path: string) => {
       if (path.startsWith("/reports/overview")) return { ok: true, data: { currency: "USD", metrics: { total_sales: 12_500_000, orders: 12345 } } };
       if (path.startsWith("/orders")) return { ok: true, data: { orders: [{ id: "o1", number: 5001, email: "buyer@example.test", lineCount: 1200, financialStatus: "paid", currency: "USD", totals: { totalMinor: "2500" } }] } };
+      if (path.startsWith("/approvals/count")) return { ok: true, data: { count: 1051 } };
+      if (path === "/reports/low-stock") return { ok: true, data: { report: "low_stock", rows: [
+        { product_id: "first", location_id: "here" }, { product_id: "first", location_id: "there" }, { product_id: "second" },
+      ] } };
       if (path.startsWith("/approvals")) return { ok: true, data: { approvals: Array.from({ length: 1050 }, (_, i) => ({ id: `a${i}`, action: "cm.price.set", requester: { display: "Staff" }, createdAt: "2026-12-20T00:00:00Z", status: "pending", movesMoney: false })) } };
       if (path.startsWith("/metrics")) return { ok: true, data: { metrics: [] } };
       return { ok: false, error: "unexpected", status: 404 };
@@ -105,11 +109,18 @@ describe("Archway New v3 KPI formatting and table/button polish", () => {
     const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
     expect(html).toContain(">12,345<");
     expect(html).not.toContain(">12345<");
-    expect(html).toContain("Review approvals (1,050)");
-    expect(html).toContain("1,200 items");
+    expect(html).toContain("Review approvals (1,051)");
+    expect(html).toContain("2 products low on stock");
+    expect(html).toContain('href="/inventory/levels?view=low"');
+    expect(html).toContain('href="/abandoned-checkouts?recovery_status=not_recovered"');
+    expect(html).toContain("Unavailable for this period");
+    expect(html).toContain("Orders to ship");
+    expect(html).not.toContain("1,200 lines");
+    expect(html).toContain("Recent orders");
+    expect(html).toContain('href="/orders/5001"');
   });
 
-  it("formats Orders page KPIs, enforces single-line whitespace-nowrap rows, and uses min-w-max horizontal scrolling", async () => {
+  it("formats Orders page KPIs, keeps single-line values and uses responsive rows", async () => {
     engineFetch.mockImplementation(async (_s: unknown, path: string) => {
       if (path.startsWith("/orders/summary")) {
         return {
@@ -158,12 +169,12 @@ describe("Archway New v3 KPI formatting and table/button polish", () => {
     expect(html).toContain(">1,250<");
     expect(html).toContain(">11,900<");
     expect(html).toContain("1,500 items");
-    expect(html).toContain("min-w-max");
-    expect(html).toContain("overflow-x-auto");
-    expect(html).toContain("h-10");
+    expect(html).toContain('data-wide="true"');
+    expect(html).toContain('data-slot="data-table"');
+    expect(html).toContain('class="aui-table"');
     expect(html).toContain('title="Priority Express International Shipping (3-5 days)"');
     expect(html).toContain('title="priority, wholesale, seasonal"');
-    expect(html).toMatch(/<td[^>]*class="[^"]*whitespace-nowrap[^"]*align-middle/);
+    expect(html).toMatch(/<td[^>]*data-phone="value"[^>]*><span class="whitespace-nowrap/);
   });
 
   it("formats Products inventory counts and styles Bulk edit page as a subtle ghost/outline button", async () => {
@@ -199,9 +210,9 @@ describe("Archway New v3 KPI formatting and table/button polish", () => {
 
     const element = await ProductsPage({ searchParams: Promise.resolve({}) });
     const html = renderToStaticMarkup(createElement(TooltipProvider, null, element));
-    expect(html).toContain("12,000 in stock");
+    expect(html).toContain("12,000 ready to sell");
     expect(html).toContain("for 1,200 variants");
-    expect(html).toMatch(/data-archway-action="cm\.product\.bulk_edit"[^>]*class="[^"]*border border-line bg-transparent[^"]*"[^>]*>Bulk edit page</);
+    expect(html).toMatch(/data-archway-action="cm\.product\.bulk_edit"[^>]*class="[^"]*border border-\[var\(--ds-edge\)\] bg-transparent[^"]*"[^>]*>Bulk edit page</);
   });
 
   it("formats Analytics returning/first-time and channel order counts and clamps Returning customer rate chart to 100%", async () => {

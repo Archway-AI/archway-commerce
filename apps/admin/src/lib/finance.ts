@@ -1,13 +1,38 @@
 // Finance screens: the labels, badge tones, date ranges and money text shared by the summary, payouts, transactions and disputes pages.
 // Pure, so every mapping is unit tested (tests/unit/finance.test.ts). The engine contract is docs/finance.md.
 import type { BadgeTone } from "../components/ui.tsx";
-import type { BalanceTransactionType, DisputeStatus, FinanceDispute, MoneyV2, PayoutStatus } from "./engine-types.ts";
-import { formatMoney, fractionDigitsForCurrency, inputToMinor } from "./format.ts";
+import type { BalanceTransactionType, DisputeStatus, FinanceDispute, FinancePayout, MoneyV2, PayoutStatus } from "./engine-types.ts";
+import { fractionDigitsForCurrency, inputToMinor } from "./format.ts";
 
-/** MoneyV2 ("12.50", "USD") as text: "$12.50". Money is never rounded through a float except to scale into minor units. */
+/** Format the exact decimal string. Never coerce a missing value to zero. */
 export function formatMoneyV2(m: MoneyV2 | null | undefined): string {
-  if (!m) return "—";
-  return formatMoney(inputToMinor(m.amount, m.currencyCode), m.currencyCode);
+  if (!m || typeof m.amount !== "string" || !/^-?\d+(?:\.\d+)?$/.test(m.amount) || !/^[A-Z]{3}$/.test(m.currencyCode)) return "—";
+  const digits = fractionDigitsForCurrency(m.currencyCode);
+  if ((m.amount.split(".")[1]?.length ?? 0) > digits) return "—";
+  const formatter = new Intl.NumberFormat("en-US", {
+    style: "currency", currency: m.currencyCode, minimumFractionDigits: digits, maximumFractionDigits: digits,
+  });
+  // Intl accepts decimal strings without losing precision on large balances.
+  return formatter.format(m.amount as `${number}`);
+}
+
+// The engine defaults a missing group of balance transactions to all zeros.
+export function payoutBreakdown({ summary, net }: Pick<FinancePayout, "summary" | "net">) {
+  const zero = (value: MoneyV2) => /^-?0(?:\.0+)?$/.test(value.amount);
+  return summary && (zero(net) || !Object.values(summary).every(zero)) ? summary : null;
+}
+
+/** Fees are positive costs in the ledger. A summary shows their effect on net. */
+export function formatFeeEffect(fee: MoneyV2 | null | undefined): string {
+  const value = formatMoneyV2(fee);
+  if (!fee || value === "—" || /^-?0(?:\.0+)?$/.test(fee.amount)) return value.replace(/^-/, "");
+  return fee.amount.startsWith("-") ? value.slice(1) : "−" + value;
+}
+
+export function evidenceDeadline(value: string | null, timeZone: string) {
+  if (!value || !Number.isFinite(Date.parse(value))) return "Deadline unknown";
+  return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone }).format(new Date(value)) + " " + timeZone;
 }
 
 /** The amount's sign, for colouring a negative net. */
@@ -15,7 +40,7 @@ export const isNegative = (m: MoneyV2 | null | undefined): boolean => m !== null
 
 const PAYOUT_STATUS: Record<PayoutStatus, { label: string; tone: BadgeTone }> = {
   SCHEDULED: { label: "Scheduled", tone: "neutral" },
-  IN_TRANSIT: { label: "In transit", tone: "info" },
+  IN_TRANSIT: { label: "In transit", tone: "warning" },
   PAID: { label: "Paid", tone: "success" },
   FAILED: { label: "Failed", tone: "danger" },
   CANCELED: { label: "Canceled", tone: "neutral" },
@@ -254,7 +279,7 @@ export const gidTail = (gid: string): string => gid.slice(gid.lastIndexOf("/") +
 /** The sum of amounts in one currency, kept exact by adding minor units. Empty list: null. */
 export function sumMoney(list: readonly MoneyV2[]): MoneyV2 | null {
   const first = list[0];
-  if (!first) return null;
+  if (!first || list.some(m => m.currencyCode !== first.currencyCode || formatMoneyV2(m) === "—")) return null;
   const minor = list.reduce((n, m) => n + inputToMinor(m.amount, first.currencyCode), 0);
   const digits = fractionDigitsForCurrency(first.currencyCode);
   return { amount: (minor / 10 ** digits).toFixed(digits), currencyCode: first.currencyCode };
@@ -278,3 +303,11 @@ export function safeExternalUrl(url: string | null | undefined): string | null {
 /** Whether this sign-in is shown finance: an owner, or a key whose /me scopes hold `finance`. The engine decides again on every read. */
 export const canViewFinance = (principal: { role: string; scopes?: readonly string[] | undefined }): boolean =>
   principal.role === "owner" || (principal.scopes ?? []).includes("finance");
+
+/** A filter change starts at the first transaction, keeping the other active criteria. */
+export function transactionHref(params: Record<string, string>, patch: Record<string, string>): string {
+  const merged = { ...params, ...patch };
+  const query = new URLSearchParams();
+  for (const key of ["type", "from", "to", "payoutId"]) if (merged[key]) query.set(key, merged[key]);
+  return "/finance/transactions" + (query.size ? "?" + query : "");
+}

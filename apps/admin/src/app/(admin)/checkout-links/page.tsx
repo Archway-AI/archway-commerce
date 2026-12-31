@@ -5,9 +5,9 @@ import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { BUTTON_PRIMARY, Page } from "../../../components/page.tsx";
 import { CopyButton } from "../../../components/shown-once.tsx";
 import { buyUrl, linkStatus, usesLabel, type CheckoutLinkView } from "../../../lib/checkout-links.ts";
-import { formatDateShort } from "../../../lib/format.ts";
+import { calendarLabel as formatDateShort } from "../../../lib/calendar-label.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
-import { RowLink, dash, flat } from "../../../lib/list-page.tsx";
+import { dash, flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { loadList, matchesNeedle, pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
@@ -33,24 +33,35 @@ export default async function CheckoutLinksPage({ searchParams }: { searchParams
 
   const rows: IndexRow[] = items.map((l) => {
     const url = buyUrl(l.slug, host);
+    const link = (
+      <span className="inline-flex items-center gap-1">
+        <span className="block max-w-48 truncate font-mono text-xs text-muted" title={url}>/buy/{l.slug}</span>
+        <CopyButton value={url} label={`Copy link for ${l.title}`} iconOnly />
+      </span>
+    );
     return {
       id: l.id,
       label: l.title,
       version: l.version,
       sort: { title: l.title, uses: l.usesCount, created: l.createdAt },
       cells: {
-        title: <span className="block min-w-[200px]"><RowLink href={`/checkout-links/${l.id}`}>{l.title}</RowLink></span>,
-        url: (
-          <span className="flex items-center gap-2">
-            <span className="max-w-[260px] truncate font-mono text-xs text-muted" title={url}>/buy/{l.slug}</span>
-            <CopyButton value={url} label="Copy link" />
+        title: (
+          <>
+            <Link href={`/checkout-links/${l.id}`} className="block truncate font-normal hover:underline" title={l.title}>{l.title}</Link>
+            <span className="stock-phone">{link}</span>
+          </>
+        ),
+        url: link,
+        status: (
+          <span className="flex flex-col items-end gap-1 lg:items-start">
+            <LinkStatusBadge status={linkStatus(l, now)} />
+            <span className="stock-phone tabular-nums">Uses {usesLabel(l)}</span>
           </span>
         ),
-        status: <LinkStatusBadge status={linkStatus(l, now)} />,
-        uses: <span className="tabular-nums text-muted">{usesLabel(l)}</span>,
-        discount: l.discountCode ? <span className="font-mono text-xs">{l.discountCode}</span> : dash,
-        tags: l.tags.length ? <span className="block max-w-[200px] truncate text-xs text-muted">{l.tags.join(", ")}</span> : dash,
-        created: <span className="whitespace-nowrap text-muted">{formatDateShort(l.createdAt, session.principal.timezone ?? undefined)}</span>,
+        uses: <span className="tabular-nums text-fg">{usesLabel(l)}</span>,
+        discount: l.discountCode ? <span className="text-[13px]">{l.discountCode}</span> : dash,
+        tags: l.tags.length ? <span className="block max-w-[200px] truncate text-sm text-fg">{l.tags.join(", ")}</span> : dash,
+        created: <span className="whitespace-nowrap text-[13px] text-muted">{formatDateShort(l.createdAt, session.principal.timezone ?? undefined)}</span>,
       },
     };
   });
@@ -58,10 +69,10 @@ export default async function CheckoutLinksPage({ searchParams }: { searchParams
   return (
     <Page
       title="Checkout links"
-      subtitle="Share a link that fills a cart with set products, applies a discount and opens checkout."
       primary={<Link href="/checkout-links/new" data-archway-action="cm.checkout_link.create" className={BUTTON_PRIMARY}>Create checkout link</Link>}
     >
       <IndexTable
+        toolsInFilter
         resource="checkout-links"
         staffId={session.principal.id}
         columns={[
@@ -78,12 +89,16 @@ export default async function CheckoutLinksPage({ searchParams }: { searchParams
           { key: "enabled", label: "Enabled", query: "enabled=true" },
           { key: "paused", label: "Paused", query: "enabled=false" },
         ]}
+        filters={[{ key: "enabled", type: "select", label: "Availability", options: [
+          { value: "true", label: "Enabled" }, { value: "false", label: "Paused" },
+        ] }]}
         params={params}
         views={views}
         prevHref={prevHref}
         nextHref={nextHref}
         empty={{ icon: "discounts", text: "Create a link that sends shoppers straight to checkout with the products and discount you choose.", actionLabel: "Create checkout link", actionHref: "/checkout-links/new", actionName: "cm.checkout_link.create" }}
         searchPlaceholder="Search checkout links"
+        tableTotal={!params.cursor && !list.nextCursor && !list.error ? rows.length : undefined}
         error={list.error}
       />
     </Page>
