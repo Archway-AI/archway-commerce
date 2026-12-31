@@ -5,16 +5,22 @@ umask 077
 DEMO_ORG_ID="00000000-0000-4000-8000-000000000001"
 COMPOSE_FILE="docker-compose.yml"
 PREBUILT=0
+WITH_MCP=0
+API_VERSION="2026-10"
+DEMO_STOREFRONT_TOKEN="prototype-not-a-secret"
+REQUIRED_COMPOSE_VARS=(POSTGRES_PASSWORD POSTGRES_APP_PASSWORD)
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--prebuilt] [-h|--help]
+Usage: ./scripts/quickstart.sh [--prebuilt] [--mcp] [-h|--help]
 
 Boot Archway Commerce locally with Docker Compose, PostgreSQL 18 forced tenant
 RLS, seeded mock.shop catalog data, tenant-isolation proof, and a demo owner key.
 
 Options:
   --prebuilt  Use prebuilt GHCR images (docker-compose.prebuilt.yml) instead of building locally.
+  --mcp       Also mint a 30-day agent key and print ready-to-paste MCP configs
+              (claude mcp add, Cursor and Claude Desktop) with --toolsets core.
   -h, --help  Show this help text and exit.
 EOF
 }
@@ -94,10 +100,101 @@ read_env_value() {
   fi
 }
 
+# Prints the names of required Compose variables that are empty in both the shell and .env, one per line.
+missing_compose_vars() {
+  local name value
+  for name in "${REQUIRED_COMPOSE_VARS[@]}"; do
+    value="${!name:-}"
+    if [ -z "$value" ]; then
+      value="$(read_env_value "$name" "")"
+    fi
+    if [ -z "$value" ]; then
+      printf '%s\n' "$name"
+    fi
+  done
+}
+
+validate_compose_env() {
+  local missing
+  missing="$(missing_compose_vars)"
+  if [ -z "$missing" ]; then
+    return 0
+  fi
+  {
+    echo "The existing .env has no value for:"
+    printf '  %s\n' $missing
+    echo
+    echo "Docker Compose needs these to start PostgreSQL. A .env copied from .env.example leaves them empty."
+    echo "Fix it one of two ways:"
+    echo "  1. Move it aside and let the quickstart generate a complete one:"
+    echo "       mv .env .env.bak && ./scripts/quickstart.sh"
+    echo "  2. Fill each empty value with its own random hex string:"
+    for name in $missing; do
+      echo "       ${name}=\$(openssl rand -hex 32)"
+    done
+  } >&2
+  return 1
+}
+
+# Reads one field ("id" or "key") from scripts/gov-keys.ts create output on stdin.
+key_field() {
+  awk -v f="$1" '$1 == f { print $2; exit }'
+}
+
+json_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '"%s"' "$value"
+}
+
+# Prints a claude mcp add command and an mcpServers JSON block for the operator MCP server.
+print_mcp_config() {
+  local api_url="$1" org_id="$2" agent_key="$3" repo_root="$4"
+  local cli_path="${repo_root}/packages/mcp/src/cli.ts"
+  local quoted_cli
+  quoted_cli="$(printf '%q' "$cli_path")"
+  cat <<EOF
+MCP server with --toolsets core (under 45 tools instead of the full server's 360 or so)
+
+Install host dependencies once: pnpm install --frozen-lockfile
+
+Claude Code:
+
+  claude mcp add archway-commerce \\
+    --env ARCHWAY_API_URL=${api_url} \\
+    --env ARCHWAY_ORG_ID=${org_id} \\
+    --env ARCHWAY_AGENT_KEY=${agent_key} \\
+    -- node ${quoted_cli} --toolsets core
+
+Cursor (~/.cursor/mcp.json) or Claude Desktop (claude_desktop_config.json):
+
+{
+  "mcpServers": {
+    "archway-commerce": {
+      "command": "node",
+      "args": [$(json_string "$cli_path"), "--toolsets", "core"],
+      "env": {
+        "ARCHWAY_API_URL": $(json_string "$api_url"),
+        "ARCHWAY_ORG_ID": $(json_string "$org_id"),
+        "ARCHWAY_AGENT_KEY": $(json_string "$agent_key")
+      }
+    }
+  }
+}
+
+Check the config (prints the tool count and exits 0):
+
+  ARCHWAY_API_URL=${api_url} ARCHWAY_ORG_ID=${org_id} ARCHWAY_AGENT_KEY=${agent_key} \\
+  node ${quoted_cli} --check --toolsets core
+EOF
+}
+
 ensure_env_file() {
   if [ -e .env ]; then
     echo "Using existing .env (not overwritten)."
-    return 0
+    validate_compose_env
+    return
   fi
 
   require_cmd openssl
@@ -138,6 +235,10 @@ main() {
         PREBUILT=1
         shift
         ;;
+      --mcp)
+        WITH_MCP=1
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -154,6 +255,7 @@ main() {
   cd "$REPO_ROOT"
 
   require_cmd docker
+  require_cmd curl
   if ! docker compose version >/dev/null 2>&1; then
     echo "Docker Compose v2 is required (docker compose)." >&2
     exit 1
@@ -194,14 +296,40 @@ main() {
     --kind person \
     --role owner \
     --display "Demo Owner")"
-  owner_key="$(printf '%s\n' "$key_output" | awk '$1 == "key" { print $2 }')"
-  if [ -z "$owner_key" ]; then
+  owner_key="$(printf '%s\n' "$key_output" | key_field key)"
+  owner_id="$(printf '%s\n' "$key_output" | key_field id)"
+  if [ -z "$owner_key" ] || [ -z "$owner_id" ]; then
     echo "Failed to read demo owner key from scripts/gov-keys.ts." >&2
     exit 1
   fi
 
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS "http://127.0.0.1:${commerce_port}/health" >/dev/null
+  api_url="http://127.0.0.1:${commerce_port}"
+  admin_url="http://127.0.0.1:${admin_port}"
+
+  echo "Checking ${api_url}/health and ${api_url}/ready..."
+  if ! curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "${api_url}/health" >/dev/null; then
+    echo "The engine did not answer ${api_url}/health. Check: ${compose_cmd[*]} logs app" >&2
+    exit 1
+  fi
+  if ! curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "${api_url}/ready" >/dev/null; then
+    echo "The engine is up but ${api_url}/ready failed, so it cannot reach PostgreSQL. Check: ${compose_cmd[*]} logs app db" >&2
+    exit 1
+  fi
+
+  agent_key=""
+  if [ "$WITH_MCP" -eq 1 ]; then
+    echo "Minting a 30-day MCP agent key that acts for the demo owner..."
+    agent_output="$("${compose_cmd[@]}" exec -T app node scripts/gov-keys.ts create \
+      --org "$DEMO_ORG_ID" \
+      --kind agent \
+      --on-behalf-of "$owner_id" \
+      --display "Quickstart MCP agent" \
+      --expires-in-days 30)"
+    agent_key="$(printf '%s\n' "$agent_output" | key_field key)"
+    if [ -z "$agent_key" ]; then
+      echo "Failed to read the MCP agent key from scripts/gov-keys.ts." >&2
+      exit 1
+    fi
   fi
 
   stop_cmd="docker compose down"
@@ -209,21 +337,41 @@ main() {
     stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
   fi
 
+  mcp_step="./scripts/quickstart.sh --mcp     # print an MCP config for Claude Code, Cursor and Claude Desktop"
+  if [ "$WITH_MCP" -eq 1 ]; then
+    mcp_step="Paste the MCP config below into your agent client"
+  fi
+
   cat <<EOF
 
 Archway Commerce is running.
 
-  Engine health:      http://127.0.0.1:${commerce_port}/health
-  Storefront GraphQL: http://127.0.0.1:${commerce_port}/api/2026-10/graphql.json
-  Merchant admin:     http://127.0.0.1:${admin_port}/sign-in
-  Demo org ID:        ${DEMO_ORG_ID}
-  Demo owner key:     ${owner_key}
+  Discovery:            ${api_url}/
+  GraphQL Playground:   ${api_url}/playground
+  Storefront GraphQL:   ${api_url}/api/${API_VERSION}/graphql.json
+  Storefront token:     ${DEMO_STOREFRONT_TOKEN}  (public demo token)
+  Admin GraphQL:        ${api_url}/admin/api/${API_VERSION}/graphql.json
+  Merchant Admin:       ${admin_url}/sign-in
+  Demo org ID:          ${DEMO_ORG_ID}
+  Demo owner key:       ${owner_key}
 
-Sign in at http://127.0.0.1:${admin_port}/sign-in with the demo owner key above.
-The key is printed once and stored only as a SHA-256 hash.
+Sign in to the Merchant Admin with the demo owner key. Export it as
+ARCHWAY_OWNER_KEY for the Admin examples. It is printed once and stored
+only as a SHA-256 hash.
 
-Stop the stack: ${stop_cmd}
+Next steps:
+  1. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor
+  2. node examples/storefront-graphql/cart-checkout.ts
+  3. ${mcp_step}
+
 EOF
+
+  if [ "$WITH_MCP" -eq 1 ]; then
+    print_mcp_config "$api_url" "$DEMO_ORG_ID" "$agent_key" "$REPO_ROOT"
+    echo
+  fi
+
+  echo "Stop the stack: ${stop_cmd}"
 }
 
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then

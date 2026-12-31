@@ -1,5 +1,7 @@
 # Contribute to Archway Commerce
 
+Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md). For setup questions and help, see [SUPPORT.md](SUPPORT.md). To try the engine before you change it, run the [quickstart](README.md#quickstart).
+
 ## Set up and run tests
 
 Use the Node.js version in [`.nvmrc`](.nvmrc) and pnpm. Install the locked dependencies from the repository root.
@@ -18,6 +20,16 @@ pnpm typecheck
 ```
 
 Use `TEST_CONCURRENCY` to limit how many files run in parallel. See the [test runner guide](docs/testing.md) for filters, offline seed data, and database setup.
+
+Run the guardrails before you open a pull request. CI runs the same checks.
+
+```sh
+pnpm check:guardrails
+```
+
+They cover migration lock safety, `SECURITY DEFINER` grants, environment variable classification, raw request origins, money arithmetic and OSS hygiene. A failure names the rule and the file.
+
+With a local stack running, `pnpm doctor` checks Node, `.env`, the engine's `/health` and `/ready`, and the admin app. Run it first when a local test or the admin app cannot reach the engine.
 
 ## Change money code
 

@@ -1,5 +1,6 @@
 {
   "name": "@archway-ai/commerce",
+  "version": "0.1.0-beta.6",
   "description": "Open-source commerce engine, hosted checkout, and merchant admin with Shopify 2026-10 API compatibility, Rust/WASM functions, and PostgreSQL 18 forced tenant RLS.",
   "private": true,
   "type": "module",

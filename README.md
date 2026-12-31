@@ -65,10 +65,10 @@ This repository is a pnpm workspace (`pnpm-workspace.yaml`). Core packages ship 
 | --- | --- | --- | --- |
 | [apps/admin](CONTRIBUTING.md#run-the-admin-app) | `@archway-ai/commerce-admin` | Core OSS | Next.js merchant admin app ([Console SSO guide](apps/admin/CONSOLE.md)) |
 | [apps/operator](apps/operator/README.md) | `@archway-ai/operator` | Optional companion | Single-shop Eve AI store operator that calls `@archway-ai/mcp` |
-| [packages/cli](packages/cli/README.md) | `@archway/commerce-cli` | Core OSS | Offline `archway` CLI for `shopify adapt` and `shopify migrate-theme` (`--target nextjs\|hydrogen\|astro`) |
+| [packages/cli](packages/cli/README.md) | `@archway/commerce-cli` | Core OSS | `archway` CLI. `archway doctor` checks a local install, `archway app inspect` dry-runs a GitHub-repo app install, and the offline `shopify adapt` and `shopify migrate-theme` (`--target nextjs\|hydrogen\|astro`) port Shopify apps and themes. MCP client configs come from `./scripts/quickstart.sh --mcp`. |
 | [packages/pixel](packages/pixel/README.md) | `@archway-ai/pixel` | Core OSS | Consent-aware storefront customer-events pixel client (`POST /api/collect`) |
 | [packages/sdk](packages/sdk/README.md) | `@archway/commerce-sdk` | Core OSS | TypeScript SDK for authoring in-process Commerce modules (`defineModule`, `defineAction`) |
-| [packages/mcp](packages/mcp/README.md) | `@archway-ai/mcp` | Optional companion | MCP server exposing governed shop actions and reads over stdio or Streamable HTTP |
+| [packages/mcp](packages/mcp/README.md) | `@archway-ai/mcp` | Optional companion | MCP server exposing governed shop actions and reads over stdio or Streamable HTTP. `--toolsets core` trims about 360 tools to fewer than 45. |
 | [packages/content-studio](packages/content-studio/README.md) | `@archway-ai/content-studio-publisher` | Optional companion | Server-side HTTP publisher client for pages, articles, and landing-page sections |
 | [scripts/verify-hydrogen](scripts/verify-hydrogen/README.md) | `@archway-ai/commerce-verify-hydrogen` | Verification | Playwright suite verifying an unmodified Hydrogen storefront against the engine |
 
@@ -82,9 +82,14 @@ Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Ru
 
 # Or boot from prebuilt GHCR images without a local build
 ./scripts/quickstart.sh --prebuilt
+
+# Add --mcp to also print a ready-to-paste MCP config for Claude Code, Cursor and Claude Desktop
+./scripts/quickstart.sh --mcp
 ```
 
-`scripts/quickstart.sh` creates a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It builds (or pulls with `--prebuilt`) the images, then runs `docker compose up -d --wait` so `db-init` bootstraps PostgreSQL 18 migrations, forced tenant RLS, and the `commerce_app` role once before `app`, `admin`, and `cron` start. It then seeds the `mock.shop` demo catalog, verifies tenant isolation with `scripts/runtime-proof.ts`, mints a demo owner `cmk_...` key, and prints the engine (`http://127.0.0.1:4318/health`) and Merchant Admin (`http://127.0.0.1:3713/sign-in`) URLs.
+`scripts/quickstart.sh` creates a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It builds (or pulls with `--prebuilt`) the images, then runs `docker compose up -d --wait` so `db-init` bootstraps PostgreSQL 18 migrations, forced tenant RLS, and the `commerce_app` role once before `app`, `admin`, and `cron` start. It then seeds the `mock.shop` demo catalog, verifies tenant isolation with `scripts/runtime-proof.ts`, mints a demo owner `cmk_...` key, checks `GET /health` and `GET /ready`, and prints the discovery, GraphQL Playground, Storefront GraphQL, Admin GraphQL and Merchant Admin sign-in URLs. An existing `.env` with an empty `POSTGRES_PASSWORD` or `POSTGRES_APP_PASSWORD` (a straight copy of `.env.example`) stops the script before Docker builds anything, with the fix printed.
+
+Export the printed owner key as `ARCHWAY_OWNER_KEY`. The examples, `archway app inspect` and the app install steps below all read it. The `ARCHWAY_ADMIN_TOKEN` in `.env` is a shared read-only token and cannot write.
 
 Measured database bootstrap timings live in [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing). Stop the stack with `docker compose down` (or `docker compose -f docker-compose.prebuilt.yml down` for `--prebuilt`). The `postgres-data` volume retains your demo data.
 
@@ -111,7 +116,7 @@ Measured database bootstrap timings live in [database timing and privilege check
    docker compose exec -T app node scripts/runtime-proof.ts
    ```
 
-3. Mint an interactive owner key for the demo shop. Copy the printed `cmk_...` value, which is shown once:
+3. Mint an interactive owner key for the demo shop. Copy the printed `cmk_...` value, which is shown once, and export it as `ARCHWAY_OWNER_KEY`:
 
    ```sh
    docker compose exec -T app node scripts/gov-keys.ts create \
@@ -134,9 +139,22 @@ Measured database bootstrap timings live in [database timing and privilege check
 
 </details>
 
+## Your first 10 minutes
+
+| Try | Command or URL |
+| --- | --- |
+| Discover every endpoint | Open `http://127.0.0.1:4318/` (`GET /` returns JSON to `curl`, HTML to a browser) |
+| Query in the browser | Open `http://127.0.0.1:4318/playground` and query Storefront or Admin GraphQL. It is on outside production. |
+| Check the install | `pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret pnpm doctor` |
+| Create a cart and a checkout | `node examples/storefront-graphql/cart-checkout.ts` |
+| Write through Admin GraphQL | `ARCHWAY_OWNER_KEY=<cmk_...> node examples/admin-graphql/products-orders.ts` |
+| Give an agent the shop | `./scripts/quickstart.sh --mcp`, then paste the printed `claude mcp add` command or JSON block |
+
+`pnpm doctor` checks Node, `.env`, the engine's `/health` and `/ready`, the admin app and a Storefront query. Against a Docker Compose `.env` its `.env` check fails on `DATABASE_URL`, because Compose sets that inside the containers. Only an engine run on the host needs it, so the other checks are the ones to read. The [examples](examples/README.md) directory has runnable starters for Storefront GraphQL, Admin GraphQL, Shopify's own `@shopify/admin-api-client`, a signed webhook receiver, MCP client configs and a loyalty module. The MCP server lists about 360 tools by default. `--toolsets core` keeps fewer than 45 for catalog, inventory, orders, customers, metrics and approvals, which fits the tool limits of Cursor and OpenAI agents ([examples/mcp](examples/mcp/README.md)).
+
 ## Install your first GitHub-repo app in 60 seconds
 
-With the demo owner key (`OWNER_KEY=cmk_...`) printed by `./scripts/quickstart.sh`, inspect and install the official public Wasm discount function starter directly from GitHub with no app store required:
+With the demo owner key printed by `./scripts/quickstart.sh` exported as `ARCHWAY_OWNER_KEY`, inspect and install the official public Wasm discount function starter directly from GitHub with no app store required:
 
 ```sh
 api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
@@ -145,17 +163,19 @@ source_url="https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/
 
 # 1. Dry-run inspect (resolves commit SHA, validates archway-app.json and artifact SHA-256)
 curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/inspect-source" \
-  -H "Authorization: Bearer $OWNER_KEY" \
+  -H "Authorization: Bearer $ARCHWAY_OWNER_KEY" \
   -H "Content-Type: application/json" \
   --data "{\"source\":\"$source_url\"}"
 
 # 2. Install pinned to the resolved commit (functions start disabled by default)
 curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/install-source" \
-  -H "Authorization: Bearer $OWNER_KEY" \
+  -H "Authorization: Bearer $ARCHWAY_OWNER_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: install-starter-function-1" \
   --data "{\"source\":\"$source_url\"}"
 ```
+
+`pnpm archway app inspect "$source_url" --api-url "$api_url" --org-id "$org_id"` runs the same dry run from the CLI and prints the pinned commit, outbound hosts, resources and blockers.
 
 To scaffold your own `archway.app.v1` app repo (Wasm function, checkout block, pixel, or full Console + Commerce app), use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) from a clone of [`Archway-AI/archway-growth-kit`](https://github.com/Archway-AI/archway-growth-kit):
 
@@ -170,6 +190,7 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the full mani
 
 ## Documentation
 
+- [Runnable examples](examples/README.md)
 - [Self-host with Docker Compose](docs/self-hosting.md)
 - [Database architecture, RLS & canonical schema snapshot](docs/database.md)
 - [Database migrations](docs/migrations.md)
@@ -188,9 +209,17 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the full mani
 - [Live-money launch checklist](docs/launch/live-money-checklist.md)
 - [Base Layer governance port](docs/base-layer-port.md)
 - [Data provenance](docs/data-provenance.md)
+- [MCP server and toolsets](packages/mcp/README.md)
+- [Run the AI store operator](docs/operator.md)
 - [Contribute and run the admin app](CONTRIBUTING.md)
+- [Get help](SUPPORT.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
 - [Changelog](CHANGELOG.md)
 - [Report a security issue](SECURITY.md)
+
+## Get help
+
+Ask setup and integration questions in [GitHub Discussions](https://github.com/Archway-AI/archway-commerce/discussions) and file reproducible bugs as issues. [SUPPORT.md](SUPPORT.md) lists the right channel for each kind of request, including the Shopify compatibility form.
 
 ## License
 

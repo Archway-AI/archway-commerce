@@ -6,6 +6,8 @@ import { createServer } from "node:http";
 import type { IncomingMessage } from "node:http";
 
 const PORT = Number(process.env.PORT ?? 8787);
+// Loopback by default. On Linux, a Compose engine reaches the host through the Docker bridge, so set HOST to its address (usually 172.17.0.1).
+const HOST = process.env.HOST ?? "127.0.0.1";
 const MAX_BODY = 1_000_000;
 const REMEMBERED = 10_000;
 
@@ -75,5 +77,5 @@ export function createWebhookServer(secret: string) {
 if (import.meta.main) {
   const secret = process.env.ARCHWAY_WEBHOOK_SECRET;
   if (!secret) throw new Error("Set ARCHWAY_WEBHOOK_SECRET: GET /admin/v1/orgs/<orgId>/webhooks/signing-secret with an owner key, or the app's client secret");
-  createWebhookServer(secret).listen(PORT, "127.0.0.1", () => console.log(`Listening on http://127.0.0.1:${PORT}/ for signed webhooks`));
+  createWebhookServer(secret).listen(PORT, HOST, () => console.log(`Listening on http://${HOST}:${PORT}/ for signed webhooks`));
 }

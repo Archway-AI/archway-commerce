@@ -22,8 +22,10 @@ pnpm install --frozen-lockfile
 3. Generate a separate random bearer for the MCP listener in your secret manager. Inject it as `ARCHWAY_MCP_TOKEN` into both the MCP and Eve processes. Start the MCP with its agent key, the token, and `ARCHWAY_ORG_ID` set to the shop's UUID.
 
    ```sh
-   ARCHWAY_API_URL=http://127.0.0.1:4739 node packages/mcp/src/cli.ts --http --port 4740
+   ARCHWAY_API_URL=http://127.0.0.1:4739 node packages/mcp/src/cli.ts --http --port 4740 --toolsets core,catalog
    ```
+
+   Without `--toolsets`, the MCP lists every tool, about 360. `core` keeps fewer than 45 tools for catalog, inventory, orders, customers, metrics and approvals, which is the right default for day-to-day agents in Claude, Cursor and OpenAI clients. The operator's low-stock skill also calls `cm_inventory_receive_incoming` from the `catalog` toolset, so add `catalog` here. See [MCP toolsets](../packages/mcp/README.md#toolsets).
 
 4. In a separate environment for Eve, set `ARCHWAY_MCP_URL=http://127.0.0.1:4740/mcp` and `ARCHWAY_MCP_TOKEN`. The operator uses a gateway model for normal conversations. Provide an authorized model credential such as `AI_GATEWAY_API_KEY` only when starting a model-backed session. The deterministic evals below supply their own model.
 

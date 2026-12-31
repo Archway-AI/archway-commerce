@@ -22,7 +22,7 @@ Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up
 | `ARCHWAY_REQUIRE_TENANT_RLS` | Startup posture check refusing superuser or `BYPASSRLS` logins and unforced tenant tables. Defaults to `1`. |
 | `ARCHWAY_ADMIN_TOKEN` | Shared bearer token for Admin REST reads. Keep it private. |
 | `ARCHWAY_ADMIN_TOKEN_ORG` | Shop UUID that scopes the shared token. The quickstart uses the seeded demo shop UUID. |
-| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. |
+| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. Outside production, leaving it empty disables the scheduler, which logs `cron.disabled` and exits while the other services keep running. |
 | `ADMIN_SESSION_SECRET` | Secret that encrypts admin sign-in cookies. Sign-in fails without it. Changing it signs everyone out. |
 | `COMMERCE_PORT` | Host port for the engine, published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
 | `ADMIN_PORT` | Host port for the admin app, published on loopback. It defaults to `3713`. |
@@ -47,6 +47,24 @@ docker compose up -d --wait
 
 Run the seed only on a demo database. Rerunning it can overwrite demo catalog edits. For an offline seed, pass `MOCKSHOP_SNAPSHOT` as an environment variable to the seed container and mount a saved snapshot file at that path. The [test guide](testing.md#template-databases) describes the same snapshot setting.
 
+## Check the engine
+
+The engine serves three endpoints that need no key and read no shop data.
+
+| Endpoint | Answer |
+| --- | --- |
+| `GET /` | A discovery document listing the API version and the paths of `/health`, `/ready`, Storefront GraphQL, Admin GraphQL, the admin API, the UCP profile, the Customer Accounts MCP and the playground. A browser gets the same list as an HTML page. |
+| `GET /ready` | `200 {"ok":true}` when the engine can query PostgreSQL, `503 {"ok":false}` when it cannot. Point load balancer and orchestrator readiness probes here and keep `/health` for liveness. |
+| `GET /playground` | A GraphQL explorer for the Storefront and Admin APIs. It is on outside production. With `NODE_ENV=production` it answers `404` unless `ARCHWAY_ENABLE_PLAYGROUND=1`. |
+
+```sh
+api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
+curl -fsS "$api_url/"
+curl -fsS "$api_url/ready"
+```
+
+`./scripts/quickstart.sh` checks `/health` and `/ready` before it prints its banner. `pnpm doctor` checks both, plus the admin app's `/api/health`.
+
 ## Query the Storefront API
 
 From the repository root, send a query with the public demo Storefront token.
@@ -69,6 +87,8 @@ Each call logs one JSON line with `route`, `status`, `durationMs` and `ok`. `sta
 ```sh
 docker compose logs --tail 20 cron
 ```
+
+When `CRON_SECRET` is empty and `NODE_ENV` is not `production`, the scheduler logs `cron.disabled` once and exits with status `0`. Compose leaves it stopped, and the engine and admin app keep running. A production scheduler refuses to start without `CRON_SECRET`, and so does a live engine. `--once` always needs it.
 
 On the demo shop, if `ARCHWAY_WEBHOOK_KEY` or `ARCHWAY_STOREFRONT_WEBHOOK_URL` + `SHOPIFY_WEBHOOK_SECRET` are unset, the scheduler logs `/internal/webhooks/deliver` and `/internal/outbox/deliver` at `info` level with `"skipped": "not_configured"` and `"ok": true` while the remaining jobs run normally. Real 503 failures on those or any other routes still log at `error` level and fail `--once`.
 
@@ -103,7 +123,8 @@ Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass d
 | `ARCHWAY_SECRETS_KEY` | Deployment key for encrypting per-shop secrets. Use a base64-encoded 32-byte key or a keyring for rotation. Share it across engine instances and jobs. |
 | `ARCHWAY_WEBHOOK_KEY` | 32-byte hex key used to encrypt outbound app webhook secrets and enable OAuth/GitHub apps. |
 | `ARCHWAY_CUSTOMER_SECRET` | 32-byte hex secret signing Customer Account tokens, order status links, and digital download links. |
-| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. |
+| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. Required on a live deployment. A non-production stack may leave it empty to turn scheduling off. |
+| `ARCHWAY_ENABLE_PLAYGROUND` | Set to `1` to serve `GET /playground` with `NODE_ENV=production`. Any other value leaves it off in production. Outside production the playground is always on. The Compose files do not forward it, so set it on `app` with a Compose override. |
 | `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example), passed through a Compose override. |
 | `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. It defaults to the loopback address. |
 | `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |

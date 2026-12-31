@@ -6,12 +6,13 @@
 2. It creates a draft product with `productCreate`, sending an `Idempotency-Key`. It then sends the same mutation with the same key again and prints the same product id: a retry after a timeout cannot create a duplicate.
 
 ```sh
-ARCHWAY_ADMIN_TOKEN=<cmk_...> node examples/admin-graphql/products-orders.ts
+ARCHWAY_OWNER_KEY=<cmk_...> node examples/admin-graphql/products-orders.ts
 ```
 
 | Variable | Purpose |
 | --- | --- |
-| `ARCHWAY_ADMIN_TOKEN` | Required. An owner or staff key from `scripts/gov-keys.ts`. Every write is a governed action: a level 1 action answers as pending until a person approves it. |
+| `ARCHWAY_OWNER_KEY` | Required. The `cmk_` owner key that `./scripts/quickstart.sh` printed, or an owner or staff key from `scripts/gov-keys.ts`. Every write is a governed action. A level 1 action answers as pending until a person approves it. |
+| `ARCHWAY_ADMIN_KEY`, `ARCHWAY_ADMIN_TOKEN` | Fallbacks, read in that order when `ARCHWAY_OWNER_KEY` is unset. The `ARCHWAY_ADMIN_TOKEN` in `.env` is the shared read-only token, so `productCreate` fails with it. |
 | `ARCHWAY_API_URL` | Default `http://127.0.0.1:4318`. |
 
 Example output:

@@ -158,6 +158,17 @@ Under `extends.commerce`, an app can bundle:
 
 Cross-estate manifests can also declare optional or required capabilities for `subscriptions`, `convert`, `campaigns`, `reviews`, `helpdesk`, `connections`, `attribution`, `flows`, `action-ledger`, and `agent` (MCP URL + skills).
 
+### Inspect from the command line
+
+`pnpm archway app inspect` calls `POST /apps/inspect-source` and prints the pinned commit, whether the app is installable, its outbound hosts, resources, blockers and warnings. Nothing is installed. It reads the owner key from `--token`, `ARCHWAY_ADMIN_KEY` or `ARCHWAY_OWNER_KEY`. Add `--json` for the raw plan.
+
+```sh
+ARCHWAY_OWNER_KEY=<cmk_...> pnpm archway app inspect \
+  https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function \
+  --api-url http://127.0.0.1:4318 \
+  --org-id 00000000-0000-4000-8000-000000000001
+```
+
 ### Install, upgrade, and uninstall routes
 
 All four routes live under `/admin/v1/orgs/:orgId` and require a real shop owner credential (`cmk_...` person key with role `owner`; read-only shared admin tokens are refused). Every mutation runs as a governed action with an `Idempotency-Key`.

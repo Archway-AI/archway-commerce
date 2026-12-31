@@ -1,11 +1,16 @@
 {
   "name": "@archway-ai/content-studio-publisher",
+  "version": "0.1.0",
+  "description": "Server-side HTTP publisher client for Archway Commerce pages, articles and landing-page sections.",
   "private": true,
   "homepage": "https://github.com/Archway-AI/archway-commerce#readme",
   "repository": {
     "type": "git",
     "url": "https://github.com/Archway-AI/archway-commerce.git",
     "directory": "packages/content-studio"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-commerce/issues"
   },
   "engines": { "node": ">=26.0.0" },
   "license": "Apache-2.0",

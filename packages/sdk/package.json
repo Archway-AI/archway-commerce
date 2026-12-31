@@ -9,6 +9,9 @@
     "url": "https://github.com/Archway-AI/archway-commerce.git",
     "directory": "packages/sdk"
   },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-commerce/issues"
+  },
   "engines": { "node": ">=26.0.0" },
   "type": "module",
   "exports": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },

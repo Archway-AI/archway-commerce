@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -38,7 +38,8 @@ test("quickstart.sh prints usage on --help and exits 2 on unknown options", () =
   for (const shell of SHELLS) {
     const help = spawnSync(shell, [QUICKSTART_SH, "--help"], { encoding: "utf8" });
     assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh/);
+    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--mcp\]/);
+    assert.match(help.stdout, /--mcp\s+Also mint a 30-day agent key/);
 
     const bad = spawnSync(shell, [QUICKSTART_SH, "--nope"], { encoding: "utf8" });
     assert.equal(bad.status, 2);
@@ -74,4 +75,152 @@ test("read_env_value strips optional leading export and unquoted inline comments
       );
     }
   }
+});
+
+const OWNER_ID = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+const OWNER_KEY = "cmk_owner_test_value";
+const AGENT_KEY = "cmk_agent_test_value";
+const DEMO_ORG = "00000000-0000-4000-8000-000000000001";
+const FILLED_ENV = "POSTGRES_PASSWORD=aa\nPOSTGRES_APP_PASSWORD=bb\n";
+const EXAMPLE_ENV = "# copied from .env.example\nPOSTGRES_PASSWORD=\nPOSTGRES_APP_PASSWORD=\nARCHWAY_ADMIN_TOKEN=\n";
+
+function validateWithQuickstart(shell: string, envFileContent: string, extraEnv: Record<string, string> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "quickstart-validate-test-"));
+  try {
+    writeFileSync(join(dir, ".env"), envFileContent, "utf8");
+    const env = { ...process.env, ...extraEnv };
+    delete env.POSTGRES_PASSWORD;
+    delete env.POSTGRES_APP_PASSWORD;
+    Object.assign(env, extraEnv);
+    return spawnSync(shell, ["-c", 'source "$1" && validate_compose_env', "_", QUICKSTART_SH], { cwd: dir, encoding: "utf8", env });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("validate_compose_env rejects an existing .env with empty Compose passwords and explains the fix", () => {
+  for (const shell of SHELLS) {
+    const empty = validateWithQuickstart(shell, EXAMPLE_ENV);
+    assert.equal(empty.status, 1, `${shell}: ${empty.stderr}`);
+    assert.match(empty.stderr, /has no value for:\n {2}POSTGRES_PASSWORD\n {2}POSTGRES_APP_PASSWORD\n/);
+    assert.match(empty.stderr, /copied from \.env\.example/);
+    assert.match(empty.stderr, /mv \.env \.env\.bak && \.\/scripts\/quickstart\.sh/);
+    assert.match(empty.stderr, /POSTGRES_APP_PASSWORD=\$\(openssl rand -hex 32\)/);
+
+    const oneMissing = validateWithQuickstart(shell, "POSTGRES_PASSWORD=aa\nPOSTGRES_APP_PASSWORD= # todo\n");
+    assert.equal(oneMissing.status, 1);
+    assert.doesNotMatch(oneMissing.stderr, /^ {2}POSTGRES_PASSWORD$/m);
+    assert.match(oneMissing.stderr, /^ {2}POSTGRES_APP_PASSWORD$/m);
+
+    const filled = validateWithQuickstart(shell, FILLED_ENV);
+    assert.equal(filled.status, 0, filled.stderr);
+    assert.equal(filled.stderr, "");
+
+    const fromShell = validateWithQuickstart(shell, EXAMPLE_ENV, { POSTGRES_PASSWORD: "x", POSTGRES_APP_PASSWORD: "y" });
+    assert.equal(fromShell.status, 0, `${shell}: shell values satisfy Compose interpolation: ${fromShell.stderr}`);
+  }
+});
+
+// Runs a copy of quickstart.sh in a scratch repository with docker and curl replaced by stubs that log their arguments.
+function runQuickstartWithStubs(args: string[], envFileContent: string) {
+  const root = mkdtempSync(join(tmpdir(), "quickstart-run-test-"));
+  try {
+    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(root, "bin"));
+    copyFileSync(QUICKSTART_SH, join(root, "scripts", "quickstart.sh"));
+    writeFileSync(join(root, ".env"), envFileContent, "utf8");
+    const log = join(root, "calls.log");
+    const stub = (name: string, body: string) => {
+      writeFileSync(join(root, "bin", name), `#!/usr/bin/env bash\nprintf '${name} %s\\n' "$*" >> "$STUB_LOG"\n${body}\n`, "utf8");
+      chmodSync(join(root, "bin", name), 0o755);
+    };
+    stub("docker", [
+      'case "$*" in',
+      `  *"gov-keys.ts create"*"--kind person"*) printf 'id   ${OWNER_ID}\\nkey  ${OWNER_KEY}\\n' ;;`,
+      `  *"gov-keys.ts create"*"--kind agent"*) printf 'id   agent-id\\nkey  ${AGENT_KEY}\\n' ;;`,
+      "esac",
+      "exit 0",
+    ].join("\n"));
+    stub("curl", "exit 0");
+    const env = { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, STUB_LOG: log };
+    for (const name of ["COMMERCE_PORT", "ADMIN_PORT", "POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD", "POSTGRES_APP_USER"]) delete env[name];
+    const result = spawnSync("bash", [join(root, "scripts", "quickstart.sh"), ...args], { cwd: root, encoding: "utf8", env });
+    const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
+    return { ...result, calls, root };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("quickstart.sh stops before Docker Compose builds when the existing .env has empty passwords", () => {
+  const run = runQuickstartWithStubs([], EXAMPLE_ENV);
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stdout, /Using existing \.env/);
+  assert.match(run.stderr, /POSTGRES_PASSWORD/);
+  assert.doesNotMatch(run.calls, /docker compose -f docker-compose\.yml (build|up|exec)/);
+});
+
+test("quickstart.sh probes /health and /ready and prints the day-1 banner", () => {
+  const run = runQuickstartWithStubs([], FILLED_ENV);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.calls, /^curl .*http:\/\/127\.0\.0\.1:4318\/health$/m);
+  assert.match(run.calls, /^curl .*http:\/\/127\.0\.0\.1:4318\/ready$/m);
+  assert.doesNotMatch(run.calls, /--kind agent/);
+  for (const line of [
+    /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m,
+    /GraphQL Playground: +http:\/\/127\.0\.0\.1:4318\/playground$/m,
+    /Storefront GraphQL: +http:\/\/127\.0\.0\.1:4318\/api\/2026-10\/graphql\.json$/m,
+    /Storefront token: +prototype-not-a-secret/,
+    /Admin GraphQL: +http:\/\/127\.0\.0\.1:4318\/admin\/api\/2026-10\/graphql\.json$/m,
+    /Merchant Admin: +http:\/\/127\.0\.0\.1:3713\/sign-in$/m,
+    new RegExp(`Demo owner key: +${OWNER_KEY}$`, "m"),
+    /ARCHWAY_OWNER_KEY/,
+    /1\. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret pnpm doctor$/m,
+    /2\. node examples\/storefront-graphql\/cart-checkout\.ts$/m,
+    /3\. \.\/scripts\/quickstart\.sh --mcp /m,
+  ]) assert.match(run.stdout, line);
+  assert.doesNotMatch(run.stdout, /claude mcp add/);
+  assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+});
+
+test("quickstart.sh --mcp mints an agent key for the demo owner and prints Claude Code and JSON MCP configs", () => {
+  const run = runQuickstartWithStubs(["--mcp"], "POSTGRES_PASSWORD=aa\nPOSTGRES_APP_PASSWORD=bb\nCOMMERCE_PORT=4400\n");
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(
+    run.calls,
+    new RegExp(`^docker compose -f docker-compose\\.yml exec -T app node scripts/gov-keys\\.ts create --org ${DEMO_ORG} --kind agent --on-behalf-of ${OWNER_ID} --display Quickstart MCP agent --expires-in-days 30$`, "m"),
+  );
+  assert.match(run.calls, /^curl .*http:\/\/127\.0\.0\.1:4400\/ready$/m);
+  const cli = `${run.root}/packages/mcp/src/cli.ts`;
+  assert.ok(run.stdout.includes("claude mcp add archway-commerce \\\n"), run.stdout);
+  assert.ok(run.stdout.includes("--env ARCHWAY_API_URL=http://127.0.0.1:4400 \\\n"));
+  assert.ok(run.stdout.includes(`--env ARCHWAY_ORG_ID=${DEMO_ORG} \\\n`));
+  assert.ok(run.stdout.includes(`--env ARCHWAY_AGENT_KEY=${AGENT_KEY} \\\n`));
+  assert.ok(run.stdout.includes(`-- node ${cli} --toolsets core\n`));
+  assert.ok(run.stdout.includes(`node ${cli} --check --toolsets core`));
+  assert.match(run.stdout, /3\. Paste the MCP config below/);
+
+  const start = run.stdout.indexOf("{\n  \"mcpServers\"");
+  const end = run.stdout.indexOf("\n}\n", start);
+  assert.ok(start >= 0 && end > start, "prints an mcpServers JSON block");
+  const config = JSON.parse(run.stdout.slice(start, end + 2)) as { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> };
+  assert.deepEqual(config.mcpServers["archway-commerce"], {
+    command: "node",
+    args: [cli, "--toolsets", "core"],
+    env: { ARCHWAY_API_URL: "http://127.0.0.1:4400", ARCHWAY_ORG_ID: DEMO_ORG, ARCHWAY_AGENT_KEY: AGENT_KEY },
+  });
+  assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+});
+
+test("print_mcp_config escapes JSON strings and shell-quotes a checkout path with spaces", () => {
+  const out = execFileSync(
+    "bash",
+    ["-c", 'source "$1" && print_mcp_config "http://127.0.0.1:4318" "org" "cmk_x" "/tmp/my \\"repo\\""', "_", QUICKSTART_SH],
+    { encoding: "utf8" },
+  );
+  assert.ok(out.includes('-- node /tmp/my\\ \\"repo\\"/packages/mcp/src/cli.ts --toolsets core'), out);
+  const start = out.indexOf("{\n");
+  const end = out.indexOf("\n}\n", start);
+  const config = JSON.parse(out.slice(start, end + 2)) as { mcpServers: { "archway-commerce": { args: string[] } } };
+  assert.equal(config.mcpServers["archway-commerce"].args[0], '/tmp/my "repo"/packages/mcp/src/cli.ts');
 });

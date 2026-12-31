@@ -127,6 +127,8 @@ curl -s "$ARCHWAY_PUBLIC_URL/api/2026-10/graphql.json" -H 'content-type: applica
 
 The last command prints `{"data":{"shop":{"name":"Mock.shop"}}}`. Server logs are one JSON object per line in `$WORK/run/api.log`.
 
+`GET $ARCHWAY_PUBLIC_URL/ready` answers `{"ok":true}` once the engine can query PostgreSQL and `503` when it cannot. `GET $ARCHWAY_PUBLIC_URL/` lists every public endpoint, and `GET $ARCHWAY_PUBLIC_URL/playground` opens a GraphQL explorer outside production. `pnpm doctor --api-url "$ARCHWAY_PUBLIC_URL"` runs these checks together with the admin app's.
+
 ### 1.7 Forward Stripe webhooks
 
 Stripe cannot reach your laptop, so the Stripe CLI listens to the sandbox and posts each event to your server. The key goes in as `STRIPE_API_KEY` (not `--api-key`, which would show in `ps`). Keep `STRIPE_WEBHOOK_SECRET` in your `.env` (or secret store) aligned with the listener's signing secret so the server verifies events without further setup.
@@ -826,7 +828,7 @@ PREVIEW_API_URL="https://<api-preview-host>" .github/scripts/preview-cron.sh
 
 ## 11. Agents: the operator MCP and UCP
 
-* Operator MCP (an agent runs the shop under governance): `packages/mcp`, see its README. It needs an agent key from `scripts/gov-keys.ts`. `GET /admin/v1/orgs/:orgId/{products,inventory,customers,policies}` are its read routes. Any admin call may send `X-Archway-Approval: required` to make a person approve what policy would let run.
+* Operator MCP (an agent runs the shop under governance): `packages/mcp`, see its README. It needs an agent key from `scripts/gov-keys.ts`. Start it with `--toolsets core` for Claude, Cursor and OpenAI clients (fewer than 45 tools instead of about 360). On the Docker Compose stack, `./scripts/quickstart.sh --mcp` mints the key and prints the client config. `GET /admin/v1/orgs/:orgId/{products,inventory,customers,policies}` are its read routes. Any admin call may send `X-Archway-Approval: required` to make a person approve what policy would let run.
 * Shopper MCP (UCP 2026-08-25): `POST /api/ucp/mcp` and `GET /.well-known/ucp`, see `docs/ucp.md`. Check it with `UCP_URL=… UCP_QUERY=hoodie node conformance/ucp/run.ts`.
 
 ## 12. Privacy: what a data request holds and what an erasure removes
