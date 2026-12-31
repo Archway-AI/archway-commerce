@@ -216,6 +216,14 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
   };
   const selected = settings.tax.provider ?? "stripe_tax";
   const tax = taxFor(selected);
+  const makeAdyenGateway = adyen && ((db: Db, route: Route, opts?: AdyenGatewayOptions) => {
+    if (route.live !== adyen.live) throw new Error("Adyen route is in the other mode");
+    const origin = [settings.urls.checkoutUrl, settings.urls.storefrontUrl, settings.urls.publicUrl]
+      .map((u) => { const p = u?.trim() ? URL.parse(u.trim()) : null; return p && (p.protocol === "https:" || (!adyen.live && p.protocol === "http:")) ? p.origin : null; })
+      .find((o): o is string => Boolean(o));
+    return adyenGateway(db, route, { apiKey: adyen.apiKey, merchantAccount: adyen.merchantAccount, environment: adyen.live ? "live" : "test",
+      livePrefix: adyen.livePrefix }, { env, ...(origin ? { mitReturnUrl: `${origin}/checkout/adyen/return` } : {}), ...opts });
+  });
   return {
     hasPayPalAccounts: sellers.length > 0,
     paypal: sdk,
@@ -257,7 +265,7 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
       switch (route.paymentProvider) {
         case "paypal": {
           const keys = providerFactory.forRoute(route);
-          if (keys) bound.push(createPayPalGateway({ ...route, paymentProvider: "paypal" }, new PayPalClient(keys)));
+          if (keys) bound.push(createPayPalGateway({ ...route, paymentProvider: "paypal" }, new PayPalClient(keys), { db }));
           break;
         }
         case "stripe":
@@ -265,6 +273,9 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
           break;
         case "braintree":
           if (credentials) bound.push(braintreeGateway(db, route, credentials, { env }));
+          break;
+        case "adyen":
+          if (makeAdyenGateway && adyen && route.live === adyen.live) bound.push(makeAdyenGateway(db, route));
           break;
         case "nmi":
           if (nmi && route.live === nmi.live) bound.push(nmiGateway(db, route, { securityKey: nmi.securityKey,
@@ -279,14 +290,7 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
       return paymentGatewayRegistry(requestedOrgId, bound, env);
     },
     adyen,
-    adyenGateway: adyen && ((db, route, opts) => {
-      if (route.live !== adyen.live) throw new Error("Adyen route is in the other mode");
-      const origin = [settings.urls.checkoutUrl, settings.urls.storefrontUrl, settings.urls.publicUrl]
-        .map((u) => { const p = u?.trim() ? URL.parse(u.trim()) : null; return p && (p.protocol === "https:" || (!adyen.live && p.protocol === "http:")) ? p.origin : null; })
-        .find((o): o is string => Boolean(o));
-      return adyenGateway(db, route, { apiKey: adyen.apiKey, merchantAccount: adyen.merchantAccount, environment: adyen.live ? "live" : "test",
-        livePrefix: adyen.livePrefix }, { env, ...(origin ? { mitReturnUrl: `${origin}/checkout/adyen/return` } : {}), ...opts });
-    }),
+    adyenGateway: makeAdyenGateway,
     stripe: scoped,
     stripeAccount,
     taxStatus: selected === "stripe_tax" ? client?.taxStatus : undefined,

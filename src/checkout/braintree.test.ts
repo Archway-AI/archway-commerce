@@ -8,7 +8,7 @@ import { staticOutputWasm } from "../functions/test-support.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import type { Json } from "../orders/test-support.ts";
 import { createApp } from "../server.ts";
-import { functionRuns, orders, paymentTransactions, shops, shopDomains } from "../db/schema.ts";
+import { carts, checkouts, functionRuns, inventoryLevels, orders, paymentTransactions, shops, shopDomains } from "../db/schema.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
 import { braintreeGateway } from "../payments/braintree-adapter.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
@@ -343,4 +343,54 @@ test("TAX-02 a shop whose prices include tax charges the gross it shows through 
   assert.deepEqual(fake.sales.map((sale) => sale.amount), ["45.00"], "one sale, for the gross");
   const transactions = await db.select().from(paymentTransactions).where(eq(paymentTransactions.orderId, order.id));
   assert.deepEqual(transactions.map(row => [row.kind, row.amountMinor]), [["sale", 4_500n]]);
+});
+
+test("Braintree card decline releases checkout stock and cart so shopper can retry cleanly", async t => {
+  const { db, drop } = await testDatabase("btdecline");
+  t.after(drop);
+  const shop = await seedShop(db);
+  const { orgId } = shop;
+  const { fake, deps } = await braintreeFixture(db, orgId);
+  const app = testApp(db, deps);
+  const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], [], "buyer@example.org",
+    { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });
+  const path = `/checkouts/cn/${cart.token}`;
+  const openPage = async () => {
+    const res = await app.request(`${path}?key=${cart.key}`);
+    const html = await res.text();
+    assert.equal(res.status, 200, html.slice(0, 400));
+    const attr = (name: string) => new RegExp(`data-${name}="([^"]+)"`).exec(html)![1];
+    return { sessionId: attr("session-id"), revision: attr("revision") };
+  };
+
+  // First attempt: processor declines the card.
+  const first = await openPage();
+  fake.declineNext = true;
+  const declined = await app.request(`${path}/confirm`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "http://localhost" },
+    body: JSON.stringify({ key: cart.key, ...first, email: "buyer@example.org", nonce: fake.nonce("card") }),
+  });
+  assert.equal(declined.status, 409);
+
+  // Stock reservation and cart lock must be released immediately after a definitive refusal.
+  const [firstCheckout] = await db.select().from(checkouts).where(eq(checkouts.providerSessionId, first.sessionId));
+  assert.equal(firstCheckout.status, "expired");
+  const [cartRow] = await db.select().from(carts).where(eq(carts.id, firstCheckout.cartId));
+  assert.equal(cartRow.status, "open");
+  const levels = await db.select().from(inventoryLevels).where(eq(inventoryLevels.orgId, orgId));
+  assert.ok(levels.every(level => level.reserved === 0), "declined checkout must release reserved stock");
+
+  // Second attempt: shopper opens checkout again on the same cart and pays with a good card without a 409 conflict.
+  const retry = await openPage();
+  assert.notEqual(retry.sessionId, first.sessionId);
+  const succeeded = await app.request(`${path}/confirm`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "http://localhost" },
+    body: JSON.stringify({ key: cart.key, ...retry, email: "buyer@example.org", nonce: fake.nonce("card") }),
+  });
+  assert.equal(succeeded.status, 200, await succeeded.text());
+  const tx = [...fake.transactions.values()].at(-1)!;
+  const [order] = await db.select().from(orders).where(eq(orders.providerPaymentId, tx.id));
+  assert.equal(order?.financialStatus, "paid");
 });

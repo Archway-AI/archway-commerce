@@ -16,6 +16,7 @@ import { checkoutPaymentReadiness, paymentRoutesSql, paymentRulesSql, type Check
 import type { CheckoutCandidate } from "../checkout/routing.ts";
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
+import { areExperimentalAdaptersEnabled } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 import { isLiveStripeKey, paymentsFromSettings } from "./payments.ts";
@@ -297,6 +298,7 @@ export function buildPaymentsView(input: {
     const wallet = settings.payments.walletProvider === "braintree" ? walletMethods(ready.braintree.usable) : [];
     return {
       ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
+      experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
       provider: {
         name: "Stripe",
         connected,
@@ -354,6 +356,7 @@ export function buildPaymentsView(input: {
     : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
   return {
     ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
+    experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
     provider: {
       id: primary,
       name: PAYMENT_NAMES[primary],

@@ -14,6 +14,7 @@ import { shopCurrency } from "./currency.ts";
 import { bindFraudAccount } from "../fraud/accounts.ts";
 import { bindLandedCostAccount } from "../landed-cost/accounts.ts";
 import { registerTaxAccount } from "../payments/accounts.ts";
+import { assertExperimentalSettingsAllowed } from "../payments/experimental.ts";
 import { anrokAccountRef } from "../tax/anrok-adapter.ts";
 import { avalaraAccountRef } from "../tax/avalara-adapter.ts";
 import { openSecret, proposalReferences, sealSecret, sealSecretWithDek } from "./secrets.ts";
@@ -219,7 +220,7 @@ export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
   const path = kit.org + "/settings";
   app.get(path, kit.read(publicSettings));
   app.patch(path, kit.write("cm.shop.settings_update", async (_org, body) => {
-    settingsPatch(body);
+    assertExperimentalSettingsAllowed(settingsPatch(body), kit.connectEnv);
     return { settings: body };
   }));
   app.post(path + "/secrets", kit.write("cm.shop.secret_set", async (orgId, body, c) => {

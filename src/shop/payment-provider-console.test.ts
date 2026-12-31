@@ -52,6 +52,7 @@ const settings = {
 const platformKey = "cmplat_" + randomBytes(32).toString("base64url");
 const originalKey = process.env.ARCHWAY_SECRETS_KEY;
 const originalGate = process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS;
+const originalExperimental = process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS;
 let fixture: Awaited<ReturnType<typeof testDatabase>>;
 let admin: ReturnType<typeof adminRoutes>;
 const calls: Request[] = [];
@@ -60,6 +61,7 @@ let respond: (url: string, init: RequestInit) => Response | Promise<Response> = 
 before(async () => {
   process.env.ARCHWAY_SECRETS_KEY = randomBytes(32).toString("base64");
   process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS = "0";
+  process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS = "1";
   fixture = await testDatabase("providerconsole");
   const runtime = runtimeFor(fixture.db, standaloneGovernance(fixture.db), {
     probes: {
@@ -74,6 +76,7 @@ before(async () => {
 after(async () => {
   if (originalKey === undefined) delete process.env.ARCHWAY_SECRETS_KEY; else process.env.ARCHWAY_SECRETS_KEY = originalKey;
   if (originalGate === undefined) delete process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS; else process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS = originalGate;
+  if (originalExperimental === undefined) delete process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS; else process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS = originalExperimental;
   await fixture?.drop();
 });
 
@@ -546,4 +549,27 @@ test("Direct PayPal BYOK probes saved credentials and binds the original seller 
     assert.equal((await shop.call(check, { provider })).status, 403);
     assert.equal(fake.requests.length, 2);
   } finally { respond = original; }
+});
+
+test("selecting experimental preview adapters via PATCH /settings returns 422 when ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS is unset", async () => {
+  const lockedAdmin = adminRoutes(fixture.db, { connect: { env: {} } });
+  const platform = platformShopRoutes(fixture.db, platformKey);
+  const made = await platform.request("/admin/v1/platform/shops", {
+    method: "POST", headers: { authorization: "Bearer " + platformKey, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Gated", handle: "gated-" + randomUUID() }),
+  });
+  assert.equal(made.status, 201);
+  const { orgId, staffKey } = await made.json() as { orgId: string; staffKey: string };
+  const patch = (body: unknown) => lockedAdmin.request(`/admin/v1/orgs/${orgId}/settings`, {
+    method: "PATCH",
+    headers: { authorization: "Bearer " + staffKey, "content-type": "application/json", "idempotency-key": randomUUID() },
+    body: JSON.stringify(body),
+  });
+  const res = await patch({ payments: { primary: "adyen" } });
+  assert.equal(res.status, 422);
+  assert.match(await res.text(), /ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1/);
+  assert.equal((await patch({ tax: { provider: "avalara" } })).status, 422);
+  assert.equal((await patch({ landedCost: { provider: "zonos" } })).status, 422);
+  assert.equal((await patch({ fraud: { provider: "signifyd" } })).status, 422);
+  assert.equal((await patch({ payments: { primary: "braintree" }, tax: { provider: "stripe_tax" } })).status, 200);
 });

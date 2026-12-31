@@ -170,10 +170,16 @@ export async function confirmBraintree(db: Db, gateway: CommerceBraintree, check
   if (!claimed) return "stale";
   const result = await gateway.confirm({ key: `bt_confirm_${id}`, sessionId: providerSessionId, token, ...(deviceData && { deviceData }), ...proof },
     { timeoutMs: 9000, retries: 0 });
-  if (!result.ok) return result.error.kind === "retryable" && result.error.outcome === "unknown" ||
-    result.error.kind === "provider" && result.error.unknown ? "pending" : "refused";
+  if (!result.ok) {
+    if ((result.error.kind === "retryable" && result.error.outcome === "unknown") ||
+      (result.error.kind === "provider" && result.error.unknown)) return "pending";
+    await withTx(db, tx => releaseCheckout(tx, checkout.orgId, id, { stripeSessionId: providerSessionId, route: checkout }));
+    return "refused";
+  }
   if (result.value.state === "paid" || result.value.state === "authorized") await settleBraintreeCheckout(db, gateway.route, result.value, new Date());
-  return ["paid", "authorized", "processing"].includes(result.value.state) ? "pending" : "refused";
+  if (["paid", "authorized", "processing"].includes(result.value.state)) return "pending";
+  await withTx(db, tx => releaseCheckout(tx, checkout.orgId, id, { stripeSessionId: providerSessionId, route: checkout }));
+  return "refused";
 }
 
 /** Synchronous confirmation and the poller share this idempotent order transaction. */

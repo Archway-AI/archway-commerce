@@ -216,7 +216,54 @@ describe("the EasyPost wire", () => {
     assert.equal(info.customs_certify, true);
     assert.equal(info.customs_signer, "Archway Shop");
     assert.equal(info.contents_type, "merchandise");
+    assert.equal("eel_pfc" in info, false, "non-US origin must not default a US NOEEI exemption");
     assert.deepEqual(info.customs_items, [{ description: "Cotton tee", quantity: 2, value: "50.00", currency: "USD", weight: 14.1096, hs_tariff_number: "6109.10", origin_country: "CA" }]);
+  });
+
+  test("customs eel_pfc defaults to NOEEI 30.37(a) only for US-origin USD shipments up to $2,500, or uses caller-supplied eelPfc", async () => {
+    const { port, state } = fresh();
+    const usOrigin = { ...rateRequest().origin, countryCode: "US", provinceCode: "NY", city: "New York", zip: "10001" };
+
+    // US origin, USD total === $2,500.00 -> defaults NOEEI 30.37(a)
+    await port.quoteRates(rateRequest({
+      origin: usOrigin,
+      customs: [{ description: "Jacket", quantity: 2, weightGrams: 500, valueMinor: 125_000, currency: "USD" }],
+    }));
+    assert.equal(state.requests.at(-1)!.body.shipment.customs_info.eel_pfc, "NOEEI 30.37(a)");
+
+    // US origin, USD total === $2,500.01 -> omits eel_pfc (requires AES ITN)
+    await port.quoteRates(rateRequest({
+      origin: usOrigin,
+      customs: [{ description: "Watch", quantity: 1, weightGrams: 200, valueMinor: 250_001, currency: "USD" }],
+    }));
+    assert.equal("eel_pfc" in state.requests.at(-1)!.body.shipment.customs_info, false);
+
+    // US origin, non-USD currency -> omits eel_pfc
+    await port.quoteRates(rateRequest({
+      origin: usOrigin,
+      customs: [{ description: "Tee", quantity: 1, weightGrams: 200, valueMinor: 2000, currency: "CAD" }],
+    }));
+    assert.equal("eel_pfc" in state.requests.at(-1)!.body.shipment.customs_info, false);
+
+    // Explicit caller-supplied eelPfc overrides omission on high-value US shipment and direct label purchase
+    await port.quoteRates({
+      ...rateRequest({
+        origin: usOrigin,
+        customs: [{ description: "Watch", quantity: 1, weightGrams: 200, valueMinor: 300_000, currency: "USD" }],
+      }),
+      eelPfc: "AES X20260101123456",
+    });
+    assert.equal(state.requests.at(-1)!.body.shipment.customs_info.eel_pfc, "AES X20260101123456");
+
+    await port.purchaseLabel({
+      ...labelRequest({ service: SERVICE }, "ful-aes-direct", {
+        origin: usOrigin,
+        customs: [{ description: "Watch", quantity: 1, weightGrams: 200, valueMinor: 300_000, currency: "USD" }],
+      }),
+      eelPfc: "AES X20260101999999",
+    });
+    const shipmentReq = state.requests.find((r) => r.method === "POST" && r.path === "/v2/shipments" && r.body.shipment.reference === "ful-aes-direct");
+    assert.equal(shipmentReq?.body.shipment.customs_info.eel_pfc, "AES X20260101999999");
   });
 
   test("EasyPost quotes one parcel per shipment; more is refused before it is asked", async () => {

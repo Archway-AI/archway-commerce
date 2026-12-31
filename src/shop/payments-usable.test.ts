@@ -91,6 +91,8 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     const sk = "sk_test_" + randomBytes(12).toString("hex");
     const settings = expandSettings({ "stripe.secretKey": sk });
     const view = buildPaymentsView({ orgId: ORG_ID, settings, env: {}, routeState: NO_ROUTES });
+    assert.equal(view.experimentalAdaptersEnabled, false);
+    assert.equal(buildPaymentsView({ orgId: ORG_ID, settings, env: { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }, routeState: NO_ROUTES }).experimentalAdaptersEnabled, true);
 
     assert.deepEqual(view.provider, {
       name: "Stripe",

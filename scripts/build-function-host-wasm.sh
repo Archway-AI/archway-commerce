@@ -12,6 +12,6 @@ CARGO_DIR=${CARGO_HOME:-"$HOME/.cargo"}
 US=$(printf '\037')
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$CRATE=/function-host${US}--remap-path-prefix=$CARGO_DIR=/cargo${US}--remap-path-prefix=$SYSROOT=/rustc"
 export RUSTC_WRAPPER="$ROOT/scripts/pricing-rustc-wrapper.sh"
-cargo build --release --quiet --target wasm32-unknown-unknown --target-dir "$TARGET"
+cargo build --release --locked --quiet --target wasm32-unknown-unknown --target-dir "$TARGET"
 mkdir -p "$(dirname "$OUT")"
 cp "$TARGET/wasm32-unknown-unknown/release/function_host.wasm" "$OUT"
