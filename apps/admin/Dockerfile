@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Build from the repository root, which holds the workspace and its lockfile:
 #   docker build --file apps/admin/Dockerfile .
 FROM node:26-bookworm-slim AS build
@@ -8,7 +9,8 @@ RUN npm install --global pnpm@12.23.0
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/admin/package.json ./apps/admin/
 
-RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile --filter @archway-ai/commerce-admin...
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --filter @archway-ai/commerce-admin...
 COPY apps/admin/next.config.ts apps/admin/postcss.config.mjs apps/admin/tsconfig.json ./apps/admin/
 COPY apps/admin/src/ ./apps/admin/src/
 # src/lib/console-oidc.ts re-exports the engine's token verifier.
@@ -17,7 +19,7 @@ COPY src/auth/console-oidc.ts ./src/auth/
 COPY src/governance/staff-roles.ts ./src/governance/
 # src/lib/console-app-manifest.ts imports the root archway.console-app.v1 manifest.
 COPY console-app.manifest.json ./
-RUN pnpm --filter @archway-ai/commerce-admin build
+RUN pnpm --filter @archway-ai/commerce-admin build && rm -rf apps/admin/.next/cache
 
 FROM node:26-bookworm-slim
 LABEL org.opencontainers.image.source="https://github.com/Archway-AI/archway-commerce" \
@@ -33,6 +35,6 @@ COPY --from=build --chown=node:node /app/apps/admin/.next/static ./apps/admin/.n
 
 USER node
 EXPOSE 3713
-HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --start-interval=2s --retries=5 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || '3713') + '/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
 CMD ["node", "apps/admin/server.js"]

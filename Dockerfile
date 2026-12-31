@@ -1,9 +1,11 @@
+# syntax=docker/dockerfile:1.7
 FROM node:26-bookworm-slim AS dependencies
 
 WORKDIR /app
 RUN npm install --global pnpm@12.23.0
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile --prod --filter @archway-ai/commerce
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --prod --filter @archway-ai/commerce
 
 FROM node:26-bookworm-slim
 LABEL org.opencontainers.image.source="https://github.com/Archway-AI/archway-commerce" \
@@ -31,6 +33,6 @@ ENV NODE_COMPILE_CACHE=/app/.node-compile-cache
 ENV NODE_COMPILE_CACHE_PORTABLE=1
 RUN node -e 'import("./src/server.ts")'
 EXPOSE 4318
-HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --start-interval=2s --retries=5 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || '4318') + '/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
 CMD ["node", "src/server.ts"]
