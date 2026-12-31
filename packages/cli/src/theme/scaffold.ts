@@ -1,4 +1,4 @@
-// Renders a theme migration plan as files (the plan JSON, an agent-executable guide, and a Next.js or Hydrogen starter) and writes them
+// Renders a theme migration plan as files (the plan JSON, an agent-executable guide, and a Next.js, Hydrogen, or Astro starter) and writes them
 // without clobbering. Theme-supplied text reaches generated code only as JSON-escaped string literals or JSON values, CSS only through the
 // token allowlist in mapper.ts, and file names only through validated slugs.
 import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -48,6 +48,13 @@ export function tsLiteral(value: unknown): string {
     if (s === '"__proto__":') return '["__proto__"]:';
     return s.replace(/[\u2028\u2029<>]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   });
+}
+
+/**
+ * Like `tsLiteral`, and also escapes `---` so untrusted theme text can never emit an Astro frontmatter fence inside a string literal.
+ */
+export function astroLiteral(value: unknown): string {
+  return tsLiteral(value).replace(/---/g, "\\u002d--");
 }
 
 const IDENTIFIER = /^[A-Z][A-Za-z0-9]*$/;
@@ -136,8 +143,14 @@ export function guide(plan: ThemePlan): string {
     codeList(x.settings.map((st) => `${st.id}:${st.archwayType ?? "unmapped"}`)), codeList(x.usedBy), x.readiness,
   ])));
 
+  const isAstro = plan.target === "astro";
+  const tokensPath = isAstro ? "src/styles/tokens.css" : "styles/theme-tokens.css";
+  const templatesDir = isAstro ? "src/components/templates" : "components/templates";
+  const sectionsDir = isAstro ? "src/components/sections" : "components/sections";
+  const componentExt = isAstro ? "astro" : "tsx";
+
   out.push("## Design tokens", "");
-  out.push("The scaffold writes these to `styles/theme-tokens.css` as CSS custom properties.", "");
+  out.push(`The scaffold writes these to \`${tokensPath}\` as CSS custom properties.`, "");
   const tokens = [...plan.designTokens.colors, ...plan.designTokens.typography, ...plan.designTokens.radii, ...plan.designTokens.spacing];
   out.push(table(["Token", "Value", "Source"], tokens.map((t) => [code(t.name), code(t.value), cite(t.source)])));
   out.push("Checkout theme hints for the Archway checkout theme (accent, background and text colours as #RRGGBB, corner radius, font):", "");
@@ -148,14 +161,20 @@ export function guide(plan: ThemePlan): string {
   for (const m of plan.manualReview) out.push(`- [ ] ${cite(m)} \`${m.code}\`: ${code(m.detail)}`);
   out.push("");
 
-  out.push("## Conversion steps for an agent", "");
+  const queriesPath = isAstro ? "src/lib/queries.ts" : "lib/queries.ts";
   out.push(
+    "## Conversion steps for an agent",
+    "",
     "Work through the steps in order. Cite the source file and line in each commit message.",
     "",
-    "1. Install the scaffold in a Next.js App Router project or a Hydrogen (React Router) project. Set the three environment variables above.",
-    "2. Import `styles/theme-tokens.css` once in the root layout. Replace hard-coded colours, fonts, radii and spacing in components with the `var(--…)` tokens.",
-    "3. For each route below, open the starter file and its template component in `components/templates/`. Keep the Storefront query from `lib/queries.ts`; add fields only when a section needs them, and check them against the Archway Storefront schema.",
-    "4. For each section stub in `components/sections/`, read the cited `.liquid` file. Rebuild its markup in JSX, reading settings from the typed `settings` prop and data from the `data` prop. Replace Liquid filters with code: `money` becomes a currency formatter, `image_url` becomes the image `url`, `t` becomes your i18n lookup with the keys in `locales/`.",
+    isAstro
+      ? "1. Run `npm install` (or `pnpm install`) in the generated Astro starter project. Set the three environment variables above."
+      : "1. Install the scaffold in a Next.js App Router project or a Hydrogen (React Router) project. Set the three environment variables above.",
+    isAstro
+      ? `2. \`${tokensPath}\` is imported once in \`src/layouts/Layout.astro\`. Replace hard-coded colours, fonts, radii and spacing in components with the \`var(--…)\` tokens.`
+      : `2. Import \`${tokensPath}\` once in the root layout. Replace hard-coded colours, fonts, radii and spacing in components with the \`var(--…)\` tokens.`,
+    `3. For each route below, open ${isAstro ? "the starter file in `src/pages/`" : "the starter file"} and its template component in \`${templatesDir}/\`. Keep the Storefront query from \`${queriesPath}\`; add fields only when a section needs them, and check them against the Archway Storefront schema.`,
+    `4. For each section stub in \`${sectionsDir}/\`, read the cited \`.liquid\` file. Rebuild its markup in ${isAstro ? "Astro" : "JSX"}, reading settings from the typed \`settings\` prop and data from the \`data\` prop. Replace Liquid filters with code: \`money\` becomes a currency formatter, \`image_url\` becomes the image \`url\`, \`t\` becomes your i18n lookup with the keys in \`locales/\`.`,
     "5. Sections with an Archway section definition can instead be stored as landing-page metaobjects of that type, with the setting values mapped to the listed field types.",
     "6. Resolve every manual review item. Shopify app blocks need the app's own headless SDK or a replacement. `{% form %}` tags become Storefront GraphQL mutations. Ajax Cart calls become `cartCreate`, `cartLinesAdd`, `cartLinesUpdate` and `cartLinesRemove`. `content_for_header` has no equivalent: add your analytics and consent scripts explicitly.",
     "7. Run the storefront against a seeded Archway shop and compare each page with the Shopify theme.",
@@ -167,7 +186,7 @@ export function guide(plan: ThemePlan): string {
     out.push(`- Route: ${r.path ? `\`${r.path}\`` : "none"}${r.file ? ` in \`${r.file}\`` : ""}`);
     if (r.query) out.push(`- Query: \`${r.query}\``);
     if (r.customerAccountQuery) out.push(`- Customer Account query: \`${r.customerAccountQuery}\``);
-    out.push(`- Template component: \`components/templates/${r.slug}.tsx\``);
+    out.push(`- Template component: \`${templatesDir}/${r.slug}.${componentExt}\``);
     if (r.sections.length) out.push(`- Sections in order: ${r.sections.map((x) => `${code(x.id)} (${code(x.type)})${x.disabled ? " disabled" : ""}`).join(", ")}`);
     if (r.objects.length) out.push(`- Liquid objects read: ${codeList(r.objects)}`);
     for (const text of r.reasons) out.push(`- ${reason(text)}`);
@@ -176,7 +195,7 @@ export function guide(plan: ThemePlan): string {
   for (const x of plan.sections) {
     out.push(`### Section ${code(x.type)} (${x.readiness})`, "");
     out.push(`- Source: ${cite(x.source)}`);
-    out.push(`- Stub: \`components/sections/${x.slug}.tsx\``);
+    out.push(`- Stub: \`${sectionsDir}/${x.slug}.${componentExt}\``);
     if (x.objects.length) out.push(`- Liquid objects read: ${codeList(x.objects)}`);
     if (x.renders.length) out.push(`- Renders: ${codeList(x.renders)}`);
     if (x.blocks.length) out.push(`- Blocks: ${codeList(x.blocks.map((b) => b.type))}`);
@@ -230,14 +249,17 @@ function themeTokensCss(plan: ThemePlan): string {
   return `${lines.join("\n")}\n`;
 }
 
-function storefrontLib(plan: ThemePlan): string {
+function storefrontLib(plan: ThemePlan, astro = false): string {
+  const readEnv = astro
+    ? `  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;\n  const value = env?.[name] ?? process.env[name];`
+    : "  const value = process.env[name];";
   return `// Storefront GraphQL client for the Archway Commerce engine. Configuration comes from the server environment only.
 export const API_VERSION = ${tsLiteral(plan.storefront.apiVersion)};
 
 export type StorefrontError = { message: string };
 
 function required(name: string): string {
-  const value = process.env[name];
+${readEnv}
   if (!value) throw new Error(\`Set \${name} in the server environment\`);
   return value;
 }
@@ -273,9 +295,9 @@ function queriesLib(plan: ThemePlan): string {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-function settingsType(settings: SettingPlan[]): string {
+function settingsType(settings: SettingPlan[], literal: (value: unknown) => string = tsLiteral): string {
   if (!settings.length) return "Record<string, never>";
-  return `{\n${settings.map((s) => `  ${tsLiteral(s.id)}?: ${s.tsType};`).join("\n")}\n}`;
+  return `{\n${settings.map((s) => `  ${literal(s.id)}?: ${s.tsType};`).join("\n")}\n}`;
 }
 
 function sectionStub(section: SectionPlan): string {
@@ -409,11 +431,201 @@ function routeFile(plan: ThemePlan, route: RoutePlan): string {
   return `${lines.join("\n")}\n`;
 }
 
+function astroConfigMjs(): string {
+  return `import { defineConfig } from "astro/config";
+
+export default defineConfig({
+  output: "server",
+});
+`;
+}
+
+function astroPackageJson(): string {
+  return `${stableJson({
+    name: "archway-astro-storefront",
+    private: true,
+    type: "module",
+    scripts: {
+      dev: "astro dev",
+      build: "astro build",
+      preview: "astro preview",
+      check: "astro check",
+    },
+    dependencies: {
+      astro: "^5.0.0",
+    },
+    devDependencies: {
+      "@astrojs/check": "^0.9.0",
+      typescript: "^5.7.0",
+    },
+  })}\n`;
+}
+
+function astroTsconfigJson(): string {
+  return `${stableJson({
+    extends: "astro/tsconfigs/strict",
+    include: [".astro/types.d.ts", "**/*"],
+    exclude: ["dist"],
+  })}\n`;
+}
+
+function astroLayout(): string {
+  return `---
+import "../styles/tokens.css";
+
+export interface Props {
+  title?: string;
+}
+
+const { title = "Storefront" } = Astro.props;
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+  </head>
+  <body>
+    <slot />
+  </body>
+</html>
+`;
+}
+
+function astroSectionStub(section: SectionPlan): string {
+  const name = pascal(section.slug);
+  const blockTypes = section.blocks.length
+    ? `{\n${section.blocks.map((b) => `  ${astroLiteral(b.type)}: ${settingsType(b.settings, astroLiteral).replace(/\n/g, "\n  ")};`).join("\n")}\n}`
+    : "Record<string, Record<string, unknown>>";
+  return `---
+export const source = ${astroLiteral(section.source.path)};
+export const sectionType = ${astroLiteral(section.type)};
+export const archwaySection: string | null = ${astroLiteral(section.archwaySection)};
+
+export type ${name}Settings = ${settingsType(section.settings, astroLiteral)};
+
+export type ${name}BlockSettings = ${blockTypes};
+
+export type ${name}Block = { type: string; settings: Record<string, unknown> };
+
+export interface Props {
+  id?: string;
+  settings?: Record<string, unknown>;
+  blocks?: ${name}Block[];
+  data?: unknown;
+}
+
+const { id, settings = {}, blocks = [] } = Astro.props;
+const typed = settings as Partial<${name}Settings>;
+const debugPayload = JSON.stringify({ settings: typed, blocks }, null, 2);
+---
+<section id={id} data-section-type={sectionType} data-source={source}>
+  <pre>{debugPayload}</pre>
+</section>
+`;
+}
+
+function astroTemplateComponent(route: RoutePlan, sections: Map<string, SectionPlan>): string {
+  const file = `src/components/templates/${route.slug}.astro`;
+  const used = new Map<string, string>();
+  const names = new Set<string>();
+  const local = (section: SectionPlan) => {
+    let name = used.get(section.type);
+    if (name) return name;
+    name = identifier("Section", section.slug);
+    for (let n = 2; names.has(name); n++) name = `${identifier("Section", section.slug)}${n}`;
+    names.add(name);
+    used.set(section.type, name);
+    return name;
+  };
+  const decls: string[] = [];
+  const body: string[] = [];
+  let index = 0;
+  for (const instance of route.sections) {
+    const section = sections.get(instance.type);
+    if (!section || instance.disabled) continue;
+    const varName = `section${index++}`;
+    const comp = local(section);
+    decls.push(`const ${varName} = { id: ${astroLiteral(instance.id)}, settings: ${astroLiteral(instance.settings)}, blocks: ${astroLiteral(instance.blocks)} };`);
+    body.push(`<${comp} id={${varName}.id} settings={${varName}.settings} blocks={${varName}.blocks} data={data} />`);
+  }
+  const imports = [...used.entries()].sort((a, b) => cmp(a[1], b[1]))
+    .map(([type, name]) => `import ${name} from ${astroLiteral(importPath(file, `src/components/sections/${sections.get(type)!.slug}.astro`))};`);
+  const frontmatter = [
+    ...imports,
+    ...(imports.length ? [""] : []),
+    `export const source = ${astroLiteral(route.source.path)};`,
+    "",
+    "export interface Props {",
+    "  data: unknown;",
+    "}",
+    "",
+    "const { data } = Astro.props;",
+    ...(decls.length ? decls : ["const debugData = JSON.stringify(data, null, 2);"]),
+  ];
+  if (!body.length) body.push("<pre data-source={source}>{debugData}</pre>");
+  return `---\n${frontmatter.join("\n")}\n---\n${body.join("\n")}\n`;
+}
+
+function astroRouteFile(plan: ThemePlan, route: RoutePlan): string {
+  const file = route.file!;
+  if (!Object.hasOwn(ROUTES, route.type)) throw new Error(`No storefront route for the template type ${JSON.stringify(route.type)}`);
+  const spec = ROUTES[route.type]!;
+  const template = identifier("Template", route.slug);
+  const layoutImport = `import Layout from ${astroLiteral(importPath(file, "src/layouts/Layout.astro"))};`;
+  const templateImport = `import ${template} from ${astroLiteral(importPath(file, `src/components/templates/${route.slug}.astro`))};`;
+  const serverVars = Object.entries(spec.variables);
+  const server = !!route.query && serverVars.every(([, v]) => v.from !== "session");
+  const queryImports = server
+    ? [`import { storefrontQuery } from ${astroLiteral(importPath(file, "src/lib/storefront.ts"))};`,
+      `import { ${route.query} } from ${astroLiteral(importPath(file, "src/lib/queries.ts"))};`]
+    : [];
+  const sessionNote = route.query && !server
+    ? `// ${route.query} in src/lib/queries.ts needs ${serverVars.map(([k]) => k).join(", ")} from the visitor's session: load it client-side or from a cookie.`
+    : route.customerAccountQuery
+      ? `// ${route.customerAccountQuery} in src/lib/queries.ts targets the Customer Account API (POST /:shopId/account/customer/api/${plan.storefront.apiVersion}/graphql) with an OIDC + PKCE access token.`
+      : "";
+  const searches = serverVars.filter(([, v]) => v.from === "search");
+  const vars = serverVars.map(([k, v]) => `${astroLiteral(k)}: ${v.from === "param" ? `Astro.params[${astroLiteral(v.name)}] ?? ""` : `search.get(${astroLiteral(v.name)}) ?? ""`}`);
+  const frontmatter = [layoutImport, ...queryImports, templateImport, ""];
+  if (sessionNote) frontmatter.push(sessionNote);
+  if (route.type === "404") frontmatter.push("Astro.response.status = 404;");
+  if (server) {
+    if (searches.length) frontmatter.push("const search = Astro.url.searchParams;");
+    frontmatter.push(`const data = await storefrontQuery(${route.query}, ${vars.length ? `{ ${vars.join(", ")} }` : "{}"});`);
+  } else {
+    frontmatter.push("const data: unknown = null;");
+  }
+  const title = astroLiteral(route.type === "404" ? "Not Found" : pascal(route.slug));
+  return `---\n${frontmatter.join("\n")}\n---\n<Layout title={${title}}>\n  <${template} data={data} />\n</Layout>\n`;
+}
+
 export function scaffoldFiles(plan: ThemePlan): OutputFile[] {
   const sections = new Map(plan.sections.map((s) => [s.type, s]));
+  const envFile: OutputFile = { path: ".env.example", content: `ARCHWAY_API_BASE_URL=${plan.storefront.apiBaseUrl ?? ""}\nARCHWAY_ORG_ID=${plan.storefront.orgId ?? ""}\nARCHWAY_STOREFRONT_TOKEN=\n` };
+  if (plan.target === "astro") {
+    const files: OutputFile[] = [
+      ...planFiles(plan),
+      envFile,
+      { path: "astro.config.mjs", content: astroConfigMjs() },
+      { path: "package.json", content: astroPackageJson() },
+      { path: "tsconfig.json", content: astroTsconfigJson() },
+      { path: "src/styles/tokens.css", content: themeTokensCss(plan) },
+      { path: "src/lib/storefront.ts", content: storefrontLib(plan, true) },
+      { path: "src/lib/queries.ts", content: queriesLib(plan) },
+      { path: "src/layouts/Layout.astro", content: astroLayout() },
+    ];
+    for (const section of plan.sections) files.push({ path: `src/components/sections/${section.slug}.astro`, content: astroSectionStub(section) });
+    for (const route of plan.routes) {
+      files.push({ path: `src/components/templates/${route.slug}.astro`, content: astroTemplateComponent(route, sections) });
+      if (route.file) files.push({ path: route.file, content: astroRouteFile(plan, route) });
+    }
+    return files.sort((a, b) => cmp(a.path, b.path));
+  }
   const files: OutputFile[] = [
     ...planFiles(plan),
-    { path: ".env.example", content: `ARCHWAY_API_BASE_URL=${plan.storefront.apiBaseUrl ?? ""}\nARCHWAY_ORG_ID=${plan.storefront.orgId ?? ""}\nARCHWAY_STOREFRONT_TOKEN=\n` },
+    envFile,
     { path: "styles/theme-tokens.css", content: themeTokensCss(plan) },
     { path: "lib/archway-storefront.ts", content: storefrontLib(plan) },
     { path: "lib/queries.ts", content: queriesLib(plan) },
@@ -441,14 +653,15 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 
 // ---- Writing -----------------------------------------------------------------------------------------------------------------------------
 
-/** A generated path segment: slugs plus the route syntax of Next.js (`[handle]`) and React Router (`$handle`, `_index`). Never `.` or `..`. */
+/** A generated path segment: slugs plus the route syntax of Next.js (`[handle]`), Astro (`[handle]`), and React Router (`$handle`, `_index`). Never `.` or `..`. */
 const SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._$[\]-]+$/;
 
 function checkPath(root: string, path: string): string[] {
   const segments = path.split("/");
   if (!segments.every((s) => SEGMENT.test(s))) throw new Error(`Refusing to write the unsafe path ${JSON.stringify(path)}`);
-  const name = segments.at(-1)!.replace(/\.(?:tsx?|css|json|md)$/, "");
-  if (segments[0] === "components" && !SLUG.test(name)) throw new Error(`Refusing to write the unsafe path ${JSON.stringify(path)}`);
+  const name = segments.at(-1)!.replace(/\.(?:tsx?|mjs|astro|css|json|md)$/, "");
+  const inComponents = segments[0] === "components" || (segments[0] === "src" && segments[1] === "components");
+  if (inComponents && !SLUG.test(name)) throw new Error(`Refusing to write the unsafe path ${JSON.stringify(path)}`);
   const full = resolve(root, ...segments);
   if (relative(root, full).split(sep)[0] === "..") throw new Error(`Refusing to write outside the output directory: ${JSON.stringify(path)}`);
   return segments;

@@ -13,6 +13,10 @@ import { createLoaders } from "./loaders.ts";
 import type { CatalogLoaders } from "./loaders.ts";
 import { productSellingPlanGroups, variantSellingPlanAllocations } from "../subscriptions/storefront.ts";
 import { storefrontOrigin } from "../content/common.ts";
+import { readFiles, readMetaobjects } from "../content/data.ts";
+import { readMenus } from "../content/menus.ts";
+import { readRedirects } from "../content/redirects.ts";
+import { FILE_TYPE, fileNode, menuNode, metaobjectNode } from "../content/resolvers.ts";
 import { sanitizeHtml } from "../admin/sanitize.ts";
 import { SITEMAP_PAGE_SIZE, createCatalogPort } from "./port.ts";
 import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
@@ -740,6 +744,7 @@ async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
   if (!g) return null;
   const port = catalog(ctx);
   switch (g.type) {
+    case "Shop": return g.id === "1" ? { __typename: "Shop" } : null;
     case "Product": { const [p] = await port.products({ legacyIds: [g.id] }); return p ? productNode(p) : null; }
     case "ProductVariant": {
       const p = await port.productByVariantLegacyId(g.id);
@@ -750,7 +755,30 @@ async function lookupNode(ctx: Ctx, id: string): Promise<unknown> {
     case "OnlineStorePage": case "Page": return withType("Page", await firstOf(port.pages({ legacyId: g.id })));
     case "Blog": return withType("Blog", await firstOf(port.blogs({ legacyId: g.id })));
     case "Article": return withType("Article", await firstOf(port.articles({ legacyId: g.id })));
-    case "ShopPolicy": { const p = (await loaders(ctx).policies()).find((x) => x.legacyId === g.id); return p ? policyNode(p, ctx) : null; }
+    case "ShopPolicy": {
+      const p = (await loaders(ctx).policies()).find((x) => x.legacyId === g.id);
+      return p && p.kind !== "subscription" ? policyNode(p, ctx) : null;
+    }
+    case "Metaobject": {
+      const [found] = await readMetaobjects(ctx.db, ctx.orgId, { legacyIds: [g.id] });
+      return found ? metaobjectNode(found.definition, found.row) : null;
+    }
+    case "Menu": {
+      const menu = (await readMenus(ctx.db, ctx.orgId)).find((m) => m.legacyId === g.id);
+      return menu ? menuNode(ctx, menu) : null;
+    }
+    case "Market": {
+      const m = (await readMarkets(ctx.db, ctx.orgId)).find((x) => x.enabled && String(x.legacyId) === g.id);
+      return m ? { __typename: "Market", id: gid("Market", m.legacyId), handle: m.handle } : null;
+    }
+    case "UrlRedirect": {
+      const [r] = await readRedirects(ctx.db, ctx.orgId, `id:${g.id}`);
+      return r ? { __typename: "UrlRedirect", id: gid("UrlRedirect", r.legacyId), path: r.path, target: r.target, createdAt: iso(r.createdAt) } : null;
+    }
+    case "MediaImage": case "GenericFile": case "Video": {
+      const [f] = (await readFiles(ctx.db, ctx.orgId, [g.id])).filter((x) => FILE_TYPE[x.kind] === g.type);
+      return f ? fileNode(f) : null;
+    }
     default: return null;
   }
 }

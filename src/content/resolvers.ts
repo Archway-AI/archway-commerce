@@ -46,9 +46,9 @@ const definitions = (ctx: Ctx) => (state(ctx).defs ??= readMetafieldDefinitions(
 
 // ---- files, metaobjects, reference loading -----------------------------------------------------------
 
-const FILE_TYPE = { image: "MediaImage", generic_file: "GenericFile", video: "Video" } as const;
+export const FILE_TYPE = { image: "MediaImage", generic_file: "GenericFile", video: "Video" } as const;
 
-function fileNode(f: FileRow) {
+export function fileNode(f: FileRow) {
   const type = FILE_TYPE[f.kind];
   const base = { __typename: type, id: gid(type, f.legacyId), alt: f.alt };
   if (f.kind === "image") {
@@ -61,7 +61,7 @@ function fileNode(f: FileRow) {
   return { ...base, mimeType: f.mimeType, originalFileSize: f.sizeBytes == null ? null : Number(f.sizeBytes), url: f.url, previewImage: null };
 }
 
-function metaobjectNode(def: MetaobjectDefinition, row: MetaobjectRow) {
+export function metaobjectNode(def: MetaobjectDefinition, row: MetaobjectRow) {
   return {
     __typename: "Metaobject", id: gid("Metaobject", row.legacyId), handle: row.handle, type: def.type, createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt),
     onlineStoreUrl: null, seo: null, legacyId: String(row.legacyId), displayName: displayName(def, row),
@@ -162,17 +162,17 @@ const same = (p: object) => p;
 
 // ---- menus ----------------------------------------------------------------------------------------------------
 
-async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[number]) {
+export async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[number]) {
   const flat = flatten(menu.items);
   const targets = await menuTargets(ctx.db, ctx.orgId, flat);
   const build = (item: MenuItem): object => {
     const resourceGid = item.resourceId ? (targets.get(`${item.type}:${item.resourceId}`)?.gid ?? null) : null;
     return {
-      id: gid("MenuItem", item.legacyId), title: tr.text(ctx, "menu_item", item.id, "title", item.title), type: item.type, tags: item.tags, resourceId: resourceGid, url: menuItemUrl(item, targets, ctx.orgId),
+      __typename: "MenuItem", id: gid("MenuItem", item.legacyId), title: tr.text(ctx, "menu_item", item.id, "title", item.title), type: item.type, tags: item.tags, resourceId: resourceGid, url: menuItemUrl(item, targets, ctx.orgId),
       items: item.items.map(build), _resource: () => menuResource(ctx, item, resourceGid),
     };
   };
-  return { id: gid("Menu", menu.legacyId), handle: menu.handle, title: tr.text(ctx, "menu", menu.id, "title", menu.title), items: menu.items.map(build), itemsCount: menu.items.length };
+  return { __typename: "Menu", id: gid("Menu", menu.legacyId), handle: menu.handle, title: tr.text(ctx, "menu", menu.id, "title", menu.title), items: menu.items.map(build), itemsCount: menu.items.length };
 }
 
 async function menuResource(ctx: Ctx, item: MenuItem, resourceGid: string | null) {
