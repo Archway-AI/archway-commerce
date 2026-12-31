@@ -157,13 +157,10 @@ curl -fsS -X POST "$api_url/admin/v1/orgs/$org_id/apps/install-source" \
   --data "{\"source\":\"$source_url\"}"
 ```
 
-To scaffold your own `archway.app.v1` app repo (Wasm function, checkout block, pixel, or full Console + Commerce app), use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) from a clone of [`Archway-AI/archway-growth-kit`](https://github.com/Archway-AI/archway-growth-kit):
+To scaffold your own `archway.app.v1` app repo (Wasm function, checkout block, pixel, or full Console and Commerce app), run [`@archwayai/app-cli`](https://www.npmjs.com/package/@archwayai/app-cli) directly from npm ([source](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli)):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit
-pnpm install --frozen-lockfile --ignore-scripts
-pnpm --filter @archwayai/app-cli... build
-node packages/app-cli/dist/cli.js init my-archway-app --template function
+npx @archwayai/app-cli init my-archway-app --template function
 ```
 
 See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the full manifest schema, SHA-pinned upgrades, and atomic uninstall behavior.
