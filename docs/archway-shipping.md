@@ -64,6 +64,6 @@ WHERE org_id = '<shop org id>' AND mode = 'live' AND status = 'active';
 
 To stop a shop from buying labels, set `status = 'suspended'` the same way. The owner cannot lift a suspension by disabling and enabling. Set it back to `active` to lift it.
 
-`base.cm__shipping_label_ledger` is append-only. Each purchase adds a row, and a void adds a second row with the same amounts negated, whatever the account's terms are by then. Labels bought with a shop's own credentials are recorded as `byok` with no fee. Labels bought before `db/0870` have no entries. The `carrier_adjustment` entry type is reserved, and nothing writes it yet, so later carrier reweigh charges are not recorded.
+`base.cm__shipping_label_ledger` is append-only. Each purchase adds a row, a void adds a second row with the same amounts negated (whatever the account's terms are by then), and carrier reweigh/re-rate adjustments add `carrier_adjustment` entries (`src/fulfillment/label-ledger.ts`, written from carrier webhooks in `src/webhooks/shipping.ts` or via `POST /admin/v1/orgs/:orgId/shipping-labels/:id/adjustments`). Labels bought with a shop's own credentials are recorded as `byok` with no fee. Labels bought before `db/0870` have no entries.
 
 `platform_consolidated` totals appear in the [platform usage report](multi-shop.md) as `shippingLabels`.

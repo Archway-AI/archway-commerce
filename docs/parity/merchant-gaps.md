@@ -49,7 +49,7 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Online store | XML sitemap | done | `src/catalog/sitemap.ts` | | |
 | Products | Publishing to sales channels / markets | done | `src/markets/**`, `apps/admin/src/app/(admin)/settings/sales-channels/` | | |
 | Products | Gift cards as products | done | `src/giftcards/**`, `apps/admin/src/app/(admin)/gift-cards/` | | |
-| Products | Bundles | done | `src/bundles/**` | | |
+| Products | Bundles | partial | API-only (`src/bundles/**`) until its Admin screen lands | | |
 | Products | Product categories, metafields, metaobjects | done | `src/content/**` | | |
 | Products | Collections, smart collections | done | `src/catalog/smart-collections.ts`, `apps/admin/src/app/(admin)/collections/` | | |
 | Products | Duplicate a product | done | `src/admin/duplicate.ts`, `src/admin/duplicate-routes.ts` | | |
@@ -99,12 +99,12 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 | Settings | Domains | done | `src/shop/domain.ts`, `src/shop/domains-admin.ts`, `apps/admin/src/app/(admin)/settings/domains/page.tsx` | | |
 | Settings | Metafield and metaobject definitions | done | `src/governance/actions.ts`, `src/content/**` | | |
 | Apps | Webhook subscriptions, delivery log | done | `src/webhooks/**`, `apps/admin/src/app/(admin)/settings/notifications/webhooks/` | | |
-| Apps | Admin GraphQL API (2026-10, 566 types) | done | `src/admin-graphql/schema.graphql`, `src/admin-graphql/schema.ts` | | |
+| Apps | Admin GraphQL API (2026-10, 1,638 types, 179 queries, 275 mutations) | done | `src/admin-graphql/schema.graphql`, `src/admin-graphql/schema.ts` | | |
 | Apps | Custom app tokens with scopes | done | `src/apps/scopes.ts`, `src/apps/guard.ts`, `src/apps/oauth-routes.ts` | | |
 | Markets | Multi-currency Markets, rounding rules, fixed-price overrides | done | `src/markets/**`, `apps/admin/src/app/(admin)/markets/` | | |
 | Out | B2B, POS, Shopify Flow | out | Intentionally out of scope | | |
 
-**88 baseline rows** · 82 done, 4 partial, 0 missing, 2 out of scope.
+**88 baseline rows** · 81 done, 5 partial, 0 missing, 2 out of scope.
 
 ## Post-0870 Parity & Extensibility Additions (`db/0871`–`db/0900`)
 
@@ -130,8 +130,9 @@ Initial baseline checked Shopify Help Center (`help.shopify.com`) for order proc
 
 ## Remaining concrete gaps (26 Dec 2026)
 
-1. **Live vendor checks.** Stripe, Stripe Tax and Braintree have prior sandbox evidence. Run `scripts/verify-vendor-sandboxes.ts` with approved sandbox credentials for the remaining BYOK adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos, ShipEngine, EasyPost, ShipBob and ShipStation). For [Archway Shipping](../archway-shipping.md), confirm the referral account response and signed webhook routing. Merchants must fund wallets directly through EasyPost until a funding screen or API is available.
-2. **Payment activation.** Obtain staging sign-off for [Wave 4 V-W4-*](../payments-wave4-connect-capture-3ds-adr.md) and verify the applicable live seller, wallet and dispute flows in the [Wave 5 checklist](../payments-wave5-express-paypal-polish-adr.md) before rollout.
-3. **Future notification triggers.** Order links, payment reminders, gift card receipts, email change and marketing confirmations, customer contact and the saved payment method update request are sent now (`TRIGGERED_TOPICS` in `src/email/topics.ts`, `src/email/triggers.ts`). The entries still `topic: null` in `src/notifications/catalogue.ts` are password reset (sign-in is a passwordless code), saved payment method add and restore requests, and fulfillment requests (no email route to a 3PL). Pickup and local delivery already use `fulfillments/update` in `src/email/deliver.ts`, covered by `src/notifications/parity-delivery.test.ts`.
-4. **Store setup.** Base currency and country remain locked after setup by design. Merchants can edit the store name in `src/shop/details.ts`.
-5. **Item refunds and returns.** Item-level actions require funded quantities per sale after an edit or exchange. Amount refunds remain available. Exchanges are currently blocked for all orders.
+1. **Live vendor checks & Phase 1 adapter gating.** Phase 1 enables **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** by default. All other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Signifyd, NoFraud, Zonos) are gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` until verified via `scripts/verify-vendor-sandboxes.ts` with approved sandbox credentials; shipping BYOK preview adapters (ShipEngine, EasyPost, ShipBob, ShipStation) likewise require live merchant sandbox verification. For [Archway Shipping](../archway-shipping.md), confirm the referral account response and signed webhook routing.
+2. **Product Bundles Admin UI.** Product bundles are implemented end-to-end in the API (`src/bundles/**`), but remain API-only until the dedicated Admin UI screen lands.
+3. **Payment activation.** Obtain staging sign-off for [Wave 4 V-W4-*](../payments-wave4-connect-capture-3ds-adr.md) and verify the applicable live seller, wallet and dispute flows in the [Wave 5 checklist](../payments-wave5-express-paypal-polish-adr.md) before rollout.
+4. **Future notification triggers.** Order links, payment reminders, gift card receipts, email change and marketing confirmations, customer contact and the saved payment method update request are sent now (`TRIGGERED_TOPICS` in `src/email/topics.ts`, `src/email/triggers.ts`). The entries still `topic: null` in `src/notifications/catalogue.ts` are password reset (sign-in is a passwordless code), saved payment method add and restore requests, and fulfillment requests (no email route to a 3PL). Pickup and local delivery already use `fulfillments/update` in `src/email/deliver.ts`, covered by `src/notifications/parity-delivery.test.ts`.
+5. **Store setup.** Base currency and country remain locked after setup by design. Merchants can edit the store name in `src/shop/details.ts`.
+6. **Item refunds and returns.** Item-level actions require funded quantities per sale after an edit or exchange. Amount refunds remain available. Exchanges are currently blocked for all orders.

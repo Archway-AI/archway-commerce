@@ -13,6 +13,7 @@ import { getShopTimezone } from "../../../lib/shop-timezone.ts";
 import { loadList, pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
 import { effectiveGiftCardStatus, giftCardStatusBadge, giftCardStatusQueryParam } from "../../../lib/gift-cards.ts";
+import { IssueGiftCardButton } from "./issue-gift-card-modal.tsx";
 
 export const metadata: Metadata = { title: "Gift cards" };
 export const dynamic = "force-dynamic";
@@ -54,6 +55,7 @@ export default async function GiftCardsPage({ searchParams }: { searchParams: Pr
   return (
     <Page
       title="Gift cards"
+      primary={<IssueGiftCardButton currency={session.principal.currency} />}
       secondary={[
         <ExportDialogButton
           key="export"

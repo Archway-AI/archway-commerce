@@ -1,15 +1,60 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
 import { Field, SaveNotice, TextInput, saveSettingsWithAnswer, type SaveOutcome } from "../../../../../components/settings-kit.tsx";
 import { SummaryList, SummaryRow } from "../../../../../components/settings-patterns.tsx";
-import { SectionCard } from "../../../../../components/settings-screen.tsx";
+import { SectionCard, Toggle } from "../../../../../components/settings-screen.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../../components/page.tsx";
+import { StatusBadge } from "../../../../../components/ui.tsx";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../../../components/ui/dialog.tsx";
 import { DropdownMenuItem } from "../../../../../components/ui/dropdown-menu.tsx";
+import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
+import type { NotificationView } from "../../../../../lib/engine-types.ts";
 import { checkRecipient, recipientCount } from "../recipients.ts";
 import { RowMenu } from "../row-menu.tsx";
+
+export type StaffAlertSpec = {
+  handle: "staff_new_order" | "staff_new_return_request" | "staff_low_stock" | "staff_new_draft_order";
+  label: string;
+  topic: string;
+  description: string;
+};
+
+/** The four staff alerts delivered to the shop's staff notification recipients (src/notifications/catalogue.ts & src/email/deliver.ts). */
+export const STAFF_RECIPIENT_ALERTS: readonly StaffAlertSpec[] = [
+  {
+    handle: "staff_new_order",
+    label: "New order",
+    topic: "staff_notifications/new_order",
+    description: "Notify recipients when a customer places an order.",
+  },
+  {
+    handle: "staff_new_return_request",
+    label: "New return request",
+    topic: "returns/request",
+    description: "Notify recipients when a customer submits a return request.",
+  },
+  {
+    handle: "staff_low_stock",
+    label: "Low stock alert",
+    topic: "inventory_levels/low_stock",
+    description: "Notify recipients when available inventory drops to or below its low-stock threshold.",
+  },
+  {
+    handle: "staff_new_draft_order",
+    label: "New draft order",
+    topic: "draft_orders/create",
+    description: "Notify recipients when a new draft order is created.",
+  },
+] as const;
+
+type AlertState = {
+  enabled: boolean;
+  version: number;
+};
 
 /**
  * Adding or removing a recipient saves immediately. Every write sends the whole
@@ -35,6 +80,67 @@ export function StaffNotifications({ recipients, digest }: { recipients: string[
   const [address, setAddress] = useState("");
   const [problem, setProblem] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
+
+  // Per-alert enabled state loaded from GET /api/admin/notifications so merchants can toggle any of the 4 staff alerts inline.
+  const [alertStates, setAlertStates] = useState<Record<string, AlertState>>({});
+  const [togglingHandle, setTogglingHandle] = useState<string | null>(null);
+  const alertAction = useGovernedAction(
+    STAFF_RECIPIENT_ALERTS.map((a) => ({ keyPrefix: `ui-staff-alert-${a.handle}`, subject: `updating ${a.label.toLowerCase()}` })),
+  );
+
+  useEffect(() => {
+    let active = true;
+    void callAdminApi<{ notifications?: NotificationView[] }>("/notifications")
+      .then((res) => {
+        if (!active || !res.ok || !Array.isArray(res.data?.notifications)) return;
+        const map: Record<string, AlertState> = {};
+        for (const item of res.data.notifications) {
+          if (STAFF_RECIPIENT_ALERTS.some((a) => a.handle === item.handle)) {
+            map[item.handle] = { enabled: item.enabled, version: item.version };
+          }
+        }
+        setAlertStates(map);
+      })
+      .catch(() => {
+        /* If template metadata fails to load, the edit links remain available. */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function toggleAlert(spec: StaffAlertSpec, nextEnabled: boolean) {
+    const current = alertStates[spec.handle];
+    if (!current || alertAction.busy) return;
+    setTogglingHandle(spec.handle);
+    const body = { enabled: nextEnabled, expectedVersion: current.version };
+    const result = await alertAction.run({
+      keyPrefix: `ui-staff-alert-${spec.handle}`,
+      fingerprint: JSON.stringify({ handle: spec.handle, enabled: nextEnabled, version: current.version }),
+      subject: `updating ${spec.label.toLowerCase()}`,
+      noun: "notification",
+      durable: false,
+      call: (key) =>
+        callAdminApi<{ notification?: NotificationView }>(`/notifications/${encodeURIComponent(spec.handle)}`, {
+          method: "PATCH",
+          body,
+          idempotencyKey: key,
+        }),
+      ok: `${spec.label} ${nextEnabled ? "enabled" : "disabled"}.`,
+    });
+    setTogglingHandle(null);
+    if (result?.outcome.kind === "done") {
+      const data = result.answer?.data as { notification?: NotificationView } | null | undefined;
+      const updated = data?.notification;
+      setAlertStates((prev) => ({
+        ...prev,
+        [spec.handle]: {
+          enabled: typeof updated?.enabled === "boolean" ? updated.enabled : nextEnabled,
+          version: typeof updated?.version === "number" ? updated.version : current.version + 1,
+        },
+      }));
+    }
+  }
 
   async function write(next: string[]): Promise<SaveOutcome> {
     setBusy(true);
@@ -66,14 +172,69 @@ export function StaffNotifications({ recipients, digest }: { recipients: string[
   return (
     <>
       <SaveNotice outcome={outcome} onReload={() => { router.refresh(); setOutcome(null); }} />
-      <SectionCard title="Staff notifications" description="Emails sent to your team when something happens in your store">
+      <GovernedFeedback feedback={alertAction.feedback} onStartOver={alertAction.startOver} />
+      <SectionCard
+        title="Staff notifications"
+        description="Emails sent to your staff recipients when something happens in your store. Toggle each alert or open its template to edit wording."
+      >
+        <ul aria-label="Staff alert topics" className="divide-y divide-line overflow-hidden rounded-[var(--radius-md)] border border-line">
+          {STAFF_RECIPIENT_ALERTS.map((spec) => {
+            const state = alertStates[spec.handle];
+            return (
+              <li key={spec.handle} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5" data-staff-alert={spec.handle}>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link
+                      href={`/settings/notifications/${spec.handle}`}
+                      className="text-sm font-medium text-fg hover:underline underline-offset-4"
+                    >
+                      {spec.label}
+                    </Link>
+                    {state && (
+                      <StatusBadge label={state.enabled ? "On" : "Off"} tone={state.enabled ? "success" : "neutral"} />
+                    )}
+                  </div>
+                  <p className="text-xs text-muted">{spec.description}</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-3">
+                  {state && (
+                    <Toggle
+                      id={`staff-alert-toggle-${spec.handle}`}
+                      checked={state.enabled}
+                      disabled={alertAction.busy || togglingHandle === spec.handle}
+                      onChange={(next) => { void toggleAlert(spec, next); }}
+                      label={state.enabled ? "Enabled" : "Disabled"}
+                    />
+                  )}
+                  <Link
+                    href={`/settings/notifications/${spec.handle}`}
+                    className="text-xs font-medium text-fg underline underline-offset-4 whitespace-nowrap"
+                  >
+                    Edit template
+                  </Link>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </SectionCard>
+
+      <SectionCard
+        title="Store contact alerts"
+        description="Dispute alerts are sent to your store's contact address rather than the staff recipient list."
+      >
         <SummaryList>
-          <SummaryRow label="New order" value="Review the template and choose whether to notify recipients when a customer places an order." href="/settings/notifications/staff_new_order" />
+          <SummaryRow
+            label="Payment dispute"
+            value="Review the template or toggle chargeback and inquiry notices sent to your store contact email."
+            href="/settings/notifications/staff_order_dispute_update"
+          />
         </SummaryList>
       </SectionCard>
+
       <SectionCard
         title="Recipients"
-        description="Staff notifications are sent to these email addresses"
+        description="Enabled staff notifications above are sent to all of these email addresses"
         actions={<button type="button" className={BUTTON_SECONDARY} onClick={() => { setAddress(""); setProblem(undefined); setAdding(true); }}>Add recipient</button>}
       >
         {list.length === 0 ? (

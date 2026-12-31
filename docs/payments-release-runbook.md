@@ -2,10 +2,13 @@
 
 ## Adapter verification status
 
+**Phase 1 launch scope:** **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** are enabled by default. All other payment, tax, landed-cost, and fraud BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Zonos DDP, Signifyd v3, and NoFraud) are **gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`** until live vendor sandbox traces are completed.
+
 | Verification | Adapters |
 | --- | --- |
-| Passed live sandbox checks | Stripe, Stripe Tax, Braintree (core card payments, vault, capture, void, refund and webhooks) |
-| Passed contract or fake-server tests. Sandbox credentials pending. | Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd v3, NoFraud, Zonos DDP, ShipEngine, EasyPost, ShipBob, ShipStation |
+| Phase 1 default (live sandbox verified / primary focus) | Stripe, Stripe Tax, PayPal Complete Payments (including governed refunds and persistent operations), Braintree (core card payments, vault, capture, void, refund and webhooks) |
+| Experimental BYOK preview — gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` (contract/fake-server tested, sandbox traces pending) | Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd v3, NoFraud, Zonos DDP |
+| Shipping BYOK preview (contract/fake-server tested, merchant sandbox verification pending) | ShipEngine, EasyPost, ShipBob, ShipStation |
 
 Run `pnpm verify:sandboxes` to check local settings. Add `--check` for read-only requests. Use sandbox accounts only. Anrok, Signifyd and NoFraud report reachability only. A successful request does not verify a payment flow.
 
@@ -17,7 +20,7 @@ The [ShipStation sandbox](https://docs.shipstation.com/authentication) check cov
 
 ## Set up one shop
 
-Set `ARCHWAY_SECRETS_KEY`, `ARCHWAY_PUBLIC_URL` and `CRON_SECRET`. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=0` for sandbox checks. Open Archway Commerce > Payment provider credentials. Save credentials per shop. The engine encrypts secrets in `cm__shop_secrets` and tracks merchant accounts in `cm__payment_merchant_accounts`.
+Set `ARCHWAY_SECRETS_KEY`, `ARCHWAY_PUBLIC_URL` and `CRON_SECRET`. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=0` for sandbox checks. To test or opt into experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud), explicitly set `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. Open Archway Commerce > Payment provider credentials. Save credentials per shop. The engine encrypts secrets in `cm__shop_secrets` and tracks merchant accounts in `cm__payment_merchant_accounts`.
 
 For one shop, use the [environment fallback](../src/shop/settings.ts). Select providers with `PAYMENTS_PRIMARY_PROVIDER`, `PAYMENTS_WALLET_PROVIDER`, `TAX_PROVIDER` and `FRAUD_PROVIDER`. Use `sandbox` or `production` for environment fields except Adyen, which uses `test` or `live`.
 
@@ -93,7 +96,7 @@ For a refused DDP commit, have a person POST an empty object to `/admin/v1/orgs/
 | Stripe | Exercise [alternative payment methods](../src/checkout/stripe-apms.test.ts) through redirect and return. Compare the [Stripe Tax quote](../src/tax/quote.test.ts) with the session and order. |
 | Braintree | Core card, vault, capture, void, refund and webhook checks passed sandbox rehearsal. Complete the [PayPal Fastlane](../src/checkout/braintree-fastlane.test.ts) and Venmo client checks on the shop domain. |
 | Adyen | Complete a Drop-in payment, verify notification HMAC, reject an altered delivery and reconcile a [refund](../src/payments/p3b-adyen.test.ts). |
-| Avalara and Anrok | For [each engine](../src/tax/p5-tax-providers.test.ts), quote and commit a sale. Void one sale and refund another. Match the provider tax to the order and credit. |
+| Avalara and Anrok | For [each engine](../src/tax/p5-tax-providers.test.ts), quote and commit a sale, then issue a credit memo (`ReturnInvoice` / credit transaction) for a refund (committed-sale void is not implemented — refunds use credit memos only). Match the provider tax to the order and credit. |
 
 ### Wave 2
 

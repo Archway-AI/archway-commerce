@@ -1,16 +1,20 @@
 # Functions
 
-Archway runs Shopify-compatible Wasm functions inside a sandboxed host. It runs four targets:
+Archway runs Shopify-compatible Wasm functions inside a sandboxed host. It supports **8 targets across 5 APIs**:
 
 | Target | `apiType` | Discount classes | What it changes |
 |---|---|---|---|
 | `cart.lines.discounts.generate.run` | `discounts` | `PRODUCT`, `ORDER` | Line and order subtotal discounts |
 | `cart.delivery-options.discounts.generate.run` | `discounts` | `SHIPPING` | Delivery option rates |
-| `purchase.delivery-customization.run` | `delivery_customization` | none | Which delivery options are offered, their titles and order |
-| `purchase.payment-customization.run` | `payment_customization` | none | Which payment methods are offered, their names and order |
+| `cart.transform.run` | `cart_transform` | none | Expand, merge, or update cart lines (`cartTransformCreate` / `cartTransformDelete`) |
+| `cart.validations.generate.run` | `validation` | none | Cart and checkout validation errors (`validationCreate` / `validationUpdate`) |
+| `purchase.delivery-customization.run` | `delivery_customization` | none | Hide, rename, or reorder offered delivery options (standalone / source apps) |
+| `cart.delivery-options.transform.run` | `delivery_customization` | none | Hide, rename, or reorder delivery options via app registrations (`deliveryCustomizationCreate`) |
+| `purchase.payment-customization.run` | `payment_customization` | none | Hide, rename, or reorder offered payment methods (standalone / source apps) |
+| `cart.payment-methods.transform.run` | `payment_customization` | none | Hide, rename, or reorder payment methods via app registrations (`paymentCustomizationCreate`) |
 
-`src/functions/targets.ts` holds this table, and `cm__functions_target_ck` (`db/0886_functions_expanded_targets.sql`) enforces it in the database.
-`host.wasm` is target-agnostic: every target is a WASI preview1 guest that reads JSON on stdin and writes JSON on stdout, so no target needed a host change.
+`src/functions/targets.ts` holds this table, and `cm__functions_target_ck` (`db/0886_functions_expanded_targets.sql`, extended in `db/0933`–`db/0937`) enforces it in the database.
+`host.wasm` is target-agnostic: every target is a WASI preview1 guest that reads JSON on stdin and writes JSON on stdout, so adding targets required no host ABI change.
 
 ## Host architecture
 
@@ -180,7 +184,7 @@ Shopify has no `functions/update` webhook topic. Its `discounts/update` payload 
 Archway makes these deliberate departures from Shopify's full Functions platform.
 
 1. Guest modules use the WASI preview1 stdin and stdout JSON protocol (matching Rust `wasm32-wasip1` and Javy-compiled Shopify functions) rather than Shopify's newer `shopify_function_wasm_api` custom hostcall ABI.
-2. The cart transform, fulfillment constraint, order routing and validation targets are not supported.
+2. Cart transforms (`cart.transform.run`) and cart & checkout validations (`cart.validations.generate.run`) are supported alongside discounts, delivery customizations, and payment customizations. Fulfillment constraint and order routing targets are not supported.
 3. A delivery customization `move` reorders the options shown but does not change the default option, which is the cheapest. A payment customization sees a fixed catalogue of methods, not only those the checkout's provider offers. A Stripe hosted page and a PayPal-primary checkout choose their own methods and ignore payment customizations. An Adyen page loaded again for an open checkout offers its wallets without the customization, because the result is not stored on the checkout row.
 4. With custom shipping profiles, a delivery customization hide and a delivery option discount apply to the shop's own rate ids, not to the combined options the profiles build.
-5. Management endpoints are exposed under `/admin/v1/orgs/:orgId/functions` ahead of sprint C3's Admin GraphQL server, where Shopify's Admin GraphQL mutations and queries will wrap the same storage and executors.
+5. Management is exposed via Admin REST (`/admin/v1/orgs/:orgId/functions`), the Merchant Admin UI (**Settings → Apps → Functions**), and Shopify-compatible Admin GraphQL queries and mutations backed by the same storage and governed executors.

@@ -31,13 +31,13 @@ Run `node scripts/check-migration-order.ts <base-ref>` with your target branch o
 
 ## Run the admin app
 
-Start the engine and seed the demo shop with the [quickstart](README.md#five-minute-quickstart). In a second terminal at the repository root, use the same engine port as in the quickstart.
+Start the engine and seed the demo shop with the [quickstart](README.md#quickstart-5-minutes). In a second terminal at the repository root, use the same engine port as in the quickstart.
 
 ```sh
 cd apps
 cd admin
 pnpm install --frozen-lockfile
-COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_COOKIE_INSECURE=1 pnpm dev --hostname 127.0.0.1
+COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm dev --hostname 127.0.0.1
 ```
 
 Open `http://127.0.0.1:3713/sign-in`. Enter the demo Admin token from the root `.env` in **Staff key**. Choose **Using a shared admin token? Specify Org ID** and enter `ARCHWAY_ADMIN_TOKEN_ORG` from the same file. This token is for read-only use. Use a shop-scoped person key for write flows. `ADMIN_COOKIE_INSECURE=1` is for local HTTP. An HTTPS deployment uses secure cookies and its own `ADMIN_SESSION_SECRET`.

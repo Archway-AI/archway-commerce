@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
 import type { NotificationView } from "../../src/lib/engine-types.ts";
 import { breadcrumbsForPath, commandsForRole } from "../../src/lib/nav.ts";
 import {
@@ -8,6 +12,15 @@ import {
   hasUnsavedChanges,
   liquidTagForVariable,
 } from "../../src/lib/notifications.ts";
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/settings/notifications/staff",
+  useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }),
+}));
+
+const { STAFF_RECIPIENT_ALERTS, StaffNotifications } = await import(
+  "../../src/app/(admin)/settings/notifications/staff/staff-notifications.tsx"
+);
 
 const sample = (over: Partial<NotificationView>): NotificationView => ({
   handle: "order_confirmation",
@@ -85,5 +98,29 @@ describe("Settings > Notifications UI helpers", () => {
     expect(commandsForRole("owner").some((c) => c.id === "cmd-notifications")).toBe(true);
     expect(commandsForRole("staff").some((c) => c.id === "cmd-notifications")).toBe(true);
     expect(commandsForRole("agent").some((c) => c.id === "cmd-notifications")).toBe(false);
+  });
+
+  it("exposes all four recipient-delivered staff alerts and the store contact dispute alert in StaffNotifications", () => {
+    const topicsSource = readFileSync(join(import.meta.dirname, "../../../../src/email/topics.ts"), "utf8");
+    const catalogueSource = readFileSync(join(import.meta.dirname, "../../../../src/notifications/catalogue.ts"), "utf8");
+    expect(STAFF_RECIPIENT_ALERTS.map((a) => a.handle)).toEqual([
+      "staff_new_order",
+      "staff_new_return_request",
+      "staff_low_stock",
+      "staff_new_draft_order",
+    ]);
+    for (const alert of STAFF_RECIPIENT_ALERTS) {
+      expect(topicsSource).toContain(`"${alert.topic}"`);
+      expect(catalogueSource).toContain(`"${alert.handle}"`);
+    }
+
+    const markup = renderToStaticMarkup(createElement(StaffNotifications, { recipients: ["ops@example.com"], digest: "d1" }));
+    expect(markup).not.toContain("<h1");
+    for (const alert of STAFF_RECIPIENT_ALERTS) {
+      expect(markup).toContain(alert.label);
+      expect(markup).toContain(`href="/settings/notifications/${alert.handle}"`);
+    }
+    expect(markup).toContain('href="/settings/notifications/staff_order_dispute_update"');
+    expect(markup).toContain("ops@example.com");
   });
 });
