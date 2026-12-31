@@ -161,6 +161,62 @@ describe("--once", () => {
     assert.deepEqual([failure.route, failure.status, failure.ok], ["/internal/email/deliver", 500, false]);
     assert.doesNotMatch(stdout + stderr, new RegExp(`${SECRET}|shopper@example.com`));
   });
+
+  test("logs unconfigured 503 on optional delivery routes at info level with skipped=not_configured and exits 0", async (t) => {
+    const url = await listen(t, (req, res) => {
+      if (req.url === "/internal/webhooks/deliver") {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "Set ARCHWAY_WEBHOOK_KEY" }));
+        return;
+      }
+      if (req.url === "/internal/outbox/deliver") {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "Set ARCHWAY_STOREFRONT_WEBHOOK_URL and SHOPIFY_WEBHOOK_SECRET" }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const { code, stdout, stderr } = await launch(t, ["--once"], { CRON_SECRET: SECRET, COMMERCE_API_URL: url }).closed;
+    assert.equal(code, 0, stderr);
+    assert.equal(stderr, "");
+    const lines = stdout.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    const byRoute = new Map(lines.map((line) => [String(line.route), line]));
+    for (const optionalRoute of ["/internal/webhooks/deliver", "/internal/outbox/deliver"]) {
+      const entry = byRoute.get(optionalRoute)!;
+      assert.deepEqual(Object.keys(entry).sort(), ["durationMs", "ok", "route", "skipped", "status"]);
+      assert.deepEqual([entry.status, entry.skipped, entry.ok], [503, "not_configured", true]);
+    }
+    assert.doesNotMatch(stdout + stderr, /ARCHWAY_WEBHOOK_KEY|SHOPIFY_WEBHOOK_SECRET/);
+  });
+
+  test("treats real 503 failures on optional delivery routes and 503 on other routes as errors", async (t) => {
+    const url = await listen(t, (req, res) => {
+      if (req.url === "/internal/webhooks/deliver") {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "Shop configuration unavailable", secret: SECRET }));
+        return;
+      }
+      if (req.url === "/internal/outbox/deliver") {
+        res.statusCode = 503;
+        res.end("Service Unavailable");
+        return;
+      }
+      if (req.url === "/internal/email/deliver") {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ error: "not_configured" }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const { code, stdout, stderr } = await launch(t, ["--once"], { CRON_SECRET: SECRET, COMMERCE_API_URL: url }).closed;
+    assert.equal(code, 1);
+    const errors = stderr.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(errors.map((e) => e.route).sort(), ["/internal/email/deliver", "/internal/outbox/deliver", "/internal/webhooks/deliver"]);
+    for (const err of errors) {
+      assert.deepEqual([err.status, err.ok, err.skipped], [503, false, undefined]);
+    }
+    assert.doesNotMatch(stdout + stderr, new RegExp(`${SECRET}|Shop configuration unavailable|Service Unavailable`));
+  });
 });
 
 describe("calls", () => {

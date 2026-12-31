@@ -52,16 +52,42 @@ test("a mapped image is stored at its delivery URL", () => {
 });
 
 test("without a mapping an image is stored at a placeholder: the same one each time, one per source URL, with the source's extension", () => {
+  const savedPublicUrl = process.env.ARCHWAY_PUBLIC_URL;
+  try {
+    delete process.env.ARCHWAY_PUBLIC_URL;
+    const empty: CloudinaryMapping = { cloudName: "demo", root: "archway-commerce/demo", images: {}, fromFile: false };
+    const stored = (url: string) => storedImageUrl(empty, url);
+    assert.match(stored(SOURCE), /^https:\/\/media\.archway\.example\/demo\/catalog\/[0-9a-f]{16}\.jpg$/);
+    assert.equal(stored(SOURCE), stored(SOURCE));
+    assert.notEqual(stored(SOURCE), stored("https://assets.example.com/b.jpg"));
+    assert.match(stored("https://assets.example.com/a.png?v=1"), /\.png$/);
+    assert.match(stored("https://assets.example.com/a.webp"), /\.webp$/);
+    assert.match(stored("https://assets.example.com/a"), /\.jpg$/);
+    assert.match(stored("https://cdn.shopify.com/s/files/1/a.jpg?v=1"), /^https:\/\/media\.archway\.example\/demo\/catalog\/[0-9a-f]{16}\.jpg$/, "the source host is never stored");
+    assert.equal(placeholderImageUrl("products", "tee-1"), "https://media.archway.example/demo/products/tee-1.jpg");
+  } finally {
+    if (savedPublicUrl === undefined) delete process.env.ARCHWAY_PUBLIC_URL;
+    else process.env.ARCHWAY_PUBLIC_URL = savedPublicUrl;
+  }
+});
+
+test("when ARCHWAY_PUBLIC_URL is set, placeholders point to the engine's /media/demo/ SVG route", () => {
+  const savedPublicUrl = process.env.ARCHWAY_PUBLIC_URL;
   const empty: CloudinaryMapping = { cloudName: "demo", root: "archway-commerce/demo", images: {}, fromFile: false };
-  const stored = (url: string) => storedImageUrl(empty, url);
-  assert.match(stored(SOURCE), /^https:\/\/media\.archway\.example\/demo\/catalog\/[0-9a-f]{16}\.jpg$/);
-  assert.equal(stored(SOURCE), stored(SOURCE));
-  assert.notEqual(stored(SOURCE), stored("https://assets.example.com/b.jpg"));
-  assert.match(stored("https://assets.example.com/a.png?v=1"), /\.png$/);
-  assert.match(stored("https://assets.example.com/a.webp"), /\.webp$/);
-  assert.match(stored("https://assets.example.com/a"), /\.jpg$/);
-  assert.match(stored("https://cdn.shopify.com/s/files/1/a.jpg?v=1"), /^https:\/\/media\.archway\.example\/demo\/catalog\/[0-9a-f]{16}\.jpg$/, "the source host is never stored");
-  assert.equal(placeholderImageUrl("products", "tee-1"), "https://media.archway.example/demo/products/tee-1.jpg");
+  try {
+    process.env.ARCHWAY_PUBLIC_URL = "http://127.0.0.1:4318/";
+    assert.equal(placeholderImageUrl("products", "tee-1"), "http://127.0.0.1:4318/media/demo/products/tee-1.svg");
+    assert.match(storedImageUrl(empty, SOURCE), /^http:\/\/127\.0\.0\.1:4318\/media\/demo\/catalog\/[0-9a-f]{16}\.svg$/);
+
+    process.env.ARCHWAY_PUBLIC_URL = "https://shop.example/commerce///";
+    assert.equal(placeholderImageUrl("content", "hero"), "https://shop.example/commerce/media/demo/content/hero.svg");
+
+    process.env.ARCHWAY_PUBLIC_URL = "javascript:alert(1)";
+    assert.equal(placeholderImageUrl("products", "tee-1"), "https://media.archway.example/demo/products/tee-1.jpg");
+  } finally {
+    if (savedPublicUrl === undefined) delete process.env.ARCHWAY_PUBLIC_URL;
+    else process.env.ARCHWAY_PUBLIC_URL = savedPublicUrl;
+  }
 });
 
 test("a mapping that does not list the image is stale and throws, even when it lists none", () => {

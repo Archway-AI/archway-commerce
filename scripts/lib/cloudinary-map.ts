@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { oraclePath } from "../../conformance/lib/oracle.ts";
+import { settingsFromEnv } from "../../src/shop/settings.ts";
 
 export type ImageKind = "product-image" | "collection-image" | "article-image" | "swatch";
 
@@ -32,8 +33,20 @@ export type CloudinaryMapping = {
   fromFile?: boolean;
 };
 
-/** Where a demo image without a hosted asset points. */
+function demoPublicBaseUrl(): string | null {
+  const raw = settingsFromEnv(process.env).urls.publicUrl?.trim();
+  if (!raw) return null;
+  const parsed = URL.parse(raw);
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  return raw.replace(/\/+$/, "");
+}
+
+/** Where a demo image without a hosted asset points. Serves local SVG placeholders under `/media/demo/` when ARCHWAY_PUBLIC_URL is set. */
 export function placeholderImageUrl(folder: string, slug: string, ext = "jpg"): string {
+  const publicUrl = demoPublicBaseUrl();
+  if (publicUrl) return `${publicUrl}/media/demo/${folder}/${slug}.svg`;
   return `https://media.archway.example/demo/${folder}/${slug}.${ext}`;
 }
 

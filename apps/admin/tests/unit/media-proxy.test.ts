@@ -1,6 +1,7 @@
 // GET /api/media/:orgId/:filename: serves the engine's stored files, passes a video player's byte range on, and serves no other name.
 import { afterEach, expect, test, vi } from "vitest";
 import { GET } from "../../src/app/api/media/[orgId]/[filename]/route.ts";
+import { GET as getDemo } from "../../src/app/api/media/demo/[folder]/[slug]/route.ts";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -29,4 +30,19 @@ test("models are served, any other file name is not", async () => {
   expect((await get(`${FILE}.glb`)).status).toBe(200);
   expect((await get(`${FILE}.usdz`)).status).toBe(200);
   for (const name of [`${FILE}.html`, `${FILE}.svg`, "..%2Fx.mp4"]) expect((await get(name)).status).toBe(404);
+});
+
+test("demo placeholder proxy serves validated SVG paths with strict headers and rejects invalid names", async () => {
+  const upstream = vi.fn<typeof fetch>(async () => new Response("<svg/>", { status: 200, headers: { "content-type": "image/svg+xml; charset=utf-8" } }));
+  vi.stubGlobal("fetch", upstream);
+  const res = await getDemo(new Request("https://admin.example.test/api/media/demo/catalog/abc123.svg"), { params: Promise.resolve({ folder: "catalog", slug: "abc123.svg" }) });
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+  expect(res.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(await res.text()).toBe("<svg/>");
+  for (const [folder, slug] of [["../secret", "a.svg"], ["catalog", "bad.html"], ["catalog", "../x.svg"]] as const) {
+    const bad = await getDemo(new Request("https://admin.example.test/api/media/demo/bad"), { params: Promise.resolve({ folder, slug }) });
+    expect(bad.status).toBe(404);
+  }
 });

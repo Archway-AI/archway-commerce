@@ -42,13 +42,17 @@ services:
         condition: service_completed_successfully
     environment:
       PORT: "4318"
+      NODE_ENV: "${NODE_ENV:-}"
+      ARCHWAY_ENV: "${ARCHWAY_ENV:-local}"
       DATABASE_URL: "postgresql://${POSTGRES_APP_USER:-commerce_app}:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}@db:5432/commerce"
       ARCHWAY_REQUIRE_TENANT_RLS: "${ARCHWAY_REQUIRE_TENANT_RLS:-1}"
       ARCHWAY_PUBLIC_URL: "${ARCHWAY_PUBLIC_URL:-http://127.0.0.1:${COMMERCE_PORT:-4318}}"
       ARCHWAY_ADMIN_TOKEN: "${ARCHWAY_ADMIN_TOKEN:-}"
       ARCHWAY_ADMIN_TOKEN_ORG: "${ARCHWAY_ADMIN_TOKEN_ORG:-}"
       ARCHWAY_SECRETS_KEY: "${ARCHWAY_SECRETS_KEY:-}"
+      ARCHWAY_WEBHOOK_KEY: "${ARCHWAY_WEBHOOK_KEY:-}"
       ARCHWAY_CUSTOMER_SECRET: "${ARCHWAY_CUSTOMER_SECRET:-}"
+      ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "${ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS:-0}"
       ARCHWAY_MEDIA_STORAGE: "${ARCHWAY_MEDIA_STORAGE:-}"
       ARCHWAY_MEDIA_S3_ENDPOINT: "${ARCHWAY_MEDIA_S3_ENDPOINT:-}"
       ARCHWAY_MEDIA_S3_REGION: "${ARCHWAY_MEDIA_S3_REGION:-}"
@@ -62,6 +66,8 @@ services:
       CRON_SECRET: "${CRON_SECRET:-}"
       EMAIL_PROVIDER: "${EMAIL_PROVIDER:-log}"
       EMAIL_FROM: "${EMAIL_FROM:-}"
+    volumes:
+      - media-data:/app/.data
     ports:
       - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
 
@@ -80,9 +86,9 @@ services:
       COMMERCE_ENGINE_URL: "http://app:4318"
       ADMIN_SESSION_SECRET: "${ADMIN_SESSION_SECRET:-}"
       # Plain HTTP cookies. The admin app refuses to start with them unless ADMIN_BASE_URL is a loopback address.
-      # Set ADMIN_COOKIE_INSECURE=0 in .env once an HTTPS proxy serves the admin app.
+      # Set ADMIN_COOKIE_INSECURE=0 and ADMIN_BASE_URL=https://... in .env once an HTTPS proxy serves the admin app.
       ADMIN_COOKIE_INSECURE: "${ADMIN_COOKIE_INSECURE:-1}"
-      ADMIN_BASE_URL: "http://127.0.0.1:${ADMIN_PORT:-3713}"
+      ADMIN_BASE_URL: "${ADMIN_BASE_URL:-http://127.0.0.1:${ADMIN_PORT:-3713}}"
     ports:
       - "127.0.0.1:${ADMIN_PORT:-3713}:3713"
 
@@ -105,3 +111,4 @@ services:
 
 volumes:
   postgres-data:
+  media-data:
