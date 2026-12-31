@@ -1,3 +1,4 @@
+import { privateRoute } from "../../../../lib/private-route.ts";
 // The browser's way to the engine for the INV screens (inventory, transfers, purchase orders, locations). Same rules as /api/admin: the session
 // cookie holds the staff key, writes must be same-origin, and only the listed prefixes pass. Unlike /api/admin it passes the engine's body through,
 // so `userErrors` and a 202 approval body reach the screen.
@@ -9,7 +10,7 @@ import { isSameOriginRequest } from "../../../../lib/same-origin.ts";
 
 const ALLOWED_PREFIXES = new Set(["inventory", "variants", "locations", "purchase-orders", "catalog"]);
 
-async function handle(request: Request, context: { params: Promise<{ path: string[] }> }) {
+async function proxy(request: Request, context: { params: Promise<{ path: string[] }> }) {
   const session = await routeSession();
   if (session instanceof Response) return session;
   if (request.method !== "GET" && request.method !== "HEAD" && !isSameOriginRequest(request)) {
@@ -37,6 +38,7 @@ async function handle(request: Request, context: { params: Promise<{ path: strin
   return NextResponse.json(result.data, { status: result.status });
 }
 
+const handle = privateRoute(proxy);
 export const GET = handle;
 export const POST = handle;
 export const PATCH = handle;

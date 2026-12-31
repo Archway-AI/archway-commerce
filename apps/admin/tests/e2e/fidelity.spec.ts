@@ -19,8 +19,8 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/orders",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Orders" })).toBeVisible();
-        await expect(p.getByRole("columnheader", { name: "Fulfill by" })).toBeVisible();
-        await expect(p.getByRole("columnheader", { name: "Delivery status" })).toBeVisible();
+        await expect(p.getByRole("columnheader", { name: "Fulfillment status" })).toBeVisible();
+        await expect(p.getByRole("columnheader", { name: "Delivery method" })).toBeVisible();
         await expect(p.getByRole("link", { name: "Export" })).toBeVisible();
         await expect(p.getByRole("link", { name: "Create order" })).toBeVisible();
         // Check the bulk actions available alongside cancellation.

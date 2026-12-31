@@ -23,6 +23,7 @@ import {
   type RefundFormLine,
   type RefundQuoteState,
 } from "../../../../../lib/refund-form.ts";
+import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
 import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
 import { FramePage } from "../../../../../components/frame-page.tsx";
 
@@ -65,7 +66,6 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   const [delivery, setDelivery] = useState<Delivery | null>(null);
   const [quoteRetry, setQuoteRetry] = useState(0);
   const quoteNonceRef = useRef(0);
-  const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
   const keyPrefix = `ui-refund-${orderId}`;
   // A held refund for more than is left can no longer be made as sent, so the person may start over.
   const tooLarge = (held: Held) => {
@@ -122,18 +122,6 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
     // the re-read after an unknown outcome must not reset the amounts, so the same refund can be sent again under its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, orderId, currency, quoteRetry]);
-
-  useEffect(() => {
-    if (!confirming) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setConfirming(false);
-        confirmTriggerRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [confirming]);
 
   const quoteFresh = isQuoteFresh(quote, key);
   const recalculating = quote.status === "loading" || quote.key !== key;
@@ -307,7 +295,6 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
               {over && <p role="alert" className="text-xs text-danger">An amount is more than is available for refund.</p>}
               <label className="flex items-center gap-2 text-xs text-fg"><input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} /> Send a notification to {email}</label>
               <button
-                ref={confirmTriggerRef}
                 type="button"
                 className={`${primary} w-full`}
                 disabled={!canRefund}
@@ -321,25 +308,15 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
         </div>
       </div>
 
-      {confirming && quoteFresh && (
-        <div role="dialog" aria-modal="true" aria-labelledby="confirm-refund-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="w-full max-w-sm rounded-[var(--radius-lg)] bg-surface p-5 shadow-lg">
-            <h2 id="confirm-refund-title" className="text-base font-semibold text-fg">Confirm refund</h2>
-            <p className="mt-2 text-sm text-muted">Refund {money(totalMinor)} to {tenders.filter((_, i) => (amounts[i]?.amountMinor ?? 0) > 0).map((t) => (t.gateway ? gatewayLabel(t.gateway) : "the original payment")).join(" and ")} for order #{orderNumber}.</p>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                className={button}
-                onClick={() => { setConfirming(false); confirmTriggerRef.current?.focus(); }}
-                disabled={busy}
-              >
-                Cancel
-              </button>
-              <button type="button" className={primary} onClick={submit} disabled={busy || !quoteFresh}>{busy ? "Refunding…" : `Refund ${money(totalMinor)}`}</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirming && quoteFresh}
+        onOpenChange={setConfirming}
+        title="Confirm refund"
+        description={`Refund ${money(totalMinor)} to ${tenders.filter((_, i) => (amounts[i]?.amountMinor ?? 0) > 0).map((t) => (t.gateway ? gatewayLabel(t.gateway) : "the original payment")).join(" and ")} for order #${orderNumber}.`}
+        confirmLabel={`Refund ${money(totalMinor)}`}
+        busy={busy}
+        onConfirm={submit}
+      />
 
       {delivery && <ReplacementCardDialog card={delivery.card} onDone={dismiss} />}
     </div>

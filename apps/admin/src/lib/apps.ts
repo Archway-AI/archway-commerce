@@ -210,7 +210,7 @@ export function parseUrlLines(text: string): string[] {
 /** Plain words for what the engine says, so no setting name or policy code reaches a merchant. */
 export function plainError(status: number, message: string | null): string {
   const text = message ?? "";
-  if (/ARCHWAY_WEBHOOK_KEY|not configured/i.test(text)) return "Apps are not set up for this store yet. Ask your Archway contact to turn them on.";
+  if (/ARCHWAY_WEBHOOK_KEY|not configured/i.test(text)) return "Apps are not set up for this store yet. Set ARCHWAY_WEBHOOK_KEY on the server and restart the engine.";
   if (status === 401) return "Your session ended. Sign in again.";
   if (status === 403) return text || "Only an owner can do this.";
   if (status >= 500 || status === 503) return "Something went wrong on our side. Try again in a moment.";

@@ -13,6 +13,7 @@ const signIn = async () => {
     method: "POST", headers: { origin: "https://admin.example.test", "content-type": "application/json" }, body: '{"key":"cmk_test"}',
   }));
   expect(res.status).toBe(200);
+  expect(res.headers.get("Cache-Control")).toBe("private, no-store");
   const cookie = res.headers.getSetCookie().find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`))!;
   return { value: decodeURIComponent(cookie.split(";")[0]!.split("=").slice(1).join("=")), maxAge: Number(/Max-Age=(\d+)/i.exec(cookie)?.[1]) };
 };

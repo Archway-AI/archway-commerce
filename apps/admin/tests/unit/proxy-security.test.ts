@@ -2,6 +2,9 @@ import { afterEach, expect, test, vi } from "vitest";
 import { GET, POST } from "../../src/app/api/admin/[...path]/route.ts";
 import { POST as signIn } from "../../src/app/api/auth/sign-in/route.ts";
 import { POST as inventory } from "../../src/app/api/inv/[...path]/route.ts";
+import { POST as addView, DELETE as deleteView } from "../../src/app/api/views/route.ts";
+import { POST as preview } from "../../src/app/api/content-preview/route.ts";
+import { POST as redirects } from "../../src/app/api/admin/redirects/import/route.ts";
 import { GET as slips } from "../../src/app/api/packing-slips/route.ts";
 import { register } from "../../src/instrumentation.ts";
 import { verifyStaffKey } from "../../src/lib/engine.ts";
@@ -26,6 +29,10 @@ test.each([
   ["admin", POST, 14 * 1024 * 1024],
   ["inventory", inventory, 14 * 1024 * 1024],
   ["catalog", catalog, 14 * 1024 * 1024],
+  ["add view", addView, 14 * 1024 * 1024],
+  ["delete view", deleteView, 14 * 1024 * 1024],
+  ["preview", preview, 14 * 1024 * 1024],
+  ["redirects", redirects, 14 * 1024 * 1024],
   ["upload", POST, 26 * 1024 * 1024],
 ] as const)("%s refuses a chunked body one byte over its limit before forwarding", async (name, route, limit) => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
@@ -37,11 +44,12 @@ test.each([
     },
   });
   const init = {
-    method: "POST", body, duplex: "half",
+    method: route === deleteView ? "DELETE" : "POST", body, duplex: "half",
     headers: { origin, "content-type": name === "upload" ? "multipart/form-data; boundary=test" : "application/json" },
   };
   const response = await route(new Request(origin, init), name === "upload" ? context("media", "upload") : context("inventory"));
   expect(response.status).toBe(413);
+  expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -56,10 +64,12 @@ test.each([
     body.set("file", new Blob(["example"]), "example.txt");
     return POST(new Request(origin, { method: "POST", headers: { origin }, body }), context("media", "upload"));
   }],
-] as const)("%s forwards the session with a deadline and rejects redirects", async (_, run) => {
+] as const)("%s forwards the session with a deadline and rejects redirects", async (name, run) => {
   const upstream = vi.fn<typeof fetch>(async () => Response.json({}));
   vi.stubGlobal("fetch", upstream);
-  expect((await run()).status).toBe(200);
+  const response = await run();
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Cache-Control")).toBe(name === "packing slips" ? "no-store" : "private, no-store");
   const init = upstream.mock.calls[0]![1]!;
   expect(new Headers(init.headers).get("x-archway-admin-session")).toBe("session-id");
   expect(init.redirect).toBe("error");

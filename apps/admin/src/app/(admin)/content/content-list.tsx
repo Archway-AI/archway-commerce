@@ -1,5 +1,6 @@
 "use client";
 
+import { ConfirmDialog } from "../../../components/ui/dialog.tsx";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -19,6 +20,7 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
   const [sort, setSort] = useState("Updated");
   const [page, setPage] = useState(1);
   const [showDate, setShowDate] = useState(true);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -52,7 +54,6 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
   // All content areas support bulk deletion (cm.page/article/blog.delete).
   const deleteAction = `cm.${resource === "articles" ? "article" : resource === "blogs" ? "blog" : "page"}.delete`;
   async function deleteSelected() {
-    if (!window.confirm(`Delete ${selected.length} ${selected.length === 1 ? singular : title.toLowerCase()}? This cannot be undone.`)) return;
     setBusy(true);
     const failed: string[] = [];
     let pending = 0;
@@ -67,10 +68,20 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
       setMessage([pending ? "Needs approval from an owner." : "", failed.length ? `Could not delete ${failed.join(", ")}. Reload and try again.` : "", !failed.length && !pending ? "Deleted." : ""].filter(Boolean).join(" "));
       setSelected([]);
       router.refresh();
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setConfirmDelete(false); }
   }
 
   return <div className="cms">
+    <ConfirmDialog
+      open={confirmDelete}
+      onOpenChange={setConfirmDelete}
+      title={`Delete ${selected.length} ${selected.length === 1 ? singular : title.toLowerCase()}?`}
+      description="This cannot be undone."
+      confirmLabel="Delete"
+      danger
+      busy={busy}
+      onConfirm={deleteSelected}
+    />
     <FramePage title={title} /><header className="cms-header"><div className="flex items-center gap-2">
       {area === "blog-posts" && <Link className="cms-button" href="/content/blogs">Manage blogs</Link>}
       <Link className="cms-primary" href={base + "/new"}>Add {singular}</Link>
@@ -82,7 +93,7 @@ export function ContentList({ area, records, now }: { area: ContentArea; records
           <span className="font-medium">{selected.length} selected</span>
           <button disabled={busy} onClick={() => changeVisibility(true)}>Publish</button>
           <button disabled={busy} onClick={() => changeVisibility(false)}>Unpublish</button>
-          <button disabled={busy} data-archway-action={deleteAction} onClick={deleteSelected}>Delete</button>
+          <button disabled={busy} data-archway-action={deleteAction} onClick={() => setConfirmDelete(true)}>Delete</button>
           <button disabled={busy} onClick={() => setSelected([])}>Clear</button>
         </> : <>
           <NativeSelect aria-label="Visibility view" value={view} onChange={e => { setView(e.target.value); setPage(1); }}>

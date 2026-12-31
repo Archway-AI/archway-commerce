@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { POST } from "../../src/app/api/auth/sign-in/route.ts";
 import { verifyStaffKey } from "../../src/lib/engine.ts";
-import { signInClient, trustedProxyHops } from "../../src/lib/sign-in-limit.ts";
+import { signInClient, SIGN_IN_WINDOW_MS, trustedProxyHops } from "../../src/lib/sign-in-limit.ts";
 
 vi.mock("../../src/lib/engine.ts", () => ({
   verifyStaffKey: vi.fn(async () => ({ ok: false, error: "Invalid fixture", status: 401 })),
@@ -47,15 +47,26 @@ test("behind a trusted proxy, an address with 5 refused keys in 10 minutes is an
   }
 });
 
-test("without a trusted proxy the forwarded address is not believed, so nobody can be locked out by naming them", async () => {
+test("direct deployments share a larger failure budget regardless of forwarded addresses", async () => {
   vi.stubEnv("VERCEL", "");
   vi.stubEnv("TRUST_PROXY", "");
   try {
-    const spoofed = () => POST(new Request("https://admin.example.test/api/auth/sign-in", {
-      method: "POST", headers: { origin: "https://admin.example.test", "content-type": "application/json", "x-forwarded-for": "192.0.2.50" }, body: '{"key":"guess"}',
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(SIGN_IN_WINDOW_MS);
+    vi.mocked(verifyStaffKey).mockClear();
+    const spoofed = (i: number) => POST(new Request("https://admin.example.test/api/auth/sign-in", {
+      method: "POST", headers: { origin: "https://admin.example.test", "content-type": "application/json", "x-forwarded-for": `192.0.2.${i}` }, body: '{"key":"guess"}',
     }));
-    for (let i = 0; i < 8; i++) expect((await spoofed()).status).toBe(401);
+    for (let i = 1; i <= 30; i++) expect((await spoofed(i)).status).toBe(401);
+    const blocked = await spoofed(31);
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(blocked.headers.get("Retry-After")).toBe("600");
+    expect(verifyStaffKey).toHaveBeenCalledTimes(30);
+    vi.advanceTimersByTime(SIGN_IN_WINDOW_MS);
+    expect((await spoofed(32)).status).toBe(401);
   } finally {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
   }
 });

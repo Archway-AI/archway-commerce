@@ -86,7 +86,10 @@ export function StorefrontTokenCard({
           {endpointUrl && (
             <dl>
               <Row label="Storefront GraphQL">
-                <span className="break-all font-mono text-xs">{endpointUrl}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="break-all font-mono text-xs text-fg">{endpointUrl}</code>
+                  <CopyButton value={endpointUrl} label="Copy URL" />
+                </div>
               </Row>
             </dl>
           )}

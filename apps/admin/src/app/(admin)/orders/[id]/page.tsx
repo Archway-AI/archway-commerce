@@ -9,12 +9,12 @@ import { RecordVersionProvider } from "../../../../components/record-version.tsx
 import { BUTTON_QUIET, Page } from "../../../../components/page.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
-import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, OrderListResponse, PaymentSchedulesResponse, PostPurchaseOfferView, SubscriptionContractView } from "../../../../lib/engine-types.ts";
+import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, PaymentSchedulesResponse, PostPurchaseOfferView, SubscriptionContractView } from "../../../../lib/engine-types.ts";
 import { awaitsEvidence, canViewFinance, disputeHref, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2 } from "../../../../lib/finance.ts";
 import { financeRead } from "../../../../lib/finance-reads.ts";
 import { extractConversionSummary } from "../../../../lib/conversion-summary.ts";
 import { clockTime, dayHeading, longDateTime } from "../../../../lib/relative.ts";
-import { addressLines, formatMoney, linkedSubscriptionsForOrder, neighbours } from "../../../../lib/format.ts";
+import { addressLines, formatMoney, linkedSubscriptionsForOrder } from "../../../../lib/format.ts";
 import type { MetafieldRow as OrderMetafieldView } from "../../../../lib/inv/catalog.ts";
 import { mediaPreviewUrl } from "../../../../lib/media-list.ts";
 import { exchangeSummary, formatNetBalance, returnStatusMeta, returnTimelineEvents } from "../../../../lib/returns.ts";
@@ -47,9 +47,8 @@ export default async function OrderDetailPage({
   const session = await requireServerSession();
   const { id } = await params;
 
-  const [orderRes, listRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes] = await Promise.all([
+  const [orderRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes] = await Promise.all([
     engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`),
-    engineOrgFetch<OrderListResponse>(session, "/orders?limit=50"),
     engineOrgFetch<{ comments: { id: string; author: { name: string }; message: string; createdAt: string }[] }>(session, `/orders/${encodeURIComponent(id)}/comments?first=100`),
     engineOrgFetch<{ locations: (LocationLike & { fulfillsOnlineOrders?: boolean })[] }>(session, "/locations"),
     getShopTimezone(session),
@@ -161,8 +160,6 @@ export default async function OrderDetailPage({
   timeline.push(...fulfillmentTimeline(order.number, lines, shippedFulfillments, places));
   timeline.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
 
-  // The list is newest first, so the previous record is the newer order and the next is the older one.
-  const near = neighbours(listRes.ok ? listRes.data.orders : [], (o) => o.id === order.id);
   const held = Boolean(order.hold && !order.hold.resolution);
   // The order's attributes (Shopify's note_attributes): the storefront's own, shown to staff only.
   const additionalDetails = splitProperties(order.attributes);
@@ -204,7 +201,6 @@ export default async function OrderDetailPage({
   const itemCount = lines.reduce((n, l) => n + l.quantity, 0);
   const tags = order.tags ?? [];
   const customerName = customer ? ([customer.firstName, customer.lastName].filter(Boolean).join(" ") || customer.email) : null;
-  const orderCount = listRes.ok && customer ? listRes.data.orders.filter((o) => o.email === customer.email).length : 0;
   const hasDiscount = Number(order.totals.discountMinor) > 0 || discounts.length > 0;
   const row = "flex items-baseline justify-between gap-3";
 
@@ -276,8 +272,6 @@ export default async function OrderDetailPage({
         { label: order.status === "closed" ? "Unarchive order" : "Archive order", action: order.status === "closed" ? "cm.order.open" : "cm.order.close", href: "#archive" },
         { label: "Cancel order", action: "cm.order.cancel", href: "#cancel", tone: "danger" },
       ]}
-      prevHref={near.prev ? `/orders/${near.prev.number}` : undefined}
-      nextHref={near.next ? `/orders/${near.next.number}` : undefined}
     >
       <DetailLayout
         main={
@@ -329,7 +323,7 @@ export default async function OrderDetailPage({
                       <ProductThumb url={line.imageUrl ? mediaPreviewUrl(line.imageUrl) : null} alt={line.productTitle} size={36} showPlaceholderIcon={false} />
                       <div className="min-w-0 flex-1 wrap-anywhere">
                         {line.productId ? (
-                          <Link href={`/products/${line.productId}?title=${encodeURIComponent(line.productTitle)}`} prefetch={false} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
+                          <Link href={`/products/${encodeURIComponent(line.productId)}`} prefetch={false} className="font-medium text-fg hover:underline">{line.productTitle}</Link>
                         ) : (
                           <span className="font-medium text-fg">{line.productTitle}</span>
                         )}
@@ -571,8 +565,7 @@ export default async function OrderDetailPage({
               {customer ? (
                 <div className="space-y-2 text-[13px]">
                   <div>
-                    <Link href={`/customers/${customer.id}?email=${encodeURIComponent(customer.email)}`} prefetch={false} className="font-medium text-fg hover:underline">{customerName}</Link>
-                    {orderCount > 0 && <p className="text-xs text-muted">{orderCount} {orderCount === 1 ? "order" : "orders"}</p>}
+                    <Link href={`/customers/${encodeURIComponent(customer.id)}`} prefetch={false} className="font-medium text-fg hover:underline">{customerName}</Link>
                   </div>
                   <div>
                     <p className="text-xs font-semibold text-fg">Contact information</p>

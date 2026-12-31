@@ -1,3 +1,5 @@
+import { dayInZone } from "./home-range.ts";
+
 // Analytics date presets, comparison ranges and delta formatting.
 
 export type DatePresetKey = "today" | "7d" | "30d" | "90d" | "custom";
@@ -23,8 +25,8 @@ export const DATE_PRESETS: readonly { key: DatePresetKey; label: string; days?: 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
 
-export function todayDateString(now = new Date()): string {
-  return now.toISOString().slice(0, 10);
+export function todayDateString(now = new Date(), timezone = "UTC"): string {
+  return dayInZone(timezone, now);
 }
 
 export function shiftCalendarDay(day: string, deltaDays: number): string {
@@ -34,13 +36,14 @@ export function shiftCalendarDay(day: string, deltaDays: number): string {
 export function resolveDateRange(
   params: { preset?: string; from?: string; to?: string },
   now = new Date(),
+  timezone = "UTC",
 ): { preset: DatePresetKey; from: string; to: string } {
-  const validDay = (v?: string) => (v && DAY_RE.test(v) ? v : null);
+  const validDay = (v?: string) => (v && DAY_RE.test(v) && Number.isFinite(Date.parse(v)) ? v : null);
   const explicitFrom = validDay(params.from);
   const explicitTo = validDay(params.to);
 
   if (params.preset === "custom" || (explicitFrom && explicitTo && !params.preset)) {
-    const to = explicitTo ?? todayDateString(now);
+    const to = explicitTo ?? todayDateString(now, timezone);
     const from = explicitFrom ?? shiftCalendarDay(to, -29);
     return { preset: "custom", from: from <= to ? from : to, to };
   }
@@ -49,7 +52,7 @@ export function resolveDateRange(
     params.preset === "today" || params.preset === "7d" || params.preset === "30d" || params.preset === "90d"
       ? params.preset
       : "30d";
-  const to = todayDateString(now);
+  const to = todayDateString(now, timezone);
   const days = DATE_PRESETS.find((p) => p.key === key)?.days ?? 30;
   const from = shiftCalendarDay(to, -(days - 1));
   return { preset: key, from, to };

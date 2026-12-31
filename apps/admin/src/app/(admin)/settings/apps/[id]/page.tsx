@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { LoadError } from "../../../../../components/settings-gate.tsx";
 import { Card, StatusBadge } from "../../../../../components/ui.tsx";
 import type { BadgeTone } from "../../../../../components/ui.tsx";
 import {
@@ -233,10 +234,14 @@ export default async function AppDetailPage({
     );
   }
 
-  const [{ app, scopes }, functionsRes] = await Promise.all([
+  const [result, functionsRes] = await Promise.all([
     loadApp(session, id),
     engineOrgFetch<FunctionsListResponse>(session, "/functions"),
   ]);
+  if ("error" in result) {
+    return <SettingsFrame title="App" back={BACK}><LoadError what="App details" /></SettingsFrame>;
+  }
+  const { app, scopes } = result;
   const appFunctions =
     functionsRes.ok && Array.isArray(functionsRes.data?.functions)
       ? functionsRes.data.functions.filter((fn) => fn.appId === app.id)

@@ -3,6 +3,8 @@
 
 export const SIGN_IN_FAILURES_PER_CLIENT = 5;
 export const SIGN_IN_WINDOW_MS = 10 * 60 * 1000;
+// Without a trusted address, all staff share one budget per process.
+const DIRECT_FAILURES = 30;
 const MAX_CLIENTS = 1000;
 
 export function trustedProxyHops(env: Record<string, string | undefined> = process.env): number {
@@ -41,19 +43,25 @@ export function signInClient(request: Request, env: Record<string, string | unde
   return realIp ?? forwarded;
 }
 
+function failureLimit(client: string | undefined) {
+  return client === undefined ? DIRECT_FAILURES : SIGN_IN_FAILURES_PER_CLIENT;
+}
+
 export class SignInLimiter {
-  readonly #failures = new Map<string, number[]>();
+  readonly #failures = new Map<string | undefined, number[]>();
 
   /** Seconds until `client` may try again: 0 when it may try now. */
-  retryAfterSeconds(client: string): number {
+  retryAfterSeconds(client: string | undefined): number {
     const recent = this.#recent(client);
     const oldest = recent[0];
-    if (recent.length < SIGN_IN_FAILURES_PER_CLIENT || oldest === undefined) return 0;
+    if (recent.length < failureLimit(client) || oldest === undefined) return 0;
     return Math.max(1, Math.ceil((oldest + SIGN_IN_WINDOW_MS - Date.now()) / 1000));
   }
 
-  fail(client: string): void {
+  fail(client: string | undefined): void {
     const recent = [...this.#recent(client), Date.now()];
+    // Concurrent requests can finish after the budget is exhausted.
+    if (recent.length > failureLimit(client)) return;
     this.#failures.delete(client); // re-inserted as the newest, so the oldest client is the first one dropped
     this.#failures.set(client, recent);
     while (this.#failures.size > MAX_CLIENTS) this.#failures.delete(this.#failures.keys().next().value!);
@@ -63,7 +71,7 @@ export class SignInLimiter {
     this.#failures.delete(client);
   }
 
-  #recent(client: string): number[] {
+  #recent(client: string | undefined): number[] {
     const since = Date.now() - SIGN_IN_WINDOW_MS;
     return (this.#failures.get(client) ?? []).filter((t) => t > since);
   }

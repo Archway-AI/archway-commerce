@@ -1,3 +1,4 @@
+import { privateRoute } from "../../../../lib/private-route.ts";
 import { readBoundedBody, SIGN_IN_LIMIT } from "../../../../lib/request-body.ts";
 import { NextResponse } from "next/server";
 import { consoleTokenCookie } from "../../../../lib/console-login.ts";
@@ -6,7 +7,7 @@ import { isSameOriginRequest } from "../../../../lib/same-origin.ts";
 import { sealSession, sessionCookieOptions, sessionEnd } from "../../../../lib/session.ts";
 import { signInClient, signInFailures } from "../../../../lib/sign-in-limit.ts";
 
-export async function POST(request: Request) {
+export const POST = privateRoute(async (request: Request) => {
   if (!isSameOriginRequest(request)) {
     return NextResponse.json({ error: "Cross-site sign-in refused." }, { status: 403 });
   }
@@ -27,7 +28,7 @@ export async function POST(request: Request) {
   const orgId = typeof body?.orgId === "string" ? body.orgId.trim() : undefined;
 
   const client = signInClient(request);
-  const wait = client ? signInFailures.retryAfterSeconds(client) : 0;
+  const wait = signInFailures.retryAfterSeconds(client);
   if (wait) {
     return NextResponse.json({ error: "Too many sign-in attempts failed. Wait a few minutes and try again." }, { status: 429, headers: { "Retry-After": String(wait) } });
   }
@@ -35,7 +36,7 @@ export async function POST(request: Request) {
   const verified = await verifyStaffKey(key, orgId);
   if (!verified.ok) {
     // A key the engine refused counts; an engine that is down or a missing key does not.
-    if (client && (verified.status === 401 || verified.status === 403)) signInFailures.fail(client);
+    if (verified.status === 401 || verified.status === 403) signInFailures.fail(client);
     return NextResponse.json({ error: verified.error }, { status: verified.status });
   }
   if (client) signInFailures.clear(client);
@@ -48,4 +49,4 @@ export async function POST(request: Request) {
   response.cookies.set({ ...sessionCookieOptions(Math.max(0, Math.floor((exp - now) / 1000))), value: sealed });
   response.cookies.set({ ...consoleTokenCookie, value: "", maxAge: 0 });
   return response;
-}
+});

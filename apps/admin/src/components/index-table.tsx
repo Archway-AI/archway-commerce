@@ -66,7 +66,7 @@ export type BulkAction = {
   overflow?: boolean | undefined;
 };
 
-export type CollectionOption = { id: string; title: string; version: number };
+type CollectionOption = { id: string; title: string; version: number };
 
 export type SelectionLink = {
   label: string;
@@ -101,7 +101,6 @@ export type IndexTableProps = {
   selectionLinks?: readonly SelectionLink[] | undefined;
   bulkActions?: readonly BulkAction[] | undefined;
   availableTags?: readonly string[] | undefined;
-  availableCollections?: readonly CollectionOption[] | undefined;
   selectAllConfig?: SelectAllConfig | undefined;
   prevHref?: string | undefined;
   nextHref?: string | undefined;
@@ -159,6 +158,25 @@ export function IndexTable(props: IndexTableProps) {
   const [tagInput, setTagInput] = useState("");
   const [tagFilter, setTagFilter] = useState("");
   const [collectionAction, setCollectionAction] = useState<BulkAction | null>(null);
+  const [collections, setCollections] = useState<CollectionOption[] | "error" | null>(null);
+  useEffect(() => {
+    if (!collectionAction) return;
+    let closed = false;
+    type Collection = { id: string; title: string; version?: number; kind?: string; ruleSet?: unknown };
+    void callAdminApi<{ collections: Collection[] }>("/collections?limit=100")
+      .then(({ ok, data }) => {
+        if (closed) return;
+        if (!ok || !data?.collections) {
+          setCollections("error");
+          return;
+        }
+        setCollections(data.collections
+          .filter((c) => c.kind !== "smart" && !c.ruleSet)
+          .map((c) => ({ id: c.id, title: c.title, version: c.version ?? 1 })));
+      })
+      .catch(() => { if (!closed) setCollections("error"); });
+    return () => { closed = true; };
+  }, [collectionAction]);
   const [collectionId, setCollectionId] = useState("");
   const [collectionFilter, setCollectionFilter] = useState("");
   const [viewBusy, setViewBusy] = useState(false);
@@ -270,7 +288,8 @@ export function IndexTable(props: IndexTableProps) {
     }
     if (a.kind === "collection") {
       setCollectionFilter("");
-      setCollectionId(props.availableCollections?.[0]?.id ?? "");
+      setCollections(null);
+      setCollectionId("");
       setCollectionAction(a);
       return;
     }
@@ -460,8 +479,9 @@ export function IndexTable(props: IndexTableProps) {
   const activeSelectionCount = storeSelection ? storeSelection.items.length : selected.size;
   const filteredCollections = useMemo(() => {
     const needle = collectionFilter.trim().toLowerCase();
-    return (props.availableCollections ?? []).filter((c) => !needle || c.title.toLowerCase().includes(needle));
-  }, [props.availableCollections, collectionFilter]);
+    if (!Array.isArray(collections)) return [];
+    return collections.filter((c) => !needle || c.title.toLowerCase().includes(needle));
+  }, [collections, collectionFilter]);
 
   function selectionLinkHref(link: SelectionLink) {
     const values = storeSelection
@@ -646,7 +666,7 @@ export function IndexTable(props: IndexTableProps) {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                const picked = (props.availableCollections ?? []).find((c) => c.id === collectionId);
+                const picked = filteredCollections.find((c) => c.id === collectionId);
                 if (!picked) return;
                 void executeBulk(collectionAction, undefined, picked);
               }}
@@ -655,12 +675,16 @@ export function IndexTable(props: IndexTableProps) {
                 <Input
                   aria-label="Filter collections"
                   value={collectionFilter}
-                  onChange={(e) => setCollectionFilter(e.target.value)}
+                  onChange={(e) => { setCollectionFilter(e.target.value); setCollectionId(""); }}
                   placeholder="Search manual collections..."
                   className="h-8 text-xs"
                 />
                 <div className="max-h-44 space-y-1 overflow-y-auto rounded-[var(--radius-sm)] border border-line bg-surface-subtle p-2">
-                  {filteredCollections.length === 0 ? (
+                  {collections === null ? (
+                    <p role="status" className="text-xs text-muted">Loading collections…</p>
+                  ) : collections === "error" ? (
+                    <p role="alert" className="banner banner-err">Could not load collections. Close this dialog and try again.</p>
+                  ) : filteredCollections.length === 0 ? (
                     <p className="px-1 py-1 text-xs text-muted">No manual collections found.</p>
                   ) : (
                     filteredCollections.map((col) => (

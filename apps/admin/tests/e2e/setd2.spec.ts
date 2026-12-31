@@ -242,15 +242,15 @@ test.describe("Settings validation, navigation and unsaved edits", () => {
     await page.getByRole("dialog").getByRole("button", { name: "Deactivate", exact: true }).click();
     await expect(page.getByText("Location deactivated.")).toBeVisible();
 
-    const prompts: string[] = [];
-    page.once("dialog", (d) => { prompts.push(d.message()); void d.dismiss(); });
-    await page.getByRole("dialog").getByRole("link", { name: "Done" }).click();
-    await expect.poll(() => prompts.length).toBe(1);
-    expect(prompts[0]).toMatch(/Leave this page\? Changes you made are not saved\./);
+    const done = page.getByRole("dialog").getByRole("link", { name: "Done" });
+    const leave = page.getByRole("dialog", { name: "Leave this page?" });
+    await done.click();
+    await expect(leave).toContainText("Changes you made are not saved.");
+    await leave.getByRole("button", { name: "Cancel" }).click();
     await expect(page).toHaveURL(/\/settings\/locations\/[^/]+$/);
 
-    page.once("dialog", (d) => { void d.accept(); });
-    await page.getByRole("dialog").getByRole("link", { name: "Done" }).click();
+    await done.click();
+    await leave.getByRole("button", { name: "Leave page" }).click();
     await expect(page).toHaveURL(/\/settings\/locations$/);
   });
 });

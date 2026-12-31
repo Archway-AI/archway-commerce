@@ -156,6 +156,8 @@ export function DiscountForm({
           router.refresh();
         }
       }
+    } catch {
+      setFeedback({ kind: "error", message: "Could not confirm the save. Check your connection and reload discounts before trying again." });
     } finally {
       setBusy(null);
     }
@@ -170,7 +172,6 @@ export function DiscountForm({
       const res = await callAdminApi(`/discounts/${discount.id}?expectedVersion=${version}`, {
         method: "DELETE",
       });
-      setConfirmDelete(false);
       if (res.pending) {
         setFeedback({ kind: "pending", ...res.pending });
       } else if (isConflict(res)) {
@@ -181,7 +182,10 @@ export function DiscountForm({
         router.push("/discounts");
         router.refresh();
       }
+    } catch {
+      setFeedback({ kind: "error", message: "Could not confirm deletion. Check your connection and reload discounts before trying again." });
     } finally {
+      setConfirmDelete(false);
       setBusy(null);
     }
   }

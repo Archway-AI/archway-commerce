@@ -1,5 +1,6 @@
 "use client";
 
+import { ConfirmDialog } from "../../../../../../components/ui/dialog.tsx";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { CheckCircle2, AlertTriangle, XCircle, Play } from "lucide-react";
@@ -66,6 +67,7 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
   const v = form.values;
   const err = form.fieldErrors;
   const [action, setAction] = useState<SaveOutcome | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [testEvent, setTestEvent] = useState("checkout_completed");
   const [testDomain, setTestDomain] = useState("");
@@ -109,7 +111,6 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
     setBusy(true);
     try {
       if (method === "DELETE") {
-        if (!window.confirm(`Delete ${pixel.name}? It stops on the checkout at once and cannot be restored.`)) return;
         const res = await callAdminApi(path, { method, body: { expectedVersion: held.pixel } }).catch(() => null);
         if (res?.ok) return router.replace("/settings/customer-events");
         return setAction(saveSettingsResult(res));
@@ -134,10 +135,23 @@ export function PixelForm({ pixel, hasGtm }: { pixel: CustomPixel | null; hasGtm
               {pixel.status === "connected"
                 ? <Button type="button" variant="secondary" disabled={busy || form.dirty} onClick={() => run(`/custom-pixels/${pixel.id}/disconnect`, "POST")}>Disconnect</Button>
                 : <Button type="button" disabled={busy || form.dirty} onClick={() => run(`/custom-pixels/${pixel.id}/connect`, "POST")}>Connect</Button>}
-              <Button type="button" variant="destructive" disabled={busy} onClick={() => run(`/custom-pixels/${pixel.id}`, "DELETE")}>Delete</Button>
+              <Button type="button" variant="destructive" disabled={busy} onClick={() => setConfirmDelete(true)}>Delete</Button>
             </div>
           }
         >
+          <ConfirmDialog
+            open={confirmDelete}
+            onOpenChange={setConfirmDelete}
+            title={`Delete ${pixel.name}?`}
+            description="The pixel stops running at checkout immediately and cannot be restored."
+            confirmLabel="Delete pixel"
+            danger
+            busy={busy}
+            onConfirm={async () => {
+              await run(`/custom-pixels/${pixel.id}`, "DELETE");
+              setConfirmDelete(false);
+            }}
+          />
           {form.dirty ? <p className="text-xs text-muted">Save your changes before you connect or disconnect.</p> : null}
         </SectionCard>
       )}

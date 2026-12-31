@@ -71,7 +71,19 @@ it("shows routing, selectable webhook addresses and tests only usable saved conf
   }
 });
 
-it("hides experimental BYOK preview adapters by default and shows one concise ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1 opt-in note", () => {
+it("keeps active providers visible when experimental options are hidden", () => {
+  const out = html(createElement(PaymentProviderPanel, {
+    status: { ...status, experimentalAdaptersEnabled: false, taxProviders: {} },
+  }));
+  for (const name of ["Avalara", "Zonos DDP", "Signifyd v3"]) {
+    expect(out).toContain(`Test connection for ${name}`);
+  }
+  expect(out).toContain(status.webhooks.signifyd);
+  expect(out).not.toContain("Test connection for NoFraud");
+  expect(out).not.toContain("Test connection for Anrok");
+});
+
+it("hides experimental providers by default and shows one concise ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1 opt-in note", () => {
   const { experimentalAdaptersEnabled: _ignored, ...withoutFlag } = status;
   void _ignored;
   const phase1Status: PaymentProviderStatus = {

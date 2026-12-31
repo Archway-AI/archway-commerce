@@ -55,7 +55,7 @@ vi.mock("../../src/lib/engine.ts", () => ({
             stripe: { checkoutSessionId: null, paymentIntentId: null, chargeId: null },
           },
           lines,
-          discounts: [], paymentTransactions: [], refunds: [], customer: null, edits: [], fulfillments,
+          discounts: [], paymentTransactions: [], refunds: [], customer: { id: "cus-1", firstName: "Ada", lastName: "Lovelace", email, legacyId: "1", phone: null, acceptsMarketing: true, created: "2026-12-01T12:00:00Z" }, edits: [], fulfillments,
         },
       };
     }
@@ -82,6 +82,13 @@ const addressHtml = (out: string, heading: string) => out.slice(out.indexOf(head
 describe("order-scoped reads", () => {
   beforeEach(() => { vi.mocked(engineOrgFetch).mockClear(); });
   afterEach(() => { metafields = []; metafieldError = null; });
+
+  it("links to the customer by ID without reading unrelated orders", async () => {
+    const out = await render();
+    expect(out).toContain('href="/customers/cus-1"');
+    expect(out).not.toContain("?email=");
+    expect(vi.mocked(engineOrgFetch).mock.calls.some(([, path]) => path.startsWith("/orders?"))).toBe(false);
+  });
 
   it("opens a private printable invoice beside the packing slip", async () => {
     const out = await render();

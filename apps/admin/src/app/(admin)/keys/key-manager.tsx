@@ -81,7 +81,6 @@ export function MintedKey({ secret, orgId, apiUrl }: { secret: MintedSecret; org
 }
 
 /**
- * Users and permissions: the people and agent keys of this store, an "Add users" modal that mints one, and a "..." menu per row to revoke it.
  * The secret of a new key is shown once, in the modal, from the mint answer. It lives in this component's state only until the modal is closed:
  * it is never logged, stored or shown again.
  */
@@ -138,13 +137,15 @@ export function KeyManager({
       const body = kind === "person" ? { kind, role, display: name } : { kind, display: name, onBehalfOf: onBehalfOf || people[0]?.id };
       const res = await callAdminApi<{ id: string; key?: string }>("/keys", { method: "POST", body });
       if (res.pending) setMintFeedback({ kind: "pending", ...res.pending });
-      else if (!res.ok || !res.data) setMintFeedback({ kind: "error", message: res.error ?? "Could not add the user." });
+      else if (!res.ok || !res.data) setMintFeedback({ kind: "error", message: res.error ?? "Could not create the key." });
       else {
         setFeedback({ kind: "ok", message: `Added "${name}".` });
         router.refresh();
         if (res.data.key) setSecret({ display: name, key: res.data.key, kind });
         else closeAdd();
       }
+    } catch {
+      setMintFeedback({ kind: "error", message: "Could not confirm key creation. Check your connection and refresh the key list before trying again." });
     } finally {
       setBusy(null);
     }
@@ -161,6 +162,8 @@ export function KeyManager({
         setFeedback({ kind: "ok", message: `Revoked "${k.display}" (${res.data?.revoked ?? 1} key${res.data?.revoked === 1 ? "" : "s"}).` });
         router.refresh();
       }
+    } catch {
+      setFeedback({ kind: "error", message: "Could not confirm revocation. Check your connection and refresh the key list before trying again." });
     } finally {
       setBusy(null);
       setRevoking(null);
@@ -235,7 +238,7 @@ export function KeyManager({
               <DialogFooter>
                 <button type="button" onClick={closeAdd} className={BUTTON_SECONDARY}>Cancel</button>
                 <button type="submit" disabled={busy !== null || !display.trim() || (kind === "agent" && !people.length)} data-archway-action="cm.key.mint" className={BUTTON_PRIMARY}>
-                  {busy === "mint" ? "Adding…" : kind === "agent" ? "Add agent" : "Add user"}
+                  {busy === "mint" ? "Adding…" : kind === "agent" ? "Add agent key" : "Add key"}
                 </button>
               </DialogFooter>
             </form>
@@ -246,10 +249,10 @@ export function KeyManager({
       <GovernedFeedback feedback={feedback} />
 
       <SectionCard>
-        {error ? <div role="alert" className="banner banner-err">Could not load users: {error}</div> : (
+        {error ? <div role="alert" className="banner banner-err">Could not load keys: {error}</div> : (
           <>
             <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
-              <TabsList aria-label="Filter users">
+              <TabsList aria-label="Filter keys">
                 {TABS.map((t) => <TabsTrigger key={t.id} value={t.id}>{t.label}</TabsTrigger>)}
               </TabsList>
             </Tabs>
@@ -257,7 +260,7 @@ export function KeyManager({
               <table className="w-full table-fixed border-collapse text-left text-sm sm:table-auto" data-testid="keys-table">
                 <thead>
                   <tr className="border-b border-line text-xs text-muted">
-                    <th scope="col" className="pb-2 pr-3 font-medium">User</th>
+                    <th scope="col" className="pb-2 pr-3 font-medium">Key</th>
                     <th scope="col" className="pb-2 pr-3 font-medium">Status</th>
                     <th scope="col" className="pb-2 pr-3 font-medium">Role</th>
                     <th scope="col" className="w-10 pb-2"><span className="sr-only">Actions</span></th>
@@ -295,7 +298,7 @@ export function KeyManager({
                 </tbody>
               </table>
             </div>
-            {shown.length === 0 && <p className="py-4 text-center text-sm text-muted">{tab === "agents" ? "No agent keys yet." : "No users to show."}</p>}
+            {shown.length === 0 && <p className="py-4 text-center text-sm text-muted">{tab === "agents" ? "No agent keys yet." : "No keys to show."}</p>}
           </>
         )}
       </SectionCard>

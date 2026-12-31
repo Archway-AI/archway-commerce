@@ -16,7 +16,7 @@ export async function loadApps(session: SessionData): Promise<Loaded> {
   return { apps: appsRes.data.apps, scopes: scopesRes.ok ? scopesRes.data.scopes : [], error: null };
 }
 
-export async function loadApp(session: SessionData, urlId: string): Promise<{ app: AppView; scopes: ScopeView[] }> {
+export async function loadApp(session: SessionData, urlId: string): Promise<{ app: AppView; scopes: ScopeView[] } | { error: string }> {
   if (!/^\d{1,18}$/.test(urlId)) notFound();
   const [appRes, scopesRes] = await Promise.all([
     engineOrgFetch<AppResponse>(session, `/apps/${urlId}`),
@@ -24,7 +24,7 @@ export async function loadApp(session: SessionData, urlId: string): Promise<{ ap
   ]);
   if (!appRes.ok) {
     if (appRes.status === 404) notFound();
-    throw new Error(plainError(appRes.status, appRes.error));
+    return { error: plainError(appRes.status, appRes.error) };
   }
   return { app: appRes.data.app, scopes: scopesRes.ok ? scopesRes.data.scopes : [] };
 }

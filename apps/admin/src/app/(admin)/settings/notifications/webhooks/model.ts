@@ -219,7 +219,7 @@ export function requestFor(op: WebhookOp): EngineRequest | { problem: string } {
 /** The engine's refusal in words a merchant can act on: field names become what the form calls them, and no address or setting name shows. */
 export function plainWebhookError(status: number, message: string | null): string {
   const text = (message ?? "").trim();
-  if (/ARCHWAY_WEBHOOK_KEY|not configured/i.test(text)) return "Webhooks are not set up for this store yet. Ask your Archway contact to turn them on.";
+  if (/ARCHWAY_WEBHOOK_KEY|not configured/i.test(text)) return "Webhooks are not set up for this store yet. Set ARCHWAY_WEBHOOK_KEY on the server and restart the engine.";
   if (status === 401) return "Your session ended. Sign in again.";
   if (status === 403) return /owner/i.test(text) ? "Only an owner can do this." : text || "Only an owner can do this.";
   if (status >= 500) return "Something went wrong on our side. Try again in a moment.";

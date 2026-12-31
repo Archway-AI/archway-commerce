@@ -1,5 +1,6 @@
 "use client";
 
+import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
 import { SimpleSelect } from "../../../../components/ui/select.tsx";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
@@ -18,6 +19,7 @@ export function DigitalAssetsCard({ variants, assets }: { variants: VariantChoic
   const [form, setForm] = useState<DigitalForm>(blankDigitalForm);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [deleting, setDeleting] = useState<DigitalAssetView | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const selected = variants.some((v) => v.id === variantId) ? variantId : (variants[0]?.id ?? "");
   const files = assets[selected] ?? [];
@@ -71,6 +73,21 @@ export function DigitalAssetsCard({ variants, assets }: { variants: VariantChoic
       </div>
       <div className="px-4 py-3">
         <NoticeBanner notice={notice} />
+        {deleting && (
+          <ConfirmDialog
+            open
+            onOpenChange={() => setDeleting(null)}
+            title={`Delete ${deleting.filename}?`}
+            description="Buyers’ download links for this file will stop working."
+            danger
+            busy={busy}
+            confirmLabel="Delete file"
+            onConfirm={async () => {
+              await call(`/variants/${selected}/digital-assets/${deleting.id}`, { method: "DELETE" }, `Deleted ${deleting.filename}.`);
+              setDeleting(null);
+            }}
+          />
+        )}
         {files.length === 0 ? <p className="text-sm text-muted">No files attached{multi ? " to this variant" : ""} yet.</p> : null}
         <ul data-testid="digital-assets">
           {files.map((a) => (
@@ -85,9 +102,7 @@ export function DigitalAssetsCard({ variants, assets }: { variants: VariantChoic
                 disabled={busy}
                 aria-label={`Delete ${a.filename}`}
                 data-archway-action="cm.digital_asset.delete"
-                onClick={() => {
-                  if (window.confirm(`Delete ${a.filename}? Buyers' download links for it stop working.`)) void call(`/variants/${selected}/digital-assets/${a.id}`, { method: "DELETE" }, `Deleted ${a.filename}.`);
-                }}
+                onClick={() => setDeleting(a)}
               >
                 <Trash2 className="size-3.5" aria-hidden />
                 Delete

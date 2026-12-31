@@ -1,5 +1,6 @@
 "use client";
 
+import { ConfirmDialog } from "../../../../components/ui/dialog.tsx";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -44,6 +45,7 @@ export function CustomReportBuilder({ fields, report }: { fields: CustomReportFi
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const sequence = useRef(0);
 
@@ -83,10 +85,12 @@ export function CustomReportBuilder({ fields, report }: { fields: CustomReportFi
   }
 
   async function remove() {
-    if (!report || !window.confirm(`Delete "${report.name}"? This cannot be undone.`)) return;
+    if (!report) return;
     setBusy(true);
-    const res = await callAdminApi(`/reports/custom/${report.id}`, { method: "DELETE", body: {} });
+    const res = await callAdminApi(`/reports/custom/${report.id}`, { method: "DELETE", body: {} }).catch(() => null);
     setBusy(false);
+    setConfirmDelete(false);
+    if (!res) { setFeedback({ kind: "error", message: "Could not confirm deletion. Reload your reports to check." }); return; }
     if (res.pending) { setFeedback({ kind: "pending", requestId: res.pending.requestId, reason: res.pending.reason, level: res.pending.level }); return; }
     if (!res.ok) { setFeedback({ kind: "error", message: res.error ?? "The report was not deleted." }); return; }
     router.push("/reports");
@@ -101,6 +105,18 @@ export function CustomReportBuilder({ fields, report }: { fields: CustomReportFi
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
       <div className="space-y-4">
+        {report && (
+          <ConfirmDialog
+            open={confirmDelete}
+            onOpenChange={setConfirmDelete}
+            title={`Delete “${report.name}”?`}
+            description="This cannot be undone."
+            confirmLabel="Delete report"
+            danger
+            busy={busy}
+            onConfirm={remove}
+          />
+        )}
         <Card title="Report">
           <div className="space-y-3">
             <div>
@@ -236,7 +252,7 @@ export function CustomReportBuilder({ fields, report }: { fields: CustomReportFi
               <a className={BUTTON_SECONDARY} href={`/api/admin/reports/custom/${report.id}/run.csv`} download>
                 <Download className="size-4" aria-hidden="true" /> Export CSV
               </a>
-              <button type="button" className={BUTTON_SECONDARY} disabled={busy} onClick={remove}>
+              <button type="button" className={BUTTON_SECONDARY} disabled={busy} onClick={() => setConfirmDelete(true)}>
                 <Trash2 className="size-4" aria-hidden="true" /> Delete
               </button>
             </>

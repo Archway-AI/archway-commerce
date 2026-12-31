@@ -275,7 +275,7 @@ describe("app addresses and words", () => {
 
 describe("plainError", () => {
   it("never passes a setting name through", () => {
-    expect(plainError(409, "Apps need ARCHWAY_WEBHOOK_KEY on this server")).toBe("Apps are not set up for this store yet. Ask your Archway contact to turn them on.");
+    expect(plainError(409, "Apps need ARCHWAY_WEBHOOK_KEY on this server")).toBe("Apps are not set up for this store yet. Set ARCHWAY_WEBHOOK_KEY on the server and restart the engine.");
     expect(plainError(409, "Apps are not configured on this server")).toMatch(/not set up/);
   });
   it("keeps the engine's plain sentence for a refusal and says something for the rest", () => {

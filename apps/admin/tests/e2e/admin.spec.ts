@@ -323,10 +323,12 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Description is a rich-text editor (contenteditable) since 0e382f6d, so it has text, not a value.
     await expect(page.getByLabel("Description", { exact: true })).toHaveText("");
     await page.getByLabel("Description", { exact: true }).fill("Soft 100% merino knit.");
-    const dialogs: string[] = [];
-    page.once("dialog", (d) => { dialogs.push(d.message()); void d.dismiss(); });
-    await page.getByRole("link", { name: "Products", exact: true }).first().click();
-    await expect.poll(() => dialogs.length).toBe(1);
+    const productsLink = page.getByRole("link", { name: "Products", exact: true }).first();
+    await productsLink.click();
+    const leaveDialog = page.getByRole("dialog", { name: "Leave this page?" });
+    await expect(leaveDialog).toContainText("Changes you made are not saved.");
+    await leaveDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(productsLink).toBeFocused();
     await expect(page).toHaveURL(/\/products\/[0-9a-f-]+/);
     await page.getByTestId("save-bar").getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Saved product changes" })).toBeVisible();
