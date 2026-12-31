@@ -5,11 +5,13 @@ import type { ReactNode } from "react";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
 import { Pill, Row, SectionCard, SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
+import type { StorefrontTokenStatusResponse } from "../../../../../lib/engine-types.ts";
 import type { SettingsPageView } from "../../../../../lib/settings-types.ts";
 import { BackupsPanel, type BackupsView } from "./backups-panel.tsx";
 import { CheckButton } from "./check-button.tsx";
 import { PaymentProviderPanel, type PaymentProviderStatus } from "./payment-provider-panel.tsx";
 import { PlatformForm } from "./platform-form.tsx";
+import { StorefrontTokenCard } from "./storefront-token-card.tsx";
 import { UcpPlatforms, type UcpPlatform } from "./ucp-platforms.tsx";
 
 export const metadata: Metadata = { title: "Archway Commerce settings" };
@@ -26,7 +28,7 @@ type Status = {
     discovery: { ucpProfile: string | null; ucpMcp: string | null; acp?: string | null };
     testPaymentVaultEnabled: boolean; activePlatforms: number; recentAgentCheckouts: { days: number; count: number };
   };
-  "api-access": { endpoints: Record<"adminApi" | "adminGraphql" | "customerAccountMcp" | "ucpMcp", string | null> };
+  "api-access": { endpoints: Record<"adminApi" | "adminGraphql" | "customerAccountMcp" | "ucpMcp", string | null> & { storefrontGraphql?: string | null } };
   data: { exports: string[] };
 };
 
@@ -35,7 +37,11 @@ const Address = ({ value }: { value: string | null }) =>
 
 /** What a page shows above its settings cards, from the page's status. */
 /** What the engine answered besides the page itself: the registered agent platforms and the store backups (null when a read failed). */
-type Extras = { platforms: UcpPlatform[] | null; backups: BackupsView | null };
+type Extras = {
+  platforms: UcpPlatform[] | null;
+  backups: BackupsView | null;
+  storefrontToken: StorefrontTokenStatusResponse | null;
+};
 
 function before(view: SettingsPageView, extras: Extras, isOwner: boolean): ReactNode {
   switch (view.id) {
@@ -142,6 +148,11 @@ function before(view: SettingsPageView, extras: Extras, isOwner: boolean): React
       const s = view.status as Status["api-access"];
       return (
         <>
+          <StorefrontTokenCard
+            initial={extras.storefrontToken}
+            isOwner={isOwner}
+            fallbackEndpointUrl={s.endpoints.storefrontGraphql ?? null}
+          />
           <SectionCard title="API and agent keys" description="Programmatic keys for scripts and agents that use the Admin API. Staff and roles are managed separately in Users and permissions.">
             {isOwner ? (
               <Link href="/keys" className="text-sm font-medium text-fg underline underline-offset-4">Manage API and agent keys</Link>
@@ -192,11 +203,16 @@ export default async function ArchwaySettingsPage({ params }: { params: Promise<
   // Only the Archway Commerce pages with cards live here; every other page has its own address.
   if (view.href !== `/settings/archway/${page}`) notFound();
   const isOwner = gate.session.principal.role === "owner";
-  const [platforms, backups] = await Promise.all([
+  const [platforms, backups, storefrontToken] = await Promise.all([
     view.id === "agentic" ? engineOrgFetch<{ platforms: UcpPlatform[] }>(gate.session, "/ucp/platforms") : null,
     view.id === "data" && isOwner ? engineOrgFetch<BackupsView>(gate.session, "/backups") : null,
+    view.id === "api-access" && isOwner ? engineOrgFetch<StorefrontTokenStatusResponse>(gate.session, "/storefront-token") : null,
   ]);
-  const extras: Extras = { platforms: platforms?.ok ? platforms.data.platforms : null, backups: backups?.ok ? backups.data : null };
+  const extras: Extras = {
+    platforms: platforms?.ok ? platforms.data.platforms : null,
+    backups: backups?.ok ? backups.data : null,
+    storefrontToken: storefrontToken?.ok ? storefrontToken.data : null,
+  };
 
   return (
     <SettingsFrame title={view.title} subtitle={view.hint}>

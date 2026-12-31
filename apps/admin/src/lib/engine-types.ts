@@ -1785,6 +1785,18 @@ export type AppWriteResponse = {
   created?: boolean;
 };
 
+export type StorefrontTokenStatusResponse = {
+  configured: boolean;
+  endpointUrl: string | null;
+  apiVersion: string;
+};
+
+export type StorefrontTokenRotateResponse = {
+  token?: string;
+  endpointUrl: string | null;
+  apiVersion: string;
+};
+
 export type AbandonedCheckoutRecoveryStatus = "not_recovered" | "recovered";
 export type AbandonedCheckoutEmailStatus = "not_sent" | "scheduled" | "sent" | "failed";
 export type AbandonedCheckoutRecoveredVia = "payment_recovery" | "reminder" | "subsequent_order";

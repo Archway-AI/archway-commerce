@@ -92,11 +92,55 @@ describe("signInClient and TRUST_PROXY_HOPS", () => {
     expect(signInClient(reqWith({ "x-forwarded-for": " , , " }), { TRUST_PROXY: "true" })).toBeUndefined();
   });
 
-  test("prefers X-Real-IP over X-Forwarded-For regardless of TRUST_PROXY_HOPS", () => {
+  test("with explicit TRUST_PROXY=true, ignores attacker-supplied X-Real-IP when X-Forwarded-For is present and falls back to X-Real-IP only when absent", () => {
     const req = reqWith({
       "x-real-ip": " 198.51.100.77 ",
       "x-forwarded-for": "1.1.1.1, 203.0.113.42, 10.0.0.5",
     });
-    expect(signInClient(req, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "2" })).toBe("198.51.100.77");
+    expect(signInClient(req, { TRUST_PROXY: "true" })).toBe("10.0.0.5");
+    expect(signInClient(req, { TRUST_PROXY: "true", TRUST_PROXY_HOPS: "2" })).toBe("203.0.113.42");
+    expect(signInClient(req, { TRUST_PROXY: "1", TRUST_PROXY_HOPS: "2" })).toBe("203.0.113.42");
+    expect(signInClient(reqWith({ "x-forwarded-for": " , , ", "x-real-ip": "198.51.100.77" }), { TRUST_PROXY: "true" })).toBeUndefined();
+    expect(signInClient(reqWith({ "x-real-ip": " 198.51.100.77 " }), { TRUST_PROXY: "true" })).toBe("198.51.100.77");
+  });
+
+  test("in Vercel mode (TRUST_PROXY unset, VERCEL set), prefers X-Real-IP and falls back to right-to-left X-Forwarded-For", () => {
+    const req = reqWith({
+      "x-real-ip": " 198.51.100.77 ",
+      "x-forwarded-for": "1.1.1.1, 203.0.113.42, 10.0.0.5",
+    });
+    expect(signInClient(req, { VERCEL: "1" })).toBe("198.51.100.77");
+    expect(signInClient(req, { VERCEL: "1", TRUST_PROXY_HOPS: "2" })).toBe("198.51.100.77");
+    const noRealIp = reqWith({ "x-forwarded-for": "1.1.1.1, 203.0.113.42, 10.0.0.5" });
+    expect(signInClient(noRealIp, { VERCEL: "1" })).toBe("10.0.0.5");
+    expect(signInClient(noRealIp, { VERCEL: "1", TRUST_PROXY_HOPS: "2" })).toBe("203.0.113.42");
+  });
+
+  test("rotating spoofed X-Real-IP under TRUST_PROXY=true does not bypass the 5-failure rate limit", async () => {
+    vi.stubEnv("TRUST_PROXY", "true");
+    vi.stubEnv("TRUST_PROXY_HOPS", "1");
+    vi.stubEnv("VERCEL", "");
+    try {
+      vi.mocked(verifyStaffKey).mockClear();
+      const attempt = (spoofedRealIp: string) =>
+        POST(new Request("https://admin.example.test/api/auth/sign-in", {
+          method: "POST",
+          headers: {
+            origin: "https://admin.example.test",
+            "content-type": "application/json",
+            "x-real-ip": spoofedRealIp,
+            "x-forwarded-for": "198.51.100.1, 203.0.113.88",
+          },
+          body: '{"key":"guess"}',
+        }));
+      for (let i = 0; i < 5; i += 1) {
+        expect((await attempt(`192.0.2.${i + 1}`)).status).toBe(401);
+      }
+      const blocked = await attempt("192.0.2.250");
+      expect(blocked.status).toBe(429);
+      expect(verifyStaffKey).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

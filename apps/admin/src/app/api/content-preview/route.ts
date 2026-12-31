@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
-import { engineBaseUrl, engineOrgFetch } from "@/lib/engine.ts";
-import { routeSession } from "@/lib/principal.ts";
-import { isSameOriginRequest } from "@/lib/same-origin.ts";
+import { engineBaseUrl, engineOrgFetch } from "../../../lib/engine.ts";
+import { routeSession } from "../../../lib/principal.ts";
+import { isSameOriginRequest } from "../../../lib/same-origin.ts";
 
 export async function POST(request: Request) {
   const session = await routeSession("Sign in to preview content.");
@@ -19,7 +19,12 @@ export async function POST(request: Request) {
   }
   const url = new URL(`${engineBaseUrl()}/content/preview/${encodeURIComponent(session.principal.orgId)}`);
   url.searchParams.set("token", result.data.token);
-  const response = await fetch(url, { cache: "no-store", redirect: "error" });
+  let response: Response;
+  try {
+    response = await fetch(url, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15_000) });
+  } catch {
+    return NextResponse.json({ error: "Commerce engine is unreachable." }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
   return NextResponse.json(response.ok ? await response.json() : { error: "Preview expired. Try again." }, {
     status: response.status, headers: { "Cache-Control": "no-store" },
   });

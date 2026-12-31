@@ -12,23 +12,33 @@ export function trustedProxyHops(env: Record<string, string | undefined> = proce
   return Number.isSafeInteger(parsed) && parsed <= 16 ? parsed : 1;
 }
 
-/**
- * The caller's address when a proxy that overwrites x-real-ip / x-forwarded-for sits in front (Vercel; TRUST_PROXY=true elsewhere), else undefined:
- * those headers are the caller's own words without one, and counting by them would let a stranger lock someone else out.
- * When X-Real-IP is absent, selects right-to-left using TRUST_PROXY_HOPS (default 1) so attacker-controlled leftmost X-Forwarded-For values cannot spoof it.
- */
-export function signInClient(request: Request, env: Record<string, string | undefined> = process.env): string | undefined {
-  const set = env.TRUST_PROXY?.trim().toLowerCase();
-  const trusted = set === "true" || set === "1" ? true : set === "false" || set === "0" ? false : Boolean(env.VERCEL);
-  if (!trusted) return undefined;
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const forwarded = request.headers.get("x-forwarded-for");
+function forwardedClient(forwarded: string | null, env: Record<string, string | undefined>): string | undefined {
   if (!forwarded) return undefined;
   const parts = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
   if (parts.length === 0) return undefined;
   const hops = trustedProxyHops(env);
   return parts[Math.max(0, parts.length - hops)];
+}
+
+/**
+ * The caller's address when a proxy sits in front (TRUST_PROXY=true/1 or Vercel Edge), else undefined.
+ * Explicit TRUST_PROXY selects right-to-left from X-Forwarded-For using TRUST_PROXY_HOPS first so
+ * attacker-supplied X-Real-IP headers cannot spoof the client, falling back to X-Real-IP only when
+ * X-Forwarded-For is absent. Vercel mode prefers Vercel's authoritative X-Real-IP first.
+ */
+export function signInClient(request: Request, env: Record<string, string | undefined> = process.env): string | undefined {
+  const set = env.TRUST_PROXY?.trim().toLowerCase();
+  const explicitProxy = set === "true" || set === "1";
+  const vercel = !explicitProxy && set !== "false" && set !== "0" && Boolean(env.VERCEL);
+  if (!explicitProxy && !vercel) return undefined;
+  const realIp = request.headers.get("x-real-ip")?.trim() || undefined;
+  const rawForwarded = request.headers.get("x-forwarded-for");
+  const forwarded = forwardedClient(rawForwarded, env);
+  if (explicitProxy) {
+    if (rawForwarded !== null) return forwarded;
+    return realIp;
+  }
+  return realIp ?? forwarded;
 }
 
 export class SignInLimiter {
