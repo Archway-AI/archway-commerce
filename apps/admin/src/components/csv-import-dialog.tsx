@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import { Download, Upload } from "lucide-react";
+import { CustomerImportPreview } from "./customer-import-preview.tsx";
 import { callAdminApi } from "./governed-notice.tsx";
 import { BUTTON_SECONDARY } from "./page.tsx";
 import { Button } from "./ui/button.tsx";
@@ -24,7 +25,7 @@ import {
   sampleCsvFor,
   type CsvImportResource,
   type ParsedCsvResult,
-  type ParsedCustomerImport,
+  type CustomerCsvResult,
   type ParsedProductImport,
 } from "../lib/csv-import.ts";
 
@@ -50,6 +51,7 @@ export function CsvImportDialogButton({
   action?: string;
 }) {
   const router = useRouter();
+  const fileRevision = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(false);
   const [fileName, setFileName] = useState("");
@@ -61,7 +63,7 @@ export function CsvImportDialogButton({
   const [submittedCount, setSubmittedCount] = useState(0);
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null);
   const [parsedProducts, setParsedProducts] = useState<ParsedCsvResult<ParsedProductImport> | null>(null);
-  const [parsedCustomers, setParsedCustomers] = useState<ParsedCsvResult<ParsedCustomerImport> | null>(null);
+  const [parsedCustomers, setParsedCustomers] = useState<CustomerCsvResult | null>(null);
 
   const parsed = resource === "products" ? parsedProducts : parsedCustomers;
   const reviewingCustomers = resource === "customers" && Boolean(parsedCustomers?.items.length);
@@ -70,6 +72,8 @@ export function CsvImportDialogButton({
   const reviewing = resource === "products" && validCount > 0 && !outcome;
 
   function resetState() {
+    fileRevision.current++;
+    if (resource === "customers") setOverwrite(false);
     setFileName("");
     setFileError(null);
     setProgress(null);
@@ -86,6 +90,8 @@ export function CsvImportDialogButton({
   }
 
   async function handleFile(file: File | null | undefined) {
+    const revision = ++fileRevision.current;
+    if (resource === "customers") setOverwrite(false);
     submitted.current.clear();
     setSubmittedCount(0);
     setOutcome(null);
@@ -102,7 +108,14 @@ export function CsvImportDialogButton({
     }
 
     setFileName(file.name);
-    const text = await file.text();
+    let text: string;
+    try {
+      text = await file.text();
+    } catch {
+      if (revision === fileRevision.current) setFileError("Could not read this file. Choose another CSV file.");
+      return;
+    }
+    if (revision !== fileRevision.current) return;
     if (resource === "products") {
       setParsedProducts(parseProductsCsv(text, shopCurrency));
     } else {
@@ -228,6 +241,14 @@ export function CsvImportDialogButton({
     }
   }
 
+  const overwriteCheckbox = (
+    <SharedCheckbox
+      checked={overwrite}
+      disabled={busy}
+      onCheckedChange={selectedValue => setOverwrite(selectedValue === true)}
+      className="mt-0.5 size-4"
+    />
+  );
   const upload = (
             <div className="rounded-[var(--radius-md)] border border-dashed border-line-strong bg-surface-strong/40 p-4 text-center">
               <input
@@ -290,40 +311,28 @@ export function CsvImportDialogButton({
       </button>
 
       <Dialog open={open} onOpenChange={handleOpenChange}>
-        <DialogContent className={reviewing ? "max-w-2xl" : "max-w-xl"}>
+        <DialogContent className={reviewing || reviewingCustomers ? "max-w-2xl" : "max-w-xl"}>
           <DialogHeader>
             <DialogTitle>Import {entityPlural}{resource !== "products" && resource !== "customers" && " by CSV"}</DialogTitle>
-            <DialogDescription>
-              {reviewing ? "Review the products from your CSV before importing." : reviewingCustomers ? `Review ${fileName}. Email matches are checked during import.` :
+            <DialogDescription className="wrap-anywhere">
+              {reviewing ? "Review the products from your CSV before importing." : reviewingCustomers ? `Review ${fileName}. New and existing customers are identified during import.` :
                 `Upload a CSV file matching Archway or Shopify ${entityPlural} columns (up to ${MAX_CSV_ROWS} rows per file).`}
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 px-4 py-4 text-[13px]">
-            {reviewingCustomers ? (
-              <dl className="space-y-2 [&_div]:flex [&_div]:justify-between">
-                <div><dt>New customers</dt><dd>Not known</dd></div>
-                <div><dt>Existing customers</dt><dd>Not known</dd></div>
-              </dl>
-            ) : !reviewing && upload}
-            <label className="flex items-start gap-2 text-fg">
-              <SharedCheckbox
-                checked={overwrite}
-                disabled={busy}
-                onCheckedChange={selectedValue => setOverwrite(selectedValue === true)}
-                className="mt-0.5 size-4"
-              />
-              <span>
-                {resource === "products"
-                  ? "Overwrite existing products with matching handles"
-                  : "Replace details for matching email addresses"}
-                <span className="block text-xs text-muted">
-                  {resource === "products"
-                    ? "Updates title, status, description, vendor, type, tags, and SEO fields on matching products."
-                    : "Updates profile details, tags, notes, and marketing consent on matching customers."}
+          <div className="space-y-4 px-4 py-4 text-[13px] wrap-anywhere">
+            {!reviewingCustomers && !reviewing && upload}
+            {resource === "products" && (
+              <label className="flex items-start gap-2 text-fg">
+                {overwriteCheckbox}
+                <span>
+                  Overwrite existing products with matching handles
+                  <span className="block text-xs text-muted">
+                    Updates title, status, description, vendor, type, tags, and SEO fields on matching products.
+                  </span>
                 </span>
-              </span>
-            </label>
+              </label>
+            )}
 
             {resource === "customers" && <p className="text-xs text-muted">Previously erased customers cannot be imported. Only valid rows will be submitted.</p>}
             {fileError && (
@@ -369,41 +378,8 @@ export function CsvImportDialogButton({
                   </div>
                 )}
 
-                {resource === "customers" && parsedCustomers && parsedCustomers.items.length > 0 && (
-                  <Disclosure summary="More">
-                    {upload}
-                  <div className="min-w-0 max-w-full overflow-x-auto rounded-[var(--radius-sm)] border border-line">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-line bg-surface-strong/50 text-muted">
-                          <th className="px-2.5 py-1.5">Name</th>
-                          <th className="px-2.5 py-1.5">Email</th>
-                          <th className="px-2.5 py-1.5">Marketing</th>
-                          <th className="px-2.5 py-1.5 text-right">Tags</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-line">
-                        {parsedCustomers.items.slice(0, 5).map((c) => (
-                          <tr key={c.email}>
-                            <td className="px-2.5 py-1.5 font-medium text-fg">{c.displayName}</td>
-                            <td className="px-2.5 py-1.5 text-muted">{c.email}</td>
-                            <td className="px-2.5 py-1.5">
-                              {c.marketingState === "SUBSCRIBED"
-                                ? "Subscribed"
-                                : c.marketingState === "UNSUBSCRIBED"
-                                  ? "Unsubscribed"
-                                  : c.marketingState === "NOT_SUBSCRIBED"
-                                    ? "Not subscribed"
-                                    : "Unchanged"}
-                            </td>
-                            <td className="px-2.5 py-1.5 text-right tabular-nums">{c.tagsCount}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                    {migration}
-                  </Disclosure>
+                {resource === "customers" && parsedCustomers?.columns && (
+                  <CustomerImportPreview result={parsedCustomers} />
                 )}
 
                 {parsed.errors.length > 0 && (
@@ -419,6 +395,24 @@ export function CsvImportDialogButton({
                   </div>
                 )}
               </div>
+            )}
+
+            {reviewingCustomers && (
+              <>
+                <label className="flex items-start gap-2 text-fg">
+                  {overwriteCheckbox}
+                  <span>
+                    Replace details for matching email addresses
+                    <span className="block text-xs text-muted">
+                      Updates profile details, tags, notes, and marketing consent on matching customers.
+                    </span>
+                  </span>
+                </label>
+                <Disclosure summary="Change file or migrate from Shopify">
+                  {upload}
+                  {migration}
+                </Disclosure>
+              </>
             )}
 
             {busy && progress && (

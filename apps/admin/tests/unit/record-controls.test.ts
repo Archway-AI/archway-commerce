@@ -10,15 +10,39 @@ import { SaveBar } from "../../src/components/save-bar.tsx";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }), usePathname: () => "/approvals" }));
 vi.mock("../../src/lib/principal.ts", () => ({ requireServerSession: async () => ({ principal: { id: "reviewer", role: "owner", kind: "person" } }) }));
 vi.mock("../../src/lib/shop-timezone.ts", () => ({ getShopTimezone: async () => "UTC" }));
+const refundOrderId = "00000000-0000-4000-8000-000000000105";
+const orderReferences: Record<string, Record<string, string>> = {
+  current: { idOrNumber: refundOrderId },
+  repeated: { idOrNumber: "105", orderId: refundOrderId },
+  different: { idOrNumber: "105", orderId: "another-order" },
+  legacy: { idOrNumber: "1234567890", orderId: "gid://shopify/Order/1234567890" },
+  mismatch: { idOrNumber: "106" },
+  unavailable: { idOrNumber: "107" },
+};
+
 vi.mock("../../src/lib/engine.ts", () => ({
-  engineOrgFetch: async (_session: unknown, path: string) => ({
-    ok: true, data: path.startsWith("/payments-check") ? { findings: [{ id: "difference", kind: "refund_not_in_commerce", stripeAmount: "10.00", commerceAmount: null, currency: "USD", orderNumber: 101, message: "Stripe refunded $10.00 (pending). Commerce has no record of this refund.", firstSeenAt: "2026-01-01T00:00:00Z" }], openCount: 1, lastCheck: { latestStatus: null, latestStartedAt: null, finishedAt: null }, pageInfo: { nextCursor: null } } : path === "/orders/o1" ? { order: { id: "o1", number: 105 } } : {
-      approval: {
-        id: "refund", action: "cm.payment.refund", movesMoney: true, status: "pending",
-        requester: { id: "staff", display: "Staff", kind: "person" }, params: { orderId: "o1" },
+  engineOrgFetch: async (_session: unknown, path: string) => {
+    const id = path.slice("/approvals/".length);
+    if (path === "/orders/107") return { ok: false, status: 404 };
+    if ([`/orders/${refundOrderId}`, "/orders/105", "/orders/106", "/orders/1234567890"].includes(path)) {
+      return { ok: true, data: { order: { id: refundOrderId, number: 105, legacyId: "1234567890" } } };
+    }
+    return {
+      ok: true, data: path.startsWith("/payments-check") ? { findings: [{ id: "difference", kind: "refund_not_in_commerce", stripeAmount: "10.00", commerceAmount: null, currency: "USD", orderNumber: 101, message: "Stripe refunded $10.00 (pending). Commerce has no record of this refund.", firstSeenAt: "2026-01-01T00:00:00Z" }], openCount: 1, lastCheck: { latestStatus: null, latestStartedAt: null, finishedAt: null }, pageInfo: { nextCursor: null } } : path === "/orders/o1" ? { order: { id: "o1", number: 105 } } : {
+        approval: {
+          id,
+          action: "cm.payment.refund", movesMoney: true, status: "pending",
+          requester: { id: "staff", display: "Staff", kind: "person" }, params: {
+            ...(orderReferences[id] ?? { orderId: "o1" }),
+            ...(path === "/approvals/missing" ? { lineItems: [{ quantity: 4 }, {}] }
+              : path === "/approvals/multiple" ? { lineItems: [{ quantity: 2 }, { quantity: 3 }] }
+              : { refundLineItems: [{ lineItemId: "line-a", quantity: 2 }] }),
+            transactions: [{ amountMinor: 100 }],
+          },
+        },
       },
-    },
-  }),
+    };
+  },
 }));
 
 // Render the contents of the two portals inline so the server test can inspect
@@ -40,7 +64,29 @@ it("opens the requested refund with the order link and note before the decision 
   expect(markup).toContain('href="/approvals/refund"');
   expect(markup).toContain('maxLength="500"');
   expect(markup).toContain("Moves money");
+  expect(markup).toContain("2 units on 1 line");
+  expect(markup).toContain("1 entry");
   expect(markup).toMatch(/Say why you decline.*Up to 500 characters.*Approval runs the refund.*bg-danger.*Approve and run refund.*border-line.*Decline.*<footer><div><\/div><\/footer>/s);
+});
+
+it.each(["current", "repeated", "legacy"])("links one verified order for a %s refund reference", async (id) => {
+  const panel = html(await ApprovalReview({ id, closeHref: "/approvals" }));
+  expect(panel.match(/href="\/orders\/105"/g)).toHaveLength(1);
+  expect(panel).not.toContain("Id or number");
+  expect(panel).not.toContain(refundOrderId);
+});
+
+it.each(["different", "mismatch", "unavailable"])("keeps a %s refund reference visible without linking the wrong order", async (id) => {
+  const page = html(await ApprovalReview({ id }));
+  expect(page).not.toContain('href="/orders/');
+  for (const value of Object.values(orderReferences[id]!)) expect(page).toContain(`>${value}<`);
+});
+
+it("keeps line counts separate from unit counts on full refund reviews", async () => {
+  expect(html(await ApprovalReview({ id: "multiple" }))).toContain("5 units on 2 lines");
+  const incomplete = html(await ApprovalReview({ id: "missing" }));
+  expect(incomplete).toContain("2 lines (unit count not known)");
+  expect(incomplete).not.toContain("4 units");
 });
 
 it("offers staying or leaving and a primary save for a dirty product", () => {

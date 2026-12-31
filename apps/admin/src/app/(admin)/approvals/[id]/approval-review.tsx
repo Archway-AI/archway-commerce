@@ -13,6 +13,30 @@ import { shortDateTime } from "../../../../lib/relative.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
 import { ApprovalDecision } from "../approval-decision.tsx";
 
+function matchesRequest(order: { id: string; number: number; legacyId?: string }, orderId: unknown, refundRef: unknown) {
+  if (!order.id || !Number.isSafeInteger(order.number) || order.number < 1) return false;
+  if (orderId !== undefined && orderId !== order.id && !(order.legacyId && orderId === `gid://shopify/Order/${order.legacyId}`)) return false;
+  if (refundRef === undefined) return orderId === order.id;
+  if (typeof refundRef !== "string") return false;
+  if (/^[1-9]\d{0,8}$/.test(refundRef)) return refundRef === String(order.number);
+  if (/^[1-9]\d{9,17}$/.test(refundRef)) return refundRef === order.legacyId;
+  return refundRef === order.id;
+}
+
+function refundQuantity(lines: readonly unknown[]): string {
+  if (lines.length === 0) return "No lines";
+  const count = lines.length === 1 ? "1 line" : `${lines.length} lines`;
+  let units = 0;
+  for (const line of lines) {
+    const quantity = line && typeof line === "object" && "quantity" in line ? line.quantity : null;
+    if (typeof quantity !== "number" || !Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isSafeInteger(units + quantity)) {
+      return `${count} (unit count not known)`;
+    }
+    units += quantity;
+  }
+  return `${units} ${units === 1 ? "unit" : "units"} on ${count}`;
+}
+
 export async function ApprovalReview({ id, closeHref }: { id: string; closeHref?: string }) {
   const session = await requireServerSession();
   const [res, timeZone] = await Promise.all([
@@ -36,26 +60,35 @@ export async function ApprovalReview({ id, closeHref }: { id: string; closeHref?
 
   const approval = res.data.approval;
   if (approval.id !== id) notFound();
+  const refund = approval.action === "cm.payment.refund";
   const orderId = approval.params?.orderId;
-  const orderRes = typeof orderId === "string" && orderId
-    ? await engineOrgFetch<{ order: { id: string; number: number } }>(session, `/orders/${encodeURIComponent(orderId)}`)
+  // The refund route stores the checked order UUID in idOrNumber. Older requests may use a number.
+  const refundRef = refund ? approval.params?.idOrNumber : undefined;
+  const lookup = typeof refundRef === "string" && /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[1-9]\d{0,17})$/i.test(refundRef)
+    ? refundRef : orderId;
+  const orderRes = typeof lookup === "string" && lookup
+    ? await engineOrgFetch<{ order: { id: string; number: number; legacyId?: string } }>(session, `/orders/${encodeURIComponent(lookup)}`)
     : null;
-  const order = orderRes?.ok && orderRes.data.order?.id === orderId ? orderRes.data.order : null;
+  const found = orderRes?.ok ? orderRes.data.order : null;
+  const order = found && matchesRequest(found, orderId, refundRef) ? found : null;
+  const orderField = orderId === undefined ? "idOrNumber" : "orderId";
   const check = canDecideApproval(session.principal, approval);
   const finishCheck = canExecuteApproval(session.principal, approval);
   const runnable = approval.status === "outcome_unknown" || approval.status === "approved";
   // The request's own fields in plain rows (nested values are summarised, never dumped as JSON).
   const fields = Object.entries((approval.params ?? {}) as Record<string, unknown>).filter(([k]) => !/^(id|expectedVersion|version)$/i.test(k));
-  const refund = approval.action === "cm.payment.refund";
-  if (refund) fields.sort(([a], [b]) => Number(b === "orderId") - Number(a === "orderId"));
+  if (refund) fields.sort(([a], [b]) => Number(b === orderField) - Number(a === orderField));
   function fieldName(key: string) {
     const words = key.replace(/([A-Z])/g, " $1").replace(/_/g, " ").trim().toLowerCase();
     return words.charAt(0).toUpperCase() + words.slice(1);
   }
-  function show(value: unknown): string {
+  function show(value: unknown, field?: string): string {
     if (value == null) return "Not known";
     if (typeof value === "boolean") return value ? "Yes" : "No";
-    if (Array.isArray(value)) return `${value.length} item${value.length === 1 ? "" : "s"}`;
+    if (Array.isArray(value)) {
+      if (refund && (field === "refundLineItems" || field === "lineItems")) return refundQuantity(value);
+      return value.length === 1 ? "1 entry" : `${value.length} entries`;
+    }
     if (typeof value !== "object") return String(value);
     return Object.entries(value)
       .filter(([, x]) => typeof x !== "object")
@@ -162,7 +195,11 @@ export async function ApprovalReview({ id, closeHref }: { id: string; closeHref?
           {(fields.length > 0 || refund) && (
             <ReviewSection compact={Boolean(closeHref)} title="What will change">
               <dl className="grid gap-2 text-sm">
-                {fields.filter(([key]) => !(closeHref && refund && key === "currency" && typeof approval.params.currency === "string" && /^\d+$/.test(String(approval.params.amountMinor)))).map(([k, v]) => k === "orderId" && order?.number ? (
+                {fields.filter(([key]) => {
+                  if (!refund) return true;
+                  if (key === "idOrNumber" && order && orderField === "orderId") return false;
+                  return !(closeHref && key === "currency" && typeof approval.params.currency === "string" && /^\d+$/.test(String(approval.params.amountMinor)));
+                }).map(([k, v]) => k === orderField && order?.number ? (
                   <div key={k}><dt className="text-xs text-muted">Order</dt>
                     <dd><Link href={`/orders/${order.number}`} className="underline">#{order.number}</Link></dd>
                   </div>
@@ -170,7 +207,7 @@ export async function ApprovalReview({ id, closeHref }: { id: string; closeHref?
                   <div key={k}>
                     <dt className="text-xs text-muted">{k === "amountMinor" && typeof approval.params.currency === "string" ? (refund ? "Refund" : "Amount") : fieldName(k)}</dt>
                     <dd className="break-words text-fg">{k === "amountMinor" && typeof approval.params.currency === "string" && (typeof v === "string" || Number.isSafeInteger(v)) && /^\d+$/.test(String(v))
-                      ? formatMoney(String(v), approval.params.currency) : show(v)}</dd>
+                      ? formatMoney(String(v), approval.params.currency) : show(v, k)}</dd>
                   </div>
                 ))}
                 {refund && <div><dt className="text-xs text-muted">Reason</dt><dd>{approval.reason || "Not known"}</dd></div>}

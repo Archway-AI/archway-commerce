@@ -235,7 +235,7 @@ function AdminShellFrame({
 
   const palettes = useRef(new WeakMap<Element, Promise<CommandEntry[]>>());
   async function search(query: string, signal: AbortSignal) {
-    const entries: CommandEntry[] = commands.map(cmd => ({ ...cmd, group: query.trim() ? cmd.group ?? "Actions" : "Do" }));
+    const entries: CommandEntry[] = commands.map(cmd => ({ ...cmd, group: cmd.group ?? "Actions" }));
     for (const item of nav.flatMap(group => group.items)) {
       entries.push({ ...item, group: "Pages" });
       for (const child of item.children ?? []) entries.push({ ...child, group: item.label });
