@@ -58,7 +58,31 @@ describe("Commerce console-app.manifest.json", () => {
     }
   });
 
-  it("serves /.well-known/archway-console-app.json with canonical defaults and ignores invalid overrides", async () => {
+  it("returns 404 in standalone mode when CONSOLE_OIDC_ENABLED !== true and COMMERCE_ADMIN_PUBLIC_URL is not configured", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+    vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "");
+    vi.stubEnv("COMMERCE_ENGINE_URL", "");
+    expect(resolveCommerceConsoleAppManifest()).toBeNull();
+    const res = GET();
+    expect(res.status).toBe(404);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(JSON.stringify(await res.json())).not.toContain("commerce.archwayai.com");
+
+    // Malformed COMMERCE_ADMIN_PUBLIC_URL in standalone mode also returns 404 rather than leaking hosted URLs.
+    vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "http://evil.example.com/path?x=1");
+    expect(resolveCommerceConsoleAppManifest()).toBeNull();
+    expect(GET().status).toBe(404);
+
+    // Explicitly configuring COMMERCE_ADMIN_PUBLIC_URL serves the manifest with that public URL.
+    vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "https://admin.shop.example");
+    const explicit = resolveCommerceConsoleAppManifest();
+    expect(explicit?.surfaces.studioUrl).toBe("https://admin.shop.example");
+    expect(GET().status).toBe(200);
+  });
+
+  it("serves /.well-known/archway-console-app.json with canonical defaults in Console mode and ignores invalid overrides", async () => {
+    vi.stubEnv("CONSOLE_OIDC_ENABLED", "true");
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "");
     vi.stubEnv("COMMERCE_ENGINE_URL", "");
     const res = GET();
@@ -70,8 +94,8 @@ describe("Commerce console-app.manifest.json", () => {
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "https://pilot-commerce.archwayai.com");
     vi.stubEnv("COMMERCE_ENGINE_URL", "https://pilot-api.commerce.archwayai.com");
     const overridden = resolveCommerceConsoleAppManifest();
-    expect(overridden.surfaces.studioUrl).toBe("https://pilot-commerce.archwayai.com");
-    expect(overridden.surfaces.apiBaseUrl).toBe("https://pilot-api.commerce.archwayai.com");
+    expect(overridden?.surfaces.studioUrl).toBe("https://pilot-commerce.archwayai.com");
+    expect(overridden?.surfaces.apiBaseUrl).toBe("https://pilot-api.commerce.archwayai.com");
 
     vi.stubEnv("COMMERCE_ADMIN_PUBLIC_URL", "http://evil.example.com/path?x=1");
     vi.stubEnv("COMMERCE_ENGINE_URL", "https://127.0.0.1/internal");

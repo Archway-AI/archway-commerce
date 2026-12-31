@@ -27,7 +27,10 @@ beforeEach(() => {
   redirectMock.mockClear();
   vi.mocked(requireServerSession).mockResolvedValue(session);
 });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 it("redirects /settings/organization to /settings/general so old links keep working", () => {
   expect(() => Organization()).toThrow("NEXT_REDIRECT:/settings/general");
@@ -64,15 +67,46 @@ function stubEngine(billingBody: unknown) {
   }));
 }
 
+it("shows standalone self-hosted framing on Plan and Partner billing when platform mode is off, and provider-neutral Billing copy", async () => {
+  vi.stubEnv("CONSOLE_OIDC_ENABLED", "false");
+  vi.stubEnv("ARCHWAY_PLATFORM_MODE", "");
+  stubEngine(billing);
+
+  const planHtml = renderToStaticMarkup(await Plan());
+  expect(planHtml).toContain("Plan details");
+  expect(planHtml).toContain("Self-hosted (Apache-2.0) — 0% revenue share");
+  expect(planHtml).toContain("40 orders");
+  expect(planHtml).not.toContain("Archway Commerce is billed on what this store uses");
+  expect(planHtml).not.toMatch(/not available yet/i);
+  expect(planHtml).not.toMatch(/organization/i);
+  expect(planHtml).not.toMatch(/<(?:button|form|input)\b/);
+
+  const partnerHtml = renderToStaticMarkup(await PartnerBilling());
+  expect(partnerHtml).toContain("Standalone self-hosted store");
+  expect(partnerHtml).toContain("Apache-2.0");
+  expect(partnerHtml).not.toContain("Partner expenses");
+  expect(partnerHtml).not.toMatch(/<(?:button|form|input)\b/);
+
+  const billingHtml = renderToStaticMarkup(await Billing());
+  expect(billingHtml).toContain("Current billing cycle");
+  expect(billingHtml).toContain("Payment processing fees");
+  expect(billingHtml).not.toContain("Stripe processing fees");
+  expect(billingHtml).not.toMatch(/not available yet/i);
+  expect(billingHtml).not.toMatch(/organization/i);
+  expect(billingHtml).not.toMatch(/<(?:button|form|input)\b/);
+});
+
 it.each([
   ["Partner expenses", PartnerBilling, "Loyalty Plus"],
-  ["Plan details", Plan, "40 orders"],
-  ["Current billing cycle", Billing, "Stripe"],
-] as const)("shows %s from the engine's billing read, with no placeholder or payment control", async (section, page, expected) => {
+  ["Plan details", Plan, "Archway Commerce is billed on what this store uses"],
+  ["Current billing cycle", Billing, "Payment processing fees"],
+] as const)("shows %s in platform mode from the engine's billing read, with no placeholder or payment control", async (section, page, expected) => {
+  vi.stubEnv("ARCHWAY_PLATFORM_MODE", "1");
   stubEngine(billing);
   const html = renderToStaticMarkup(await page());
   expect(html).toContain(section);
   expect(html).toContain(expected);
+  expect(html).not.toContain("Stripe processing fees");
   expect(html).not.toMatch(/not available yet/i);
   expect(html).not.toMatch(/organization/i);
   expect(html).not.toMatch(/<(?:button|form|input)\b/);

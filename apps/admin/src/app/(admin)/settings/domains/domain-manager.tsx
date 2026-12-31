@@ -138,7 +138,7 @@ export function DomainManager({ domains, isOwner }: { domains: readonly DomainRo
               <thead><tr className="border-b border-line text-muted"><th scope="col" className="w-16 py-1 font-medium">Type</th><th scope="col" className="py-1 font-medium">Host name</th><th scope="col" className="py-1 font-medium">Value</th></tr></thead>
               <tbody className="font-mono">
                 <tr><td className="py-1.5 align-top">TXT</td><td className="break-all py-1.5 align-top">{added.challenge.name}</td><td className="break-all py-1.5 align-top">{added.challenge.value}</td></tr>
-                {added.records.map((r) => <tr key={r.type}><td className="py-1.5 align-top">{r.type}</td><td className="break-all py-1.5 align-top">{r.name}</td><td className="break-all py-1.5 align-top">{r.value ?? "Ask your platform operator"}</td></tr>)}
+                {added.records.map((r) => <tr key={r.type}><td className="py-1.5 align-top">{r.type}</td><td className="break-all py-1.5 align-top">{r.name}</td><td className="break-all py-1.5 align-top">{r.value ?? "Configure your DNS/TLS proxy target (or set Engine public URL in Hosting and URLs)"}</td></tr>)}
               </tbody>
             </table>
             </div>

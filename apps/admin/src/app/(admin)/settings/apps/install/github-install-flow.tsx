@@ -243,7 +243,7 @@ export function GithubInstallFlow() {
 
             {inspected.plan.skippedHosts.length > 0 && (
               <p className="text-xs text-muted">
-                Also supports {inspected.plan.skippedHosts.join(", ")} — install through Archway Console to activate cross-Estate features.
+                Also supports {inspected.plan.skippedHosts.join(", ")} — install through Archway Console to activate multi-app extensions.
               </p>
             )}
 
