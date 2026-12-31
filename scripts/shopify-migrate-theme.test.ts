@@ -679,14 +679,18 @@ test("analyzes the fixture theme into a deterministic Astro starter scaffold", (
 
   const pkg = JSON.parse(site["package.json"]!) as { dependencies: Record<string, string>; scripts: Record<string, string> };
   assert.ok(pkg.dependencies.astro);
+  assert.ok(pkg.dependencies["@astrojs/node"]);
   assert.equal(pkg.scripts.build, "astro build");
   const tsconfig = JSON.parse(site["tsconfig.json"]!) as { extends: string };
   assert.equal(tsconfig.extends, "astro/tsconfigs/strict");
 
   assert.match(site["astro.config.mjs"]!, /defineConfig/);
+  assert.match(site["astro.config.mjs"]!, /@astrojs\/node/);
   assert.match(site["astro.config.mjs"]!, /output:\s*"server"/);
+  assert.match(site["astro.config.mjs"]!, /adapter:\s*node\(\{ mode: "standalone" \}\)/);
   assert.match(site["src/styles/tokens.css"]!, /^ {2}--color-scheme-1-button: #2f5d50;$/m);
   assert.match(site["src/lib/storefront.ts"]!, /X-Shopify-Storefront-Access-Token/);
+  assert.doesNotMatch(site["src/lib/storefront.ts"]!, /(?<![.\w])process\.env/);
   assert.doesNotMatch(site["src/lib/storefront.ts"]!, /127\.0\.0\.1|aaff0000/);
   assert.match(site["src/layouts/Layout.astro"]!, /import "\.\.\/styles\/tokens\.css";/);
   assert.match(site["src/pages/products/[handle].astro"]!, /storefrontQuery\(ProductPage, \{ "handle": Astro\.params\["handle"\] \?\? "" \}\)/);

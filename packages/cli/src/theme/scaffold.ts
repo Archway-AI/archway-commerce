@@ -251,7 +251,11 @@ function themeTokensCss(plan: ThemePlan): string {
 
 function storefrontLib(plan: ThemePlan, astro = false): string {
   const readEnv = astro
-    ? `  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;\n  const value = env?.[name] ?? process.env[name];`
+    ? [
+      "  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;",
+      "  const processEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;",
+      "  const value = env?.[name] ?? processEnv?.[name];",
+    ].join("\n")
     : "  const value = process.env[name];";
   return `// Storefront GraphQL client for the Archway Commerce engine. Configuration comes from the server environment only.
 export const API_VERSION = ${tsLiteral(plan.storefront.apiVersion)};
@@ -433,9 +437,11 @@ function routeFile(plan: ThemePlan, route: RoutePlan): string {
 
 function astroConfigMjs(): string {
   return `import { defineConfig } from "astro/config";
+import node from "@astrojs/node";
 
 export default defineConfig({
   output: "server",
+  adapter: node({ mode: "standalone" }),
 });
 `;
 }
@@ -452,6 +458,7 @@ function astroPackageJson(): string {
       check: "astro check",
     },
     dependencies: {
+      "@astrojs/node": "^9.0.0",
       astro: "^5.0.0",
     },
     devDependencies: {
