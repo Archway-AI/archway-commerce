@@ -13,12 +13,15 @@ import { serve } from "@hono/node-server";
 import { attachDatabasePool } from "@vercel/functions";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { and, eq } from "drizzle-orm";
 import { GraphQLError, Kind, experimentalExecuteIncrementally, getOperationAST } from "graphql";
-import type { DocumentNode, GraphQLSchema, OperationDefinitionNode } from "graphql";
+import type { DocumentNode, FieldNode, FragmentDefinitionNode, GraphQLSchema, OperationDefinitionNode, SelectionSetNode } from "graphql";
 import type { Ctx } from "./context.ts";
 import { createDb, withReadOnlyOrgTx } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import { assertTenantRlsPosture, bindOrg, orgScope, withOrg } from "./db/org-scope.ts";
+import { shopPolicies, shopSecrets, shopSettingsRows, shops } from "./db/schema.ts";
+import { gid } from "./format.ts";
 import { checkoutDepsFromEnv, checkoutDepsFor, threeDSecureSecret } from "./checkout/config.ts";
 import type { CheckoutDeps } from "./checkout/config.ts";
 import { checkoutRoutes } from "./checkout/routes.ts";
@@ -34,12 +37,14 @@ import { buildSchema } from "./schema.ts";
 import { adminDepsFromEnv, adminRoutes } from "./admin/routes.ts";
 import type { AdminDeps } from "./admin/routes.ts";
 import { mediaStorageFor } from "./storage/config.ts";
+import { demoPlaceholderRoutes } from "./storage/demo-placeholder.ts";
 import { digitalDownloadRoutes } from "./digital/routes.ts";
 import { bulkOperationCronRoutes, bulkOperationFileRoutes } from "./bulk-operations/routes.ts";
 import { backupDownloadRoutes } from "./ops/backups-routes.ts";
 import type { SettingsProbes } from "./shop/platform-tests.ts";
 import { appOauthRoutes } from "./apps/oauth-routes.ts";
 import { ADMIN_GRAPHQL_UNAUTHORIZED, adminGraphqlRoutes } from "./admin-graphql/routes.ts";
+import { shopRestRoutes } from "./admin-graphql/shop-rest.ts";
 import { CostThrottle } from "./admin-graphql/cost.ts";
 import type { CostThrottleOptions } from "./admin-graphql/cost.ts";
 import { outboxDepsFromEnv, outboxRoutes, settleBackgroundDeliveries } from "./webhooks/outbox.ts";
@@ -72,7 +77,7 @@ import { OUTCOME_CRON_PATH, outcomeCronRoutes } from "./governance/routes.ts";
 import { governanceFromEnv, runtimeFor } from "./governance/runtime.ts";
 import type { Governance } from "./governance/port.ts";
 import { standaloneGovernance } from "./governance/standalone.ts";
-import { customerDepsFromEnv } from "./customer/config.ts";
+import { customerDepsFromEnv, MIN_SECRET_LENGTH } from "./customer/config.ts";
 import type { CustomerDeps } from "./customer/config.ts";
 import { customerMcpRoutes, mcpUnauthorized } from "./customer/mcp.ts";
 import { customerRoutes } from "./customer/routes.ts";
@@ -93,11 +98,13 @@ import { feedRoutes } from "./feed/routes.ts";
 import { connectAssociation, hydrogenDepsFromEnv, hydrogenRoutes } from "./hydrogen/routes.ts";
 import type { HydrogenDeps } from "./hydrogen/routes.ts";
 import { validationError, variableErrorBody, variableErrors } from "./http/query-errors.ts";
-import { resolveByStorefrontToken, routeRequest, withRoutedShop } from "./shop/resolve.ts";
+import { resolveByStorefrontToken, resolveDeploymentShop, routeRequest, withRoutedShop } from "./shop/resolve.ts";
 import { requestDeps } from "./shop/request-deps.ts";
-import { loadShopSettings, settingsFromEnv, shopRouteDeps, withoutShopSettings, withShopSettings } from "./shop/settings.ts";
+import { ignoredReason, loadShopSettings, settingsFromEnv, shopRouteDeps, shopSettings, storedSettings, withoutShopSettings, withShopSettings } from "./shop/settings.ts";
 import type { ShopSettings } from "./shop/settings.ts";
-import { budgetError, budgetOf, readBounded, responseSizeError, argumentLimitError, listValuesError, MAX_LIST_VALUES } from "./http/query-budget.ts";
+import { openSecret } from "./shop/secrets.ts";
+import { shopDeksFor } from "./shop/shop-keys.ts";
+import { budgetError, budgetOf, parseBounded, readBounded, responseSizeError, argumentLimitError, listValuesError, MAX_LIST_VALUES } from "./http/query-budget.ts";
 import { CatalogCache, catalogKey } from "./http/catalog-cache.ts";
 import { checkedDocument } from "./http/document-cache.ts";
 import { moduleCronRoutes } from "./modules/deliver.ts";
@@ -122,11 +129,347 @@ export function inContext(doc: DocumentNode, operationName: string | null, varia
   return { country: read("country"), language: read("language") };
 }
 
+// ---- Hydrogen unstable consentManagement shim -----------------------------------------------
+// Unmodified Shopify Hydrogen (`templates/react-router`, `<ShopifyScripts>`) sends a tokenless
+// `POST /api/unstable/graphql.json` querying `consentManagement` (and optionally public `shop`
+// policy fields). Only those read-only queries are served here; every other `unstable` operation
+// still returns 404 `UNSUPPORTED_API_VERSION`.
+
+const CONSENT_POLICY_KINDS: Readonly<Record<string, string>> = {
+  privacyPolicy: "privacy",
+  refundPolicy: "refund",
+  shippingPolicy: "shipping",
+  termsOfService: "terms_of_service",
+};
+const CONSENT_SAFE_SHOP_FIELDS = new Set([
+  "__typename", "name", "customerAccountUrl", ...Object.keys(CONSENT_POLICY_KINDS),
+]);
+const CONSENT_SAFE_POLICY_FIELDS = new Set(["__typename", "id", "handle", "title", "body", "url"]);
+const CONSENT_ROOT_FIELDS = new Set(["__typename", "consentManagement", "shop"]);
+const CONSENT_MANAGEMENT_FIELDS = new Set(["__typename", "cookies", "customerAccountUrl"]);
+const CONSENT_MAX_FIELDS = 64;
+const CONSENT_MAX_DEPTH = 6;
+const CONSENT_MAX_RESPONSE_BYTES = 256 * 1024;
+
+type ConsentCookieField = { key: string; name: string };
+type ConsentPolicyFieldName = "__typename" | "id" | "handle" | "title" | "body" | "url";
+type ConsentPolicyField = { key: string; name: ConsentPolicyFieldName };
+type ConsentManagementSelection =
+  | { kind: "typename"; key: string }
+  | { kind: "customerAccountUrl"; key: string }
+  | { kind: "cookies"; key: string; fields: ConsentCookieField[] };
+type ConsentShopSelection =
+  | { kind: "typename"; key: string }
+  | { kind: "name"; key: string }
+  | { kind: "customerAccountUrl"; key: string }
+  | { kind: "policy"; key: string; policyKind: string; fields: ConsentPolicyField[] };
+type ConsentRootSelection =
+  | { kind: "typename"; key: string }
+  | { kind: "consentManagement"; key: string; fields: ConsentManagementSelection[] }
+  | { kind: "shop"; key: string; fields: ConsentShopSelection[] };
+
+type ConsentPlan = {
+  roots: ConsentRootSelection[];
+  needsShop: boolean;
+  needsCustomerAccountUrl: boolean;
+};
+
+function parseGraphqlPayload(raw: string, contentType: string | undefined): { query: string; operationName: string | null } | null {
+  if ((contentType ?? "").includes("application/graphql")) {
+    return raw.trim() ? { query: raw, operationName: null } : null;
+  }
+  const body = (() => { try { return JSON.parse(raw); } catch { return null; } })() as { query?: unknown; operationName?: unknown } | null;
+  if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.query !== "string" || !body.query.trim()) return null;
+  return { query: body.query, operationName: typeof body.operationName === "string" ? body.operationName : null };
+}
+
+function collectSelectionFields(
+  selectionSet: SelectionSetNode,
+  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
+  budget: { fields: number },
+  depth = 0,
+  seen: Set<string> = new Set(),
+): FieldNode[] | null {
+  if (depth > CONSENT_MAX_DEPTH) return null;
+  const fields: FieldNode[] = [];
+  for (const sel of selectionSet.selections) {
+    if (sel.kind === Kind.FIELD) {
+      budget.fields += 1;
+      if (budget.fields > CONSENT_MAX_FIELDS) return null;
+      fields.push(sel);
+    } else if (sel.kind === Kind.INLINE_FRAGMENT) {
+      const inner = collectSelectionFields(sel.selectionSet, fragments, budget, depth + 1, seen);
+      if (!inner) return null;
+      fields.push(...inner);
+    } else if (sel.kind === Kind.FRAGMENT_SPREAD) {
+      const name = sel.name.value;
+      if (seen.has(name)) return null;
+      const def = fragments.get(name);
+      if (!def) return null;
+      seen.add(name);
+      const inner = collectSelectionFields(def.selectionSet, fragments, budget, depth + 1, seen);
+      seen.delete(name);
+      if (!inner) return null;
+      fields.push(...inner);
+    }
+  }
+  return fields;
+}
+
+function parseConsentManagementQuery(query: string, operationName: string | null): ConsentPlan | null {
+  let doc: DocumentNode;
+  try { doc = parseBounded(query); } catch { return null; }
+  const op = getOperationAST(doc, operationName);
+  if (!op || op.operation !== "query") return null;
+  const fragments = new Map<string, FragmentDefinitionNode>();
+  for (const def of doc.definitions) {
+    if (def.kind === Kind.FRAGMENT_DEFINITION) fragments.set(def.name.value, def);
+  }
+  const budget = { fields: 0 };
+  const rootFields = collectSelectionFields(op.selectionSet, fragments, budget, 0);
+  if (!rootFields || !rootFields.length) return null;
+
+  const roots: ConsentRootSelection[] = [];
+  const policyBodyPath = new Map<string, string>();
+  let hasConsentManagement = false;
+  let needsShop = false;
+  let needsCustomerAccountUrl = false;
+  for (const rootField of rootFields) {
+    const name = rootField.name.value;
+    const rootKey = rootField.alias?.value ?? name;
+    if (!CONSENT_ROOT_FIELDS.has(name)) return null;
+    if (name === "__typename") {
+      if (rootField.selectionSet) return null;
+      roots.push({ kind: "typename", key: rootKey });
+      continue;
+    }
+    if (!rootField.selectionSet) return null;
+    const subFields = collectSelectionFields(rootField.selectionSet, fragments, budget, 1);
+    if (!subFields || !subFields.length) return null;
+
+    if (name === "consentManagement") {
+      hasConsentManagement = true;
+      const fields: ConsentManagementSelection[] = [];
+      for (const f of subFields) {
+        const subName = f.name.value;
+        const subKey = f.alias?.value ?? subName;
+        if (!CONSENT_MANAGEMENT_FIELDS.has(subName)) return null;
+        if (subName === "cookies") {
+          if (!f.selectionSet) return null;
+          const cookieFields = collectSelectionFields(f.selectionSet, fragments, budget, 2);
+          if (!cookieFields || !cookieFields.length || cookieFields.some((cf) => cf.selectionSet)) return null;
+          fields.push({
+            kind: "cookies",
+            key: subKey,
+            fields: cookieFields.map((cf) => ({ key: cf.alias?.value ?? cf.name.value, name: cf.name.value })),
+          });
+        } else {
+          if (f.selectionSet) return null;
+          if (subName === "customerAccountUrl") {
+            needsCustomerAccountUrl = true;
+            fields.push({ kind: "customerAccountUrl", key: subKey });
+          } else {
+            fields.push({ kind: "typename", key: subKey });
+          }
+        }
+      }
+      roots.push({ kind: "consentManagement", key: rootKey, fields });
+    } else if (name === "shop") {
+      needsShop = true;
+      const fields: ConsentShopSelection[] = [];
+      for (const f of subFields) {
+        const subName = f.name.value;
+        const subKey = f.alias?.value ?? subName;
+        if (!CONSENT_SAFE_SHOP_FIELDS.has(subName)) return null;
+        if (subName in CONSENT_POLICY_KINDS) {
+          if (!f.selectionSet) return null;
+          const policyFields = collectSelectionFields(f.selectionSet, fragments, budget, 2);
+          if (!policyFields || !policyFields.length || policyFields.some((pf) => pf.selectionSet || !CONSENT_SAFE_POLICY_FIELDS.has(pf.name.value))) {
+            return null;
+          }
+          const policyKind = CONSENT_POLICY_KINDS[subName]!;
+          const compiled: ConsentPolicyField[] = [];
+          for (const pf of policyFields) {
+            const pName = pf.name.value as ConsentPolicyFieldName;
+            const pKey = pf.alias?.value ?? pName;
+            if (pName === "body") {
+              const pathKey = `${rootKey}.${subKey}.${pKey}`;
+              const prior = policyBodyPath.get(policyKind);
+              if (prior !== undefined && prior !== pathKey) return null;
+              policyBodyPath.set(policyKind, pathKey);
+            }
+            compiled.push({ key: pKey, name: pName });
+          }
+          fields.push({ kind: "policy", key: subKey, policyKind, fields: compiled });
+        } else {
+          if (f.selectionSet) return null;
+          if (subName === "customerAccountUrl") {
+            needsCustomerAccountUrl = true;
+            fields.push({ kind: "customerAccountUrl", key: subKey });
+          } else if (subName === "name") {
+            fields.push({ kind: "name", key: subKey });
+          } else {
+            fields.push({ kind: "typename", key: subKey });
+          }
+        }
+      }
+      roots.push({ kind: "shop", key: rootKey, fields });
+    }
+  }
+  return hasConsentManagement ? { roots, needsShop, needsCustomerAccountUrl } : null;
+}
+
+function hostnameOfUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try { return new URL(rawUrl).hostname.toLowerCase(); } catch { return null; }
+}
+
+function publicUrlsFromRow(settings: unknown): ShopSettings["urls"] {
+  const row = storedSettings(settings);
+  const urls: Record<string, string> = {};
+  for (const field of ["publicUrl", "storefrontOrigin", "storefrontUrl", "checkoutUrl"] as const) {
+    const key = `urls.${field}`;
+    const value = row[key];
+    if (typeof value === "string" && ignoredReason(key, value) === null) urls[field] = value;
+  }
+  return urls;
+}
+
+async function hasConfiguredCustomerSecret(db: Db, orgId: string): Promise<boolean> {
+  const [row] = await db.select({ name: shopSecrets.name, keyId: shopSecrets.keyId, ciphertext: shopSecrets.ciphertext })
+    .from(shopSecrets)
+    .where(and(eq(shopSecrets.orgId, orgId), eq(shopSecrets.name, "customer.secret")));
+  if (!row) return false;
+  try {
+    const deks = await shopDeksFor(db, orgId, [row]);
+    const secret = openSecret(orgId, row, deks).trim();
+    return secret.length >= MIN_SECRET_LENGTH;
+  } catch {
+    return false;
+  }
+}
+
+async function executeConsentManagementQuery(
+  plan: ConsentPlan,
+  db: Db,
+  orgId: string | null,
+  req: Request,
+  deps: ShopRouteDeps,
+  loadPublicUrls = false,
+): Promise<{ data: Record<string, unknown> } | { errors: { message: string; extensions: { code: string; maxResponseBytes: number } }[] }> {
+  const reqHost = new URL(req.url).hostname.toLowerCase();
+  type ResolvedShopData = { name: string; policies: Map<string, { legacyId: bigint; title: string; handle: string; bodyHtml: string }> };
+  const initialUrls: ShopSettings["urls"] = orgId && !loadPublicUrls ? shopSettings(orgId).urls : {};
+  const initialHasCustomerSecret = Boolean(orgId && deps.customer.secret);
+  const { urls, hasCustomerSecret, shopData } = orgId && (loadPublicUrls || plan.needsShop || (plan.needsCustomerAccountUrl && !initialHasCustomerSecret))
+    ? await withReadOnlyOrgTx(db, orgId, async () => {
+      let nextUrls = initialUrls;
+      let nextHasSecret = initialHasCustomerSecret;
+      let nextShop: ResolvedShopData | null = null;
+      if (loadPublicUrls) {
+        const [settingsRow] = await db.select({ settings: shopSettingsRows.settings }).from(shopSettingsRows).where(eq(shopSettingsRows.orgId, orgId));
+        nextUrls = publicUrlsFromRow(settingsRow?.settings);
+      }
+      if (plan.needsCustomerAccountUrl && !nextHasSecret) {
+        nextHasSecret = await hasConfiguredCustomerSecret(db, orgId);
+      }
+      if (plan.needsShop) {
+        const [shopRow] = await db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId));
+        if (shopRow) {
+          const policyRows = await db.select({
+            kind: shopPolicies.kind,
+            legacyId: shopPolicies.legacyId,
+            title: shopPolicies.title,
+            handle: shopPolicies.handle,
+            bodyHtml: shopPolicies.bodyHtml,
+          }).from(shopPolicies).where(eq(shopPolicies.orgId, orgId));
+          nextShop = { name: shopRow.name, policies: new Map(policyRows.map((p) => [p.kind, p])) };
+        }
+      }
+      return { urls: nextUrls, hasCustomerSecret: nextHasSecret, shopData: nextShop };
+    })
+    : { urls: initialUrls, hasCustomerSecret: initialHasCustomerSecret, shopData: null as ResolvedShopData | null };
+
+  const cookieDomain = hostnameOfUrl(urls.storefrontOrigin ?? urls.storefrontUrl ?? urls.publicUrl) ?? reqHost;
+  const publicUrl = urls.publicUrl ?? (orgId ? deps.customer.publicUrl : undefined);
+  const customerAccountUrl = orgId && hasCustomerSecret && publicUrl
+    ? `${publicUrl.replace(/\/+$/, "")}/account`
+    : null;
+  const storefrontOrigin = (urls.storefrontOrigin ?? urls.storefrontUrl ?? publicUrl ?? "").replace(/\/+$/, "");
+
+  const data: Record<string, unknown> = {};
+  for (const root of plan.roots) {
+    if (root.kind === "typename") {
+      data[root.key] = "QueryRoot";
+      continue;
+    }
+    if (root.kind === "consentManagement") {
+      const out = (data[root.key] as Record<string, unknown> | undefined) ?? {};
+      for (const f of root.fields) {
+        if (f.kind === "typename") out[f.key] = "ConsentManagement";
+        else if (f.kind === "customerAccountUrl") out[f.key] = customerAccountUrl;
+        else {
+          const cookies = (out[f.key] as Record<string, unknown> | undefined) ?? {};
+          for (const cf of f.fields) {
+            if (cf.name === "__typename") cookies[cf.key] = "ConsentCookies";
+            else if (cf.name === "cookieDomain") cookies[cf.key] = cookieDomain;
+            else cookies[cf.key] = null;
+          }
+          out[f.key] = cookies;
+        }
+      }
+      data[root.key] = out;
+      continue;
+    }
+    if (!shopData) {
+      data[root.key] = null;
+      continue;
+    }
+    const out = (data[root.key] as Record<string, unknown> | undefined) ?? {};
+    for (const f of root.fields) {
+      if (f.kind === "typename") out[f.key] = "Shop";
+      else if (f.kind === "name") out[f.key] = shopData.name;
+      else if (f.kind === "customerAccountUrl") out[f.key] = customerAccountUrl;
+      else {
+        const row = shopData.policies.get(f.policyKind);
+        if (!row) {
+          out[f.key] = null;
+        } else {
+          const policyOut = (out[f.key] as Record<string, unknown> | undefined) ?? {};
+          for (const pf of f.fields) {
+            if (pf.name === "__typename") policyOut[pf.key] = "ShopPolicy";
+            else if (pf.name === "id") policyOut[pf.key] = gid("ShopPolicy", row.legacyId);
+            else if (pf.name === "handle") policyOut[pf.key] = row.handle;
+            else if (pf.name === "title") policyOut[pf.key] = row.title;
+            else if (pf.name === "body") policyOut[pf.key] = row.bodyHtml;
+            else if (pf.name === "url") policyOut[pf.key] = storefrontOrigin ? `${storefrontOrigin}/policies/${row.handle}` : `/policies/${row.handle}`;
+          }
+          out[f.key] = policyOut;
+        }
+      }
+    }
+    data[root.key] = out;
+  }
+
+  const answer = { data };
+  if (Buffer.byteLength(JSON.stringify(answer), "utf8") > CONSENT_MAX_RESPONSE_BYTES) {
+    return {
+      errors: [{
+        message: `Response exceeds the maximum size of ${CONSENT_MAX_RESPONSE_BYTES} bytes`,
+        extensions: { code: "MAX_RESPONSE_SIZE_EXCEEDED", maxResponseBytes: CONSENT_MAX_RESPONSE_BYTES },
+      }],
+    };
+  }
+  return answer;
+}
+
 // ---- app ------------------------------------------------------------------------------------
 
 // Checkout needs Stripe. Without a key the storefront API still serves and the checkout and webhook routes answer 503.
 const storefrontOrg = Symbol("authenticated storefront");
 const storefrontVersion = Symbol("catalog version");
+const storefrontConsentPlan = Symbol("consent management plan");
+const storefrontLoadPublicUrls = Symbol("load public consent urls");
 const noStripe = (): CheckoutDeps => checkoutDepsFromEnv({});
 
 // The admin API and the outbox route refuse every request until their tokens are set.
@@ -173,6 +516,7 @@ function routeDeps(db: Db, checkout: CheckoutDeps, ops: OpsDeps) {
     taxRegistrations: ops.admin.taxRegistrations, probes: ops.probes, fulfillmentOptions: ops.shipping?.fulfillment,
     // The label provider is the live-rate provider (src/fulfillment/shop-ports.ts): its test seams are checkout's.
     rateOptions: checkout.liveRates,
+    domainEnv: ops.admin.connect?.env,
   });
   const customer = ops.customer ?? customerDepsFromEnv({}, ops.email);
   return {
@@ -218,7 +562,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
   app.use("*", strictTransportSecurity);
   // CORS is for the Storefront API only. The checkout and thank-you pages, the admin pages and the webhook and cron routes must not
   // be readable from another site's script.
-  app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders: ["x-request-id"] }));
+  app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders: ["x-request-id", "X-Shopify-API-Version"] }));
   app.use("/storefront/v1/back-in-stock", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders: ["x-request-id"] }));
 
   app.onError(onServerError);
@@ -242,6 +586,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
 
   registerPreviewRead(app, db);
   app.get("/health", (c) => c.json({ ok: true }));
+  app.route("/", demoPlaceholderRoutes());
   app.route("/", checkoutRoutes(db, checkout, email, { events, limiter }));
   app.route("/", webhookRoutes(db, checkout, email, { env: options.env, events, withShop: options.withShop }));
   app.route("/", shippingWebhookRoutes(db, email, () => current().admin.outbox, events, () => current().ops.shipping?.webhooks));
@@ -261,6 +606,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     get throttle() { return current().ops.adminGraphql?.throttle ?? adminThrottle; },
     cost: defaults.ops.adminGraphql?.cost,
   }));
+  app.route("/", shopRestRoutes(db, shared));
   app.route("/", appOauthRoutes(db, { runtime, get events() { return current().oauthEvents; } }, limiter));
   app.route("/", outboxRoutes(db, requestDeps(() => current().outbox)));
   app.route("/", eventCronRoutes(db, events, cronSecret));
@@ -285,6 +631,37 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
 
   app.post("/api/:version/graphql.json", async (c) => {
     c.header("Cache-Control", "private, no-store");
+    if (c.req.param("version") === "unstable") {
+      const envBindings = c.env as {
+        [storefrontOrg]?: string | null;
+        [storefrontConsentPlan]?: ConsentPlan | null;
+        [storefrontLoadPublicUrls]?: boolean;
+      } | undefined;
+      let consentPlan: ConsentPlan | null;
+      if (envBindings && storefrontConsentPlan in envBindings) {
+        consentPlan = envBindings[storefrontConsentPlan] ?? null;
+      } else {
+        const raw = await readBounded(c.req.raw);
+        if (raw === null) return c.json({ errors: [{ message: "Request body is too large", extensions: { code: "PAYLOAD_TOO_LARGE" } }] }, 413);
+        const extracted = parseGraphqlPayload(raw, c.req.header("content-type"));
+        consentPlan = extracted ? parseConsentManagementQuery(extracted.query, extracted.operationName) : null;
+      }
+      if (!consentPlan) return unsupportedVersion(c)!;
+
+      const token = c.req.header("X-Shopify-Storefront-Access-Token") ?? c.req.header("Shopify-Storefront-Private-Token");
+      let orgId: string | null;
+      if (envBindings && storefrontOrg in envBindings) {
+        orgId = envBindings[storefrontOrg] ?? null;
+      } else if (token !== undefined) {
+        orgId = await resolveByStorefrontToken(db, token);
+        if (!orgId) return c.json({ errors: "[API] Invalid API key or access token (unrecognized login or wrong password)" }, 401);
+      } else {
+        orgId = await resolveDeploymentShop(db, { hostname: new URL(c.req.url).hostname });
+      }
+      if (orgId) bindOrg(orgId);
+      c.header("X-Shopify-API-Version", API_VERSION);
+      return c.json(await executeConsentManagementQuery(consentPlan, db, orgId, c.req.raw, current(), envBindings?.[storefrontLoadPublicUrls] === true));
+    }
     const unsupported = unsupportedVersion(c);
     if (unsupported) return unsupported;
     const token = c.req.header("X-Shopify-Storefront-Access-Token") ?? c.req.header("Shopify-Storefront-Private-Token");
@@ -301,10 +678,12 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     if ((c.req.header("content-type") ?? "").includes("application/graphql")) query = raw;
     else {
       const body = (() => { try { return JSON.parse(raw); } catch { return null; } })();
-      if (body && Object.keys(body).some(key => !["query", "variables", "operationName"].includes(key))) version = undefined;
-      query = body?.query;
-      variables = body?.variables ?? {};
-      operationName = body?.operationName ?? null;
+      if (body && typeof body === "object" && !Array.isArray(body)) {
+        if (Object.keys(body).some(key => !["query", "variables", "operationName"].includes(key))) version = undefined;
+        query = body.query;
+        variables = body.variables && typeof body.variables === "object" && !Array.isArray(body.variables) ? body.variables : {};
+        operationName = typeof body.operationName === "string" ? body.operationName : null;
+      }
     }
     if (typeof query !== "string" || !query.trim()) return c.json({ errors: [{ message: "A query attribute must be specified and must be a string." }] }, 400);
 
@@ -505,11 +884,12 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   app.use("*", strictTransportSecurity);
   app.use("*", (_c, next) => withoutShopSettings(next));
   app.onError(onServerError);
-  const exposeHeaders = ["x-request-id"];
+  const exposeHeaders = ["x-request-id", "X-Shopify-API-Version"];
   if (tenantLimit) exposeHeaders.push("Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset");
-  app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["POST", "OPTIONS"], exposeHeaders }));
+  app.use("/api/*", cors({ origin: "*", allowHeaders: ["*"], allowMethods: ["GET", "POST", "OPTIONS"], exposeHeaders }));
   registerConsoleExchange(app, db, governance, env);
   registerTlsAsk(app, db, env);
+  app.route("/", demoPlaceholderRoutes());
   app.route("/", platformShopRoutes(db, env.ARCHWAY_PLATFORM_ADMIN_KEY, governance, { env }));
   app.all("*", async (c) => {
     const req = c.req.raw;
@@ -562,6 +942,28 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
     // Only a known method and path may enter the production job loop above.
     if (path.startsWith("/internal/") && path !== "/internal/ops/health") return c.json({ error: "not found" }, 404);
     const resolved = await routeRequest(db, req, { shared, prepareAdmin: true, catalog: env.ARCHWAY_STOREFRONT_CACHE === "1" });
+    // Unmodified Hydrogen sends tokenless POST /api/unstable/graphql.json for consentManagement; allow
+    // that narrow read-only query to resolve by verified host or run shopless without leaking tenant data.
+    if (req.method === "POST" && path === "/api/unstable/graphql.json" && resolved.kind === "refused" && resolved.status === 401
+      && !req.headers.get("X-Shopify-Storefront-Access-Token") && !req.headers.get("Shopify-Storefront-Private-Token")) {
+      const raw = await readBounded(req.clone());
+      if (raw === null) return c.json({ errors: [{ message: "Request body is too large", extensions: { code: "PAYLOAD_TOO_LARGE" } }] }, 413);
+      const extracted = parseGraphqlPayload(raw, req.headers.get("content-type") ?? undefined);
+      const consentPlan = extracted ? parseConsentManagementQuery(extracted.query, extracted.operationName) : null;
+      if (consentPlan) {
+        const hostOrgId = await resolveDeploymentShop(db, { hostname: new URL(req.url).hostname });
+        if (hostOrgId) {
+          setOrgId(hostOrgId);
+          return withReadOnlyOrgTx(db, hostOrgId, () => dispatch(req, Object.assign({}, c.env, {
+            [storefrontOrg]: hostOrgId,
+            [storefrontConsentPlan]: consentPlan,
+            [storefrontLoadPublicUrls]: true,
+          })));
+        }
+        return dispatch(req, Object.assign({}, c.env, { [storefrontOrg]: null, [storefrontConsentPlan]: consentPlan }));
+      }
+      return dispatch(req, Object.assign({}, c.env, { [storefrontConsentPlan]: null }));
+    }
     if (resolved.kind === "refused" && resolved.status === 401 && path === "/customer/api/mcp" && req.method === "POST") {
       return mcpUnauthorized(requestPublicOrigin(req), (req.headers.get("authorization") ?? "").trim() !== "");
     }

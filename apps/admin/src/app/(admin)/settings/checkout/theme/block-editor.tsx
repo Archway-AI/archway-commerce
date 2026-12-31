@@ -3,8 +3,9 @@ import { ArrowDown, ArrowUp, GripVertical, Plus } from "lucide-react";
 import { CheckboxRow, Field, SelectInput, TextInput } from "../../../../../components/settings-kit.tsx";
 import { SectionCard } from "../../../../../components/settings-screen.tsx";
 import { Button } from "../../../../../components/ui/button.tsx";
-import { blockNames, iconNames, moveBlock, newContent, slots, type CheckoutBlock, type Content, type Highlight, type Slot } from "./checkout-blocks.ts";
+import { allowedSlotsForBlock, blockNames, iconNames, moveBlock, newContent, slots, upsellOfferModes, type CheckoutBlock, type Content, type Highlight, type Slot, type UpsellOfferMode } from "./checkout-blocks.ts";
 import { ColorField } from "./color-field.tsx";
+import { UpsellVariantPicker } from "./upsell-variant-picker.tsx";
 
 const options = (names: Record<string, string>) => Object.entries(names).map(([value, label]) => ({ value, label }));
 
@@ -64,14 +65,34 @@ function Highlights({ grid, onChange }: {
   );
 }
 
-function ContentFields({ content, onChange }: { content: Content; onChange: (value: Content) => void }) {
+function ContentFields({ content, onChange }: { content: Content; onChange: (value: Content, nextSlot?: Slot) => void }) {
   switch (content.type) {
     case "upsell_offer":
       return (
         <>
+          <Field
+            id="offer-mode"
+            label="Offer mode"
+            help="One-click order amend charges the buyer's saved Stripe payment method on the thank-you page without re-entering card details."
+          >
+            <SelectInput
+              id="offer-mode"
+              value={content.mode ?? "new_checkout"}
+              options={options(upsellOfferModes)}
+              onChange={(value) => {
+                const mode = value === "one_click_order_amend" ? "one_click_order_amend" : "new_checkout" as UpsellOfferMode;
+                onChange(
+                  { ...content, mode },
+                  mode === "one_click_order_amend" ? "thank_you_after_details" : undefined,
+                );
+              }}
+            />
+          </Field>
           <TextField id="offer-heading" label="Heading" value={content.heading} onChange={heading => onChange({ ...content, heading })} />
-          <TextField id="offer-variants" label="Variant IDs" help="Enter up to three IDs separated by commas. Prices and availability come from the catalog."
-            value={content.variantIds.join(",")} onChange={value => onChange({ ...content, variantIds: value.split(",").map(id => id.trim()) })} />
+          <UpsellVariantPicker
+            variantIds={content.variantIds}
+            onChange={(variantIds) => onChange({ ...content, variantIds })}
+          />
           <TextField id="offer-cta" label="Button label" value={content.ctaLabel} onChange={ctaLabel => onChange({ ...content, ctaLabel })} />
         </>
       );
@@ -137,8 +158,8 @@ function ContentFields({ content, onChange }: { content: Content; onChange: (val
   }
 }
 
-function BlockFields({ block, update, variant, selectVariant }: {
-  block: CheckoutBlock; update: (block: CheckoutBlock) => void; variant: number; selectVariant: (index: number) => void;
+function BlockFields({ block, update, onPlacement, variant, selectVariant }: {
+  block: CheckoutBlock; update: (block: CheckoutBlock) => void; onPlacement: (slot: Slot) => void; variant: number; selectVariant: (index: number) => void;
 }) {
   if ("source" in block) {
     return (
@@ -152,14 +173,25 @@ function BlockFields({ block, update, variant, selectVariant }: {
           <SelectInput id="fallback" value={block.fallbackBlock?.type ?? ""} options={options({ "": "Show nothing", ...blockNames })}
             onChange={value => update({ ...block, fallbackBlock: value ? newContent(value as Content["type"]) : undefined })} />
         </Field>
-        {block.fallbackBlock && <ContentFields content={block.fallbackBlock} onChange={fallbackBlock => update({ ...block, fallbackBlock })} />}
+        {block.fallbackBlock && (
+          <ContentFields
+            content={block.fallbackBlock}
+            onChange={(fallbackBlock, nextSlot) => {
+              update({ ...block, slot: nextSlot ?? block.slot, fallbackBlock });
+              if (nextSlot) onPlacement(nextSlot);
+            }}
+          />
+        )}
       </>
     );
   }
   if ("variants" in block) {
     const index = block.variants[variant] ? variant : 0;
     const current = block.variants[index]!;
-    const change = (edit: Partial<typeof current>) => update({ ...block, variants: block.variants.toSpliced(index, 1, { ...current, ...edit }) });
+    const change = (edit: Partial<typeof current>, nextSlot?: Slot) => {
+      update({ ...block, slot: nextSlot ?? block.slot, variants: block.variants.toSpliced(index, 1, { ...current, ...edit }) });
+      if (nextSlot) onPlacement(nextSlot);
+    };
     return (
       <>
         <TextField id="experiment" label="Experiment ID" value={block.experiment.experimentId}
@@ -172,7 +204,7 @@ function BlockFields({ block, update, variant, selectVariant }: {
         <Field id="weight" label="Traffic (%)" help="Use whole percentages that total 100 across variants.">
           <TextInput id="weight" type="number" value={String(current.weight)} onChange={(value) => change({ weight: Number(value) })} />
         </Field>
-        <ContentFields content={current.block} onChange={(value) => change({ block: value })} />
+        <ContentFields content={current.block} onChange={(value, nextSlot) => change({ block: value }, nextSlot)} />
         <Button type="button" variant="secondary" onClick={() => {
           selectVariant(0);
           update({ id: block.id, slot: block.slot, enabled: block.enabled, order: block.order, ...current.block });
@@ -183,9 +215,15 @@ function BlockFields({ block, update, variant, selectVariant }: {
   const { id, slot, enabled, order, experiment, ...content } = block;
   return (
     <>
-      <ContentFields content={content} onChange={(value) => update({
-        id, slot, enabled, order, ...value, ...(experiment ? { experiment } : {}),
-      })} />
+      <ContentFields
+        content={content}
+        onChange={(value, nextSlot) => {
+          update({
+            id, slot: nextSlot ?? slot, enabled, order, ...value, ...(experiment ? { experiment } : {}),
+          });
+          if (nextSlot) onPlacement(nextSlot);
+        }}
+      />
       {experiment ? (
         <>
           <TextField id="experiment" label="Experiment ID" value={experiment.experimentId}
@@ -280,17 +318,10 @@ export function BlockEditor({ blocks, setBlocks, onPlacement, variants, selectVa
         <SectionCard title={"variants" in active ? "Experiment" : "source" in active ? "Installed app" : blockNames[active.type]}>
           <CheckboxRow id="enabled" label="Enabled" checked={active.enabled} onChange={(enabled) => update({ ...active, enabled })} />
           <Field id="placement" label="Placement">
-            <SelectInput id="placement" value={active.slot} options={options(slots).filter(({ value }) => {
-                const contents = "variants" in active ? active.variants.map(v => v.block) : "source" in active ? [active.fallbackBlock] : [active];
-                if ("source" in active && value === "order_status_after_details") return false;
-                return contents.every(item => {
-                  if (item?.type === "support_launcher" || item?.type === "sms_opt_in") return value === "thank_you_after_details";
-                  return item?.type !== "upsell_offer" || value !== "order_status_after_details";
-                });
-              })}
+            <SelectInput id="placement" value={active.slot} options={allowedSlotsForBlock(active).map((value) => ({ value, label: slots[value] }))}
               onChange={(slot) => { update({ ...active, slot: slot as Slot }); onPlacement(slot as Slot); }} />
           </Field>
-          <BlockFields block={active} update={update} variant={variants[active.id] ?? 0} selectVariant={(index) => selectVariant(active.id, index)} />
+          <BlockFields block={active} update={update} onPlacement={onPlacement} variant={variants[active.id] ?? 0} selectVariant={(index) => selectVariant(active.id, index)} />
           <div className="border-t border-line pt-3">
             <Button type="button" variant="destructive-outline" onClick={() => setBlocks(blocks.filter((block) => block.id !== active.id))}>
               Remove block

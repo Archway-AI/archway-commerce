@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ConnectStripe, FinanceError, NoFinanceAccess, StaleNotice } from "../../../components/finance.tsx";
+import { ConnectPaymentProvider, FinanceError, NoFinanceAccess, StaleNotice } from "../../../components/finance.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
 import { Card, StatusBadge } from "../../../components/ui.tsx";
 import type { FinanceSummaryResponse, MoneyV2 } from "../../../lib/engine-types.ts";
@@ -48,7 +48,7 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
       <p className="mt-1 text-xs text-dim">{s.disputes.total} in total</p>
     </Link>
   );
-  if (!s.configured) return <Page title="Finance">{disputesLink}<ConnectStripe /></Page>;
+  if (!s.configured) return <Page title="Finance">{disputesLink}<ConnectPaymentProvider /></Page>;
 
   const presetHref = (key: string) => `/finance?range=${key}`;
   return (
@@ -124,7 +124,7 @@ export default async function FinancePage({ searchParams }: { searchParams: Prom
 
       <Card className="mt-4" title="Recent payouts" actions={<Link href="/finance/payouts" prefetch={false} className={BUTTON_SECONDARY}>All payouts</Link>}>
         {s.recentPayouts.length === 0 ? (
-          <p className="text-sm text-muted">Payouts will show here once Stripe sends the first one.</p>
+          <p className="text-sm text-muted">Payouts will show here once your payment provider sends the first one.</p>
         ) : (
           <div className="-mx-4 sm:-mx-5">
             <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">

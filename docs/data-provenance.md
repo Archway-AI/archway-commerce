@@ -17,7 +17,7 @@ Recorded Shopify conformance fixtures (groups G9 through G14, 218 files) and the
 | Artifact | Provenance |
 | --- | --- |
 | `src/events/shopify/samples.ts` | `synthetic`. The keys and JSON types are Shopify's webhook wire contract. Every value is a placeholder written in this repository. |
-| Demo image URLs (`scripts/lib/cloudinary-map.ts`) | `synthetic` placeholder URLs under `media.archway.example`. A mapping to hosted images is optional and kept in private `archway-commerce-oracle`. |
+| Demo image URLs (`scripts/lib/cloudinary-map.ts`, `src/storage/demo-placeholder.ts`) | `synthetic`. When `ARCHWAY_PUBLIC_URL` is set and no hosted mapping is configured, seeds point demo images to the built-in `GET /media/demo/:folder/:slug` route (`src/storage/demo-placeholder.ts`), which renders deterministic zero-I/O SVG placeholders (`Content-Security-Policy: default-src 'none'; sandbox`). When `ARCHWAY_PUBLIC_URL` is unset, seeds fall back to synthetic `https://media.archway.example/demo/...` URLs. An optional hosted-image mapping lives outside this repository (or in private `archway-commerce-oracle`). |
 
 ## Conformance families (111 tracked files)
 

@@ -41,6 +41,7 @@ let orderStatus: "open" | "cancelled" = "open";
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: vi.fn(async (_s: unknown, path: string) => {
     if (path.startsWith("/orders/ord-1/comments")) return { ok: true, status: 200, data: { comments: [] } };
+    if (path.startsWith("/orders/ord-1/post-purchase-offers")) return { ok: true, status: 200, data: { postPurchaseOffers: [] } };
     if (path.startsWith("/orders/ord-1")) {
       return {
         ok: true, status: 200,

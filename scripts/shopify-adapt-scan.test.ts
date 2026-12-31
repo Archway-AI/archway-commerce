@@ -29,11 +29,44 @@ function adapt(t: { after(fn: () => void): void }, files: Record<string, string>
 
 const toml = (subscriptions: string) => `name = 'Probe'\n\n[access_scopes]\nscopes = 'read_orders'\n\n[webhooks]\napi_version = "2026-10"\n\n${subscriptions}`;
 
-test("a webhook filter is not silently dropped: the subscription is reported unsupported with its filter", (t) => {
-  const result = adapt(t, { "shopify.app.toml": toml(`[[webhooks.subscriptions]]\ntopics = ['orders/paid']\nuri = '/hooks/paid'\nfilter = 'total_price:>100'\n\n[[webhooks.subscriptions]]\ntopics = ['orders/create']\nuri = '/hooks/create'\n`) });
+test("webhook filters are preserved: valid filters are reported supported and malformed filters are reported unsupported", (t) => {
+  const result = adapt(t, {
+    "shopify.app.toml": toml([
+      "[[webhooks.subscriptions]]",
+      "topics = ['orders/paid']",
+      "uri = '/hooks/paid'",
+      "filter = 'total_price:>100'",
+      "",
+      "[[webhooks.subscriptions]]",
+      "topics = ['orders/updated']",
+      "uri = '/hooks/updated'",
+      "filter = '(total_price:>100'",
+      "",
+      "[[webhooks.subscriptions]]",
+      "topics = ['orders/create']",
+      "uri = '/hooks/create'",
+    ].join("\n")),
+  });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /\| Webhook \| orders\/paid \(filter: total_price:>100\) \| Unsupported \|[^\n]*does not apply webhook filters/);
+  assert.match(result.stdout, /\| Webhook \| orders\/paid \(filter: total_price:>100\) \| Supported \|[^\n]*Filter syntax valid \(fields: total_price\)/);
+  assert.match(result.stdout, /\| Webhook \| orders\/updated \(filter: \(total_price:>100\) \| Unsupported \|[^\n]*Invalid webhook filter:/);
   assert.match(result.stdout, /\| Webhook \| orders\/create \| Supported \|/);
+});
+
+test("scans GraphQL operations in .js, .jsx, .mjs, and .cjs files", (t) => {
+  const result = adapt(t, {
+    "shopify.app.toml": toml(""),
+    "loader.js": "export const Q = `#graphql\\nquery JsProducts { products(first: 1) { nodes { id } } }`;\n",
+    "Widget.jsx": "export const Q = gql`query JsxProducts { products(first: 1) { nodes { title } } }`;\nexport function Widget() { return <div>ok</div>; }\n",
+    "helper.mjs": "export const Q = `query MjsProducts { products(first: 1) { nodes { id } } }`;\n",
+    "legacy.cjs": "module.exports = 'query CjsProducts { products(first: 1) { nodes { id } } }';\n",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\| Admin GraphQL \| JsProducts \| Supported \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| JsxProducts \| Supported \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| MjsProducts \| Supported \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| CjsProducts \| Supported \|/);
+  assert.doesNotMatch(result.stdout, /Scan diagnostics/);
 });
 
 test("a dotted Shopify topic is reported on its own and does not stop the scan", (t) => {

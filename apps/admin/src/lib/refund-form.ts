@@ -58,9 +58,25 @@ export function refundBody(f: { picks: RefundPick[]; restockLocationId?: string;
   };
 }
 
+const GATEWAY_LABELS: Record<string, string> = {
+  stripe: "Original payment (card)",
+  braintree: "Braintree",
+  paypal: "PayPal",
+  store_credit: "Store credit",
+  gift_card: "Gift card",
+  replacement_gift_card: "New gift card",
+};
+
 /** Label each refund amount with its payment method. */
-export const gatewayLabel = (gateway: string) =>
-  gateway === "stripe" ? "Original payment (card)" : gateway === "gift_card" ? "Gift card" : gateway === "replacement_gift_card" ? "New gift card" : gateway;
+export function gatewayLabel(gateway: string): string {
+  const trimmed = gateway.trim();
+  if (!trimmed) return "Original payment";
+  const key = trimmed.toLowerCase();
+  const known = GATEWAY_LABELS[key];
+  if (known) return known;
+  const words = key.replace(/[_-]+/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
 
 /** Explicit freshness state for the suggested refund quote, keyed by the serialized selection and a monotonic nonce. */
 export type RefundQuoteState =

@@ -257,9 +257,9 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   const platformKey = "cmplat_" + randomBytes(32).toString("base64url");
   const send = (app: ReturnType<typeof adminRoutes>, path: string, method: string, token: string, input?: unknown) =>
     app.request(path, { method, headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: input === undefined ? undefined : JSON.stringify(input) });
-  async function makeShop() {
+  async function makeShop(connectEnv?: NodeJS.ProcessEnv) {
     const platform = platformShopRoutes(t.db, platformKey);
-    const admin = adminRoutes(t.db, {});
+    const admin = adminRoutes(t.db, connectEnv ? { connect: { env: connectEnv } } : {});
     const res = await send(platform, "/admin/v1/platform/shops", "POST", platformKey, { name: "P2B3", handle: "p2b3-" + randomUUID() });
     assert.equal(res.status, 201);
     const { orgId, staffKey } = (await res.json()) as { orgId: string; staffKey: string };
@@ -284,6 +284,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   test("unset or Stripe primary: the same Stripe wallet and local method readiness", async () => {
     const s = await makeShop();
     const stripeResponse = (connected: boolean) => ({
+      experimentalAdaptersEnabled: false,
       provider: { name: "Stripe", connected, mode: connected ? "test" : null, livePaymentsAllowed: false, usable: connected, problems: [] },
       methods: [
         { id: "stripe", name: "Cards and wallets through Stripe", enabled: connected, detail: "Stripe shows the methods your Stripe account turns on." },
@@ -348,7 +349,9 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   });
 
   test("Adyen primary: global methods; a test client key on a live account or a live account without its prefix is a problem, never a mixed route", async () => {
-    const s = await makeShop();
+    const locked = await makeShop({});
+    assert.equal(await locked.patchStatus({ payments: { primary: "adyen" } }), 422, "experimental preview adapter refused without opt-in flag");
+    const s = await makeShop({ ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     await s.patch({ payments: { primary: "adyen" }, adyen: { merchantAccount: AD.merchantAccount, clientKey: "test_CLIENTKEYZQ6abc", environment: "live" } });
     await s.secret("adyen.apiKey", AD_API);
     await s.secret("adyen.hmacKey", AD_HMAC);
@@ -370,7 +373,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   });
 
   test("routing rules: a store without a default account is usable only while an active checkout rule targets a usable account in the same mode", async () => {
-    const s = await makeShop();
+    const s = await makeShop({ ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     await s.secret("stripe.secretKey", "sk_test_rule" + randomBytes(4).toString("hex"));
     await s.patch({
       stripe: { publishableKey: "pk_test_ruleabcdefgh" },
@@ -432,7 +435,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
   });
 
   test("the payment-provider page reports presence, mode and routing; no read returns a new secret, and the raw API marks each secret only as set", async () => {
-    const s = await makeShop();
+    const s = await makeShop({ ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
     await s.patch({ payments: { primary: "adyen", walletProvider: "braintree" }, braintree: { ...BT, environment: "sandbox" }, adyen: { ...AD, environment: "live" } });
     await s.secret("braintree.privateKey", BT_PRIVATE);
     await s.secret("adyen.apiKey", AD_API);

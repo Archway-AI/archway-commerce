@@ -180,7 +180,7 @@ export const SETTINGS_PAGES = [
       { title: "Active payment routing", description: "Which provider takes new checkouts. A checkout keeps the provider it started with, and refunds follow the order's own provider.", fields: [
         { name: "payments.primary", label: "Primary payment provider", help: "Empty: Stripe.", input: opts(["stripe", "Stripe"], ["braintree", "Braintree"], ["adyen", "Adyen"], ["nmi", "NMI"], ["authorizenet", "Authorize.Net"], ["paypal", "Direct PayPal"]) },
         { name: "payments.walletProvider", label: "Wallet provider", help: "PayPal and Venmo through Braintree beside the primary provider's cards.", input: opts(["none", "None"], ["braintree", "Braintree (PayPal and Venmo)"]) },
-        { name: "tax.provider", label: "Tax engine", help: "Chosen apart from the payment provider. Empty: the store's tax setting.", input: opts(["none", "No tax engine"], ["stripe_tax", "Stripe Tax"], ["built_in_rates", "Built-in rates"], ["avalara", "Avalara"], ["taxjar", "TaxJar"], ["anrok", "Anrok"]) },
+        { name: "tax.provider", label: "Tax engine", help: "Chosen apart from the payment provider. Empty: the store's tax setting.", input: opts(["none", "No tax engine"], ["stripe_tax", "Stripe Tax"], ["avalara", "Avalara"], ["anrok", "Anrok"]) },
       ] },
       { title: "Subscriptions billing authority", description: "Choose whether Commerce runs its scheduled Archway MIT renewal scanner/dispatcher or delegates recurring billing to an external engine such as Archway Subscriptions. Stripe Billing webhooks and explicit billing attempts are unaffected.", fields: [
         { name: "subscriptions.billingAuthority", label: "Billing authority", help: "Empty: Commerce runs scheduled MIT renewals. Set to External to skip Commerce's scheduled MIT cron while keeping expired-lease reconciliation active.", input: opts(["commerce", "Commerce (built-in scheduler)"], ["external", "External billing engine"]) },
@@ -238,7 +238,7 @@ export const SETTINGS_PAGES = [
         { name: "fraud.preAuthTimeoutMs", label: "Pre-payment check timeout (ms)", help: "A whole number from 300 to 3000. Empty: 1500.", input: "text" },
         { name: "fraud.preAuthReview", label: "When the pre-payment check asks for review", input: opts(["allow_and_hold", "Take the payment and hold the order"], ["decline", "Refuse the payment"]) },
         { name: "fraud.preAuthFailMode", label: "When the pre-payment check fails or times out", help: "Open takes the payment and reviews the order afterwards.", input: opts(["open", "Take the payment (open)"], ["closed", "Refuse the payment (closed)"]) },
-        { name: "fraud.declineAction", label: "When the provider declines", help: "Hold only. Wave 2 never cancels or refunds automatically; a person decides what happens to the order.", input: opts(["hold_only", "Hold only"]) },
+        { name: "fraud.declineAction", label: "When the provider declines", help: "Hold only. Orders are never cancelled or refunded automatically; a person decides what happens to the order.", input: opts(["hold_only", "Hold only"]) },
       ] },
       { title: "Signifyd", description: "The API key is encrypted and never shown again. Signifyd serves sandbox and production teams from one host, so only the key decides which team is used: label a production key Production.",
         when: [{ name: "fraud.provider", is: ["signifyd"] }], fields: [

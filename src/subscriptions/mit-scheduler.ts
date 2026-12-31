@@ -125,6 +125,7 @@ export function claimMitCycle(db: Db, orgId: string, contractId: string, now: Da
 }
 
 const CONCURRENCY = 8;
+const SCAN_LIMIT = 500;
 async function parallel<T>(rows: T[], concurrency: number, deadline: number | undefined, work: (row: T, i: number) => Promise<void>) {
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError("Invalid MIT concurrency");
   let next = 0;
@@ -146,7 +147,7 @@ async function forDueMitCycles(db: Db, orgId: string, now: Date, tax: TaxProvide
     }
     const dueWhere = and(eq(contracts.orgId, orgId), eq(contracts.billingEngine, engine),
       eq(contracts.status, "active"), lte(contracts.nextBillingAt, now));
-    const rows = await db.select(candidate).from(contracts).where(dueWhere).orderBy(contracts.nextBillingAt, contracts.id);
+    const rows = await db.select(candidate).from(contracts).where(dueWhere).orderBy(contracts.nextBillingAt, contracts.id).limit(SCAN_LIMIT);
     await parallel(rows, concurrency, deadline, async (row, i) => {
       try {
         const claim = await claimCandidate(db, orgId, row, now, tax, { scheduled: true, deadline });
@@ -171,7 +172,8 @@ export async function runDueMitCycles(db: Db, orgId: string, gateways: ReadonlyM
   if (elapsed(deadline)) return;
   // Cancellation can remove the contract from the due scan while a sender is down.
   const expired = await withOrg(orgId, () => db.select({ id: claims.id }).from(claims).where(and(
-    eq(claims.orgId, orgId), eq(claims.billingEngine, engine), eq(claims.claimState, "sent"), lte(claims.leaseUntil, now))));
+    eq(claims.orgId, orgId), eq(claims.billingEngine, engine), eq(claims.claimState, "sent"), lte(claims.leaseUntil, now)))
+    .orderBy(claims.leaseUntil, claims.id).limit(SCAN_LIMIT));
   await parallel(expired, concurrency, deadline, async row => {
     try {
       await locked(db, orgId, row.id, now, async l => {

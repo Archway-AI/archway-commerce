@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   applyQuoteResponse,
   canConfirmRefund,
+  gatewayLabel,
   isQuoteFresh,
   refundBody,
   refundCards,
@@ -194,5 +195,18 @@ describe("restock on a cancelled order", () => {
       shippingMinor: 0, reason: "", notify: false, transactions: [],
     });
     expect(body.refundLineItems).toEqual([{ lineItemId: "u", quantity: 1, restockType: "NO_RESTOCK" }]);
+  });
+});
+
+describe("gatewayLabel", () => {
+  it("formats known payment gateways and humanizes unknown gateway slugs", () => {
+    expect(gatewayLabel("stripe")).toBe("Original payment (card)");
+    expect(gatewayLabel("braintree")).toBe("Braintree");
+    expect(gatewayLabel("paypal")).toBe("PayPal");
+    expect(gatewayLabel("store_credit")).toBe("Store credit");
+    expect(gatewayLabel("gift_card")).toBe("Gift card");
+    expect(gatewayLabel("replacement_gift_card")).toBe("New gift card");
+    expect(gatewayLabel("manual_bank")).toBe("Manual bank");
+    expect(gatewayLabel("")).toBe("Original payment");
   });
 });

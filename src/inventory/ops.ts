@@ -1,7 +1,7 @@
 // Inventory operations other than transfers: adjustments with reasons, incoming stock, low-stock thresholds, and the reads. Each write runs in the
 // caller's transaction (src/inventory/executors.ts), goes through the append-only ledger (ledger.ts) and queues `inventory_levels/update`.
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
-import { userError, WriteError } from "../admin/input.ts";
+import { UserError, userError, WriteError } from "../admin/input.ts";
 import type { UserErrorEntry } from "../admin/input.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { inventoryAdjustments, inventoryLevels, locations, variants } from "../db/schema.ts";
@@ -120,11 +120,41 @@ export async function setThreshold(tx: Tx, orgId: string, variantId: string, inp
   return { inventoryLevels: out, userErrors: [] };
 }
 
-export async function readLevels(db: Db, orgId: string, filter: { variantId?: string; locationId?: string }) {
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function encodeLevelCursor(variantId: string, locationId: string): string {
+  return Buffer.from(`${variantId.toLowerCase()}|${locationId.toLowerCase()}`, "utf8").toString("base64url");
+}
+
+function decodeLevelCursor(cursor: string): { variantId: string; locationId: string } {
+  const invalid = () => new UserError(400, "after must be a cursor from pageInfo.nextCursor", { field: "after" });
+  if (!cursor || cursor.length > 256 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw invalid();
+  const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+  const parts = decoded.split("|");
+  if (parts.length !== 2 || !UUID_RE.test(parts[0]) || !UUID_RE.test(parts[1])) throw invalid();
+  if (Buffer.from(decoded, "utf8").toString("base64url") !== cursor) throw invalid();
+  return { variantId: parts[0].toLowerCase(), locationId: parts[1].toLowerCase() };
+}
+
+export async function readLevels(db: Db, orgId: string, filter: { variantId?: string; locationId?: string; after?: string; limit?: number }) {
+  const after = filter.after !== undefined ? decodeLevelCursor(filter.after) : undefined;
+  const limit = filter.limit !== undefined && Number.isFinite(filter.limit) ? Math.min(Math.max(Math.trunc(filter.limit), 1), 500) : 500;
   const rows = await db.select().from(inventoryLevels).where(and(
-    eq(inventoryLevels.orgId, orgId), filter.variantId ? eq(inventoryLevels.variantId, filter.variantId) : undefined, filter.locationId ? eq(inventoryLevels.locationId, filter.locationId) : undefined,
-  )).orderBy(inventoryLevels.variantId, inventoryLevels.locationId).limit(500);
-  return { inventoryLevels: rows.map(levelView) };
+    eq(inventoryLevels.orgId, orgId),
+    filter.variantId ? eq(inventoryLevels.variantId, filter.variantId) : undefined,
+    filter.locationId ? eq(inventoryLevels.locationId, filter.locationId) : undefined,
+    after ? sql`(${inventoryLevels.variantId}, ${inventoryLevels.locationId}) > (${after.variantId}::uuid, ${after.locationId}::uuid)` : undefined,
+  )).orderBy(asc(inventoryLevels.variantId), asc(inventoryLevels.locationId)).limit(limit + 1);
+  const hasNextPage = rows.length > limit;
+  const page = hasNextPage ? rows.slice(0, limit) : rows;
+  const last = page.at(-1);
+  return {
+    inventoryLevels: page.map(levelView),
+    pageInfo: {
+      hasNextPage,
+      nextCursor: hasNextPage && last ? encodeLevelCursor(last.variantId, last.locationId) : null,
+    },
+  };
 }
 
 /**

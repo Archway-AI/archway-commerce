@@ -107,10 +107,15 @@ const server = createServer(async (req, res) => {
     return reply(res, 200, s);
   }
   if (route === "GET /v2/shipments") {
-    // EasyPost lists newest first and cannot filter by reference; `purchased` and `page_size` are its own parameters.
+    // EasyPost lists newest first and cannot filter by reference; `purchased`, `page_size` and `before_id` are its own parameters.
     const purchased = url.searchParams.get("purchased") === "true";
     const size = Number(url.searchParams.get("page_size") ?? 20);
-    const all = state.listBlind ? [] : [...state.shipments.values()].reverse().filter((x) => !purchased || x.postage_label);
+    const beforeId = url.searchParams.get("before_id");
+    let all = state.listBlind ? [] : [...state.shipments.values()].reverse().filter((x) => !purchased || x.postage_label);
+    if (beforeId) {
+      const idx = all.findIndex((x) => x.id === beforeId);
+      all = idx >= 0 ? all.slice(idx + 1) : [];
+    }
     return reply(res, 200, { shipments: all.slice(0, size), has_more: all.length > size });
   }
   if ((m = /^GET \/v2\/shipments\/([^/]+)$/.exec(route))) {
@@ -216,7 +221,54 @@ describe("the EasyPost wire", () => {
     assert.equal(info.customs_certify, true);
     assert.equal(info.customs_signer, "Archway Shop");
     assert.equal(info.contents_type, "merchandise");
+    assert.equal("eel_pfc" in info, false, "non-US origin must not default a US NOEEI exemption");
     assert.deepEqual(info.customs_items, [{ description: "Cotton tee", quantity: 2, value: "50.00", currency: "USD", weight: 14.1096, hs_tariff_number: "6109.10", origin_country: "CA" }]);
+  });
+
+  test("customs eel_pfc defaults to NOEEI 30.37(a) only for US-origin USD shipments up to $2,500, or uses caller-supplied eelPfc", async () => {
+    const { port, state } = fresh();
+    const usOrigin = { ...rateRequest().origin, countryCode: "US", provinceCode: "NY", city: "New York", zip: "10001" };
+
+    // US origin, USD total === $2,500.00 -> defaults NOEEI 30.37(a)
+    await port.quoteRates(rateRequest({
+      origin: usOrigin,
+      customs: [{ description: "Jacket", quantity: 2, weightGrams: 500, valueMinor: 125_000, currency: "USD" }],
+    }));
+    assert.equal(state.requests.at(-1)!.body.shipment.customs_info.eel_pfc, "NOEEI 30.37(a)");
+
+    // US origin, USD total === $2,500.01 -> omits eel_pfc (requires AES ITN)
+    await port.quoteRates(rateRequest({
+      origin: usOrigin,
+      customs: [{ description: "Watch", quantity: 1, weightGrams: 200, valueMinor: 250_001, currency: "USD" }],
+    }));
+    assert.equal("eel_pfc" in state.requests.at(-1)!.body.shipment.customs_info, false);
+
+    // US origin, non-USD currency -> omits eel_pfc
+    await port.quoteRates(rateRequest({
+      origin: usOrigin,
+      customs: [{ description: "Tee", quantity: 1, weightGrams: 200, valueMinor: 2000, currency: "CAD" }],
+    }));
+    assert.equal("eel_pfc" in state.requests.at(-1)!.body.shipment.customs_info, false);
+
+    // Explicit caller-supplied eelPfc overrides omission on high-value US shipment and direct label purchase
+    await port.quoteRates({
+      ...rateRequest({
+        origin: usOrigin,
+        customs: [{ description: "Watch", quantity: 1, weightGrams: 200, valueMinor: 300_000, currency: "USD" }],
+      }),
+      eelPfc: "AES X20260101123456",
+    });
+    assert.equal(state.requests.at(-1)!.body.shipment.customs_info.eel_pfc, "AES X20260101123456");
+
+    await port.purchaseLabel({
+      ...labelRequest({ service: SERVICE }, "ful-aes-direct", {
+        origin: usOrigin,
+        customs: [{ description: "Watch", quantity: 1, weightGrams: 200, valueMinor: 300_000, currency: "USD" }],
+      }),
+      eelPfc: "AES X20260101999999",
+    });
+    const shipmentReq = state.requests.find((r) => r.method === "POST" && r.path === "/v2/shipments" && r.body.shipment.reference === "ful-aes-direct");
+    assert.equal(shipmentReq?.body.shipment.customs_info.eel_pfc, "AES X20260101999999");
   });
 
   test("EasyPost quotes one parcel per shipment; more is refused before it is asked", async () => {
@@ -333,6 +385,50 @@ describe("the EasyPost wire", () => {
     assert.equal((await port.purchaseLabel(labelRequest({ service: SERVICE }, "evil-http"))).labelUrl, null);
   });
 
+  test("retry dedup paginates via before_id across pages and stops at 5 pages", async () => {
+    const { port, state } = fresh();
+    const original = await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-page-2"));
+    assert.equal(state.purchases, 1);
+
+    // Seed 105 newer purchased shipments so original sits on page 2 (past the first 100).
+    for (let i = 0; i < 105; i++) {
+      const id = `shp_fill_${++state.seq}`;
+      state.shipments.set(id, {
+        id, object: "Shipment", mode: "test", reference: `other-${i}`, is_return: false,
+        status: "pre_transit", tracking_code: `940000000000000000${i}`, refund_status: null,
+        selected_rate: { id: `rate_fill_${i}`, carrier: "USPS", service: "Priority", rate: "7.58", currency: "USD" },
+        postage_label: { id: `pl_fill_${i}`, label_url: `${baseUrl}/files/${id}.png`, label_pdf_url: `${baseUrl}/files/${id}.pdf` },
+        tracker: { id: `trk_fill_${i}`, public_url: `https://track.easypost.com/${id}` },
+      });
+    }
+
+    const beforeReqs = state.requests.length;
+    const retried = await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-page-2"));
+    assert.equal(retried.labelId, original.labelId);
+    assert.equal(state.purchases, 1, "must deduplicate from page 2 without purchasing a second label");
+    const listPaths = state.requests.slice(beforeReqs).filter((r) => r.method === "GET" && r.path.startsWith("/v2/shipments?")).map((r) => r.path);
+    assert.equal(listPaths.length, 2);
+    assert.equal(listPaths[0], "/v2/shipments?purchased=true&page_size=100");
+    assert.match(listPaths[1], /^\/v2\/shipments\?purchased=true&page_size=100&before_id=shp_fill_/);
+
+    // Seed 450 more shipments (>500 total) and confirm lookup caps at MAX_DEDUP_PAGES = 5 pages.
+    for (let i = 0; i < 450; i++) {
+      const id = `shp_deep_${++state.seq}`;
+      state.shipments.set(id, {
+        id, object: "Shipment", mode: "test", reference: `deep-${i}`, is_return: false,
+        status: "pre_transit", tracking_code: `940000000000009999${i}`, refund_status: null,
+        selected_rate: { id: `rate_deep_${i}`, carrier: "USPS", service: "Priority", rate: "7.58", currency: "USD" },
+        postage_label: { id: `pl_deep_${i}`, label_url: `${baseUrl}/files/${id}.png`, label_pdf_url: `${baseUrl}/files/${id}.pdf` },
+        tracker: { id: `trk_deep_${i}`, public_url: `https://track.easypost.com/${id}` },
+      });
+    }
+    const beforeCapReqs = state.requests.length;
+    await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-brand-new"));
+    const capListPaths = state.requests.slice(beforeCapReqs).filter((r) => r.method === "GET" && r.path.startsWith("/v2/shipments?")).map((r) => r.path);
+    assert.equal(capListPaths.length, 5);
+    assert.equal(state.purchases, 2);
+  });
+
   test("a voided label reads as voided, and a shipment that was never bought is no label", async () => {
     const { port, state } = fresh();
     const label = await port.purchaseLabel(labelRequest({ service: SERVICE }, "ful-void"));
@@ -367,5 +463,37 @@ describe("EasyPost failures", () => {
     await assert.rejects(port("ep_status_429").purchaseLabel(labelRequest({ service: SERVICE }, "ful-429")), label("rate_limited"));
     await assert.rejects(port("ep_status_500").quoteRates(rateRequest()), rate("unavailable"));
     await assert.rejects(port("ep_status_500").getLabel("shp_1"), label("unavailable"));
+  });
+
+  test("oversized responses above 2 MiB are rejected cleanly via Content-Length and chunked streaming", async () => {
+    const oversizeBytes = 2 * 1024 * 1024 + 1024;
+    const declaredPort = new EasyPostRatesLabels({
+      apiKey: "ep_oversized_declared",
+      baseUrl: "https://api.easypost.com",
+      fetch: async () => new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json", "content-length": String(oversizeBytes) },
+      }),
+    });
+    await assert.rejects(
+      declaredPort.quoteRates(rateRequest()),
+      (e: unknown) => e instanceof ShippingRatePortError && e.code === "unavailable",
+    );
+
+    const chunk = new Uint8Array(256 * 1024);
+    const streamedPort = new EasyPostRatesLabels({
+      apiKey: "ep_oversized_stream",
+      baseUrl: "https://api.easypost.com",
+      fetch: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < 10; i++) controller.enqueue(chunk);
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    await assert.rejects(
+      streamedPort.getLabel("shp_big"),
+      (e: unknown) => e instanceof LabelPortError && e.code === "unavailable",
+    );
   });
 });

@@ -10,7 +10,7 @@ import { useGovernedAction } from "../../../../../components/use-governed-action
 import { Card } from "../../../../../components/ui.tsx";
 import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
 import type { CalculatedOrder } from "../../../../../lib/engine-types.ts";
-import { formatMoney } from "../../../../../lib/format.ts";
+import { formatMoney, minorToInput } from "../../../../../lib/format.ts";
 import { discardConfirmCopy, discardOrderEdit, draftStatusCopy, openOrResumeOrderEdit, type OrderEditDraftState } from "../../../../../lib/order-edit-session.ts";
 import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
 import { FramePage } from "../../../../../components/frame-page.tsx";
@@ -331,7 +331,7 @@ export function EditOrder({ orderId, orderNumber, currency, email, cancelled }: 
                             aria-label={`Edit shipping fee ${s.title}`}
                             className="rounded p-1 hover:bg-hover"
                             disabled={busy}
-                            onClick={() => setEditShipping({ id: s.id, title: s.title, price: (Number(s.priceMinor) / 100).toFixed(2) })}
+                            onClick={() => setEditShipping({ id: s.id, title: s.title, price: minorToInput(s.priceMinor, currency) })}
                           >
                             <Pencil className="size-4" />
                           </button>

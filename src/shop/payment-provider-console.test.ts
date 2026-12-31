@@ -52,6 +52,7 @@ const settings = {
 const platformKey = "cmplat_" + randomBytes(32).toString("base64url");
 const originalKey = process.env.ARCHWAY_SECRETS_KEY;
 const originalGate = process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS;
+const originalExperimental = process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS;
 let fixture: Awaited<ReturnType<typeof testDatabase>>;
 let admin: ReturnType<typeof adminRoutes>;
 const calls: Request[] = [];
@@ -60,6 +61,7 @@ let respond: (url: string, init: RequestInit) => Response | Promise<Response> = 
 before(async () => {
   process.env.ARCHWAY_SECRETS_KEY = randomBytes(32).toString("base64");
   process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS = "0";
+  process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS = "1";
   fixture = await testDatabase("providerconsole");
   const runtime = runtimeFor(fixture.db, standaloneGovernance(fixture.db), {
     probes: {
@@ -74,6 +76,7 @@ before(async () => {
 after(async () => {
   if (originalKey === undefined) delete process.env.ARCHWAY_SECRETS_KEY; else process.env.ARCHWAY_SECRETS_KEY = originalKey;
   if (originalGate === undefined) delete process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS; else process.env.ARCHWAY_ALLOW_LIVE_PAYMENTS = originalGate;
+  if (originalExperimental === undefined) delete process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS; else process.env.ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS = originalExperimental;
   await fixture?.drop();
 });
 
@@ -202,26 +205,23 @@ test("webhooks use the shop URL and id, and tax readiness covers active and inac
     adyen: "https://shop.example/webhooks/payments/adyen/" + shop.orgId,
   });
   assert.equal(status.taxProviders.anrok.usable, true);
-  for (const provider of ["avalara", "anrok", "stripe_tax", "built_in_rates"]) {
+  for (const provider of ["avalara", "anrok", "stripe_tax"]) {
     await shop.patch({ tax: { provider } });
     const { tax } = await shop.status();
     assert.equal(tax.provider, provider);
-    assert.equal(tax.mode, provider === "built_in_rates" ? null : "test");
+    assert.equal(tax.mode, "test");
     assert.equal(tax.liveAllowed, false);
     if (provider === "avalara" || provider === "anrok") {
       const parity = await shop.call("/tax");
       assert.equal(parity.status, 200);
       assert.equal((await parity.json()).activeTaxProvider, provider);
     }
-    if (provider === "built_in_rates") {
-      assert.equal(tax.usable, false);
-      assert.ok(tax.problems.length);
-    } else {
-      assert.equal(tax.configured, true);
-      assert.equal(tax.usable, true);
-      assert.deepEqual(tax.problems, []);
-    }
+    assert.equal(tax.configured, true);
+    assert.equal(tax.usable, true);
+    assert.deepEqual(tax.problems, []);
   }
+  const unimplementedTax = await shop.call("/settings", { tax: { provider: "built_in_rates" } });
+  assert.equal(unimplementedTax.status, 422);
 });
 
 test("staff and owners share five checks per shop per ten minutes, with no allowance consumed by agents", async () => {
@@ -502,7 +502,7 @@ test("Braintree 3DS policy defaults off and the card detail follows the shop and
     assert.equal((await loadShopSettings(fixture.db, shop.orgId)).braintree.threeDSecure, threeDSecure);
     assert.match(await detail({}), /missing or invalid/);
     assert.match(await detail({ ARCHWAY_3DS_CHALLENGE_ORIGIN: "https://verify.test/path" }), /missing or invalid/);
-    assert.match(await detail(env), /ARCHWAY_3DS_CHALLENGE_ORIGIN is valid.*V-W4-3DS1/);
+    assert.match(await detail(env), /ARCHWAY_3DS_CHALLENGE_ORIGIN is valid.*unavailable in this release/);
   }
   assert.equal((await shop.call("/settings", { braintree: { threeDSecure: "optional" } })).status, 400);
 });
@@ -546,4 +546,27 @@ test("Direct PayPal BYOK probes saved credentials and binds the original seller 
     assert.equal((await shop.call(check, { provider })).status, 403);
     assert.equal(fake.requests.length, 2);
   } finally { respond = original; }
+});
+
+test("selecting experimental preview adapters via PATCH /settings returns 422 when ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS is unset", async () => {
+  const lockedAdmin = adminRoutes(fixture.db, { connect: { env: {} } });
+  const platform = platformShopRoutes(fixture.db, platformKey);
+  const made = await platform.request("/admin/v1/platform/shops", {
+    method: "POST", headers: { authorization: "Bearer " + platformKey, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Gated", handle: "gated-" + randomUUID() }),
+  });
+  assert.equal(made.status, 201);
+  const { orgId, staffKey } = await made.json() as { orgId: string; staffKey: string };
+  const patch = (body: unknown) => lockedAdmin.request(`/admin/v1/orgs/${orgId}/settings`, {
+    method: "PATCH",
+    headers: { authorization: "Bearer " + staffKey, "content-type": "application/json", "idempotency-key": randomUUID() },
+    body: JSON.stringify(body),
+  });
+  const res = await patch({ payments: { primary: "adyen" } });
+  assert.equal(res.status, 422);
+  assert.match(await res.text(), /ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1/);
+  assert.equal((await patch({ tax: { provider: "avalara" } })).status, 422);
+  assert.equal((await patch({ landedCost: { provider: "zonos" } })).status, 422);
+  assert.equal((await patch({ fraud: { provider: "signifyd" } })).status, 422);
+  assert.equal((await patch({ payments: { primary: "braintree" }, tax: { provider: "stripe_tax" } })).status, 200);
 });

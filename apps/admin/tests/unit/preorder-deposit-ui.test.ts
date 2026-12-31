@@ -259,7 +259,7 @@ describe("the order's payment schedule card", () => {
     expect(nextToCollect([schedule({ id: "a", status: "cancelled" }), schedule({ id: "b", status: "overdue" })])?.id).toBe("b");
     expect(nextToCollect([schedule({ status: "paid" })])).toBeNull();
     expect(collectMessage("paid", "$75.00")).toEqual({ kind: "ok", message: "$75.00 collected." });
-    expect(collectMessage("processing", "$75.00")).toEqual({ kind: "ok", message: "$75.00 is processing with Stripe. It will be recorded once settled." });
+    expect(collectMessage("processing", "$75.00")).toEqual({ kind: "ok", message: "$75.00 is processing with your payment provider. It will be recorded once settled." });
     expect(collectMessage("declined", "$75.00").kind).toBe("error");
     expect(collectMessage("requires_action", "$75.00").kind).toBe("action");
 

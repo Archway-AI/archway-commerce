@@ -206,7 +206,8 @@ describe("Payments", () => {
     const json = JSON.parse(body);
     assert.deepEqual(json.provider, { name: "Stripe", connected: true, mode: "test", livePaymentsAllowed: false, usable: true, problems: [] });
     assert.equal(json.methods.find((m: { id: string }) => m.id === "apple_pay").enabled, true);
-    assert.deepEqual(Object.keys(json).sort(), ["capture", "methods", "provider"]);
+    assert.deepEqual(Object.keys(json).sort(), ["capture", "experimentalAdaptersEnabled", "methods", "provider"]);
+    assert.equal(json.experimentalAdaptersEnabled, false);
   });
 
   test("the wallets and local payment methods are listed as Stripe readiness, and a payment method configuration is never shown by its id", async () => {

@@ -23,12 +23,9 @@ function canonicalSurfaceUrl(raw: string | undefined, allowLoopbackHttp: boolean
   return path ? `${parsed.origin}${path}` : parsed.origin;
 }
 
-/**
- * Resolves the discovery descriptor for `GET /.well-known/archway-console-app.json`.
- * Valid canonical `COMMERCE_ADMIN_PUBLIC_URL` and `COMMERCE_ENGINE_URL` overrides update `studioUrl`
- * and `apiBaseUrl`; malformed values are ignored so discovery stays valid.
- */
-export function resolveCommerceConsoleAppManifest(env: NodeJS.ProcessEnv = process.env): ConsoleAppManifest {
+export function resolveCommerceConsoleAppManifest(env: NodeJS.ProcessEnv = process.env): ConsoleAppManifest | null {
+  const consoleEnabled = env.CONSOLE_OIDC_ENABLED === "true";
+  if (!consoleEnabled) return null;
   const allowLoopbackHttp = env.NODE_ENV !== "production" && env.CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP === "true";
   const studioUrl = canonicalSurfaceUrl(env.COMMERCE_ADMIN_PUBLIC_URL, allowLoopbackHttp);
   const apiBaseUrl = canonicalSurfaceUrl(env.COMMERCE_ENGINE_URL, allowLoopbackHttp);

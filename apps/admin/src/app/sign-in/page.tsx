@@ -18,7 +18,7 @@ const GENERIC_ERROR_NOTICE = "Sign-in could not be completed. Try signing in aga
 export default async function SignInPage({
   searchParams,
 }: {
-  searchParams: Promise<ConsoleSignInQuery>;
+  searchParams: Promise<ConsoleSignInQuery & { readonly switch?: string | undefined }>;
 }) {
   const query = await searchParams;
   // When the engine cannot say whether the cookie was signed out, show the form with the reason instead of sending the visitor round again.
@@ -33,7 +33,8 @@ export default async function SignInPage({
   let authenticated = false;
   try {
     // After a failed sign-in for a named store, going on would open the store the person came from.
-    if (!query.console && (await getPrincipal())) {
+    // When switching store keys (?switch=1), stay on the sign-in screen so the user can enter a different key.
+    if (!query.console && query.switch !== "1" && (await getPrincipal())) {
       authenticated = true;
       redirect("/");
     }
@@ -49,7 +50,7 @@ export default async function SignInPage({
     // Startup validation reports invalid Console OIDC settings; keep standalone staff-key sign-in usable.
   }
 
-  if (!authenticated && !notice) {
+  if (!authenticated && !notice && query.switch !== "1") {
     const autoStart = consoleAutoStartPath(query, consoleLogin);
     if (autoStart) redirect(autoStart);
   }
@@ -154,6 +155,23 @@ export default async function SignInPage({
         <div className={consoleLogin ? "" : "mt-6"}>
           <SignInForm secondary={Boolean(consoleLogin)} />
         </div>
+
+        {!consoleLogin && (
+          <details
+            data-testid="first-boot-key-help"
+            className="mt-5 rounded-[var(--radius-md)] border border-line bg-surface-subtle p-3 text-xs text-muted"
+          >
+            <summary className="cursor-pointer font-medium text-fg">
+              Need an owner key? Mint one on your host
+            </summary>
+            <p className="mt-2">
+              Run this command on your Docker host to create an initial owner key:
+            </p>
+            <pre className="mt-2 overflow-x-auto rounded-[var(--radius-sm)] border border-line bg-surface p-2 font-mono text-[11px] text-fg">
+              <code>docker compose run --rm --no-deps app node scripts/gov-keys.ts create --org &lt;orgId&gt; --kind person --role owner --display &quot;Owner&quot;</code>
+            </pre>
+          </details>
+        )}
       </div>
     </main>
   );

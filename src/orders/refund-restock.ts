@@ -12,6 +12,7 @@ import type { RefundRestockEntry } from "../db/schema.ts";
 import { heldRanked, orderedOf, readSnapshot, unitsReleasedAt } from "../fulfillment/orders.ts";
 import type { Snapshot } from "../fulfillment/orders.ts";
 import { logger } from "../ops/log.ts";
+import type { PaymentProviderId } from "../payments/port.ts";
 import { refreshFulfillmentState } from "./state.ts";
 import { move, perVariant, refundStockMovementId, stockLocation } from "./stock.ts";
 
@@ -188,8 +189,12 @@ export async function executeRestockInTx(
   return order;
 }
 
+const GATEWAY_TENDERS: ReadonlySet<string> = new Set<PaymentProviderId>([
+  "stripe", "braintree", "paypal", "adyen", "nmi", "authorizenet",
+]);
+
 /**
- * Idempotently executes a refund plan's pending restock inside the caller's transaction, once every Stripe leg of the plan has succeeded.
+ * Idempotently executes a refund plan's pending restock inside the caller's transaction, once every payment-gateway leg of the plan has succeeded.
  * `refundId` is any leg's cm__refunds id: leg 0 is the request id, a later leg's id is named in the plan's allocation.
  * Caller holds the order row lock; this locks refundPlans next (matching commitPlan's lock order).
  */
@@ -205,7 +210,7 @@ export async function applyPendingRestockInTx(
   ))).for("update");
   if (!plan || plan.restocked) return order;
   const legIds = ((plan.result.allocation ?? []) as { tender: string; refundId?: string }[])
-    .filter((a) => a.tender === "stripe").map((a) => a.refundId ?? plan.requestId);
+    .filter((a) => GATEWAY_TENDERS.has(a.tender)).map((a) => a.refundId ?? plan.requestId);
   if (legIds.length) {
     const legs = await tx.select({ status: refunds.status }).from(refunds).where(and(eq(refunds.orgId, orgId), inArray(refunds.id, legIds)));
     if (legs.length !== legIds.length || legs.some((l) => l.status !== "succeeded")) return order;

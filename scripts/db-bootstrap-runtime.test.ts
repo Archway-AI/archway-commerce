@@ -9,6 +9,8 @@ import { runtimeProof } from "./runtime-proof.ts";
 import { runtimeCallers } from "./runtime-callers.ts";
 import { test } from "node:test";
 import pg from "pg";
+import { createDb } from "../src/db/client.ts";
+import { assertTenantRlsPosture } from "../src/db/org-scope.ts";
 import { bootstrapRuntimeDatabase, validateAppRoleName } from "./db-bootstrap-runtime.ts";
 
 const base = process.env.DATABASE_URL;
@@ -231,6 +233,33 @@ test("fresh PostgreSQL 18 bootstrap, transactional drift, replay and runtime cal
     }
     await runtimeProof(appUrl.href, appUser);
     await runtimeCallers(appUrl.href);
+
+    const ownerHandle = createDb(dbUrl, 2);
+    const appHandle = createDb(appUrl.href, 2);
+    try {
+      // Posture gate accepts the bootstrapped runtime role and rejects the superuser migrator role.
+      await assertTenantRlsPosture(appHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" });
+      await assert.rejects(assertTenantRlsPosture(ownerHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" }), /NOSUPERUSER NOBYPASSRLS/);
+
+      // Posture gate audits every base.cm__* tenant table with org_id uuid (not just a hardcoded 4-table list).
+      await ownerHandle.pool.query("CREATE TABLE base.cm__bootstrap_rls_probe (org_id uuid NOT NULL)");
+      try {
+        await assert.rejects(
+          assertTenantRlsPosture(appHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" }),
+          /cm__bootstrap_rls_probe/,
+        );
+        // Re-running bootstrap activates forced RLS on the new tenant table and restores full posture.
+        const third = await bootstrapRuntimeDatabase({ url: dbUrl, appUser, appPassword });
+        assert.equal(third.rlsTables, first.rlsTables + 1);
+        await assertTenantRlsPosture(appHandle.pool, { ARCHWAY_REQUIRE_TENANT_RLS: "1" });
+      } finally {
+        await ownerHandle.pool.query("DROP TABLE IF EXISTS base.cm__bootstrap_rls_probe");
+      }
+    } finally {
+      await appHandle.pool.end().catch(() => {});
+      await ownerHandle.pool.end().catch(() => {});
+    }
+    await verify();
 
     // The database owner cannot revoke a grant issued by another grantor.
     await catalog.query(`CREATE ROLE ${drift}`);

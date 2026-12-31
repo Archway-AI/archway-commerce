@@ -5,7 +5,10 @@ import { and, asc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, lte, 
 import type { AnyColumn, SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Queryable } from "../db/client.ts";
-import { marketOfCountry, unpackMarkets, type Market } from "../markets/store.ts";
+import { prepared } from "../db/prepared.ts";
+import { loadPresentment, marketOfCountry, packedMarkets, packedRates, rateMemo, readMarkets, unpackMarkets, type Market, type PackedMarkets, type PackedRates, type Presentment, type RateMemo } from "../markets/store.ts";
+import { exponentsOf, marketUnitPrice } from "../markets/convert.ts";
+import { shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { storefrontTokenShops } from "../db/preorg.ts";
 import * as cm from "../db/schema.ts";
 import { articleBlogJoin, editorialQuery, publicArticle, publicBlog, publicPage } from "./editorial-query.ts";
@@ -133,6 +136,23 @@ export const visibleListingChild = visible(alias(cm.products, "c"));
 export { VARIANT_AVAILABLE };
 
 const byIds = productBatch<string[]>("products_by_id", sql`${visible(p, true)} and p.id = any($2::uuid[])`);
+const shopByOrg = prepared<[orgId: string], {
+  name: string;
+  moneyFormat: string;
+  currency: string;
+  country: string;
+  description: unknown;
+  markets: PackedMarkets;
+  rates: PackedRates;
+}>(
+  "catalog_shop",
+  sql`select s.name, s.money_format as "moneyFormat", trim(s.currency) as currency, trim(s.country) as country,
+    ss.settings->'onlineStore.metaDescription' as description,
+    ${packedMarkets} as markets, ${packedRates(sql`s.currency`)} as rates
+  from base.cm__shops s
+  left join base.cm__shop_settings ss on ss.org_id = s.org_id
+  where s.org_id = $1`,
+);
 const byRecommendationIds = productBatch<string[]>("recommendations_by_id", sql`${visible(p)} and p.id = any($2::uuid[])`);
 const byHandles = productBatch<string[]>("products_by_handle", sql`${visible(p, true)} and p.handle = any($2::text[])`);
 const byLegacyIds = productBatch<string[]>("products_by_legacy_id", sql`${visible(p, true)} and p.legacy_id = any($2::bigint[])`);
@@ -373,17 +393,65 @@ const metafieldMatches = (m: string, value: string) =>
     then exists (select 1 from jsonb_array_elements_text(${sql.raw(m)}.value::jsonb) e where lower(e) = lower(${value}))
     else lower(${sql.raw(m)}.value) = lower(${value}) end`;
 
+const MAX_BIGINT = 9223372036854775807n;
+const MIN_BIGINT = -9223372036854775808n;
+
 /** A price filter's bound in minor units, held to what a bigint column can: no price is past that, so the clamped bound selects the same products. */
 export function priceBound(major: number, currency: string): bigint {
   const minor = toMinor(major, currency);
-  return minor >= 2 ** 63 ? 9223372036854775807n : minor <= -(2 ** 63) ? -9223372036854775808n : BigInt(minor);
+  return minor >= 2 ** 63 ? MAX_BIGINT : minor <= -(2 ** 63) ? MIN_BIGINT : BigInt(minor);
 }
 
 /** The price filter's bounds in minor units (null: open on that side), or null for none. Only the first price range applied counts. */
 export function priceRange(filters: ProductFilter[] | null | undefined, currency: string): { min: bigint | null; max: bigint | null } | null {
   const range = filters?.find((f) => f.price)?.price;
-  // Prices are given in the shop's currency in major units.
   return range ? { min: range.min == null ? null : priceBound(range.min, currency), max: range.max == null ? null : priceBound(range.max, currency) } : null;
+}
+
+function lowerShopBound(priceOf: (shopMinor: bigint) => bigint, minMarket: bigint): bigint | null {
+  if (priceOf(MAX_BIGINT) < minMarket) return null;
+  if (priceOf(MIN_BIGINT) >= minMarket) return MIN_BIGINT;
+  let lo = MIN_BIGINT;
+  let hi = MAX_BIGINT;
+  while (lo < hi) {
+    const mid = sumMinor([lo, shareMinor(subtractMinor(hi, lo), 1n, 2n)]);
+    if (priceOf(mid) >= minMarket) hi = mid;
+    else lo = sumMinor([mid, 1n]);
+  }
+  return lo;
+}
+
+function upperShopBound(priceOf: (shopMinor: bigint) => bigint, maxMarket: bigint): bigint | null {
+  if (priceOf(MIN_BIGINT) > maxMarket) return null;
+  if (priceOf(MAX_BIGINT) <= maxMarket) return MAX_BIGINT;
+  let lo = MIN_BIGINT;
+  let hi = MAX_BIGINT;
+  while (lo < hi) {
+    const mid = sumMinor([lo, shareMinor(sumMinor([subtractMinor(hi, lo), 1n]), 1n, 2n)]);
+    if (priceOf(mid) <= maxMarket) lo = mid;
+    else hi = subtractMinor(mid, 1n);
+  }
+  return lo;
+}
+
+function priceFilterSql(orgId: string, range: { min: bigint | null; max: bigint | null }, presentment: Presentment | null): SQL {
+  if (!presentment) {
+    return listedVariantExists(orgId, sql`true ${range.min == null ? sql`` : sql`and v.price_minor >= ${range.min}`} ${range.max == null ? sql`` : sql`and v.price_minor <= ${range.max}`}`);
+  }
+  const ex = exponentsOf(presentment.shopCurrency, presentment.currency);
+  const priceOf = (shopMinor: bigint) => marketUnitPrice(shopMinor, presentment.rate, presentment.adjustmentBp, presentment.rounding, ex);
+  const shopMin = range.min == null ? null : lowerShopBound(priceOf, range.min);
+  const shopMax = range.max == null ? null : upperShopBound(priceOf, range.max);
+  const fixedCond = sql`(mp.variant_id is not null ${range.min == null ? sql`` : sql`and mp.price_minor >= ${range.min}`} ${range.max == null ? sql`` : sql`and mp.price_minor <= ${range.max}`})`;
+  const fxEmpty = (range.min != null && shopMin == null) || (range.max != null && shopMax == null) || (shopMin != null && shopMax != null && shopMin > shopMax);
+  const fxCond = fxEmpty
+    ? sql`false`
+    : sql`(mp.variant_id is null ${shopMin == null ? sql`` : sql`and v.price_minor >= ${shopMin}`} ${shopMax == null ? sql`` : sql`and v.price_minor <= ${shopMax}`})`;
+  return listedVariantExists(
+    orgId,
+    sql`(${fixedCond} or ${fxCond})`,
+    sql`left join base.cm__market_prices mp on mp.org_id = ${orgId} and mp.org_id = v.org_id and mp.market_id = ${presentment.marketId} and mp.variant_id = v.id`,
+  );
 }
 
 /**
@@ -391,7 +459,7 @@ export function priceRange(filters: ProductFilter[] | null | undefined, currency
  * different kinds all have to hold, and only the first price range counts. The keys name the facet a group belongs to, so a facet can
  * leave its own group out of its counts.
  */
-export function filterGroups(orgId: string, filters: ProductFilter[] | null | undefined, currency: string): Map<string, SQL[]> {
+export function filterGroups(orgId: string, filters: ProductFilter[] | null | undefined, currency: string, presentment?: Presentment | null): Map<string, SQL[]> {
   const groups = new Map<string, SQL[]>();
   const add = (kind: string, frag: SQL) => groups.set(kind, [...(groups.get(kind) ?? []), frag]);
   for (const f of filters ?? []) {
@@ -401,8 +469,8 @@ export function filterGroups(orgId: string, filters: ProductFilter[] | null | un
       add("available", listedVariantExists(orgId, f.available ? available : sql`not ${available}`));
     }
     if (f.price && !groups.has("price")) {
-      const { min, max } = priceRange(filters, currency)!;
-      add("price", listedVariantExists(orgId, sql`true ${min == null ? sql`` : sql`and v.price_minor >= ${min}`} ${max == null ? sql`` : sql`and v.price_minor <= ${max}`}`));
+      const range = priceRange(filters, presentment?.currency ?? currency)!;
+      add("price", priceFilterSql(orgId, range, presentment ?? null));
     }
     if (f.productType != null) add("productType", sql`lower(p.product_type) = lower(${f.productType})`);
     if (f.productVendor != null) add("productVendor", sql`lower(p.vendor) = lower(${f.productVendor})`);
@@ -460,17 +528,32 @@ function recommendationIds(value: string): bigint[] {
 /** `ownReads` is told how many product lists are about to be read by a statement of their own, and may throw to refuse them. */
 export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: number) => void, country?: string | null) {
   let shopCache: Promise<Shop> | undefined;
-  // The first product read includes markets for both explicit countries and backup pricing.
   let markets: Market[] | undefined;
-  const market = () => marketOfCountry(db, orgId, country, markets);
+  let marketsRead: Promise<Market[]> | undefined;
+  let rates: RateMemo | undefined;
+  const market = async () => {
+    if (markets) return marketOfCountry(db, orgId, country, markets);
+    marketsRead ??= readMarkets(db, orgId).then((loaded) => (markets = loaded));
+    return marketOfCountry(db, orgId, country, await marketsRead);
+  };
+  let presentmentCache: Promise<Presentment | null> | undefined;
+  const presentment = (): Promise<Presentment | null> => (presentmentCache ??= (async () => {
+    const s = await shop();
+    const m = await market();
+    if (!m || m.isPrimary) return null;
+    return loadPresentment(db, orgId, m, s.currency, [], undefined, rates);
+  })());
 
   async function shop(): Promise<Shop> {
-    shopCache ??= db.select({
-      name: cm.shops.name, moneyFormat: cm.shops.moneyFormat, currency: cm.shops.currency, country: cm.shops.country,
-      description: sql<unknown>`${cm.shopSettingsRows.settings}->'onlineStore.metaDescription'`,
-    }).from(cm.shops).leftJoin(cm.shopSettingsRows, eq(cm.shopSettingsRows.orgId, cm.shops.orgId))
-      .where(eq(cm.shops.orgId, orgId))
-      .then(([r]) => ({ ...r, orgId, description: typeof r.description === "string" ? r.description : null, currency: r.currency.trim(), country: r.country.trim() }));
+    shopCache ??= shopByOrg(db, orgId).then(([r]) => {
+      markets ??= unpackMarkets(r.markets);
+      rates ??= rateMemo(r.currency, r.rates);
+      return {
+        name: r.name, moneyFormat: r.moneyFormat, orgId,
+        description: typeof r.description === "string" ? r.description : null,
+        currency: r.currency, country: r.country,
+      };
+    });
     return shopCache;
   }
 
@@ -584,8 +667,9 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
    */
   async function settleWindows(asks: { q: ProductListQuery; req: ProductWindowRequest }[]): Promise<PromiseSettledResult<ProductWindow>[]> {
     if (!asks.length) return [];
-    // Only a price filter needs the shop's currency: a list without one does not wait for the shop row before its statement.
-    const currency = asks.some(({ q }) => q.filters?.some((f) => f.price)) ? (await shop()).currency : "";
+    const hasPriceFilter = asks.some(({ q }) => q.filters?.some((f) => f.price));
+    const activePresentment = hasPriceFilter ? await presentment() : null;
+    const currency = hasPriceFilter ? (activePresentment?.currency ?? (await shop()).currency) : "";
     const sets = new Map<string, number[]>();
     const alone: number[] = [];
     // A plain window that repeats an earlier one (its collection, order and page, perhaps in other words) takes that window's answer, so a
@@ -593,7 +677,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     const firstAsk = new Map<string, number>();
     const repeats = new Map<number, number>();
     asks.forEach(({ q, req }, n) => {
-      const plain = asks.length > 1 && q.collection && !searchTokens(q.search).length && !filterGroups(orgId, q.filters, currency).size
+      const plain = asks.length > 1 && q.collection && !searchTokens(q.search).length && !filterGroups(orgId, q.filters, currency, activePresentment).size
         && cursorId(req.after) == null && cursorId(req.before) == null && req.total !== false && !req.skip;
       if (!plain) return alone.push(n);
       const sig = JSON.stringify([listOrder(q).key, !!q.reverse, req.take, Math.max(0, Math.floor(req.count))]);
@@ -613,7 +697,7 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
     type Rows = (WindowRow & { n: number })[];
     const read = async (parts: Part[]): Promise<Map<number, Rows>> => Map.groupBy((await db.execute<WindowRow & { n: number }>(withPrices(parts))).rows, (r) => r.n);
     const reads = [
-      ...alone.map((n) => ({ ns: [n], rows: read([windowQuery(n, asks[n].q, asks[n].req, currency)]) })),
+      ...alone.map((n) => ({ ns: [n], rows: read([windowQuery(n, asks[n].q, asks[n].req, currency, activePresentment)]) })),
       ...statements.map((sets) => sets.filter(Boolean)).map((sets) => ({
         ns: sets.flat(),
         rows: read(sets.map((ns, g) => sharedWindows(g, ns.map((n) => ({ n, collectionId: asks[n].q.collection!.id })), asks[ns[0]].q, asks[ns[0]].req))),
@@ -724,10 +808,10 @@ export function createCatalogPort(db: Queryable, orgId: string, ownReads?: (n: n
   }
 
   /** One window's part of the statement: its rows, and for a list sorted by price the list's products, which the statement prices (`s<n>`). */
-  function windowQuery(n: number, q: ProductListQuery, req: ProductWindowRequest, currency: string): Part {
+  function windowQuery(n: number, q: ProductListQuery, req: ProductWindowRequest, currency: string, activePresentment: Presentment | null): Part {
     const tokens = searchTokens(q.search);
     const conditions = searchConditions(q);
-    const groups = [...filterGroups(orgId, q.filters, currency).values()].map((frags) => sql`and (${sql.join(frags, sql` or `)})`);
+    const groups = [...filterGroups(orgId, q.filters, currency, activePresentment).values()].map((frags) => sql`and (${sql.join(frags, sql` or `)})`);
     const order = listOrder(q);
     const reverse = !!q.reverse;
     const after = cursorId(req.after), beforeId = cursorId(req.before);

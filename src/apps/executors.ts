@@ -126,6 +126,7 @@ export function appExecutors(write: Write, config: EventsConfig): Executors {
       resolved,
       typeof p.expectedSha === "string" ? p.expectedSha : undefined,
       typeof p.expectedManifestSha256 === "string" ? p.expectedManifestSha256 : undefined,
+      typeof p.expectedArtifactSha256 === "string" ? p.expectedArtifactSha256 : undefined,
     );
     return resolved;
   };

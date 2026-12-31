@@ -75,17 +75,52 @@ type Send = (text: string) => Promise<pg.QueryResult>;
 type Loose = (...args: unknown[]) => unknown;
 
 const ROLE_POSTURE = "select not (rolsuper or rolbypassrls) as enforced from pg_catalog.pg_roles where rolname = current_user";
-const TENANT_TABLES = ["cm__orders", "cm__shop_secrets", "cm__shop_keys", "cm__console_bindings"];
+const GLOBAL_RLS_EXCEPTIONS = [
+  "cm__shops",
+  "cm__schema_migrations",
+  "cm__reconcile_schedule",
+  "cm__shop_cron_schedule",
+] as const;
+const REQUIRED_TENANT_TABLES = [
+  "cm__orders",
+  "cm__shop_secrets",
+  "cm__shop_keys",
+  "cm__console_bindings",
+  "cm__platform_apps",
+] as const;
 
 export async function assertTenantRlsPosture(pool: pg.Pool, env: NodeJS.ProcessEnv): Promise<void> {
   if (!["true", "1"].includes(env.ARCHWAY_REQUIRE_TENANT_RLS ?? "")) return;
   const role = await pool.query(ROLE_POSTURE);
   if (role.rows[0]?.enforced !== true) throw new Error("Tenant RLS requires a NOSUPERUSER NOBYPASSRLS database role");
-  const tables = await pool.query<{ relname: string }>(`
-    select relname from pg_catalog.pg_class
-    where relnamespace = 'base'::regnamespace and relname = any($1::name[])
-      and relrowsecurity and relforcerowsecurity`, [TENANT_TABLES]);
-  const missing = TENANT_TABLES.filter(name => !tables.rows.some(row => row.relname === name));
+  const tables = await pool.query<{ relname: string; enforced: boolean }>(`
+    select c.relname::text as relname, (c.relrowsecurity and c.relforcerowsecurity) as enforced
+    from pg_catalog.pg_class c
+    join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'base'
+      and c.relkind in ('r', 'p')
+      and (
+        (
+          starts_with(c.relname, 'cm__')
+          and c.relname <> all($1::text[])
+          and exists (
+            select 1
+            from pg_catalog.pg_attribute a
+            where a.attrelid = c.oid
+              and a.attname = 'org_id'
+              and a.atttypid = 'pg_catalog.uuid'::regtype
+              and a.attnum > 0
+              and not a.attisdropped
+          )
+        )
+        or c.relname = 'cm__platform_apps'
+      )
+    order by c.relname`, [GLOBAL_RLS_EXCEPTIONS]);
+  const enforced = new Set(tables.rows.filter(row => row.enforced).map(row => row.relname));
+  const missing = [...new Set([
+    ...tables.rows.filter(row => !row.enforced).map(row => row.relname),
+    ...REQUIRED_TENANT_TABLES.filter(name => !enforced.has(name)),
+  ])].sort();
   if (missing.length) throw new Error(`Tenant RLS must be enabled and forced on ${missing.join(", ")}`);
 }
 

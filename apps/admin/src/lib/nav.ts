@@ -60,6 +60,7 @@ export const NAV_SPEC: readonly NavGroupSpec[] = [
           { id: "inventory", label: "Inventory", href: "/inventory" },
           { id: "gift-cards", label: "Gift cards", href: "/gift-cards" },
           { id: "subscriptions", label: "Subscriptions", href: "/subscriptions" },
+          { id: "bundles", label: "Bundles", href: "/bundles" },
         ],
       },
       {
@@ -200,6 +201,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   files: "Files",
   redirects: "Redirects",
   products: "Products",
+  bundles: "Bundles",
   inventory: "Inventory",
   customers: "Customers",
   merge: "Merge customers",
@@ -269,6 +271,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   "low-stock": "Low stock",
   apps: "Apps",
   develop: "Develop apps",
+  functions: "Functions",
   install: "Install from GitHub",
   customer: "Customer notifications",
   staff: "Staff notifications",

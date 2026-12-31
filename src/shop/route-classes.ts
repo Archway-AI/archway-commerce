@@ -39,6 +39,7 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [orgAdminRoute, { via: "staffKey" }],
   [/^GET \/admin\/v1\/me$/, { via: "staffKey" }],
   [/^POST \/admin\/api\/:version\/graphql\.json$/, { via: "staffKey" }],
+  [/^GET \/admin\/api\/:version\/shop\.json$/, { via: "staffKey" }],
   // The REST webhook routes authenticate as the GraphQL endpoint does (webhooks-rest.ts calls its authenticate).
   [/^(GET|POST) \/admin\/api\/:version\/webhooks\.json$/, { via: "staffKey" }],
   [/^GET \/admin\/api\/:version\/webhooks\/count\.json$/, { via: "staffKey" }],
@@ -117,6 +118,7 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^(GET|POST|DELETE) \/admin\/v1\/platform\/shops\/:orgId\/console-binding$/, { shopless: "the platform credential binds a Console store to the named shop" }],
   [/^POST \/admin\/v1\/platform\/shops\/:orgId\/keys\/(?:rotate|destroy)$/, { shopless: "the platform credential rotates or destroys the named shop's data encryption keys" }],
   [/^GET \/internal\/tls\/ask$/, { shopless: "the TLS proxy checks a hostname across the deployment" }],
+  [/^GET \/media\/demo\/:folder\/:slug$/, { shopless: "deterministic built-in SVG demo placeholders require no shop or database access" }],
   [/^GET \/health$/, { shopless: "liveness of this process" }],
   [/^GET \/internal\/ops\/health$/, { shopless: "operator counts across the deployment, behind the cron secret" }],
   [/^(GET|POST) \/internal\/(cron\/sync-tracking|cron\/replay-stripe-events|cron\/sweep-checkouts|cron\/sweep-tax|cron\/reconcile-stripe|cron\/publish-scheduled|cron\/store-backups|cron\/deliver-modules|cron\/bulk-operations|email\/deliver|outbox\/deliver|webhooks\/deliver|serverevents\/dispatch|abandoned\/queue|markets\/refresh-rates)$/, { shopless: "scheduler jobs behind the cron secret; each walks every shop's rows" }],

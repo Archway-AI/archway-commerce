@@ -137,7 +137,7 @@ async function applyLockedDispute(tx: Tx, ctx: EventCtx, order: OrderRow, d: {
   }
   const flag = closing && outcome !== "lost" && (priorLoss || existing?.outcome === "lost")
     ? `Dispute ${d.id} outcome changed to ${outcome} after loss was booked: review and reverse prior dispute loss`
-    : segment(d.id, kind, `${decimal(amount, order.currency)} ${row.currency}`, reason, d.status, outcome, due);
+    : segment(d.id, kind, `${decimal(amount, row.currency)} ${row.currency}`, reason, d.status, outcome, due);
   const [flagged] = await tx.update(orders).set({
     attentionReason: withSegment(order.attentionReason, `Dispute ${d.id} `, flag),
     updatedAt: ctx.now, version: sql`${orders.version} + 1`,

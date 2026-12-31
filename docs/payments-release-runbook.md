@@ -2,10 +2,23 @@
 
 ## Adapter verification status
 
+**Phase 1 launch scope:** **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** are enabled by default. All other payment, tax, landed-cost, and fraud BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Zonos DDP, Signifyd v3, and NoFraud) are **gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`** until live vendor sandbox traces are completed.
+
 | Verification | Adapters |
 | --- | --- |
-| Passed live sandbox checks | Stripe, Stripe Tax, Braintree (core card payments, vault, capture, void, refund and webhooks) |
-| Passed contract or fake-server tests. Sandbox credentials pending. | Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd v3, NoFraud, Zonos DDP, ShipEngine, EasyPost, ShipBob, ShipStation |
+| Phase 1 default (live sandbox verified / primary focus) | Stripe, Stripe Tax, PayPal Complete Payments (including governed refunds and persistent operations), Braintree (core card payments, vault, capture, void, refund and webhooks) |
+| Experimental BYOK preview, gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` (contract/fake-server tested, sandbox traces pending) | Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd v3, NoFraud, Zonos DDP |
+| Shipping aggregators and fulfillment adapters (BYOK preview; contract/fake-server tested, merchant sandbox verification pending) | Live rates, labels, and tracking: EasyPost (also powers managed Archway Shipping), ShipEngine, and manual shop zones/rates (`shipping.rateProvider = "none"`). Fulfillment and 3PL sync: ShipStation (V1), ShipBob, and manual/stub fulfillment. Shippo is not implemented. |
+
+### Phase 1 payment feature matrix
+
+`src/checkout/start.ts` gates which checkout features each Phase 1 payment provider accepts:
+
+| Provider | Supported in Phase 1 | Current limits |
+| --- | --- | --- |
+| Stripe | Full checkout flow: Stripe Tax, gift cards, store credit, subscriptions and selling plans, pre-order deposits and deferred balances, multi-currency, 3DS/SCA, Elements and hosted checkout, and Stripe Connect. | None of the fixed-price limits below apply. |
+| PayPal Complete Payments | Fixed-price checkouts (shippable carts require a delivery address before payment), governed refunds, and persistent operations (`cm__provider_operations`). | Requires `taxProvider = "none"`, no gift cards, no store credit, no subscriptions or selling plans, no pre-order deferred balances, and no agent checkouts. |
+| Braintree | Fixed-price checkouts (shippable carts require a delivery address before payment), card payments, vault, capture, void, governed refunds, and webhooks. | Same fixed-price limits as PayPal (no Stripe Tax or external tax providers, no gift cards, no store credit, no subscriptions or selling plans, no pre-order deferred balances, and no agent checkouts). Card checkouts are restricted to non-SCA US and CA markets (`embeddedMarket` in `src/checkout/start.ts`) until Braintree 3DS2 linkage is proven (`threeDSecureLinkageProven` is `false` in `src/payments/braintree-sdk.ts`). |
 
 Run `pnpm verify:sandboxes` to check local settings. Add `--check` for read-only requests. Use sandbox accounts only. Anrok, Signifyd and NoFraud report reachability only. A successful request does not verify a payment flow.
 
@@ -17,11 +30,11 @@ The [ShipStation sandbox](https://docs.shipstation.com/authentication) check cov
 
 ## Set up one shop
 
-Set `ARCHWAY_SECRETS_KEY`, `ARCHWAY_PUBLIC_URL` and `CRON_SECRET`. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=0` for sandbox checks. Open Archway Commerce > Payment provider credentials. Save credentials per shop. The engine encrypts secrets in `cm__shop_secrets` and tracks merchant accounts in `cm__payment_merchant_accounts`.
+Set `ARCHWAY_SECRETS_KEY`, `ARCHWAY_PUBLIC_URL` and `CRON_SECRET`. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=0` for sandbox checks. To test or opt into experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud), explicitly set `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. Open Archway Commerce > **Settings > Payment provider credentials** (or call `PATCH /admin/v1/orgs/{orgId}/settings` and `POST /admin/v1/orgs/{orgId}/settings/secrets`) and save credentials per shop. The engine encrypts secrets in `cm__shop_secrets` and tracks merchant accounts in `cm__payment_merchant_accounts`.
 
-For one shop, use the [environment fallback](../src/shop/settings.ts). Select providers with `PAYMENTS_PRIMARY_PROVIDER`, `PAYMENTS_WALLET_PROVIDER`, `TAX_PROVIDER` and `FRAUD_PROVIDER`. Use `sandbox` or `production` for environment fields except Adyen, which uses `test` or `live`.
+At runtime (`createShopApp`), the engine reads payment, tax, landed-cost, fraud, and shipping settings strictly from per-shop database rows (`cm__shop_settings` and `cm__shop_secrets`) and does not fall back to `process.env`. In the single-shop Docker quickstart, `scripts/seed-mockshop.ts` seals unset `webhooks.signingKey` and `customer.secret` and writes unset demo URLs from `.env` into the demo shop when `ARCHWAY_SECRETS_KEY` is set, while payment provider credentials are still saved per shop in Admin or through the settings API. The environment variables in the table below are used by standalone CLI checks (`pnpm verify:sandboxes`), startup checks, and `settingsFromEnv()` test harnesses (`src/shop/settings.ts`). Use `sandbox` or `production` for environment fields except Adyen, which uses `test` or `live`.
 
-| Provider | Single-shop environment variables | [Shop settings](../src/shop/settings-registry.ts) |
+| Provider | CLI verifier / `settingsFromEnv()` variables | Runtime [shop settings](../src/shop/settings-registry.ts) |
 | --- | --- | --- |
 | Stripe | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PAYMENT_METHOD_CONFIGURATION`, `STRIPE_SETTLEMENT_CURRENCY` | `stripe.secretKey`, `stripe.publishableKey`, `stripe.webhookSecret`, `stripe.paymentMethodConfiguration`, `stripe.settlementCurrency` |
 | Braintree cards and vault | `BRAINTREE_ENVIRONMENT`, `BRAINTREE_MERCHANT_ID`, `BRAINTREE_MERCHANT_ACCOUNT_ID`, `BRAINTREE_PUBLIC_KEY`, `BRAINTREE_PRIVATE_KEY` | `braintree.environment`, `braintree.merchantId`, `braintree.merchantAccountId`, `braintree.publicKey`, `braintree.privateKey` |
@@ -93,7 +106,7 @@ For a refused DDP commit, have a person POST an empty object to `/admin/v1/orgs/
 | Stripe | Exercise [alternative payment methods](../src/checkout/stripe-apms.test.ts) through redirect and return. Compare the [Stripe Tax quote](../src/tax/quote.test.ts) with the session and order. |
 | Braintree | Core card, vault, capture, void, refund and webhook checks passed sandbox rehearsal. Complete the [PayPal Fastlane](../src/checkout/braintree-fastlane.test.ts) and Venmo client checks on the shop domain. |
 | Adyen | Complete a Drop-in payment, verify notification HMAC, reject an altered delivery and reconcile a [refund](../src/payments/p3b-adyen.test.ts). |
-| Avalara and Anrok | For [each engine](../src/tax/p5-tax-providers.test.ts), quote and commit a sale. Void one sale and refund another. Match the provider tax to the order and credit. |
+| Avalara and Anrok | For [each engine](../src/tax/p5-tax-providers.test.ts), quote and commit a sale, then issue a credit memo (`ReturnInvoice` / credit transaction) for a refund (committed-sale void is not implemented — refunds use credit memos only). Match the provider tax to the order and credit. |
 
 ### Wave 2
 

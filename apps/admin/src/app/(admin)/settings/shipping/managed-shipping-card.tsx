@@ -153,8 +153,12 @@ export function ManagedShippingCard({ view, isOwner }: { view: ManagedShippingVi
           {view.account?.status === "active" && view.account.mode === "live" && view.account.billingMode === "merchant_wallet" && !view.account.walletFundedAt && (
             <p className="text-xs text-muted">Live labels need money in your postage wallet. Add a payment method to it below.</p>
           )}
-          {view.account?.status === "suspended" && <p role="alert" className="text-sm text-warning">Your platform operator suspended this account, so no labels can be bought through it.</p>}
-          {!view.available && !state.disable && view.account?.status !== "suspended" && <p className="text-sm text-muted">Archway Shipping is not available on this store&rsquo;s platform.</p>}
+          {view.account?.status === "suspended" && <p role="alert" className="text-sm text-warning">This managed shipping account is suspended, so no labels can be bought through it.</p>}
+          {!view.available && !state.disable && view.account?.status !== "suspended" && (
+            <p className="text-sm text-muted">
+              Managed shipping is not enabled for this deployment. Set ARCHWAY_SHIPPING_ENABLED=1 in your deployment configuration, or configure your own carrier under Shipping providers.
+            </p>
+          )}
           {isOwner ? (
             <>
               {state.enable && (

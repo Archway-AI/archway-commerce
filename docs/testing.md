@@ -97,7 +97,7 @@ The refresh rejects missing, duplicate or unexpected paths and invalid durations
 
 The admin end-to-end runs (`apps/admin/scripts/run-e2e-setx.sh`, `run-e2e-set2.sh` and the engine scripts they start) drop and rebuild the database they are given. One rule decides which database that may be. It lives in `apps/admin/scripts/e2e-database-guard.mjs`, and every engine script and runner calls it. You never edit a guard to start a new lane or a review.
 
-**Name your database `commerce_t_<lane-or-reviewer>_<purpose>`.** For example `commerce_t_setd3_e2e` or `commerce_t_vsetd3_review`. Use only lowercase letters, digits and underscores after `commerce_t_`.
+**Name your database `commerce_t_<suite-or-reviewer>_<purpose>`.** For example `commerce_t_settings_e2e` or `commerce_t_checkout_review`. Use only lowercase letters, digits and underscores after `commerce_t_`.
 
 The rule, in full:
 
@@ -111,7 +111,7 @@ The guard and `scripts/db-reset.sh` must agree on the name that is dropped. On s
 The guard prints the reason and the rule, never the URL, because the URL holds the password. To check a URL by hand:
 
 ```sh
-DATABASE_URL=postgres://postgres:dev@127.0.0.1:54418/commerce_t_setd3_e2e node apps/admin/scripts/e2e-database-guard.mjs   # prints the name, or the reason and exit 1
+DATABASE_URL=postgres://postgres:dev@127.0.0.1:54418/commerce_t_settings_e2e node apps/admin/scripts/e2e-database-guard.mjs   # prints the name, or the reason and exit 1
 ```
 
 The unit test is `apps/admin/tests/unit/e2e-database-guard.test.ts`.
@@ -121,7 +121,7 @@ The unit test is `apps/admin/tests/unit/e2e-database-guard.test.ts`.
 `apps/admin/scripts/run-e2e-setx.sh` runs `next dev` by default. A page refreshes sooner under `next start`, and a check that holds only on `next dev` has not proved the page. Set `E2E_NEXT_MODE=start` to build (`next build`) and run `next start` instead, `E2E_SKIP_BUILD=1` to reuse the build in `.next`, and `E2E_PW_ARGS` for Playwright options:
 
 ```sh
-SETX_E2E_DATABASE_URL=postgres://postgres:dev@127.0.0.1:54418/commerce_t_<lane>_e2e E2E_NEXT_MODE=start E2E_SPEC="setd3-engine-version.spec.ts" E2E_PW_ARGS="--repeat-each=3" sh apps/admin/scripts/run-e2e-setx.sh
+SETX_E2E_DATABASE_URL=postgres://postgres:dev@127.0.0.1:54418/commerce_t_settings_e2e E2E_NEXT_MODE=start E2E_SPEC="settings.spec.ts" E2E_PW_ARGS="--repeat-each=3" sh apps/admin/scripts/run-e2e-setx.sh
 ```
 
 A spec that depends on the window between "Saved" and the page's refresh holds the refresh back itself (`holdRefresh` in `apps/admin/tests/e2e/helpers.ts`), so the window is open on any build.

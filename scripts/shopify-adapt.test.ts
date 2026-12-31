@@ -28,8 +28,8 @@ test("reports the documented base coverage and writes the real REST admin config
   assert.match(result.stdout, /docs\/parity\/merchant-gaps\.md/);
   assert.match(result.stdout, /\| Webhook \| products\/update \| Supported \|/);
   assert.match(result.stdout, /\| Webhook \| themes\/publish \| Unsupported \|/);
-  assert.match(result.stdout, /\| Required scope \| read_products \| Unsupported \|/);
-  assert.match(result.stdout, /\| Optional scope \| read_themes \| Unsupported \|/);
+  assert.match(result.stdout, /\| Required scope \| read_products \| Supported \|/);
+  assert.match(result.stdout, /\| Optional scope \| read_themes \| Recorded \|/);
   assert.match(result.stdout, /\| Admin GraphQL \| CatalogItems \| Unsupported \|/);
   assert.match(result.stdout, /products\.nodes\.featuredMedia\.id/);
   const config = readFileSync(output, "utf8");
@@ -68,7 +68,7 @@ test("checks operations and fragment fields against a checked-in Admin GraphQL s
   assert.match(order.stdout, /\| Webhook \| customers\/data_request \| Supported \|/);
   // Step 1 (APPS) sends Shopify's compliance webhooks, shop/redact included, so the adapter reports it as supported.
   assert.match(order.stdout, /\| Webhook \| shop\/redact \| Supported \|/);
-  assert.match(order.stdout, /\| Required scope \| read_all_orders \| Unsupported \|/);
+  assert.match(order.stdout, /\| Required scope \| read_all_orders \| Supported \|/);
   assert.match(order.stdout, /\| Admin GraphQL \| OrderTotal \| Supported \|/);
   assert.match(order.stdout, /Adjust: orderEditSetQuantity, orderEditSetQuantity\.userErrors,/);
   assert.doesNotMatch(order.stdout, /AComment/);

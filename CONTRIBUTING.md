@@ -31,18 +31,20 @@ Run `node scripts/check-migration-order.ts <base-ref>` with your target branch o
 
 ## Run the admin app
 
-Start the engine and seed the demo shop with the [quickstart](README.md#five-minute-quickstart). In a second terminal at the repository root, use the same engine port as in the quickstart.
+Start the engine and seed the demo shop with the [quickstart](README.md#quickstart-5-minutes). The root `pnpm install --frozen-lockfile` command already installs the admin workspace dependencies.
+
+The Docker Compose `admin` service binds `127.0.0.1:3713` by default. To avoid a port collision, either stop the Docker `admin` service first (`docker compose stop admin`) to run locally on `3713`, or pass `--port 3714` to run the local dev server alongside Docker.
+
+In a second terminal at the repository root, use the same engine port as in the quickstart:
 
 ```sh
-cd apps
-cd admin
-pnpm install --frozen-lockfile
-COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_COOKIE_INSECURE=1 pnpm dev --hostname 127.0.0.1
+cd apps/admin
+COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm dev --hostname 127.0.0.1 --port 3714
 ```
 
-Open `http://127.0.0.1:3713/sign-in`. Enter the demo Admin token from the root `.env` in **Staff key**. Choose **Using a shared admin token? Specify Org ID** and enter `ARCHWAY_ADMIN_TOKEN_ORG` from the same file. This token is for read-only use. Use a shop-scoped person key for write flows. `ADMIN_COOKIE_INSECURE=1` is for local HTTP. An HTTPS deployment uses secure cookies and its own `ADMIN_SESSION_SECRET`.
+Open `http://127.0.0.1:3714/sign-in` (or `http://127.0.0.1:3713/sign-in` if you stopped Docker `admin` and omitted `--port 3714`). Sign in with the `cmk_...` owner key minted in Step 3 of the [quickstart](README.md#quickstart-5-minutes) so read and write flows both work. (`ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and is useful only for read-only inspection via **Using a shared admin token? Specify Org ID**.) `ADMIN_COOKIE_INSECURE=1` is for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.
 
-From the same directory, run `pnpm run typecheck`, `pnpm run lint`, and `pnpm test` for changes to the admin app.
+From `apps/admin`, run `pnpm run typecheck`, `pnpm run lint`, and `pnpm test` for changes to the admin app.
 
 ## Check files intended for redistribution
 
@@ -63,7 +65,7 @@ pnpm check:cleanroom --require-gitleaks --ref <commit>
 
 The gate checks `HEAD` unless you pass `--ref`, and it ignores uncommitted changes. For a release, install [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 and pass `--require-gitleaks`. Without the flag, a machine that has no gitleaks reports the secret scan as `skipped`. CI scans every pull request for secrets with the same version.
 
-Review [data provenance](docs/data-provenance.md#before-redistributing-these-files) for files with unknown licenses. Admin screenshots stay under `apps/admin`. `run-e2e.sh` and `run-e2e-loop1.sh` write to `apps/admin/test-results/shots` by default, and `E2E_SHOTS_DIR` overrides it. The other `run-e2e-*.sh` scripts default to `apps/admin/shots`, and a spec that writes to a folder of its own names it in the spec. The tools that record Shopify events are in the private `archway-commerce-oracle` repository.
+Review [data provenance](docs/data-provenance.md) for the schema and conformance fixture inventory (zero `UNKNOWN`-license artifacts remain in this repository). Admin screenshots stay under `apps/admin`. `run-e2e.sh` and `run-e2e-loop1.sh` write to `apps/admin/test-results/shots` by default, and `E2E_SHOTS_DIR` overrides it. The other `run-e2e-*.sh` scripts default to `apps/admin/shots`, and a spec that writes to a folder of its own names it in the spec. The tools that record Shopify events are in the private `archway-commerce-oracle` repository.
 
 ## Submit a change
 

@@ -7,7 +7,7 @@ import { PlainBadge } from "../../../components/badges.tsx";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { ModalDialog } from "../../../components/modal-dialog.tsx";
 import { Button } from "../../../components/ui/button.tsx";
-import { formatMoney } from "../../../lib/format.ts";
+import { formatMoney, minorToInput } from "../../../lib/format.ts";
 import type { MarketRecord } from "../../../lib/markets.ts";
 
 type CatalogProductRow = {
@@ -54,12 +54,6 @@ type MarketPricesResponse = {
 const inputCls =
   "w-full rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg placeholder:text-muted focus:border-fg focus:outline-none";
 
-function minorToDecimalInput(minor: string): string {
-  const n = Number(minor);
-  if (!Number.isFinite(n)) return "";
-  return (n / 100).toFixed(2);
-}
-
 export function MarketCatalogDialog({
   market,
   shopCurrency,
@@ -104,9 +98,10 @@ export function MarketCatalogDialog({
         setProducts(prods?.products ?? []);
         const byVariant = new Map<string, MarketFixedPriceRow>();
         const initialInputs: Record<string, string> = {};
+        const priceCurrency = (pr?.currency ?? market.currencySettings.baseCurrency ?? shopCurrency).toUpperCase();
         for (const p of pr?.prices ?? []) {
           byVariant.set(p.variantId, p);
-          initialInputs[p.variantId] = minorToDecimalInput(p.priceMinor);
+          initialInputs[p.variantId] = minorToInput(p.priceMinor, priceCurrency);
         }
         setFixedPrices(byVariant);
         setPriceDrafts(initialInputs);
@@ -122,7 +117,7 @@ export function MarketCatalogDialog({
     return () => {
       cancelled = true;
     };
-  }, [market]);
+  }, [market, shopCurrency]);
 
   const marketCurrency = market?.currencySettings.baseCurrency.toUpperCase() ?? shopCurrency;
 
@@ -202,13 +197,13 @@ export function MarketCatalogDialog({
         continue;
       }
       const typed = (priceDrafts[row.variantId] ?? "").trim();
-      const saved = row.fixed ? minorToDecimalInput(row.fixed.priceMinor) : "";
+      const saved = row.fixed ? minorToInput(row.fixed.priceMinor, marketCurrency) : "";
       if (typed && typed !== saved) {
         toSet.push({ variantId: row.variantId, variantGid: row.variantGid, amount: typed });
       }
     }
     return { toSet, toRemove, dirty: toSet.length > 0 || toRemove.length > 0 };
-  }, [variantRows, priceDrafts, pendingResets]);
+  }, [variantRows, priceDrafts, pendingResets, marketCurrency]);
 
   function toggleProduct(productId: string) {
     setDraftExcluded((prev) => {
@@ -311,9 +306,10 @@ export function MarketCatalogDialog({
       if (refreshed) {
         const byVariant = new Map<string, MarketFixedPriceRow>();
         const inputs: Record<string, string> = {};
+        const refreshedCurrency = (refreshed.currency ?? marketCurrency).toUpperCase();
         for (const p of refreshed.prices) {
           byVariant.set(p.variantId, p);
-          inputs[p.variantId] = minorToDecimalInput(p.priceMinor);
+          inputs[p.variantId] = minorToInput(p.priceMinor, refreshedCurrency);
         }
         setFixedPrices(byVariant);
         setPriceDrafts(inputs);
@@ -529,7 +525,7 @@ export function MarketCatalogDialog({
                     size="sm"
                     onClick={() => {
                       const resetInputs: Record<string, string> = {};
-                      for (const [vid, row] of fixedPrices) resetInputs[vid] = minorToDecimalInput(row.priceMinor);
+                      for (const [vid, row] of fixedPrices) resetInputs[vid] = minorToInput(row.priceMinor, marketCurrency);
                       setPriceDrafts(resetInputs);
                       setPendingResets(new Set());
                     }}

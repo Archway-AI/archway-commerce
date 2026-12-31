@@ -131,15 +131,13 @@ jobs:
 
       - name: Check the scheduler
         run: |
-          # The demo has no webhook signing key or storefront receiver. Check the
-          # complete schedule and require both missing integrations to report 503.
-          status=0
-          docker compose exec -T cron node scripts/docker-cron.ts --once > "$RUNNER_TEMP/routes.jsonl" 2>&1 || status=$?
-          test "$status" = 1
+          # The demo has no webhook signing key or storefront receiver; docker-cron skips
+          # those two optional routes cleanly when unconfigured while checking every other job.
+          docker compose exec -T cron node scripts/docker-cron.ts --once > "$RUNNER_TEMP/routes.jsonl" 2>&1
           jq -es --slurpfile config vercel.json '
             (map(.route) | sort) == ($config[0].crons | map(.path) | sort) and
             all(.[]; if .route == "/internal/webhooks/deliver" or .route == "/internal/outbox/deliver"
-              then .status == 503 and .ok == false
+              then .status == 503 and .ok == true and .skipped == "not_configured"
               else .ok == true and .status >= 200 and .status < 300 end)
           ' "$RUNNER_TEMP/routes.jsonl"
 

@@ -11,6 +11,7 @@ import { buildSchema as buildGraphqlSchema, experimentalExecuteIncrementally, ex
 import type { GraphQLOutputType, GraphQLSchema } from "graphql";
 import { checkedDocument } from "../http/document-cache.ts";
 import { MAX_LIST_VALUES, argumentLimitError, budgetError, budgetOf, countListValues, limitRootLookups, listValuesError, readBounded, responseSizeError } from "../http/query-budget.ts";
+import { rejectUnsupportedRoots } from "../http/unsupported-roots.ts";
 import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
 import { parseGid } from "../format.ts";
@@ -219,6 +220,7 @@ export function customerAccountSchema(): Promise<GraphQLSchema> {
         field.resolve = resolve as never;
       }
     }
+    rejectUnsupportedRoots(schema);
     countListValues(schema, MAX_LIST_VALUES.customer, fieldResolver);
     limitRootLookups(schema, fieldResolver);
     return schema;

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { NOTIFICATION_CATALOGUE, NOTIFICATION_HANDLES } from "./catalogue.ts";
-import { DEFAULT_RENDER_LIMITS, renderLiquidTemplate, TemplateRenderError } from "./liquid.ts";
+import { DEFAULT_RENDER_LIMITS, htmlToText, renderLiquidTemplate, TemplateRenderError } from "./liquid.ts";
 import { sampleContextFor } from "./samples.ts";
 
 describe("notification Liquid templates and sandbox", () => {
@@ -159,5 +159,46 @@ describe("notification Liquid templates and sandbox", () => {
     assert.equal(money("not money", "USD"), "");
     // An explicit currency argument wins over the context's.
     assert.equal(renderLiquidTemplate({ subject: "s", body: "{{ 2500 | money_without_trailing_zeros: 'jpy' }}" }, { currency: "USD" }).html, "¥2,500");
+  });
+
+  test("htmlToText preserves links, row headers, lists, and entities without ReDoS on pathological input", () => {
+    const html = [
+      "<!doctype html><html><head><title>Hidden</title><style>.a{color:red}</style></head><body>",
+      "<script>alert(1)</script>",
+      "<h1>Order&nbsp;&mdash; #1001</h1>",
+      "<p>Track <a href=\"https://shop.example/orders?a=1&amp;b=2\">your <strong>order</strong></a> or <a href=\"https://shop.example/help\">https://shop.example/help</a>.</p>",
+      "<ul><li>Item &amp; Co</li><li>Note &minus;$5.00</li></ul>",
+      "<table><tr><th scope=\"row\">Subtotal</th><td>$20.00</td></tr><tr><th scope=\"row\">Total</th><td>$15.00</td></tr></table>",
+      "</body></html>",
+    ].join("\n");
+    assert.equal(
+      htmlToText(html),
+      [
+        "Order — #1001",
+        "",
+        "Track your order: https://shop.example/orders?a=1&b=2 or https://shop.example/help.",
+        "",
+        "- Item & Co",
+        "- Note -$5.00",
+        "",
+        "Subtotal: $20.00",
+        "Total: $15.00",
+      ].join("\n") + "\n",
+    );
+
+    // Pathological ~200 KiB repeated unclosed tags that triggered O(n^2) backtracking in regex stripping
+    const payloads = [
+      "<style><a ".repeat(20_000),
+      '<a href="https://shop.example/x">'.repeat(6_500),
+      '<table><tr><th scope="row">'.repeat(8_000),
+      "<div>".repeat(20_000) + "deep" + "</div>".repeat(20_000),
+    ];
+    for (const payload of payloads) {
+      const started = performance.now();
+      const text = htmlToText(payload);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 1500, `htmlToText took ${elapsed.toFixed(1)}ms on ${payload.length}-byte pathological input`);
+      assert.equal(typeof text, "string");
+    }
   });
 });

@@ -22,7 +22,19 @@ import { migrate, MigrationError } from "./lib/migrate.ts";
 const ACTIVATION = new URL("../db/activation/", import.meta.url);
 const ROLE_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
 const RESERVED_ROLES = new Set(["postgres", "public", "none"]);
-const REQUIRED_RLS_TABLES = ["cm__orders", "cm__shop_secrets", "cm__shop_keys", "cm__console_bindings"] as const;
+const GLOBAL_RLS_EXCEPTIONS = [
+  "cm__shops",
+  "cm__schema_migrations",
+  "cm__reconcile_schedule",
+  "cm__shop_cron_schedule",
+] as const;
+const REQUIRED_RLS_TABLES = [
+  "cm__orders",
+  "cm__shop_secrets",
+  "cm__shop_keys",
+  "cm__console_bindings",
+  "cm__platform_apps",
+] as const;
 
 export type BootstrapOptions = {
   url: string;
@@ -198,17 +210,39 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
       throw new Error(`Runtime role "${role}" failed least-privilege verification`);
     }
 
-    const { rows: forcedTables } = await client.query<{ relname: string }>(`
-      SELECT c.relname
+    const { rows: rlsAudit } = await client.query<{ relname: string; enforced: boolean }>(`
+      SELECT c.relname::text AS relname, (c.relrowsecurity AND c.relforcerowsecurity) AS enforced
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'base' AND c.relkind IN ('r', 'p') AND c.relrowsecurity AND c.relforcerowsecurity
-    `);
-    const forcedSet = new Set(forcedTables.map((r) => r.relname));
-    const missing = REQUIRED_RLS_TABLES.filter((name) => !forcedSet.has(name));
+      WHERE n.nspname = 'base'
+        AND c.relkind IN ('r', 'p')
+        AND (
+          (
+            starts_with(c.relname, 'cm__')
+            AND c.relname <> ALL($1::text[])
+            AND EXISTS (
+              SELECT 1
+              FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid
+                AND a.attname = 'org_id'
+                AND a.atttypid = 'pg_catalog.uuid'::regtype
+                AND a.attnum > 0
+                AND NOT a.attisdropped
+            )
+          )
+          OR c.relname = 'cm__platform_apps'
+        )
+      ORDER BY c.relname
+    `, [GLOBAL_RLS_EXCEPTIONS]);
+    const enforcedSet = new Set(rlsAudit.filter((r) => r.enforced).map((r) => r.relname));
+    const missing = [...new Set([
+      ...rlsAudit.filter((r) => !r.enforced).map((r) => r.relname),
+      ...REQUIRED_RLS_TABLES.filter((name) => !enforcedSet.has(name)),
+    ])].sort();
     if (missing.length) {
       throw new Error(`Forced tenant RLS missing on required tables: ${missing.join(", ")}`);
     }
+    const forcedTablesCount = enforcedSet.size;
 
     const { rows: [privs] } = await client.query<{
       public_preorg: boolean;
@@ -221,12 +255,12 @@ export async function bootstrapRuntimeDatabase({ url, appUser, appPassword, log 
     if (privs.public_preorg) throw new Error("PUBLIC still has EXECUTE on base.cm_preorg_domain(text)");
     if (!privs.app_helper) throw new Error(`Runtime role "${role}" lacks EXECUTE on base.archway_org_id()`);
 
-    log(`bootstrap ok: role "${role}" (NOSUPERUSER NOBYPASSRLS), ${forcedTables.length} forced RLS tables, PUBLIC lookups revoked`);
+    log(`bootstrap ok: role "${role}" (NOSUPERUSER NOBYPASSRLS), ${forcedTablesCount} forced RLS tables, PUBLIC lookups revoked`);
     return {
       applied: report.applied,
       upToDate: report.upToDate,
       appUser: role,
-      rlsTables: forcedTables.length,
+      rlsTables: forcedTablesCount,
     };
   } finally {
     await client.end();

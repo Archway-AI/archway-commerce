@@ -4,7 +4,7 @@ import {
   Banknote, ClipboardList, Handshake, Languages, MapPin, PanelsTopLeft, ShieldCheck, Store,
   Bell, Blocks, Boxes, ListChecks, Braces, ChartNoAxesCombined, CheckCheck, CircleDollarSign,
   ContactRound, Container, CreditCard, Database, FileText, Globe, Globe2, Image, KeyRound,
-  Mail, Network, Receipt, Search, Settings, ShoppingCart, SlidersHorizontal, Truck, Users, Wallet, X,
+  Mail, Network, Package, Receipt, RotateCcw, Search, Settings, ShoppingCart, SlidersHorizontal, Truck, Users, Wallet, X,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -31,9 +31,9 @@ const ICONS: Record<string, LucideIcon> = {
   users: Users, approvals: CheckCheck, general: Settings, payments: CreditCard, checkout: ShoppingCart,
   "customer-accounts": ContactRound, shipping: Truck, taxes: Receipt, markets: Globe2, apps: Blocks, "bulk-operations": ListChecks,
   domains: Globe, "customer-events": ChartNoAxesCombined, notifications: Bell, "custom-data": Boxes,
-  policies: FileText, media: Image, email: Mail, "payment-provider": Wallet, hosting: Container,
-  "server-events": Network, agentic: CircleDollarSign, "api-access": KeyRound, data: Database,
-  filters: SlidersHorizontal,
+  policies: FileText, "return-policy": RotateCcw, media: Image, email: Mail, "payment-provider": Wallet, hosting: Container,
+  "shipping-providers": Package, "server-events": Network, agentic: CircleDollarSign, "api-access": KeyRound, data: Database,
+  filters: SlidersHorizontal, search: Search,
 };
 
 const SCOPES: Scope[] = ["store", "platform"];
@@ -73,7 +73,7 @@ export function SettingsMenu({
   loadFailed: boolean;
   storeName: string;
   domain: string | null;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const pathname = usePathname();
   const params = useSearchParams();

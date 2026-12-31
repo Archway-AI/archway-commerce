@@ -57,10 +57,11 @@ export function createAdapter({ root, loadError, hooks = {} }) {
   let destroyed = false;
   let outcome = null;
   let mountedReady = false;
+  let email = "";
   const wallets = new Map();
   let expressConfirm = null;
   let authorization = null;
-  let finishWallet = null;
+  let finishConfirm = null;
 
   const loaded = () => typeof window.AdyenWeb?.AdyenCheckout === "function";
 
@@ -154,7 +155,7 @@ export function createAdapter({ root, loadError, hooks = {} }) {
   }
 
   async function onAuthorized(_data, actions) {
-    if (destroyed || !expressConfirm || authorization || finishWallet || outcome?.kind === "pending") return actions.reject();
+    if (destroyed || !expressConfirm || authorization || finishConfirm || outcome?.kind === "pending") return actions.reject();
     const event = {};
     authorization = { event, actions };
     try {
@@ -212,8 +213,9 @@ export function createAdapter({ root, loadError, hooks = {} }) {
   function paymentResult(kind, result) {
     if (destroyed) return;
     outcome = { kind, resultCode: result?.resultCode };
-    finishWallet?.(kind === "pending" ? {} : { error: { message: "Payment failed. Please try again." } });
-    finishWallet = null;
+    const resolve = finishConfirm;
+    finishConfirm = null;
+    resolve?.(kind === "pending" ? {} : { error: { message: "Payment failed. Please try again." } });
     on.change(session());
   }
 
@@ -223,6 +225,7 @@ export function createAdapter({ root, loadError, hooks = {} }) {
     const returned = await finishRedirect();
     if (returned === "pending") {
       outcome = { kind: "pending" };
+      on.paymentReady();
       on.change(session());
       void awaitOrder();
       return;
@@ -263,7 +266,7 @@ export function createAdapter({ root, loadError, hooks = {} }) {
   }
 
   function session() {
-    return { email: "", total: null, shippingOptions: [], canConfirm: mountedReady && outcome?.kind !== "pending" };
+    return { email, total: null, shippingOptions: [], canConfirm: mountedReady && outcome?.kind !== "pending" };
   }
 
   return {
@@ -281,40 +284,52 @@ export function createAdapter({ root, loadError, hooks = {} }) {
     async update(next) {
       if (typeof next !== "string" || next !== revision) throw new Error("This checkout has changed. Reload the page to continue.");
     },
-    hasActions: () => false,
+    hasActions: () => mountedReady && outcome?.kind !== "pending",
     session,
-    updateEmail: async () => ({}),
+    updateEmail: async (value) => { email = typeof value === "string" ? value : ""; return {}; },
     updatePhoneNumber: async () => ({}),
     updateShippingOption: async () => ({ type: "error", error: { message: "Shipping cannot change after payment details are entered. Reload the page." } }),
     async updateShippingAddress() { throw new Error("Shipping cannot change after payment details are entered. Reload the page."); },
     addressElementMounted: () => false,
     addressElementReady: () => false,
     releaseAddressElement: noop,
-    /** Submits the Drop-in. Resolves "pending" (Adyen has it; the webhook settles), "redirect" (the browser is leaving) or "retry". */
+    /** Submits the Drop-in and waits for Adyen's completion/failure callback (or browser redirect for 3DS). */
     async confirm(extra) {
-      if (destroyed || finishWallet || outcome?.kind === "pending") return { error: { message: loadError } };
+      if (destroyed || finishConfirm || outcome?.kind === "pending") return { error: { message: loadError } };
       if (extra?.expressCheckoutConfirmEvent) {
         if (authorization?.event !== extra.expressCheckoutConfirmEvent) return { error: { message: loadError } };
         const { actions } = authorization;
         authorization = null;
         outcome = null;
         return new Promise(resolve => {
-          finishWallet = resolve;
+          finishConfirm = resolve;
           actions.resolve();
         });
       }
       if (authorization || !dropin || !mountedReady) return { error: { message: loadError } };
+      if (dropin.isValid === false) {
+        dropin.submit();
+        return { error: { message: "Please check your payment details and try again." } };
+      }
       outcome = null;
-      dropin.submit();
-      return {};
+      return new Promise(resolve => {
+        finishConfirm = resolve;
+        try {
+          dropin.submit();
+        } catch {
+          finishConfirm = null;
+          resolve({ error: { message: "Payment failed. Please try again." } });
+        }
+      });
     },
     outcome: () => outcome?.kind ?? null,
     destroy() {
       destroyed = true;
       authorization?.actions.reject();
       authorization = null;
-      finishWallet?.({ error: { message: loadError } });
-      finishWallet = null;
+      const resolve = finishConfirm;
+      finishConfirm = null;
+      resolve?.({ error: { message: loadError } });
       expressConfirm = null;
       for (const [component, slot] of wallets) {
         try { component.unmount(); } catch {}
@@ -325,6 +340,7 @@ export function createAdapter({ root, loadError, hooks = {} }) {
       dropin = null;
       checkout = null;
       revision = null;
+      email = "";
       mountedReady = false;
     },
   };

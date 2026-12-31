@@ -1,94 +1,96 @@
-# @archway-ai/mcp: Archway Commerce for agents
+# @archway-ai/mcp
 
-An MCP server that lets an AI agent run a shop on Archway Commerce under the shop's own governance. It speaks stdio and Streamable HTTP.
-Its tools are generated at start-up from the engine's operator manifest (`GET /admin/v1/orgs/{orgId}/manifest/operator`), so a governed action
-added to the engine is a new tool at the next start. Nothing here is written per action.
+`@archway-ai/mcp` is optional companion tooling in this workspace, licensed under Apache-2.0 and kept workspace-private. You do not need it to run the core Archway Commerce engine or merchant admin.
 
-The server reaches the engine through its admin API with an **agent key**. It never opens the database or holds a staff key or the shared admin token. The optional Shopify settings preview also uses a source connection.
+The server lets an AI agent operate a single Archway Commerce shop under that shop's governance policy over stdio or Streamable HTTP. At startup it reads the engine's operator manifest (`GET /admin/v1/orgs/{orgId}/manifest/operator`) and generates one MCP tool for every governed action.
 
-## What you need
+The server calls the engine's Admin API with an agent key (`cmk_...`). It never connects to PostgreSQL directly and never holds a staff key or shared admin token.
 
-| Variable | |
-|---|---|
-| `ARCHWAY_API_URL` | The engine's origin, e.g. `https://commerce.example.com` |
-| `ARCHWAY_ORG_ID` | The shop's org id (uuid) |
-| `ARCHWAY_AGENT_KEY` | An agent key (`cmk_…`). Make one with `node scripts/gov-keys.ts` in the engine repo: an agent acts for one named person |
-| `ARCHWAY_MCP_TOKEN` | HTTP only. The bearer callers must send; required when listening beyond loopback |
-| `ARCHWAY_MCP_PORT`, `ARCHWAY_MCP_HOST` | HTTP only. Default `4715` on `127.0.0.1` |
-| `ARCHWAY_MCP_ALLOWED_HOSTS` | HTTP only. Comma list of extra names callers use to reach the server (a name behind a proxy). The server answers 403 to any request whose `Host` or `Origin` is not `localhost`, `127.0.0.1`, `[::1]`, `ARCHWAY_MCP_HOST` or one of these |
-| `ARCHWAY_TIMEOUT_MS` | Default 20000 |
+## Environment variables
 
-Node 26. Run `pnpm install --frozen-lockfile` from the repository root (or `pnpm install --frozen-lockfile --filter @archway-ai/mcp`).
+| Variable | Purpose |
+| --- | --- |
+| `ARCHWAY_API_URL` | Engine origin, such as `https://commerce.example.com`. Plain HTTP is allowed only on loopback (`127.0.0.1`, `localhost`, `[::1]`). |
+| `ARCHWAY_ORG_ID` | Target shop UUID. |
+| `ARCHWAY_AGENT_KEY` | Shop-scoped agent key (`cmk_...`) acting on behalf of a named person. Create one with `node scripts/gov-keys.ts` from the repository root. |
+| `ARCHWAY_MCP_TOKEN` | HTTP mode only. Bearer token required from callers when listening beyond loopback. |
+| `ARCHWAY_MCP_PORT`, `ARCHWAY_MCP_HOST` | HTTP mode only. Default `4715` on `127.0.0.1`. |
+| `ARCHWAY_MCP_ALLOWED_HOSTS` | HTTP mode only. Comma-separated extra hostnames allowed behind a proxy. Requests with any `Host` or `Origin` outside `localhost`, `127.0.0.1`, `[::1]`, `ARCHWAY_MCP_HOST`, and this list receive HTTP 403. |
+| `ARCHWAY_TIMEOUT_MS` | Engine request timeout in milliseconds. Default `20000`. |
 
 ## Optional Shopify settings preview
 
-Run a separate MCP process for each shop. To enable `commerce_shopify_profile_preview`, set `SHOPIFY_IMPORT_SHOP` to the source shop's `myshopify.com` hostname and supply either `SHOPIFY_ADMIN_ACCESS_TOKEN` or both `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET` through the process environment. Use a trusted Commerce engine origin. The server sends the configured connection only in the body of the profile preview request for `ARCHWAY_ORG_ID`.
+Run one MCP process per shop. To enable `commerce_shopify_profile_preview`, set `SHOPIFY_IMPORT_SHOP` to the source shop's `myshopify.com` hostname and provide either `SHOPIFY_ADMIN_ACCESS_TOKEN` or both `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET` in the process environment. Use a trusted Commerce engine origin without a path or query.
 
-The tool takes no arguments. It returns a read-only list of proposed fields, review counts, skipped sections and a handoff checklist. Staff can download the private draft in Admin or run the [profile command](../../docs/shopify-import.md#preview-a-store-profile). Keep credentials out of tool calls, prompts and checked-in configurations.
+The tool takes no arguments and returns proposed settings, review counts, skipped sections, and a handoff checklist. Staff can download the full draft in Admin or run the [store profile command](../../docs/shopify-import.md#preview-a-store-profile). Keep Shopify credentials out of prompts, tool calls, and committed files.
 
-## Claude Code (stdio)
+## Run locally
+
+Install workspace dependencies from the repository root with Node 26 and pnpm.
+
+```sh
+pnpm install --frozen-lockfile
+```
+
+### Stdio transport
+
+Start over stdio from the repository root or register the entrypoint with an MCP client such as Claude Code or MCP Inspector.
+
+```sh
+ARCHWAY_API_URL=http://127.0.0.1:4318 \
+ARCHWAY_ORG_ID=<org-uuid> \
+ARCHWAY_AGENT_KEY=<cmk_...> \
+pnpm --filter @archway-ai/mcp start
+```
 
 ```sh
 claude mcp add archway-commerce \
   --env ARCHWAY_API_URL=https://commerce.example.com \
-  --env ARCHWAY_ORG_ID=<org uuid> \
-  --env ARCHWAY_AGENT_KEY=<cmk_…> \
-  -- node /path/to/commerce/packages/mcp/src/cli.ts
+  --env ARCHWAY_ORG_ID=<org-uuid> \
+  --env ARCHWAY_AGENT_KEY=<cmk_...> \
+  -- node /path/to/archway-commerce/packages/mcp/src/cli.ts
 ```
 
-Any stdio client takes the same command and environment (`.mcp.json`, Claude Desktop, Cursor, MCP Inspector:
-`npx @modelcontextprotocol/inspector node src/cli.ts`).
+### Streamable HTTP transport
 
-## HTTP
+Pass `--http` to expose `POST /mcp` (stateless per request) and `GET /health`.
 
 ```sh
-ARCHWAY_API_URL=… ARCHWAY_ORG_ID=… ARCHWAY_AGENT_KEY=… node src/cli.ts --http --port 4715
+ARCHWAY_API_URL=http://127.0.0.1:4318 \
+ARCHWAY_ORG_ID=<org-uuid> \
+ARCHWAY_AGENT_KEY=<cmk_...> \
+node packages/mcp/src/cli.ts --http --port 4715
 ```
 
-Endpoint `POST /mcp` (stateless: each request is its own session), health at `GET /health`. It listens on loopback; to listen elsewhere set
-`ARCHWAY_MCP_HOST` and `ARCHWAY_MCP_TOKEN`, and put TLS in front.
+When binding beyond loopback, set `ARCHWAY_MCP_HOST` and `ARCHWAY_MCP_TOKEN`, and terminate TLS in front of the listener.
 
-## What an agent can do
+## Tools and resources
 
-* **Writes**: one tool per governed action, named after it (`cm_price_set` for `cm.price.set`), with the manifest's summary and JSON Schema as
-  input. Input is checked against the schema before anything is sent. Optional `idempotencyKey` makes a retry one request.
-* **Reads**, read-only and paged where they list (`limit` 1 to 100, then `cursor` = the last page's `pageInfo.nextCursor`):
-  `commerce_products_list/get`, `commerce_inventory_list`, `commerce_customers_list`, `commerce_orders_list/get`, `commerce_discounts_list`,
-  `commerce_shipping_list`, `commerce_tax_get`, `commerce_menus_list`, `commerce_redirects_list`, `commerce_metaobjects_list`,
-  `commerce_metrics_get` (optional ISO 8601 `from` and `to`), `commerce_low_stock_list` (variant and location pairs at or below their configured threshold),
-  `commerce_content_list`, `commerce_webhooks_list`, `commerce_policies_list`, `commerce_events_catalogue`,
-  `commerce_approvals_list`.
-* **Resources**: `archway://events/catalogue` and one `archway://events/{topic}` per topic (`products.update`), `archway://shop/policies[/{kind}]`,
-  `archway://governance/actions`.
+- **Writes.** The server generates one tool per governed action (`cm_price_set` for `cm.price.set`) using the manifest's summary and JSON Schema. Input is validated locally before any request leaves the process. Pass `idempotencyKey` to make retries safe.
+- **Reads.** Paged read-only tools accept `limit` (1 to 100) and `cursor` (`pageInfo.nextCursor`). Built-in reads include `commerce_products_list`, `commerce_products_get`, `commerce_inventory_list`, `commerce_customers_list`, `commerce_orders_list`, `commerce_orders_get`, `commerce_discounts_list`, `commerce_shipping_list`, `commerce_tax_get`, `commerce_menus_list`, `commerce_redirects_list`, `commerce_metaobjects_list`, `commerce_metrics_get`, `commerce_low_stock_list`, `commerce_content_list`, `commerce_webhooks_list`, `commerce_policies_list`, `commerce_events_catalogue`, `commerce_approvals_list`, and `commerce_approval_status`.
+- **Resources.** `archway://events/catalogue`, `archway://events/{topic}`, `archway://shop/policies`, `archway://shop/policies/{kind}`, and `archway://governance/actions`.
 
-## What happens to a write
+## Write outcomes and limits
 
-Every answer names the receipt (the governance request id), and is one of:
+Every write returns the engine receipt ID and one of four statuses.
 
-* `applied`: the action ran (level 2 or 3). `result` is the engine's own answer.
-* `pending_approval`: a person has to decide. `approval` has the id, level, reason, who can approve and a link. **Nothing has happened yet.**
-  Poll `commerce_approval_status {id}`: it becomes `applied` (status `executed`), or `rejected`, `failed` or `expired`.
-* `refused`: the engine said no; its `error` is its body unchanged (`error`, `code`, `userErrors: [{field, message, code}]`).
-* `invalid_input`: the call did not match the schema; nothing was sent.
+- `applied`. The action ran under level 2 or 3 policy, and `result` contains the engine response.
+- `pending_approval`. A person must approve the request before anything changes. Poll `commerce_approval_status` with the returned ID until it reaches `executed`, `rejected`, `failed`, or `expired`.
+- `refused`. The engine rejected the call, and `error` returns its response body unchanged.
+- `invalid_input`. Local schema validation failed, so no request reached the engine.
 
-## What an agent cannot do
+Agent keys obey the shop's governance boundaries.
 
-* **Move money without a person.** Every tool whose action moves money (refunds) is marked destructive and is sent with
-  `X-Archway-Approval: required`, which makes the engine hold it for approval whatever the action's level or the org's policy says
-  (standalone mode). Base takes no such hold, so in Base mode a held request that Base would run without a person is refused (409
-  `approval_hold_unavailable`) instead of run: make Base's policy require approval for refunds. Deletes and redactions are also marked destructive and default to level 1.
-* **Approve anything**, its own requests included. Approvals are made by an owner or staff member with their own key.
-* **Create, list or reveal keys.** There is no such tool, and the agent key is never echoed into a result, a log or stderr.
-* **Do more than its policy allows.** Levels come from the org's governance policy (default levels are in the action manifest): level 0 is
-  refused, level 1 waits for a person, levels 2 and 3 run.
-* Change the shop outside the governed actions: the engine's admin API has no other writes.
+- Money-moving tools send `X-Archway-Approval: required`. In standalone mode the engine holds the request for human approval regardless of policy level. In Base mode, configure Base policy to require human approval for refunds, or the engine refuses the request with HTTP 409 `approval_hold_unavailable`.
+- An agent cannot approve requests, create or read keys, or bypass governed actions.
+- The server never prints `ARCHWAY_AGENT_KEY` to results, logs, or stderr.
 
-## Develop
+## Test and lint
+
+Run checks from the repository root. The test suite starts a real engine against a temporary PostgreSQL database and tests both stdio and HTTP transports.
 
 ```sh
-pnpm typecheck && pnpm lint
-DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/commerce_q pnpm test
+pnpm --filter @archway-ai/mcp typecheck
+pnpm --filter @archway-ai/mcp lint
+DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/commerce_dev pnpm --filter @archway-ai/mcp test
 ```
-
-The tests start the real engine on its own Postgres database (`commerce_q_mcp_<pid>`, made from the migrations), seed an owner, staff member and agent key
-with the governance test support, and drive the server with the SDK's own client over HTTP and over stdio.

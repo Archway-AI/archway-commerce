@@ -3,7 +3,7 @@ import Link from "next/link";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { Card, EmptyState, PageHeader, StatusBadge, subscriptionTone } from "../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
-import type { SellingPlanGroupView, SubscriptionContractView } from "../../../lib/engine-types.ts";
+import type { ProductListResponse, SellingPlanGroupView, SubscriptionContractView } from "../../../lib/engine-types.ts";
 import { formatDateShort } from "../../../lib/format.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, flat } from "../../../lib/list-page.tsx";
@@ -28,12 +28,14 @@ export default async function SubscriptionsPage({
   const q = (params.q ?? "").trim();
   const statusFilter = params.status ?? "";
 
-  const [contractsRes, plansRes, timeZone, views] = await Promise.all([
+  const [contractsRes, plansRes, timeZone, views, productsRes] = await Promise.all([
     engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, "/subscription-contracts"),
     engineOrgFetch<{ groups: SellingPlanGroupView[] }>(session, "/selling-plan-groups"),
     getShopTimezone(session),
     savedViewsFor(session, "subscriptions"),
+    tab === "plans" ? engineOrgFetch<ProductListResponse>(session, "/products?first=100") : Promise.resolve(null),
   ]);
+  const products = productsRes?.ok ? productsRes.data.products : [];
   let contracts = contractsRes.ok ? contractsRes.data.contracts : [];
   if (q) contracts = contracts.filter((c) => matchesNeedle(q, c.id, c.customerId, c.stripeSubscriptionId));
   if (statusFilter) contracts = contracts.filter((c) => c.status === statusFilter);
@@ -115,7 +117,7 @@ export default async function SubscriptionsPage({
       ) : (
         <div className="space-y-6">
           <Card title="New selling plan group" description="Offer a product on a subscription, as a pre-order, or to try before buying.">
-            <SellingPlanGroupForm currency={session.principal.currency} />
+            <SellingPlanGroupForm currency={session.principal.currency} products={products} />
           </Card>
 
           {groups.length === 0 ? (
@@ -126,7 +128,7 @@ export default async function SubscriptionsPage({
           ) : (
             <div className="grid gap-4 sm:grid-cols-2">
               {groups.map((g) => (
-                <SellingPlanGroupCard key={g.id} group={g} currency={session.principal.currency} timeZone={timeZone} />
+                <SellingPlanGroupCard key={g.id} group={g} currency={session.principal.currency} timeZone={timeZone} products={products} />
               ))}
             </div>
           )}

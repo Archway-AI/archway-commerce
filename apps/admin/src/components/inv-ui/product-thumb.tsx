@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ImageIcon } from "lucide-react";
+import { mediaPreviewUrl } from "../../lib/media-list.ts";
 
 export function ProductThumb({ url, size = 32, alt = "", showPlaceholderIcon = true }: {
   url: string | null;
@@ -7,15 +8,16 @@ export function ProductThumb({ url, size = 32, alt = "", showPlaceholderIcon = t
   alt?: string;
   showPlaceholderIcon?: boolean;
 }) {
+  const src = url ? mediaPreviewUrl(url) : null;
   return (
     <span
       className="inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-sm)] border border-line bg-surface-strong text-dim"
       style={{ width: size, height: size }}
-      aria-hidden={!url && !showPlaceholderIcon ? true : undefined}
+      aria-hidden={!src && !showPlaceholderIcon ? true : undefined}
     >
-      {url ? (
+      {src ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={url} alt={alt} className="size-full object-cover" />
+        <img src={src} alt={alt} className="size-full object-cover" />
       ) : showPlaceholderIcon ? (
         <ImageIcon className="size-4" aria-hidden />
       ) : null}
