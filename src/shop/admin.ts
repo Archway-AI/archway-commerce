@@ -218,13 +218,13 @@ const textOnly = (settings: Record<string, unknown>) => Object.fromEntries(Objec
 
 export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
   const path = kit.org + "/settings";
+  const withEnv = (_c: unknown, next: () => Promise<void>) => withExperimentalEnv(kit.connectEnv, next);
   app.get(path, kit.read(publicSettings));
-  const patchSettings = kit.write("cm.shop.settings_update", async (_org, body) => {
+  app.patch(path, withEnv, kit.write("cm.shop.settings_update", async (_org, body) => {
     assertExperimentalSettingsAllowed(settingsPatch(body), kit.connectEnv);
     return { settings: body };
-  });
-  app.patch(path, (c) => withExperimentalEnv(kit.connectEnv, () => patchSettings(c)));
-  const setSecret = kit.write("cm.shop.secret_set", async (orgId, body, c) => {
+  }));
+  app.post(path + "/secrets", withEnv, kit.write("cm.shop.secret_set", async (orgId, body, c) => {
     if (typeof body.name !== "string" || !SECRET_FIELDS.has(body.name)) throw new UserError(400, "Unknown secret name", { field: "name" });
     const name = body.name;
     refuseManagedKey(name);
@@ -264,8 +264,7 @@ export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
     if (DESTINATION_FIELDS[name]) params.destination = confirmed;
     if (moving) { params.previousDestination = body.destination; params.destinationSettings = body.destinationSettings; }
     return params;
-  });
-  app.post(path + "/secrets", (c) => withExperimentalEnv(kit.connectEnv, () => setSecret(c)));
+  }));
 }
 
 /** Called under lockSettings. A credential change selects a principal, never

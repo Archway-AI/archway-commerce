@@ -164,12 +164,15 @@ function pageNumber(raw: string | undefined, field: string, min: number, max: nu
 
 export function registerRoutingRoutes(app: Hono, kit: AdminKit) {
   const path = `${kit.org}/payments/routing-rules`;
-  const createRule = kit.write("cm.payments.create_routing_rule", async (_orgId, body, c) => {
-    requirePerson(credentialOf(c).actor, "create a payment routing rule");
-    assertRoutingTargetsAllowed(readRule(body), kit.connectEnv);
-    return { body };
-  });
-  app.post(path, (c) => withExperimentalEnv(kit.connectEnv, () => createRule(c)));
+  app.post(
+    path,
+    (_c, next) => withExperimentalEnv(kit.connectEnv, next),
+    kit.write("cm.payments.create_routing_rule", async (_orgId, body, c) => {
+      requirePerson(credentialOf(c).actor, "create a payment routing rule");
+      assertRoutingTargetsAllowed(readRule(body), kit.connectEnv);
+      return { body };
+    }),
+  );
   app.post(`${path}/:ruleId/retire`, kit.write("cm.payments.retire_routing_rule", async (_orgId, body, c) => {
     requirePerson(credentialOf(c).actor, "retire a payment routing rule");
     assertKnownKeys(body, []);
