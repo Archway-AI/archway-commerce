@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
+import { CardSkeleton } from "../../../../components/card-skeleton.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ProductDetail, SellingPlanGroupView } from "../../../../lib/engine-types.ts";
@@ -109,7 +111,9 @@ export default async function EditProductPage({ params, searchParams }: { params
           currency={session.principal.currency}
           timeZone={timeZone}
         />
-        <ProductInvCards productId={id} initialProduct={detail as unknown as ProductView | null} />
+        <Suspense fallback={<CardSkeleton label="Loading inventory and metafields" height="h-48" />}>
+          <ProductInvCards productId={id} initialProduct={detail as unknown as ProductView | null} />
+        </Suspense>
       </div>
     </RecordVersionProvider>
   );

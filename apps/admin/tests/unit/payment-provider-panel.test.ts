@@ -58,8 +58,9 @@ it("shows routing, selectable webhook addresses and tests only usable saved conf
   expect(out).toContain("Not set up");
   expect(out).not.toContain('data-testid="experimental-adapters-note"');
   for (const url of Object.values(status.webhooks)) expect(out).toContain(url);
-  const buttons = out.match(/<button[^>]*>/g) ?? [];
+  const buttons = out.match(/<button[^>]*Test connection for[^>]*>/g) ?? [];
   expect(buttons).toHaveLength(11);
+  expect(out.match(/aria-label="Copy URL to clipboard"/g)).toHaveLength(Object.values(status.webhooks).length);
   for (const name of ["Stripe", "Adyen", "Anrok", "NoFraud"]) {
     expect(buttons.find(b => b.includes(`Test connection for ${name}`))).toContain("disabled=");
   }
@@ -81,8 +82,9 @@ it("hides experimental BYOK preview adapters by default and shows one concise AR
     tax: { ...missing, provider: "stripe_tax" },
   };
   const out = html(createElement(PaymentProviderPanel, { status: phase1Status }));
-  const buttons = out.match(/<button[^>]*>/g) ?? [];
+  const buttons = out.match(/<button[^>]*Test connection for[^>]*>/g) ?? [];
   expect(buttons).toHaveLength(3);
+  expect(out.match(/aria-label="Copy URL to clipboard"/g)).toHaveLength(3);
   for (const name of ["Stripe", "Braintree", "Direct PayPal"]) {
     expect(buttons.find(b => b.includes(`Test connection for ${name}`))).toBeDefined();
   }

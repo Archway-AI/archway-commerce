@@ -104,6 +104,8 @@ describe("buildSetupGuide — step states", () => {
       "/discounts/new",
       "/content/pages",
       "/users",
+      "/settings/archway/api-access",
+      "/keys",
     ]);
   });
 });
@@ -238,6 +240,8 @@ describe("buildSetupGuide — roles and scopes", () => {
       "/discounts/new",
       "/content/pages",
       "/users",
+      "/settings/archway/api-access",
+      "/keys",
     ]);
     expect(guide.optional.some((o) => o.href === "/settings")).toBe(false);
   });

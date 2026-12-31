@@ -2,6 +2,7 @@
 
 import { SummaryList } from "../../../../../components/settings-patterns.tsx";
 import { NoticeBanner, Pill, Row, SectionCard, secondaryButton } from "../../../../../components/settings-screen.tsx";
+import { CopyButton } from "../../../../../components/shown-once.tsx";
 import { useSettingsWrite } from "../../../../../components/use-settings-write.ts";
 import {
   EXPERIMENTAL_ADAPTERS_NOTE,
@@ -57,7 +58,13 @@ function ProviderRow({ provider, readiness, webhook }: { provider: Provider | Ta
           </div>
           {problems.map(problem => <p key={problem} className="text-xs text-muted">{problem}</p>)}
           {!configured && !problems.length && <p className="text-xs text-muted">Save your {name} credentials below.</p>}
-          {webhook && <p className="text-xs text-muted">Webhook URL <code className="select-all break-all text-fg">{webhook}</code></p>}
+          {webhook && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+              <span>Webhook URL</span>
+              <code className="select-all break-all text-fg">{webhook}</code>
+              <CopyButton value={webhook} label="Copy URL" />
+            </div>
+          )}
         </div>
         <button type="button" className={secondaryButton} aria-label={`Test connection for ${name}`} disabled={write.busy || !configured || !usable} onClick={check}>
           {write.busy ? "Checking…" : "Test connection"}

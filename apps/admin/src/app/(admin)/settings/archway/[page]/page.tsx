@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import type { ReactNode } from "react";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
 import { Pill, Row, SectionCard, SettingsFrame } from "../../../../../components/settings-screen.tsx";
+import { CopyButton } from "../../../../../components/shown-once.tsx";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import type { StorefrontTokenStatusResponse } from "../../../../../lib/engine-types.ts";
 import type { SettingsPageView } from "../../../../../lib/settings-types.ts";
@@ -32,8 +33,15 @@ type Status = {
   data: { exports: string[] };
 };
 
+const CopyableValue = ({ value, label }: { value: string; label: string }) => (
+  <div className="flex flex-wrap items-center gap-2">
+    <code className="break-all font-mono text-xs text-fg">{value}</code>
+    <CopyButton value={value} label={label} />
+  </div>
+);
+
 const Address = ({ value }: { value: string | null }) =>
-  value ? <span className="break-all font-mono text-xs">{value}</span> : <span className="text-muted">Set the engine public URL in <Link href="/settings/archway/hosting" className="underline underline-offset-4">Hosting and URLs</Link></span>;
+  value ? <CopyableValue value={value} label="Copy URL" /> : <span className="text-muted">Set the engine public URL in <Link href="/settings/archway/hosting" className="underline underline-offset-4">Hosting and URLs</Link></span>;
 
 /** What a page shows above its settings cards, from the page's status. */
 /** What the engine answered besides the page itself: the registered agent platforms and the store backups (null when a read failed). */
@@ -43,7 +51,7 @@ type Extras = {
   storefrontToken: StorefrontTokenStatusResponse | null;
 };
 
-function before(view: SettingsPageView, extras: Extras, isOwner: boolean): ReactNode {
+function before(view: SettingsPageView, extras: Extras, isOwner: boolean, orgId: string): ReactNode {
   switch (view.id) {
     case "payment-provider":
       return <PaymentProviderPanel status={view.status as PaymentProviderStatus} />;
@@ -162,6 +170,7 @@ function before(view: SettingsPageView, extras: Extras, isOwner: boolean): React
           </SectionCard>
           <SectionCard title="Endpoints">
             <dl>
+              <Row label="Organization ID"><CopyableValue value={orgId} label="Copy ID" /></Row>
               <Row label="Admin API"><Address value={s.endpoints.adminApi} /></Row>
               <Row label="Admin GraphQL"><Address value={s.endpoints.adminGraphql} /></Row>
               <Row label="Customer account MCP"><Address value={s.endpoints.customerAccountMcp} /></Row>
@@ -216,7 +225,7 @@ export default async function ArchwaySettingsPage({ params }: { params: Promise<
 
   return (
     <SettingsFrame title={view.title} subtitle={view.hint}>
-      {before(view, extras, isOwner)}
+      {before(view, extras, isOwner, gate.session.principal.orgId)}
       {view.sections.length > 0 && <PlatformForm view={view} />}
     </SettingsFrame>
   );

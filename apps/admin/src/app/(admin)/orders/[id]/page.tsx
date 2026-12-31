@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { Suspense } from "react";
+import { CardSkeleton } from "../../../../components/card-skeleton.tsx";
 import { DetailLayout } from "../../../../components/detail.tsx";
 import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
@@ -30,6 +32,7 @@ import { RiskCard } from "./risk-card.tsx";
 import { Properties, splitProperties } from "./properties.tsx";
 import { AuthorizationPanel } from "./authorization-panel.tsx";
 import { PaymentSchedules } from "./payment-schedules.tsx";
+import { paymentProviderLabel } from "./payment-provider.ts";
 import { PostPurchaseOffersCard } from "./post-purchase-offers.tsx";
 import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPanel, HoldPanel, OrderNotesCard, OrderShippingAddress, OrderTagsCard } from "./order-panels.tsx";
 
@@ -115,11 +118,11 @@ export default async function OrderDetailPage({
     },
   ];
   for (const tx of paymentTransactions) {
-    const providerLabel = tx.provider === "store_credit" ? " · Store credit" : tx.provider === "gift_card" ? " · Gift card" : "";
+    const provider = paymentProviderLabel(tx.provider);
     timeline.push({
       at: tx.created,
       label: `Payment ${tx.kind} ${tx.status}`,
-      detail: `${formatMoney(tx.amountMinor, tx.currency)}${providerLabel}`,
+      detail: `${formatMoney(tx.amountMinor, tx.currency)}${provider ? ` · ${provider}` : ""}`,
     });
   }
   if (order.hold?.resolvedAt) {
@@ -384,18 +387,22 @@ export default async function OrderDetailPage({
             ))}
             {unfulfilled && !cancelled && !imported && <FulfillPanel orderId={order.id} orderNumber={order.number} lines={toShip} email={order.email || null} />}
             {!imported && (
-              <FulfillmentSection
-                session={session}
-                orderId={order.id}
-                orderNumber={order.number}
-                initialFulfillmentOrders={orderRes.data.fulfillmentOrders as FulfillmentOrderView[] | undefined}
-                initialFulfillments={orderRes.data.fulfillments as unknown as FulfillmentView[] | undefined}
-                initialLocations={locationsRes.ok ? (allLocations as LocationOption[]) : undefined}
-              />
+              <Suspense fallback={<CardSkeleton label="Loading fulfillments" />}>
+                <FulfillmentSection
+                  session={session}
+                  orderId={order.id}
+                  orderNumber={order.number}
+                  initialFulfillmentOrders={orderRes.data.fulfillmentOrders as FulfillmentOrderView[] | undefined}
+                  initialFulfillments={orderRes.data.fulfillments as unknown as FulfillmentView[] | undefined}
+                  initialLocations={locationsRes.ok ? (allLocations as LocationOption[]) : undefined}
+                />
+              </Suspense>
             )}
             {!imported && (
-              <ShippingLabelsSection session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
-                fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
+              <Suspense fallback={<CardSkeleton label="Loading shipping labels" height="h-24" />}>
+                <ShippingLabelsSection session={session} orderId={order.id} currency={order.currency} timeZone={timeZone}
+                  fulfillments={labelFulfillments(shipments)} canBuy={!cancelled} />
+              </Suspense>
             )}
 
             {orderReturns.length > 0 && (

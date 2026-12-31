@@ -7,6 +7,7 @@ import { MoreHorizontal } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../components/page.tsx";
 import { SectionCard, SettingsFrame } from "../../../components/settings-screen.tsx";
+import { CopyButton, ShownOnce } from "../../../components/shown-once.tsx";
 import { StatusBadge } from "../../../components/ui.tsx";
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
@@ -24,13 +25,79 @@ const TABS: readonly { id: Tab; label: string }[] = [
 ];
 const STATUS_LABEL: Record<KeyRecord["status"], string> = { active: "Active", revoked: "Revoked", expired: "Expired" };
 const LABEL = "mb-1 block text-xs font-medium text-fg";
+export const MCP_API_URL_PLACEHOLDER = "https://YOUR-ENGINE-PUBLIC-URL";
+
+/** The `mcpServers` entry Claude Desktop and Cursor read, prefilled for this shop and a freshly minted agent key. */
+export function mcpClientConfig({ apiUrl, orgId, agentKey }: { apiUrl: string | null; orgId: string; agentKey: string }): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "archway-commerce": {
+          command: "node",
+          args: ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
+          env: { ARCHWAY_API_URL: apiUrl ?? MCP_API_URL_PLACEHOLDER, ARCHWAY_ORG_ID: orgId, ARCHWAY_AGENT_KEY: agentKey },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function McpSetup({ config, apiUrlKnown }: { config: string; apiUrlKnown: boolean }) {
+  return (
+    <details open className="rounded-[var(--radius-md)] border border-line" data-testid="mcp-setup">
+      <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-fg">Connect an MCP client</summary>
+      <div className="space-y-2 border-t border-line px-3 py-2">
+        <p className="text-xs text-muted">
+          Paste into <code className="font-mono">claude_desktop_config.json</code> for Claude Desktop or <code className="font-mono">.cursor/mcp.json</code> for Cursor,
+          and point the path at your checkout.{apiUrlKnown ? "" : " Replace ARCHWAY_API_URL with the engine public URL from Hosting and URLs."}
+        </p>
+        <pre data-testid="mcp-config" className="max-h-64 overflow-auto rounded-[var(--radius-md)] border border-line-strong bg-bg px-3 py-2 font-mono text-xs text-fg">{config}</pre>
+        <CopyButton value={config} label="Copy config" />
+      </div>
+    </details>
+  );
+}
+
+export type MintedSecret = { display: string; key: string; kind: "person" | "agent" };
+
+/** The one-time view of a key just minted: the secret with a copy button and, for an agent key, an MCP client config prefilled with it. */
+export function MintedKey({ secret, orgId, apiUrl }: { secret: MintedSecret; orgId: string; apiUrl: string | null }) {
+  return (
+    <div className="space-y-3 px-4 pt-4" data-testid="minted-secret">
+      <ShownOnce
+        label={`Key for “${secret.display}”`}
+        value={secret.key}
+        warning="Copy this key now. It is shown once and cannot be read again after you close this dialog."
+        codeTestId="minted-key"
+        copyLabel="Copy key"
+      />
+      {secret.kind === "agent" && (
+        <McpSetup config={mcpClientConfig({ apiUrl, orgId, agentKey: secret.key })} apiUrlKnown={apiUrl !== null} />
+      )}
+    </div>
+  );
+}
 
 /**
  * Users and permissions: the people and agent keys of this store, an "Add users" modal that mints one, and a "..." menu per row to revoke it.
  * The secret of a new key is shown once, in the modal, from the mint answer. It lives in this component's state only until the modal is closed:
  * it is never logged, stored or shown again.
  */
-export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecord[]; error?: string | undefined; currentPrincipalId: string }) {
+export function KeyManager({
+  keys,
+  error,
+  currentPrincipalId,
+  orgId,
+  apiUrl,
+}: {
+  keys: KeyRecord[];
+  error?: string | undefined;
+  currentPrincipalId: string;
+  orgId: string;
+  apiUrl: string | null;
+}) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("agents");
   const [adding, setAdding] = useState(false);
@@ -40,7 +107,7 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
   const [onBehalfOf, setOnBehalfOf] = useState("");
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [mintFeedback, setMintFeedback] = useState<ActionFeedback | null>(null);
-  const [secret, setSecret] = useState<{ display: string; key: string } | null>(null);
+  const [secret, setSecret] = useState<MintedSecret | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<KeyRecord | null>(null);
 
@@ -75,7 +142,7 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
       else {
         setFeedback({ kind: "ok", message: `Added "${name}".` });
         router.refresh();
-        if (res.data.key) setSecret({ display: name, key: res.data.key });
+        if (res.data.key) setSecret({ display: name, key: res.data.key, kind });
         else closeAdd();
       }
     } finally {
@@ -137,10 +204,7 @@ export function KeyManager({ keys, error, currentPrincipalId }: { keys: KeyRecor
           </DialogHeader>
           {secret ? (
             <>
-              <div role="alert" className="mx-4 mt-4 banner banner-warn" data-testid="minted-secret">
-                <p className="font-medium">Copy the key for &ldquo;{secret.display}&rdquo; now. It is shown once.</p>
-                <p className="mt-1 break-all font-mono text-xs" data-testid="minted-key">{secret.key}</p>
-              </div>
+              <MintedKey secret={secret} orgId={orgId} apiUrl={apiUrl} />
               <DialogFooter>
                 <button type="button" className={BUTTON_PRIMARY} onClick={closeAdd}>I have copied it</button>
               </DialogFooter>
