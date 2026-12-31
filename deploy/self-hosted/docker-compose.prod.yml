@@ -54,6 +54,7 @@ services:
       ARCHWAY_MEDIA_ORIGINS: "${ARCHWAY_MEDIA_ORIGINS:-}"
 
   cron:
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop:

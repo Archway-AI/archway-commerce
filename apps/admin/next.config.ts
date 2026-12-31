@@ -14,6 +14,8 @@ const config: NextConfig = {
   devIndicators: false,
   output: "standalone",
   outputFileTracingRoot: WORKSPACE_ROOT,
+  // The admin renders no next/image. With the optimizer off, the server never loads sharp, so apps/admin/Dockerfile drops it from the image.
+  images: { unoptimized: true },
   // `next dev` serves its own assets only to these hosts. ARCHWAY_ADMIN_ALLOWED_DEV_ORIGINS adds more, comma separated, for a dev server reached
   // through a tunnel or a pilot host name, e.g. ARCHWAY_ADMIN_ALLOWED_DEV_ORIGINS=pilot-admin.example.com,*.tunnel.example. A production build ignores it.
   allowedDevOrigins: allowedDevOrigins(process.env.ARCHWAY_ADMIN_ALLOWED_DEV_ORIGINS),

@@ -20,8 +20,15 @@ COPY src/governance/staff-roles.ts ./src/governance/
 # src/lib/console-app-manifest.ts imports the root archway.console-app.v1 manifest.
 COPY console-app.manifest.json ./
 RUN pnpm --filter @archway-ai/commerce-admin build && rm -rf apps/admin/.next/cache
+# next.config.ts turns the image optimizer off, so its lazily loaded sharp and libvips binaries are dead weight. Turbopack's server trace
+# copies them anyway and does not apply outputFileTracingExcludes to it.
+RUN cd apps/admin/.next/standalone/node_modules \
+ && rm -rf .pnpm/sharp@* .pnpm/@img+* \
+ && find . -type l \( -name sharp -o -path '*/@img/*' \) -delete \
+ && find . -depth -type d -name @img -empty -delete
 
-FROM node:26-bookworm-slim
+# The runtime copies only the JavaScript standalone server and static assets, so it runs on Alpine while the build stays on Debian.
+FROM node:26-alpine
 LABEL org.opencontainers.image.source="https://github.com/Archway-AI/archway-commerce" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="Merchant admin for Archway Commerce"
