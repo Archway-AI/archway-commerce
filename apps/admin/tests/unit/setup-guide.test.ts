@@ -424,6 +424,46 @@ describe("HomePage setup guide reads", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    [100, "USD", "$1.00"],
+    ["3200", "USD", "$32.00"],
+    [1200, "JPY", "¥1,200"],
+    [1200, undefined, null],
+    ["12x", "USD", null],
+    [1.5, "USD", null],
+  ] as const)("opens the exact pending approval from both links and displays only a verified amount (%s, %s)", async (amountMinor, currency, expected) => {
+    const approvals = ["first", "second"].map(id => ({
+      id, action: "cm.payment.refund", requester: { display: "Staff" }, createdAt: "2026-12-20T00:00:00Z",
+      status: "pending", movesMoney: true,
+      params: id === "first" ? { amountMinor, currency } : { amountMinor: 700, currency: "USD" },
+    }));
+    const responses: Record<string, unknown> = {
+      "/orders": { orders: [sampleOrder(1001)] },
+      "/approvals": { approvals },
+      "/approvals/count": { count: 2 },
+      "/orders/summary": { openUnfulfilledCount: 0 },
+      "/reports/low-stock": { report: "low_stock", rows: [] },
+      "/reports/overview": { currency: "USD", metrics: { total_sales: 2500, orders: 1 } },
+      "/metrics": { metrics: [] },
+      "/shop": { ianaTimezone: "UTC" },
+    };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const resource = new URL(url).pathname.replace("/admin/v1/orgs/org-1", "");
+      return Response.json(responses[resource]);
+    });
+    const html = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const rows = [...html.matchAll(/<li\b[^>]*>(.*?)<\/li>/gs)].map(match => match[1]!).filter(row => row.includes(">Review</a>"));
+    expect(rows).toHaveLength(2);
+    for (const [i, row] of rows.entries()) {
+      const href = `/approvals/${approvals[i]!.id}`;
+      const shown = row.replace(/<[^>]+>/g, "");
+      if (i === 1) expect(shown).toContain("$7.00 · Moves money");
+      else if (expected) expect(shown).toContain(`${expected} · Moves money`);
+      else expect(shown).not.toMatch(/[$¥]/);
+      expect([...row.matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(match => match[1])).toEqual([href, href]);
+    }
+  });
+
   it("omits the active store pill and makes no product or payment reads once the store has orders", async () => {
     const paths: string[] = [];
     const ownOrder = sampleOrder(1001);

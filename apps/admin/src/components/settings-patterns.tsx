@@ -38,9 +38,9 @@ export function SummaryRow({ label, value, aside, icon, ...target }: { label: st
       {icon ? <span className="shrink-0 text-muted">{icon}</span> : null}
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-medium text-fg">{label}</span>
-        {value !== undefined && value !== null && value !== "" ? <span className="block break-words text-xs text-muted">{value}</span> : null}
+        {value !== undefined && value !== null && value !== "" ? <span className="block break-words text-[13px] leading-[18px] text-muted">{value}</span> : null}
       </span>
-      {aside ? <span className="shrink-0 text-sm text-muted">{aside}</span> : null}
+      {aside ? <span className="min-w-0 text-right text-[13px] text-muted">{aside}</span> : null}
       {target.href || target.onClick ? <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden /> : null}
     </>
   );

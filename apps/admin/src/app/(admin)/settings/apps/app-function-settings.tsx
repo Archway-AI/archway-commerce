@@ -21,12 +21,12 @@ export function AppFunctionSettings({ app, owner }: { app: AppView; owner: boole
     if (!links.length) return [];
     return (
       <li key={fn.id} className="space-y-1 py-3 first:pt-0 last:pb-0">
-        <h3 className="text-sm font-semibold text-fg">{fn.title}</h3>
-        {fn.description && <p className="text-sm text-muted">{fn.description}</p>}
+        <h3 className="text-sm font-medium text-fg">{fn.title}</h3>
+        {fn.description && <p className="text-[13px] text-muted">{fn.description}</p>}
         <ul className="flex flex-wrap gap-x-5">
           {links.map(({ id, label, href }) => (
             <li key={id} className="min-w-0">
-              <a href={href} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-8 items-center gap-1 text-sm font-medium text-fg underline underline-offset-4">
+              <a href={href} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-8 max-sm:min-h-11 items-center gap-1 text-[13px] font-medium text-fg underline underline-offset-4">
                 <span>{label}<span className="sr-only"> for {fn.title} (opens in a new tab)</span></span>
                 <ExternalLink aria-hidden="true" className="size-3.5 shrink-0" />
               </a>

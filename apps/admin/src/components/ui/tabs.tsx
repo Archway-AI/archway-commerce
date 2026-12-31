@@ -21,7 +21,7 @@ export function TabsTrigger({ className, ...props }: React.ComponentProps<typeof
     <TabsPrimitive.Trigger
       data-slot="tabs-trigger"
       className={cn(
-        "inline-flex items-center justify-center whitespace-nowrap rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-focus data-[state=active]:bg-surface data-[state=active]:text-fg data-[state=active]:shadow-xs cursor-pointer",
+        "inline-flex items-center justify-center whitespace-nowrap rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] font-normal data-[state=active]:font-medium text-muted transition-colors outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-focus data-[state=active]:bg-surface data-[state=active]:text-fg data-[state=active]:shadow-xs cursor-pointer",
         className,
       )}
       {...props}

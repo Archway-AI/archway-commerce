@@ -1,6 +1,6 @@
 import type { Principal } from "./session.ts";
 import { safeTimeZone } from "./relative.ts";
-import type { MailingAddress } from "./engine-types.ts";
+import type { ApprovalItem, MailingAddress } from "./engine-types.ts";
 
 /** Zero-decimal ISO 4217 currencies: a copy of ISO_ZERO in the engine's src/money/currencies.ts (the admin app imports nothing from src/); keep the two in step. */
 export const ZERO_DECIMAL_CURRENCIES = new Set([
@@ -62,6 +62,41 @@ export function formatMoney(minor: string | number | bigint | null | undefined, 
   } catch {
     return `${(amount / scale).toFixed(digits)} ${code}`;
   }
+}
+
+// Mirror ISO_TWO from src/money/currencies.ts. An unknown refund currency has no safe display scale.
+const REFUND_TWO_DECIMAL_CURRENCIES = new Set(`
+  AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BMD BND BOB BOV BRL BSD BTN BWP BYN BZD CAD CDF CHE CHF CHW CNY COP COU CRC CUP
+  CVE CZK DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL HTG HUF IDR ILS INR IRR JMD KES KGS KHR KPW KYD
+  KZT LAK LBP LKR LRD LSL MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD PAB PEN PGK PHP PKR
+  PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD USN UYU
+  UZS VED VES WST XAD XCD XCG YER ZAR ZMW ZWG`.trim().split(/\s+/));
+
+/** Refunds use numeric minor units. Older approvals can have the same amount as a digit string. */
+export function formatApprovalAmount(item: Pick<ApprovalItem, "action" | "params">): string | null {
+  const { amountMinor, currency } = item.params ?? {};
+  if (typeof currency !== "string") return null;
+  const digits = typeof amountMinor === "string" && /^\d+$/.test(amountMinor);
+  if (item.action !== "cm.payment.refund") return digits ? formatMoney(amountMinor, currency) : null;
+  if (!/^[a-z]{3}$/i.test(currency)) return null;
+  const code = currency.toUpperCase();
+  if (!ZERO_DECIMAL_CURRENCIES.has(code) && !REFUND_TWO_DECIMAL_CURRENCIES.has(code)) return null;
+  const amount = digits ? Number(amountMinor) : amountMinor;
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount <= 0) return null;
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return formatMoney(amount, code);
+
+  // Dividing a large safe integer by 100 can round to a different cent.
+  const minor = BigInt(amount);
+  const fraction = String(minor % 100n).padStart(2, "0");
+  const formatter = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: code,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return formatter.formatToParts(minor / 100n)
+    .map(part => part.type === "fraction" ? fraction : part.value)
+    .join("");
 }
 
 /** A chart axis label for minor units: thousands of the major unit abbreviated ("5.0k"), smaller amounts as currency text. */

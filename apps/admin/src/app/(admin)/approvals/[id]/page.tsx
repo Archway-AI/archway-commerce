@@ -6,7 +6,7 @@ import { Card, StatusBadge, approvalTone } from "../../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ApprovalDetailResponse } from "../../../../lib/engine-types.ts";
 import { actionLabel } from "../../../../lib/action-label.ts";
-import { canDecideApproval, canExecuteApproval } from "../../../../lib/format.ts";
+import { canDecideApproval, canExecuteApproval, formatApprovalAmount } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { relativeDate } from "../../../../lib/relative.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
@@ -14,6 +14,22 @@ import { ApprovalDecision } from "../approval-decision.tsx";
 
 export const metadata: Metadata = { title: "Approval detail" };
 export const dynamic = "force-dynamic";
+
+function refundUnits(lines: unknown): string {
+  if (!Array.isArray(lines)) return "Unit count unavailable";
+  if (!lines.length) return "No lines listed";
+  const label = lines.length === 1 ? "1 line" : `${lines.length} lines`;
+  let units = 0;
+  for (const line of lines) {
+    const raw: unknown = line?.quantity;
+    const quantity = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+    if (typeof quantity !== "number" || !Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isSafeInteger(units + quantity)) {
+      return `${label} (unit count unavailable)`;
+    }
+    units += quantity;
+  }
+  return `${units} ${units === 1 ? "unit" : "units"} on ${label}`;
+}
 
 export default async function ApprovalDetailPage({
   params,
@@ -47,7 +63,12 @@ export default async function ApprovalDetailPage({
   const finishCheck = canExecuteApproval(session.principal, approval);
   const runnable = approval.status === "outcome_unknown" || approval.status === "approved";
   // The request's own fields in plain rows (nested values are summarised, never dumped as JSON).
-  const fields = Object.entries((approval.params ?? {}) as Record<string, unknown>).filter(([k]) => !/^(id|expectedVersion|version)$/i.test(k));
+  const refund = approval.action === "cm.payment.refund";
+  const details = approval.params ?? {};
+  const fields = Object.entries(details).filter(([key]) =>
+    !/^(id|expectedVersion|version)$/i.test(key) &&
+    !(refund && ["amountMinor", "refundLineItems", "lineItems"].includes(key))
+  );
   const show = (v: unknown): string =>
     v === null || v === undefined ? "—" : Array.isArray(v) ? `${v.length} item${v.length === 1 ? "" : "s"}` : typeof v === "object" ? Object.entries(v as Record<string, unknown>).filter(([, x]) => typeof x !== "object").map(([k, x]) => `${k}: ${String(x)}`).join(", ") || "—" : String(v);
 
@@ -93,9 +114,21 @@ export default async function ApprovalDetailPage({
             </dl>
           </Card>
 
-          {fields.length > 0 && (
+          {(refund || fields.length > 0) && (
             <Card title="What will change">
               <dl className="grid gap-2 text-sm sm:grid-cols-2">
+                {refund && (
+                  <>
+                    <div>
+                      <dt className="text-xs text-muted">Refund amount</dt>
+                      <dd className="break-words text-fg">{formatApprovalAmount(approval) ?? "Amount unavailable"}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-xs text-muted">Refund items</dt>
+                      <dd className="break-words text-fg">{refundUnits(details.refundLineItems ?? details.lineItems)}</dd>
+                    </div>
+                  </>
+                )}
                 {fields.map(([k, v]) => (
                   <div key={k}>
                     <dt className="text-xs capitalize text-muted">{k.replace(/([A-Z])/g, " $1").replace(/_/g, " ").toLowerCase()}</dt>

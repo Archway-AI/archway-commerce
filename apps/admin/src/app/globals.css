@@ -155,14 +155,17 @@ h1[tabindex="-1"]:focus-visible {
 }
 
 @layer components {
-  .cms-header, .cms-format { @apply flex items-center gap-2; }
+  .cms-header, .cms-save, .cms-tools, .cms-format { @apply flex items-center gap-2; }
   .cms-header { @apply mb-5 flex-wrap justify-end; }
   .cms-card, .cms-dialog { @apply rounded-lg border border-line bg-surface text-fg; }
   .cms-dialog { @apply shadow-sm; }
   .cms-panel, .cms-dialog { @apply space-y-4 p-4; }
   .cms h2 { @apply font-semibold; }
-  .cms-button, .cms-primary { @apply inline-flex min-h-8 items-center justify-center whitespace-nowrap rounded-sm border border-line-strong bg-surface px-2.5 py-1 text-[13px] font-medium text-fg hover:bg-hover; }
+  .cms-button, .cms-primary, .cms-tools button, .cms-tools select { @apply inline-flex min-h-8 items-center justify-center whitespace-nowrap rounded-sm border border-line-strong bg-surface px-2.5 py-1 text-[13px] font-medium text-fg hover:bg-hover; }
   .cms-primary { @apply border-fg bg-fg text-bg hover:bg-fg/90; }
+  .cms-save { @apply sticky top-2 flex-wrap z-10 mb-4 justify-between rounded-lg border border-line-strong bg-surface-strong p-2 px-3 shadow-sm; }
+  .cms-tools { @apply flex-wrap p-2; }
+  .cms-save button, .cms-tools button, .cms-tools select { @apply max-sm:min-h-11; }
   .cms-field { @apply flex flex-col gap-1.5 text-[13px] font-medium; }
   .cms-input, .cms-field input, .cms-field select, .cms-field textarea, .cms-search { @apply w-full rounded-sm border border-line-strong bg-bg px-2.5 py-1.5 text-sm font-normal text-fg; }
   .cms-field .tiptap-editor { @apply text-sm font-normal; }
@@ -178,6 +181,11 @@ h1[tabindex="-1"]:focus-visible {
   .cms-table th { @apply text-xs font-normal text-dim; }
   .cms-table th:first-child, .cms-table td:first-child { @apply w-8 pr-0; }
   .cms-table tbody tr { @apply hover:bg-hover; }
+  .cms-status { @apply inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium; }
+  .cms-status::before { content: ""; @apply size-1.5 rounded-full bg-current; }
+  .cms-status-published { @apply bg-success/15 text-success; }
+  .cms-status-draft { @apply bg-info/15 text-info; }
+  .cms-status-scheduled { @apply bg-warning/15 text-warning; }
   .cms-menu { @apply absolute right-0 z-10 mt-1 w-max rounded-md border border-line bg-surface p-2 shadow-md; }
   .cms-dialog { @apply fixed inset-0 m-auto w-full max-w-sm; }
   .cms-dialog::backdrop { background: rgb(0 0 0 / 0.35); }

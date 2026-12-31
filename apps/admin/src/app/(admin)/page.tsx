@@ -9,7 +9,7 @@ import { Card, EmptyState } from "../../components/ui.tsx";
 import { engineOrgFetch } from "../../lib/engine.ts";
 import type { AnalyticsOverviewResponse, ApprovalsListResponse, LowStockReportResponse, MetricsResponse, OrderPeriodSummaryResponse, OrderListResponse, ProductListResponse } from "../../lib/engine-types.ts";
 import { relativeDate } from "../../lib/relative.ts";
-import { formatInt, formatMoney } from "../../lib/format.ts";
+import { formatApprovalAmount, formatInt, formatMoney } from "../../lib/format.ts";
 import { HOME_RANGES, formatMetric, homeReportDays, pickMetric, resolveRange } from "../../lib/home-range.ts";
 import { RangeMenu } from "../../components/range-menu.tsx";
 import { requireServerSession } from "../../lib/principal.ts";
@@ -124,29 +124,29 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
             />
           ) : (
             <ul className="divide-y divide-line">
-              {recentApprovals.map((item) => (
-                <li key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
-                  <div className="min-w-0">
-                    <Link
-                      href={`/approvals?status=pending&review=${encodeURIComponent(item.id)}`}
-                      prefetch={false}
-                      className="text-sm font-semibold text-fg hover:underline"
-                    >
-                      {approvalCount === 1 && item.action === "cm.payment.refund" ? "1 refund waits for approval" : actionLabel(item.action)}
-                    </Link>
-                    <p className="break-words text-[13px] text-muted">
-                    {item.movesMoney && typeof item.params?.amountMinor === "string" && /^\d+$/.test(item.params.amountMinor) && typeof item.params.currency === "string" && (
-                      <span>{formatMoney(item.params.amountMinor, item.params.currency)} · </span>
-                    )}
-                      {item.movesMoney && "Moves money · "}Requested by {item.requester.display} · {relativeDate(item.createdAt, now, timeZone)}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-
-                    <Link href={`/approvals?status=pending&review=${encodeURIComponent(item.id)}`} prefetch={false} className={TASK_ACTION}>Review</Link>
-                  </div>
-                </li>
-              ))}
+              {recentApprovals.map((item) => {
+                const amount = item.movesMoney ? formatApprovalAmount(item) : null;
+                return (
+                  <li key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <Link
+                        href={`/approvals/${encodeURIComponent(item.id)}`}
+                        prefetch={false}
+                        className="text-sm font-semibold text-fg hover:underline"
+                      >
+                        {approvalCount === 1 && item.action === "cm.payment.refund" ? "1 refund waits for approval" : actionLabel(item.action)}
+                      </Link>
+                      <p className="break-words text-[13px] text-muted">
+                        {amount && <span>{amount} · </span>}
+                        {item.movesMoney && "Moves money · "}Requested by {item.requester.display} · {relativeDate(item.createdAt, now, timeZone)}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <Link href={`/approvals/${encodeURIComponent(item.id)}`} prefetch={false} className={TASK_ACTION}>Review</Link>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
           <div className="mt-3 divide-y divide-line border-t border-line text-sm">

@@ -3,9 +3,10 @@ import { Page } from "../../../components/page.tsx";
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../components/badges.tsx";
+import { OrderMetrics } from "./order-metrics.tsx";
 import { MetricsStrip } from "../../../components/metrics-strip.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
-import type { OrderListResponse, OrderPeriodSummaryResponse } from "../../../lib/engine-types.ts";
+import type { ApprovalsListResponse, OrderListResponse, OrderPeriodSummaryResponse, PaymentsCheckResponse } from "../../../lib/engine-types.ts";
 import { formatInt, formatMoney } from "../../../lib/format.ts";
 import { HOME_RANGES, buildTrailingDailySpark, dayInZone, resolveRange } from "../../../lib/home-range.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
@@ -43,10 +44,24 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       .then((summaryRes) => ({ timeZone, range, summaryRes }));
   });
 
-  const [res, { timeZone, range, summaryRes }, views] = await Promise.all([
-    engineOrgFetch<OrderListResponse>(session, `/orders?${query.toString()}`),
+  const list = engineOrgFetch<OrderListResponse>(session, `/orders?${query.toString()}`);
+  const tasks = list.then(async result => {
+    if (!result.ok || result.data.orders.length === 0) return null;
+    const { role, scopes } = session.principal;
+    const [approvals, approvalCount, payments] = await Promise.all([
+      engineOrgFetch<ApprovalsListResponse>(session, "/approvals?status=pending"),
+      engineOrgFetch<{ count: number }>(session, "/approvals/count?status=pending"),
+      role === "owner" || scopes?.includes("finance")
+        ? engineOrgFetch<PaymentsCheckResponse>(session, "/payments-check?first=1")
+        : null,
+    ]);
+    return { approvals, approvalCount, payments };
+  });
+  const [res, { timeZone, range, summaryRes }, views, orderTasks] = await Promise.all([
+    list,
     summaryPromise,
     savedViewsFor(session, "orders"),
+    tasks,
   ]);
 
   const orders = res.ok ? res.data.orders : [];
@@ -128,6 +143,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       ]}
       primary={{ label: "Create order", action: "cm.draft_order.create", href: "/drafts/new" }}
     >
+      {orderTasks && <OrderMetrics summary={summary} range={range.label} {...orderTasks} />}
       <MetricsStrip range={range.key} ranges={RANGES} basePath="/orders" params={params} metrics={metrics} />
       <IndexTable
         resource="orders"
