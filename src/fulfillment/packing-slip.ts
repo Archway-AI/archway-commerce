@@ -11,6 +11,7 @@
 //   - the page that carries slips sends a Content-Security-Policy (pageCsp) that loads nothing but the shop's own images and inline styles, and no referrer.
 import { eq, and, sql } from "drizzle-orm";
 import { Liquid } from "liquidjs";
+import type { FS, Template } from "liquidjs";
 import { UserError } from "../admin/input.ts";
 import type { Queryable, Tx } from "../db/client.ts";
 import { locations, packingSlipTemplates, shops } from "../db/schema.ts";
@@ -23,11 +24,176 @@ import type { SlipImagePolicy } from "./slip-html.ts";
 
 export const MAX_TEMPLATE_CHARS = 100_000;
 export const MAX_SLIPS = 100;
+export const SLIP_RENDER_LIMIT_MS = 250;
+export const MAX_BATCH_RENDER_MS = 2_000;
+export const MAX_TEMPLATE_STEPS = 10_000;
+export const SLIP_MEMORY_LIMIT = 2_000_000;
+export const MAX_SLIP_OUTPUT_BYTES = 256 * 1024;
+export const MAX_TOTAL_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+export type SlipRenderLimits = {
+  slipRenderLimitMs: number;
+  maxBatchRenderMs: number;
+  templateLimit: number;
+  memoryLimit: number;
+  maxSlipOutputBytes: number;
+  maxTotalOutputBytes: number;
+};
+
+export const DEFAULT_SLIP_LIMITS: SlipRenderLimits = {
+  slipRenderLimitMs: SLIP_RENDER_LIMIT_MS,
+  maxBatchRenderMs: MAX_BATCH_RENDER_MS,
+  templateLimit: MAX_TEMPLATE_STEPS,
+  memoryLimit: SLIP_MEMORY_LIMIT,
+  maxSlipOutputBytes: MAX_SLIP_OUTPUT_BYTES,
+  maxTotalOutputBytes: MAX_TOTAL_OUTPUT_BYTES,
+};
+
+const blockedFs = (): never => {
+  throw new Error("File system access is disabled in packing slip templates");
+};
+
+const DISABLED_FS: FS = {
+  sep: "/",
+  exists: async () => blockedFs(),
+  existsSync: () => blockedFs(),
+  readFile: async () => blockedFs(),
+  readFileSync: () => blockedFs(),
+  resolve: () => blockedFs(),
+  dirname: () => "",
+  fallback: () => undefined,
+  contains: async () => false,
+};
+
+const FORBIDDEN_TAGS = ["include", "render", "layout"] as const;
+
+type RenderFrame = {
+  steps: number;
+  emittedBytes: number;
+  templateLimit: number;
+  maxOutputBytes: number;
+  deadlineMs?: number;
+};
+
+const activeFrames: RenderFrame[] = [];
+const contextFrames = new WeakMap<object, RenderFrame>();
 
 export const engine = new Liquid({
-  templates: {}, outputEscape: "escape", ownPropertyOnly: true, strictFilters: true, strictVariables: false,
-  parseLimit: MAX_TEMPLATE_CHARS, renderLimit: 1000, memoryLimit: 32e6, dateFormat: "%Y-%m-%d", timezoneOffset: 0,
+  fs: DISABLED_FS,
+  root: [],
+  partials: [],
+  layouts: [],
+  relativeReference: false,
+  dynamicPartials: false,
+  outputEscape: "escape",
+  ownPropertyOnly: true,
+  strictFilters: true,
+  strictVariables: false,
+  lenientIf: true,
+  parseLimit: MAX_TEMPLATE_CHARS,
+  renderLimit: SLIP_RENDER_LIMIT_MS,
+  memoryLimit: SLIP_MEMORY_LIMIT,
+  dateFormat: "%Y-%m-%d",
+  timezoneOffset: 0,
 });
+
+const boundedEmitters = new WeakSet<object>();
+const origRenderTemplates = engine.renderer.renderTemplates.bind(engine.renderer);
+engine.renderer.renderTemplates = function* (templates, ctx, emitter) {
+  let frame: RenderFrame | undefined = activeFrames[activeFrames.length - 1];
+  if (!frame) {
+    frame = contextFrames.get(ctx);
+    if (!frame) {
+      frame = {
+        steps: 0,
+        emittedBytes: 0,
+        templateLimit: MAX_TEMPLATE_STEPS,
+        maxOutputBytes: MAX_SLIP_OUTPUT_BYTES,
+      };
+      contextFrames.set(ctx, frame);
+    }
+  }
+  if (frame.deadlineMs !== undefined && performance.now() > frame.deadlineMs) {
+    throw new Error("Packing slip template exceeded render time budget");
+  }
+  frame.steps += Math.max(1, templates.length);
+  if (frame.steps > frame.templateLimit) {
+    throw new Error(`Packing slip template exceeded maximum render step limit (${frame.templateLimit})`);
+  }
+  const active = frame;
+  const countOutput = (s: string) => {
+    active.emittedBytes += Buffer.byteLength(s, "utf8");
+    if (active.emittedBytes > active.maxOutputBytes) {
+      throw new Error(`Packing slip rendered output exceeds ${active.maxOutputBytes} bytes`);
+    }
+  };
+  let target = emitter;
+  if (!target) {
+    target = {
+      buffer: "",
+      write(chunk: unknown) {
+        if (chunk === undefined || chunk === null) return;
+        const s = String(chunk);
+        countOutput(s);
+        this.buffer += s;
+      },
+    };
+    boundedEmitters.add(target);
+  } else if (!boundedEmitters.has(target)) {
+    const origWrite = target.write.bind(target);
+    target.write = (chunk: unknown) => {
+      if (chunk !== undefined && chunk !== null) {
+        countOutput(String(chunk));
+      }
+      origWrite(chunk);
+    };
+    boundedEmitters.add(target);
+  }
+  return yield* origRenderTemplates(templates, ctx, target);
+};
+
+for (const tagName of FORBIDDEN_TAGS) {
+  engine.registerTag(tagName, {
+    parse() {
+      throw new Error(`Tag "${tagName}" is disabled in packing slip templates`);
+    },
+    render() {
+      throw new Error(`Tag "${tagName}" is disabled in packing slip templates`);
+    },
+  });
+}
+
+function renderBoundedSlip(
+  parsed: Template[],
+  context: Record<string, unknown>,
+  opts: { renderLimitMs: number; templateLimit: number; memoryLimit: number; maxOutputBytes: number; deadlineMs: number },
+): string {
+  const frame: RenderFrame = {
+    steps: 0,
+    emittedBytes: 0,
+    templateLimit: opts.templateLimit,
+    maxOutputBytes: opts.maxOutputBytes,
+    deadlineMs: opts.deadlineMs,
+  };
+  activeFrames.push(frame);
+  try {
+    const rendered = String(
+      engine.renderSync(parsed, context, {
+        ownPropertyOnly: true,
+        strictVariables: false,
+        renderLimit: opts.renderLimitMs,
+        templateLimit: opts.templateLimit,
+        memoryLimit: opts.memoryLimit,
+      }),
+    );
+    if (Buffer.byteLength(rendered, "utf8") > opts.maxOutputBytes) {
+      throw new Error(`Packing slip rendered output exceeds ${opts.maxOutputBytes} bytes`);
+    }
+    return rendered;
+  } finally {
+    activeFrames.pop();
+  }
+}
 
 /**
  * What a template can use. `shop` (name, email, logo_url), `order` (name, number, created_at, email, phone, note, shipping_address, shipping_method,
@@ -122,9 +288,17 @@ const SAMPLE = {
 };
 
 /** Parses and trial-renders a template, so a template that cannot render is refused when it is saved and not when someone is printing. */
-export async function checkTemplate(body: string): Promise<void> {
+export async function checkTemplate(body: string, limits?: Partial<SlipRenderLimits>): Promise<void> {
+  const resolved: SlipRenderLimits = { ...DEFAULT_SLIP_LIMITS, ...limits };
   try {
-    await engine.render(engine.parse(body), SAMPLE);
+    const parsed = engine.parse(body);
+    renderBoundedSlip(parsed, SAMPLE, {
+      renderLimitMs: resolved.slipRenderLimitMs,
+      templateLimit: resolved.templateLimit,
+      memoryLimit: resolved.memoryLimit,
+      maxOutputBytes: resolved.maxSlipOutputBytes,
+      deadlineMs: performance.now() + resolved.slipRenderLimitMs,
+    });
   } catch (error) {
     throw new UserError(400, `The template does not render: ${(error as Error).message.split("\n")[0]}`, { field: "body", code: "INVALID" });
   }
@@ -211,26 +385,75 @@ export const page = (title: string, body: string) =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body>${body}</body></html>`;
 
 /** One printable page holding the slips of every order given, in the order given. An order with nothing left to pack is named at the end of its place, not skipped silently. */
-export async function renderSlips(db: Queryable, orgId: string, refs: string[], only?: string | null, mediaOrigins: readonly string[] = []): Promise<{ html: string; slips: number; skipped: string[] }> {
+export async function renderSlips(
+  db: Queryable,
+  orgId: string,
+  refs: string[],
+  only?: string | null,
+  mediaOrigins: readonly string[] = [],
+  limits?: Partial<SlipRenderLimits>,
+): Promise<{ html: string; slips: number; skipped: string[] }> {
   if (!refs.length) throw new UserError(400, "give at least one order", { field: "orders", code: "INVALID" });
   if (refs.length > MAX_SLIPS) throw new UserError(400, `print at most ${MAX_SLIPS} orders at a time`, { field: "orders", code: "INVALID" });
+  const resolved: SlipRenderLimits = { ...DEFAULT_SLIP_LIMITS, ...limits };
   const policy: SlipImagePolicy = { orgId, origins: mediaOrigins };
-  const template = engine.parse((await templateOf(db, orgId)).body);
+  let template: Template[];
+  try {
+    template = engine.parse((await templateOf(db, orgId)).body);
+  } catch (error) {
+    throw new UserError(409, `The shop's packing slip template could not be parsed: ${(error as Error).message.split("\n")[0]}`, { field: "body", code: "INVALID" });
+  }
   const parts: string[] = [];
   const skipped: string[] = [];
   let slips = 0;
+  let totalOutputBytes = 0;
+  let cumulativeRenderMs = 0;
   for (const ref of refs) {
     const contexts = await slipContexts(db, orgId, ref, only, policy);
     if (!contexts.length) {
       const order = await findOrder(db, orgId, ref);
       skipped.push(`#${order.number}`);
-      parts.push(`<section class="slip skipped">Order #${order.number}: nothing left to pack.</section>`);
+      const skippedHtml = `<section class="slip skipped">Order #${order.number}: nothing left to pack.</section>`;
+      totalOutputBytes += Buffer.byteLength(skippedHtml, "utf8");
+      if (totalOutputBytes > resolved.maxTotalOutputBytes) {
+        throw new UserError(409, `Packing slip batch output exceeds ${resolved.maxTotalOutputBytes} bytes`, { field: "body", code: "INVALID" });
+      }
+      parts.push(skippedHtml);
       continue;
     }
     for (const context of contexts) {
-      try { parts.push(sanitizeSlipHtml(await engine.render(template, context), policy)); } catch (error) {
+      const remainingMs = resolved.maxBatchRenderMs - cumulativeRenderMs;
+      if (remainingMs <= 0) {
+        throw new UserError(409, `Packing slip batch exceeded render time budget (${resolved.maxBatchRenderMs} ms)`, { field: "body", code: "INVALID" });
+      }
+      const remainingBytes = resolved.maxTotalOutputBytes - totalOutputBytes;
+      if (remainingBytes <= 0) {
+        throw new UserError(409, `Packing slip batch output exceeds ${resolved.maxTotalOutputBytes} bytes`, { field: "body", code: "INVALID" });
+      }
+      const slipLimitMs = Math.max(1, Math.min(resolved.slipRenderLimitMs, Math.ceil(remainingMs)));
+      const slipStart = performance.now();
+      let rendered: string;
+      try {
+        rendered = renderBoundedSlip(template, context, {
+          renderLimitMs: slipLimitMs,
+          templateLimit: resolved.templateLimit,
+          memoryLimit: resolved.memoryLimit,
+          maxOutputBytes: Math.min(resolved.maxSlipOutputBytes, remainingBytes),
+          deadlineMs: slipStart + slipLimitMs,
+        });
+      } catch (error) {
         throw new UserError(409, `The shop's packing slip template did not render for ${context.order.name}: ${(error as Error).message.split("\n")[0]}`, { field: "body", code: "INVALID" });
       }
+      cumulativeRenderMs += performance.now() - slipStart;
+      if (cumulativeRenderMs > resolved.maxBatchRenderMs) {
+        throw new UserError(409, `Packing slip batch exceeded render time budget (${resolved.maxBatchRenderMs} ms)`, { field: "body", code: "INVALID" });
+      }
+      const sanitized = sanitizeSlipHtml(rendered, policy);
+      totalOutputBytes += Buffer.byteLength(sanitized, "utf8");
+      if (totalOutputBytes > resolved.maxTotalOutputBytes) {
+        throw new UserError(409, `Packing slip batch output exceeds ${resolved.maxTotalOutputBytes} bytes`, { field: "body", code: "INVALID" });
+      }
+      parts.push(sanitized);
       slips++;
     }
   }

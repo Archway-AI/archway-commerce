@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { MAX_OUTBOUND_RESPONSE_BYTES, readBoundedResponseText, ResponseTooLarge } from "../../http/body.ts";
 import { carrierEventInput, CarrierPortError, type CarrierEvent } from "../carrier-port.ts";
 import { carrierByCompany, CARRIERS, type CarrierKey } from "../carriers.ts";
 
@@ -34,12 +35,17 @@ export function validHmac(body: string | Uint8Array, hex: string | undefined, se
   return timingSafeEqual(createHmac("sha256", secret).update(body).digest(), Buffer.from(hex, "hex"));
 }
 
+export const MAX_RESPONSE_BYTES = MAX_OUTBOUND_RESPONSE_BYTES;
+export { readBoundedResponseText, ResponseTooLarge };
+
 // Never include URLs, request headers, provider response bodies or network exception text in errors.
 export async function getTracking(url: URL, headers: Record<string, string>, timeoutMs = 10_000, remainingMs = Infinity): Promise<unknown> {
+  const budget = Math.min(timeoutMs, remainingMs);
+  if (!Number.isFinite(budget) || budget <= 0) throw new CarrierPortError("unavailable", "Tracking request failed");
   try {
-    const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(Math.min(timeoutMs, remainingMs)) });
-    if (response.ok) return await response.json();
-    await response.body?.cancel();
+    const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(budget) });
+    if (response.ok) return JSON.parse(await readBoundedResponseText(response, MAX_RESPONSE_BYTES));
+    await response.body?.cancel().catch(() => {});
     if (response.status === 404) return null;
     const code = response.status === 429 ? "rate_limited" : response.status >= 500 || response.status === 408 ? "unavailable" : "rejected";
     throw new CarrierPortError(code, `Tracking request failed (HTTP ${response.status})`);

@@ -367,10 +367,18 @@ test("required tenant RLS rejects a bypassing login and accepts forced policies 
   const { createShopApp } = await import("../server.ts");
   await assert.rejects(createShopApp(admin.db, { env: { ARCHWAY_REQUIRE_TENANT_RLS: "true" } }), /BYPASSRLS/);
   await assertTenantRlsPosture(admin.pool, {});
+  await assertTenantRlsPosture(admin.pool, { VERCEL_ENV: "preview", NODE_ENV: "production" });
   for (const flag of ["1", "true"]) {
     const env = { ARCHWAY_REQUIRE_TENANT_RLS: flag };
     await assert.rejects(assertTenantRlsPosture(admin.pool, env), /SUPERUSER|BYPASSRLS/);
     await assertTenantRlsPosture(app.pool, env);
+  }
+  for (const liveEnv of [{ VERCEL_ENV: "production" }, { NODE_ENV: "production" }, { STRIPE_SECRET_KEY: "sk_live_test_key", VERCEL_ENV: "preview" }]) {
+    await assert.rejects(assertTenantRlsPosture(admin.pool, liveEnv), /SUPERUSER|BYPASSRLS/);
+    await assertTenantRlsPosture(app.pool, liveEnv);
+  }
+  for (const off of ["0", "false", "FALSE"]) {
+    await assertTenantRlsPosture(admin.pool, { VERCEL_ENV: "production", ARCHWAY_REQUIRE_TENANT_RLS: off });
   }
 });
 

@@ -23,6 +23,7 @@ import { EMPTY_EVENT } from "../events.ts";
 import type { EventInput } from "../events.ts";
 import { FulfillmentPortError } from "../port.ts";
 import type { FulfillmentPort, Shipment, ShipmentRequest, Tracking } from "../port.ts";
+import { MAX_RESPONSE_BYTES, readBoundedResponseText, ResponseTooLarge } from "./tracking.ts";
 
 export const SHIPSTATION_ORIGIN = "https://ssapi.shipstation.com";
 
@@ -115,7 +116,14 @@ async function call(http: Http, url: string, method: string, body?: unknown): Pr
     throw new FulfillmentPortError("unavailable", `ShipStation could not be reached for ${what}`);
   }
   let text = "";
-  try { text = await res.text(); } catch { /* an unread body is an empty one */ }
+  try {
+    text = await readBoundedResponseText(res, MAX_RESPONSE_BYTES);
+  } catch (error) {
+    if (error instanceof ResponseTooLarge) {
+      throw new FulfillmentPortError("unavailable", `ShipStation response for ${what} exceeded ${MAX_RESPONSE_BYTES} bytes`);
+    }
+    /* an unread body is an empty one */
+  }
   let parsed: unknown = null;
   try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
   return { status: res.status, body: parsed, text };

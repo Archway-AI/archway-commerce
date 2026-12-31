@@ -381,22 +381,59 @@ async function retireBalanceLink(stripe: StripePort, sessionId: string): Promise
   }
 }
 
+/** Exponential backoff bounds for transient/unknown balance collection failures (attemptCount stays unchanged to preserve Stripe idempotency). */
+export const TRANSIENT_BACKOFF_MIN_MS = 15 * 60_000;
+export const TRANSIENT_BACKOFF_MAX_MS = 24 * 60 * 60_000;
+
+async function deferFailedSchedule(db: Db, orgId: string, scheduleId: string, error: unknown, now: Date): Promise<void> {
+  await inOrg(db, orgId, async (tx) => {
+    const locked = await lockSchedule(tx, orgId, scheduleId);
+    if (!locked || (locked.status !== "pending" && locked.status !== "overdue") || locked.nextAttemptAt === null || locked.nextAttemptAt > now) {
+      return;
+    }
+    const prevDelayMs = locked.lastError && locked.updatedAt
+      ? locked.nextAttemptAt.getTime() - locked.updatedAt.getTime()
+      : 0;
+    const delayMs = prevDelayMs >= TRANSIENT_BACKOFF_MIN_MS
+      ? Math.min(TRANSIENT_BACKOFF_MAX_MS, prevDelayMs * 2)
+      : TRANSIENT_BACKOFF_MIN_MS;
+    const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    await tx.update(orderPaymentSchedules).set({
+      nextAttemptAt: new Date(now.getTime() + delayMs),
+      lastError: message,
+      updatedAt: now,
+    }).where(and(eq(orderPaymentSchedules.orgId, orgId), eq(orderPaymentSchedules.id, scheduleId)));
+  });
+}
+
 /** The cron sweep: every open schedule of the shop whose next attempt is due, oldest first, each collected once per sweep. */
-export async function runDuePaymentSchedules(db: Db, deps: BalanceDeps, orgId: string, now = new Date(), limit = 50): Promise<{ attempted: number; failed: number }> {
+export async function runDuePaymentSchedules(
+  db: Db,
+  deps: BalanceDeps,
+  orgId: string,
+  now = new Date(),
+  limit = 50,
+  deadline?: number,
+): Promise<{ attempted: number; failed: number }> {
   const due = await inOrg(db, orgId, (tx) => tx.select({ id: orderPaymentSchedules.id, orderId: orderPaymentSchedules.orderId }).from(orderPaymentSchedules).where(and(
     eq(orderPaymentSchedules.orgId, orgId), inArray(orderPaymentSchedules.status, ["pending", "overdue"]),
     isNotNull(orderPaymentSchedules.nextAttemptAt), lte(orderPaymentSchedules.nextAttemptAt, now),
   )).orderBy(asc(orderPaymentSchedules.nextAttemptAt), asc(orderPaymentSchedules.id)).limit(limit));
+  let attempted = 0;
   let failed = 0;
   for (const s of due) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
+    attempted += 1;
     try {
       await collectOrderBalance(db, deps, orgId, s.orderId, s.id, now);
     } catch (error) {
       failed += 1;
+      await deferFailedSchedule(db, orgId, s.id, error, now).catch((backoffError) =>
+        logger.error("order.balance_backoff_failed", backoffError, { orgId, scheduleId: s.id }));
       logger.error("order.balance_collection_failed", error, { orgId, scheduleId: s.id });
     }
   }
-  return { attempted: due.length, failed };
+  return { attempted, failed };
 }
 
 /**
