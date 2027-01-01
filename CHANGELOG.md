@@ -7,14 +7,57 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.12] - 2027-01-01
+
 ### Fixed
 
+- Enforced positive payment ownership verification and durable reversal claims
+  (`recon_claim_<key>`) under global lock order before any external refund or
+  void in `src/payments/reconciliation-api.ts`, required positive terminal
+  provider failure evidence (and unclaimed reference checks) in `mark_failed`,
+  prevented provider lookup errors from advancing reversal attempt counters or
+  failing pending reversals, recognized `v0.1.0-beta.10` legacy 8-hex reversal
+  retry keys across PayPal, Braintree, and reconciliation parsers with a
+  populated PG18 upgrade/restore recovery check in `scripts/verify/suites/db.ts`,
+  and aligned `POST .../payments/reconciliation/:operationId/resolve` onto an
+  authoritative wire contract (`resolutionStatus`, `resolved`, `providerStatus`,
+  `nextDueAt`) across API, Merchant Admin, `@archway/commerce-cli`, and
+  `@archway-ai/mcp`. (#59)
+- Returned complete multi-leg refund identities (`refundIds`, `legs`) from
+  `src/orders/refund.ts`, exposed `giftTransactionId` on `GET /orders/:id`
+  refund rows, projected a strictly allowlisted PII-free `outcome.summary` on
+  `GET /approvals/:id`, and updated Merchant Admin to recover interrupted
+  refunds and `pending_approval` legs from server state while tracking all
+  `refundIds` across reloads. (#59)
+- Tightened `@archway-ai/mcp` outcome classification to require positive
+  action-specific proof on financial writes, reject bare `{ ok: true }` on
+  financial writes and approval views, and classify resolved `state: "refused"`
+  reconciliation responses accurately; wired `--mode auto|repo|binary` and
+  `cwd` auto-detection into `@archway/commerce-cli` `mcp config` and added an
+  offline empty-project `npm install` test of the packed CLI tarball. (#59)
+- Hardened `scripts/release-smoke.ts` to reject duplicate gift-card sale debits
+  and verify the complete pre-purchase to post-refund balance round trip;
+  updated `scripts/docker-cron.ts` to fail on HTTP 200 JSON error counts
+  (`failed > 0`, `errors > 0`, `ok: false`); aligned direct `conformance/run.ts`
+  flags with `--strict-oracle` and `ARCHWAY_RELEASE_QUALIFICATION=1`; enforced
+  safe-integer minor-unit bounds in `src/checkout/tax-quote.ts` (lowering the
+  money-arithmetic baseline by 5 to 729); persisted provider-returned Stripe Tax
+  reversal breakdowns and required `providerBreakdownVerified === true` before
+  clearing `TAX_SPLIT_FLAG`. (#59)
 - Updated `scripts/generate-compatibility-matrix.ts` to probe `savedSearchId`
   expansion through the assembled Admin GraphQL schema wrapper
   (`src/admin-graphql/schema.ts`, `src/admin-graphql/saved-searches.ts`),
-  removed false `savedSearchId` rejections on supported query roots, and
-  regenerated `docs/compatibility-matrix.md` (`437` implemented, `98`
-  conditional, `49` refused across `584` entries).
+  removed false `savedSearchId` rejections on supported query roots, regenerated
+  `docs/compatibility-matrix.md` (`437` implemented, `98` conditional, `49`
+  refused across `584` entries), and aligned `README.md`, `CHANGELOG.md`, and
+  `docs/verification-evidence.md` with executable behavior. (#59)
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/docker-compose.production.yml`,
+  and `deploy/production/README.md` to pin `0.1.0-beta.12`.
 
 ## [0.1.0-beta.11] - 2027-01-01
 
@@ -440,7 +483,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.12...HEAD
+[0.1.0-beta.12]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...v0.1.0-beta.12
 [0.1.0-beta.11]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.10...v0.1.0-beta.11
 [0.1.0-beta.10]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.9...v0.1.0-beta.10
 [0.1.0-beta.9]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...v0.1.0-beta.9
