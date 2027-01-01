@@ -130,8 +130,12 @@ services:
       CRON_SECRET: "${CRON_SECRET:-}"
       CRON_TIMEOUT_MS: "${CRON_TIMEOUT_MS:-55000}"
     # The image's health check asks for the engine's HTTP port, which the scheduler does not open.
+    # Probe PID 1 instead of disabling the healthcheck so `docker compose up -d --wait` works across Compose versions.
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", 'tr "\0" " " < /proc/1/cmdline | grep -Fq scripts/docker-cron.ts']
+      interval: 5s
+      timeout: 3s
+      retries: 3
 
 volumes:
   postgres-data:

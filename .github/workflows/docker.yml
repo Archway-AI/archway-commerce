@@ -160,10 +160,13 @@ jobs:
             --admin-token "$owner_key" \
             --with-refund \
             --json
-          node packages/cli/src/cli.ts doctor \
+          doctor_json=$(node packages/cli/src/cli.ts doctor \
             --demo \
+            --json \
             --api-url http://127.0.0.1:4318 \
-            --admin-url http://127.0.0.1:3713
+            --admin-url http://127.0.0.1:3713)
+          printf '%s\n' "$doctor_json"
+          printf '%s' "$doctor_json" | jq -e '.ok == true and all(.checks[]; .status != "warn" and .status != "fail")' > /dev/null
 
       - name: Check the scheduler
         run: |

@@ -15,7 +15,7 @@ function parseYaml(source: string) {
     parser = require.resolve("yaml", { paths: [import.meta.dirname + "/../node_modules/.pnpm"] });
   } catch {
     // Filtered backend installs omit the workspace YAML package.
-    return JSON.parse(execFileSync("ruby", ["-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"], {
+    return JSON.parse(execFileSync("ruby", ["-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"], {
       input: source, encoding: "utf8",
     }));
   }
@@ -198,5 +198,20 @@ test("VPS README passes --env-file .env to every Compose command", () => {
   for (const command of commands) {
     assert.match(command, /-f deploy\/vps\/docker-compose\.caddy\.yml\b/, command);
     assert.match(command, /--env-file(?:\s+|=)\.env\b/, command);
+  }
+});
+
+test("cron defines a process healthcheck across all Compose stacks instead of disable: true", () => {
+  for (const composeFile of [
+    "docker-compose.yml",
+    "docker-compose.prebuilt.yml",
+    "deploy/vps/docker-compose.caddy.yml",
+    "deploy/production/docker-compose.production.yml",
+  ]) {
+    const cron = compose(composeFile).cron;
+    assert.ok(cron, composeFile);
+    const hc = cron.healthcheck as { disable?: boolean; test?: unknown } | undefined;
+    assert.ok(hc && !hc.disable, `${composeFile}: cron must not use healthcheck.disable: true (breaks docker compose up --wait on Ubuntu 24.04)`);
+    assert.ok(Array.isArray(hc.test) && hc.test.join(" ").includes("scripts/docker-cron.ts"), `${composeFile}: cron healthcheck must verify scripts/docker-cron.ts`);
   }
 });
