@@ -18,8 +18,8 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 [![Archway Commerce starter themes](docs/assets/storefront-themes.png)](https://www.archwayai.com/themes)
 
 > **Shopify compatibility at a glance**
-> Supported: documented subsets of Storefront GraphQL, Admin GraphQL (`2026-01` to `2026-10` rolling window, canonical `2026-10`), Customer Account OIDC, `GET /admin/api/:version/shop.json`, webhook REST subscriptions, and HMAC-signed webhooks (`X-Shopify-Hmac-Sha256`).
-> Not supported: Shopify Liquid theme runtime, legacy REST Admin resources beyond shop and webhooks, and embedded App Bridge iframes. See [how Archway compares to Shopify, Medusa, Vendure, Saleor, and WooCommerce](docs/comparison.md) and the [public roadmap](ROADMAP.md).
+> Supported: bounded subsets of Storefront GraphQL, Admin GraphQL (`2026-01` to `2026-10` rolling window, canonical `2026-10`), Customer Account OIDC, `GET /admin/api/:version/shop.json`, webhook REST subscriptions, and HMAC-signed webhooks (`X-Shopify-Hmac-Sha256`).
+> Not supported: Shopify Liquid theme runtime, Shop Pay network, Retail POS, B2B companies and catalogs, legacy REST Admin resources beyond shop and webhooks, and embedded App Bridge iframes. Read the full [Shopify compatibility matrix](docs/shopify-compatibility.md), [how Archway compares to Shopify, Medusa, Vendure, Saleor, and WooCommerce](docs/comparison.md), and the [public roadmap](ROADMAP.md).
 
 ## Drop-in Shopify `2026-10` client example
 
@@ -60,7 +60,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 
 | Metric | Measured result | Conditions |
 | --- | --- | --- |
-| Cold `./scripts/quickstart.sh --prebuilt` | `37.5 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR pull, warm `postgres:18`, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint |
+| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `37.5 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR app and admin pull with **warm local `postgres:18`**, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint. Cold all-image pulls and from-source builds take longer; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
 | Live full-loop tour (`node examples/tour.ts`) | `0.73 s` (`n=1`) | Discovery, `/ready`, Storefront catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `$0` hosted checkout (HTTP 303 redirect to `/orders/thanks`), Admin GraphQL order read |
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`) |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop; lazy Admin GraphQL schema and lazy Wasm compilation |
@@ -71,7 +71,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run from the repository root:
 
 ```sh
-# Boot from prebuilt GHCR images without a local build (37.5 s on Apple Silicon)
+# Boot from prebuilt GHCR images without a local build (37.5 s on Apple Silicon with warm postgres:18; see docs/architecture.md#startup-timing-breakdown)
 ./scripts/quickstart.sh --prebuilt
 
 # Or build locally and boot the stack
@@ -154,7 +154,7 @@ The [examples](examples/README.md) directory includes runnable Node 26 starters 
 
 ## Release status
 
-- **Public beta (`v0.1.0-beta.x`, `db/0944`):** Apache-2.0 engine and merchant admin running on PostgreSQL 18 with forced tenant row-level security (`ARCHWAY_REQUIRE_TENANT_RLS=1`).
+- **Public beta (`v0.1.0-beta.x`, `db/0945`):** Apache-2.0 engine and merchant admin running on PostgreSQL 18 with forced tenant row-level security (`ARCHWAY_REQUIRE_TENANT_RLS=1`).
 - **Verified payment and tax adapters.** Phase 1 verifies Stripe, Stripe Tax, PayPal Complete Payments, and Braintree (including governed refunds and persistent PayPal operations). Other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) passed contract and fake-server tests and stay gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` until live vendor sandbox traces finish. Shipping BYOK adapters (ShipEngine, EasyPost, ShipBob, ShipStation) remain BYOK preview. See [adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
 - **Order money ledger:** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover; live orders read and write the established money tables (`cm__orders`, `cm__payment_transactions`, `cm__refunds`, `cm__order_edits`). See [ROADMAP.md](ROADMAP.md) for Phase 1 GA hardening and Phase 2 (B2B, POS, automation).
 
@@ -224,6 +224,7 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the manifest 
 
 ## Documentation
 
+- [Shopify compatibility matrix](docs/shopify-compatibility.md)
 - [How Archway compares to Shopify, Medusa, Vendure, Saleor, and WooCommerce](docs/comparison.md)
 - [Architecture and measured benchmarks](docs/architecture.md)
 - [Public roadmap](ROADMAP.md)

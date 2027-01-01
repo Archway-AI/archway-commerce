@@ -14,9 +14,10 @@ import { fileURLToPath } from "node:url";
 
 export const REPO = fileURLToPath(new URL("../../../", import.meta.url));
 
-/** The default home of fixtures: ~/Projects/artifacts/archway-commerce/private-oracle/ when ~/Projects exists, else ~/private-oracle/. */
-export function defaultFixtureRoot(home = homedir()): string {
-  return existsSync(join(home, "Projects")) ? join(home, "Projects/artifacts/archway-commerce/private-oracle") : join(home, "private-oracle");
+/** Default root for private oracle fixtures: ARCHWAY_ORACLE_DIR when set, else <home>/private-oracle. */
+export function defaultFixtureRoot(home = homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.ARCHWAY_ORACLE_DIR?.trim();
+  return configured ? resolve(configured) : join(home, "private-oracle");
 }
 
 /**
