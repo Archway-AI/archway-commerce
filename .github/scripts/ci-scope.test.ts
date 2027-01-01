@@ -1755,10 +1755,34 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(runText, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo[\s\S]*--api-url http:\/\/127\.0\.0\.1:4318[\s\S]*--admin-url http:\/\/127\.0\.0\.1:3713/);
   });
 
-  test("docker-publish.yml exports the published tag and verifies prebuilt GHCR images end to end", () => {
+  test("docker-publish.yml builds native amd64 and arm64 images, merges manifests, exports the tag, and verifies prebuilt GHCR images", () => {
     const publishWf = parseYaml(readFileSync(join(REPO_ROOT, ".github/workflows/docker-publish.yml"), "utf8"));
     const publishJobs = getJobs(publishWf);
+    const buildJob = publishJobs.build as unknown as Record<string, YamlValue>;
+    assert.ok(buildJob, "build job must exist");
+    assert.equal(buildJob["runs-on"], "${{ matrix.runner }}");
+    const buildStrategy = buildJob.strategy as Record<string, YamlValue>;
+    const buildMatrix = buildStrategy.matrix as Record<string, YamlValue>;
+    const include = buildMatrix.include as Array<Record<string, YamlValue>>;
+    assert.equal(include.length, 4);
+    assert.deepEqual(
+      include.map((m) => `${m.name}:${m.platform}@${m.runner}`),
+      [
+        "engine:linux/amd64@ubuntu-latest",
+        "engine:linux/arm64@ubuntu-24.04-arm",
+        "admin:linux/amd64@ubuntu-latest",
+        "admin:linux/arm64@ubuntu-24.04-arm",
+      ],
+    );
+    assert.ok(
+      !(publishJobs.build.steps ?? []).some((step) => String(step.uses ?? "").startsWith("docker/setup-qemu-action")),
+      "native runners must not emulate arm64 under QEMU",
+    );
+    assert.deepEqual(normalizeNeeds(publishJobs.publish.needs), ["build"]);
     assert.equal(publishJobs.publish.outputs?.image_tag, "${{ steps.meta.outputs.version }}");
+    const mergeStep = getStep(publishJobs.publish, "Create and push multi-arch manifest list");
+    assert.match(String(mergeStep.run), /docker buildx imagetools create/);
+    assert.match(String(mergeStep.run), /\/tmp\/digests\/amd64 \/tmp\/digests\/arm64/);
     const verify = publishJobs["verify-prebuilt"];
     assert.ok(verify, "verify-prebuilt job must exist");
     assert.deepEqual(normalizeNeeds(verify.needs), ["publish"]);

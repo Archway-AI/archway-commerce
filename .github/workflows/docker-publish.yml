@@ -1,6 +1,7 @@
 name: docker-publish
 
-# Publishes the engine and admin images to GHCR. A v* tag gives each image its version and sha-<short> tags, plus latest unless the version is a
+# Publishes native multi-arch (linux/amd64 and linux/arm64) engine and admin images to GHCR.
+# A v* tag gives each image its version and sha-<short> tags, plus latest unless the version is a
 # prerelease. A manual run on a branch gives only the sha tag.
 on:
   push:
@@ -15,34 +16,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
     # Forks and external mirrors have no right to these packages. Allow publishes only from
     # repositories owned by the Archway-AI organization.
     if: ${{ github.repository_owner == 'Archway-AI' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
-    outputs:
-      image_tag: ${{ steps.meta.outputs.version }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: engine
             suffix: ""
             dockerfile: Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - name: engine
+            suffix: ""
+            dockerfile: Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
           - name: admin
             suffix: "-admin"
             dockerfile: apps/admin/Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - name: admin
+            suffix: "-admin"
+            dockerfile: apps/admin/Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
 
       - uses: docker/setup-buildx-action@v4
 
@@ -62,14 +76,115 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,format=short,prefix=sha-
 
-      - uses: docker/build-push-action@v7
+      - name: Compute lowercase GHCR repository
+        id: repo
+        env:
+          IMAGE_SUFFIX: ${{ matrix.suffix }}
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}" >> "$GITHUB_OUTPUT"
+
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected image digest: $DIGEST" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/digests
+          printf '%s\n' "$DIGEST" > "/tmp/digests/${ARCH}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.name }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: ${{ github.repository_owner == 'Archway-AI' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: engine
+            suffix: ""
+          - name: admin
+            suffix: "-admin"
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digest-${{ matrix.name }}-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+          # auto adds latest for a semver tag that is not a prerelease, and for nothing else here.
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=short,prefix=sha-
+
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE_SUFFIX: ${{ matrix.suffix }}
+          DOCKER_METADATA_TAGS: ${{ steps.meta.outputs.tags }}
+          DOCKER_METADATA_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}"
+          tags=()
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] && tags+=(-t "$tag")
+          done <<< "$DOCKER_METADATA_TAGS"
+          if [[ "${#tags[@]}" -eq 0 ]]; then
+            echo "Expected at least one image tag from docker/metadata-action" >&2
+            exit 1
+          fi
+          sources=()
+          for digest_file in /tmp/digests/amd64 /tmp/digests/arm64; do
+            if [[ ! -s "$digest_file" ]]; then
+              echo "Missing expected digest file: $digest_file" >&2
+              exit 1
+            fi
+            digest=$(tr -d '[:space:]' < "$digest_file")
+            sources+=("${repo}@${digest}")
+          done
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "index:org.opencontainers.image.version=${DOCKER_METADATA_VERSION}" \
+            "${tags[@]}" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "${repo}:${DOCKER_METADATA_VERSION}"
 
   verify-prebuilt:
     needs: publish
