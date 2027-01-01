@@ -179,15 +179,7 @@
    "bigint: cost.subtotalMinor - cost.totalMinor": 1,
    "bigint: pricing.subtotalMinor - pricing.discountMinor + shippingMinor": 1,
    "bigint: pricing.subtotalMinor - pricing.discountMinor": 1,
-   "to-number: Number(l.unitMinor)": 1,
-   "to-number: Number(amount)": 1,
-   "to-number: Number(option.amountMinor)": 1,
-   "to-number: Number(BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor))": 1,
-   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)": 1,
-   "bigint: BigInt(l.unitMinor) * BigInt(l.quantity)": 1,
-   "to-number: Number(c.shippingMinor)": 1,
-   "bigint: c.totalMinor += tax": 1,
-   "to-number: Number(couponAmount)": 1
+   "bigint: c.totalMinor += tax": 1
   },
   "src/checkout/tax-quote.ts": {
    "to-number: Number(l.amountMinor)": 1,

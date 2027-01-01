@@ -7,7 +7,9 @@ import { EVENT_CATALOGUE, topicFrom } from "../../../src/events/catalogue.ts";
 import { parseFilter } from "../../../src/events/shopify/filter.ts";
 import type { AppScan } from "./scan.ts";
 
-export const defaultSchemaPath = fileURLToPath(new URL("../../../src/admin-graphql/schema.graphql", import.meta.url));
+const bundledSchemaPath = fileURLToPath(new URL("./schemas/admin.graphql", import.meta.url));
+const repoSchemaPath = fileURLToPath(new URL("../../../src/admin-graphql/schema.graphql", import.meta.url));
+export const defaultSchemaPath = existsSync(bundledSchemaPath) ? bundledSchemaPath : repoSchemaPath;
 const documentedCoverage = "docs/parity/merchant-gaps.md (Admin GraphQL API missing)";
 
 export function loadAdminSchema(path?: string): { schema?: GraphQLSchema; source: string } {
@@ -22,7 +24,10 @@ export function loadAdminSchema(path?: string): { schema?: GraphQLSchema; source
         })()
       : buildSchema(text);
     assertValidSchema(schema);
-    return { schema, source: path ?? "src/admin-graphql/schema.graphql" };
+    return {
+      schema,
+      source: path ?? (file === bundledSchemaPath ? "bundled Admin GraphQL schema (dist/schemas/admin.graphql)" : "src/admin-graphql/schema.graphql"),
+    };
   } catch {
     throw new Error("Could not load the Admin GraphQL schema");
   }

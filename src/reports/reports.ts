@@ -29,9 +29,9 @@ import { WriteError } from "../admin/input.ts";
 import type { Db } from "../db/client.ts";
 import {
   editPriceDifferenceShop, lineGross, orderChargedWithEdits, orderGrossWithEdits,
-  taxLiabilityEditChangeNet, taxLiabilityEditTaxableSales, taxLiabilityOrderGrossSales,
-  taxLiabilityOrderTaxableSales, taxLiabilityOrderUnclassifiedSales, taxLiabilityPlacedLineNet,
-  taxLiabilityRefundTaxableSales, taxLiabilityRefundUnclassifiedSales, unitsCost,
+  taxLiabilityEditChangeNet, taxLiabilityEditTaxableSales, taxLiabilityEditUnclassifiedSales,
+  taxLiabilityOrderGrossSales, taxLiabilityOrderTaxableSales, taxLiabilityOrderUnclassifiedSales,
+  taxLiabilityPlacedLineNet, taxLiabilityRefundTaxableSales, taxLiabilityRefundUnclassifiedSales, unitsCost,
 } from "../money/report-sql.ts";
 import { minorAsNumber, positiveMinor, shareMinor, subtractMinor, sumMinor, sumMinorSql } from "../money/money.ts";
 import { RETAINED_RETURN_FEES, STATED_REFUNDS } from "../orders/imported-refunds.ts";
@@ -1494,6 +1494,14 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       left join lateral (
         select
           count(*)::int as line_count,
+          coalesce(bool_or(l.tax_minor > 0 or l.tax_recovery_state = 'known'), false) as line_tax_known
+        from base.cm__order_lines l
+        where l.org_id = o.org_id and l.order_id = o.id
+          and l.added_by_edit_id is null and l.added_by_return_id is null
+      ) olo on true
+      left join lateral (
+        select
+          count(*)::int as line_count,
           coalesce(sum(rl.tax_minor), 0)::bigint as line_tax_sum,
           coalesce(sum(rl.amount_minor) filter (
             where rl.tax_minor > 0 or coalesce(l.edited_tax_minor, l.tax_minor, 0) > 0 or coalesce(l.tax_minor, 0) > 0
@@ -1535,10 +1543,18 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       union all
       select e.order_id, 0, 0::bigint,
         ${taxLiabilityEditTaxableSales},
-        0::bigint,
+        ${taxLiabilityEditUnclassifiedSales},
         0::bigint, 0::bigint, 0::bigint, e.tax_difference_minor::bigint
       from base.cm__order_edits e
       join base.cm__orders o on o.org_id = e.org_id and o.id = e.order_id
+      left join lateral (
+        select
+          count(*)::int as line_count,
+          coalesce(bool_or(l.tax_minor > 0 or l.tax_recovery_state = 'known'), false) as line_tax_known
+        from base.cm__order_lines l
+        where l.org_id = o.org_id and l.order_id = o.id
+          and l.added_by_edit_id is null and l.added_by_return_id is null
+      ) olo on true
       left join lateral (
         select
           count(*) filter (where c ? 'grossMinor' and c ? 'taxChangeMinor')::int as recorded_count,
@@ -1584,7 +1600,7 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
     report: "tax_liability", ...r, money: "minor_units",
     basisSource,
     unclassifiedSalesMinor,
-    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include recorded taxed lines and shipping, net of taxable refunds and signed order edits. Historical orders without persisted line-level tax are tracked separately in unclassifiedSalesMinor rather than inferred from current catalog settings. Refunded tax includes signed order edit adjustments.",
+    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include recorded taxed lines and shipping, net of taxable refunds and signed order edits. Historical orders without persisted line-level tax (including line-less historical orders) are tracked separately in unclassifiedSalesMinor rather than inferred from current catalog settings. Refunded tax includes signed order edit adjustments.",
     rows,
     totals,
   };

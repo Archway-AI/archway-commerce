@@ -17,10 +17,18 @@
 // the readable body out of every hold (redactHeldBodies, run by the sign-in page) and keeps the key: the same person who signs in again still finds the request.
 import { useSyncExternalStore } from "react";
 
-export type DeadEnd = "refused" | "base" | "forgotten";
-export type Held = { key: string; fingerprint: string; locked: boolean; startedAt: number; requestId?: string; deadEnd?: DeadEnd };
+export type DeadEnd = "refused" | "base" | "forgotten" | "provider_pending";
+export type Held = {
+  key: string;
+  fingerprint: string;
+  locked: boolean;
+  startedAt: number;
+  requestId?: string;
+  deadEnd?: DeadEnd;
+  refundId?: string;
+};
 
-const DEAD_ENDS: readonly string[] = ["refused", "base", "forgotten"];
+const DEAD_ENDS: readonly string[] = ["refused", "base", "forgotten", "provider_pending"];
 
 /** Where holds are kept. The shared store survives the form; a memory store lives as long as the hook that made it (for writes that cannot double). */
 export interface HeldStore {
@@ -38,6 +46,7 @@ export function parseHeld(raw: string | null): Held | null {
       key: h.key, fingerprint: h.fingerprint, locked: h.locked, startedAt: h.startedAt,
       ...(typeof h.requestId === "string" && h.requestId ? { requestId: h.requestId } : {}),
       ...(typeof h.deadEnd === "string" && DEAD_ENDS.includes(h.deadEnd) ? { deadEnd: h.deadEnd as DeadEnd } : {}),
+      ...(typeof h.refundId === "string" && h.refundId ? { refundId: h.refundId } : {}),
     };
   } catch {
     return null;
@@ -50,14 +59,21 @@ export function memoryStore(): HeldStore {
 }
 
 const SLOT = "archway.held:";
+export const REFUND_INTENT_STORAGE_PREFIX = "archway:refund-intent:";
 /** Whose holds this page reads and writes: `<org>:<principal>`, set by the admin layout before any screen reads. Unset (a test, a page outside the admin) is no scope. */
 let scope = "";
 export function setHeldScope(next: string) { scope = next; }
+export function getHeldScope(): string { return scope; }
 const slotOf = (prefix: string) => `${SLOT}${scope ? `${scope}:` : ""}${prefix}`;
 
 /** The copy in memory, by slot (so it is scoped like storage is). */
 const mirror = new Map<string, string>();
 const listeners = new Set<() => void>();
+const redactCallbacks = new Set<() => void>();
+export function onHeldRedact(callback: () => void): () => void {
+  redactCallbacks.add(callback);
+  return () => { redactCallbacks.delete(callback); };
+}
 
 function storage(): Storage | null {
   try {
@@ -126,17 +142,23 @@ export function redactHeldBodies() {
     const next = redact(raw);
     if (next) mirror.set(slot, next);
   }
+  for (const callback of redactCallbacks) callback();
   const s = storage();
   if (!s) return;
   try {
     const slots: string[] = [];
+    const intentSlots: string[] = [];
     for (let i = 0; i < s.length; i += 1) {
       const name = s.key(i);
       if (name?.startsWith(SLOT)) slots.push(name);
+      else if (name?.startsWith(REFUND_INTENT_STORAGE_PREFIX)) intentSlots.push(name);
     }
     for (const slot of slots) {
       const next = redact(s.getItem(slot));
       if (next) s.setItem(slot, next);
+    }
+    for (const slot of intentSlots) {
+      s.removeItem(slot);
     }
   } catch { /* storage that cannot be listed or written keeps only what the copy in memory held, redacted above */ }
   for (const listener of listeners) listener();

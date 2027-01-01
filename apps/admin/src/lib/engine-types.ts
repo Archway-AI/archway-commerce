@@ -152,6 +152,7 @@ export type OrderDetailResponse = {
     taxMinor: string;
     reason: string | null;
     stripeRefundId: string | null;
+    providerRefundId?: string | null;
     status: string;
     created: string;
   }[];

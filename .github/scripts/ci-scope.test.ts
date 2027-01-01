@@ -1816,16 +1816,79 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.deepEqual(normalizeNeeds(publishJobs.publish.needs), ["build", "verify-candidate"]);
     assert.equal(publishJobs.publish.outputs?.image_tag, "${{ steps.meta.outputs.version }}");
     const mergeStep = getStep(publishJobs.publish, "Create and push multi-arch manifest list");
-    assert.match(String(mergeStep.run), /docker buildx imagetools create/);
-    assert.match(String(mergeStep.run), /\/tmp\/digests\/amd64 \/tmp\/digests\/arm64/);
+    const mergeRun = String(mergeStep.run);
+    assert.match(mergeRun, /docker buildx imagetools create/);
+    assert.match(mergeRun, /\/tmp\/digests\/amd64/);
+    assert.match(mergeRun, /\/tmp\/digests\/arm64/);
+    assert.match(mergeRun, /docker buildx imagetools inspect --raw "\$\{repo\}@\$\{candidate\}"/);
+    assert.match(mergeRun, /expected_amd64=\$\(resolve_platform_manifest_digest amd64 "\$amd64_digest"\)/);
+    assert.match(mergeRun, /expected_arm64=\$\(resolve_platform_manifest_digest arm64 "\$arm64_digest"\)/);
+    assert.match(mergeRun, /\[\[ "\$published_amd64" != "\$expected_amd64" \]\]/);
+    assert.match(mergeRun, /\[\[ "\$published_arm64" != "\$expected_arm64" \]\]/);
+    const unwrapJqMatch = /jq -er --arg arch "\$arch" --arg fallback "\$candidate" '([\s\S]+?)'/.exec(mergeRun);
+    assert.ok(unwrapJqMatch, "expected candidate manifest unwrap jq expression in publish step");
+    const runUnwrapJq = (arch: string, fallback: string, manifestJson: unknown) =>
+      spawnSync("jq", ["-er", "--arg", "arch", arch, "--arg", "fallback", fallback, unwrapJqMatch[1]], {
+        input: JSON.stringify(manifestJson),
+        encoding: "utf8",
+      });
+    const innerAmd64 = `sha256:${"a".repeat(64)}`;
+    const outerAmd64 = `sha256:${"b".repeat(64)}`;
+    const attestationDigest = `sha256:${"c".repeat(64)}`;
+    const unwrappedIndex = runUnwrapJq("amd64", outerAmd64, {
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: innerAmd64,
+          platform: { os: "linux", architecture: "amd64" },
+        },
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: attestationDigest,
+          platform: { os: "unknown", architecture: "unknown" },
+          annotations: { "vnd.docker.reference.type": "attestation-manifest" },
+        },
+      ],
+    });
+    assert.equal(unwrappedIndex.status, 0, unwrappedIndex.stderr);
+    assert.equal(unwrappedIndex.stdout.trim(), innerAmd64);
+    const directManifest = runUnwrapJq("amd64", outerAmd64, {
+      mediaType: "application/vnd.oci.image.manifest.v1+json",
+      config: { digest: innerAmd64 },
+      layers: [],
+    });
+    assert.equal(directManifest.status, 0, directManifest.stderr);
+    assert.equal(directManifest.stdout.trim(), outerAmd64);
+    const missingArch = runUnwrapJq("arm64", outerAmd64, {
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: innerAmd64,
+          platform: { os: "linux", architecture: "amd64" },
+        },
+      ],
+    });
+    assert.notEqual(missingArch.status, 0, "index missing target arch must fail closed");
 
     const verify = publishJobs["verify-prebuilt"];
     assert.ok(verify, "verify-prebuilt job must exist");
     assert.deepEqual(normalizeNeeds(verify.needs), ["publish"]);
     assert.equal(verify.if, "${{ github.repository_owner == 'Archway-AI' }}");
-    assert.equal(verify["runs-on"], "ubuntu-latest");
+    assert.equal(verify["runs-on"], "${{ matrix.runner }}");
     const verifyRaw = verify as unknown as Record<string, YamlValue>;
     assert.deepEqual(verifyRaw.permissions, { contents: "read" });
+    const verifyStrategy = verifyRaw.strategy as Record<string, YamlValue>;
+    const verifyMatrix = verifyStrategy.matrix as Record<string, YamlValue>;
+    const verifyInclude = verifyMatrix.include as Array<Record<string, YamlValue>>;
+    assert.deepEqual(
+      verifyInclude.map((m) => `${m.arch}:${m.platform}@${m.runner}`),
+      [
+        "amd64:linux/amd64@ubuntu-latest",
+        "arm64:linux/arm64@ubuntu-24.04-arm",
+      ],
+    );
     assert.ok(
       !(verify.steps ?? []).some((step) => String(step.uses ?? "").startsWith("docker/login-action")),
       "verify-prebuilt must not log into GHCR before testing anonymous pulls",
@@ -1843,6 +1906,7 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(String(pullStep.run), /docker compose -f docker-compose\.prebuilt\.yml pull/);
     assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce:\$COMMERCE_IMAGE_TAG/);
     assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce-admin:\$COMMERCE_IMAGE_TAG/);
+    assert.match(String(pullStep.run), /docker image inspect --format '\{\{\.Architecture\}\}' "ghcr\.io\/archway-ai\/archway-commerce:\$COMMERCE_IMAGE_TAG"/);
     const proofStep = getStep(verify, "Verify engine health and runtime proof");
     assert.match(String(proofStep.run), /http:\/\/127\.0\.0\.1:4318\/ready/);
     assert.match(String(proofStep.run), /docker compose -f docker-compose\.prebuilt\.yml exec -T app node scripts\/runtime-proof\.ts/);
@@ -1851,7 +1915,14 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(smokeRun, /node examples\/tour\.ts --strict --refund/);
     assert.match(smokeRun, /node scripts\/release-smoke\.ts[\s\S]*--org-id "\$ARCHWAY_ADMIN_TOKEN_ORG"[\s\S]*--admin-token "\$owner_key"[\s\S]*--with-refund[\s\S]*--json/);
     assert.match(smokeRun, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo/);
-    const summaryStep = getStep(verify, "Publish multi-arch digest summary");
+    const stopStep = getStep(verify, "Stop the stack");
+    assert.equal(stopStep.if, "always()");
+    assert.equal(stopStep.run, "docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans");
+
+    const summaryJob = publishJobs["publish-summary"];
+    assert.ok(summaryJob, "publish-summary job must exist");
+    assert.deepEqual(normalizeNeeds(summaryJob.needs), ["publish", "verify-prebuilt"]);
+    const summaryStep = getStep(summaryJob, "Publish multi-arch digest summary");
     const summaryRun = String(summaryStep.run);
     assert.match(summaryRun, /\/tmp\/digests\/engine\/amd64/);
     assert.match(summaryRun, /\/tmp\/digests\/engine\/arm64/);
@@ -1859,8 +1930,5 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(summaryRun, /\/tmp\/digests\/admin\/arm64/);
     assert.match(summaryRun, /GITHUB_SHA/);
     assert.match(summaryRun, /GITHUB_STEP_SUMMARY/);
-    const stopStep = getStep(verify, "Stop the stack");
-    assert.equal(stopStep.if, "always()");
-    assert.equal(stopStep.run, "docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans");
   });
 });

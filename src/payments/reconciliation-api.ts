@@ -1,17 +1,22 @@
-import { and, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { randomUUIDv7 } from "node:crypto";
+import { and, desc, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { assertKnownKeys, object, UserError, uuid, WriteError } from "../admin/input.ts";
+import { settleBraintreeCheckout } from "../checkout/braintree.ts";
 import { releaseCheckout } from "../checkout/release.ts";
-import { withReadOnlyOrgTx, withTx, type Db, type Tx } from "../db/client.ts";
+import { withReadOnlyOrgTx, withTx, type Db, type Queryable, type Tx } from "../db/client.ts";
 import {
+  checkouts,
   orders,
   paymentAccounts,
   paymentSnapshots as snapshots,
+  paymentTransactions,
   providerOperations as ops,
   refundLines,
   refunds,
 } from "../db/schema.ts";
+import { disableRefundedProductCards } from "../giftcards/refunded-products.ts";
 import { canonicalJson } from "../governance/canonical.ts";
 import type { ExecutorDeps } from "../governance/executors.ts";
 import { actorFor, governedRoute, respond, validateIdempotencyKey } from "../governance/http.ts";
@@ -21,6 +26,10 @@ import { type Params, principalIdOf } from "../governance/port.ts";
 import type { Executors, GovRuntime } from "../governance/run.ts";
 import { respondError } from "../http/errors.ts";
 import { MAX_ADMIN_BODY_BYTES, readBounded } from "../http/query-budget.ts";
+import { subtractMinor, sumMinor } from "../money/money.ts";
+import { logger } from "../ops/log.ts";
+import { editFlag, withSegment } from "../orders/attention.ts";
+import { applyPendingRestockInTx } from "../orders/refund-restock.ts";
 import { refreshFulfillmentState } from "../orders/state.ts";
 import { resolveAmbiguousBraintreeRefund } from "./braintree-adapter.ts";
 import {
@@ -29,9 +38,10 @@ import {
   digest,
 } from "./braintree-operations.ts";
 import { isBraintreeGateway } from "./braintree-poller.ts";
-import { settleDirectRefund } from "./braintree-settlement.ts";
-import { applyGatewayCheckout } from "./gateway-settlement.ts";
+import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
+import { applyGatewayCheckout, reconcileManualCheckout } from "./gateway-settlement.ts";
 import {
+  CHECKOUT_RELEASE_FAILED_ERROR,
   isPayPalGateway,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_CAPTURE_PENDING_ERROR,
@@ -47,10 +57,14 @@ import {
   resolveAmbiguousPayPalRefund,
   serializePayPalOperation,
 } from "./paypal-adapter.ts";
-import type { PaymentGatewayPort, PaymentProviderId, RefundCandidate, Route } from "./port.ts";
+import type { Amount, Payment, PaymentGatewayPort, PaymentProviderId, Refund, RefundCandidate, Route } from "./port.ts";
+
+export { CHECKOUT_RELEASE_FAILED_ERROR };
 
 export type ReconciliationState = "reconciling" | "needs_manual_resolution" | "unknown";
 export type ReconciliationResolution = "confirm" | "refund_or_void" | "bind_candidate" | "mark_failed";
+
+export const CONFIRMED_CHECKOUT_UNSETTLED_REASON = "confirmed_checkout_unsettled";
 
 export type ReconciliationItem = {
   operationId: string;
@@ -69,6 +83,11 @@ export type ReconciliationItem = {
   updatedAt: string;
 };
 
+export type ReconciliationWorkerHealth = {
+  oldestUnresolvedAt: string | null;
+  backlogCount: number;
+};
+
 export type ReconciliationListResponse = {
   items: ReconciliationItem[];
   counts: {
@@ -76,36 +95,59 @@ export type ReconciliationListResponse = {
     reconciling: number;
     needsManualResolution: number;
     unknown: number;
+    unsettledConfirmed: number;
   };
+  nextCursor: string | null;
+  workerHealth: ReconciliationWorkerHealth;
+};
+
+export type ReconciliationListFilters = {
+  provider?: PaymentProviderId;
+  state?: ReconciliationState;
+  limit?: number;
+  cursor?: string;
 };
 
 type EncodedOpRef =
   | { kind: "op"; provider: PaymentProviderId; providerAccountId: string; merchantAccountId: string; operationKey: string }
   | { kind: "refund"; refundId: string };
 
+type DecodedListCursor = {
+  stateRank: number;
+  updatedAtIso: string;
+  sortId: string;
+};
+
 const PROVIDERS: readonly PaymentProviderId[] = ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"];
 const STATES: readonly ReconciliationState[] = ["reconciling", "needs_manual_resolution", "unknown"];
 const RESOLUTIONS: readonly ReconciliationResolution[] = ["confirm", "refund_or_void", "bind_candidate", "mark_failed"];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
 const normUuid = (id: string) => id.replaceAll("-", "").toLowerCase();
 const callOpts = { timeoutMs: 10_000, retries: 0 } as const;
+const DEFAULT_LIST_LIMIT = 200;
+const MAX_LIST_LIMIT = 200;
 
-const MANUAL_ERROR_CODES = new Set([
+const MANUAL_ERROR_CODE_LIST = [
   BRAINTREE_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
   RECONCILED_REFUND_FAILED_ERROR,
+  LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
   "provider:conflict:shipping_address_mismatch",
   "manual_review",
   "conflict",
   "unresolved",
-]);
+] as const;
 
-const STATE_RANK: Record<ReconciliationState, number> = {
-  needs_manual_resolution: 0,
-  reconciling: 1,
-  unknown: 2,
-};
+const RECONCILING_ERROR_CODE_LIST = [
+  PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING,
+  PAYPAL_CAPTURE_PENDING_ERROR,
+  RECONCILED_REFUND_PENDING_ERROR,
+] as const;
+
+const MANUAL_ERROR_CODES = new Set<string>(MANUAL_ERROR_CODE_LIST);
+const RECONCILING_ERROR_CODES = new Set<string>(RECONCILING_ERROR_CODE_LIST);
 
 export function encodeOperationId(ref: EncodedOpRef): string {
   if (ref.kind === "op") {
@@ -156,21 +198,76 @@ export function decodeOperationId(raw: string): EncodedOpRef | null {
   return null;
 }
 
+function encodeListCursor(cursor: DecodedListCursor): string {
+  return Buffer.from(JSON.stringify({
+    r: cursor.stateRank,
+    u: cursor.updatedAtIso,
+    s: cursor.sortId,
+  })).toString("base64url");
+}
+
+function decodeListCursor(raw: string): DecodedListCursor {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
+    if (
+      (parsed.r === 0 || parsed.r === 1 || parsed.r === 2) &&
+      typeof parsed.u === "string" && CURSOR_ISO_RE.test(parsed.u) && !Number.isNaN(Date.parse(parsed.u)) &&
+      typeof parsed.s === "string" && parsed.s.length > 0 && parsed.s.length <= 512
+    ) {
+      return { stateRank: parsed.r, updatedAtIso: parsed.u, sortId: parsed.s };
+    }
+  } catch {}
+  throw new UserError(400, "Invalid cursor", { field: "cursor" });
+}
+
 export const reconciliationAuditSnapshotId = (requestId: string, operationId: string) =>
   digest(["payment:reconciliation_resolve", requestId, operationId]).slice(0, 32);
 
-function classifyOp(op: typeof ops.$inferSelect): { state: ReconciliationState; reason: string } {
+export const reconciliationReversalAttemptSnapshotId = (requestDigest: string, attempt: number) =>
+  digest(["payment:reconciliation_reversal_attempt", requestDigest, attempt]).slice(0, 32);
+
+export function reversalOperationKey(
+  prefix: "recon_refund" | "recon_void",
+  parentOperationKey: string,
+  attempt: number,
+): string {
+  return attempt <= 1 ? `${prefix}_${parentOperationKey}` : `${prefix}_${parentOperationKey}_a${attempt}`;
+}
+
+function parseReversalAttempt(
+  prefix: "recon_refund" | "recon_void",
+  parentOperationKey: string,
+  operationKey: string,
+): number | null {
+  const base = `${prefix}_${parentOperationKey}`;
+  if (operationKey === base) return 1;
+  if (!operationKey.startsWith(`${base}_`)) return null;
+  const suffix = operationKey.slice(base.length + 1);
+  const match = /^a([1-9]\d*)$/.exec(suffix);
+  return match ? Number(match[1]) : null;
+}
+
+function classifyOp(
+  op: typeof ops.$inferSelect,
+  isUnsettledConfirmed = false,
+): { state: ReconciliationState; reason: string } {
+  if (isUnsettledConfirmed) {
+    return {
+      state: op.nextDueAt === null ? "needs_manual_resolution" : "reconciling",
+      reason: CONFIRMED_CHECKOUT_UNSETTLED_REASON,
+    };
+  }
   const code = op.lastErrorCode;
+  if (code === CHECKOUT_RELEASE_FAILED_ERROR) {
+    return {
+      state: op.nextDueAt === null ? "needs_manual_resolution" : "reconciling",
+      reason: code,
+    };
+  }
   if (code && MANUAL_ERROR_CODES.has(code)) {
     return { state: "needs_manual_resolution", reason: code };
   }
-  if (code === PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING) {
-    return { state: "reconciling", reason: code };
-  }
-  if (code === PAYPAL_CAPTURE_PENDING_ERROR) {
-    return { state: "reconciling", reason: code };
-  }
-  if (code === RECONCILED_REFUND_PENDING_ERROR) {
+  if (code && RECONCILING_ERROR_CODES.has(code)) {
     return { state: "reconciling", reason: code };
   }
   if (op.state === "confirmed" && (op.operation === "refund" || op.operation === "refund_poll") && op.nextDueAt !== null) {
@@ -222,62 +319,384 @@ function extractCandidates(raw: Record<string, unknown> | undefined): RefundCand
   return out;
 }
 
+function buildQueueCte(orgId: string, nowIso: string, filters?: Pick<ReconciliationListFilters, "provider" | "state">) {
+  const providerCheckout = filters?.provider ? sql`AND c.payment_provider = ${filters.provider}` : sql``;
+  const providerOp = filters?.provider ? sql`AND o.payment_provider = ${filters.provider}` : sql``;
+  const providerRefund = filters?.provider ? sql`AND r.payment_provider = ${filters.provider}` : sql``;
+  const stateFilter = filters?.state ? sql`WHERE recon_state = ${filters.state}` : sql``;
+  const manualCodes = sql.join(MANUAL_ERROR_CODE_LIST.map((code) => sql`${code}`), sql`, `);
+  const reconcilingCodes = sql.join(RECONCILING_ERROR_CODE_LIST.map((code) => sql`${code}`), sql`, `);
+
+  return sql`
+    WITH unsettled_confirmed AS (
+      SELECT
+        o.org_id,
+        o.payment_provider,
+        o.provider_account_id,
+        o.merchant_account_id,
+        o.operation_key,
+        min(c.id::text) AS unsettled_checkout_id
+      FROM base.cm__checkouts c
+      JOIN base.cm__provider_operations o
+        ON o.org_id = c.org_id
+       AND o.payment_provider = c.payment_provider
+       AND o.provider_account_id = c.provider_account_id
+       AND o.merchant_account_id = c.merchant_account_id
+       AND o.operation = 'confirm'
+       AND o.state = 'confirmed'
+      LEFT JOIN base.cm__payment_snapshots s
+        ON s.org_id = o.org_id
+       AND s.id = CASE
+         WHEN o.request_digest ~ '^[0-9a-fA-F]{32}' THEN left(o.request_digest, 32)::uuid
+         ELSE NULL
+       END
+      WHERE c.org_id = ${orgId}::uuid
+        AND c.status = 'open'
+        AND c.payment_provider IS NOT NULL
+        ${providerCheckout}
+        AND (
+          (o.remote_id IS NOT NULL AND c.provider_payment_id = o.remote_id)
+          OR (s.money->>'checkoutId' IS NOT NULL AND c.id::text = s.money->>'checkoutId')
+          OR (s.money->>'sessionId' IS NOT NULL AND c.provider_session_id = s.money->>'sessionId')
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM base.cm__orders ord
+          WHERE ord.org_id = c.org_id
+            AND (
+              ord.checkout_id = c.id
+              OR (
+                o.remote_id IS NOT NULL
+                AND ord.payment_provider = o.payment_provider
+                AND ord.provider_account_id = o.provider_account_id
+                AND ord.merchant_account_id = o.merchant_account_id
+                AND (ord.provider_payment_id = o.remote_id OR ord.provider_charge_id = o.remote_id)
+              )
+            )
+        )
+      GROUP BY o.org_id, o.payment_provider, o.provider_account_id, o.merchant_account_id, o.operation_key
+    ),
+    unresolved_ops AS (
+      SELECT
+        o.org_id,
+        o.payment_provider,
+        o.provider_account_id,
+        o.merchant_account_id,
+        o.operation_key,
+        o.operation,
+        o.request_digest,
+        o.state AS op_state,
+        o.remote_id,
+        o.next_due_at,
+        o.last_error_code,
+        o.created_at,
+        o.updated_at,
+        (uc.operation_key IS NOT NULL) AS is_unsettled_confirmed,
+        uc.unsettled_checkout_id
+      FROM base.cm__provider_operations o
+      LEFT JOIN unsettled_confirmed uc
+        ON uc.org_id = o.org_id
+       AND uc.payment_provider = o.payment_provider
+       AND uc.provider_account_id = o.provider_account_id
+       AND uc.merchant_account_id = o.merchant_account_id
+       AND uc.operation_key = o.operation_key
+      WHERE o.org_id = ${orgId}::uuid
+        ${providerOp}
+        AND (
+          o.state = 'unknown'
+          OR (o.state = 'sent' AND (o.lease_until IS NULL OR o.lease_until <= ${nowIso}::timestamptz))
+          OR (o.state = 'confirmed' AND o.operation IN ('refund', 'refund_poll') AND o.next_due_at IS NOT NULL)
+          OR uc.operation_key IS NOT NULL
+        )
+        AND NOT (
+          o.operation = 'refund'
+          AND o.operation_key LIKE 'recon_refund_%'
+          AND EXISTS (
+            SELECT 1
+            FROM base.cm__provider_operations p
+            WHERE p.org_id = o.org_id
+              AND p.payment_provider = o.payment_provider
+              AND p.provider_account_id = o.provider_account_id
+              AND p.merchant_account_id = o.merchant_account_id
+              AND p.operation = 'confirm'
+              AND p.last_error_code = ${RECONCILED_REFUND_PENDING_ERROR}
+              AND (
+                o.operation_key = 'recon_refund_' || p.operation_key
+                OR left(o.operation_key, length('recon_refund_' || p.operation_key) + 1) = 'recon_refund_' || p.operation_key || '_'
+              )
+          )
+        )
+    ),
+    classified_ops AS (
+      SELECT
+        'op'::text AS item_kind,
+        o.payment_provider,
+        o.provider_account_id,
+        o.merchant_account_id,
+        o.operation_key,
+        NULL::uuid AS refund_id,
+        o.is_unsettled_confirmed,
+        o.unsettled_checkout_id,
+        CASE
+          WHEN o.is_unsettled_confirmed THEN CASE WHEN o.next_due_at IS NULL THEN 'needs_manual_resolution' ELSE 'reconciling' END
+          WHEN o.last_error_code = ${CHECKOUT_RELEASE_FAILED_ERROR} THEN CASE WHEN o.next_due_at IS NULL THEN 'needs_manual_resolution' ELSE 'reconciling' END
+          WHEN o.last_error_code IN (${manualCodes}) THEN 'needs_manual_resolution'
+          WHEN o.last_error_code IN (${reconcilingCodes}) THEN 'reconciling'
+          WHEN o.op_state = 'confirmed' AND o.operation IN ('refund', 'refund_poll') AND o.next_due_at IS NOT NULL THEN 'reconciling'
+          WHEN o.op_state = 'unknown' AND o.next_due_at IS NULL THEN 'needs_manual_resolution'
+          WHEN o.op_state = 'unknown' AND o.next_due_at IS NOT NULL AND o.last_error_code LIKE 'search\_%' ESCAPE '\' THEN 'reconciling'
+          ELSE 'unknown'
+        END AS recon_state,
+        o.created_at,
+        o.updated_at AS sort_updated_at,
+        ('op:' || o.payment_provider || ':' || o.provider_account_id::text || ':' || o.merchant_account_id::text || ':' || o.operation_key) AS sort_id
+      FROM unresolved_ops o
+    ),
+    unrepresented_refunds AS (
+      SELECT
+        'refund'::text AS item_kind,
+        r.payment_provider,
+        r.provider_account_id,
+        r.merchant_account_id,
+        NULL::text AS operation_key,
+        r.id AS refund_id,
+        FALSE AS is_unsettled_confirmed,
+        NULL::text AS unsettled_checkout_id,
+        'reconciling'::text AS recon_state,
+        r.created_at,
+        r.created_at AS sort_updated_at,
+        ('rf:' || r.id::text) AS sort_id
+      FROM base.cm__refunds r
+      JOIN base.cm__orders ord
+        ON ord.org_id = r.org_id
+       AND ord.id = r.order_id
+      WHERE r.org_id = ${orgId}::uuid
+        AND r.status = 'pending'
+        AND r.payment_provider IS NOT NULL
+        ${providerRefund}
+        AND NOT EXISTS (
+          SELECT 1
+          FROM unresolved_ops uo
+          WHERE uo.operation_key = r.id::text
+             OR (
+               r.provider_refund_id IS NOT NULL
+               AND uo.payment_provider = r.payment_provider
+               AND uo.provider_account_id = r.provider_account_id
+               AND uo.merchant_account_id = r.merchant_account_id
+               AND uo.remote_id = r.provider_refund_id
+             )
+        )
+    ),
+    all_items AS (
+      SELECT
+        item_kind,
+        payment_provider,
+        provider_account_id,
+        merchant_account_id,
+        operation_key,
+        refund_id,
+        is_unsettled_confirmed,
+        unsettled_checkout_id,
+        recon_state,
+        CASE recon_state
+          WHEN 'needs_manual_resolution' THEN 0
+          WHEN 'reconciling' THEN 1
+          ELSE 2
+        END AS state_rank,
+        created_at,
+        sort_updated_at,
+        sort_id
+      FROM (
+        SELECT * FROM classified_ops
+        UNION ALL
+        SELECT * FROM unrepresented_refunds
+      ) combined
+      ${stateFilter}
+    )
+  `;
+}
+
+type QueuePageRow = {
+  item_kind: "op" | "refund";
+  payment_provider: PaymentProviderId;
+  provider_account_id: string | null;
+  merchant_account_id: string | null;
+  operation_key: string | null;
+  refund_id: string | null;
+  is_unsettled_confirmed: boolean;
+  unsettled_checkout_id: string | null;
+  state_rank: number;
+  cursor_updated_at: string;
+  sort_id: string;
+};
+
+type QueueSummaryRow = {
+  total: number;
+  reconciling: number;
+  needs_manual_resolution: number;
+  unknown: number;
+  unsettled_confirmed: number;
+  oldest_unresolved_at: Date | string | null;
+};
+
 export async function listPaymentReconciliationItems(
   db: Db,
   orgId: string,
-  filters?: { provider?: PaymentProviderId; state?: ReconciliationState },
+  filters?: ReconciliationListFilters,
 ): Promise<ReconciliationListResponse> {
-  const now = new Date();
-  const [unresolvedOps, pendingRefunds] = await Promise.all([
-    db.select().from(ops).where(and(
-      eq(ops.orgId, orgId),
-      ...(filters?.provider ? [eq(ops.paymentProvider, filters.provider)] : []),
-      or(
-        eq(ops.state, "unknown"),
-        and(eq(ops.state, "sent"), or(isNull(ops.leaseUntil), lte(ops.leaseUntil, now))),
-        and(eq(ops.state, "confirmed"), inArray(ops.operation, ["refund", "refund_poll"]), isNotNull(ops.nextDueAt)),
-      ),
-    )).orderBy(desc(ops.updatedAt)).limit(200),
-    db.select({
-      refund: refunds,
-      orderNumber: orders.number,
-      orderCurrency: orders.currency,
-      orderCheckoutId: orders.checkoutId,
-    })
-      .from(refunds)
-      .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
-      .where(and(
-        eq(refunds.orgId, orgId),
-        eq(refunds.status, "pending"),
-        isNotNull(refunds.paymentProvider),
-        ...(filters?.provider ? [eq(refunds.paymentProvider, filters.provider)] : []),
-      ))
-      .orderBy(desc(refunds.createdAt))
-      .limit(200),
+  const limit = filters?.limit ?? DEFAULT_LIST_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+    throw new UserError(400, `limit must be an integer between 1 and ${MAX_LIST_LIMIT}`, { field: "limit" });
+  }
+  const decodedCursor = filters?.cursor ? decodeListCursor(filters.cursor) : null;
+  const nowIso = new Date().toISOString();
+  const cte = buildQueueCte(orgId, nowIso, filters);
+
+  const cursorWhere = decodedCursor
+    ? sql`WHERE (
+        state_rank > ${decodedCursor.stateRank}
+        OR (state_rank = ${decodedCursor.stateRank} AND sort_updated_at < ${decodedCursor.updatedAtIso}::timestamptz)
+        OR (state_rank = ${decodedCursor.stateRank} AND sort_updated_at = ${decodedCursor.updatedAtIso}::timestamptz AND sort_id > ${decodedCursor.sortId})
+      )`
+    : sql``;
+
+  const [summaryRes, pageRes] = await Promise.all([
+    db.execute<QueueSummaryRow>(sql`
+      ${cte}
+      SELECT
+        count(*)::int AS total,
+        count(*) FILTER (WHERE recon_state = 'reconciling')::int AS reconciling,
+        count(*) FILTER (WHERE recon_state = 'needs_manual_resolution')::int AS needs_manual_resolution,
+        count(*) FILTER (WHERE recon_state = 'unknown')::int AS unknown,
+        count(*) FILTER (WHERE is_unsettled_confirmed)::int AS unsettled_confirmed,
+        min(created_at) AS oldest_unresolved_at
+      FROM all_items
+    `),
+    db.execute<QueuePageRow>(sql`
+      ${cte}
+      SELECT
+        item_kind,
+        payment_provider,
+        provider_account_id,
+        merchant_account_id,
+        operation_key,
+        refund_id,
+        is_unsettled_confirmed,
+        unsettled_checkout_id,
+        state_rank,
+        to_char(sort_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at,
+        sort_id
+      FROM all_items
+      ${cursorWhere}
+      ORDER BY state_rank ASC, sort_updated_at DESC, sort_id ASC
+      LIMIT ${limit + 1}
+    `),
   ]);
 
+  const summary = summaryRes.rows[0] ?? {
+    total: 0,
+    reconciling: 0,
+    needs_manual_resolution: 0,
+    unknown: 0,
+    unsettled_confirmed: 0,
+    oldest_unresolved_at: null,
+  };
+  const total = Number(summary.total ?? 0);
+  const oldestUnresolvedAt = summary.oldest_unresolved_at === null || summary.oldest_unresolved_at === undefined
+    ? null
+    : new Date(summary.oldest_unresolved_at).toISOString();
+
+  const rawPage = pageRes.rows;
+  const hasMore = rawPage.length > limit;
+  const pageRows = hasMore ? rawPage.slice(0, limit) : rawPage;
+  const lastRow = hasMore ? pageRows.at(-1) : undefined;
+  const nextCursor = lastRow
+    ? encodeListCursor({
+      stateRank: Number(lastRow.state_rank),
+      updatedAtIso: lastRow.cursor_updated_at,
+      sortId: lastRow.sort_id,
+    })
+    : null;
+
+  const opCompositeKey = (p: string, a: string, m: string, k: string) => `${p}:${a}:${m}:${k}`;
+  const pageOpKeys = [...new Set(pageRows.filter((r) => r.item_kind === "op" && r.operation_key).map((r) => r.operation_key!))];
+  const pageRefundIds = [...new Set(pageRows.filter((r) => r.item_kind === "refund" && r.refund_id).map((r) => r.refund_id!))];
+
+  const [fetchedOps, directRefundEntries] = await Promise.all([
+    pageOpKeys.length > 0
+      ? db.select().from(ops).where(and(eq(ops.orgId, orgId), inArray(ops.operationKey, pageOpKeys)))
+      : Promise.resolve([]),
+    pageRefundIds.length > 0
+      ? db.select({
+        refund: refunds,
+        orderNumber: orders.number,
+        orderCurrency: orders.currency,
+        orderCheckoutId: orders.checkoutId,
+      })
+        .from(refunds)
+        .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+        .where(and(eq(refunds.orgId, orgId), inArray(refunds.id, pageRefundIds)))
+      : Promise.resolve([]),
+  ]);
+
+  const opByComposite = new Map(
+    fetchedOps.map((op) => [opCompositeKey(op.paymentProvider, op.providerAccountId, op.merchantAccountId, op.operationKey), op]),
+  );
+  const directRefundById = new Map(directRefundEntries.map((e) => [e.refund.id, e]));
+
+  const pageOpObjects: typeof ops.$inferSelect[] = [];
+  for (const row of pageRows) {
+    if (row.item_kind !== "op" || !row.provider_account_id || !row.merchant_account_id || !row.operation_key) continue;
+    const found = opByComposite.get(opCompositeKey(row.payment_provider, row.provider_account_id, row.merchant_account_id, row.operation_key));
+    if (found) pageOpObjects.push(found);
+  }
+
   const snapshotIds = new Set<string>();
-  for (const op of unresolvedOps) {
-    snapshotIds.add(paypalRequestSnapshotId(op.requestDigest));
+  const opUuidKeys = new Set<string>();
+  const opRemoteIds = new Set<string>();
+  for (const op of pageOpObjects) {
+    if (/^[0-9a-f]{32}/i.test(op.requestDigest)) {
+      snapshotIds.add(paypalRequestSnapshotId(op.requestDigest));
+    }
     if (op.paymentProvider === "braintree") {
       snapshotIds.add(braintreeAmbiguousCandidatesSnapshotId(op.requestDigest));
     } else if (op.paymentProvider === "paypal") {
       snapshotIds.add(paypalAmbiguousCandidatesSnapshotId(op.requestDigest));
       snapshotIds.add(paypalPostCaptureObservationSnapshotId(op.requestDigest));
     }
+    if (UUID_RE.test(op.operationKey)) opUuidKeys.add(op.operationKey);
+    if (op.remoteId) opRemoteIds.add(op.remoteId);
   }
-  const snapRows = snapshotIds.size > 0
-    ? await db.select({ id: snapshots.id, money: snapshots.money }).from(snapshots)
-      .where(and(eq(snapshots.orgId, orgId), inArray(snapshots.id, [...snapshotIds])))
-    : [];
-  const snapById = new Map(snapRows.map(s => [normUuid(s.id), s.money as Record<string, unknown>]));
 
-  const pendingRefundByKey = new Map<string, (typeof pendingRefunds)[number]>();
-  const pendingRefundByProviderRef = new Map<string, (typeof pendingRefunds)[number]>();
-  for (const entry of pendingRefunds) {
-    pendingRefundByKey.set(entry.refund.id, entry);
-    if (entry.refund.providerRefundId) {
-      pendingRefundByProviderRef.set(
+  const linkedRefundPredicates = [];
+  if (opUuidKeys.size > 0) linkedRefundPredicates.push(inArray(refunds.id, [...opUuidKeys]));
+  if (opRemoteIds.size > 0) linkedRefundPredicates.push(inArray(refunds.providerRefundId, [...opRemoteIds]));
+
+  const [snapRows, linkedRefundEntries] = await Promise.all([
+    snapshotIds.size > 0
+      ? db.select({ id: snapshots.id, money: snapshots.money }).from(snapshots)
+        .where(and(eq(snapshots.orgId, orgId), inArray(snapshots.id, [...snapshotIds])))
+      : Promise.resolve([]),
+    linkedRefundPredicates.length > 0
+      ? db.select({
+        refund: refunds,
+        orderNumber: orders.number,
+        orderCurrency: orders.currency,
+        orderCheckoutId: orders.checkoutId,
+      })
+        .from(refunds)
+        .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+        .where(and(eq(refunds.orgId, orgId), or(...linkedRefundPredicates)))
+      : Promise.resolve([]),
+  ]);
+
+  const snapById = new Map(snapRows.map((s) => [normUuid(s.id), s.money as Record<string, unknown>]));
+  const linkedRefundByKey = new Map<string, (typeof linkedRefundEntries)[number]>();
+  const linkedRefundByProviderRef = new Map<string, (typeof linkedRefundEntries)[number]>();
+  for (const entry of linkedRefundEntries) {
+    linkedRefundByKey.set(entry.refund.id, entry);
+    if (entry.refund.providerRefundId && entry.refund.paymentProvider && entry.refund.providerAccountId && entry.refund.merchantAccountId) {
+      linkedRefundByProviderRef.set(
         `${entry.refund.paymentProvider}:${entry.refund.providerAccountId}:${entry.refund.merchantAccountId}:${entry.refund.providerRefundId}`,
         entry,
       );
@@ -285,14 +704,21 @@ export async function listPaymentReconciliationItems(
   }
 
   const checkoutIds = new Set<string>();
+  const orderIds = new Set<string>();
   const providerRefs = new Set<string>();
   const sessionIds = new Set<string>();
-  for (const op of unresolvedOps) {
-    const req = snapById.get(paypalRequestSnapshotId(op.requestDigest));
+  for (const row of pageRows) {
+    if (row.unsettled_checkout_id && UUID_RE.test(row.unsettled_checkout_id)) {
+      checkoutIds.add(row.unsettled_checkout_id);
+    }
+  }
+  for (const op of pageOpObjects) {
+    const req = /^[0-9a-f]{32}/i.test(op.requestDigest) ? snapById.get(paypalRequestSnapshotId(op.requestDigest)) : undefined;
     const obs = op.paymentProvider === "paypal" ? snapById.get(paypalPostCaptureObservationSnapshotId(op.requestDigest)) : undefined;
     const chkId = typeof req?.checkoutId === "string" ? req.checkoutId
       : typeof obs?.checkoutId === "string" ? obs.checkoutId : null;
     if (chkId && UUID_RE.test(chkId)) checkoutIds.add(chkId);
+    if (typeof req?.orderId === "string" && UUID_RE.test(req.orderId)) orderIds.add(req.orderId);
     if (typeof req?.sessionId === "string" && req.sessionId) sessionIds.add(req.sessionId);
     if (typeof req?.parentId === "string" && req.parentId) providerRefs.add(req.parentId);
     if (typeof req?.paymentId === "string" && req.paymentId) providerRefs.add(req.paymentId);
@@ -300,169 +726,159 @@ export async function listPaymentReconciliationItems(
   }
 
   const orderPredicates = [];
+  if (orderIds.size > 0) orderPredicates.push(inArray(orders.id, [...orderIds]));
   if (checkoutIds.size > 0) orderPredicates.push(inArray(orders.checkoutId, [...checkoutIds]));
   if (sessionIds.size > 0) orderPredicates.push(inArray(orders.providerSessionId, [...sessionIds]));
   if (providerRefs.size > 0) {
     orderPredicates.push(inArray(orders.providerPaymentId, [...providerRefs]));
     orderPredicates.push(inArray(orders.providerChargeId, [...providerRefs]));
   }
-  const matchedOrders = orderPredicates.length > 0
-    ? await db.select({
-      id: orders.id,
-      number: orders.number,
-      checkoutId: orders.checkoutId,
-      providerSessionId: orders.providerSessionId,
-      providerPaymentId: orders.providerPaymentId,
-      providerChargeId: orders.providerChargeId,
-      totalMinor: orders.totalMinor,
-      currency: orders.currency,
-    }).from(orders).where(and(eq(orders.orgId, orgId), or(...orderPredicates)))
-    : [];
+  const [matchedOrders, matchedCheckouts] = await Promise.all([
+    orderPredicates.length > 0
+      ? db.select({
+        id: orders.id,
+        number: orders.number,
+        checkoutId: orders.checkoutId,
+        providerSessionId: orders.providerSessionId,
+        providerPaymentId: orders.providerPaymentId,
+        providerChargeId: orders.providerChargeId,
+        totalMinor: orders.totalMinor,
+        currency: orders.currency,
+      }).from(orders).where(and(eq(orders.orgId, orgId), or(...orderPredicates)))
+      : Promise.resolve([]),
+    checkoutIds.size > 0
+      ? db.select({
+        id: checkouts.id,
+        totalMinor: checkouts.totalMinor,
+        giftCardMinor: checkouts.giftCardMinor,
+        currency: checkouts.currency,
+      }).from(checkouts).where(and(eq(checkouts.orgId, orgId), inArray(checkouts.id, [...checkoutIds])))
+      : Promise.resolve([]),
+  ]);
 
+  const orderById = new Map<string, (typeof matchedOrders)[number]>();
   const orderByCheckout = new Map<string, (typeof matchedOrders)[number]>();
   const orderBySession = new Map<string, (typeof matchedOrders)[number]>();
   const orderByPayment = new Map<string, (typeof matchedOrders)[number]>();
   const orderByCharge = new Map<string, (typeof matchedOrders)[number]>();
   for (const o of matchedOrders) {
+    orderById.set(o.id, o);
     if (o.checkoutId) orderByCheckout.set(o.checkoutId, o);
     if (o.providerSessionId) orderBySession.set(o.providerSessionId, o);
     if (o.providerPaymentId) orderByPayment.set(o.providerPaymentId, o);
     if (o.providerChargeId) orderByCharge.set(o.providerChargeId, o);
   }
+  const checkoutById = new Map(matchedCheckouts.map((c) => [c.id, c]));
 
-  const representedRefundIds = new Set<string>();
-  const pendingReversalParents = new Set(
-    unresolvedOps
-      .filter(o => o.operation === "confirm" && o.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR)
-      .map(o => `${o.paymentProvider}:${o.providerAccountId}:${o.merchantAccountId}:${o.operationKey}`),
-  );
   const items: ReconciliationItem[] = [];
+  for (const row of pageRows) {
+    if (row.item_kind === "op") {
+      if (!row.provider_account_id || !row.merchant_account_id || !row.operation_key) continue;
+      const op = opByComposite.get(opCompositeKey(row.payment_provider, row.provider_account_id, row.merchant_account_id, row.operation_key));
+      if (!op) continue;
 
-  for (const op of unresolvedOps) {
-    if (op.operation === "refund" && op.operationKey.startsWith("recon_refund_")) {
-      const rest = op.operationKey.slice("recon_refund_".length);
-      const prefix = `${op.paymentProvider}:${op.providerAccountId}:${op.merchantAccountId}:`;
-      let matchedParent = false;
-      for (const parent of pendingReversalParents) {
-        if (parent.startsWith(prefix)) {
-          const parentKey = parent.slice(prefix.length);
-          if (rest === parentKey || rest.startsWith(`${parentKey}_`)) {
-            matchedParent = true;
-            break;
-          }
-        }
-      }
-      if (matchedParent) continue;
-    }
-    const req = snapById.get(paypalRequestSnapshotId(op.requestDigest));
-    const obs = op.paymentProvider === "paypal" ? snapById.get(paypalPostCaptureObservationSnapshotId(op.requestDigest)) : undefined;
-    const candSnap = op.paymentProvider === "braintree"
-      ? snapById.get(braintreeAmbiguousCandidatesSnapshotId(op.requestDigest))
-      : op.paymentProvider === "paypal"
-        ? snapById.get(paypalAmbiguousCandidatesSnapshotId(op.requestDigest))
-        : undefined;
+      const req = /^[0-9a-f]{32}/i.test(op.requestDigest) ? snapById.get(paypalRequestSnapshotId(op.requestDigest)) : undefined;
+      const obs = op.paymentProvider === "paypal" ? snapById.get(paypalPostCaptureObservationSnapshotId(op.requestDigest)) : undefined;
+      const candSnap = op.paymentProvider === "braintree"
+        ? snapById.get(braintreeAmbiguousCandidatesSnapshotId(op.requestDigest))
+        : op.paymentProvider === "paypal"
+          ? snapById.get(paypalAmbiguousCandidatesSnapshotId(op.requestDigest))
+          : undefined;
 
-    const linkedPending = pendingRefundByKey.get(op.operationKey)
-      ?? (op.remoteId
-        ? pendingRefundByProviderRef.get(`${op.paymentProvider}:${op.providerAccountId}:${op.merchantAccountId}:${op.remoteId}`)
-        : undefined);
-    if (linkedPending) representedRefundIds.add(linkedPending.refund.id);
+      const linkedRefund = linkedRefundByKey.get(op.operationKey)
+        ?? (op.remoteId
+          ? linkedRefundByProviderRef.get(`${op.paymentProvider}:${op.providerAccountId}:${op.merchantAccountId}:${op.remoteId}`)
+          : undefined);
 
-    const checkoutId = typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId)
-      ? req.checkoutId
-      : typeof obs?.checkoutId === "string" && UUID_RE.test(obs.checkoutId)
-        ? obs.checkoutId
-        : linkedPending?.orderCheckoutId ?? null;
-    const sessionId = typeof req?.sessionId === "string" ? req.sessionId : null;
-    const parentRef = typeof req?.parentId === "string" ? req.parentId : typeof req?.paymentId === "string" ? req.paymentId : null;
+      const checkoutId = (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null)
+        ?? (typeof obs?.checkoutId === "string" && UUID_RE.test(obs.checkoutId) ? obs.checkoutId : null)
+        ?? (row.unsettled_checkout_id && UUID_RE.test(row.unsettled_checkout_id) ? row.unsettled_checkout_id : null)
+        ?? linkedRefund?.orderCheckoutId
+        ?? null;
+      const sessionId = typeof req?.sessionId === "string" ? req.sessionId : null;
+      const parentRef = typeof req?.parentId === "string" ? req.parentId : typeof req?.paymentId === "string" ? req.paymentId : null;
+      const reqOrderId = typeof req?.orderId === "string" && UUID_RE.test(req.orderId) ? req.orderId : null;
 
-    const matchedOrder = (checkoutId ? orderByCheckout.get(checkoutId) : undefined)
-      ?? (sessionId ? orderBySession.get(sessionId) : undefined)
-      ?? (parentRef ? orderByPayment.get(parentRef) ?? orderByCharge.get(parentRef) : undefined)
-      ?? (op.remoteId ? orderByPayment.get(op.remoteId) ?? orderByCharge.get(op.remoteId) : undefined);
+      const matchedOrder = (reqOrderId ? orderById.get(reqOrderId) : undefined)
+        ?? (checkoutId ? orderByCheckout.get(checkoutId) : undefined)
+        ?? (sessionId ? orderBySession.get(sessionId) : undefined)
+        ?? (parentRef ? orderByPayment.get(parentRef) ?? orderByCharge.get(parentRef) : undefined)
+        ?? (op.remoteId ? orderByPayment.get(op.remoteId) ?? orderByCharge.get(op.remoteId) : undefined);
 
-    const extracted = extractAmountAndCurrency(req, obs);
-    const amountMinor = extracted.amountMinor
-      ?? (linkedPending ? String(linkedPending.refund.amountMinor) : null)
-      ?? (matchedOrder ? String(matchedOrder.totalMinor) : null);
-    const currency = extracted.currency
-      ?? linkedPending?.orderCurrency
-      ?? matchedOrder?.currency
-      ?? null;
+      const matchedCheckout = checkoutId ? checkoutById.get(checkoutId) : undefined;
+      const checkoutDueMinor = matchedCheckout?.totalMinor != null
+        ? String(subtractMinor(matchedCheckout.totalMinor, matchedCheckout.giftCardMinor))
+        : null;
 
-    const { state, reason } = classifyOp(op);
-    if (filters?.state && state !== filters.state) continue;
+      const extracted = extractAmountAndCurrency(req, obs);
+      const amountMinor = extracted.amountMinor
+        ?? (linkedRefund ? String(linkedRefund.refund.amountMinor) : null)
+        ?? (matchedOrder ? String(matchedOrder.totalMinor) : null)
+        ?? checkoutDueMinor;
+      const currency = extracted.currency
+        ?? linkedRefund?.orderCurrency
+        ?? matchedOrder?.currency
+        ?? matchedCheckout?.currency
+        ?? null;
 
-    items.push({
-      operationId: encodeOperationId({
-        kind: "op",
+      const { state, reason } = classifyOp(op, Boolean(row.is_unsettled_confirmed));
+      items.push({
+        operationId: encodeOperationId({
+          kind: "op",
+          provider: op.paymentProvider,
+          providerAccountId: op.providerAccountId,
+          merchantAccountId: op.merchantAccountId,
+          operationKey: op.operationKey,
+        }),
         provider: op.paymentProvider,
-        providerAccountId: op.providerAccountId,
-        merchantAccountId: op.merchantAccountId,
-        operationKey: op.operationKey,
-      }),
-      provider: op.paymentProvider,
-      kind: op.operation,
-      state,
-      reason,
-      orderId: linkedPending?.refund.orderId ?? matchedOrder?.id ?? null,
-      orderNumber: linkedPending?.orderNumber ?? matchedOrder?.number ?? null,
-      checkoutId,
-      providerOperationId: op.remoteId ?? linkedPending?.refund.providerRefundId ?? null,
-      amountMinor,
-      currency,
-      candidates: extractCandidates(candSnap),
-      createdAt: op.createdAt.toISOString(),
-      updatedAt: op.updatedAt.toISOString(),
-    });
-  }
-
-  for (const entry of pendingRefunds) {
-    if (representedRefundIds.has(entry.refund.id)) continue;
-    const provider = entry.refund.paymentProvider;
-    if (!provider) continue;
-    const state: ReconciliationState = "reconciling";
-    if (filters?.state && state !== filters.state) continue;
-    items.push({
-      operationId: encodeOperationId({ kind: "refund", refundId: entry.refund.id }),
-      provider,
-      kind: "external_refund",
-      state,
-      reason: "pending_refund_settlement",
-      orderId: entry.refund.orderId,
-      orderNumber: entry.orderNumber,
-      checkoutId: entry.orderCheckoutId,
-      providerOperationId: entry.refund.providerRefundId ?? null,
-      amountMinor: String(entry.refund.amountMinor),
-      currency: entry.orderCurrency,
-      candidates: [],
-      createdAt: entry.refund.createdAt.toISOString(),
-      updatedAt: entry.refund.createdAt.toISOString(),
-    });
-  }
-
-  items.sort((a, b) =>
-    STATE_RANK[a.state] - STATE_RANK[b.state]
-    || b.updatedAt.localeCompare(a.updatedAt)
-    || a.operationId.localeCompare(b.operationId),
-  );
-
-  let reconciling = 0;
-  let needsManualResolution = 0;
-  let unknown = 0;
-  for (const item of items) {
-    if (item.state === "reconciling") reconciling++;
-    else if (item.state === "needs_manual_resolution") needsManualResolution++;
-    else unknown++;
+        kind: op.operation,
+        state,
+        reason,
+        orderId: linkedRefund?.refund.orderId ?? matchedOrder?.id ?? null,
+        orderNumber: linkedRefund?.orderNumber ?? matchedOrder?.number ?? null,
+        checkoutId,
+        providerOperationId: op.remoteId ?? linkedRefund?.refund.providerRefundId ?? null,
+        amountMinor,
+        currency,
+        candidates: extractCandidates(candSnap),
+        createdAt: op.createdAt.toISOString(),
+        updatedAt: op.updatedAt.toISOString(),
+      });
+    } else if (row.refund_id) {
+      const entry = directRefundById.get(row.refund_id);
+      if (!entry || !entry.refund.paymentProvider) continue;
+      items.push({
+        operationId: encodeOperationId({ kind: "refund", refundId: entry.refund.id }),
+        provider: entry.refund.paymentProvider,
+        kind: "external_refund",
+        state: "reconciling",
+        reason: "pending_refund_settlement",
+        orderId: entry.refund.orderId,
+        orderNumber: entry.orderNumber,
+        checkoutId: entry.orderCheckoutId,
+        providerOperationId: entry.refund.providerRefundId ?? null,
+        amountMinor: String(entry.refund.amountMinor),
+        currency: entry.orderCurrency,
+        candidates: [],
+        createdAt: entry.refund.createdAt.toISOString(),
+        updatedAt: entry.refund.createdAt.toISOString(),
+      });
+    }
   }
 
   return {
     items,
     counts: {
-      total: items.length,
-      reconciling,
-      needsManualResolution,
-      unknown,
+      total,
+      reconciling: Number(summary.reconciling ?? 0),
+      needsManualResolution: Number(summary.needs_manual_resolution ?? 0),
+      unknown: Number(summary.unknown ?? 0),
+      unsettledConfirmed: Number(summary.unsettled_confirmed ?? 0),
+    },
+    nextCursor,
+    workerHealth: {
+      oldestUnresolvedAt,
+      backlogCount: total,
     },
   };
 }
@@ -516,10 +932,12 @@ async function loadOpTarget(db: Db, orgId: string, operationId: string) {
         eq(paymentAccounts.orgId, orgId),
         eq(paymentAccounts.id, op.providerAccountId),
       )).limit(1),
-      db.select({ money: snapshots.money }).from(snapshots).where(and(
-        eq(snapshots.orgId, orgId),
-        eq(snapshots.id, paypalRequestSnapshotId(op.requestDigest)),
-      )).limit(1),
+      /^[0-9a-f]{32}/i.test(op.requestDigest)
+        ? db.select({ money: snapshots.money }).from(snapshots).where(and(
+          eq(snapshots.orgId, orgId),
+          eq(snapshots.id, paypalRequestSnapshotId(op.requestDigest)),
+        )).limit(1)
+        : Promise.resolve([]),
       op.paymentProvider === "paypal"
         ? db.select({ money: snapshots.money }).from(snapshots).where(and(
           eq(snapshots.orgId, orgId),
@@ -578,6 +996,218 @@ async function loadOpTarget(db: Db, orgId: string, operationId: string) {
   return loadOpTarget(db, orgId, canonical);
 }
 
+async function findUnsettledOpenCheckout(
+  q: Queryable,
+  orgId: string,
+  route: Route,
+  op: Pick<typeof ops.$inferSelect, "operation" | "remoteId">,
+  req: Record<string, unknown> | undefined,
+  obs: Record<string, unknown> | undefined,
+  explicitCheckoutId?: string | null,
+): Promise<{ id: string; providerSessionId: string | null; providerPaymentId: string | null } | null> {
+  if (op.operation !== "confirm") return null;
+  const checkoutId = (explicitCheckoutId && UUID_RE.test(explicitCheckoutId) ? explicitCheckoutId : null)
+    ?? (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null)
+    ?? (typeof obs?.checkoutId === "string" && UUID_RE.test(obs.checkoutId) ? obs.checkoutId : null);
+  const sessionId = typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : null;
+  const remoteId = op.remoteId;
+  const matchPredicates = [];
+  if (checkoutId) matchPredicates.push(eq(checkouts.id, checkoutId));
+  if (sessionId) matchPredicates.push(eq(checkouts.providerSessionId, sessionId));
+  if (remoteId) matchPredicates.push(eq(checkouts.providerPaymentId, remoteId));
+  if (!matchPredicates.length) return null;
+
+  const [chk] = await q.select({
+    id: checkouts.id,
+    providerSessionId: checkouts.providerSessionId,
+    providerPaymentId: checkouts.providerPaymentId,
+  }).from(checkouts).where(and(
+    eq(checkouts.orgId, orgId),
+    eq(checkouts.paymentProvider, route.paymentProvider),
+    eq(checkouts.providerAccountId, route.accountId),
+    eq(checkouts.merchantAccountId, route.merchantAccountId),
+    eq(checkouts.status, "open"),
+    or(...matchPredicates),
+  )).limit(1);
+  if (!chk) return null;
+
+  const [existingOrder] = await q.select({ id: orders.id }).from(orders).where(and(
+    eq(orders.orgId, orgId),
+    or(
+      eq(orders.checkoutId, chk.id),
+      ...(remoteId
+        ? [and(
+          eq(orders.paymentProvider, route.paymentProvider),
+          eq(orders.providerAccountId, route.accountId),
+          eq(orders.merchantAccountId, route.merchantAccountId),
+          or(eq(orders.providerPaymentId, remoteId), eq(orders.providerChargeId, remoteId)),
+        )]
+        : []),
+    ),
+  )).limit(1);
+  return existingOrder ? null : chk;
+}
+
+async function verifyLiveRefund(
+  gateway: PaymentGatewayPort | undefined,
+  route: Route,
+  input: { refId: string; captureId: string; providerPaymentId: string; amount: Amount },
+): Promise<Refund | null> {
+  if (route.paymentProvider === "paypal") {
+    if (!gateway || !isPayPalGateway(gateway)) {
+      throw new WriteError(503, "PayPal gateway unavailable for reconciliation");
+    }
+    const live = await gateway.retrieveRefund(input.refId, input.captureId, input.amount, callOpts);
+    if (!live.ok) {
+      throw new WriteError(live.error.kind === "retryable" ? 502 : 409, "Could not verify refund with PayPal");
+    }
+    return live.value;
+  }
+  if (route.paymentProvider === "braintree") {
+    if (!gateway || !isBraintreeGateway(gateway)) {
+      throw new WriteError(503, "Braintree gateway unavailable for reconciliation");
+    }
+    const live = await gateway.retrieveRefund(input.refId, input.providerPaymentId, input.amount, callOpts);
+    if (!live.ok) {
+      throw new WriteError(live.error.kind === "retryable" ? 502 : 409, "Could not verify refund with Braintree");
+    }
+    return live.value;
+  }
+  throw new WriteError(409, `Live provider verification is required to resolve ${route.paymentProvider} external refunds`);
+}
+
+type PlannedReversalRefund =
+  | { kind: "issue"; attempt: number; key: string }
+  | { kind: "resolved"; attempt: number; key: string; refund: { id: string; status: "succeeded" | "pending" } };
+
+async function planReversalRefundAttempt(
+  db: Db,
+  route: Route,
+  parentOp: typeof ops.$inferSelect,
+  gateway: PaymentGatewayPort,
+): Promise<PlannedReversalRefund> {
+  const childRows = await db.select().from(ops).where(and(
+    eq(ops.orgId, route.orgId),
+    eq(ops.paymentProvider, route.paymentProvider),
+    eq(ops.providerAccountId, route.accountId),
+    eq(ops.merchantAccountId, route.merchantAccountId),
+    eq(ops.operation, "refund"),
+    like(ops.operationKey, `recon_refund_${parentOp.operationKey}%`),
+  )).orderBy(desc(ops.createdAt));
+
+  const ranked = childRows
+    .map((row) => ({ row, attempt: parseReversalAttempt("recon_refund", parentOp.operationKey, row.operationKey) }))
+    .filter((entry): entry is { row: typeof childRows[number]; attempt: number } => entry.attempt !== null)
+    .sort((a, b) => b.attempt - a.attempt || b.row.createdAt.getTime() - a.row.createdAt.getTime());
+
+  const latest = ranked[0];
+  if (!latest) {
+    return { kind: "issue", attempt: 1, key: reversalOperationKey("recon_refund", parentOp.operationKey, 1) };
+  }
+  const { row: child, attempt } = latest;
+  const nextAttempt = attempt + 1;
+  const nextKey = reversalOperationKey("recon_refund", parentOp.operationKey, nextAttempt);
+
+  if (child.state === "refused") {
+    return { kind: "issue", attempt: nextAttempt, key: nextKey };
+  }
+
+  const found = await gateway.findOperation(child.operationKey, callOpts);
+  if (found.ok && found.value && "status" in found.value) {
+    if (found.value.status === "failed") {
+      return { kind: "issue", attempt: nextAttempt, key: nextKey };
+    }
+    return {
+      kind: "resolved",
+      attempt,
+      key: child.operationKey,
+      refund: { id: found.value.id, status: found.value.status },
+    };
+  }
+  if (!found.ok && (found.error.kind === "decline" || (found.error.kind === "provider" && !found.error.unknown))) {
+    return { kind: "issue", attempt: nextAttempt, key: nextKey };
+  }
+  if (!found.ok && found.error.kind === "retryable") {
+    throw new WriteError(502, "Could not inspect active reversal refund attempt");
+  }
+  throw new WriteError(409, "Active reversal refund attempt outcome is still unknown; wait for reconciliation before retrying");
+}
+
+async function planReversalVoidAttempt(
+  db: Db,
+  route: Route,
+  parentOp: typeof ops.$inferSelect,
+  gateway: PaymentGatewayPort,
+): Promise<{ kind: "issue"; attempt: number; key: string } | { kind: "resolved"; attempt: number; key: string; paymentId: string }> {
+  const childRows = await db.select().from(ops).where(and(
+    eq(ops.orgId, route.orgId),
+    eq(ops.paymentProvider, route.paymentProvider),
+    eq(ops.providerAccountId, route.accountId),
+    eq(ops.merchantAccountId, route.merchantAccountId),
+    eq(ops.operation, "void"),
+    like(ops.operationKey, `recon_void_${parentOp.operationKey}%`),
+  )).orderBy(desc(ops.createdAt));
+
+  const ranked = childRows
+    .map((row) => ({ row, attempt: parseReversalAttempt("recon_void", parentOp.operationKey, row.operationKey) }))
+    .filter((entry): entry is { row: typeof childRows[number]; attempt: number } => entry.attempt !== null)
+    .sort((a, b) => b.attempt - a.attempt || b.row.createdAt.getTime() - a.row.createdAt.getTime());
+
+  const latest = ranked[0];
+  if (!latest) {
+    return { kind: "issue", attempt: 1, key: reversalOperationKey("recon_void", parentOp.operationKey, 1) };
+  }
+  const { row: child, attempt } = latest;
+  if (child.state === "refused") {
+    return { kind: "issue", attempt: attempt + 1, key: reversalOperationKey("recon_void", parentOp.operationKey, attempt + 1) };
+  }
+  if (child.state === "confirmed" && child.remoteId) {
+    return { kind: "resolved", attempt, key: child.operationKey, paymentId: child.remoteId };
+  }
+  const found = await gateway.findOperation(child.operationKey, callOpts);
+  if (found.ok && found.value && "state" in found.value && found.value.state === "voided" && found.value.paymentId) {
+    return { kind: "resolved", attempt, key: child.operationKey, paymentId: found.value.paymentId };
+  }
+  if (!found.ok && (found.error.kind === "decline" || (found.error.kind === "provider" && !found.error.unknown))) {
+    return { kind: "issue", attempt: attempt + 1, key: reversalOperationKey("recon_void", parentOp.operationKey, attempt + 1) };
+  }
+  if (!found.ok && found.error.kind === "retryable") {
+    throw new WriteError(502, "Could not inspect active reversal void attempt");
+  }
+  throw new WriteError(409, "Active reversal void attempt outcome is still unknown; wait for reconciliation before retrying");
+}
+
+async function lockAndRevalidateOp(
+  tx: Tx,
+  orgId: string,
+  route: Route,
+  opWhere: ReturnType<typeof and>,
+  req: Record<string, unknown> | undefined,
+  obs: Record<string, unknown> | undefined,
+  opts: {
+    allowConfirmedUnsettled?: boolean;
+    allowPendingReversal?: boolean;
+    expectedRemoteId?: string;
+  } = {},
+) {
+  const [lockedOp] = await tx.select().from(ops).where(opWhere).for("update");
+  if (!lockedOp) throw new WriteError(404, "Payment reconciliation operation not found");
+  if (lockedOp.state === "refused") throw new WriteError(409, "Operation is already refused");
+  if (lockedOp.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR && !opts.allowPendingReversal) {
+    throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
+  }
+  if (opts.expectedRemoteId && lockedOp.remoteId && lockedOp.remoteId !== opts.expectedRemoteId) {
+    throw new WriteError(409, "Operation is already bound to a different provider reference");
+  }
+  if (lockedOp.state === "confirmed" && lockedOp.nextDueAt === null) {
+    const unsettled = opts.allowConfirmedUnsettled
+      ? await findUnsettledOpenCheckout(tx, orgId, route, lockedOp, req, obs)
+      : null;
+    if (!unsettled) throw new WriteError(409, "Operation is already confirmed and settled");
+  }
+  return lockedOp;
+}
+
 export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
   return {
     "cm.payment.reconciliation_resolve": personOnly("resolve a payment reconciliation item", async ({ db, orgId, requestId, requester }, params) => {
@@ -629,105 +1259,94 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           throw new WriteError(409, `Refund is already ${refund.status}`);
         }
         const captureId = order.providerChargeId ?? refund.providerPaymentId;
-        if (resolution === "confirm") {
-          const refId = providerReferenceId ?? refund.providerRefundId;
-          const providerPaymentId = refund.providerPaymentId;
-          if (!refId || !providerPaymentId || !captureId) {
-            throw new WriteError(409, "Pending refund lacks provider reference identity");
+        const refId = providerReferenceId ?? refund.providerRefundId;
+        const providerPaymentId = refund.providerPaymentId;
+        if (resolution !== "confirm" && resolution !== "mark_failed") {
+          throw new WriteError(409, `${resolution} is not valid for a pending external refund`);
+        }
+        if (!refId || !providerPaymentId || !captureId) {
+          throw new WriteError(409, "Pending refund lacks provider reference identity");
+        }
+        if (refund.providerRefundId && providerReferenceId && refund.providerRefundId !== providerReferenceId) {
+          throw new WriteError(409, "Pending refund is already bound to a different provider reference");
+        }
+        const gateway = await resolveGateway(db, deps, route);
+        const expectedAmount: Amount = { currency: order.currency, minor: refund.amountMinor };
+        const verified = await verifyLiveRefund(gateway, route, { refId, captureId, providerPaymentId, amount: expectedAmount });
+
+        const targetStatus = resolution === "confirm" ? "succeeded" : "failed";
+        if (!verified || verified.status !== targetStatus) {
+          throw new WriteError(
+            409,
+            `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot ${resolution === "confirm" ? "confirm" : "mark failed"}`,
+          );
+        }
+        const body = {
+          ok: true as const,
+          operationId,
+          provider: route.paymentProvider,
+          resolution,
+          state: resolution === "confirm" ? "confirmed" : "refused",
+          providerReferenceId: refId,
+          resolvedBy,
+          resolvedAt: resolvedAt.toISOString(),
+        };
+        await withTx(db, async (tx) => {
+          await tx.select({ id: orders.id }).from(orders)
+            .where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).for("update");
+          const [lockedRefund] = await tx.select().from(refunds)
+            .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id))).for("update");
+          if (!lockedRefund) throw new WriteError(404, "Pending refund not found");
+          if (lockedRefund.status !== "pending") throw new WriteError(409, `Refund is already ${lockedRefund.status}`);
+          if (lockedRefund.providerRefundId && lockedRefund.providerRefundId !== refId) {
+            throw new WriteError(409, "Pending refund is already bound to a different provider reference");
           }
-          const gateway = await resolveGateway(db, deps, route);
+          if (!lockedRefund.providerRefundId) {
+            await tx.update(refunds).set({ providerRefundId: refId })
+              .where(and(eq(refunds.orgId, orgId), eq(refunds.id, lockedRefund.id), isNull(refunds.providerRefundId)));
+          }
+          await recordAuditSnapshot(tx, order.currency, route.paymentProvider, refId, {
+            verifiedProviderStatus: verified.status,
+          });
           if (route.paymentProvider === "paypal") {
-            if (!gateway || !isPayPalGateway(gateway)) throw new WriteError(503, "PayPal gateway unavailable for reconciliation");
-            const live = await gateway.retrieveRefund(refId, captureId, { currency: order.currency, minor: refund.amountMinor }, callOpts);
-            if (!live.ok) throw new WriteError(live.error.kind === "retryable" ? 502 : 409, "Could not verify refund with PayPal");
-            if (!live.value || live.value.status !== "succeeded") {
-              throw new WriteError(409, `PayPal refund is ${live.value?.status ?? "missing"}, cannot confirm`);
-            }
+            await tx.insert(snapshots).values({
+              orgId,
+              id: paypalExternalRefundSnapshotId(route, refId, targetStatus),
+              money: {
+                kind: "paypal_external_refund_observation",
+                value: serializePayPalOperation({ id: refId, paymentId: captureId, amount: expectedAmount, status: targetStatus }),
+                observedAt: resolvedAt.toISOString(),
+              },
+              currency: order.currency,
+              lines: [],
+              tax: {},
+              createdAt: resolvedAt,
+            }).onConflictDoNothing();
           }
-          const body = {
-            ok: true as const,
-            operationId,
-            provider: route.paymentProvider,
-            resolution,
-            state: "confirmed",
-            providerReferenceId: refId,
-            resolvedBy,
-            resolvedAt: resolvedAt.toISOString(),
-          };
-          await withTx(db, async tx => {
-            await recordAuditSnapshot(tx, order.currency, route.paymentProvider, refId);
-            if (route.paymentProvider === "paypal") {
-              await tx.insert(snapshots).values({
-                orgId,
-                id: paypalExternalRefundSnapshotId(route, refId, "succeeded"),
-                money: {
-                  kind: "paypal_external_refund_observation",
-                  value: serializePayPalOperation({ id: refId, paymentId: captureId, amount: { currency: order.currency, minor: refund.amountMinor }, status: "succeeded" }),
-                  observedAt: resolvedAt.toISOString(),
-                },
-                currency: order.currency,
-                lines: [],
-                tax: {},
-                createdAt: resolvedAt,
-              }).onConflictDoNothing();
-            }
-            await settleDirectRefund(tx, {
-              kind: "refund",
-              route,
-              version: 1,
-              eventId: `reconcile:${requestId}`,
-              occurredAt: resolvedAt.toISOString(),
-              providerPaymentId,
-              providerChargeId: captureId,
-              providerRefundId: refId,
-              refund: { id: refId, paymentId: providerPaymentId, amount: { currency: order.currency, minor: refund.amountMinor }, status: "succeeded" },
-            }, resolvedAt);
-            await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
-          }, { orgId });
-          return { status: 200, body };
-        }
-        if (resolution === "mark_failed") {
-          const refId = providerReferenceId ?? refund.providerRefundId ?? null;
-          const body = {
-            ok: true as const,
-            operationId,
-            provider: route.paymentProvider,
-            resolution,
-            state: "refused",
-            providerReferenceId: refId,
-            resolvedBy,
-            resolvedAt: resolvedAt.toISOString(),
-          };
-          await withTx(db, async tx => {
-            await recordAuditSnapshot(tx, order.currency, route.paymentProvider, refId);
-            if (refId && refund.providerPaymentId) {
-              await settleDirectRefund(tx, {
-                kind: "refund",
-                route,
-                version: 1,
-                eventId: `reconcile:${requestId}`,
-                occurredAt: resolvedAt.toISOString(),
-                providerPaymentId: refund.providerPaymentId,
-                providerChargeId: captureId ?? undefined,
-                providerRefundId: refId,
-                refund: { id: refId, paymentId: refund.providerPaymentId, amount: { currency: order.currency, minor: refund.amountMinor }, status: "failed" },
-              }, resolvedAt);
-            } else {
-              await tx.update(refunds).set({ status: "failed", version: sql`${refunds.version} + 1` })
-                .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), eq(refunds.status, "pending")));
-            }
-            await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
-          }, { orgId });
-          return { status: 200, body };
-        }
-        throw new WriteError(409, `${resolution} is not valid for a pending external refund`);
+          await settleDirectRefund(tx, {
+            kind: "refund",
+            route,
+            version: 1,
+            eventId: `reconcile:${requestId}`,
+            occurredAt: resolvedAt.toISOString(),
+            providerPaymentId,
+            providerChargeId: captureId,
+            providerRefundId: refId,
+            refund: { id: refId, paymentId: providerPaymentId, amount: expectedAmount, status: targetStatus },
+          }, resolvedAt);
+          await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
+        }, { orgId });
+        return { status: 200, body };
       }
 
       const { op, route, req, obs } = target;
       if (op.state === "refused") {
         throw new WriteError(409, "Operation is already refused");
       }
-      if (op.state === "confirmed" && op.nextDueAt === null) {
+      const initialUnsettledCheckout = op.state === "confirmed" && op.operation === "confirm"
+        ? await findUnsettledOpenCheckout(db, orgId, route, op, req, obs)
+        : null;
+      if (op.state === "confirmed" && op.nextDueAt === null && !initialUnsettledCheckout) {
         throw new WriteError(409, "Operation is already confirmed and settled");
       }
       const opWhere = and(
@@ -780,7 +1399,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           resolvedBy,
           resolvedAt: resolvedAt.toISOString(),
         };
-        await withTx(db, async tx => {
+        await withTx(db, async (tx) => {
           await recordAuditSnapshot(tx, bound.value.amount.currency, route.paymentProvider, bound.value.id, {
             operationKey: op.operationKey,
             refundStatus: bound.value.status,
@@ -794,10 +1413,118 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
           throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
         }
+        if (op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
+          throw new WriteError(409, "Payment was already reversed; retry checkout release instead of confirming");
+        }
+
+        if (op.operation === "refund" && op.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR) {
+          const refId = providerReferenceId ?? op.remoteId;
+          if (!refId) throw new WriteError(409, "Late credit finding lacks provider refund reference");
+          if (op.remoteId && providerReferenceId && op.remoteId !== providerReferenceId) {
+            throw new WriteError(409, "Provider refund reference does not match late credit finding");
+          }
+          const [priorRow] = await db.select({ refund: refunds, order: orders })
+            .from(refunds)
+            .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+            .where(and(
+              eq(refunds.orgId, orgId),
+              eq(refunds.paymentProvider, route.paymentProvider),
+              eq(refunds.providerAccountId, route.accountId),
+              eq(refunds.merchantAccountId, route.merchantAccountId),
+              eq(refunds.providerRefundId, refId),
+            ))
+            .limit(1);
+          if (!priorRow || !priorRow.refund.providerPaymentId) {
+            throw new WriteError(409, "Linked failed refund record not found");
+          }
+          const captureId = priorRow.order.providerChargeId ?? priorRow.refund.providerPaymentId;
+          const expectedAmount: Amount = { currency: priorRow.order.currency, minor: priorRow.refund.amountMinor };
+          const gateway = await resolveGateway(db, deps, route);
+          const verified = await verifyLiveRefund(gateway, route, {
+            refId,
+            captureId,
+            providerPaymentId: priorRow.refund.providerPaymentId,
+            amount: expectedAmount,
+          });
+          if (!verified || verified.status !== "succeeded") {
+            throw new WriteError(409, `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot confirm late credit`);
+          }
+          const body = {
+            ok: true as const,
+            operationId,
+            provider: route.paymentProvider,
+            resolution,
+            state: "confirmed",
+            providerReferenceId: verified.id,
+            resolvedBy,
+            resolvedAt: resolvedAt.toISOString(),
+          };
+          await withTx(db, async (tx) => {
+            const [lockedOrder] = await tx.select().from(orders)
+              .where(and(eq(orders.orgId, orgId), eq(orders.id, priorRow.order.id))).for("update");
+            const [lockedRefund] = await tx.select().from(refunds)
+              .where(and(eq(refunds.orgId, orgId), eq(refunds.id, priorRow.refund.id))).for("update");
+            await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, { expectedRemoteId: verified.id });
+            if (!lockedOrder || !lockedRefund) throw new WriteError(409, "Linked refund or order no longer exists");
+            if (lockedRefund.status === "failed") {
+              const refundedMinor = sumMinor([lockedOrder.refundedMinor, expectedAmount.minor]);
+              if (refundedMinor > lockedOrder.capturedMinor) {
+                throw new WriteError(409, "Confirmed late credit exceeds order captured amount");
+              }
+              const financialStatus = refundedMinor === 0n ? "paid" : refundedMinor === lockedOrder.capturedMinor ? "refunded" : "partially_refunded";
+              await tx.update(refunds).set({ status: "succeeded", version: sql`${refunds.version} + 1` })
+                .where(and(eq(refunds.orgId, orgId), eq(refunds.id, lockedRefund.id)));
+              await tx.insert(paymentTransactions).values({
+                orgId,
+                id: randomUUIDv7(),
+                orderId: lockedOrder.id,
+                provider: route.paymentProvider,
+                providerAccountId: route.accountId,
+                merchantAccountId: route.merchantAccountId,
+                providerPaymentId: priorRow.refund.providerPaymentId,
+                providerChargeId: captureId,
+                providerObjectId: verified.id,
+                providerEventId: `reconcile:${requestId}`,
+                kind: "refund",
+                status: "succeeded",
+                amountMinor: expectedAmount.minor,
+                currency: lockedOrder.currency,
+                providerCurrency: lockedOrder.currency,
+                createdAt: resolvedAt,
+              });
+              const [updatedOrder] = await tx.update(orders).set({
+                refundedMinor,
+                updatedAt: resolvedAt,
+                version: sql`${orders.version} + 1`,
+                ...(["paid", "partially_refunded", "refunded"].includes(lockedOrder.financialStatus) ? { financialStatus } : {}),
+              }).where(and(eq(orders.orgId, orgId), eq(orders.id, lockedOrder.id))).returning();
+              await disableRefundedProductCards(tx, orgId, lockedOrder.id, financialStatus === "refunded");
+              if (updatedOrder) await applyPendingRestockInTx(tx, orgId, updatedOrder, lockedRefund.id, resolvedAt);
+            }
+            await recordAuditSnapshot(tx, expectedAmount.currency, route.paymentProvider, verified.id, {
+              operationKey: op.operationKey,
+              lateCreditResolved: true,
+              verifiedProviderStatus: verified.status,
+            });
+            await tx.update(ops).set({
+              state: "confirmed",
+              remoteId: verified.id,
+              lastErrorCode: null,
+              leaseUntil: null,
+              nextDueAt: null,
+              updatedAt: resolvedAt,
+            }).where(opWhere);
+            await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
+          }, { orgId });
+          return { status: 200, body };
+        }
+
         if (route.paymentProvider === "paypal" && op.operation === "confirm") {
           const gateway = await resolveGateway(db, deps, route);
           if (!gateway || !isPayPalGateway(gateway)) throw new WriteError(503, "PayPal gateway unavailable for reconciliation");
-          const sessionId = typeof req?.sessionId === "string" ? req.sessionId : null;
+          const sessionId = (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : null)
+            ?? initialUnsettledCheckout?.providerSessionId
+            ?? null;
           if (!sessionId) throw new WriteError(409, "PayPal session identity missing on operation");
           const live = await gateway.retrieveSessionStatus(sessionId, callOpts);
           if (!live.ok) throw new WriteError(live.error.kind === "retryable" ? 502 : 409, "Could not retrieve PayPal order");
@@ -818,21 +1545,63 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             resolvedBy,
             resolvedAt: resolvedAt.toISOString(),
           };
-          await withTx(db, async tx => {
-            await recordAuditSnapshot(tx, payment.amount.currency, route.paymentProvider, payment.paymentId, {
-              operationKey: op.operationKey,
+          await withTx(db, async (tx) => {
+            const targetCheckoutId = UUID_RE.test(payment.checkoutId) ? payment.checkoutId : initialUnsettledCheckout?.id ?? null;
+            // Global lock order: orders -> provider_operations -> checkouts.
+            const orderMatchers = [
+              ...(targetCheckoutId ? [eq(orders.checkoutId, targetCheckoutId)] : []),
+              eq(orders.providerPaymentId, payment.paymentId!),
+              ...(payment.chargeId ? [eq(orders.providerChargeId, payment.chargeId)] : []),
+              eq(orders.providerSessionId, sessionId),
+            ];
+            await tx.select({ id: orders.id }).from(orders).where(and(
+              eq(orders.orgId, orgId),
+              eq(orders.paymentProvider, "paypal"),
+              eq(orders.providerAccountId, route.accountId),
+              eq(orders.merchantAccountId, route.merchantAccountId),
+              or(...orderMatchers),
+            )).orderBy(orders.id).for("update");
+            const lockedOp = await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
+              allowConfirmedUnsettled: true,
+              expectedRemoteId: payment.paymentId!,
             });
             await tx.update(ops).set({
               state: "confirmed",
               remoteId: payment.paymentId,
               lastErrorCode: null,
               leaseUntil: null,
-              nextDueAt: null,
+              nextDueAt: resolvedAt,
               updatedAt: resolvedAt,
             }).where(opWhere);
-            if (UUID_RE.test(payment.checkoutId)) {
-              await applyGatewayCheckout(tx, route, payment, resolvedAt, { shippingVerified: true });
+            if (targetCheckoutId) {
+              const [existingChk] = await tx.select({ id: checkouts.id }).from(checkouts).where(and(
+                eq(checkouts.orgId, orgId),
+                eq(checkouts.id, targetCheckoutId),
+                eq(checkouts.paymentProvider, "paypal"),
+                eq(checkouts.providerAccountId, route.accountId),
+                eq(checkouts.merchantAccountId, route.merchantAccountId),
+              )).limit(1);
+              if (existingChk) {
+                await applyGatewayCheckout(tx, route, { ...payment, checkoutId: targetCheckoutId }, resolvedAt, { shippingVerified: true });
+              }
             }
+            const stillUnsettled = await findUnsettledOpenCheckout(
+              tx,
+              orgId,
+              route,
+              { ...lockedOp, remoteId: payment.paymentId },
+              req,
+              obs,
+              targetCheckoutId,
+            );
+            await tx.update(ops).set({
+              nextDueAt: stillUnsettled ? resolvedAt : null,
+              updatedAt: resolvedAt,
+            }).where(opWhere);
+            await recordAuditSnapshot(tx, payment.amount.currency, route.paymentProvider, payment.paymentId, {
+              operationKey: op.operationKey,
+              localCheckoutSettled: !stillUnsettled,
+            });
             await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
           }, { orgId });
           return { status: 200, body };
@@ -861,11 +1630,8 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             resolvedBy,
             resolvedAt: resolvedAt.toISOString(),
           };
-          await withTx(db, async tx => {
-            await recordAuditSnapshot(tx, refund.amount.currency, route.paymentProvider, refund.id, {
-              operationKey: op.operationKey,
-            });
-            await recordPayPalRefundSettlement(tx, route, op, refund, resolvedAt);
+          await withTx(db, async (tx) => {
+            // Global lock order: orders -> refunds -> provider_operations.
             const [order] = await tx.select().from(orders).where(and(
               eq(orders.orgId, orgId),
               eq(orders.paymentProvider, "paypal"),
@@ -873,6 +1639,21 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               eq(orders.merchantAccountId, route.merchantAccountId),
               or(eq(orders.providerChargeId, captureId), eq(orders.providerPaymentId, captureId)),
             )).for("update");
+            if (order?.providerPaymentId) {
+              await tx.select({ id: refunds.id }).from(refunds).where(and(
+                eq(refunds.orgId, orgId),
+                eq(refunds.orderId, order.id),
+                eq(refunds.providerPaymentId, order.providerPaymentId),
+                UUID_RE.test(op.operationKey)
+                  ? or(eq(refunds.id, op.operationKey), eq(refunds.providerRefundId, refund.id))
+                  : eq(refunds.providerRefundId, refund.id),
+              )).orderBy(refunds.id).for("update");
+            }
+            await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, { expectedRemoteId: refund.id });
+            await recordAuditSnapshot(tx, refund.amount.currency, route.paymentProvider, refund.id, {
+              operationKey: op.operationKey,
+            });
+            await recordPayPalRefundSettlement(tx, route, op, refund, resolvedAt);
             if (order?.providerPaymentId) {
               if (UUID_RE.test(op.operationKey)) {
                 await tx.update(refunds).set({ providerRefundId: refund.id }).where(and(
@@ -909,8 +1690,78 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           );
         }
 
-        const refId = providerReferenceId ?? op.remoteId;
-        if (!refId) throw new UserError(400, "providerReferenceId is required to confirm an operation without a remote ID", { field: "providerReferenceId" });
+        const gateway = await resolveGateway(db, deps, route);
+        if (!gateway) {
+          throw new WriteError(503, `${route.paymentProvider} gateway unavailable for reconciliation`);
+        }
+
+        let verifiedPayment: Payment;
+        let braintreeRawStatus: string | null = null;
+        if (route.paymentProvider === "braintree" && isBraintreeGateway(gateway) && op.operation === "confirm") {
+          if (op.remoteId) {
+            const inspected = await gateway.inspect(op.remoteId, callOpts);
+            if (!inspected.ok) {
+              throw new WriteError(inspected.error.kind === "retryable" ? 502 : 409, "Could not verify Braintree payment");
+            }
+            verifiedPayment = inspected.value.payment;
+            braintreeRawStatus = inspected.value.status;
+          } else {
+            const found = await gateway.findOperation(op.operationKey, callOpts);
+            if (!found.ok) {
+              throw new WriteError(found.error.kind === "retryable" ? 502 : 409, "Could not verify Braintree payment");
+            }
+            if (!found.value || "status" in found.value) {
+              throw new WriteError(409, "Braintree payment could not be verified on this operation");
+            }
+            verifiedPayment = found.value;
+            if (verifiedPayment.paymentId) {
+              const inspected = await gateway.inspect(verifiedPayment.paymentId, callOpts);
+              if (inspected.ok) braintreeRawStatus = inspected.value.status;
+            }
+          }
+        } else {
+          const refId = providerReferenceId ?? op.remoteId;
+          let livePayment: Payment | null = null;
+          if (op.remoteId) {
+            const live = await gateway.retrievePayment(op.remoteId, callOpts);
+            if (!live.ok) {
+              throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
+            }
+            livePayment = live.value;
+          } else {
+            const found = await gateway.findOperation(op.operationKey, callOpts);
+            if (!found.ok) {
+              throw new WriteError(found.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} operation`);
+            }
+            if (found.value && !("status" in found.value)) {
+              livePayment = found.value;
+            } else if (refId) {
+              const live = await gateway.retrievePayment(refId, callOpts);
+              if (!live.ok) {
+                throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
+              }
+              livePayment = live.value;
+            }
+          }
+          if (!livePayment) {
+            throw new WriteError(409, `Could not verify ${route.paymentProvider} payment confirmation with provider`);
+          }
+          verifiedPayment = livePayment;
+        }
+
+        if (!verifiedPayment.paymentId) {
+          throw new WriteError(409, `${route.paymentProvider} payment lacks a provider payment reference`);
+        }
+        if ((op.remoteId && verifiedPayment.paymentId !== op.remoteId) ||
+            (providerReferenceId && verifiedPayment.paymentId !== providerReferenceId)) {
+          throw new WriteError(409, `${route.paymentProvider} payment reference does not match operation`);
+        }
+        const expectedStates = op.operation === "void" ? ["voided"] : ["paid", "authorized"];
+        if (!expectedStates.includes(verifiedPayment.state)) {
+          throw new WriteError(409, `${route.paymentProvider} payment state is ${verifiedPayment.state}, cannot confirm`);
+        }
+
+        const refId = verifiedPayment.paymentId;
         const body = {
           ok: true as const,
           operationId,
@@ -921,18 +1772,93 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           resolvedBy,
           resolvedAt: resolvedAt.toISOString(),
         };
-        await withTx(db, async tx => {
-          await recordAuditSnapshot(tx, auditCurrency, route.paymentProvider, refId, {
-            operationKey: op.operationKey,
+        await withTx(db, async (tx) => {
+          const targetCheckoutId = UUID_RE.test(verifiedPayment.checkoutId)
+            ? verifiedPayment.checkoutId
+            : (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : initialUnsettledCheckout?.id ?? null);
+          const targetSessionId = verifiedPayment.sessionId
+            ?? (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : initialUnsettledCheckout?.providerSessionId ?? null);
+
+          // Global lock order: orders -> provider_operations -> checkouts.
+          const orderMatchers = [
+            ...(targetCheckoutId ? [eq(orders.checkoutId, targetCheckoutId)] : []),
+            eq(orders.providerPaymentId, refId),
+            ...(verifiedPayment.chargeId ? [eq(orders.providerChargeId, verifiedPayment.chargeId)] : []),
+            ...(targetSessionId ? [eq(orders.providerSessionId, targetSessionId)] : []),
+          ];
+          await tx.select({ id: orders.id }).from(orders).where(and(
+            eq(orders.orgId, orgId),
+            eq(orders.paymentProvider, route.paymentProvider),
+            eq(orders.providerAccountId, route.accountId),
+            eq(orders.merchantAccountId, route.merchantAccountId),
+            or(...orderMatchers),
+          )).orderBy(orders.id).for("update");
+
+          const lockedOp = await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
+            allowConfirmedUnsettled: op.operation === "confirm",
+            expectedRemoteId: refId,
           });
           await tx.update(ops).set({
             state: "confirmed",
             remoteId: refId,
             lastErrorCode: null,
             leaseUntil: null,
-            nextDueAt: null,
+            nextDueAt: resolvedAt,
             updatedAt: resolvedAt,
           }).where(opWhere);
+
+          if (op.operation === "confirm") {
+            if (targetCheckoutId && targetSessionId && ["braintree", "nmi", "authorizenet"].includes(route.paymentProvider)) {
+              await tx.update(checkouts).set({ providerPaymentId: refId }).where(and(
+                eq(checkouts.orgId, orgId),
+                eq(checkouts.id, targetCheckoutId),
+                eq(checkouts.paymentProvider, route.paymentProvider),
+                eq(checkouts.providerAccountId, route.accountId),
+                eq(checkouts.merchantAccountId, route.merchantAccountId),
+                eq(checkouts.providerSessionId, targetSessionId),
+                isNull(checkouts.providerPaymentId),
+              ));
+              const settlementPayment: Payment = { ...verifiedPayment, checkoutId: targetCheckoutId, sessionId: targetSessionId };
+              if (route.paymentProvider === "braintree") {
+                await settleBraintreeCheckout(tx, route, settlementPayment, resolvedAt);
+              } else {
+                await applyGatewayCheckout(tx, route, settlementPayment, resolvedAt);
+              }
+            }
+            const stillUnsettled = await findUnsettledOpenCheckout(
+              tx,
+              orgId,
+              route,
+              { ...lockedOp, remoteId: refId },
+              req,
+              obs,
+              targetCheckoutId,
+            );
+            const keepPolling = Boolean(
+              stillUnsettled
+              || verifiedPayment.settlementPending
+              || (route.paymentProvider === "braintree" && braintreeRawStatus !== "settled"),
+            );
+            await tx.update(ops).set({
+              nextDueAt: keepPolling ? resolvedAt : null,
+              updatedAt: resolvedAt,
+            }).where(opWhere);
+            await recordAuditSnapshot(tx, verifiedPayment.amount.currency, route.paymentProvider, refId, {
+              operationKey: op.operationKey,
+              localCheckoutSettled: !stillUnsettled,
+            });
+          } else {
+            if (op.operation === "capture" || op.operation === "void") {
+              await reconcileManualCheckout(tx, route, verifiedPayment, resolvedAt);
+            }
+            await tx.update(ops).set({
+              nextDueAt: verifiedPayment.settlementPending ? resolvedAt : null,
+              updatedAt: resolvedAt,
+            }).where(opWhere);
+            await recordAuditSnapshot(tx, verifiedPayment.amount.currency, route.paymentProvider, refId, {
+              operationKey: op.operationKey,
+            });
+          }
           await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
         }, { orgId });
         return { status: 200, body };
@@ -942,43 +1868,98 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (op.operation !== "confirm") {
           throw new WriteError(409, "refund_or_void is only valid for payment confirm operations");
         }
-        const paymentRef = op.remoteId ?? providerReferenceId;
-        if (!paymentRef) throw new WriteError(409, "No provider payment reference is recorded on this operation");
         const gateway = await resolveGateway(db, deps, route);
         if (!gateway) throw new WriteError(503, `${route.paymentProvider} gateway unavailable for reconciliation`);
+
+        let paymentRef = op.remoteId ?? providerReferenceId ?? null;
+        if (!op.remoteId && route.paymentProvider === "braintree" && isBraintreeGateway(gateway)) {
+          const recovered = await gateway.findOperation(op.operationKey, callOpts);
+          if (!recovered.ok) {
+            throw new WriteError(recovered.error.kind === "retryable" ? 502 : 409, "Could not inspect Braintree payment");
+          }
+          if (recovered.value && !("status" in recovered.value) && recovered.value.paymentId) {
+            if (providerReferenceId && recovered.value.paymentId !== providerReferenceId) {
+              throw new WriteError(409, "Braintree payment reference does not match operation");
+            }
+            paymentRef = recovered.value.paymentId;
+          }
+        }
+        if (!paymentRef) throw new WriteError(409, "No provider payment reference is recorded on this operation");
 
         const live = await gateway.retrievePayment(paymentRef, callOpts);
         if (!live.ok) throw new WriteError(live.error.kind === "retryable" ? 502 : 409, "Could not inspect provider payment");
         if (live.value.state === "processing") {
           throw new WriteError(409, "Payment capture is still pending; wait for settlement before refunding");
         }
-        const refundOperationKey = op.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR
-          ? `recon_refund_${op.operationKey}_${requestId.replaceAll("-", "").slice(0, 8)}`
-          : `recon_refund_${op.operationKey}`;
+
         let reversalRef: string = paymentRef;
         let reversalCode = "reconciled_voided";
         let reversalPending = false;
+        let reversalAttempt: number | undefined;
+        let reversalKey: string | undefined;
+
         if (live.value.state === "authorized") {
-          const voided = await gateway.void({ key: `recon_void_${op.operationKey}`, paymentId: paymentRef }, callOpts);
-          if (!voided.ok) throw new WriteError(voided.error.kind === "retryable" ? 502 : 409, "Provider void failed");
-          reversalRef = voided.value.paymentId ?? paymentRef;
+          const voidPlan = await planReversalVoidAttempt(db, route, op, gateway);
+          reversalAttempt = voidPlan.attempt;
+          reversalKey = voidPlan.key;
+          if (voidPlan.kind === "resolved") {
+            reversalRef = voidPlan.paymentId;
+          } else {
+            const voided = await gateway.void({ key: voidPlan.key, paymentId: paymentRef }, callOpts);
+            if (!voided.ok) throw new WriteError(voided.error.kind === "retryable" ? 502 : 409, "Provider void failed");
+            reversalRef = voided.value.paymentId ?? paymentRef;
+          }
           reversalCode = "reconciled_voided";
         } else if (live.value.state === "paid") {
-          const refunded = await gateway.refund({
-            key: refundOperationKey,
-            paymentId: paymentRef,
-            amount: live.value.amount,
-          }, callOpts);
-          if (!refunded.ok) throw new WriteError(refunded.error.kind === "retryable" ? 502 : 409, "Provider refund failed");
-          if (refunded.value.status === "failed") {
-            throw new WriteError(409, "Provider refund failed");
-          }
-          reversalRef = refunded.value.id;
-          if (refunded.value.status === "pending") {
-            reversalPending = true;
-            reversalCode = RECONCILED_REFUND_PENDING_ERROR;
+          const refundPlan = await planReversalRefundAttempt(db, route, op, gateway);
+          reversalAttempt = refundPlan.attempt;
+          reversalKey = refundPlan.key;
+          if (refundPlan.kind === "resolved") {
+            reversalRef = refundPlan.refund.id;
+            if (refundPlan.refund.status === "pending") {
+              reversalPending = true;
+              reversalCode = RECONCILED_REFUND_PENDING_ERROR;
+            } else {
+              reversalCode = "reconciled_refunded";
+            }
           } else {
-            reversalCode = "reconciled_refunded";
+            const refunded = await gateway.refund({
+              key: refundPlan.key,
+              paymentId: paymentRef,
+              amount: live.value.amount,
+            }, callOpts);
+            if (!refunded.ok) throw new WriteError(refunded.error.kind === "retryable" ? 502 : 409, "Provider refund failed");
+            if (refunded.value.status === "failed") {
+              await withTx(db, async (tx) => {
+                await tx.insert(snapshots).values({
+                  orgId,
+                  id: reconciliationReversalAttemptSnapshotId(op.requestDigest, refundPlan.attempt),
+                  money: {
+                    kind: "payment_reconciliation_reversal_attempt",
+                    operationKey: op.operationKey,
+                    provider: route.paymentProvider,
+                    paymentReferenceId: paymentRef,
+                    reversalAttempt: refundPlan.attempt,
+                    refundOperationKey: refundPlan.key,
+                    providerReferenceId: refunded.value.id,
+                    status: "failed",
+                    recordedAt: resolvedAt.toISOString(),
+                  },
+                  currency: live.value.amount.currency,
+                  lines: [],
+                  tax: {},
+                  createdAt: resolvedAt,
+                }).onConflictDoNothing();
+              }, { orgId });
+              throw new WriteError(409, "Provider refund failed");
+            }
+            reversalRef = refunded.value.id;
+            if (refunded.value.status === "pending") {
+              reversalPending = true;
+              reversalCode = RECONCILED_REFUND_PENDING_ERROR;
+            } else {
+              reversalCode = "reconciled_refunded";
+            }
           }
         } else if (!["voided", "declined", "expired"].includes(live.value.state)) {
           throw new WriteError(409, `Cannot reverse payment in state ${live.value.state}`);
@@ -986,7 +1967,9 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
 
         const checkoutId = (typeof live.value.checkoutId === "string" && UUID_RE.test(live.value.checkoutId) ? live.value.checkoutId : null)
           ?? (typeof obs?.checkoutId === "string" && UUID_RE.test(obs.checkoutId) ? obs.checkoutId : null)
-          ?? (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null);
+          ?? (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null)
+          ?? initialUnsettledCheckout?.id
+          ?? null;
 
         if (reversalPending) {
           const body = {
@@ -999,12 +1982,17 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             resolvedBy,
             resolvedAt: resolvedAt.toISOString(),
           };
-          await withTx(db, async tx => {
+          await withTx(db, async (tx) => {
+            await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
+              allowConfirmedUnsettled: true,
+              allowPendingReversal: true,
+            });
             await recordAuditSnapshot(tx, live.value.amount.currency, route.paymentProvider, reversalRef, {
               operationKey: op.operationKey,
               paymentReferenceId: paymentRef,
               reversalCode,
-              refundOperationKey,
+              reversalAttempt,
+              refundOperationKey: reversalKey,
               refundStatus: "pending",
               checkoutId,
               pollNextDueAt: resolvedAt.toISOString(),
@@ -1023,7 +2011,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           return { status: 200, body };
         }
 
-        const body = {
+        const baseResponseBody = {
           ok: true as const,
           operationId,
           provider: route.paymentProvider,
@@ -1033,29 +2021,121 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           resolvedBy,
           resolvedAt: resolvedAt.toISOString(),
         };
-        await withTx(db, async tx => {
-          await recordAuditSnapshot(tx, live.value.amount.currency, route.paymentProvider, reversalRef, {
-            operationKey: op.operationKey,
-            paymentReferenceId: paymentRef,
-            reversalCode,
+        let responseBody: {
+          ok: true;
+          operationId: string;
+          provider: PaymentProviderId;
+          resolution: ReconciliationResolution;
+          state: string;
+          providerReferenceId: string;
+          resolvedBy: string;
+          resolvedAt: string;
+          checkoutReleased?: boolean;
+        } = baseResponseBody;
+        const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
+        const runReversalTx = () => withTx(db, async (tx) => {
+          responseBody = baseResponseBody;
+          // Global lock order: orders -> provider_operations -> (customers -> carts ->) checkouts.
+          const [placedOrder] = checkoutId
+            ? await tx.select().from(orders)
+              .where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, checkoutId))).for("update")
+            : [];
+          await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
+            allowConfirmedUnsettled: true,
+            allowPendingReversal: true,
           });
-          if (checkoutId) {
-            await releaseCheckout(tx, orgId, checkoutId, undefined, undefined, paymentRef);
-          }
           await tx.update(ops).set({
             state: "refused",
+            remoteId: op.remoteId ?? paymentRef,
             lastErrorCode: reversalCode,
             leaseUntil: null,
             nextDueAt: null,
             updatedAt: resolvedAt,
           }).where(opWhere);
-          await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
+
+          let checkoutReleased = true;
+          let orderAlreadyPlaced = false;
+          if (checkoutId) {
+            const [chkRow] = route.paymentProvider === "paypal"
+              ? await tx.select({
+                providerSessionId: checkouts.providerSessionId,
+                providerPaymentId: checkouts.providerPaymentId,
+              }).from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId))).limit(1)
+              : [];
+            const releaseSessionId = (typeof live.value.sessionId === "string" && live.value.sessionId ? live.value.sessionId : null)
+              ?? (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : null)
+              ?? initialUnsettledCheckout?.providerSessionId
+              ?? chkRow?.providerSessionId
+              ?? null;
+            const releaseExpect = route.paymentProvider === "paypal" && !chkRow?.providerPaymentId
+              ? {
+                stripeSessionId: releaseSessionId,
+                route: {
+                  paymentProvider: route.paymentProvider,
+                  providerAccountId: route.accountId,
+                  merchantAccountId: route.merchantAccountId,
+                },
+                paypalRefused: true,
+              }
+              : undefined;
+            const released = await releaseCheckout(tx, orgId, checkoutId, releaseExpect, undefined, paymentRef);
+            if (!released) {
+              const [chk] = await tx.select({ status: checkouts.status }).from(checkouts)
+                .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId))).limit(1);
+              if (chk?.status === "open") {
+                checkoutReleased = false;
+                logger.warn("reconciliation.checkout_release_failed", {
+                  orgId,
+                  provider: route.paymentProvider,
+                  operationKey: op.operationKey,
+                  checkoutId,
+                  paymentRef,
+                });
+                await tx.update(ops).set({
+                  state: "unknown",
+                  lastErrorCode: CHECKOUT_RELEASE_FAILED_ERROR,
+                  leaseUntil: null,
+                  nextDueAt: resolvedAt,
+                  updatedAt: resolvedAt,
+                }).where(opWhere);
+                responseBody = {
+                  ...baseResponseBody,
+                  state: "reconciling",
+                  checkoutReleased: false,
+                };
+              } else if (chk?.status === "completed") {
+                if (!placedOrder) throw ORDER_PLACED_RETRY;
+                orderAlreadyPlaced = true;
+                const prefix = `${route.paymentProvider} payment reversed after order placement`;
+                await editFlag(tx, placedOrder, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), resolvedAt);
+              }
+            }
+          }
+          await recordAuditSnapshot(tx, live.value.amount.currency, route.paymentProvider, reversalRef, {
+            operationKey: op.operationKey,
+            paymentReferenceId: paymentRef,
+            reversalCode,
+            ...(reversalAttempt !== undefined ? { reversalAttempt } : {}),
+            ...(reversalKey ? { reversalOperationKey: reversalKey } : {}),
+            checkoutReleased,
+            ...(orderAlreadyPlaced ? { orderAlreadyPlaced: true } : {}),
+          });
+          await storeExecutionResult(tx, orgId, requestId, { status: 200, body: responseBody });
         }, { orgId });
-        return { status: 200, body };
+        try {
+          await runReversalTx();
+        } catch (err) {
+          if (err !== ORDER_PLACED_RETRY) throw err;
+          await runReversalTx();
+        }
+        return { status: 200, body: responseBody };
       }
 
       if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
         throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
+      }
+      if (op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
+        throw new WriteError(409, "Checkout release is pending retry; use refund_or_void to retry release");
       }
       if (["confirm", "capture", "authorize"].includes(op.operation) && op.remoteId) {
         const gateway = await resolveGateway(db, deps, route);
@@ -1076,6 +2156,61 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           );
         }
       }
+      if ((op.operation === "refund" || op.operation === "refund_poll") &&
+          (route.paymentProvider === "paypal" || route.paymentProvider === "braintree")) {
+        const gateway = await resolveGateway(db, deps, route);
+        const refIdForCheck = providerReferenceId ?? op.remoteId;
+        if (refIdForCheck) {
+          const [linkedRow] = await db.select({ refund: refunds, order: orders })
+            .from(refunds)
+            .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+            .where(and(
+              eq(refunds.orgId, orgId),
+              eq(refunds.paymentProvider, route.paymentProvider),
+              eq(refunds.providerAccountId, route.accountId),
+              eq(refunds.merchantAccountId, route.merchantAccountId),
+              or(
+                eq(refunds.providerRefundId, refIdForCheck),
+                ...(UUID_RE.test(op.operationKey) ? [eq(refunds.id, op.operationKey)] : []),
+              ),
+            ))
+            .limit(1);
+          const extracted = extractAmountAndCurrency(req, obs);
+          const parentId = (typeof req?.parentId === "string" && req.parentId ? req.parentId : null)
+            ?? (typeof req?.paymentId === "string" && req.paymentId ? req.paymentId : null)
+            ?? linkedRow?.refund.providerPaymentId
+            ?? null;
+          const captureId = linkedRow?.order.providerChargeId ?? parentId;
+          const amtMinor = extracted.amountMinor ?? (linkedRow ? String(linkedRow.refund.amountMinor) : null);
+          const amtCurrency = extracted.currency ?? linkedRow?.order.currency ?? null;
+          if (!parentId || !captureId || !amtMinor || !amtCurrency) {
+            throw new WriteError(409, `Cannot verify ${route.paymentProvider} refund failure without parent payment and amount`);
+          }
+          const verified = await verifyLiveRefund(gateway, route, {
+            refId: refIdForCheck,
+            captureId,
+            providerPaymentId: parentId,
+            amount: { currency: amtCurrency, minor: BigInt(amtMinor) },
+          });
+          if (!verified || verified.status !== "failed") {
+            throw new WriteError(409, `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot mark failed`);
+          }
+        } else {
+          if (!gateway) {
+            throw new WriteError(503, `${route.paymentProvider} gateway unavailable to verify refund state before marking failed`);
+          }
+          const found = await gateway.findOperation(op.operationKey, callOpts);
+          if (!found.ok) {
+            throw new WriteError(
+              found.error.kind === "retryable" ? 502 : 409,
+              `Could not verify ${route.paymentProvider} refund state before marking failed`,
+            );
+          }
+          if (found.value && "status" in found.value && found.value.status !== "failed") {
+            throw new WriteError(409, `${route.paymentProvider} refund is ${found.value.status}, cannot mark failed`);
+          }
+        }
+      }
       const refId = providerReferenceId ?? op.remoteId ?? null;
       const body = {
         ok: true as const,
@@ -1087,7 +2222,27 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         resolvedBy,
         resolvedAt: resolvedAt.toISOString(),
       };
-      await withTx(db, async tx => {
+      await withTx(db, async (tx) => {
+        // Global lock order: orders -> refunds -> provider_operations.
+        let lockedOrd: typeof orders.$inferSelect | undefined;
+        let lockedPendingRefund: typeof refunds.$inferSelect | undefined;
+        if (op.operation === "refund" && UUID_RE.test(op.operationKey)) {
+          const [pendingRefund] = await tx.select({ orderId: refunds.orderId }).from(refunds).where(and(
+            eq(refunds.orgId, orgId),
+            eq(refunds.id, op.operationKey),
+            eq(refunds.status, "pending"),
+          )).limit(1);
+          if (pendingRefund) {
+            [lockedOrd] = await tx.select().from(orders)
+              .where(and(eq(orders.orgId, orgId), eq(orders.id, pendingRefund.orderId))).for("update");
+            [lockedPendingRefund] = await tx.select().from(refunds).where(and(
+              eq(refunds.orgId, orgId),
+              eq(refunds.id, op.operationKey),
+              eq(refunds.status, "pending"),
+            )).for("update");
+          }
+        }
+        await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs);
         await recordAuditSnapshot(tx, auditCurrency, route.paymentProvider, refId, {
           operationKey: op.operationKey,
         });
@@ -1098,26 +2253,23 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           nextDueAt: null,
           updatedAt: resolvedAt,
         }).where(opWhere);
-        if (op.operation === "refund" && UUID_RE.test(op.operationKey)) {
+        if (lockedPendingRefund) {
           const [failedRefund] = await tx.update(refunds).set({
             status: "failed",
             version: sql`${refunds.version} + 1`,
           }).where(and(
             eq(refunds.orgId, orgId),
-            eq(refunds.id, op.operationKey),
+            eq(refunds.id, lockedPendingRefund.id),
             eq(refunds.status, "pending"),
           )).returning();
-          if (failedRefund) {
+          if (failedRefund && lockedOrd) {
             const [hadCancel] = await tx.select({ id: refundLines.orderLineId }).from(refundLines).where(and(
               eq(refundLines.orgId, orgId),
               eq(refundLines.orderId, failedRefund.orderId),
               eq(refundLines.restockType, "CANCEL"),
               eq(refundLines.refundId, failedRefund.id),
             )).limit(1);
-            if (hadCancel) {
-              const [ord] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, failedRefund.orderId))).for("update");
-              if (ord) await refreshFulfillmentState(tx, ord, resolvedAt);
-            }
+            if (hadCancel) await refreshFulfillmentState(tx, lockedOrd, resolvedAt);
           }
         }
         await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
@@ -1147,6 +2299,19 @@ function parseEnumFilter<T extends string>(raw: string | undefined, allowed: rea
   return value as T;
 }
 
+function parseLimitFilter(raw: string | undefined): number | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (!/^\d+$/.test(value)) {
+    throw new UserError(400, `limit must be an integer between 1 and ${MAX_LIST_LIMIT}`, { field: "limit" });
+  }
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_LIST_LIMIT) {
+    throw new UserError(400, `limit must be an integer between 1 and ${MAX_LIST_LIMIT}`, { field: "limit" });
+  }
+  return parsed;
+}
+
 export function paymentReconciliationRoutes(db: Db, rt: GovRuntime): Hono {
   const app = new Hono();
   const basePath = "/admin/v1/orgs/:orgId/payments/reconciliation";
@@ -1156,7 +2321,11 @@ export function paymentReconciliationRoutes(db: Db, rt: GovRuntime): Hono {
       const orgId = uuid(c.req.param("orgId"), "orgId");
       const provider = parseEnumFilter(c.req.query("provider"), PROVIDERS, "provider");
       const state = parseEnumFilter(c.req.query("state"), STATES, "state");
-      const data = await withReadOnlyOrgTx(db, orgId, () => listPaymentReconciliationItems(db, orgId, { provider, state }));
+      const limit = parseLimitFilter(c.req.query("limit"));
+      const cursor = c.req.query("cursor")?.trim() || undefined;
+      const data = await withReadOnlyOrgTx(db, orgId, () =>
+        listPaymentReconciliationItems(db, orgId, { provider, state, limit, cursor }),
+      );
       return c.json(data);
     } catch (error) {
       const refused = respondError(c, error);

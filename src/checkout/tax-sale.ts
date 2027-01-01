@@ -8,6 +8,7 @@ import { draftOrderIdOf } from "../orders/draft-payment.ts";
 import { editIdOf } from "../orders/edit-balance.ts";
 import { settleOrderEditTaxes } from "../orders/edit-tax.ts";
 import { orderOfPaymentIntent } from "../orders/payment-intents.ts";
+import { reconcileTaxSplitFlag } from "../orders/tax-split-flag.ts";
 import { flagRefundTax, NOT_RECORDED, reserveRefundTax } from "./refund-tax-plan.ts";
 import { checkoutIdOf, paymentIntentOf } from "./orders.ts";
 import type { RefundObject, SessionLike } from "./orders.ts";
@@ -19,6 +20,7 @@ import { addressOf, type TaxQuoteInput } from "../tax/quote.ts";
 import type { SnapshotLine } from "./start.ts";
 import { minorAsNumber, multiplyMinor, shareMinorRounded, sumMinor, subtractMinor } from "../money/money.ts";
 import { mergeByReference, rebuildForInclusiveQuote } from "../money/tax-inclusive.ts";
+import { TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 import { nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
 
 /** Stateless engines need the original taxable lines again after a restart.
@@ -290,6 +292,8 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
         if (!refusedByStripe(error)) throw error;
         leg.needsReconciliation = true;
         await withTx(db, async tx => {
+          await tx.select({ id: orders.id }).from(orders)
+            .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).for("update");
           await tx.update(refunds).set({ taxReversalLegs: sql`jsonb_set(${refunds.taxReversalLegs}, array[${String(index)}::text, 'needsReconciliation'], 'true'::jsonb)` })
             .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
           await flagRefundTax(tx, orgId, orderId, `Stripe refused the tax reversal of refund ${refund.id}; reconciliation required`);
@@ -301,8 +305,16 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
       await db.update(refunds).set({ taxReversalLegs: sql`jsonb_set(${refunds.taxReversalLegs}, array[${String(index)}::text, 'reversalId'], to_jsonb(${last}::text))` })
         .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
     }
-    await db.update(refunds).set({ ...taxColumns(sale), taxReversalId: last, taxReversalLegs: legs, version: sql`${refunds.version} + 1` })
-      .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
+    await withTx(db, async tx => {
+      const [lockedOrder] = last !== NOT_RECORDED
+        ? await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).for("update")
+        : [];
+      await tx.update(refunds).set({ ...taxColumns(sale), taxReversalId: last, taxReversalLegs: legs, version: sql`${refunds.version} + 1` })
+        .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
+      if (lockedOrder?.attentionReason?.includes(TAX_SPLIT_FLAG)) {
+        await reconcileTaxSplitFlag(tx, lockedOrder);
+      }
+    });
   }
   const back = await db.select().from(refunds).where(and(plan, returned(), ne(refunds.taxReversalId, NOT_RECORDED))).orderBy(refunds.createdAt, refunds.id);
   for (const refund of back) {

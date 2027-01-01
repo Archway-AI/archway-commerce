@@ -17,7 +17,7 @@ export default async function RefundPage({ params }: { params: Promise<{ id: str
   ]);
   if (!res.ok && res.status === 404) notFound();
   if (!res.ok) return <div role="alert" className="banner banner-err">Could not load the order: {res.error}</div>;
-  const { order, lines, fence } = res.data;
+  const { order, lines, fence, refunds } = res.data;
   // The engine decides (src/orders/fence.ts); on a fenced order the items are not offered and the message says why. A refund of an amount stays.
   const itemsFenced = fence?.unitRefunds ?? null;
   const locations = locationsRes.ok ? locationsRes.data.locations.filter((l) => l.active).map(({ id, name }) => ({ id, name })) : [];
@@ -26,6 +26,12 @@ export default async function RefundPage({ params }: { params: Promise<{ id: str
     <RefundOrder
       orderId={order.id} orderNumber={order.number} currency={order.currency} email={order.email} refundableMinor={refundableMinor}
       locations={locations} itemsFenced={itemsFenced} cancelled={order.status === "cancelled"}
+      existingRefunds={(refunds ?? []).map((r) => ({
+        id: r.id,
+        stripeRefundId: r.stripeRefundId,
+        providerRefundId: r.providerRefundId ?? null,
+        status: r.status,
+      }))}
       lines={(itemsFenced ? [] : lines).map((l) => ({
         id: l.id, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity,
         fulfilledQuantity: l.fulfilledQuantity ?? 0, refundedQuantity: l.refundedQuantity ?? 0,

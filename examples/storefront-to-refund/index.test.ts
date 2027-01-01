@@ -406,6 +406,167 @@ test("--stripe-test mode drives Stripe test session, PaymentIntent, webhook sett
   }
 });
 
+test("--stripe-test browser mode without STRIPE_WEBHOOK_SECRET never creates a stray PaymentIntent and verifies session payment linkage", async () => {
+  const stripeKey = "sk_test_example_browser_only";
+  const sessionId = "cs_test_example_browser_001";
+  const completedPiId = "pi_test_browser_completed_001";
+  let email = "";
+  let engineApi = "";
+  let pollCount = 0;
+  let sessionGetCount = 0;
+  const stripeCalls: string[] = [];
+  let failure: unknown;
+
+  const stripeServer = createServer(async (req, res) => {
+    try {
+      assert.equal(req.headers.authorization, `Bearer ${stripeKey}`);
+      if (req.method === "POST" && req.url === "/v1/payment_intents") {
+        stripeCalls.push("pi:create");
+        res.writeHead(500).end(JSON.stringify({ error: { message: "must not create stray PaymentIntent in browser mode" } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === `/v1/checkout/sessions/${sessionId}`) {
+        sessionGetCount++;
+        stripeCalls.push(`session:get:${sessionGetCount}`);
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          id: sessionId,
+          livemode: false,
+          mode: "payment",
+          status: sessionGetCount === 1 ? "open" : "complete",
+          amount_total: 5000,
+          currency: "cad",
+          url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+          payment_intent: sessionGetCount === 1 ? null : completedPiId,
+          metadata: { org_id: orgId, checkout_id: "chk_browser_2unit" },
+        }));
+        return;
+      }
+      res.writeHead(404).end("{}");
+    } catch (error) {
+      failure = error;
+      res.writeHead(500).end("{}");
+    }
+  });
+
+  const engineServer = createServer(async (req, res) => {
+    try {
+      const path = req.url;
+      const raw = await text(req);
+      if (req.method === "GET" && path === "/checkouts/cn/stripe-browser?key=test") {
+        res.writeHead(303, { location: `https://checkout.stripe.com/c/pay/${sessionId}` }).end();
+        return;
+      }
+      if (req.method === "GET" && path === `/admin/v1/orgs/${orgId}/orders/103`) {
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          order: { id: orderId, name: "#103" },
+          paymentTransactions: [{ provider: "stripe", stripeObjectId: completedPiId, status: "succeeded", amountMinor: "5000", currency: "CAD" }],
+        }));
+        return;
+      }
+      const { query, variables } = JSON.parse(raw);
+      const step = /(?:mutation|query) (\w+)/.exec(query)?.[1];
+      const send = (data: unknown) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ data }));
+
+      switch (step) {
+        case "Catalog":
+          return send({ products: { nodes: [{ variants: { nodes: [
+            { id: variantId, availableForSale: true, requiresShipping: true, price: money("25.00") },
+          ] } }] } });
+        case "Create":
+          email = variables.input.buyerIdentity.email;
+          return send({ cartCreate: { userErrors: [], cart: {
+            checkoutUrl: engineApi + "/checkouts/cn/stripe-browser?key=test",
+            cost: { totalAmount: money("50.00") },
+            discountCodes: [{ code: "WELCOME10", applicable: true }],
+            appliedGiftCards: [],
+          } } });
+        case "PaidOrder":
+          pollCount++;
+          if (pollCount < 2) return send({ orders: { nodes: [] } });
+          return send({ orders: { nodes: [{
+            id: orderId,
+            name: "#103",
+            email,
+            displayFinancialStatus: "PAID",
+            displayFulfillmentStatus: "UNFULFILLED",
+            totalPriceSet: { shopMoney: money("50.00") },
+            currentTotalPriceSet: { shopMoney: money("50.00") },
+            totalRefundedSet: { shopMoney: money("0.00") },
+            lineItems: { nodes: [{ id: lineId, quantity: 2 }] },
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "OPEN",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 2, totalQuantity: 2 }] },
+            }] },
+          }] } });
+        case "PartialShip":
+          return send({ fulfillmentCreate: { fulfillment: { status: "SUCCESS", totalQuantity: 1 }, userErrors: [] } });
+        case "AfterPartialFulfillment":
+          return send({ order: {
+            id: orderId,
+            displayFinancialStatus: "PAID",
+            displayFulfillmentStatus: "PARTIALLY_FULFILLED",
+            fulfillments: [{ status: "SUCCESS", totalQuantity: 1 }],
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "IN_PROGRESS",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 1, totalQuantity: 2 }] },
+            }] },
+          } });
+        case "PartialRefund":
+          return send({ refundCreate: { refund: { id: "gid://shopify/Refund/3", totalRefundedSet: { shopMoney: money("22.50") } }, userErrors: [] } });
+        case "Verify":
+          return send({ order: {
+            id: orderId,
+            name: "#103",
+            displayFinancialStatus: "PARTIALLY_REFUNDED",
+            displayFulfillmentStatus: "FULFILLED",
+            totalPriceSet: { shopMoney: money("50.00") },
+            currentTotalPriceSet: { shopMoney: money("27.50") },
+            totalRefundedSet: { shopMoney: money("22.50") },
+            fulfillments: [{ status: "SUCCESS", totalQuantity: 1 }],
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "CLOSED",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 0, totalQuantity: 2 }] },
+            }] },
+          } });
+      }
+    } catch (error) {
+      failure = error;
+      res.writeHead(500).end();
+    }
+  });
+
+  stripeServer.listen(0, "127.0.0.1");
+  engineServer.listen(0, "127.0.0.1");
+  await Promise.all([once(stripeServer, "listening"), once(engineServer, "listening")]);
+
+  try {
+    const stripeAddr = stripeServer.address();
+    const engineAddr = engineServer.address();
+    assert(stripeAddr && typeof stripeAddr !== "string");
+    assert(engineAddr && typeof engineAddr !== "string");
+    engineApi = `http://127.0.0.1:${engineAddr.port}`;
+    const stripeApiBase = `http://127.0.0.1:${stripeAddr.port}`;
+
+    const summary = await run(engineApi, "cmk_demo", {
+      paymentMode: "stripe-test",
+      stripeSecretKey: stripeKey,
+      stripeApiBase,
+      pollIntervalMs: 10,
+      paymentTimeoutMs: 2_000,
+    });
+    assert.deepEqual(stripeCalls, ["session:get:1", "session:get:2"]);
+    assert.equal(pollCount, 2);
+    assert.equal(summary.orderName, "#103");
+    assert.equal(summary.displayFinancialStatus, "PARTIALLY_REFUNDED");
+  } finally {
+    await Promise.all([stripeServer[Symbol.asyncDispose](), engineServer[Symbol.asyncDispose]()]);
+    if (failure) throw failure;
+  }
+});
+
 test("parseMinor handles integer minor units without floating-point math", () => {
   assert.equal(parseMinor({ amount: "27.50", currencyCode: "CAD" }), 2750n);
   assert.equal(parseMinor({ amount: "1000", currencyCode: "JPY" }), 1000n);

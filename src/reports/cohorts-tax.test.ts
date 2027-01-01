@@ -6,7 +6,7 @@ import { world, type World } from "../bundles/test-support.ts";
 import { seedShop } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
-import { customers, govKeys, orderEdits, orders, refunds, shops } from "../db/schema.ts";
+import { customers, govKeys, orderEdits, orderLines, orders, refunds, shops } from "../db/schema.ts";
 import { createKey } from "../governance/keys.ts";
 import { parseCsvRecords } from "../importer/csv.ts";
 import { mailingAddress } from "../orders/address.ts";
@@ -80,6 +80,18 @@ describe("customer cohorts and tax liability", () => {
       order(14, "other", "2026-01-08T12:00Z", { orgId: other.orgId }),
       order(15, "b", "2027-02-01T12:00Z"),
     ]);
+    await db.insert(orderLines).values({
+      orgId,
+      id: randomUUID(),
+      orderId: sale.id,
+      productTitle: "Taxed Jacket",
+      variantTitle: "Default",
+      quantity: 1,
+      unitPriceMinor: 1000n,
+      discountMinor: 100n,
+      taxMinor: 90n,
+      taxRecoveryState: "known",
+    });
     const event = { orgId, orderId: sale.id, createdAt: new Date("2026-02-02T12:00Z") };
     await db.insert(refunds).values([
       { ...event, id: randomUUID(), amountMinor: 440n, taxMinor: 40n, status: "succeeded" },

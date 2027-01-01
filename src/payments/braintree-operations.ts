@@ -1,6 +1,6 @@
 import { recordCheckoutDecline } from "../checkout/payment-attempts.ts";
 import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { checkouts, orders, paymentSnapshots as snapshots, paymentTransactions, providerOperations as ops, refunds } from "../db/schema.ts";
 import type { Purchase, Refund, RefundCandidate, Route } from "./port.ts";
@@ -353,11 +353,29 @@ export function operationStore(db: Db, route: Route) {
     actor: string;
     reason?: string;
     at: Date;
-    settle?: (tx: Tx) => Promise<void>;
+    settle?: (tx: Tx) => Promise<unknown>;
   }): Promise<void> {
     const { operationKey, parentId, refund, actor, reason, at, settle } = params;
     await db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([orgId, merchantAccountId, "payment:" + parentId])},0))`);
+      // Global lock order: orders -> refunds -> provider_operations.
+      const [order] = await tx.select({ id: orders.id }).from(orders).where(and(
+        eq(orders.orgId, orgId),
+        eq(orders.paymentProvider, "braintree"),
+        eq(orders.providerAccountId, providerAccountId),
+        eq(orders.merchantAccountId, merchantAccountId),
+        eq(orders.providerPaymentId, parentId),
+      )).for("update");
+      if (order) {
+        await tx.select({ id: refunds.id }).from(refunds).where(and(
+          eq(refunds.orgId, orgId),
+          eq(refunds.orderId, order.id),
+          eq(refunds.providerPaymentId, parentId),
+          UUID_RE.test(operationKey)
+            ? or(eq(refunds.id, operationKey), eq(refunds.providerRefundId, refund.id))
+            : eq(refunds.providerRefundId, refund.id),
+        )).orderBy(refunds.id).for("update");
+      }
       const [row] = await tx.select().from(ops).where(where(operationKey)).for("update");
       if (!row || row.operation !== "refund" || row.state === "refused") rejectProvider("invalid");
       if (row.remoteId && row.remoteId !== refund.id) rejectProvider("conflict");
@@ -389,13 +407,6 @@ export function operationStore(db: Db, route: Route) {
         nextDueAt: refund.status === "pending" ? at : null,
         updatedAt: at,
       }).where(where(operationKey));
-      const [order] = await tx.select({ id: orders.id }).from(orders).where(and(
-        eq(orders.orgId, orgId),
-        eq(orders.paymentProvider, "braintree"),
-        eq(orders.providerAccountId, providerAccountId),
-        eq(orders.merchantAccountId, merchantAccountId),
-        eq(orders.providerPaymentId, parentId),
-      )).for("update");
       if (order) {
         if (UUID_RE.test(operationKey)) {
           await tx.update(refunds).set({ providerRefundId: refund.id }).where(and(

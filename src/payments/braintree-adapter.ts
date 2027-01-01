@@ -51,8 +51,7 @@ import {
   type Write,
 } from "./port.ts";
 
-const LEGACY_REFUND_WINDOW_BEFORE_MS = 5 * 60_000;
-const LEGACY_REFUND_WINDOW_AFTER_MS = 15 * 60_000;
+const REFUND_CANDIDATE_CLOCK_SKEW_MS = 5 * 60_000;
 
 // Uncategorized evidence omits the optional category. A shipping date is not proof of receipt.
 const textCategories: Record<string, string> = { shipping_carrier: "CARRIER_NAME", shipping_tracking_number: "TRACKING_NUMBER" };
@@ -136,6 +135,7 @@ export interface CommerceBraintree extends PaymentGatewayPort {
   clientToken(o: TokenOptions & { sessionId: string }): Result<{ clientToken: string; storeInVaultOnSuccess: boolean }>;
   createSession(p: Purchase, o: TokenOptions): Result<Session>;
   inspect(id: string, o: CallOptions): Result<{ payment: Payment; status: string }>;
+  retrieveRefund(refundTransactionId: string, parentPaymentId: string, expectedAmount: Amount, o: CallOptions): Result<Refund | null>;
   resolveAmbiguousRefund(input: ResolveAmbiguousBraintreeRefundInput, o: CallOptions): Result<Refund>;
 }
 
@@ -236,7 +236,7 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
       status:
         t.status === "settled" || t.status === "voided"
           ? "succeeded"
-          : states[t.status] === "declined"
+          : states[t.status] === "declined" || states[t.status] === "expired"
             ? "failed"
             : "pending",
     };
@@ -560,6 +560,53 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
         const { payment, status } = await inspect(g, id);
         return { payment, status };
       }),
+    retrieveRefund: (refundTransactionId, parentPaymentId, expectedAmount, o) =>
+      call("retrieveRefund", o, false, async (g) => {
+        const refId = refundTransactionId?.trim();
+        const parentId = parentPaymentId?.trim();
+        if (!refId || !parentId) rejectProvider("invalid");
+        decimal(expectedAmount);
+        let parent: Transaction;
+        try {
+          parent = verify(await g.transaction.find(parentId), parentId);
+        } catch (error) {
+          if (error instanceof BraintreeFailure) throw error;
+          const type = error instanceof Error ? error.name : "";
+          const status = Number(error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined);
+          if (type === "notFoundError" || status === 404) return null;
+          throw error;
+        }
+        if (refId === parentId) {
+          if (parent.status === "voided") return mapRefund(parent, parentId, expectedAmount);
+          if (parent.currencyIsoCode !== expectedAmount.currency || toMinor(parent.amount, expectedAmount.currency) !== expectedAmount.minor) {
+            rejectProvider("conflict", true);
+          }
+          if (states[parent.status] === "declined" || states[parent.status] === "expired") {
+            return { id: parent.id, paymentId: parentId, amount: expectedAmount, status: "failed" };
+          }
+          return { id: parent.id, paymentId: parentId, amount: expectedAmount, status: "pending" };
+        }
+        if (parent.status !== "settled" && parent.status !== "settling") rejectProvider("conflict", true);
+        if (!(parent.refundIds ?? []).includes(refId)) rejectProvider("conflict", true);
+        let child: Transaction;
+        try {
+          child = verify(await g.transaction.find(refId), refId);
+        } catch (error) {
+          if (error instanceof BraintreeFailure) throw error;
+          const type = error instanceof Error ? error.name : "";
+          const status = Number(error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined);
+          if (type === "notFoundError" || status === 404) return null;
+          throw error;
+        }
+        if (child.refundedTransactionId !== parentId) rejectProvider("conflict", true);
+        if (child.currencyIsoCode !== expectedAmount.currency || toMinor(child.amount, expectedAmount.currency) !== expectedAmount.minor) {
+          rejectProvider("conflict", true);
+        }
+        if (child.status === "voided") {
+          return { id: child.id, paymentId: parentId, amount: expectedAmount, status: "failed" };
+        }
+        return mapRefund(child, parentId, expectedAmount);
+      }),
     retrievePayment: (id, o) => call("retrievePayment", o, false, async (g) => (await inspect(g, id)).payment),
     retrieveSessionStatus: (id, o) =>
       call("retrieveSessionStatus", o, false, async (g) => {
@@ -614,7 +661,7 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
               toMinor(child.amount, expectedAmount.currency) !== expectedAmount.minor
             ) continue;
             const createdMs = new Date(child.createdAt).getTime();
-            if (!Number.isFinite(createdMs) || createdMs < op.createdAt.getTime() - LEGACY_REFUND_WINDOW_BEFORE_MS) continue;
+            if (!Number.isFinite(createdMs) || createdMs < op.createdAt.getTime() - REFUND_CANDIDATE_CLOCK_SKEW_MS) continue;
             candidates.push(child);
           }
           if (!candidates.length) return null;
@@ -640,24 +687,7 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
           } else {
             const untagged = candidates.filter(c => !c.orderId?.startsWith("rf_"));
             if (!untagged.length) return null;
-            if (explicitOrderId !== null) {
-              ambiguousCandidates = untagged;
-            } else {
-              const opMs = op.createdAt.getTime();
-              const inWindow = untagged.filter(c => {
-                const createdMs = new Date(c.createdAt).getTime();
-                return Number.isFinite(createdMs)
-                  && createdMs >= opMs - LEGACY_REFUND_WINDOW_BEFORE_MS
-                  && createdMs <= opMs + LEGACY_REFUND_WINDOW_AFTER_MS;
-              });
-              if (inWindow.length === 1 && untagged.length === 1) {
-                const hasConcurrentUnbound = await store.hasOtherUnboundRefunds(key, parentId);
-                if (!hasConcurrentUnbound) chosen = inWindow[0];
-                else ambiguousCandidates = untagged;
-              } else {
-                ambiguousCandidates = untagged;
-              }
-            }
+            ambiguousCandidates = untagged;
           }
           if (chosen) {
             const outcome = await store.claimRefundRemoteId(key, parentId, chosen.id, now());

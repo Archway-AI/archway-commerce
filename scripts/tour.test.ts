@@ -21,7 +21,8 @@ type MockMode =
   | "receipt_missing_order_name"
   | "admin_wrong_order"
   | "admin_null_financial_status"
-  | "refund_mismatch";
+  | "refund_mismatch"
+  | "refund_stays_paid";
 
 type MockServerHandle = {
   baseUrl: string;
@@ -61,6 +62,7 @@ async function startMockEngine(
   let giftCardApplied = false;
   let buyerEmail: string | null = null;
   let orderPlaced = false;
+  let orderRefunded = false;
 
   const receiptOrderName = mode === "admin_wrong_order" ? "#101" : "#1042";
 
@@ -221,6 +223,7 @@ async function startMockEngine(
         giftCardApplied = false;
         buyerEmail = null;
         orderPlaced = false;
+        orderRefunded = false;
         requests.push({ method, path, storefrontToken: token, operation });
         sendJson(res, 200, { data: { cartCreate: { cart: makeCart(), userErrors: [] } } });
         return;
@@ -360,6 +363,7 @@ async function startMockEngine(
       }
       if (body.query.includes("refundCreate")) {
         requests.push({ method, path, authHeader: key, operation: "adminRefund" });
+        if (mode !== "refund_stays_paid") orderRefunded = true;
         const refundedMoney = mode === "refund_mismatch"
           ? { amount: "0.01", currencyCode: "USD" }
           : { amount: "27.50", currencyCode: "CAD" };
@@ -400,7 +404,7 @@ async function startMockEngine(
               id: "gid://shopify/Order/500001",
               legacyResourceId: "500001",
               name: receiptOrderName,
-              displayFinancialStatus: "PAID",
+              displayFinancialStatus: orderRefunded ? "REFUNDED" : "PAID",
               totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
               totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
               lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
@@ -595,6 +599,7 @@ describe("examples/tour.ts", () => {
       });
       assert.notEqual(run.code, 0, "must exit non-zero when gift card is depleted");
       assert.match(run.stderr, /DEMO-GIFT-CARD-2026/);
+      assert.match(run.stderr, /examples\/tour\.ts --refund/);
       assert.equal(mock.requests.some((r) => r.path.startsWith("/checkouts/")), false);
     } finally {
       await mock.close();
@@ -770,6 +775,18 @@ describe("examples/tour.ts", () => {
       assert.match(mismatch.stderr, /Cleanup refund returned 0\.01 USD, expected 27\.50 CAD/);
     } finally {
       await mismatchMock.close();
+    }
+
+    const staysPaidMock = await startMockEngine("refund_stays_paid", ownerKey);
+    try {
+      const staysPaid = await runScript(TOUR_SCRIPT, ["--refund"], {
+        ARCHWAY_API_URL: staysPaidMock.baseUrl,
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(staysPaid.code, 1);
+      assert.match(staysPaid.stderr, /left displayFinancialStatus="PAID" \(expected "REFUNDED"\)/);
+    } finally {
+      await staysPaidMock.close();
     }
   });
 });

@@ -49,38 +49,38 @@ export const taxLiabilityPlacedLineNet: SQL = sql`greatest(0::bigint, l.unit_pri
 
 export const taxLiabilityOrderTaxableSales: SQL = sql`((case
   when o.tax_minor = 0 then 0::bigint
-  when ol.line_count = 0 then
-    case when coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then 0::bigint
-    else (o.subtotal_minor - o.discount_minor)::bigint end
+  when ol.line_count = 0 then 0::bigint
   when ol.line_tax_known or coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then ol.taxed_line_sales
   else 0::bigint
 end)
 + (case
   when o.shipping_minor = 0 or o.tax_minor = 0 then 0::bigint
   when coalesce(o.shipping_tax_minor, 0) > 0 then o.shipping_minor
-  when o.shipping_tax_minor is null and (ol.line_count = 0 or ol.line_tax_known) and ol.line_tax_sum < o.tax_minor then o.shipping_minor
+  when o.shipping_tax_minor is null and ol.line_count > 0 and ol.line_tax_known and ol.line_tax_sum < o.tax_minor then o.shipping_minor
   else 0::bigint
 end))::bigint`;
 
 export const taxLiabilityOrderUnclassifiedSales: SQL = sql`((case
   when o.tax_minor = 0 then 0::bigint
-  when ol.line_count = 0 then 0::bigint
   when coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then 0::bigint
+  when ol.line_count = 0 then greatest(0::bigint, o.subtotal_minor - o.discount_minor)
   when not ol.line_tax_known then ol.unclassified_line_sales
   when ol.line_tax_sum + coalesce(o.shipping_tax_minor, 0) < o.tax_minor then ol.unclassified_line_sales
   else 0::bigint
 end)
 + (case
-  when o.shipping_minor > 0 and o.tax_minor > 0 and o.shipping_tax_minor is null and ol.line_count > 0 and not ol.line_tax_known then o.shipping_minor
+  when o.shipping_minor > 0 and o.tax_minor > 0 and o.shipping_tax_minor is null and (ol.line_count = 0 or not ol.line_tax_known) then o.shipping_minor
   else 0::bigint
 end))::bigint`;
 
-/** Signed taxable sales adjustment for a succeeded refund request group (`f` joined to `o` with lateral refund-lines summary `rls`). */
+/** Signed taxable sales adjustment for a succeeded refund request group (`f` joined to `o` with lateral refund-lines summary `rls` and order-lines summary `olo`). */
 export const taxLiabilityRefundTaxableSales: SQL = sql`-(case
   when o.tax_minor = 0 then 0::bigint
   when rls.line_count > 0 then
     rls.recorded_taxable_line_amount
     + (case when f.shipping_minor > 0 and ((f.tax_minor - rls.line_tax_sum) > 0 or coalesce(o.shipping_tax_minor, 0) > 0) then f.shipping_minor else 0::bigint end)
+  when olo.line_count = 0 or not olo.line_tax_known then
+    case when f.shipping_minor > 0 and coalesce(o.shipping_tax_minor, 0) > 0 then f.shipping_minor else 0::bigint end
   when f.tax_minor <> 0 then
     greatest(0::bigint, f.amount_minor - f.tax_minor - f.duty_minor - f.import_tax_minor - f.customs_fee_minor
       - (case when f.shipping_minor > 0 and o.shipping_tax_minor = 0 then f.shipping_minor else 0::bigint end))
@@ -92,19 +92,48 @@ end)::bigint`;
 export const taxLiabilityRefundUnclassifiedSales: SQL = sql`-(case
   when o.tax_minor = 0 or coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then 0::bigint
   when rls.line_count > 0 then rls.unclassified_line_amount
+  when (olo.line_count = 0 or not olo.line_tax_known) and f.tax_minor <> 0 then
+    greatest(0::bigint, f.amount_minor - f.tax_minor - f.duty_minor - f.import_tax_minor - f.customs_fee_minor
+      - (case when f.shipping_minor > 0 and o.shipping_tax_minor is not null then f.shipping_minor else 0::bigint end))
   else 0::bigint
 end)::bigint`;
 
 /** Signed net merchandise change for one `cm__order_edits.changes` entry (`c`). */
 export const taxLiabilityEditChangeNet: SQL = sql`((c ->> 'grossMinor')::bigint - (c ->> 'taxChangeMinor')::bigint)`;
 
-/** Signed taxable sales adjustment for an order edit (`e` joined to `o` with lateral edit-changes summary `ed`). */
+const taxLiabilityEditIsUnclassifiedNegative: SQL = sql`e.tax_difference_minor < 0 and o.tax_minor > 0 and coalesce(o.shipping_tax_minor, 0) < o.tax_minor and (olo.line_count = 0 or not olo.line_tax_known)`;
+
+/** Signed taxable sales adjustment for an order edit (`e` joined to `o` with lateral edit-changes summary `ed` and order-lines summary `olo`). */
 export const taxLiabilityEditTaxableSales: SQL = sql`(case
+  when ${taxLiabilityEditIsUnclassifiedNegative} then
+    case
+      when ed.recorded_count > 0 and (e.tax_difference_minor - ed.change_tax_sum) <> 0 and coalesce(o.shipping_tax_minor, 0) > 0 then e.shipping_difference_minor
+      when ed.recorded_count = 0 and e.shipping_difference_minor <> 0 and coalesce(o.shipping_tax_minor, 0) > 0 then e.shipping_difference_minor
+      else 0::bigint
+    end
   when ed.recorded_count > 0 then
     ed.taxed_change_net
     + (case when (e.tax_difference_minor - ed.change_tax_sum) <> 0 then e.shipping_difference_minor else 0::bigint end)
   when e.tax_difference_minor <> 0 then
     e.price_difference_minor - e.tax_difference_minor
     - (case when e.shipping_difference_minor <> 0 and o.shipping_tax_minor = 0 and e.shipping_difference_minor <> (e.price_difference_minor - e.tax_difference_minor) then e.shipping_difference_minor else 0::bigint end)
+  else 0::bigint
+end)::bigint`;
+
+/** Signed unclassified sales adjustment for an order edit (`e` joined to `o` with lateral edit-changes summary `ed` and order-lines summary `olo`). */
+export const taxLiabilityEditUnclassifiedSales: SQL = sql`(case
+  when ${taxLiabilityEditIsUnclassifiedNegative} then
+    case
+      when ed.recorded_count > 0 then
+        ed.taxed_change_net
+        + (case when (e.tax_difference_minor - ed.change_tax_sum) <> 0 and o.shipping_tax_minor is null then e.shipping_difference_minor else 0::bigint end)
+      else
+        e.price_difference_minor - e.tax_difference_minor
+        - (case
+          when e.shipping_difference_minor <> 0 and coalesce(o.shipping_tax_minor, 0) > 0 then e.shipping_difference_minor
+          when e.shipping_difference_minor <> 0 and o.shipping_tax_minor = 0 and e.shipping_difference_minor <> (e.price_difference_minor - e.tax_difference_minor) then e.shipping_difference_minor
+          else 0::bigint
+        end)
+    end
   else 0::bigint
 end)::bigint`;

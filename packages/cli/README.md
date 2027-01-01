@@ -11,21 +11,23 @@ The `archway` entrypoint (`packages/cli/src/cli.ts`) provides two offline Shopif
 - `archway doctor [--api-url <url>] [--admin-url <url>] [--demo] [--json]` checks Node 26+, `.env` database settings (`POSTGRES_PASSWORD` + `POSTGRES_APP_PASSWORD` for Docker Compose or `DATABASE_URL` for host Node), engine `/health`, `/ready`, `/playground` (outside production), and admin `/api/health`. The `engine / image version` check reads the engine version directly from `GET /` (`version` field or `X-Archway-Version` header) independently of shop-scoped `/.well-known/ucp`, failing on stale images, older versions, or API version mismatches and warning only when the engine is newer or omits version metadata. It exits `1` when any check fails.
 - `archway app inspect <source> [--api-url <url>] [--org-id <uuid>] [--token <key>] [--json]` inspects an app from a GitHub repository (`owner/repo[@ref]`) or `https://` manifest URL without installing it.
 - `archway mcp config [--api-url <url>] [--org-id <uuid>] [--toolsets <csv>] [--client claude-code|cursor|claude-desktop|all]` prints MCP setup snippets for Claude Code, Cursor, and Claude Desktop with `$ARCHWAY_MCP_KEY` kept as a placeholder.
-- `archway payments reconciliation list [--api-url <url>] [--org-id <uuid>] [--token <key>] [--json]` lists unresolved payment reconciliation operations and their provider candidates from `GET /admin/v1/orgs/:orgId/payments/reconciliation`.
+- `archway payments reconciliation list [--api-url <url>] [--org-id <uuid>] [--token <key>] [--provider <name>] [--state <state>] [--limit <1-200>] [--cursor <token>] [--json]` lists unresolved payment reconciliation operations, counts, worker health, and provider candidates from `GET /admin/v1/orgs/:orgId/payments/reconciliation`.
 - `archway payments reconciliation resolve [--api-url <url>] [--org-id <uuid>] [--token <key>] --operation-id <id> --resolution <confirm|refund_or_void|bind_candidate|mark_failed> [--provider-reference-id <id>] --reason <text> [--idempotency-key <key>] [--json]` resolves an operation via `POST /admin/v1/orgs/:orgId/payments/reconciliation/:operationId/resolve` with an `Idempotency-Key` header.
 
 `archway --help` lists every command, `archway <group> --help` lists commands in a group, `archway <command> --help` prints one command's usage, and `archway --version` prints the version.
 
 ## Standalone packaging
 
-Start-up imports only Node built-ins and files inside `packages/cli/src/`. `--help`, `--version`, `mcp config`, `doctor`, `app inspect`, and `payments reconciliation` run without installing npm dependencies, including when unpacked from `npm pack` outside the monorepo.
+`pnpm --filter @archway/commerce-cli build` (and `prepack` during `npm pack`) compiles the TypeScript sources into standalone ESM JavaScript in `dist/` (pointing `bin.archway` to `./dist/cli.js` and `exports` to `./dist/*.js`), bundles the internal scope, webhook-filter, and event-catalogue helpers, and copies the versioned Admin GraphQL SDL into `dist/schemas/admin.graphql`. Running directly from a repository checkout (`node packages/cli/src/cli.ts`) continues to work identically.
+
+Start-up imports only Node built-ins and local chunks inside `dist/`. `--help`, `--version`, `mcp config`, `doctor`, `app inspect`, and `payments reconciliation` run without loading npm dependencies, including when installed under `node_modules/@archway/commerce-cli`.
 
 | Command | Packages loaded lazily |
 | --- | --- |
 | `archway shopify adapt` | `graphql`, `@babel/parser`, `smol-toml` |
 | `archway shopify migrate-theme` | `liquidjs` |
 
-`packages/cli/src/standalone.test.ts` runs `npm pack` into an isolated temporary directory outside the monorepo, extracts the tarball, verifies its manifest and entrypoint, and executes `archway --help`, `archway mcp config --client cursor`, `archway doctor`, and `archway payments reconciliation` from that isolated directory.
+`packages/cli/src/standalone.test.ts` runs `npm pack`, installs the packed tarball into an isolated consumer project's `node_modules/@archway/commerce-cli` outside the monorepo, and executes the installed `./node_modules/.bin/archway` binary for `--help`, `--version`, `mcp config --client cursor`, `doctor --json`, `payments reconciliation list|resolve`, `shopify adapt`, and `shopify migrate-theme`.
 
 ## Run tests
 

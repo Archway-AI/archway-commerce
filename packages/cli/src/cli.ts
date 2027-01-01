@@ -15,7 +15,7 @@ const themeUsage = "Usage: archway shopify migrate-theme [theme-dir] --target <n
 const doctorUsage = "Usage: archway doctor [--api-url <url>] [--admin-url <url>] [--demo] [--json]";
 const inspectUsage = "Usage: archway app inspect <source> [--api-url <url>] [--org-id <uuid>] [--token <key>] [--json]";
 const mcpConfigUsage = "Usage: archway mcp config [--api-url <url>] [--org-id <uuid>] [--toolsets <csv>] [--client claude-code|cursor|claude-desktop|all]";
-const reconciliationListUsage = "Usage: archway payments reconciliation list [--api-url <url>] [--org-id <uuid>] [--token <key>] [--json]";
+const reconciliationListUsage = "Usage: archway payments reconciliation list [--api-url <url>] [--org-id <uuid>] [--token <key>] [--provider <name>] [--state <state>] [--limit <1-200>] [--cursor <token>] [--json]";
 const reconciliationResolveUsage = "Usage: archway payments reconciliation resolve [--api-url <url>] [--org-id <uuid>] [--token <key>] --operation-id <id> --resolution <confirm|refund_or_void|bind_candidate|mark_failed> [--provider-reference-id <id>] --reason <text> [--idempotency-key <key>] [--json]";
 const DEMO_ORG_ID = "00000000-0000-4000-8000-000000000001";
 const defaultApiUrl = () => process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318";
@@ -184,14 +184,22 @@ function mcpConfigCommand(argv: string[]) {
 async function paymentsReconciliationList(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
-    options: { "api-url": { type: "string" }, "org-id": { type: "string" }, token: { type: "string" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: {
+      "api-url": { type: "string" }, "org-id": { type: "string" }, token: { type: "string" },
+      provider: { type: "string" }, state: { type: "string" }, limit: { type: "string" }, cursor: { type: "string" },
+      json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+    },
   });
   if (values.help) return console.log(reconciliationListUsage);
   const token = tokenOf(values.token);
   const apiUrl = httpUrl(values["api-url"] ?? defaultApiUrl(), "--api-url");
   const orgId = orgIdOf(values["org-id"] ?? defaultOrgId());
   const { formatReconciliationList, listReconciliation } = await load("payments reconciliation list", () => import("./reconciliation.ts"));
-  const result = await listReconciliation({ apiUrl, orgId, token, fetch });
+  const result = await listReconciliation({
+    apiUrl, orgId, token,
+    provider: values.provider, state: values.state, limit: values.limit, cursor: values.cursor,
+    fetch,
+  });
   console.log(values.json ? JSON.stringify(result, null, 2) : formatReconciliationList(result));
 }
 

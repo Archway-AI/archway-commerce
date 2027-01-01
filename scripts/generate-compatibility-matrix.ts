@@ -1,8 +1,9 @@
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Kind, parse } from "graphql";
-import type { DefinitionNode, GraphQLSchema, ObjectTypeDefinitionNode } from "graphql";
+import { parse as parseTypeScript } from "@babel/parser";
+import { GraphQLError, isEnumType, isListType, isNonNullType, isScalarType, Kind, parse } from "graphql";
+import type { DefinitionNode, GraphQLArgument, GraphQLField, GraphQLInputType, GraphQLSchema, ObjectTypeDefinitionNode } from "graphql";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const DOC_PATH = "docs/compatibility-matrix.md";
@@ -114,6 +115,15 @@ const FENCES: Fence[] = [
 ];
 
 const ARGUMENT_REFUSALS: Fence[] = [
+  {
+    id: "fulfillment-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["fulfillmentCreate"],
+    note: "Rejects fulfillment.originAddress and more than one tracking number or URL in fulfillment.trackingInfo.numbers/urls.",
+    checks: [
+      { file: "src/admin-graphql/mutations.ts", includes: '"fulfillmentCreate does not support originAddress"' },
+      { file: "src/admin-graphql/mutations.ts", includes: '"Only one tracking number is supported per fulfillment"' },
+    ],
+  },
   {
     id: "fulfillment-order-hold-notify", surface: "Admin GraphQL", source: "src/admin-graphql/fulfillment-holds.ts",
     roots: ["fulfillmentOrderHold"],
@@ -307,8 +317,17 @@ const ARGUMENT_REFUSALS: Fence[] = [
   {
     id: "discount-bxgy-options", surface: "Admin GraphQL", source: "src/admin-graphql/offers.ts",
     roots: ["discountCodeBxgyCreate", "discountCodeBxgyUpdate", "discountAutomaticBxgyCreate", "discountAutomaticBxgyUpdate"],
-    note: "Rejects fixed-amount BXGY effect.amount (percentage only) and unlisted customerGets fields.",
+    note: "Rejects fixed-amount BXGY effect.amount (percentage only), non-ALL context, and unlisted customerGets fields.",
     checks: [{ file: "src/admin-graphql/offers.ts", includes: 'assertKnownKeys(get.value, ["discountOnQuantity"]' }],
+  },
+  {
+    id: "discount-free-shipping-options", surface: "Admin GraphQL", source: "src/admin-graphql/discount-metafields.ts",
+    roots: ["discountCodeFreeShippingCreate", "discountCodeFreeShippingUpdate", "discountAutomaticFreeShippingCreate", "discountAutomaticFreeShippingUpdate"],
+    note: "Rejects non-ALL context and unlisted context or combinesWith input fields.",
+    checks: [
+      { file: "src/admin-graphql/discount-metafields.ts", includes: 'unsupportedFields(context, ["all"], [...path, "context"])' },
+      { file: "src/admin-graphql/offers.ts", includes: "discountTerms(ctx, input, method" },
+    ],
   },
   {
     id: "draft-order-delivery-options-session", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
@@ -331,20 +350,29 @@ const ARGUMENT_REFUSALS: Fence[] = [
   {
     id: "discount-nodes-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/automatic-discounts.ts",
     roots: ["discountNodes", "discountNodesCount"],
-    note: "Rejects savedSearchId (Saved discount searches are unsupported).",
-    checks: [{ file: "src/admin-graphql/automatic-discounts.ts", includes: '"Saved discount searches are unsupported."' }],
+    note: "Rejects savedSearchId (Saved discount searches are unsupported); discountNodes also rejects sortKey: RELEVANCE.",
+    checks: [
+      { file: "src/admin-graphql/automatic-discounts.ts", includes: '"Saved discount searches are unsupported."' },
+      { file: "src/admin-graphql/automatic-discounts.ts", includes: 'unsupported("Unsupported discount sort key.")' },
+    ],
   },
   {
     id: "draft-orders-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
     roots: ["draftOrders", "draftOrdersCount"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for draft orders).",
-    checks: [{ file: "src/admin-graphql/draft-orders.ts", includes: '"Saved searches are unavailable for draft orders."' }],
+    note: "Rejects savedSearchId (Saved searches are unavailable for draft orders); draftOrders also rejects sortKey: RELEVANCE (and CUSTOMER_NAME without PII access).",
+    checks: [
+      { file: "src/admin-graphql/draft-orders.ts", includes: '"Saved searches are unavailable for draft orders."' },
+      { file: "src/admin-graphql/draft-orders.ts", includes: 'unsupported(`Unavailable draft order sort key: ${args.sortKey}.`)' },
+    ],
   },
   {
     id: "gift-cards-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/gift-cards.ts",
     roots: ["giftCards", "giftCardsCount"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for gift cards).",
-    checks: [{ file: "src/admin-graphql/gift-cards.ts", includes: '"Saved searches are unavailable for gift cards."' }],
+    note: "Rejects savedSearchId (Saved searches are unavailable for gift cards); giftCards also rejects sortKey values outside ID, BALANCE, INITIAL_VALUE, CREATED_AT, UPDATED_AT, DISABLED_AT, and EXPIRES_ON (e.g. AMOUNT_SPENT, CODE, CUSTOMER_NAME).",
+    checks: [
+      { file: "src/admin-graphql/gift-cards.ts", includes: '"Saved searches are unavailable for gift cards."' },
+      { file: "src/admin-graphql/gift-cards.ts", includes: 'unsupported(`Unsupported gift card sort key: ${args.sortKey}.`)' },
+    ],
   },
   {
     id: "inventory-transfers-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/inventory-transfers.ts",
@@ -354,6 +382,12 @@ const ARGUMENT_REFUSALS: Fence[] = [
       { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Saved searches are unavailable for transfers."' },
       { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Transfer sources are unavailable."' },
     ],
+  },
+  {
+    id: "inventory-shipment-mark-in-transit-date", surface: "Admin GraphQL", source: "src/admin-graphql/inventory-transfers.ts",
+    roots: ["inventoryShipmentMarkInTransit"],
+    note: "Rejects dateShipped (Shipment times are recorded on dispatch).",
+    checks: [{ file: "src/admin-graphql/inventory-transfers.ts", includes: '"Shipment times are recorded on dispatch"' }],
   },
   {
     id: "pages-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/editorial.ts",
@@ -375,6 +409,93 @@ const ARGUMENT_REFUSALS: Fence[] = [
     roots: ["productsCount", "ordersCount", "customersCount"],
     note: "Rejects savedSearchId (Saved searches are unavailable for counts).",
     checks: [{ file: "src/admin-graphql/connections.ts", includes: '"Saved searches are unavailable for counts."' }],
+  },
+  {
+    id: "product-variants-sort-and-timestamps", surface: "Admin GraphQL", source: "src/admin-graphql/connections.ts",
+    roots: ["productVariants"],
+    note: "Rejects sortKey values outside ID, FULL_TITLE, INVENTORY_POLICY, INVENTORY_QUANTITY, NAME, POSITION, SKU, and TITLE (e.g. CREATED_AT, INVENTORY_LEVELS_AVAILABLE, INVENTORY_MANAGEMENT, POPULAR, RELEVANCE) and query filters created_at/updated_at.",
+    checks: [
+      { file: "src/admin-graphql/connections.ts", includes: 'unsupported(`Unsupported variant sort key: ${args.sortKey}.`)' },
+      { file: "src/admin-graphql/connections.ts", includes: 'unsupported("Variant timestamps are unavailable.")' },
+      { file: "src/admin-graphql/queries.ts", includes: "variantPage(ctx, args)" },
+    ],
+  },
+  {
+    id: "product-variants-count-timestamps", surface: "Admin GraphQL", source: "src/admin-graphql/connections.ts",
+    roots: ["productVariantsCount"],
+    note: "Rejects query filters created_at and updated_at (Variant timestamps are unavailable).",
+    checks: [
+      { file: "src/admin-graphql/connections.ts", includes: 'unsupported("Variant timestamps are unavailable.")' },
+      { file: "src/admin-graphql/queries.ts", includes: 'resourceCount(ctx, "variants", args)' },
+    ],
+  },
+  {
+    id: "translatable-resources-types", surface: "Admin GraphQL", source: "src/admin-graphql/translations.ts",
+    roots: ["translatableResources"],
+    note: "Rejects resourceType values outside PRODUCT, COLLECTION, PAGE, ARTICLE, SHOP_POLICY, and MENU (e.g. BLOG, METAOBJECT, SHOP, EMAIL_TEMPLATE).",
+    checks: [
+      { file: "src/admin-graphql/translations.ts", includes: 'throw new GraphQLError(`Translations for ${args.resourceType} are unavailable.`' },
+    ],
+  },
+  {
+    id: "metafield-definition-owner-types", surface: "Admin GraphQL", source: "src/admin-graphql/metafield-definitions.ts",
+    roots: [
+      "metafieldDefinition",
+      "metafieldDefinitions",
+      "metafieldDefinitionCreate",
+      "metafieldDefinitionUpdate",
+      "metafieldDefinitionPin",
+      "metafieldDefinitionUnpin",
+      "metafieldDefinitionDelete",
+      "standardMetafieldDefinitionEnable",
+    ],
+    note: "Rejects ownerType values outside ARTICLE, BLOG, PAGE, PRODUCT, PRODUCTVARIANT, COLLECTION, CUSTOMER, ORDER, LOCATION, SHOP, and MARKET; metafieldDefinitions also rejects non-product or non-category constraintSubtype.",
+    checks: [
+      { file: "src/admin-graphql/metafield-definitions.ts", includes: '"Unsupported metafield owner type."' },
+      { file: "src/admin-graphql/metafield-definitions.ts", includes: '"Only product category constraints are supported."' },
+    ],
+  },
+  {
+    id: "standard-metafield-templates-constraints", surface: "Admin GraphQL", source: "src/admin-graphql/metafield-definitions.ts",
+    roots: ["standardMetafieldDefinitionTemplates"],
+    note: "Rejects constraintSubtype keys other than category (Only product category constraints are supported).",
+    checks: [{ file: "src/admin-graphql/metafield-definitions.ts", includes: '"Only product category constraints are supported."' }],
+  },
+  {
+    id: "metafields-delete-owners", surface: "Admin GraphQL", source: "src/admin-graphql/metafield-definitions.ts",
+    roots: ["metafieldsDelete"],
+    note: "Rejects ORDER and unsupported metafield owner GIDs.",
+    checks: [{ file: "src/admin-graphql/metafield-definitions.ts", includes: '"Unsupported metafield owner"' }],
+  },
+  {
+    id: "saved-search-create-resources", surface: "Admin GraphQL", source: "src/admin-graphql/saved-searches.ts",
+    roots: ["savedSearchCreate"],
+    note: "Rejects input.resourceType values CUSTOMER and BALANCE_TRANSACTION (Unsupported search resource).",
+    checks: [{ file: "src/admin-graphql/saved-searches.ts", includes: '"Unsupported search resource."' }],
+  },
+  {
+    id: "customer-segment-members-options", surface: "Admin GraphQL", source: "src/admin-graphql/segments.ts",
+    roots: ["customerSegmentMembers"],
+    note: "Rejects queryId (Asynchronous segment queries aren't supported) and sortKey values outside created_at, first_order_date, last_order_date, number_of_orders, and amount_spent.",
+    checks: [
+      { file: "src/admin-graphql/segments.ts", includes: '"Asynchronous segment queries aren\'t supported."' },
+      { file: "src/admin-graphql/segments.ts", includes: '"Unsupported member sort key."' },
+    ],
+  },
+  {
+    id: "subscription-billing-cycle-bulk-charge-options", surface: "Admin GraphQL", source: "src/admin-graphql/bulk-cycles.ts",
+    roots: ["subscriptionBillingCycleBulkCharge"],
+    note: "Rejects inventoryPolicy: ALLOW_OVERSELLING and paymentProcessingPolicy: SKIP_PAYMENT_AND_CREATE_UNPAID_ORDER.",
+    checks: [
+      { file: "src/admin-graphql/bulk-cycles.ts", includes: 'args.inventoryPolicy === "ALLOW_OVERSELLING"' },
+      { file: "src/admin-graphql/bulk-cycles.ts", includes: 'args.paymentProcessingPolicy === "SKIP_PAYMENT_AND_CREATE_UNPAID_ORDER"' },
+    ],
+  },
+  {
+    id: "tags-resource-types", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["tagsAdd", "tagsRemove"],
+    note: "Rejects resource IDs outside Order, Product, and Customer (Resource type is not supported for tags).",
+    checks: [{ file: "src/admin-graphql/mutations.ts", includes: "is not supported for tags" }],
   },
   {
     id: "cart-create-options", surface: "Storefront", source: "src/cart/cart.ts",
@@ -422,18 +543,15 @@ const ALL_RESTRICTIONS: Fence[] = [...FENCES, ...ARGUMENT_REFUSALS];
 
 const RESOLVER_SCAN_DIRS = ["src/admin-graphql", "src/cart", "src/customer"] as const;
 const EXPLICIT_REFUSAL_SIGNAL =
-  /\b(?:PRODUCT_CREATE_UNSUPPORTED|PRODUCT_UPDATE_UNSUPPORTED|UNSUPPORTED_VARIANT_BULK_FIELDS|UNSUPPORTED_DRAFT_FIELDS|FEATURE_NOT_ENABLED)\b|assertKnownKeys\(|["'`](?:[^"'`\\]*(?:is unsupported|are unsupported|is not supported|are not supported|does not support|is unavailable|are unavailable)[^"'`\\]*)["'`]/i;
+  /\b(?:PRODUCT_CREATE_UNSUPPORTED|PRODUCT_UPDATE_UNSUPPORTED|UNSUPPORTED_VARIANT_BULK_FIELDS|UNSUPPORTED_DRAFT_FIELDS|FEATURE_NOT_ENABLED)\b|assertKnownKeys\(|["'`](?:[^"'`\\]*(?:is unsupported|are unsupported|is not supported|are not supported|aren't supported|does not support|do not support|is unavailable|are unavailable|unsupported (?:variant|gift card|discount|draft order|search|metafield|member)|unavailable (?:draft order|variant|gift card|discount) sort key)[^"'`\\]*)["'`]/i;
 
 const NON_ROOT_SCANNER_ALLOWLIST: Record<string, string> = {
-  "src/admin-graphql/delivery-profiles.ts": "sort key validation on delivery profile methods",
-  "src/admin-graphql/metafield-definitions.ts": "enum/app-access checks for metafield owner types",
+  "src/admin-graphql/delivery-profiles.ts": "sort key validation on nested DeliveryLocationGroupZone.methodDefinitions",
   "src/admin-graphql/order-payments.ts": "runtime settlement state availability checks",
+  "src/admin-graphql/purchase-orders.ts": "search query filter syntax validation on inventoryPurchaseOrders",
   "src/admin-graphql/redeem-codes.ts": "nested DiscountCode.codes field filter/savedSearchId validation",
   "src/admin-graphql/remove.ts": "shared return-remove allowed error code list",
-  "src/admin-graphql/saved-searches.ts": "saved search resource type validation",
   "src/admin-graphql/schema.ts": "@idempotent directive validation",
-  "src/admin-graphql/segments.ts": "segment query expression syntax and statistic validation",
-  "src/admin-graphql/translations.ts": "translatable resource type lookup",
   "src/cart/resolvers.ts": "runtime cart ownership lookup",
   "src/customer/account-portal.ts": "HTML sign-in portal 503 messages",
   "src/customer/graphql.ts": "HTTP transport @defer/@stream rejection",
@@ -442,26 +560,374 @@ const NON_ROOT_SCANNER_ALLOWLIST: Record<string, string> = {
   "src/customer/segments-routes.ts": "REST admin customer-segments routes, not a GraphQL root field",
 };
 
+// Root fields whose helper call graph reaches a refusal helper ONLY via a shared mutation/count factory,
+// search-query expression syntax, or runtime authorization settlement state rather than rejecting a typed SDL argument.
+const ALLOWED_HELPER_REFUSAL_ROOTS: Record<string, string> = {
+  "Admin GraphQL:articleDelete": "shares editorial.ts mutation() factory; delete only takes id",
+  "Admin GraphQL:automaticDiscountSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:blogCreate": "shares editorial.ts mutation() factory; inline blog check applies to Article only",
+  "Admin GraphQL:blogDelete": "shares editorial.ts mutation() factory; delete only takes id",
+  "Admin GraphQL:blogUpdate": "shares editorial.ts mutation() factory; inline blog check applies to Article only",
+  "Admin GraphQL:blogsCount": "calls shared editorialCount countLimit (rejects negative limit only)",
+  "Admin GraphQL:catalogsCount": "calls shared countResult (rejects negative limit only)",
+  "Admin GraphQL:codeDiscountSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:collectionSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:collectionsCount": "calls shared countResult (rejects negative limit only)",
+  "Admin GraphQL:discountAutomaticActivate": "shares discount-metafields.ts factory; takes id only",
+  "Admin GraphQL:discountAutomaticBulkDelete": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
+  "Admin GraphQL:discountAutomaticDeactivate": "shares discount-metafields.ts factory; takes id only",
+  "Admin GraphQL:discountAutomaticDelete": "shares discount-metafields.ts factory; takes id only",
+  "Admin GraphQL:discountBulkTagsAdd": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
+  "Admin GraphQL:discountBulkTagsRemove": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
+  "Admin GraphQL:discountCodeActivate": "shares discount-metafields.ts factory; takes id only",
+  "Admin GraphQL:discountCodeBulkActivate": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
+  "Admin GraphQL:discountCodeBulkDeactivate": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
+  "Admin GraphQL:discountCodeBulkDelete": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
+  "Admin GraphQL:discountCodeDeactivate": "shares discount-metafields.ts factory; takes id only",
+  "Admin GraphQL:discountCodeDelete": "shares discount-metafields.ts factory; takes id only",
+  "Admin GraphQL:discountCodeRedeemCodeBulkDelete": "shares redeem-codes.ts; validates code selection",
+  "Admin GraphQL:discountCodesCount": "validates search query filter names and negative limit only",
+  "Admin GraphQL:discountRedeemCodeSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:draftOrderBulkAddTags": "bulk selection passes expanded query to draftFilter; validates search filter syntax only",
+  "Admin GraphQL:draftOrderBulkDelete": "bulk selection passes expanded query to draftFilter; validates search filter syntax only",
+  "Admin GraphQL:draftOrderBulkRemoveTags": "bulk selection passes expanded query to draftFilter; validates search filter syntax only",
+  "Admin GraphQL:draftOrderCreateFromOrder": "shares draft-orders.ts factory; takes orderId only",
+  "Admin GraphQL:draftOrderDelete": "shares draft-orders.ts factory; takes id only",
+  "Admin GraphQL:draftOrderDuplicate": "shares draft-orders.ts factory; takes id only",
+  "Admin GraphQL:draftOrderSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:fileSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:inventoryPurchaseOrders": "validates search query syntax filter names, not an SDL enum or input field",
+  "Admin GraphQL:locationsCount": "calls shared countResult (rejects negative limit only)",
+  "Admin GraphQL:marketsResolvedValues": "shares market-catalogs.ts; no unsupported argument refusal",
+  "Admin GraphQL:orderCapture": "checks runtime payment authorization settlement state",
+  "Admin GraphQL:orderMarkAsPaid": "shares recordManualPayment; OrderMarkAsPaidInput only accepts id",
+  "Admin GraphQL:orderSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:pageCreate": "shares editorial.ts mutation() factory; inline blog check applies to Article only",
+  "Admin GraphQL:pageDelete": "shares editorial.ts mutation() factory; delete only takes id",
+  "Admin GraphQL:pageUpdate": "shares editorial.ts mutation() factory; inline blog check applies to Article only",
+  "Admin GraphQL:pagesCount": "calls shared editorialCount countLimit (rejects negative limit only)",
+  "Admin GraphQL:pendingOrdersCount": "calls resourceCount with fixed query and no savedSearchId argument",
+  "Admin GraphQL:productSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:publicationsCount": "calls countResult (rejects negative limit only; no savedSearchId argument)",
+  "Admin GraphQL:publishedProductsCount": "calls resourceCount('products') (rejects negative limit only; no savedSearchId or variant timestamps)",
+  "Admin GraphQL:returnCancel": "shares returns.ts factory; cancels unprocessed return",
+  "Admin GraphQL:returnClose": "shares returns.ts factory; closes return",
+  "Admin GraphQL:returnReopen": "shares returns.ts factory; reopens return",
+  "Admin GraphQL:savedSearchDelete": "shares saved-searches.ts factory; validates stored resourceType",
+  "Admin GraphQL:savedSearchUpdate": "shares saved-searches.ts factory; validates stored resourceType",
+  "Admin GraphQL:segmentCreate": "validates Shopify segment DSL query syntax, not an unsupported SDL argument",
+  "Admin GraphQL:segmentDelete": "shares mutate() wrapper with segmentCreate/segmentUpdate; delete takes id only",
+  "Admin GraphQL:segmentUpdate": "validates Shopify segment DSL query syntax, not an unsupported SDL argument",
+  "Admin GraphQL:segmentsCount": "calls shared countResult (rejects negative limit only)",
+  "Admin GraphQL:transactionVoid": "checks runtime payment authorization settlement state",
+  "Admin GraphQL:urlRedirectBulkDeleteAll": "shares redirectFilter for bulk selection; no savedSearchId argument",
+  "Admin GraphQL:urlRedirectBulkDeleteByIds": "shares redirectFilter for bulk selection; takes ids only",
+  "Admin GraphQL:urlRedirectBulkDeleteBySavedSearch": "bulk selection resolves savedSearchId via savedQuery before calling redirectFilter",
+  "Admin GraphQL:urlRedirectBulkDeleteBySearch": "shares redirectFilter for bulk search selection; no savedSearchId argument",
+  "Admin GraphQL:urlRedirectSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:webhookSubscriptionsCount": "calls countResult (rejects negative limit only; no savedSearchId argument)",
+};
+
+type AstNode = { type: string; start?: number | null; end?: number | null; [k: string]: unknown };
+type FunctionInfo = { name: string; calls: Set<string>; hasRefusal: boolean; file: string };
+type FileGraph = {
+  rel: string;
+  imports: Map<string, { targetRel: string; importedName: string }>;
+  functions: Map<string, FunctionInfo>;
+  resolverRoots: Map<string, { surface: SurfaceName; calls: Set<string>; hasRefusal: boolean }>;
+};
+
+function surfaceForFile(rel: string): SurfaceName {
+  if (rel.startsWith("src/admin-graphql/")) return "Admin GraphQL";
+  if (rel.startsWith("src/cart/")) return "Storefront";
+  return "Customer Account";
+}
+
+function walkAst(node: unknown, visit: (n: AstNode) => void): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkAst(item, visit);
+    return;
+  }
+  const ast = node as AstNode;
+  if (typeof ast.type === "string") visit(ast);
+  for (const [k, v] of Object.entries(ast)) {
+    if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+    walkAst(v, visit);
+  }
+}
+
+function collectCalls(node: unknown): Set<string> {
+  const calls = new Set<string>();
+  const root = node as AstNode | null | undefined;
+  if (root?.type === "Identifier" && typeof root.name === "string") {
+    calls.add(root.name);
+    return calls;
+  }
+  walkAst(node, (n) => {
+    if (n.type === "CallExpression") {
+      const callee = n.callee as AstNode | undefined;
+      if (callee?.type === "Identifier" && typeof callee.name === "string") calls.add(callee.name);
+    }
+  });
+  return calls;
+}
+
+const NESTED_NODE_BUILDER = /(?:Node|NodeOf|Mapper)$|^zoneGroup$|^deliveryProfileNode$|^resolve[A-Z].*Node$/;
+
+function propKeyName(prop: AstNode): string | null {
+  const key = prop.key as AstNode | undefined;
+  if (!key) return null;
+  if (key.type === "Identifier" && typeof key.name === "string") return key.name;
+  if (key.type === "StringLiteral" && typeof key.value === "string") return key.value;
+  return null;
+}
+
+function parseResolverFileGraph(rel: string): FileGraph {
+  const source = read(rel);
+  const ast = parseTypeScript(source, { sourceType: "module", plugins: ["typescript"] });
+  const imports = new Map<string, { targetRel: string; importedName: string }>();
+  const functions = new Map<string, FunctionInfo>();
+  const resolverRoots = new Map<string, { surface: SurfaceName; calls: Set<string>; hasRefusal: boolean }>();
+  const surface = surfaceForFile(rel);
+
+  const sliceOf = (node: AstNode) => (typeof node.start === "number" && typeof node.end === "number" ? source.slice(node.start, node.end) : "");
+
+  const recordResolverObject = (obj: AstNode) => {
+    if (obj.type !== "ObjectExpression" || !Array.isArray(obj.properties)) return;
+    for (const rawProp of obj.properties as AstNode[]) {
+      if (rawProp.type !== "ObjectProperty" && rawProp.type !== "ObjectMethod") continue;
+      const rootName = propKeyName(rawProp);
+      if (!rootName) continue;
+      const targetNode = rawProp.type === "ObjectMethod" ? rawProp : (rawProp.value as AstNode);
+      const snippet = sliceOf(targetNode);
+      resolverRoots.set(rootName, {
+        surface,
+        calls: collectCalls(targetNode),
+        hasRefusal: EXPLICIT_REFUSAL_SIGNAL.test(snippet),
+      });
+    }
+  };
+
+  for (const stmt of ast.program.body as unknown as AstNode[]) {
+    if (stmt.type === "ImportDeclaration") {
+      const spec = (stmt.source as AstNode | undefined)?.value;
+      if (typeof spec === "string" && spec.startsWith(".")) {
+        const abs = resolve(ROOT, dirname(rel), spec);
+        const targetRel = relative(ROOT, abs).replaceAll("\\", "/");
+        if (existsSync(abs) && RESOLVER_SCAN_DIRS.some((d) => targetRel.startsWith(`${d}/`))) {
+          for (const s of (stmt.specifiers as AstNode[] | undefined) ?? []) {
+            if (s.type === "ImportSpecifier") {
+              const local = (s.local as AstNode).name as string;
+              const imported = ((s.imported as AstNode).name ?? (s.imported as AstNode).value) as string;
+              imports.set(local, { targetRel, importedName: imported });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    const decl = stmt.type === "ExportNamedDeclaration" ? (stmt.declaration as AstNode | null) : stmt;
+    if (!decl) continue;
+
+    if (decl.type === "FunctionDeclaration") {
+      const name = (decl.id as AstNode | undefined)?.name;
+      if (typeof name === "string") {
+        const snippet = sliceOf(decl);
+        functions.set(name, { name, calls: collectCalls(decl), hasRefusal: EXPLICIT_REFUSAL_SIGNAL.test(snippet), file: rel });
+      }
+    } else if (decl.type === "VariableDeclaration" && Array.isArray(decl.declarations)) {
+      for (const vd of decl.declarations as AstNode[]) {
+        const name = (vd.id as AstNode | undefined)?.name;
+        const init = vd.init as AstNode | null;
+        if (typeof name !== "string" || !init) continue;
+        const snippet = sliceOf(init);
+        functions.set(name, { name, calls: collectCalls(init), hasRefusal: EXPLICIT_REFUSAL_SIGNAL.test(snippet), file: rel });
+        if (/(?:QueryResolvers|MutationResolvers|queryResolvers|mutationResolvers)$/.test(name) && init.type === "ObjectExpression") {
+          recordResolverObject(init);
+        }
+      }
+    }
+  }
+
+  return { rel, imports, functions, resolverRoots };
+}
+
 function scanResolverArgumentRefusals() {
   const coveredFiles = new Set(ALL_RESTRICTIONS.flatMap((r) => [r.source, ...r.checks.map((c) => c.file)]));
+  const coveredRoots = new Set(ALL_RESTRICTIONS.flatMap((r) => r.roots.map((root) => `${r.surface}:${root}`)));
   const matchedFiles = new Set<string>();
-  const uncovered: string[] = [];
+  const uncoveredFiles: string[] = [];
+  const graphs = new Map<string, FileGraph>();
+
   for (const dir of RESOLVER_SCAN_DIRS) {
     for (const entry of readdirSync(join(ROOT, dir), { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
       const rel = `${dir}/${entry.name}`;
+      graphs.set(rel, parseResolverFileGraph(rel));
       if (!EXPLICIT_REFUSAL_SIGNAL.test(read(rel))) continue;
       matchedFiles.add(rel);
-      if (!coveredFiles.has(rel) && !(rel in NON_ROOT_SCANNER_ALLOWLIST)) uncovered.push(rel);
+      if (!coveredFiles.has(rel) && !(rel in NON_ROOT_SCANNER_ALLOWLIST)) uncoveredFiles.push(rel);
     }
   }
-  if (uncovered.length) {
-    throw new Error(`Resolver file(s) contain explicit argument/input refusals not classified in ARGUMENT_REFUSALS or NON_ROOT_SCANNER_ALLOWLIST: ${uncovered.join(", ")}`);
+  if (uncoveredFiles.length) {
+    throw new Error(`Resolver file(s) contain explicit argument/input refusals not classified in ARGUMENT_REFUSALS or NON_ROOT_SCANNER_ALLOWLIST: ${uncoveredFiles.join(", ")}`);
   }
   const staleAllowlist = Object.keys(NON_ROOT_SCANNER_ALLOWLIST).filter((file) => !matchedFiles.has(file));
   if (staleAllowlist.length) {
     throw new Error(`Stale NON_ROOT_SCANNER_ALLOWLIST entries with no refusal signal: ${staleAllowlist.join(", ")}`);
   }
+
+  // Trace every root resolver -> local & imported helper call graph to ensure no helper-based refusal hides behind file-level coverage.
+  const findReachableRefusal = (startRel: string, initialCalls: Set<string>, directRefusal: boolean): string | null => {
+    if (directRefusal) return `${startRel} (direct)`;
+    const visited = new Set<string>();
+    const queue: { rel: string; name: string }[] = [...initialCalls].map((name) => ({ rel: startRel, name }));
+    while (queue.length) {
+      const { rel, name } = queue.shift()!;
+      if (NESTED_NODE_BUILDER.test(name)) continue;
+      const key = `${rel}#${name}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      const graph = graphs.get(rel);
+      if (!graph) continue;
+      const localFn = graph.functions.get(name);
+      if (localFn) {
+        if (localFn.hasRefusal) return `${rel}#${name}`;
+        for (const next of localFn.calls) queue.push({ rel, name: next });
+        continue;
+      }
+      const imp = graph.imports.get(name);
+      if (imp) queue.push({ rel: imp.targetRel, name: imp.importedName });
+    }
+    return null;
+  };
+
+  const uncoveredHelperRoots: string[] = [];
+  const usedAllowlist = new Set<string>();
+  for (const graph of graphs.values()) {
+    for (const [rootName, info] of graph.resolverRoots) {
+      const rootKey = `${info.surface}:${rootName}`;
+      if (coveredRoots.has(rootKey)) continue;
+      const site = findReachableRefusal(graph.rel, info.calls, info.hasRefusal);
+      if (!site) continue;
+      if (rootKey in ALLOWED_HELPER_REFUSAL_ROOTS) {
+        usedAllowlist.add(rootKey);
+        continue;
+      }
+      uncoveredHelperRoots.push(`${rootKey} -> ${site}`);
+    }
+  }
+  if (uncoveredHelperRoots.length) {
+    throw new Error(`Root resolver(s) reach explicit argument/helper refusals without classification in ARGUMENT_REFUSALS: ${uncoveredHelperRoots.sort().join(", ")}`);
+  }
+  const staleHelperAllowlist = Object.keys(ALLOWED_HELPER_REFUSAL_ROOTS).filter((k) => !usedAllowlist.has(k));
+  if (staleHelperAllowlist.length) {
+    throw new Error(`Stale ALLOWED_HELPER_REFUSAL_ROOTS entries: ${staleHelperAllowlist.sort().join(", ")}`);
+  }
+}
+
+class SentinelDbReached extends Error {}
+
+function createSentinelDb(): unknown {
+  const proxy: unknown = new Proxy(function () {}, {
+    get(_target, prop) {
+      if (prop === "then") {
+        return (_resolve: unknown, reject: (err: unknown) => void) => reject(new SentinelDbReached());
+      }
+      if (prop === Symbol.toStringTag) return "SentinelDb";
+      return proxy;
+    },
+    apply() {
+      return proxy;
+    },
+  });
+  return proxy;
+}
+
+function sampleRequiredArgValue(type: GraphQLInputType, argName: string): unknown {
+  if (isNonNullType(type)) return sampleRequiredArgValue(type.ofType, argName);
+  if (isListType(type)) return [];
+  if (isEnumType(type)) {
+    const values = type.getValues();
+    return (values.find((v) => v.name === "PRODUCT") ?? values[0])?.value;
+  }
+  if (isScalarType(type)) {
+    if (type.name === "ID") return "gid://shopify/Product/1";
+    if (type.name === "Int") return 1;
+    if (type.name === "Float") return 1;
+    if (type.name === "Boolean") return false;
+    return argName === "query" ? "probe" : "sample";
+  }
+  return {};
+}
+
+export type EnumRefusalFinding = { root: string; arg: string; enumType: string; refusedValues: string[] };
+
+/** Executes every SDL enum value accepted by every Admin GraphQL QueryRoot field against the real schema with a sentinel DB proxy. */
+export async function probeAdminEnumArgumentRefusals(): Promise<EnumRefusalFinding[]> {
+  const { adminGraphqlSchema } = await import("../src/admin-graphql/schema.ts");
+  const schema = await adminGraphqlSchema();
+  const queryType = schema.getQueryType()!;
+  const findings: EnumRefusalFinding[] = [];
+  const sentinelDb = createSentinelDb();
+
+  const makeCtx = () => ({
+    db: sentinelDb,
+    orgId: "00000000-0000-4000-8000-000000000001",
+    credential: {
+      sharedToken: false,
+      scopes: [],
+      actor: { id: "matrix-probe", kind: "person", display: "Matrix Probe", role: "owner", orgId: "00000000-0000-4000-8000-000000000001" },
+    },
+    canReadPii: true,
+    memo: new Map<string, Promise<unknown>>(),
+    governanceEvents: [],
+    runtime: {},
+    hono: { req: { header: () => undefined } },
+  });
+
+  const unwrapEnum = (arg: GraphQLArgument) => {
+    const t = isNonNullType(arg.type) ? arg.type.ofType : arg.type;
+    return isEnumType(t) ? t : null;
+  };
+
+  for (const field of Object.values(queryType.getFields()) as GraphQLField<unknown, unknown>[]) {
+    if (!field.resolve) continue;
+    for (const arg of field.args) {
+      const enumType = unwrapEnum(arg);
+      if (!enumType) continue;
+      const baseArgs: Record<string, unknown> = {};
+      const hasStringQueryArg = field.args.some(
+        (other) => other.name === "query" && isScalarType(other.type) && other.type.name === "String",
+      );
+      for (const other of field.args) {
+        if (other.name === arg.name) continue;
+        if (isNonNullType(other.type)) baseArgs[other.name] = sampleRequiredArgValue(other.type, other.name);
+      }
+      const refusedValues: string[] = [];
+      for (const enumValue of enumType.getValues()) {
+        const callArgs: Record<string, unknown> = {
+          ...baseArgs,
+          ...(enumValue.name === "RELEVANCE" && hasStringQueryArg ? { query: "probe" } : {}),
+          [arg.name]: enumValue.value,
+        };
+        try {
+          await field.resolve(undefined, callArgs, makeCtx(), { fieldName: field.name, schema } as never);
+        } catch (error) {
+          if (error instanceof SentinelDbReached) continue;
+          if (error instanceof GraphQLError && error.extensions?.code === "BAD_USER_INPUT") {
+            refusedValues.push(enumValue.name);
+          }
+        }
+      }
+      if (refusedValues.length) {
+        findings.push({ root: field.name, arg: arg.name, enumType: enumType.name, refusedValues });
+      }
+    }
+  }
+  return findings;
 }
 
 type Limit = { name: string; behavior: string; roots: string; source: string; checks: Check[] };
@@ -615,6 +1081,13 @@ const code = (text: string) => "`" + text + "`";
 
 async function classify(): Promise<{ fields: RootField[]; sdlCounts: Record<SurfaceName, number> }> {
   scanResolverArgumentRefusals();
+  const enumFindings = await probeAdminEnumArgumentRefusals();
+  const coveredAdminRoots = new Set(ALL_RESTRICTIONS.filter((r) => r.surface === "Admin GraphQL").flatMap((r) => r.roots));
+  const uncoveredEnumFindings = enumFindings.filter((f) => !coveredAdminRoots.has(f.root));
+  if (uncoveredEnumFindings.length) {
+    const details = uncoveredEnumFindings.map((f) => `${f.root}(${f.arg}: ${f.enumType} refuses ${f.refusedValues.join(", ")})`);
+    throw new Error(`Admin GraphQL root(s) refuse SDL enum argument values at runtime without classification in ARGUMENT_REFUSALS: ${details.join("; ")}`);
+  }
   const fields: RootField[] = [];
   const sdlCounts = {} as Record<SurfaceName, number>;
   for (const { name, sdl } of SURFACES) {

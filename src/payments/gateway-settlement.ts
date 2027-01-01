@@ -1,4 +1,4 @@
-import { and, eq, isNull, or, inArray } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, or, inArray } from "drizzle-orm";
 import { ensureOrder, settlePayment } from "../checkout/orders.ts";
 import { releaseCheckout } from "../checkout/release.ts";
 import { withTx, type Db, type Tx } from "../db/client.ts";
@@ -9,6 +9,7 @@ import { settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
 import { settleDirectRefund } from "./braintree-settlement.ts";
 import { cardOperations, onRoute } from "./card-operations.ts";
 import {
+  CHECKOUT_RELEASE_FAILED_ERROR,
   isPayPalPostCaptureMismatchCode,
   isPayPalShippingVerified,
   PAYPAL_CAPTURE_PENDING_ERROR,
@@ -90,37 +91,76 @@ async function hasFrozenPayPalShipping(
   return false;
 }
 
+async function clearPayPalConfirmSchedule(tx: Tx, route: Route, checkoutId: string, paymentId: string, now: Date) {
+  const key = UUID_RE.test(checkoutId) ? `paypal_confirm_${checkoutId}` : null;
+  await tx.update(ops).set({
+    leaseUntil: null,
+    nextDueAt: null,
+    updatedAt: now,
+  }).where(and(
+    onRoute(route),
+    eq(ops.operation, "confirm"),
+    eq(ops.state, "confirmed"),
+    isNotNull(ops.nextDueAt),
+    key ? or(eq(ops.operationKey, key), eq(ops.remoteId, paymentId)) : eq(ops.remoteId, paymentId),
+  ));
+}
+
 export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Payment, now: Date, opts?: { shippingVerified?: boolean }) {
   const { orgId, paymentProvider } = route;
   const { sessionId, checkoutId, paymentId, amount, state } = payment;
   if (paymentProvider !== "nmi" && paymentProvider !== "authorizenet" && paymentProvider !== "paypal") throw new Error("Gateway route mismatch");
   if (state === "processing" && paymentProvider !== "paypal") return;
   if (!sessionId || !paymentId) throw new Error("Missing payment reference");
-  if (await reconcileManualCheckout(tx, route, payment, now)) return;
+  if (await reconcileManualCheckout(tx, route, payment, now)) {
+    if (paymentProvider === "paypal") await clearPayPalConfirmSchedule(tx, route, checkoutId, paymentId, now);
+    return;
+  }
   if (paymentProvider === "paypal") {
-    const [bound] = await tx.update(checkouts).set({ providerPaymentId: paymentId })
+    const [bound] = await tx.select({
+      capture: checkouts.captureMethod,
+      giftDeliveryAddress: checkouts.giftDeliveryAddress,
+      lines: checkouts.lines,
+      providerPaymentId: checkouts.providerPaymentId,
+    }).from(checkouts)
       .where(and(onRoute(route, checkouts), eq(checkouts.id, checkoutId), eq(checkouts.providerSessionId, sessionId),
         eq(checkouts.currency, amount.currency), or(isNull(checkouts.providerPaymentId), eq(checkouts.providerPaymentId, paymentId))))
-      .returning({ capture: checkouts.captureMethod, giftDeliveryAddress: checkouts.giftDeliveryAddress, lines: checkouts.lines });
+      .limit(1);
     if (!bound || (state === "paid" && bound.capture !== "automatic") || (state === "authorized" && bound.capture === "automatic"))
       throw new Error("PayPal order binding mismatch");
+    // Global lock order: orders (locked above in reconcileManualCheckout) -> provider_operations -> checkouts.
     const operationKey = `paypal_confirm_${checkoutId}`;
     const requestDigest = paypalOperationDigest(route, "confirm", operationKey, { sessionId });
-    const [mismatchOp] = await tx.select().from(ops).where(and(
+    const lockedOps = await tx.select().from(ops).where(and(
       onRoute(route),
       eq(ops.operation, "confirm"),
-      or(
-        and(eq(ops.operationKey, operationKey), eq(ops.requestDigest, requestDigest)),
-        eq(ops.remoteId, paymentId),
+      or(eq(ops.operationKey, operationKey), eq(ops.remoteId, paymentId)),
+    )).orderBy(ops.operationKey).for("update");
+    if (lockedOps.some((o) =>
+      o.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR
+      || (o.state === "refused" && (o.lastErrorCode === "reconciled_refunded" || o.lastErrorCode === "reconciled_voided")),
+    )) {
+      return;
+    }
+    const existingOp = lockedOps.find((o) => o.operationKey === operationKey && o.requestDigest === requestDigest);
+    const mismatchOp = lockedOps.find((o) =>
+      o.state !== "confirmed" && (
+        isPayPalPostCaptureMismatchCode(o.lastErrorCode)
+        || o.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR
+        || o.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR
       ),
-    )).for("update");
+    );
+    const bindCheckoutPayment = async () => {
+      if (bound.providerPaymentId === paymentId) return;
+      const [updated] = await tx.update(checkouts).set({ providerPaymentId: paymentId })
+        .where(and(onRoute(route, checkouts), eq(checkouts.id, checkoutId), eq(checkouts.providerSessionId, sessionId),
+          eq(checkouts.currency, amount.currency), or(isNull(checkouts.providerPaymentId), eq(checkouts.providerPaymentId, paymentId))))
+        .returning({ id: checkouts.id });
+      if (!updated) throw new Error("PayPal order binding mismatch");
+    };
     const shippingVerified = Boolean(opts?.shippingVerified) || isPayPalShippingVerified(payment);
     if (
       mismatchOp &&
-      mismatchOp.state !== "confirmed" &&
-      (isPayPalPostCaptureMismatchCode(mismatchOp.lastErrorCode)
-        || mismatchOp.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR
-        || mismatchOp.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR) &&
       !shippingVerified &&
       (state === "paid" || state === "authorized" || state === "processing")
     ) {
@@ -129,9 +169,9 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
         ...(mismatchOp.lastErrorCode === PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING && !mismatchOp.nextDueAt ? { nextDueAt: now } : {}),
         updatedAt: now,
       }).where(and(onRoute(route), eq(ops.operationKey, mismatchOp.operationKey), eq(ops.operation, "confirm")));
+      await bindCheckoutPayment();
       return;
     }
-    const existingOp = mismatchOp?.operationKey === operationKey && mismatchOp.requestDigest === requestDigest ? mismatchOp : undefined;
     await tx.insert(snapshots).values({
       orgId,
       id: paypalRequestSnapshotId(requestDigest),
@@ -169,6 +209,7 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
           eq(ops.requestDigest, requestDigest), inArray(ops.state, ["prepared", "sent", "unknown"]),
         ));
       }
+      await bindCheckoutPayment();
       return;
     }
     if (state === "processing") {
@@ -187,6 +228,7 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
           eq(ops.requestDigest, requestDigest), inArray(ops.state, ["prepared", "sent", "unknown"]),
         ));
       }
+      await bindCheckoutPayment();
       return;
     }
     await tx.insert(snapshots).values({
@@ -206,12 +248,13 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
       }).onConflictDoNothing();
     } else {
       await tx.update(ops).set({
-        state: "confirmed", remoteId: paymentId, leaseUntil: null, lastErrorCode: null, nextDueAt: null, updatedAt: now,
+        state: "confirmed", remoteId: paymentId, leaseUntil: null, lastErrorCode: null, updatedAt: now,
       }).where(and(
         onRoute(route), eq(ops.operationKey, operationKey), eq(ops.operation, "confirm"),
-        eq(ops.requestDigest, requestDigest), inArray(ops.state, ["prepared", "sent", "unknown"]),
+        eq(ops.requestDigest, requestDigest), inArray(ops.state, ["prepared", "sent", "unknown", "confirmed"]),
       ));
     }
+    await bindCheckoutPayment();
   }
   const [checkout] = await tx.select({ email: carts.buyerEmail, status: checkouts.status,
     capture: checkouts.captureMethod, total: checkouts.totalMinor, gift: checkouts.giftCardMinor }).from(checkouts)
@@ -230,9 +273,13 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
       const prefix = paymentProvider + " settlement requires review";
       if (order) await editFlag(tx, order, current => withSegment(current, prefix, prefix + " (" + state + ")"), now);
     }
+    if (paymentProvider === "paypal") await clearPayPalConfirmSchedule(tx, route, checkoutId, paymentId, now);
     return;
   }
-  if (state === "authorized" && checkout.capture === "automatic") return;
+  if (state === "authorized" && checkout.capture === "automatic") {
+    if (paymentProvider === "paypal") await clearPayPalConfirmSchedule(tx, route, checkoutId, paymentId, now);
+    return;
+  }
   if (state !== "paid" && state !== "authorized") throw new Error("Unexpected payment state");
   const [confirmed] = await tx.select({ key: ops.operationKey }).from(ops).where(and(onRoute(route),
     eq(ops.operation, "confirm"), eq(ops.remoteId, paymentId), eq(ops.state, "confirmed"),
@@ -248,6 +295,7 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
   if (!placed) throw new Error("Missing checkout");
   if (!placed.created && state === "paid") await settlePayment(tx, ctx, placed.order.id, { sessionId, paymentIntent: paymentId },
     amount.minor, "succeeded", amount.currency);
+  if (paymentProvider === "paypal") await clearPayPalConfirmSchedule(tx, route, checkoutId, paymentId, now);
 }
 
 export async function applyGatewayResult(tx: Tx, route: Route, key: string, result: Payment | Refund, now: Date) {

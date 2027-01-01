@@ -223,6 +223,7 @@ export const AGENT_READABLE: Readonly<Record<string, string>> = {
   "orders.stripe_payment_intent_id": STRIPE_ID,
   "payment_transactions.provider_event_id": STRIPE_ID,
   "payment_transactions.stripe_object_id": STRIPE_ID + "; a checkout session's (`cs_`) is blanked by pii.ts",
+  "refunds.provider_refund_id": "an opaque payment-provider refund id (Stripe re_*, PayPal refund id, or Braintree refund transaction id): it opens nothing on its own",
   "refunds.stripe_refund_id": STRIPE_ID,
   "products.category_id": "Shopify's taxonomy id for the product's category, from the catalogue",
   "products.shopify_id": "the id the product had on Shopify, from the catalogue",

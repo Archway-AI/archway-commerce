@@ -7,7 +7,7 @@ import { startCheckout, type SnapshotLine } from "../checkout/start.ts";
 import { deliver, fakeDeps, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { checkouts, orderLines, orders, refunds, shops, variants } from "../db/schema.ts";
+import { checkouts, orderEdits, orderLines, orders, refunds, shops, variants } from "../db/schema.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
 import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { parseCsvRecords } from "../importer/csv.ts";
@@ -674,6 +674,170 @@ describe("tax liability report: accurate taxable sales basis", () => {
     } finally {
       await settleBackgroundEmails();
       await wz.done();
+    }
+  });
+
+  test("historical orders with no cm__order_lines rows classify merchandise in unclassifiedSalesMinor rather than overstating taxableSalesMinor", async () => {
+    const w0 = await orderWorld("taxliablineless", { stockA: 20 });
+    try {
+      const { orgId } = w0.shop;
+      await w0.db.update(shops).set({ taxMode: "stripe_tax", flatShippingMinor: 0n, ianaTimezone: "UTC" }).where(eq(shops.orgId, orgId));
+      const addr = mailingAddress({ countryCode: "CA", provinceCode: "ON" });
+
+      const orderNoLinesId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderNoLinesId, legacyId: 9101n, number: 9101, email: "lineless1@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 10000n, discountMinor: 1000n, shippingMinor: 0n, shippingTaxMinor: 0n,
+        taxMinor: 900n, totalMinor: 9900n, stripeAmountTotalMinor: 9900n, capturedMinor: 9900n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_ll1_${orderNoLinesId}`, placedAt: new Date(),
+      });
+
+      const rep1 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep1.basisSource, "mixed_historical");
+      assert.equal(rep1.unclassifiedSalesMinor, "9000");
+      assert.equal(rep1.rows[0].grossSalesMinor, 9000);
+      assert.equal(rep1.rows[0].taxableSalesMinor, 0);
+      assert.equal(rep1.rows[0].unclassifiedSalesMinor, "9000");
+      assert.equal(rep1.rows[0].basisSource, "mixed_historical");
+      assert.equal(rep1.rows[0].netTaxLiabilityMinor, 900);
+
+      const orderKnownShipId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderKnownShipId, legacyId: 9102n, number: 9102, email: "lineless2@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 10000n, discountMinor: 0n, shippingMinor: 500n, shippingTaxMinor: 50n,
+        taxMinor: 850n, totalMinor: 11350n, stripeAmountTotalMinor: 11350n, capturedMinor: 11350n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_ll2_${orderKnownShipId}`, placedAt: new Date(),
+      });
+
+      const rep2 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep2.rows[0].taxableSalesMinor, 500);
+      assert.equal(rep2.rows[0].unclassifiedSalesMinor, "19000");
+      assert.equal(rep2.rows[0].basisSource, "mixed_historical");
+
+      const orderNullShipId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderNullShipId, legacyId: 9103n, number: 9103, email: "lineless3@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 4000n, discountMinor: 0n, shippingMinor: 500n, shippingTaxMinor: null,
+        taxMinor: 450n, totalMinor: 4950n, stripeAmountTotalMinor: 4950n, capturedMinor: 4950n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_ll3_${orderNullShipId}`, placedAt: new Date(),
+      });
+
+      const rep3 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep3.rows[0].taxableSalesMinor, 500);
+      assert.equal(rep3.rows[0].unclassifiedSalesMinor, "23500");
+
+      await w0.db.insert(refunds).values({
+        orgId, id: randomUUIDv7(), orderId: orderNoLinesId,
+        amountMinor: 9900n, shippingMinor: 0n, taxMinor: 900n, status: "succeeded", reason: "Full historical refund",
+      });
+      const repAfterRefund = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(repAfterRefund.rows[0].taxableSalesMinor, 500);
+      assert.equal(repAfterRefund.rows[0].unclassifiedSalesMinor, "14500");
+      assert.equal(repAfterRefund.rows[0].basisSource, "mixed_historical");
+
+      const csvRes = await w0.app.request(`/admin/v1/orgs/${orgId}/reports/tax-liability.csv`, {
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      assert.equal(csvRes.status, 200);
+      const { records } = parseCsvRecords(await csvRes.text());
+      assert.equal(records.length, 1);
+      assert.equal(records[0].taxable_sales, "5.00");
+      assert.equal(records[0].unclassified_sales, "145.00");
+      assert.equal(records[0].basis_source, "mixed_historical");
+
+      const orderUntaxedId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderUntaxedId, legacyId: 9104n, number: 9104, email: "lineless4@example.com", currency: "USD",
+        financialStatus: "paid", subtotalMinor: 3000n, discountMinor: 0n, shippingMinor: 0n, shippingTaxMinor: 0n,
+        taxMinor: 0n, totalMinor: 3000n, stripeAmountTotalMinor: 3000n, capturedMinor: 3000n,
+        taxProvider: "stripe_tax", shippingAddress: mailingAddress({ countryCode: "US", provinceCode: "NY" }),
+        stripeCheckoutSessionId: `cs_ll4_${orderUntaxedId}`, placedAt: new Date(),
+      });
+      const rep4 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      const usdRow = rep4.rows.find((r) => r.currency === "USD")!;
+      assert.equal(usdRow.taxableSalesMinor, 0);
+      assert.equal(usdRow.unclassifiedSalesMinor, "0");
+      assert.equal(usdRow.basisSource, "recorded");
+    } finally {
+      await settleBackgroundEmails();
+      await w0.done();
+    }
+  });
+
+  test("amount-only refunds on line-present unknown-tax orders and negative edits on line-less or unknown-tax historical orders adjust unclassifiedSalesMinor without driving taxableSalesMinor negative", async () => {
+    const wu = await orderWorld("taxliabneg", { stockA: 20 });
+    try {
+      const { orgId } = wu.shop;
+      await wu.db.update(shops).set({ taxMode: "stripe_tax", flatShippingMinor: 0n, ianaTimezone: "UTC" }).where(eq(shops.orgId, orgId));
+      const addr = mailingAddress({ countryCode: "CA", provinceCode: "ON" });
+
+      // 1. Line-present unknown-tax historical order: 2 lines with taxMinor = 0 and unknown taxRecoveryState.
+      const lineUnknownOrderId = randomUUIDv7();
+      await wu.db.insert(orders).values({
+        orgId, id: lineUnknownOrderId, legacyId: 9201n, number: 9201, email: "unknown-lines@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 10000n, discountMinor: 0n, shippingMinor: 0n, shippingTaxMinor: 0n,
+        taxMinor: 800n, totalMinor: 10800n, stripeAmountTotalMinor: 10800n, capturedMinor: 10800n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_unk_${lineUnknownOrderId}`, placedAt: new Date(),
+      });
+      await wu.db.insert(orderLines).values([
+        {
+          orgId, id: randomUUIDv7(), orderId: lineUnknownOrderId, variantId: wu.shop.A.id,
+          productTitle: "Tee", variantTitle: "A", quantity: 1, unitPriceMinor: 8000n,
+          discountMinor: 0n, taxMinor: 0n, taxRecoveryState: "pending", requiresShipping: false,
+        },
+        {
+          orgId, id: randomUUIDv7(), orderId: lineUnknownOrderId, variantId: wu.shop.B.id,
+          productTitle: "Tee", variantTitle: "B", quantity: 1, unitPriceMinor: 2000n,
+          discountMinor: 0n, taxMinor: 0n, taxRecoveryState: null, requiresShipping: false,
+        },
+      ]);
+
+      // Amount-only refund (no cm__refund_lines) on that line-present unknown-tax order.
+      await wu.db.insert(refunds).values({
+        orgId, id: randomUUIDv7(), orderId: lineUnknownOrderId,
+        amountMinor: 5400n, shippingMinor: 0n, taxMinor: 400n, status: "succeeded", reason: "Amount-only historical refund",
+      });
+
+      const repAfterAmtRefund = await withOrg(orgId, () => taxLiability(wu.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(repAfterAmtRefund.rows[0].taxableSalesMinor, 0, "amount-only refund on unknown-tax line-present order must NOT drive taxableSalesMinor negative");
+      assert.equal(repAfterAmtRefund.rows[0].unclassifiedSalesMinor, "5000");
+      assert.equal(repAfterAmtRefund.rows[0].netTaxLiabilityMinor, 400);
+
+      // Negative order edit (with recorded change entries) on that same line-present unknown-tax order.
+      await wu.db.insert(orderEdits).values({
+        orgId, id: randomUUIDv7(), orderId: lineUnknownOrderId, actor: "admin",
+        priceDifferenceMinor: -2200n, shippingDifferenceMinor: 0n, taxDifferenceMinor: -200n,
+        changes: [{ op: "remove", lineId: randomUUIDv7(), variantId: wu.shop.B.id, title: "Tee B", fromQuantity: 1, toQuantity: 0, unitPriceMinor: "2000", grossMinor: "-2200", taxChangeMinor: "-200" }],
+        createdAt: new Date(),
+      });
+
+      const repAfterUnknownLineEdit = await withOrg(orgId, () => taxLiability(wu.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(repAfterUnknownLineEdit.rows[0].taxableSalesMinor, 0, "negative edit on unknown-tax line-present order must NOT drive taxableSalesMinor negative");
+      assert.equal(repAfterUnknownLineEdit.rows[0].unclassifiedSalesMinor, "3000");
+      assert.equal(repAfterUnknownLineEdit.rows[0].netTaxLiabilityMinor, 200);
+
+      // 2. Line-less historical order + negative order edit (no changes breakdown).
+      const linelessOrderId = randomUUIDv7();
+      await wu.db.insert(orders).values({
+        orgId, id: linelessOrderId, legacyId: 9202n, number: 9202, email: "lineless-edit@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 10000n, discountMinor: 0n, shippingMinor: 0n, shippingTaxMinor: 0n,
+        taxMinor: 1000n, totalMinor: 11000n, stripeAmountTotalMinor: 11000n, capturedMinor: 11000n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_lle_${linelessOrderId}`, placedAt: new Date(),
+      });
+      await wu.db.insert(orderEdits).values({
+        orgId, id: randomUUIDv7(), orderId: linelessOrderId, actor: "admin",
+        priceDifferenceMinor: -3300n, shippingDifferenceMinor: 0n, taxDifferenceMinor: -300n,
+        changes: [],
+        createdAt: new Date(),
+      });
+
+      const repAfterLinelessEdit = await withOrg(orgId, () => taxLiability(wu.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(repAfterLinelessEdit.rows[0].taxableSalesMinor, 0, "negative edit on line-less historical order must NOT drive taxableSalesMinor negative");
+      assert.equal(repAfterLinelessEdit.rows[0].unclassifiedSalesMinor, "10000", "3000 remaining from order 1 + (10000 - 3000) from line-less order 2");
+      assert.equal(repAfterLinelessEdit.rows[0].netTaxLiabilityMinor, 900);
+    } finally {
+      await settleBackgroundEmails();
+      await wu.done();
     }
   });
 });

@@ -1,9 +1,10 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { withTx, type Db, type Tx } from "../db/client.ts";
-import { checkouts, editTaxTransfers, orderEdits, orderEditTaxPayments, orderLines, orders, paymentTransactions, refunds, type EditTaxCredit, type RefundTaxLeg } from "../db/schema.ts";
+import { checkouts, editTaxTransfers, orderEdits, orderEditTaxPayments, orderLines, orders, paymentTransactions, refundLines, refunds, type EditTaxCredit, type RefundTaxLeg } from "../db/schema.ts";
 import { orderPayload, queueEvent } from "../orders/common.ts";
 import { editSaleLines, hasSingleTaxLine, sameRate } from "../orders/edit-sale-lines.ts";
 import { minorAsNumber, negateMinor, shareMinorRounded, subtractMinor, sumMinor } from "../money/money.ts";
+import { mergeByReference } from "../money/tax-inclusive.ts";
 import { assessTaxSplit, lineNetMinor, TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 
 export const NOT_RECORDED = "not-recorded";
@@ -52,6 +53,110 @@ export async function flagRefundTax(tx: Tx, orgId: string, orderId: string, reas
  */
 export const saleKeptByStripe = (original: string | null | undefined, calculation: string | null | undefined) => !original && !calculation;
 
+/** True only when the sale has a committed provider tax transaction (never a pending calculation or Stripe-kept sale). */
+export const hasCommittedSaleTransaction = (original: string | null | undefined): boolean =>
+  Boolean(original && original !== NOT_RECORDED);
+
+/** True when a tax calculation exists locally but its sale transaction has not committed at the provider yet. */
+const isSaleTransactionPending = (original: string | null | undefined, calculation: string | null | undefined): boolean =>
+  !hasCommittedSaleTransaction(original) && Boolean(calculation);
+
+async function flagEstimatedTaxSplit(tx: Tx, orgId: string, order: typeof orders.$inferSelect): Promise<void> {
+  if (order.taxMinor <= 0n) return;
+  const activeLines = (await tx.select().from(orderLines)
+    .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))))
+    .filter((l) => l.quantity > 0);
+  const assessment = assessTaxSplit({
+    orderTaxMinor: order.taxMinor,
+    lines: activeLines.map((l) => ({ netMinor: lineNetMinor(l.unitPriceMinor, l.quantity, l.discountMinor), taxMinor: l.taxMinor })),
+    shipping: { netMinor: order.shippingMinor, taxMinor: order.shippingTaxMinor },
+    providerPerLineReversals: false,
+  });
+  if (!assessment.verified) await flagRefundTax(tx, orgId, order.id, TAX_SPLIT_FLAG);
+}
+
+/** Resolves explicit per-line net/tax allocations for a refund row (or its split-tender request group) so provider reversal legs persist exact line splits. */
+async function plannedRefundLineSplits(tx: Tx, refund: Refund): Promise<NonNullable<RefundTaxLeg["lines"]> | undefined> {
+  if (refund.shippingMinor !== 0n) return undefined;
+  const rows = await tx.select({ reference: orderLines.taxReference, net: refundLines.amountMinor, tax: refundLines.taxMinor })
+    .from(refundLines).innerJoin(orderLines, and(eq(orderLines.orgId, refundLines.orgId), eq(orderLines.id, refundLines.orderLineId)))
+    .where(and(eq(refundLines.orgId, refund.orgId), eq(refundLines.refundId, refund.id))).orderBy(orderLines.id);
+  if (rows.length && rows.every((r) => Boolean(r.reference))) {
+    const merged = mergeByReference(rows.map(({ reference, net, tax }) => ({ reference: reference!, net, tax })), (line) => line.reference, ["net", "tax"]);
+    if (sumMinor(merged.flatMap((line) => [line.net, line.tax])) === refund.amountMinor) {
+      return merged.map(({ reference, net, tax }) => ({ reference, amountMinor: minorAsNumber(net), taxMinor: minorAsNumber(tax) }));
+    }
+  }
+  let requestId: string | null = refund.id;
+  if (refund.giftTransactionId) {
+    const [pt] = await tx.select({ eventId: paymentTransactions.providerEventId }).from(paymentTransactions)
+      .where(and(eq(paymentTransactions.orgId, refund.orgId), eq(paymentTransactions.id, refund.giftTransactionId)));
+    requestId = pt?.eventId ?? null;
+  }
+  if (!requestId) return undefined;
+  const groupTxIds = (await tx.select({ id: paymentTransactions.id }).from(paymentTransactions)
+    .where(and(eq(paymentTransactions.orgId, refund.orgId), eq(paymentTransactions.orderId, refund.orderId), eq(paymentTransactions.providerEventId, requestId))))
+    .map((r) => r.id);
+  const siblings = await tx.select().from(refunds).where(and(
+    eq(refunds.orgId, refund.orgId), eq(refunds.orderId, refund.orderId), ne(refunds.status, "failed"),
+    groupTxIds.length ? or(eq(refunds.id, requestId), inArray(refunds.giftTransactionId, groupTxIds)) : eq(refunds.id, requestId),
+  )).orderBy(asc(refunds.createdAt), asc(refunds.id));
+  if (siblings.length <= 1 || siblings.some((s) => s.shippingMinor !== 0n)) return undefined;
+  const groupRows = await tx.select({ reference: orderLines.taxReference, net: refundLines.amountMinor, tax: refundLines.taxMinor })
+    .from(refundLines).innerJoin(orderLines, and(eq(orderLines.orgId, refundLines.orgId), eq(orderLines.id, refundLines.orderLineId)))
+    .where(and(eq(refundLines.orgId, refund.orgId), inArray(refundLines.refundId, siblings.map((s) => s.id)))).orderBy(orderLines.id);
+  if (!groupRows.length || groupRows.some((r) => !r.reference)) return undefined;
+  const pool = mergeByReference(groupRows.map(({ reference, net, tax }) => ({ reference: reference!, net, tax })), (line) => line.reference, ["net", "tax"])
+    .map((line) => ({ ...line }));
+  if (sumMinor(pool.flatMap((l) => [l.net, l.tax])) !== sumMinor(siblings.map((s) => s.amountMinor)) ||
+      sumMinor(pool.map((l) => l.tax)) !== sumMinor(siblings.map((s) => s.taxMinor))) return undefined;
+  for (const s of siblings) {
+    let needNet = subtractMinor(s.amountMinor, s.taxMinor);
+    let needTax = s.taxMinor;
+    const allocated = new Map<string, { net: bigint; tax: bigint }>();
+    const take = (item: { reference: string; net: bigint; tax: bigint }, net: bigint, tax: bigint) => {
+      if (net <= 0n && tax <= 0n) return;
+      item.net = subtractMinor(item.net, net);
+      item.tax = subtractMinor(item.tax, tax);
+      needNet = subtractMinor(needNet, net);
+      needTax = subtractMinor(needTax, tax);
+      const prev = allocated.get(item.reference);
+      allocated.set(item.reference, prev ? { net: sumMinor([prev.net, net]), tax: sumMinor([prev.tax, tax]) } : { net, tax });
+    };
+    if (needTax > 0n) {
+      for (const item of pool) {
+        if (needTax <= 0n) break;
+        if (item.tax <= 0n) continue;
+        if (item.tax <= needTax && item.net <= needNet) {
+          take(item, item.net, item.tax);
+        } else {
+          const t = item.tax < needTax ? item.tax : needTax;
+          const propNet = shareMinorRounded(t, item.net, item.tax);
+          const n = propNet < needNet ? (propNet < item.net ? propNet : item.net) : (needNet < item.net ? needNet : item.net);
+          take(item, n, t);
+        }
+      }
+    }
+    if (needNet > 0n) {
+      for (const item of pool) {
+        if (needNet <= 0n) break;
+        if (item.net <= 0n || item.tax > 0n) continue;
+        take(item, item.net < needNet ? item.net : needNet, 0n);
+      }
+      for (const item of pool) {
+        if (needNet <= 0n) break;
+        if (item.net <= 0n) continue;
+        take(item, item.net < needNet ? item.net : needNet, 0n);
+      }
+    }
+    if (needNet !== 0n || needTax !== 0n) return undefined;
+    if (s.id === refund.id) {
+      return [...allocated.entries()].map(([reference, { net, tax }]) => ({ reference, amountMinor: minorAsNumber(net), taxMinor: minorAsNumber(tax) }));
+    }
+  }
+  return undefined;
+}
+
 /** Reserve each sale's remaining refundable amount under the order lock, before sending any external requests. */
 export async function reserveRefundTax(db: Db, orgId: string, orderId: string): Promise<void> {
   await withTx(db, async tx => {
@@ -62,9 +167,10 @@ export async function reserveRefundTax(db: Db, orgId: string, orderId: string): 
     const [checkout] = order.checkoutId ? await tx.select({ sale: checkouts.taxTransactionId, calc: checkouts.taxCalculationId }).from(checkouts)
       .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, order.checkoutId))) : [];
     const original = checkout?.sale ?? order.taxTransactionId;
+    const calc = checkout?.calc ?? order.taxCalculationId;
     const sales: Sale[] = [{ sourceEditId: null, transaction: original, paymentIntent: order.stripePaymentIntentId, available: order.manualTaxSaleMinor ?? order.totalMinor,
-      pending: !original && !!(checkout?.calc ?? order.taxCalculationId),
-      keptByStripe: saleKeptByStripe(original, checkout?.calc ?? order.taxCalculationId) }];
+      pending: isSaleTransactionPending(original, calc),
+      keptByStripe: saleKeptByStripe(original, calc) }];
     const edits = await tx.select().from(orderEdits).where(and(eq(orderEdits.orgId, orgId), eq(orderEdits.orderId, orderId))).orderBy(orderEdits.createdAt, orderEdits.id);
     const payments = await tx.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), eq(paymentTransactions.orderId, orderId),
       inArray(paymentTransactions.kind, ["sale", "manual"]), eq(paymentTransactions.status, "succeeded")));
@@ -136,6 +242,9 @@ export async function reserveRefundTax(db: Db, orgId: string, orderId: string): 
         else sales.push({ sourceEditId: t.editId, transaction, paymentIntent: s.paymentIntent, available: part,
           pending: !kept && !destination.taxTransactionId && destination.exchangeSaleMinor !== 0n && !destination.taxReconciliationError, ...(kept ? { keptByStripe: true } : {}) });
       }
+    }
+    if (sales[0].pending && rows.some((r) => !r.taxReversalLegs && (r.status === "succeeded" || r.taxReversalId) && r.amountMinor < order.capturedMinor)) {
+      await flagEstimatedTaxSplit(tx, orgId, order);
     }
     if (!sales.some(s => s.transaction) && !credits.some(c => BigInt(c.taxMinor) > 0n) && !rows.some(r => (r.taxReversalId === NOT_RECORDED || r.returnTaxCredits) && !r.taxReversalLegs)) return;
 
@@ -265,7 +374,11 @@ export async function reserveRefundTax(db: Db, orgId: string, orderId: string): 
         const returned = row.returnTaxCredits.map(c => ({ ...c, sourceEditId: sourceOf(c.sourceEditId), createdAt: row.createdAt, used: 0n }));
         const sourceSales = sales.filter(s => returned.some(c => c.sourceEditId === s.sourceEditId)
           && (s.sourceEditId !== null || s.paymentIntent === order.stripePaymentIntentId));
-        if (sourceSales.some(s => s.pending)) { waiting = true; continue; }
+        if (sourceSales.some(s => s.pending)) {
+          if (sales[0].pending && row.amountMinor < order.capturedMinor) await flagEstimatedTaxSplit(tx, orgId, order);
+          waiting = true;
+          continue;
+        }
         const legs: RefundTaxLeg[] = [];
         for (const credit of returned) {
           const source = sourceSales.filter(s => s.sourceEditId === credit.sourceEditId).map(s => ({ ...s,
@@ -281,18 +394,9 @@ export async function reserveRefundTax(db: Db, orgId: string, orderId: string): 
           const flat = takeLegs(legs, row, true);
           await tx.update(refunds).set({ taxReversalLegs: legs }).where(where);
           if (flat) await flagRefundTax(tx, orgId, orderId, FLAT(row.id));
-          if (sales[0].keptByStripe && order.taxMinor > 0n && row.amountMinor < order.capturedMinor
+          if ((sales[0].keptByStripe || sales[0].pending) && order.taxMinor > 0n && row.amountMinor < order.capturedMinor
             && legs.some((l) => l.sourceEditId === null && !l.transaction)) {
-            const activeLines = (await tx.select().from(orderLines)
-              .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, orderId))))
-              .filter((l) => l.quantity > 0);
-            const assessment = assessTaxSplit({
-              orderTaxMinor: order.taxMinor,
-              lines: activeLines.map((l) => ({ netMinor: lineNetMinor(l.unitPriceMinor, l.quantity, l.discountMinor), taxMinor: l.taxMinor })),
-              shipping: { netMinor: order.shippingMinor, taxMinor: order.shippingTaxMinor },
-              providerPerLineReversals: false,
-            });
-            if (!assessment.verified) await flagRefundTax(tx, orgId, orderId, TAX_SPLIT_FLAG);
+            await flagEstimatedTaxSplit(tx, orgId, order);
           }
         }
         continue;
@@ -302,9 +406,18 @@ export async function reserveRefundTax(db: Db, orgId: string, orderId: string): 
         const preferred = eligible.filter(s => applicable.some(c => c.sourceEditId === s.sourceEditId));
         eligible = [...preferred, ...eligible.filter(s => !preferred.includes(s))];
       }
-      if (eligible.some(s => s.pending)) { waiting = true; continue; }
+      if (eligible.some(s => s.pending)) {
+        if (sales[0].pending && row.amountMinor < order.capturedMinor) await flagEstimatedTaxSplit(tx, orgId, order);
+        waiting = true;
+        continue;
+      }
       if (!hasReceipt && waitingForCorrection && sumMinor(eligible.map(s => s.available)) < row.amountMinor) { waiting = true; continue; }
       const legs = allocate(row, eligible, hasReceipt ? [] : credits, lineLeft);
+      if (legs.length === 1 && legs[0].transaction && !legs[0].lines?.length && !legs[0].creditId && !legs[0].needsReconciliation
+        && BigInt(legs[0].amountMinor) === row.amountMinor && !lineByReference.size) {
+        const lineSplits = await plannedRefundLineSplits(tx, row);
+        if (lineSplits?.length) legs[0].lines = lineSplits;
+      }
       if (!hasReceipt && (row.stripeRefundId || row.giftTransactionId)) {
         let spill = min(subtractMinor(row.amountMinor, sumMinor(legs.map(l => BigInt(l.amountMinor)))), transferred.get(row.paymentIntent ?? order.stripePaymentIntentId) ?? 0n);
         for (const [intent, transferredRoom] of transferred) {
