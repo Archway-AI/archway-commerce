@@ -33,11 +33,27 @@ test("every suite plans steps with unique names, each an existing command, and a
   }
 });
 
-test("fast sets no database for its unit tests", async () => {
+test("fast sets no database for its unit, CLI, and DB-free MCP tests", async () => {
   const fast = SUITES.find((s) => s.name === "fast")!;
-  const unit = (await fast.plan(ctx("fast"))).find((s) => s.name.startsWith("unit tests without a database"))!;
+  const steps = await fast.plan(ctx("fast"));
+  const unit = steps.find((s) => s.name.startsWith("unit tests without a database"))!;
   assert.ok("DATABASE_URL" in unit.env! && unit.env!.DATABASE_URL === undefined);
   assert.ok(unit.command.includes("scripts/verify/cli.test.ts"), "the CLI's own tests run in fast");
+  assert.ok(unit.command.includes("scripts/lib/pg-tools.test.ts"), "pg-tools tests run in fast");
+
+  const cliStep = steps.find((s) => s.name === "CLI package tests (@archway/commerce-cli)")!;
+  assert.ok(cliStep, "fast must include CLI package tests");
+  assert.equal(cliStep.required, true);
+  assert.deepEqual(cliStep.command, ["pnpm", "--filter", "@archway/commerce-cli", "test"]);
+  assert.ok("DATABASE_URL" in cliStep.env! && cliStep.env!.DATABASE_URL === undefined);
+
+  const mcpStep = steps.find((s) => s.name.startsWith("MCP package unit tests (@archway-ai/mcp"))!;
+  assert.ok(mcpStep, "fast must include DB-free MCP package unit tests");
+  assert.equal(mcpStep.required, true);
+  assert.ok("DATABASE_URL" in mcpStep.env! && mcpStep.env!.DATABASE_URL === undefined);
+  assert.ok(mcpStep.command.includes("packages/mcp/src/tools.test.ts"));
+  assert.ok(mcpStep.command.includes("packages/mcp/src/idempotency.test.ts"));
+  assert.equal(mcpStep.command.includes("packages/mcp/src/mcp.test.ts"), false, "DB-backed mcp.test.ts must not run with DATABASE_URL unset");
 });
 
 test("stripe-sandbox runs all nine L4 items, every one tagging its Stripe objects, and passes the run id as the tag", async () => {
@@ -130,12 +146,17 @@ test("contract runs public reference conformance and enforces --require-oracle u
   }
 });
 
-test("db suite plans populated upgrade and pg_dump/pg_restore check and detects missing backup binaries cleanly", async () => {
+test("db suite plans populated upgrade, pg_dump/pg_restore, and MCP integration tests and detects missing backup binaries cleanly", async () => {
   const dbSuite = SUITES.find((s) => s.name === "db")!;
   const steps = await dbSuite.plan(ctx("db"));
   const upgradeStep = steps.find((s) => s.name === "populated upgrade, pg_dump/pg_restore, tenant RLS and invariants");
   assert.ok(upgradeStep, "db suite must include populated upgrade + backup-restore step");
   assert.ok(upgradeStep.command.includes("--run-upgrade-restore"));
+  const mcpDbStep = steps.find((s) => s.name === "MCP integration tests (@archway-ai/mcp)");
+  assert.ok(mcpDbStep, "db suite must include DB-backed MCP integration tests");
+  assert.equal(mcpDbStep.required, true);
+  assert.deepEqual(mcpDbStep.command, ["node", "--test", "packages/mcp/src/mcp.test.ts"]);
+  assert.ok(mcpDbStep.env?.DATABASE_URL, "MCP integration tests must run with DATABASE_URL set");
   assert.equal(pgBackupToolsProblem(() => ({ ok: true })), undefined);
   assert.match(pgBackupToolsProblem((cmd) => ({ ok: !cmd.endsWith("pg_restore") })) ?? "", /pg_restore not found in PATH/);
   assert.match(pgBackupToolsProblem(() => ({ ok: false })) ?? "", /pg_dump and pg_restore not found in PATH/);

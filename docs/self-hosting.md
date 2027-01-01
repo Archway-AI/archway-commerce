@@ -155,7 +155,14 @@ Release tags from `v0.1.0-beta.6` onward publish multi-arch (`linux/amd64` and `
 
 ### Run with prebuilt images (GHCR)
 
-To run the stack without building from source, use `./scripts/quickstart.sh --prebuilt` or [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
+To run the stack without building from source, use `./scripts/quickstart.sh --prebuilt` or [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart).
+
+Set `ARCHWAY_IMAGE_TAG` (or `COMMERCE_IMAGE_TAG`) in `.env` to pin a release tag without a leading `v`, such as `0.1.0-beta.13` or `sha-<commit>`. `ARCHWAY_IMAGE_TAG` pins a tag only. Because the engine and admin images have separate multi-arch index digests, pin immutable digests by setting full `@sha256:...` references on `ARCHWAY_ENGINE_IMAGE` and `ARCHWAY_ADMIN_IMAGE` in `.env`. Both `docker-compose.prebuilt.yml` and `deploy/vps/docker-compose.caddy.yml` support these overrides:
+
+```sh
+ARCHWAY_ENGINE_IMAGE=ghcr.io/archway-ai/archway-commerce@sha256:<engine-index-digest>
+ARCHWAY_ADMIN_IMAGE=ghcr.io/archway-ai/archway-commerce-admin@sha256:<admin-index-digest>
+```
 
 ```sh
 docker compose -f docker-compose.prebuilt.yml pull
