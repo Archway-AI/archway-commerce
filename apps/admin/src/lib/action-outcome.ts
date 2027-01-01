@@ -41,7 +41,81 @@ export type Outcome =
  * `unnamed`: the engine itself refused the same request again and named no request, so it has none under the key (what was sent can no longer be made as
  * sent: the order moved on). Sending it again can never settle it; the merchant may start over (LOOPFIX5).
  */
-export type UnknownWhy = "lost" | "server" | "running" | "base" | "mismatch" | "elsewhere" | "unnamed";
+export type UnknownWhy = "lost" | "server" | "running" | "base" | "mismatch" | "elsewhere" | "unnamed" | "provider_pending";
+
+export type RefundPayloadInspection =
+  | { kind: "settled"; refundId: string | null; providerStatus: string | null }
+  | { kind: "pending_provider"; refundId: string | null; providerStatus: string }
+  | { kind: "pending_approval"; requestId: string; reason: string; level?: number }
+  | { kind: "failed"; refundId: string | null; providerStatus: string; message?: string }
+  | { kind: "not_refund" };
+
+const SETTLED_REFUND_STATUSES = new Set(["succeeded", "settled", "completed"]);
+const FAILED_REFUND_STATUSES = new Set(["failed", "canceled", "cancelled", "refused", "declined", "rejected", "voided", "error"]);
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function classifyRefundStatusValue(
+  rawStatus: unknown,
+  refundId: string | null,
+  record: Record<string, unknown>,
+  refundRecord: Record<string, unknown> | null,
+): Exclude<RefundPayloadInspection, { kind: "not_refund" }> {
+  const normalized = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "unknown";
+  if (SETTLED_REFUND_STATUSES.has(normalized)) {
+    return { kind: "settled", refundId, providerStatus: normalized };
+  }
+  if (normalized === "pending_approval") {
+    const requestId = nonEmptyString(record.requestId) ?? nonEmptyString(record.approvalId) ?? refundId ?? "";
+    const reason = nonEmptyString(record.reason) ?? "Waiting for approval";
+    const level = typeof record.level === "number" ? record.level : undefined;
+    return { kind: "pending_approval", requestId, reason, ...(level !== undefined ? { level } : {}) };
+  }
+  if (FAILED_REFUND_STATUSES.has(normalized)) {
+    const message =
+      nonEmptyString(refundRecord?.failureReason) ??
+      nonEmptyString(refundRecord?.error) ??
+      nonEmptyString(record.error) ??
+      nonEmptyString(record.message);
+    return { kind: "failed", refundId, providerStatus: normalized, ...(message ? { message } : {}) };
+  }
+  return { kind: "pending_provider", refundId, providerStatus: normalized || "unknown" };
+}
+
+/**
+ * Inspects a 2xx JSON body for refund settlement state or governance approval envelopes.
+ * Real refund responses carry `refund.status` ("succeeded" | "pending" | "failed" | null).
+ * Any non-settled refund status fails closed instead of being reported as settled.
+ */
+export function inspectRefundPayload(data: unknown): RefundPayloadInspection {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return { kind: "not_refund" };
+  const record = data as Record<string, unknown>;
+  const rawRefund = record.refund;
+  const refundRecord =
+    rawRefund && typeof rawRefund === "object" && !Array.isArray(rawRefund)
+      ? (rawRefund as Record<string, unknown>)
+      : null;
+
+  if (record.status === "pending_approval" || (nonEmptyString(record.approvalId) && !refundRecord)) {
+    const requestId = nonEmptyString(record.requestId) ?? nonEmptyString(record.approvalId) ?? "";
+    const reason = nonEmptyString(record.reason) ?? "Waiting for approval";
+    const level = typeof record.level === "number" ? record.level : undefined;
+    return { kind: "pending_approval", requestId, reason, ...(level !== undefined ? { level } : {}) };
+  }
+
+  if (!refundRecord) return { kind: "not_refund" };
+
+  const refundId = nonEmptyString(refundRecord.id) ?? nonEmptyString(record.id);
+  if ("status" in refundRecord && refundRecord.status !== undefined) {
+    return classifyRefundStatusValue(refundRecord.status, refundId, record, refundRecord);
+  }
+  if (typeof record.status === "string" && record.status.trim()) {
+    return classifyRefundStatusValue(record.status, refundId, record, refundRecord);
+  }
+  return { kind: "settled", refundId, providerStatus: null };
+}
 
 /** One full stop at the end, never two: engine messages arrive with and without one. */
 export function sentence(text: string): string {
@@ -102,7 +176,29 @@ const namesRequest = (a: Answer, open: OpenTry) => Boolean(a.requestId) && (!ope
 export function classify(answer: Answer | null, open: OpenTry | null = null): Outcome {
   if (answer === null) return { kind: "unknown", why: "lost" };
   if (answer.pending) return { kind: "pending", pending: answer.pending };
-  if (answer.ok) return { kind: "done" };
+  if (answer.ok) {
+    const refundState = inspectRefundPayload(answer.data);
+    if (refundState.kind === "pending_approval") {
+      return {
+        kind: "pending",
+        pending: {
+          requestId: refundState.requestId,
+          reason: refundState.reason,
+          ...(refundState.level !== undefined ? { level: refundState.level } : {}),
+        },
+      };
+    }
+    if (refundState.kind === "pending_provider") {
+      return { kind: "unknown", why: "provider_pending", detail: refundState.providerStatus };
+    }
+    if (refundState.kind === "failed") {
+      const msg = refundState.message
+        ? sentence(refundState.message)
+        : `The payment provider reported that the refund ${refundState.providerStatus === "failed" ? "failed" : `was ${refundState.providerStatus.replace(/_/g, " ")}`}.`;
+      return { kind: "refused", message: msg };
+    }
+    return { kind: "done" };
+  }
   const word = wordOf(answer);
   if (answer.status >= 500) return { kind: "unknown", why: "server" };
   if (answer.status === 409 && word === "in_progress") return { kind: "unknown", why: "running" };
@@ -148,6 +244,10 @@ export function unknownText(what: string, why: UnknownWhy, detail?: string): str
     case "unnamed": return `${sentence(detail || "The engine refused that request")} The engine has no record of ${what} from your earlier try. Press Start over to make a new request.`;
     case "mismatch": return `We could not confirm an earlier try of ${what}. Reload the page to see what happened before you start again.`;
     case "elsewhere": return `${sentence(detail || "That did not go through")} That was not the engine's answer about ${what}, so we still could not confirm whether it went through. If you were signed out, sign in again. Then press the button again: the same request is sent, so it cannot happen twice.`;
+    case "provider_pending": {
+      const stateLabel = detail ? detail.replace(/_/g, " ") : "pending";
+      return `${cap(what)} was submitted to the payment provider (${stateLabel}) and has not settled yet. The page was reloaded to show the latest. Check Payment reconciliation or wait for provider settlement before taking further action.`;
+    }
     default: return `We could not confirm whether ${what} went through. The page was reloaded to show the latest. If it is not there, press the button again: the same request is sent, so it cannot happen twice.`;
   }
 }
