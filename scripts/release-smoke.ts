@@ -153,6 +153,7 @@ const ORDER_QUERY = `query SmokeOrder($id: ID!) { order(id: $id) {
   displayFinancialStatus
   totalPriceSet { shopMoney { amount currencyCode } }
   totalShippingPriceSet { shopMoney { amount currencyCode } }
+  totalTaxSet { shopMoney { amount currencyCode } }
   totalRefundedSet { shopMoney { amount currencyCode } }
   lineItems(first: 20) { nodes { id quantity } } } }`;
 
@@ -475,6 +476,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     displayFinancialStatus: string | null;
     totalPriceSet: { shopMoney: Money };
     totalShippingPriceSet?: { shopMoney: Money } | null;
+    totalTaxSet?: { shopMoney: Money } | null;
     totalRefundedSet: { shopMoney: Money };
     lineItems: { nodes: { id: string; quantity: number }[] };
   };
@@ -522,13 +524,38 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     const orderCurrency = total.currencyCode.trim().toUpperCase();
     const orderTotalMicros = toMicros(total.amount);
     if (orderTotalMicros <= 0n) fail(`order ${wanted} totalPriceSet is ${total.amount}`);
+    const shippingMoney = found.totalShippingPriceSet?.shopMoney ?? null;
+    let shippingMicros = 0n;
+    if (shippingMoney) {
+      const shippingCurrency = shippingMoney.currencyCode.trim().toUpperCase();
+      if (shippingCurrency !== orderCurrency) {
+        fail(`order ${wanted} shipping currency ${shippingCurrency} does not match order currency ${orderCurrency}`);
+      }
+      shippingMicros = toMicros(shippingMoney.amount);
+    }
+    const taxMoney = found.totalTaxSet?.shopMoney ?? null;
+    let taxMicros = 0n;
+    if (taxMoney) {
+      const taxCurrency = taxMoney.currencyCode.trim().toUpperCase();
+      if (taxCurrency !== orderCurrency) {
+        fail(`order ${wanted} tax currency ${taxCurrency} does not match order currency ${orderCurrency}`);
+      }
+      taxMicros = toMicros(taxMoney.amount);
+    }
+    const expectedCartAppliedMicros = orderTotalMicros - shippingMicros - taxMicros;
+    if (expectedCartAppliedMicros <= 0n) {
+      fail(`order ${wanted} pre-shipping/tax subtotal is not positive (total ${total.amount}, shipping ${shippingMoney?.amount ?? "0"}, tax ${taxMoney?.amount ?? "0"})`);
+    }
     const applied = flow.giftCardApplied ?? fail("no storefront gift card application recorded");
     const appliedCurrency = applied.currencyCode.trim().toUpperCase();
     if (appliedCurrency !== orderCurrency) {
       fail(`gift card applied currency ${appliedCurrency} does not match order currency ${orderCurrency}`);
     }
-    if (toMicros(applied.amount) !== orderTotalMicros) {
-      fail(`gift card applied amount ${applied.amount} ${appliedCurrency} does not equal order total ${total.amount} ${orderCurrency}`);
+    if (toMicros(applied.amount) !== expectedCartAppliedMicros) {
+      const expectedLabel = shippingMicros === 0n && taxMicros === 0n
+        ? `order total ${total.amount} ${orderCurrency}`
+        : `order pre-shipping/tax total ${Number(expectedCartAppliedMicros) / 1e6} ${orderCurrency} (order total ${total.amount} ${orderCurrency})`;
+      fail(`gift card applied amount ${applied.amount} ${appliedCurrency} does not equal ${expectedLabel}`);
     }
     if (gcTx.status !== "succeeded") {
       fail(`order ${wanted} gift_card transaction status=${describe(gcTx.status)}, expected succeeded`);

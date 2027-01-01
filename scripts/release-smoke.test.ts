@@ -26,6 +26,8 @@ type Mode = {
   orgId?: string;
   catalogCurrency?: string;
   orderTotal?: string;
+  orderShipping?: string;
+  orderTax?: string;
   orderCurrency?: string;
   cartGiftCardAmount?: string;
   cartGiftCardCurrency?: string;
@@ -243,7 +245,8 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
               name: "#101",
               displayFinancialStatus: currentStatus,
               totalPriceSet: { shopMoney: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency } },
-              totalShippingPriceSet: { shopMoney: { amount: "0.00", currencyCode: orderCurrency } },
+              totalShippingPriceSet: { shopMoney: { amount: Number(mode.orderShipping ?? "0").toFixed(2), currencyCode: orderCurrency } },
+              totalTaxSet: { shopMoney: { amount: Number(mode.orderTax ?? "0").toFixed(2), currencyCode: orderCurrency } },
               totalRefundedSet: { shopMoney: { amount: shown.toFixed(2), currencyCode: orderCurrency } },
               lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
             },
@@ -310,6 +313,28 @@ describe("happy path", () => {
     assert.equal(mock.refundKeys.length, 1);
     assert.ok(mock.refundKeys[0].trim().length > 0);
     assert.ok(byName(result, "admin-org"));
+  });
+
+  test("checkout-added shipping (22.50 CAD cart + 5.00 CAD shipping = 27.50 CAD order) passes and verifies full 27.50 CAD debit and refund", async () => {
+    const { result } = await smoke(
+      {
+        orderTotal: "27.50",
+        orderShipping: "5.00",
+        orderTax: "0.00",
+        orderCurrency: "CAD",
+        cartGiftCardAmount: "22.50",
+        cartGiftCardCurrency: "CAD",
+        giftCardDebitMinor: "2750",
+        giftCardDebitCurrency: "CAD",
+        refundAmount: "27.50",
+        refundCurrency: "CAD",
+      },
+      { withRefund: true, orgId: ORG },
+    );
+    assert.deepEqual(result.checks.filter((c) => !c.ok), []);
+    assert.equal(result.ok, true);
+    assert.equal(result.financialStatus, "REFUNDED");
+    assert.match(byName(result, "refund")!.detail, /refunded 27\.50 CAD, order delta 27\.5, status REFUNDED, gift card \.\.\.2026 restored by 27\.5 CAD/);
   });
 });
 

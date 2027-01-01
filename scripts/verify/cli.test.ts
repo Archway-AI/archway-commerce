@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { databaseName } from "./db-lifecycle.ts";
-import { liveKeyRefusal, makeRunId, parseCli, resolveDefaultBase, UsageError } from "./cli.ts";
+import { liveKeyRefusal, makeRunId, parseCli, tryResolveDefaultBase, UsageError } from "./cli.ts";
 import { SUITE_NAMES } from "./suites/index.ts";
 
 const CLI = fileURLToPath(new URL("./cli.ts", import.meta.url));
@@ -23,7 +23,8 @@ test("parses a suite and its options", () => {
   assert.equal(run.kind === "run" && run.dryRun, true);
   assert.equal(run.kind === "run" && run.strictOracle, true);
   assert.equal(run.kind === "run" && run.chromium, "/opt/chromium");
-  assert.equal(run.kind === "run" && run.baseRef, resolveDefaultBase(fileURLToPath(new URL("../../", import.meta.url))));
+  const expectedBase = tryResolveDefaultBase(fileURLToPath(new URL("../../", import.meta.url)));
+  assert.equal(run.kind === "run" && run.baseRef, expectedBase.ok ? expectedBase.ref : "");
   assert.notEqual(run.kind === "run" && run.baseRef, "origin/m1/v1");
 });
 
