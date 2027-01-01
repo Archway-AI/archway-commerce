@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +29,7 @@ import {
   resolveReconciliationOperation,
   type ReconciliationCounts,
   type ReconciliationItem,
+  type ResolveReconciliationResponse,
 } from "./reconciliation.ts";
 
 const hooks = vi.hoisted(() => {
@@ -1103,13 +1106,17 @@ describe("payment reconciliation helpers", () => {
 
     // Operation-family narrowing: refund / refund_poll / credit / external_refund
     for (const op of ["refund", "refund_poll", "credit", "external_refund"]) {
-      for (const res of ["confirm", "bind_candidate"] as const) {
+      const resolutions = op === "external_refund" ? (["confirm"] as const) : (["confirm", "bind_candidate"] as const);
+      for (const res of resolutions) {
         for (const okStatus of ["succeeded", "completed", "refunded", "settled"]) {
           expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: res, providerStatus: okStatus }, "op-allow-1"), `${op}:${res}:${okStatus}`).not.toBeNull();
         }
         for (const badStatus of ["paid", "authorized", "voided", "captured", "failed", "requires_review"]) {
           expect(parseResolveReconciliationResponse({ ...baseResolved, operation: op, resolution: res, providerStatus: badStatus }, "op-allow-1"), `${op}:${res}:${badStatus}`).toBeNull();
         }
+      }
+      if (op === "external_refund") {
+        expect(parseResolveReconciliationResponse({ ...baseResolved, provider: "paypal", operation: op, resolution: "bind_candidate", providerStatus: "refunded" }, "op-allow-1"), "external_refund forbids bind_candidate").toBeNull();
       }
       for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "refunded", "settled"]) {
         expect(parseResolveReconciliationResponse({ ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: badMarkFailed }, "op-allow-1", op), `${op}:mark_failed:${badMarkFailed}`).toBeNull();
@@ -1164,22 +1171,29 @@ describe("payment reconciliation helpers", () => {
     // Stripe capture / order_capture
     expect(allowedResolutionsFor(makeItem("stripe", "capture"))).toEqual(["confirm", "mark_failed"]);
     expect(allowedResolutionsFor(makeItem("stripe", "order_capture"))).toEqual(["confirm", "mark_failed"]);
-    // Stripe checkout confirm / payment
+    // Stripe checkout confirm vs payment
     expect(allowedResolutionsFor(makeItem("stripe", "confirm"))).toEqual(["confirm", "refund_or_void", "mark_failed"]);
-    expect(allowedResolutionsFor(makeItem("stripe", "payment"))).toEqual(["confirm", "refund_or_void", "mark_failed"]);
-    // Stripe refund family -> NO bind_candidate!
-    for (const kind of ["refund", "refund_poll", "credit", "external_refund"]) {
-      expect(allowedResolutionsFor(makeItem("stripe", kind)), `stripe:${kind}`).toEqual(["confirm", "mark_failed"]);
-      expect(allowedResolutionsFor(makeItem("adyen", kind)), `adyen:${kind}`).toEqual(["confirm", "mark_failed"]);
+    expect(allowedResolutionsFor(makeItem("stripe", "payment"))).toEqual(["confirm", "mark_failed"]);
+    // Non-PayPal/Braintree refund family -> mark_failed only (no bind_candidate or generic confirm), external_refund -> []
+    for (const kind of ["refund", "refund_poll", "credit"]) {
+      expect(allowedResolutionsFor(makeItem("stripe", kind)), `stripe:${kind}`).toEqual(["mark_failed"]);
+      expect(allowedResolutionsFor(makeItem("adyen", kind)), `adyen:${kind}`).toEqual(["mark_failed"]);
     }
-    // PayPal & Braintree refund family -> includes bind_candidate
+    expect(allowedResolutionsFor(makeItem("stripe", "external_refund")), "stripe:external_refund").toEqual([]);
+    expect(allowedResolutionsFor(makeItem("adyen", "external_refund")), "adyen:external_refund").toEqual([]);
+    // PayPal & Braintree refund allows bind_candidate; external_refund allows confirm/mark_failed; refund_poll/credit allow mark_failed only
     for (const provider of ["paypal", "braintree"] as const) {
-      for (const kind of ["refund", "refund_poll", "credit", "external_refund"]) {
-        expect(allowedResolutionsFor(makeItem(provider, kind)), `${provider}:${kind}`).toEqual([
-          "confirm",
-          "bind_candidate",
-          "mark_failed",
-        ]);
+      expect(allowedResolutionsFor(makeItem(provider, "refund")), `${provider}:refund`).toEqual([
+        "confirm",
+        "bind_candidate",
+        "mark_failed",
+      ]);
+      expect(allowedResolutionsFor(makeItem(provider, "external_refund")), `${provider}:external_refund`).toEqual([
+        "confirm",
+        "mark_failed",
+      ]);
+      for (const kind of ["refund_poll", "credit"]) {
+        expect(allowedResolutionsFor(makeItem(provider, kind)), `${provider}:${kind}`).toEqual(["mark_failed"]);
       }
     }
     // Manual void / order_void / authorize / chargeMit
@@ -1187,6 +1201,9 @@ describe("payment reconciliation helpers", () => {
       expect(allowedResolutionsFor(makeItem("stripe", kind)), kind).toEqual(["confirm", "mark_failed"]);
       expect(allowedResolutionsFor(makeItem("paypal", kind)), kind).toEqual(["confirm", "mark_failed"]);
     }
+    // Non-reconcilable operations and unknown providers fail closed
+    expect(allowedResolutionsFor(makeItem("paypal", "createSession"))).toEqual([]);
+    expect(allowedResolutionsFor({ provider: "mystery" as ReconciliationItem["provider"], kind: "confirm" })).toEqual([]);
 
     // bind_candidate copy must accurately describe PayPal and Braintree refunds and NEVER claim Stripe.
     const bindOpt = RESOLUTION_OPTIONS.find((opt) => opt.value === "bind_candidate");
@@ -1204,11 +1221,11 @@ describe("payment reconciliation helpers", () => {
           candidates: [{ id: "re_1", status: "succeeded", amountMinor: "1000", currency: "USD", createdAt: null }],
         }),
       ),
-    ).toBe("confirm");
+    ).toBe("mark_failed");
     expect(
       defaultResolutionFor(makeItem("stripe", "capture", { reason: "shipping_address_mismatch" })),
     ).toBe("confirm");
-    expect(resolutionOptionsFor(makeItem("stripe", "refund")).map((o) => o.value)).toEqual(["confirm", "mark_failed"]);
+    expect(resolutionOptionsFor(makeItem("stripe", "refund")).map((o) => o.value)).toEqual(["mark_failed"]);
 
     // buildResolutionPayload rejects disallowed resolutions.
     expect(
@@ -1224,6 +1241,61 @@ describe("payment reconciliation helpers", () => {
         reason: "Trying refund_or_void on capture",
       }),
     ).toMatchObject({ ok: false });
+  });
+
+  it("matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses + 22 allowed resolutions)", () => {
+    const fixturePath = fileURLToPath(
+      new URL("../../../../../../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url),
+    );
+    expect(existsSync(fixturePath), `shared fixtures missing at ${fixturePath}`).toBe(true);
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      allowedResolutionsCases: {
+        id: string;
+        description: string;
+        provider: string;
+        operation: string;
+        expected: string[];
+      }[];
+      resolveResponseCases: {
+        id: string;
+        description: string;
+        expectValid: boolean;
+        payload: Record<string, unknown> & { operationId: string; resolved: boolean };
+      }[];
+    };
+
+    expect(fixtures.allowedResolutionsCases.length).toBeGreaterThanOrEqual(22);
+    const seenAllowed = new Set<string>();
+    for (const tc of fixtures.allowedResolutionsCases) {
+      expect(seenAllowed.has(tc.id), `duplicate allowedResolutionsCases id: ${tc.id}`).toBe(false);
+      seenAllowed.add(tc.id);
+      expect(
+        allowedResolutionsFor({ provider: tc.provider as ReconciliationItem["provider"], kind: tc.operation }),
+        `${tc.id}: ${tc.description}`,
+      ).toEqual(tc.expected);
+    }
+
+    expect(fixtures.resolveResponseCases.length).toBeGreaterThanOrEqual(67);
+    const seenResolve = new Set<string>();
+    for (const tc of fixtures.resolveResponseCases) {
+      expect(seenResolve.has(tc.id), `duplicate resolveResponseCases id: ${tc.id}`).toBe(false);
+      seenResolve.add(tc.id);
+      const parsed = parseResolveReconciliationResponse(tc.payload, tc.payload.operationId);
+      const contradiction = reconciliationResponseContradiction(tc.payload as unknown as ResolveReconciliationResponse);
+      if (tc.expectValid) {
+        expect(parsed, `${tc.id}: ${tc.description}`).not.toBeNull();
+        expect(contradiction, `${tc.id}: ${tc.description}`).toBeNull();
+        expect(isResolutionFullyResolved(parsed!), `${tc.id}: ${tc.description}`).toBe(tc.payload.resolved === true);
+      } else {
+        expect(parsed, `${tc.id} (${tc.description}) must be rejected`).toBeNull();
+        expect(contradiction, `${tc.id} (${tc.description}) must report contradiction`).not.toBeNull();
+        expect(
+          isResolutionFullyResolved(tc.payload as unknown as ResolveReconciliationResponse),
+          `${tc.id} (${tc.description}) must never be considered resolved`,
+        ).toBe(false);
+      }
+    }
   });
 });
 
@@ -1462,7 +1534,7 @@ describe("ReconciliationQueue component", () => {
 
     const cases: [string, string[], string][] = [
       ["op-bt-refund", ["confirm", "bind_candidate", "mark_failed"], "bind_candidate"],
-      ["op-st-refund", ["confirm", "mark_failed"], "confirm"],
+      ["op-st-refund", ["mark_failed"], "mark_failed"],
       ["op-pp-refund", ["confirm", "bind_candidate", "mark_failed"], "confirm"],
       ["op-st-cap", ["confirm", "mark_failed"], "confirm"],
       ["op-st-confirm", ["confirm", "refund_or_void", "mark_failed"], "confirm"],

@@ -1,6 +1,8 @@
 // Application-response validation for MCP write and read tools.
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { operatorManifest } from "../../../src/events/manifest.ts";
 import { viewOf } from "../../../src/governance/http.ts";
 import { redactPersonal } from "../../../src/governance/pii.ts";
@@ -999,6 +1001,60 @@ describe("MCP write application-response validation", () => {
       });
       assert.equal(parse(res).outcome, expected, label);
       assert.equal(res.isError, expected === "applied" ? undefined : true, label);
+    }
+  });
+
+  test("reconciliation resolve matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses)", (t) => {
+    const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
+    const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
+    if (!existsSync(fixturePath)) {
+      if (!existsSync(repoRootPkg)) {
+        t.skip("shared monorepo fixtures not present in standalone package environment");
+        return;
+      }
+      assert.fail(`shared reconciliation contract fixtures missing at ${fixturePath}`);
+    }
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      resolveResponseCases: {
+        id: string;
+        description: string;
+        expectValid: boolean;
+        payload: Record<string, unknown> & { resolved: boolean; resolutionStatus: string };
+      }[];
+    };
+
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    assert.ok(fixtures.resolveResponseCases.length >= 67, "expected full 67-case shared resolveResponseCases corpus");
+    const seenIds = new Set<string>();
+    for (const tc of fixtures.resolveResponseCases) {
+      assert.equal(seenIds.has(tc.id), false, `duplicate resolveResponseCases id: ${tc.id}`);
+      seenIds.add(tc.id);
+      const res = classifyWriteAnswer(
+        engine,
+        "cm.payment.reconciliation_resolve",
+        { status: 200, body: tc.payload, governanceRequest: null },
+        `fixture-${tc.id}`,
+      );
+      const parsed = parse(res);
+      if (tc.expectValid && tc.payload.resolved === true) {
+        assert.equal(res.isError, undefined, `${tc.id}: ${tc.description}`);
+        assert.equal(parsed.outcome, "applied", `${tc.id}: ${tc.description}`);
+      } else if (tc.expectValid && tc.payload.resolved === false) {
+        assert.notEqual(parsed.outcome, "applied", `${tc.id}: ${tc.description}`);
+        assert.notEqual(parsed.outcome, "uncertain", `${tc.id}: ${tc.description}`);
+        if (tc.payload.resolutionStatus === "provider_failed") {
+          assert.equal(res.isError, true, `${tc.id}: ${tc.description}`);
+          assert.equal(parsed.outcome, "refused", `${tc.id}: ${tc.description}`);
+        } else {
+          assert.equal(res.isError, undefined, `${tc.id}: ${tc.description}`);
+          assert.equal(parsed.outcome, "pending", `${tc.id}: ${tc.description}`);
+        }
+      } else {
+        assert.equal(res.isError, true, `${tc.id} (${tc.description}) must fail closed`);
+        assert.equal(parsed.outcome, "uncertain", `${tc.id} (${tc.description}) must classify as uncertain`);
+        assert.notEqual(parsed.outcome, "applied", `${tc.id} (${tc.description}) must never classify as applied`);
+      }
     }
   });
 

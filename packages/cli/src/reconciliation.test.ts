@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { parseReconciliationResolveResponse } from "./reconciliation.ts";
 
 function resolvedPayload(overrides: Record<string, unknown>) {
@@ -60,13 +62,24 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
 
     for (const [resolution, state, statuses] of allowedByResolution) {
       for (const providerStatus of statuses) {
+        const provider = resolution === "bind_candidate" ? "paypal" : "stripe";
         const parsed = parseReconciliationResolveResponse(
-          resolvedPayload({ resolution, state, providerStatus: providerStatus.toUpperCase() }),
+          resolvedPayload({ provider, resolution, state, providerStatus: providerStatus.toUpperCase() }),
           200,
         );
         assert.equal("resolved" in parsed && parsed.resolved, true, `${resolution} accepts ${providerStatus}`);
       }
     }
+
+    // bind_candidate rejects non-PayPal/Braintree providers.
+    assert.throws(
+      () => parseReconciliationResolveResponse(
+        resolvedPayload({ provider: "stripe", operation: "refund", resolution: "bind_candidate", state: "confirmed", providerStatus: "refunded" }),
+        200,
+      ),
+      /contradictory reconciliation response/,
+      "bind_candidate rejects stripe",
+    );
 
     // Disallowed statuses per resolution without operation field.
     const rejectedByResolution: readonly [string, "confirmed" | "refused", readonly string[]][] = [
@@ -147,21 +160,30 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
 
     // refund / refund_poll / credit / external_refund
     for (const operation of ["refund", "refund_poll", "credit", "external_refund"] as const) {
-      for (const resolution of ["confirm", "bind_candidate"] as const) {
+      const resolutions = operation === "external_refund" ? (["confirm"] as const) : (["confirm", "bind_candidate"] as const);
+      for (const resolution of resolutions) {
+        const provider = resolution === "bind_candidate" ? "braintree" : "stripe";
         for (const okStatus of ["succeeded", "completed", "refunded", "settled"] as const) {
           assert.equal(
-            "resolved" in parseReconciliationResolveResponse(resolvedPayload({ operation, resolution, state: "confirmed", providerStatus: okStatus }), 200),
+            "resolved" in parseReconciliationResolveResponse(resolvedPayload({ provider, operation, resolution, state: "confirmed", providerStatus: okStatus }), 200),
             true,
             `${operation} ${resolution} accepts ${okStatus}`,
           );
         }
         for (const badStatus of ["paid", "authorized", "voided", "captured"] as const) {
           assert.throws(
-            () => parseReconciliationResolveResponse(resolvedPayload({ operation, resolution, state: "confirmed", providerStatus: badStatus }), 200),
+            () => parseReconciliationResolveResponse(resolvedPayload({ provider, operation, resolution, state: "confirmed", providerStatus: badStatus }), 200),
             /contradictory reconciliation response/,
             `${operation} ${resolution} rejects ${badStatus}`,
           );
         }
+      }
+      if (operation === "external_refund") {
+        assert.throws(
+          () => parseReconciliationResolveResponse(resolvedPayload({ provider: "paypal", operation, resolution: "bind_candidate", state: "confirmed", providerStatus: "refunded" }), 200),
+          /contradictory reconciliation response/,
+          "external_refund forbids bind_candidate",
+        );
       }
       for (const badMarkFailed of ["paid", "authorized", "succeeded", "completed", "refunded", "settled"] as const) {
         assert.throws(
@@ -225,6 +247,44 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
         true,
         `${operation} mark_failed accepts authorization_expired`,
       );
+    }
+  });
+
+  test("matches 100% of shared src/payments/reconciliation-contract.fixtures.json (67 resolve responses)", (t) => {
+    const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
+    const fixturePath = fileURLToPath(new URL("../../../src/payments/reconciliation-contract.fixtures.json", import.meta.url));
+    if (!existsSync(fixturePath)) {
+      if (!existsSync(repoRootPkg)) {
+        t.skip("shared monorepo fixtures not present in standalone package environment");
+        return;
+      }
+      assert.fail(`shared reconciliation contract fixtures missing at ${fixturePath}`);
+    }
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      resolveResponseCases: {
+        id: string;
+        description: string;
+        expectValid: boolean;
+        payload: Record<string, unknown> & { resolved: boolean };
+      }[];
+    };
+
+    assert.ok(fixtures.resolveResponseCases.length >= 67, "expected full 67-case shared resolveResponseCases corpus");
+    const seenIds = new Set<string>();
+    for (const tc of fixtures.resolveResponseCases) {
+      assert.equal(seenIds.has(tc.id), false, `duplicate resolveResponseCases id: ${tc.id}`);
+      seenIds.add(tc.id);
+      if (tc.expectValid) {
+        const parsed = parseReconciliationResolveResponse(tc.payload, 200);
+        assert.equal("resolved" in parsed && parsed.resolved, tc.payload.resolved, `${tc.id}: ${tc.description}`);
+      } else {
+        assert.throws(
+          () => parseReconciliationResolveResponse(tc.payload, 200),
+          Error,
+          `${tc.id} (${tc.description}) must be rejected`,
+        );
+      }
     }
   });
 });

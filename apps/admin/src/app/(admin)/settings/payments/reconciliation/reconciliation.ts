@@ -123,6 +123,20 @@ export type ReconciliationFilters = {
   query: string;
 };
 
+const KNOWN_RECONCILIATION_PROVIDERS: ReadonlySet<string> = new Set([
+  "stripe",
+  "braintree",
+  "adyen",
+  "nmi",
+  "authorizenet",
+  "paypal",
+]);
+
+const BIND_CANDIDATE_PROVIDERS: ReadonlySet<string> = new Set([
+  "paypal",
+  "braintree",
+]);
+
 const VALID_RESOLUTIONS = new Set<ReconciliationResolution>([
   "confirm",
   "bind_candidate",
@@ -248,46 +262,74 @@ const PAYMENT_MARK_FAILED_STATUSES: ReadonlySet<string> = withoutStatuses(
   ["paid", "authorized", "succeeded", "completed", "settled", "captured", "refunded"],
 );
 
-function allowedResolvedProviderStatuses(
-  resolution: ReconciliationResolution,
-  operation?: string | null,
-): ReadonlySet<string> | null {
-  const op = operation?.trim() || null;
-  if (op === "capture" || op === "order_capture") {
-    if (resolution === "confirm") return CAPTURE_CONFIRM_STATUSES;
-    if (resolution === "mark_failed") return CAPTURE_MARK_FAILED_STATUSES;
-    return null;
-  }
-  if (op === "void" || op === "order_void") {
-    if (resolution === "confirm") return VOID_CONFIRM_STATUSES;
-    if (resolution === "mark_failed") return VOID_MARK_FAILED_STATUSES;
-    return null;
-  }
-  if (op === "refund" || op === "refund_poll" || op === "credit" || op === "external_refund") {
-    if (resolution === "confirm") return REFUND_CONFIRM_STATUSES;
-    if (resolution === "bind_candidate") return RESOLVED_BIND_CANDIDATE_STATUSES;
-    if (resolution === "mark_failed") return REFUND_MARK_FAILED_STATUSES;
-    return null;
-  }
-  if (op === "confirm" || op === "payment" || op === "authorize" || op === "chargeMit") {
-    if (resolution === "confirm") {
-      return op === "chargeMit" ? CAPTURE_CONFIRM_STATUSES : PAYMENT_CONFIRM_STATUSES;
-    }
-    if (resolution === "refund_or_void") return RESOLVED_REFUND_OR_VOID_STATUSES;
-    if (resolution === "mark_failed") return PAYMENT_MARK_FAILED_STATUSES;
-    return null;
-  }
-  switch (resolution) {
-    case "confirm":
-      return RESOLVED_CONFIRM_STATUSES;
-    case "bind_candidate":
-      return RESOLVED_BIND_CANDIDATE_STATUSES;
-    case "refund_or_void":
-      return RESOLVED_REFUND_OR_VOID_STATUSES;
-    case "mark_failed":
-      return RESOLVED_MARK_FAILED_STATUSES;
-  }
-}
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION: Readonly<
+  Record<ReconciliationResolution, ReadonlySet<string>>
+> = Object.freeze({
+  confirm: RESOLVED_CONFIRM_STATUSES,
+  bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+  refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+  mark_failed: RESOLVED_MARK_FAILED_STATUSES,
+});
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
+  Record<string, Readonly<Partial<Record<ReconciliationResolution, ReadonlySet<string>>>>>
+> = Object.freeze({
+  capture: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  order_capture: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  void: Object.freeze({
+    confirm: VOID_CONFIRM_STATUSES,
+    mark_failed: VOID_MARK_FAILED_STATUSES,
+  }),
+  order_void: Object.freeze({
+    confirm: VOID_CONFIRM_STATUSES,
+    mark_failed: VOID_MARK_FAILED_STATUSES,
+  }),
+  refund: Object.freeze({
+    confirm: REFUND_CONFIRM_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  refund_poll: Object.freeze({
+    confirm: REFUND_CONFIRM_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  credit: Object.freeze({
+    confirm: REFUND_CONFIRM_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  external_refund: Object.freeze({
+    confirm: REFUND_CONFIRM_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  confirm: Object.freeze({
+    confirm: PAYMENT_CONFIRM_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: PAYMENT_MARK_FAILED_STATUSES,
+  }),
+  payment: Object.freeze({
+    confirm: PAYMENT_CONFIRM_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: PAYMENT_MARK_FAILED_STATUSES,
+  }),
+  authorize: Object.freeze({
+    confirm: PAYMENT_CONFIRM_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: PAYMENT_MARK_FAILED_STATUSES,
+  }),
+  chargeMit: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: PAYMENT_MARK_FAILED_STATUSES,
+  }),
+});
 
 const VALID_RESOLUTION_STATUSES = new Set<ReconciliationResolutionStatus>([
   "resolved",
@@ -451,6 +493,9 @@ export function reconciliationResponseContradiction(
   res: ResolveReconciliationResponse,
   expectedOperation?: string | null,
 ): string | null {
+  if (res.ok !== true) {
+    return "ok must be true";
+  }
   const normalizedResolution = typeof res.resolution === "string" ? res.resolution.trim() : "";
   if (!VALID_RESOLUTIONS.has(normalizedResolution as ReconciliationResolution)) {
     return `unknown resolution=${res.resolution}`;
@@ -464,13 +509,35 @@ export function reconciliationResponseContradiction(
     return `unknown resolutionStatus=${res.resolutionStatus}`;
   }
 
-  const normalizedProviderStatus = res.providerStatus?.trim().toLowerCase() || null;
-  const responseOp = typeof res.operation === "string" && res.operation.trim() ? res.operation.trim() : null;
+  if (res.provider !== undefined) {
+    const normalizedProvider = typeof res.provider === "string" ? res.provider.trim().toLowerCase() : "";
+    if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+      return `unknown provider=${String(res.provider)}`;
+    }
+    if (resolution === "bind_candidate" && !BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)) {
+      return `bind_candidate is only allowed for paypal/braintree, got provider=${res.provider}`;
+    }
+  }
+
+  if (res.operation !== undefined && (typeof res.operation !== "string" || !res.operation.trim())) {
+    return `unknown operation=${String(res.operation)}`;
+  }
+  const responseOp = typeof res.operation === "string" ? res.operation.trim() : null;
   const targetOp = typeof expectedOperation === "string" && expectedOperation.trim() ? expectedOperation.trim() : null;
   if (responseOp && targetOp && responseOp !== targetOp) {
     return `response operation=${responseOp} does not match expected operation=${targetOp}`;
   }
   const operation = responseOp ?? targetOp;
+  if (operation !== null) {
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, operation)) {
+      return `unknown operation=${operation}`;
+    }
+    if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation]?.[resolution]) {
+      return `resolution=${resolution} is not allowed for operation=${operation}`;
+    }
+  }
+
+  const normalizedProviderStatus = res.providerStatus?.trim().toLowerCase() || null;
 
   if (res.resolved) {
     if (res.resolutionStatus !== "resolved") {
@@ -492,12 +559,15 @@ export function reconciliationResponseContradiction(
     if (normalizedProviderStatus === null) {
       return "resolved=true requires non-empty providerStatus";
     }
-    const allowedStatuses = allowedResolvedProviderStatuses(resolution, operation);
-    if (!allowedStatuses) {
-      return `resolved=true forbids resolution=${resolution} for operation=${operation}`;
+    const baseAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION[resolution];
+    if (!baseAllowlist.has(normalizedProviderStatus)) {
+      return `resolved=true with resolution=${resolution} forbids providerStatus=${res.providerStatus}`;
     }
-    if (!allowedStatuses.has(normalizedProviderStatus)) {
-      return `resolved=true with resolution=${resolution}${operation ? ` and operation=${operation}` : ""} forbids providerStatus=${res.providerStatus}`;
+    if (operation !== null) {
+      const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation]?.[resolution];
+      if (!opAllowlist || !opAllowlist.has(normalizedProviderStatus)) {
+        return `resolved=true with resolution=${resolution} and operation=${operation} forbids providerStatus=${res.providerStatus}`;
+      }
     }
     return null;
   }
@@ -611,9 +681,14 @@ export function parseResolveReconciliationResponse(
   }
   const operation =
     typeof rec.operation === "string" && rec.operation.trim() ? rec.operation.trim() : undefined;
+  if (rec.provider !== undefined) {
+    if (typeof rec.provider !== "string" || !KNOWN_RECONCILIATION_PROVIDERS.has(rec.provider.trim().toLowerCase())) {
+      return null;
+    }
+  }
   const provider =
-    typeof rec.provider === "string" && rec.provider in PROVIDER_LABELS
-      ? (rec.provider as ReconciliationProvider)
+    typeof rec.provider === "string"
+      ? (rec.provider.trim().toLowerCase() as ReconciliationProvider)
       : undefined;
   const providerReferenceId =
     rec.providerReferenceId === null
@@ -753,33 +828,50 @@ const RESOLUTION_OPTION_BY_VALUE: Readonly<Record<ReconciliationResolution, Reso
   mark_failed: RESOLUTION_OPTIONS[3]!,
 };
 
+const EMPTY_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze([]);
+const CONFIRM_AND_FAIL_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "mark_failed"]);
+const CHECKOUT_CONFIRM_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "refund_or_void", "mark_failed"]);
+const BINDABLE_REFUND_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "bind_candidate", "mark_failed"]);
+const MARK_FAILED_ONLY_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["mark_failed"]);
+
 /**
  * Returns the server-supported resolution actions for a `(provider, operation)` reconciliation item.
- * Prevents offering `refund_or_void` on captures/voids/refunds or `bind_candidate` on non-PayPal/Braintree refunds.
+ * Mirrors `allowedResolutionsForReconciliationItem` in `src/payments/reconciliation-contract.ts` and fails closed on
+ * unknown providers or non-reconcilable operations.
  */
 export function allowedResolutionsFor(
   item: Pick<ReconciliationItem, "provider" | "kind">,
 ): readonly ReconciliationResolution[] {
-  switch (item.kind.trim()) {
+  const provider = typeof item.provider === "string" ? item.provider.trim().toLowerCase() : "";
+  const kind = typeof item.kind === "string" ? item.kind.trim() : "";
+  if (!KNOWN_RECONCILIATION_PROVIDERS.has(provider) || !kind) {
+    return EMPTY_RESOLUTIONS;
+  }
+  if (kind === "external_refund") {
+    return BIND_CANDIDATE_PROVIDERS.has(provider)
+      ? CONFIRM_AND_FAIL_RESOLUTIONS
+      : EMPTY_RESOLUTIONS;
+  }
+  switch (kind) {
+    case "confirm":
+      return CHECKOUT_CONFIRM_RESOLUTIONS;
+    case "refund":
+      return BIND_CANDIDATE_PROVIDERS.has(provider)
+        ? BINDABLE_REFUND_RESOLUTIONS
+        : MARK_FAILED_ONLY_RESOLUTIONS;
+    case "refund_poll":
+    case "credit":
+      return MARK_FAILED_ONLY_RESOLUTIONS;
     case "capture":
     case "order_capture":
     case "void":
     case "order_void":
     case "authorize":
     case "chargeMit":
-      return ["confirm", "mark_failed"];
-    case "confirm":
     case "payment":
-      return ["confirm", "refund_or_void", "mark_failed"];
-    case "refund":
-    case "refund_poll":
-    case "credit":
-    case "external_refund":
-      return item.provider === "paypal" || item.provider === "braintree"
-        ? ["confirm", "bind_candidate", "mark_failed"]
-        : ["confirm", "mark_failed"];
+      return CONFIRM_AND_FAIL_RESOLUTIONS;
     default:
-      return ["confirm", "mark_failed"];
+      return EMPTY_RESOLUTIONS;
   }
 }
 

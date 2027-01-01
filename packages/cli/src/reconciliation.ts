@@ -104,58 +104,109 @@ const CHECKOUT_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
   "refunded",
 ]);
 
+const BIND_CANDIDATE_PROVIDERS: ReadonlySet<string> = new Set([
+  "paypal",
+  "braintree",
+]);
+const CAPTURE_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !CAPTURE_CONFIRM_STATUSES.has(status)),
+);
+const VOID_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !VOID_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const REFUND_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !REFUND_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const CHECKOUT_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !CHECKOUT_MARK_FAILED_FORBIDDEN.has(status)),
+);
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION: Readonly<
+  Record<Resolution, ReadonlySet<string>>
+> = Object.freeze({
+  confirm: RESOLVED_CONFIRM_STATUSES,
+  bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+  refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+  mark_failed: RESOLVED_MARK_FAILED_STATUSES,
+});
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
+  Record<string, Readonly<Partial<Record<Resolution, ReadonlySet<string>>>>>
+> = Object.freeze({
+  capture: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  order_capture: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    mark_failed: CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  void: Object.freeze({
+    confirm: VOID_CONFIRM_STATUSES,
+    mark_failed: VOID_MARK_FAILED_STATUSES,
+  }),
+  order_void: Object.freeze({
+    confirm: VOID_CONFIRM_STATUSES,
+    mark_failed: VOID_MARK_FAILED_STATUSES,
+  }),
+  refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  refund_poll: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  credit: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  external_refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: REFUND_MARK_FAILED_STATUSES,
+  }),
+  confirm: Object.freeze({
+    confirm: CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  payment: Object.freeze({
+    confirm: CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  authorize: Object.freeze({
+    confirm: CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  chargeMit: Object.freeze({
+    confirm: CAPTURE_CONFIRM_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+});
+
 function isAllowedResolvedProviderStatus(
   resolution: Resolution,
   normalizedProviderStatus: string,
   operation?: string | null,
 ): boolean {
-  const op = operation ? operation.trim().toLowerCase() : null;
-
-  if (op === "capture" || op === "order_capture") {
-    if (resolution === "confirm") return CAPTURE_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !CAPTURE_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    }
-  } else if (op === "void" || op === "order_void") {
-    if (resolution === "confirm") return VOID_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !VOID_MARK_FAILED_FORBIDDEN.has(normalizedProviderStatus);
-    }
-  } else if (op === "refund" || op === "refund_poll" || op === "credit" || op === "external_refund") {
-    if (resolution === "confirm" || resolution === "bind_candidate") {
-      return RESOLVED_BIND_CANDIDATE_STATUSES.has(normalizedProviderStatus);
-    }
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !REFUND_MARK_FAILED_FORBIDDEN.has(normalizedProviderStatus);
-    }
-  } else if (op === "confirm" || op === "payment" || op === "authorize" || op === "chargemit") {
-    if (resolution === "confirm") {
-      return op === "chargemit"
-        ? CAPTURE_CONFIRM_STATUSES.has(normalizedProviderStatus)
-        : CHECKOUT_CONFIRM_WITH_AUTH_STATUSES.has(normalizedProviderStatus);
-    }
-    if (resolution === "refund_or_void") {
-      return RESOLVED_REFUND_OR_VOID_STATUSES.has(normalizedProviderStatus);
-    }
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !CHECKOUT_MARK_FAILED_FORBIDDEN.has(normalizedProviderStatus);
-    }
+  if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION[resolution].has(normalizedProviderStatus)) {
+    return false;
   }
-
-  switch (resolution) {
-    case "confirm":
-      return RESOLVED_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    case "bind_candidate":
-      return RESOLVED_BIND_CANDIDATE_STATUSES.has(normalizedProviderStatus);
-    case "refund_or_void":
-      return RESOLVED_REFUND_OR_VOID_STATUSES.has(normalizedProviderStatus);
-    case "mark_failed":
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus);
+  if (operation !== undefined && operation !== null) {
+    const op = operation.trim();
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+      return false;
+    }
+    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution];
+    return Boolean(opAllowlist && opAllowlist.has(normalizedProviderStatus));
   }
+  return true;
 }
 
 export type ReconciliationCandidate = {
@@ -440,8 +491,11 @@ export function parseReconciliationResolveResponse(
   if ("checkoutReleased" in body && body.checkoutReleased !== undefined && typeof body.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased (boolean)");
   }
-  if ("operation" in body && body.operation !== undefined && body.operation !== null && !nonEmptyString(body.operation)) {
-    missingOrInvalid.push("operation (non-empty string|null)");
+  if ("operation" in body && body.operation !== undefined && !nonEmptyString(body.operation)) {
+    missingOrInvalid.push("operation (non-empty string)");
+  }
+  if ("provider" in body && body.provider !== undefined && !nonEmptyString(body.provider)) {
+    missingOrInvalid.push("provider (non-empty string)");
   }
   if (missingOrInvalid.length > 0) {
     throw new Error(
@@ -457,10 +511,21 @@ export function parseReconciliationResolveResponse(
   const nextDueAt = body.nextDueAt as string | null;
   const checkoutReleased = body.checkoutReleased as boolean | undefined;
   const operation = nonEmptyString(body.operation);
+  const provider = nonEmptyString(body.provider);
 
   const normalizedProviderStatus = providerStatus === null ? null : providerStatus.trim().toLowerCase();
   const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const contradictions: string[] = [];
+  if (provider !== null && resolution === "bind_candidate" && !BIND_CANDIDATE_PROVIDERS.has(provider.toLowerCase())) {
+    contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider})`);
+  }
+  if (operation !== null) {
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, operation)) {
+      contradictions.push(`unknown operation=${operation}`);
+    } else if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation][resolution]) {
+      contradictions.push(`resolution=${resolution} is not allowed for operation=${operation}`);
+    }
+  }
   if (resolved) {
     if (resolutionStatus !== "resolved") contradictions.push(`resolved=true with resolutionStatus=${resolutionStatus}`);
     if (nextDueAt !== null) contradictions.push(`resolved=true with nextDueAt=${nextDueAt}`);

@@ -256,58 +256,109 @@ const RECON_CHECKOUT_MARK_FAILED_FORBIDDEN: ReadonlySet<string> = new Set([
   "refunded",
 ]);
 
+const RECON_BIND_CANDIDATE_PROVIDERS: ReadonlySet<string> = new Set([
+  "paypal",
+  "braintree",
+]);
+const RECON_CAPTURE_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_CAPTURE_CONFIRM_STATUSES.has(status)),
+);
+const RECON_VOID_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_VOID_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const RECON_REFUND_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_REFUND_MARK_FAILED_FORBIDDEN.has(status)),
+);
+const RECON_CHECKOUT_MARK_FAILED_STATUSES: ReadonlySet<string> = new Set(
+  [...RESOLVED_MARK_FAILED_STATUSES].filter((status) => !RECON_CHECKOUT_MARK_FAILED_FORBIDDEN.has(status)),
+);
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION: Readonly<
+  Record<ReconciliationResolution, ReadonlySet<string>>
+> = Object.freeze({
+  confirm: RESOLVED_CONFIRM_STATUSES,
+  bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+  refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+  mark_failed: RESOLVED_MARK_FAILED_STATUSES,
+});
+
+const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
+  Record<string, Readonly<Partial<Record<ReconciliationResolution, ReadonlySet<string>>>>>
+> = Object.freeze({
+  capture: Object.freeze({
+    confirm: RECON_CAPTURE_CONFIRM_STATUSES,
+    mark_failed: RECON_CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  order_capture: Object.freeze({
+    confirm: RECON_CAPTURE_CONFIRM_STATUSES,
+    mark_failed: RECON_CAPTURE_MARK_FAILED_STATUSES,
+  }),
+  void: Object.freeze({
+    confirm: RECON_VOID_CONFIRM_STATUSES,
+    mark_failed: RECON_VOID_MARK_FAILED_STATUSES,
+  }),
+  order_void: Object.freeze({
+    confirm: RECON_VOID_CONFIRM_STATUSES,
+    mark_failed: RECON_VOID_MARK_FAILED_STATUSES,
+  }),
+  refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  refund_poll: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  credit: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    bind_candidate: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  external_refund: Object.freeze({
+    confirm: RESOLVED_BIND_CANDIDATE_STATUSES,
+    mark_failed: RECON_REFUND_MARK_FAILED_STATUSES,
+  }),
+  confirm: Object.freeze({
+    confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  payment: Object.freeze({
+    confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  authorize: Object.freeze({
+    confirm: RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+  chargeMit: Object.freeze({
+    confirm: RECON_CAPTURE_CONFIRM_STATUSES,
+    refund_or_void: RESOLVED_REFUND_OR_VOID_STATUSES,
+    mark_failed: RECON_CHECKOUT_MARK_FAILED_STATUSES,
+  }),
+});
+
 function isAllowedResolvedProviderStatus(
   resolution: ReconciliationResolution,
   normalizedProviderStatus: string,
   operation?: string | null,
 ): boolean {
-  const op = operation ? operation.trim().toLowerCase() : null;
-
-  if (op === "capture" || op === "order_capture") {
-    if (resolution === "confirm") return RECON_CAPTURE_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !RECON_CAPTURE_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    }
-  } else if (op === "void" || op === "order_void") {
-    if (resolution === "confirm") return RECON_VOID_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !RECON_VOID_MARK_FAILED_FORBIDDEN.has(normalizedProviderStatus);
-    }
-  } else if (op === "refund" || op === "refund_poll" || op === "credit" || op === "external_refund") {
-    if (resolution === "confirm" || resolution === "bind_candidate") {
-      return RESOLVED_BIND_CANDIDATE_STATUSES.has(normalizedProviderStatus);
-    }
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !RECON_REFUND_MARK_FAILED_FORBIDDEN.has(normalizedProviderStatus);
-    }
-  } else if (op === "confirm" || op === "payment" || op === "authorize" || op === "chargemit") {
-    if (resolution === "confirm") {
-      return op === "chargemit"
-        ? RECON_CAPTURE_CONFIRM_STATUSES.has(normalizedProviderStatus)
-        : RECON_CHECKOUT_CONFIRM_WITH_AUTH_STATUSES.has(normalizedProviderStatus);
-    }
-    if (resolution === "refund_or_void") {
-      return RESOLVED_REFUND_OR_VOID_STATUSES.has(normalizedProviderStatus);
-    }
-    if (resolution === "mark_failed") {
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus)
-        && !RECON_CHECKOUT_MARK_FAILED_FORBIDDEN.has(normalizedProviderStatus);
-    }
+  if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_RESOLUTION[resolution].has(normalizedProviderStatus)) {
+    return false;
   }
-
-  switch (resolution) {
-    case "confirm":
-      return RESOLVED_CONFIRM_STATUSES.has(normalizedProviderStatus);
-    case "bind_candidate":
-      return RESOLVED_BIND_CANDIDATE_STATUSES.has(normalizedProviderStatus);
-    case "refund_or_void":
-      return RESOLVED_REFUND_OR_VOID_STATUSES.has(normalizedProviderStatus);
-    case "mark_failed":
-      return RESOLVED_MARK_FAILED_STATUSES.has(normalizedProviderStatus);
+  if (operation !== undefined && operation !== null) {
+    const op = operation.trim();
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+      return false;
+    }
+    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution];
+    return Boolean(opAllowlist && opAllowlist.has(normalizedProviderStatus));
   }
+  return true;
 }
 const SETTLED_STATUSES = new Set([
   ...GENERIC_FINANCIAL_SETTLED_STATUSES, "executed", "applied", "active", "draft", "archived", "open", "closed",
@@ -594,14 +645,34 @@ function reconciliationContradictions(fields: {
   resolutionStatus: string | null;
   resolution: string | null;
   operation?: string | null;
+  provider?: string | null;
   state: string | null;
   providerStatus: string | null;
   nextDueAt: unknown;
   checkoutReleased: boolean | undefined;
 }): string[] {
-  const { resolved, resolutionStatus, resolution, operation, state, providerStatus, nextDueAt, checkoutReleased } = fields;
+  const { resolved, resolutionStatus, resolution, operation, provider, state, providerStatus, nextDueAt, checkoutReleased } = fields;
   const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const contradictions: string[] = [];
+  if (
+    provider !== undefined && provider !== null
+    && resolution === "bind_candidate"
+    && !RECON_BIND_CANDIDATE_PROVIDERS.has(provider.trim().toLowerCase())
+  ) {
+    contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider})`);
+  }
+  if (operation !== undefined && operation !== null) {
+    const op = operation.trim();
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+      contradictions.push(`unknown operation=${op}`);
+    } else if (
+      resolution !== null
+      && isReconciliationResolution(resolution)
+      && !RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution]
+    ) {
+      contradictions.push(`resolution=${resolution} is not allowed for operation=${op}`);
+    }
+  }
   if (resolved === true) {
     if (resolutionStatus !== "resolved") contradictions.push(`resolved=true with resolutionStatus=${resolutionStatus ?? "missing"}`);
     if (nextDueAt !== null) contradictions.push(`resolved=true with nextDueAt=${String(nextDueAt)}`);
@@ -720,8 +791,11 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   if ("checkoutReleased" in target && target.checkoutReleased !== undefined && typeof target.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased");
   }
-  if ("operation" in target && target.operation !== undefined && target.operation !== null && !nonEmptyString(target.operation)) {
+  if ("operation" in target && target.operation !== undefined && !nonEmptyString(target.operation)) {
     missingOrInvalid.push("operation");
+  }
+  if ("provider" in target && target.provider !== undefined && !nonEmptyString(target.provider)) {
+    missingOrInvalid.push("provider");
   }
   if (missingOrInvalid.length > 0) {
     return { kind: "invalid", contradictory: false, reason: `invalid reconciliation response (${missingOrInvalid.join(", ")})` };
@@ -732,12 +806,14 @@ function classifyReconciliationWire(body: Record<string, unknown>): Reconciliati
   const nextDueAt = target.nextDueAt as string | null;
   const checkoutReleased = target.checkoutReleased as boolean | undefined;
   const operation = nonEmptyString(target.operation);
+  const provider = lowerString(target.provider);
 
   const contradictions = reconciliationContradictions({
     resolved,
     resolutionStatus,
     resolution,
     operation,
+    provider,
     state,
     providerStatus,
     nextDueAt,
@@ -1358,7 +1434,9 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
 
   const resourceKind = lowerString(summary.resourceKind);
   const hasResourceId = summary.hasResourceId;
-  const operation = nonEmptyString(summary.operation);
+  const rawOperation = nonEmptyString(summary.operation);
+  const operation = rawOperation === "chargemit" ? "chargeMit" : rawOperation;
+  const provider = lowerString(summary.provider);
   const resolution = lowerString(summary.resolution);
   const summaryStatus = lowerString(summary.status);
   const state = lowerString(summary.state) ?? summaryStatus;
@@ -1378,6 +1456,7 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
     resolutionStatus,
     resolution,
     operation,
+    provider,
     state,
     providerStatus,
     nextDueAt,

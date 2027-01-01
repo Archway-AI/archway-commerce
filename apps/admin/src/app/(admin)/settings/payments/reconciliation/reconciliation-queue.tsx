@@ -704,28 +704,34 @@ export function ReconciliationQueue({
 
                 <fieldset className="space-y-2">
                   <legend className="text-xs font-medium text-fg">Resolution action</legend>
-                  {activeResolutionOptions.map((opt) => (
-                    <label key={opt.value} className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-sm)] border border-line p-2.5 hover:bg-hover">
-                      <input
-                        type="radio"
-                        name="resolution"
-                        value={opt.value}
-                        checked={effectiveResolution === opt.value}
-                        onChange={() => {
-                          setResolution(opt.value);
-                          setDialogError(null);
-                          if (opt.value === "bind_candidate" && activeItem.candidates.length === 1) {
-                            setProviderReferenceId(activeItem.candidates[0]?.id ?? "");
-                          }
-                        }}
-                        className="mt-0.5 size-4"
-                      />
-                      <span>
-                        <span className="block text-xs font-medium text-fg">{opt.label}</span>
-                        <span className="block text-xs text-muted">{opt.description}</span>
-                      </span>
-                    </label>
-                  ))}
+                  {activeResolutionOptions.length === 0 ? (
+                    <p className="text-xs text-muted">
+                      No manual resolution actions are supported for this operation.
+                    </p>
+                  ) : (
+                    activeResolutionOptions.map((opt) => (
+                      <label key={opt.value} className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-sm)] border border-line p-2.5 hover:bg-hover">
+                        <input
+                          type="radio"
+                          name="resolution"
+                          value={opt.value}
+                          checked={effectiveResolution === opt.value}
+                          onChange={() => {
+                            setResolution(opt.value);
+                            setDialogError(null);
+                            if (opt.value === "bind_candidate" && activeItem.candidates.length === 1) {
+                              setProviderReferenceId(activeItem.candidates[0]?.id ?? "");
+                            }
+                          }}
+                          className="mt-0.5 size-4"
+                        />
+                        <span>
+                          <span className="block text-xs font-medium text-fg">{opt.label}</span>
+                          <span className="block text-xs text-muted">{opt.description}</span>
+                        </span>
+                      </label>
+                    ))
+                  )}
                 </fieldset>
 
                 {effectiveResolution === "bind_candidate" && activeItem.candidates.length > 0 && (
