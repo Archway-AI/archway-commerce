@@ -445,7 +445,7 @@ jobs:
       - *check-compile-cache
       - name: Save per-file test durations
         continue-on-error: true
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: timings-${{ github.job }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/${{ github.job }}.json
