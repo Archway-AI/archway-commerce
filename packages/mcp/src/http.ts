@@ -61,18 +61,23 @@ function readJson(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    const onEnd = () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      chunks.length = 0;
+      try { resolve(text ? JSON.parse(text) : undefined); } catch (e) { reject(e); }
+    };
     const onData = (chunk: Buffer) => {
       size += chunk.length;
       if (size <= MAX_BODY) return void chunks.push(chunk);
       req.off("data", onData);
+      req.off("end", onEnd);
+      chunks.length = 0;
+      req.resume();
       reject(new BodyTooLarge());
     };
     req.on("data", onData);
     req.on("error", reject);
-    req.on("end", () => {
-      const text = Buffer.concat(chunks).toString("utf8");
-      try { resolve(text ? JSON.parse(text) : undefined); } catch (e) { reject(e); }
-    });
+    req.on("end", onEnd);
   });
 }
 

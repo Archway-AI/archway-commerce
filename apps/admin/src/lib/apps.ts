@@ -207,7 +207,7 @@ export function parseUrlLines(text: string): string[] {
   return [...new Set(text.split(/[\n,]/).map((line) => line.trim()).filter(Boolean))];
 }
 
-/** Plain words for what the engine says, so no setting name or policy code reaches a merchant. */
+/** Plain words for engine errors, including the self-hosted ARCHWAY_WEBHOOK_KEY setup hint when apps are not configured. */
 export function plainError(status: number, message: string | null): string {
   const text = message ?? "";
   if (/ARCHWAY_WEBHOOK_KEY|not configured/i.test(text)) return "Apps are not set up for this store yet. Set ARCHWAY_WEBHOOK_KEY on the server and restart the engine.";

@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
 import { GraphQLError } from "graphql";
 import { articles, collections, menus, pages, products, shopPolicies } from "../db/schema.ts";
 import { tickBatch } from "../catalog/loaders.ts";
+import { languageName } from "../intl/display-names.ts";
+import { storefrontEnumValues } from "../storefront-schema.ts";
 import { canonicalLocale, primaryLocale, readSources, translationsByResource, type TranslatableResourceType } from "../translations/store.ts";
 import { adminGid, legacyIdFromString, parseAdminGid } from "./gids.ts";
 import { ADMIN_MAX_PAGE_SIZE, checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
@@ -13,25 +14,15 @@ import { once, type AdminGraphqlCtx } from "./context.ts";
 
 type Resolvers = Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown>;
 
-const STOREFRONT_SCHEMA_SDL_URL = new URL("../storefront.schema.graphql", import.meta.url);
-let languageDisplayNames: Intl.DisplayNames | undefined;
-const languageNames = () => (languageDisplayNames ??= new Intl.DisplayNames(["en"], { type: "language" }));
 let available: { isoCode: string; name: string }[] | undefined;
 
 function availableLocales() {
   if (available) return available;
-  const sdl = readFileSync(STOREFRONT_SCHEMA_SDL_URL, "utf8");
-  const match = /\benum\s+LanguageCode\s*\{([^}]*)\}/.exec(sdl);
-  if (!match) throw new Error("Storefront schema is missing LanguageCode");
-  const displayNames = languageNames();
   // Markets store base language codes. A regional tag would lose its region on write.
-  available = match[1].split(/\r?\n/).flatMap((raw) => {
-    const line = raw.trim();
-    if (!line || line.startsWith("#") || /@deprecated\b/.test(line)) return [];
-    const name = line.split(/\s+/)[0]!;
+  available = [...storefrontEnumValues("LanguageCode", { includeDeprecated: false })].flatMap((name) => {
     const isoCode = canonicalLocale(name);
     if (isoCode !== name.toLowerCase()) return [];
-    return [{ isoCode, name: displayNames.of(isoCode) ?? isoCode }];
+    return [{ isoCode, name: languageName(isoCode) ?? isoCode }];
   });
   return available;
 }

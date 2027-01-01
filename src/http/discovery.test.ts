@@ -14,7 +14,7 @@ import { hostAllowed, urlPolicyFrom } from "../notifications/url-policy.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import { createShopApp } from "../server.ts";
 import { API_VERSION } from "./api-version.ts";
-import { discoveryRoutes, isPlaygroundEnabled, prefersHtml } from "./discovery.ts";
+import { discoveryRoutes, isPlaygroundEnabled, PLAYGROUND_INTROSPECTION_QUERY, prefersHtml } from "./discovery.ts";
 
 const SERVER_PATH = fileURLToPath(new URL("../server.ts", import.meta.url));
 const PROD_BASE_ENV = {
@@ -236,6 +236,7 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.ok(html.includes("__schema"));
     assert.ok(html.includes("currencyCode"));
     assert.ok(html.includes("products(first: 5)"));
+    assert.ok(html.includes(JSON.stringify(PLAYGROUND_INTROSPECTION_QUERY)));
     assert.doesNotMatch(html, /https?:\/\//i, "playground must not load external CDNs");
     assert.doesNotMatch(html, /\sstyle="/i, "playground must not use inline style attributes blocked by nonce CSP");
 
@@ -256,17 +257,70 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
     assert.ok((adminPresetJson.data?.products?.nodes.length ?? 0) >= 1);
     assert.ok(typeof adminPresetJson.extensions?.cost?.requestedQueryCost === "number");
 
-    const introspectQuery = "query PlaygroundSchemaExplorer { __schema { queryType { name } mutationType { name } types { kind name fields { name args { name type { kind name ofType { kind name ofType { kind name } } } } type { kind name ofType { kind name ofType { kind name } } } } inputFields { name type { kind name ofType { kind name ofType { kind name } } } } enumValues { name } } } }";
+    type IntrospectionTypeRef = { kind: string; name?: string | null; ofType?: IntrospectionTypeRef | null };
+    type IntrospectionType = {
+      name: string;
+      fields?: { name: string; type: IntrospectionTypeRef; args?: { name: string; type: IntrospectionTypeRef }[] }[] | null;
+      inputFields?: { name: string; type: IntrospectionTypeRef }[] | null;
+    };
+    const formatTypeRef = (ref: IntrospectionTypeRef | null | undefined): string => {
+      if (!ref) return "Unknown";
+      if (ref.kind === "NON_NULL") return `${formatTypeRef(ref.ofType)}!`;
+      if (ref.kind === "LIST") return `[${formatTypeRef(ref.ofType)}]`;
+      return ref.name || "Unknown";
+    };
+    const collectFormattedTypes = (types: IntrospectionType[]) => {
+      const formatted = new Set<string>();
+      const unknowns: string[] = [];
+      for (const type of types) {
+        if (!type.name || type.name.startsWith("__")) continue;
+        for (const field of type.fields ?? []) {
+          const rendered = formatTypeRef(field.type);
+          formatted.add(rendered);
+          if (rendered.includes("Unknown")) unknowns.push(`${type.name}.${field.name}: ${rendered}`);
+          for (const arg of field.args ?? []) {
+            const argType = formatTypeRef(arg.type);
+            formatted.add(argType);
+            if (argType.includes("Unknown")) unknowns.push(`${type.name}.${field.name}(${arg.name}): ${argType}`);
+          }
+        }
+        for (const input of type.inputFields ?? []) {
+          const inputType = formatTypeRef(input.type);
+          formatted.add(inputType);
+          if (inputType.includes("Unknown")) unknowns.push(`${type.name}.${input.name}: ${inputType}`);
+        }
+      }
+      return { formatted, unknowns };
+    };
+
     const sfIntrospect = await app.request(`/api/${API_VERSION}/graphql.json`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Shopify-Storefront-Access-Token": "prototype-not-a-secret" },
-      body: JSON.stringify({ query: introspectQuery }),
+      body: JSON.stringify({ query: PLAYGROUND_INTROSPECTION_QUERY }),
     });
     assert.equal(sfIntrospect.status, 200);
-    const sfIntrospectJson = await sfIntrospect.json() as { data?: { __schema?: { queryType?: { name: string }; types?: unknown[] } }; errors?: unknown[] };
+    const sfIntrospectJson = await sfIntrospect.json() as { data?: { __schema?: { queryType?: { name: string }; types?: IntrospectionType[] } }; errors?: unknown[] };
     assert.equal(sfIntrospectJson.errors, undefined);
     assert.equal(sfIntrospectJson.data?.__schema?.queryType?.name, "QueryRoot");
     assert.ok((sfIntrospectJson.data?.__schema?.types?.length ?? 0) > 20);
+    const sfTypes = collectFormattedTypes(sfIntrospectJson.data?.__schema?.types ?? []);
+    assert.deepEqual(sfTypes.unknowns, [], "Storefront introspection must resolve deeply nested non-null list types without Unknown");
+    assert.equal(sfTypes.formatted.has("[Product!]!"), true, "expected [Product!]! in Storefront schema");
+    assert.equal(sfTypes.formatted.has("[UserError!]!"), true, "expected [UserError!]! in Storefront schema");
+
+    const adminIntrospect = await app.request(`/admin/api/${API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Shopify-Access-Token": owner.key },
+      body: JSON.stringify({ query: PLAYGROUND_INTROSPECTION_QUERY }),
+    });
+    assert.equal(adminIntrospect.status, 200);
+    const adminIntrospectJson = await adminIntrospect.json() as { data?: { __schema?: { queryType?: { name: string }; types?: IntrospectionType[] } }; errors?: unknown[] };
+    assert.equal(adminIntrospectJson.errors, undefined);
+    assert.ok((adminIntrospectJson.data?.__schema?.types?.length ?? 0) > 20);
+    const adminTypes = collectFormattedTypes(adminIntrospectJson.data?.__schema?.types ?? []);
+    assert.deepEqual(adminTypes.unknowns, [], "Admin introspection must resolve deeply nested non-null list types without Unknown");
+    assert.equal(adminTypes.formatted.has("[Product!]!"), true, "expected [Product!]! in Admin schema");
+    assert.equal(adminTypes.formatted.has("[UserError!]!"), true, "expected [UserError!]! in Admin schema");
   });
 
   test("GET /playground returns 404 in production unless ARCHWAY_ENABLE_PLAYGROUND=1", async () => {

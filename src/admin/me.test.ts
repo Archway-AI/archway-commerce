@@ -154,12 +154,12 @@ describe("GET /admin/v1/me", () => {
         headers: { authorization: `Bearer ${key}` },
       }, { incoming: { socket: { remoteAddress: ip } } });
 
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 30; i++) {
         const res = await probe(attackerIp, `cmk_${"z".repeat(43)}`);
         assert.equal(res.status, 401, `${label} attempt ${i + 1}`);
       }
       const blocked = await probe(attackerIp, `cmk_${"z".repeat(43)}`);
-      assert.equal(blocked.status, 429, `${label} 21st attempt must throttle`);
+      assert.equal(blocked.status, 429, `${label} 31st attempt must throttle`);
       assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
       assert.equal(blocked.headers.get("cache-control"), "no-store");
 
@@ -167,6 +167,39 @@ describe("GET /admin/v1/me", () => {
       const ok = await probe(bystanderIp, owner.key);
       assert.equal(ok.status, 200, `${label} bystander`);
       assert.equal(ok.headers.get("cache-control"), "no-store");
+    }
+  });
+
+  test("counts and throttles HEAD /admin/v1/me failed auth probes identically to GET", async () => {
+    const shop = await seedShop(t.db, { stockA: 1 });
+    const owner = await createKey(t.db, { orgId: shop.orgId, kind: "person", role: "owner", display: "Head Limit Owner" });
+
+    for (const [label, app] of [
+      ["createApp", await createApp(t.db, fakeDeps(new FakeStripe()), { admin: adminDepsFromEnv({}), outbox: outboxDepsFromEnv({}), email: emailDepsFromEnv({}) })],
+      ["createShopApp", await createShopApp(t.db, { env: {} })],
+    ] as const) {
+      const attackerIp = label === "createApp" ? "203.0.113.30" : "203.0.113.31";
+      const bystanderIp = label === "createApp" ? "203.0.113.40" : "203.0.113.41";
+      const probe = (method: "HEAD" | "GET", ip: string, key: string) => app.request("/admin/v1/me", {
+        method,
+        headers: { authorization: `Bearer ${key}` },
+      }, { incoming: { socket: { remoteAddress: ip } } });
+
+      for (let i = 0; i < 30; i++) {
+        const res = await probe("HEAD", attackerIp, `cmk_${"y".repeat(43)}`);
+        assert.equal(res.status, 401, `${label} HEAD attempt ${i + 1}`);
+      }
+      const blockedHead = await probe("HEAD", attackerIp, `cmk_${"y".repeat(43)}`);
+      assert.equal(blockedHead.status, 429, `${label} 31st HEAD attempt must throttle`);
+      assert.ok(Number(blockedHead.headers.get("retry-after")) >= 1);
+      assert.equal(blockedHead.headers.get("cache-control"), "no-store");
+
+      const blockedGet = await probe("GET", attackerIp, owner.key);
+      assert.equal(blockedGet.status, 429, `${label} GET from throttled IP must share the same bucket`);
+      assert.ok(Number(blockedGet.headers.get("retry-after")) >= 1);
+
+      const ok = await probe("GET", bystanderIp, owner.key);
+      assert.equal(ok.status, 200, `${label} bystander`);
     }
   });
 });

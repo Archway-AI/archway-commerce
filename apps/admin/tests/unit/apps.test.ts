@@ -274,7 +274,7 @@ describe("app addresses and words", () => {
 });
 
 describe("plainError", () => {
-  it("never passes a setting name through", () => {
+  it("gives the self-hosted ARCHWAY_WEBHOOK_KEY setup hint when apps are not configured", () => {
     expect(plainError(409, "Apps need ARCHWAY_WEBHOOK_KEY on this server")).toBe("Apps are not set up for this store yet. Set ARCHWAY_WEBHOOK_KEY on the server and restart the engine.");
     expect(plainError(409, "Apps are not configured on this server")).toMatch(/not set up/);
   });

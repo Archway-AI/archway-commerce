@@ -2,17 +2,15 @@
 // the thanks page use for country names), so a code the runtime does not know is not a country. Provinces are listed for the countries where
 // Shopify will not take an address without one (the United States, Canada and Australia); other countries take a province as free text.
 
-let cachedRegions: Intl.DisplayNames | undefined;
-const regions = () => (cachedRegions ??= new Intl.DisplayNames(["en"], { type: "region" }));
+import { regionName } from "../intl/display-names.ts";
+
 /** Codes the runtime names but that are not countries a parcel can be sent to. */
 const NOT_COUNTRIES = new Set(["EU", "UN", "EZ", "ZZ"]);
 
 export function isCountryCode(code: string): boolean {
   if (!/^[A-Z]{2}$/.test(code) || NOT_COUNTRIES.has(code)) return false;
-  try {
-    const name = regions().of(code);
-    return !!name && name !== code && name !== "Unknown Region";
-  } catch { return false; }
+  const name = regionName(code);
+  return !!name && name !== code && name !== "Unknown Region";
 }
 
 export const PROVINCES: Readonly<Record<string, readonly string[]>> = {
@@ -26,7 +24,7 @@ export function countryList(): { code: string; name: string; provinces: readonly
   const out: { code: string; name: string; provinces: readonly string[] }[] = [];
   for (let a = 65; a <= 90; a++) for (let b = 65; b <= 90; b++) {
     const code = String.fromCharCode(a, b);
-    if (isCountryCode(code)) out.push({ code, name: regions().of(code)!, provinces: PROVINCES[code] ?? [] });
+    if (isCountryCode(code)) out.push({ code, name: regionName(code)!, provinces: PROVINCES[code] ?? [] });
   }
   return out.sort((x, y) => x.name.localeCompare(y.name));
 }

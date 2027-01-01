@@ -160,7 +160,7 @@ Cross-estate manifests can also declare optional or required capabilities for `s
 
 ### Inspect from the command line
 
-`pnpm archway app inspect` calls `POST /apps/inspect-source` and prints the pinned commit, whether the app is installable, its outbound hosts, resources, blockers and warnings. Nothing is installed. It reads the owner key from `--token`, `ARCHWAY_ADMIN_KEY` or `ARCHWAY_OWNER_KEY`. Add `--json` for the raw plan.
+`pnpm archway app inspect` calls `POST /apps/inspect-source` and prints the pinned commit, whether the app is installable, its outbound hosts, resources, blockers and warnings. Nothing is installed. It reads the owner key from `--token`, `ARCHWAY_OWNER_KEY`, `ARCHWAY_ADMIN_KEY`, or `ARCHWAY_ADMIN_TOKEN`. `--api-url` defaults to `ARCHWAY_API_URL` or `http://127.0.0.1:4318`, and `--org-id` defaults to `ARCHWAY_ORG_ID`, `ARCHWAY_ADMIN_TOKEN_ORG`, or the demo shop (`00000000-0000-4000-8000-000000000001`). Add `--json` for the raw plan.
 
 ```sh
 ARCHWAY_OWNER_KEY=<cmk_...> pnpm archway app inspect \

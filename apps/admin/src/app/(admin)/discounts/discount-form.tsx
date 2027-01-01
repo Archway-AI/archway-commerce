@@ -97,6 +97,7 @@ export function DiscountForm({
   const set = (patch: Partial<DiscountFormState>) => setS((p) => ({ ...p, ...patch }));
   const [active, setActive] = useState(discount?.active ?? true);
   const [version, setVersion] = useState(discount?.version ?? 1);
+  const [syncedVersion, setSyncedVersion] = useState(discount?.version);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -104,6 +105,20 @@ export function DiscountForm({
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [redirectPath, setRedirectPath] = useState("");
   const [copiedShare, setCopiedShare] = useState(false);
+
+  if (discount && discount.version !== syncedVersion) {
+    setSyncedVersion(discount.version);
+    if (discount.version > version) {
+      const fresh = discountStateFrom(discount, currency);
+      setVersion(discount.version);
+      setSavedState(fresh);
+      setSavedActive(discount.active);
+      setS(fresh);
+      setActive(discount.active);
+      setConflict(false);
+      setFeedback(null);
+    }
+  }
 
   const dirty = Boolean(duplicateFrom) || active !== savedActive || JSON.stringify(s) !== JSON.stringify(savedState);
   const shareUrl = discountShareUrl(storefrontDomain, s.code || discount?.code, redirectPath);

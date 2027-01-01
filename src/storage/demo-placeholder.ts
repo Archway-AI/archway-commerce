@@ -172,7 +172,6 @@ export function renderDemoPlaceholderSvg(folder: string, slug: string): string {
 const MAX_CACHE_ENTRIES = 128;
 
 type PlaceholderEntry = {
-  svg: string;
   raw: Buffer;
   hash: string;
   br?: Buffer;
@@ -193,10 +192,9 @@ export function demoPlaceholderRoutes(): Hono {
       cache.set(key, hit);
       return hit;
     }
-    const svg = renderDemoPlaceholderSvg(folder, slug);
-    const raw = Buffer.from(svg, "utf8");
+    const raw = Buffer.from(renderDemoPlaceholderSvg(folder, slug), "utf8");
     const hash = createHash("sha256").update(raw).digest("hex").slice(0, 24);
-    const entry: PlaceholderEntry = { svg, raw, hash };
+    const entry: PlaceholderEntry = { raw, hash };
     cache.set(key, entry);
     if (cache.size > MAX_CACHE_ENTRIES) {
       const oldest = cache.keys().next().value;

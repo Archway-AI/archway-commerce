@@ -213,7 +213,6 @@ describe("Storefront parity and hot-path query performance", () => {
       createdAt: new Date("2025-05-05T00:00:00Z"), updatedAt: new Date("2025-06-20T00:00:00Z"),
       variantSpecs: [{ legacyId: 2006n, title: "OS", sku: "SKU-TOTE-OS", priceMinor: 1500n, onHand: 5 }],
     });
-    void [prodA, prodMulti, prodSoldA, prodB];
     await addProd({
       legacyId: 1099n, handle: "draft-hidden", title: "Draft Hoodie", vendor: "Archway", productType: "Apparel",
       tags: ["featured"], status: "draft", variantSpecs: [{ legacyId: 2099n, title: "S", priceMinor: 1000n, onHand: 5 }],
@@ -414,19 +413,44 @@ describe("Storefront parity and hot-path query performance", () => {
     assert.deepEqual((await handlesOf("price:40")).map((p) => p.handle), ["in-stock-a"]);
     assert.deepEqual((await handlesOf("variants.price:>=20 AND variants.price:<=40")).map((p) => p.handle), ["in-stock-a", "multi-var", "sold-out-a"]);
     assert.deepEqual(await handlesOf("price:notanumber"), []);
+    assert.deepEqual(await handlesOf("NOT price:bogus"), []);
+    assert.deepEqual(await handlesOf("NOT available_for_sale:bogus"), []);
+    assert.deepEqual(await handlesOf("price:>="), []);
+    assert.deepEqual(await handlesOf("NOT price:>="), []);
+    assert.deepEqual(await handlesOf("price:<="), []);
+    assert.deepEqual(await handlesOf("id:>="), []);
+    assert.deepEqual(await handlesOf("created_at:>="), []);
+    assert.deepEqual(await handlesOf("created_at:>==2025-01-01"), []);
 
-    // Date fields: created_at, updated_at
+    // Date fields: created_at, updated_at (including bare-day <=/> and out-of-range year bounds)
     assert.deepEqual((await handlesOf("created_at:2025-02-15")).map((p) => p.handle), ["multi-var"]);
+    assert.deepEqual((await handlesOf("created_at:<=2025-02-15 -tag:batch")).map((p) => p.handle), ["in-stock-a", "multi-var"]);
+    assert.deepEqual((await handlesOf("created_at:>2025-02-15 -tag:batch")).map((p) => p.handle), ["sold-out-a", "sold-out-b", "in-stock-b"]);
     assert.deepEqual((await handlesOf("created_at:>=2025-03-01 AND created_at:<2025-05-01 -tag:batch")).map((p) => p.handle), ["sold-out-a", "sold-out-b"]);
     assert.deepEqual((await handlesOf("updated_at:>2025-05-01T00:00:00Z -tag:batch")).map((p) => p.handle), ["sold-out-b", "in-stock-b"]);
     assert.deepEqual((await handlesOf("updated_at:<=2025-03-10T00:00:00Z -tag:batch")).map((p) => p.handle), ["in-stock-a", "multi-var"]);
     assert.deepEqual(await handlesOf("created_at:not-a-date"), []);
+    assert.deepEqual(await handlesOf("NOT created_at:bogus"), []);
+    assert.deepEqual(await handlesOf("created_at:0000-01-01"), []);
+    assert.deepEqual(await handlesOf("-created_at:0000-01-01"), []);
+    assert.deepEqual(await handlesOf("created_at:>275760-01-01"), []);
+    assert.deepEqual(await handlesOf("created_at:>=10000-01-01"), []);
+    assert.deepEqual(await handlesOf("created_at:0001-01-01T00:00:00+05:00"), []);
+    assert.deepEqual((await handlesOf("created_at:<=9999-12-31 tag:winter")).map((p) => p.handle), ["in-stock-a"]);
+
+    // AND resets a dangling OR; >100 terms inside parens still evaluates the kept prefix
+    assert.deepEqual((await handlesOf("tag:featured OR AND tag:winter")).map((p) => p.handle), ["in-stock-a"]);
+    const longOr = `(${["tag:winter", ...Array.from({ length: 105 }, (_, i) => `tag:extra${i}`)].join(" OR ")})`;
+    assert.deepEqual((await handlesOf(longOr)).map((p) => p.handle), ["in-stock-a"]);
 
     // id: and handle:
     assert.deepEqual((await handlesOf("id:1001")).map((p) => p.handle), ["in-stock-a"]);
     assert.deepEqual((await handlesOf("id:gid://shopify/Product/1002")).map((p) => p.handle), ["multi-var"]);
     assert.deepEqual((await handlesOf("id:>1002 AND id:<=1005")).map((p) => p.handle), ["sold-out-a", "sold-out-b", "in-stock-b"]);
     assert.deepEqual(await handlesOf("id:99999999999999999999999999"), []);
+    assert.deepEqual(await handlesOf("NOT id:bogus"), []);
+    assert.deepEqual(await handlesOf("-id:bogus"), []);
+    assert.deepEqual(await handlesOf("NOT id:gid://shopify/Collection/1001"), []);
     assert.deepEqual((await handlesOf("handle:in-stock-a")).map((p) => p.handle), ["in-stock-a"]);
     assert.deepEqual((await handlesOf("handle:in-stock*")).map((p) => p.handle), ["in-stock-a", "in-stock-b"]);
 
@@ -441,7 +465,7 @@ describe("Storefront parity and hot-path query performance", () => {
     assert.deepEqual(searchDisjunctive.search.nodes.map((p) => p.handle), ["in-stock-a", "multi-var", "sold-out-a"]);
   });
 
-  test("1D: predictiveSearch(unavailableProducts: LAST) avoids duplicating partially-in-stock products and clamps negative limits", async () => {
+  test("predictiveSearch(unavailableProducts: LAST) avoids duplicating partially-in-stock products and clamps negative limits", async () => {
     const runPredictive = (unavailableProducts: "HIDE" | "LAST" | "SHOW", limit = 10) =>
       call<{ predictiveSearch: { products: { handle: string }[] } }>(
         `query($q: String!, $limit: Int, $unavailableProducts: SearchUnavailableProductsType) {
@@ -849,7 +873,7 @@ describe("Storefront parity and hot-path query performance", () => {
     tc.diagnostic(`large sitemap XML (${Buffer.byteLength(plainXml)}B): br=${brBytes.length}B, gzip=${gzBytes.length}B`);
   });
 
-  test("5A: ProductVariant.components and ProductVariant.groupedBy batch owner lookups via tickBatch", async (tc) => {
+  test("ProductVariant.components and ProductVariant.groupedBy batch owner lookups via tickBatch", async (tc) => {
     const batchVariants = await t.db
       .select({ id: variants.id, legacyId: variants.legacyId })
       .from(variants)
@@ -920,7 +944,7 @@ describe("Storefront parity and hot-path query performance", () => {
     }
   });
 
-  test("5B: Blog.articles and Blog.authors batch across blogs(first: N) into a single SQL query", async (tc) => {
+  test("Blog.articles and Blog.authors batch across blogs(first: N) into a single SQL query", async (tc) => {
     const past = new Date("2025-01-01T00:00:00Z");
     const extraBlogIds: string[] = [];
     for (let i = 0; i < 8; i++) {

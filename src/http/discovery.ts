@@ -115,6 +115,26 @@ a:hover{text-decoration:underline}
 </html>`;
 }
 
+export const PLAYGROUND_INTROSPECTION_QUERY = [
+  "query PlaygroundSchemaExplorer {",
+  "  __schema {",
+  "    queryType { name }",
+  "    mutationType { name }",
+  "    types {",
+  "      kind",
+  "      name",
+  "      fields {",
+  "        name",
+  "        args { name type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }",
+  "        type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } }",
+  "      }",
+  "      inputFields { name type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }",
+  "      enumValues { name }",
+  "    }",
+  "  }",
+  "}",
+].join("\n");
+
 function playgroundHtml(nonce: string): string {
   const version = escapeHtml(API_VERSION);
   const storefrontEndpoint = `/api/${API_VERSION}/graphql.json`;
@@ -292,25 +312,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
     "x-archway-admin-session",
   ]);
 
-  const INTROSPECTION_QUERY = [
-    "query PlaygroundSchemaExplorer {",
-    "  __schema {",
-    "    queryType { name }",
-    "    mutationType { name }",
-    "    types {",
-    "      kind",
-    "      name",
-    "      fields {",
-    "        name",
-    "        args { name type { kind name ofType { kind name ofType { kind name } } } }",
-    "        type { kind name ofType { kind name ofType { kind name } } }",
-    "      }",
-    "      inputFields { name type { kind name ofType { kind name ofType { kind name } } } }",
-    "      enumValues { name }",
-    "    }",
-    "  }",
-    "}",
-  ].join("\\n");
+  const INTROSPECTION_QUERY = ${JSON.stringify(PLAYGROUND_INTROSPECTION_QUERY)};
 
   const PRESETS = {
     shopProducts: {

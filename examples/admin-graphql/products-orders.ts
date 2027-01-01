@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 
 const API_URL = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
 const API_VERSION = "2026-10";
-// ARCHWAY_OWNER_KEY first. ARCHWAY_ADMIN_TOKEN last, because the one in .env is the shared read-only token and cannot write.
 const TOKEN_VAR = (["ARCHWAY_OWNER_KEY", "ARCHWAY_ADMIN_KEY", "ARCHWAY_ADMIN_TOKEN"] as const).find((name) => process.env[name]);
 if (!TOKEN_VAR) throw new Error("Set ARCHWAY_OWNER_KEY to the cmk_ owner key ./scripts/quickstart.sh printed, or mint one with scripts/gov-keys.ts (see examples/README.md)");
 const TOKEN = process.env[TOKEN_VAR]!;

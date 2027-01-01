@@ -23,3 +23,17 @@ it("treats org.name as the store's name when an older engine sends no shopName",
   expect(principal.orgName).toBe("Harbor Goods");
   expect(principal).not.toHaveProperty("organizationName");
 });
+
+it("preserves Retry-After and returns a user-facing message when /admin/v1/me responds 429", async () => {
+  vi.stubGlobal("fetch", async () => Response.json(
+    { error: "too_many_requests" },
+    { status: 429, headers: { "Retry-After": "42", "Cache-Control": "no-store" } },
+  ));
+  const result = await verifyStaffKey("cmk_test");
+  expect(result).toEqual({
+    ok: false,
+    status: 429,
+    error: "Too many sign-in attempts. Wait a moment and try again.",
+    retryAfter: "42",
+  });
+});

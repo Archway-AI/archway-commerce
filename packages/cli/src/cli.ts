@@ -47,7 +47,6 @@ function orgIdOf(value: string | undefined): string {
   return orgId;
 }
 
-/** --api-base-url, or its alias --api-url; undefined when neither is given. */
 function apiBaseUrlOf(values: { "api-base-url"?: string; "api-url"?: string }): string | undefined {
   if (values["api-base-url"] !== undefined && values["api-url"] !== undefined) throw new Error("Pass --api-base-url or --api-url, not both");
   const flag = values["api-url"] === undefined ? "--api-base-url" : "--api-url";

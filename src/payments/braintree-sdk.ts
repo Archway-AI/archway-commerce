@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import type { Attachment } from "./evidence.ts";
 import { Agent } from "node:https";
 import type { CallOptions } from "../checkout/stripe.ts";
+import { displayNames } from "../intl/display-names.ts";
 import { isFastlaneRoot } from "../shop/fastlane-domains.ts";
 import { isVenmoProfileId } from "../shop/venmo-profile.ts";
 import type { Failure, Result } from "./port.ts";
@@ -76,7 +77,7 @@ let issuerCodesCache: Map<string, string> | undefined;
 function issuerCodes(): Map<string, string> {
   if (issuerCodesCache) return issuerCodesCache;
   const map = new Map<string, string>();
-  const regions = new Intl.DisplayNames(["en"], { type: "region" });
+  const regions = displayNames("region");
   for (const [code, alpha3] of Object.entries(SCA_ALPHA3)) {
     map.set(code, code);
     map.set(alpha3, code);

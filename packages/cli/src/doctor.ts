@@ -1,24 +1,18 @@
-// `archway doctor`: is this machine ready to run Archway Commerce, and are the engine and the admin app answering? It reads .env for which names are
-// set and for the host ports, never prints a value, and sends a Storefront token only to the engine it was given.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { API_VERSION } from "../../../src/http/api-version.ts";
 
 export type Check = { name: string; status: "ok" | "warn" | "fail" | "skip"; detail: string };
-/** `apiUrl` and `adminUrl` are the flags as given; unset, they come from the environment and the ports in .env. */
 export type DoctorOptions = { apiUrl?: string; adminUrl?: string; demo?: boolean; cwd: string; env: NodeJS.ProcessEnv; nodeVersion: string; fetch: typeof fetch; timeoutMs?: number };
 
-/** The seeded demo shop's public Storefront token (scripts/seed-mockshop.ts). */
 export const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
 
-/** Either set of names lets the engine reach its database: Node on the host reads DATABASE_URL, and Docker Compose builds it from the two passwords. */
 const MODES = [
   { label: "Docker Compose", names: ["POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD"] },
   { label: "host Node", names: ["DATABASE_URL"] },
 ];
 const RECOMMENDED = ["ARCHWAY_ADMIN_TOKEN", "ARCHWAY_ADMIN_TOKEN_ORG", "ADMIN_SESSION_SECRET"];
 
-/** An http(s) origin without credentials, a query or a fragment, with no trailing slash. */
 export function httpUrl(value: string | undefined, flag: string): string {
   let url: URL;
   try { url = new URL(value ?? ""); } catch { throw new Error(`${flag} must be an absolute HTTP or HTTPS URL`); }
@@ -28,7 +22,6 @@ export function httpUrl(value: string | undefined, flag: string): string {
   return url.href.replace(/\/+$/, "");
 }
 
-/** One dotenv value: a quoted value keeps a `#`; unquoted, a `#` at the start or after whitespace begins a comment. */
 function envValue(raw: string): string {
   const quote = raw[0];
   if (quote === '"' || quote === "'") {
@@ -38,7 +31,6 @@ function envValue(raw: string): string {
   return raw.replace(/(?:^|\s)#.*$/, "").trim();
 }
 
-/** The names a .env file sets to a non-empty value, with their values. */
 export function parseEnv(text: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const line of text.split(/\r?\n/)) {
@@ -72,7 +64,6 @@ function hostPort(value: string | undefined, fallback: string, name: string): st
   return port;
 }
 
-/** The engine and admin origins: a flag, then ARCHWAY_API_URL or ADMIN_BASE_URL, then loopback on the Compose host ports (the shell before .env, as Compose reads them). */
 function origins(o: DoctorOptions, setting: (name: string) => string | undefined) {
   const pick = (flag: string, given: string | undefined, urlName: string, portName: string, port: string) => {
     if (given !== undefined) return httpUrl(given, flag);

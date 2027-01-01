@@ -9,6 +9,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { bundleComponents, collections, inventoryLevels, locations, media, metafieldDefinitions, metaobjectDefinitions, metaobjects, productOptions, productOptionValues, products, shops, taxonomyCategories, variantOptionValues, variants } from "../../db/schema.ts";
 import { derivedLegacyId, inventoryLevelGid } from "../../admin-graphql/gids.ts";
 import { decimal, gid, iso } from "../../format.ts";
+import { regionName } from "../../intl/display-names.ts";
 import { registerRenderers, ResourceGone, withMetafields } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
 
@@ -246,12 +247,7 @@ const inventoryLevelUpdate: Renderer = async (_ctx, payload) => {
 
 // ---- locations ----------------------------------------------------------------------------------
 
-let regionNames: Intl.DisplayNames | undefined;
-const getRegionNames = () => (regionNames ??= new Intl.DisplayNames(["en"], { type: "region" }));
-const countryName = (code: string | null): string | null => {
-  if (!code) return null;
-  try { return getRegionNames().of(code.toUpperCase()) ?? null; } catch { return null; }
-};
+const countryName = (code: string | null): string | null => (code ? regionName(code.toUpperCase()) ?? null : null);
 
 const locationResource: Renderer = async (ctx, payload) => {
   const [l] = await ctx.db.select().from(locations).where(and(eq(locations.orgId, ctx.orgId), eq(locations.id, String(payload.id))));

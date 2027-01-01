@@ -37,7 +37,14 @@ export const POST = privateRoute(async (request: Request) => {
   if (!verified.ok) {
     // A key the engine refused counts; an engine that is down or a missing key does not.
     if (verified.status === 401 || verified.status === 403) signInFailures.fail(client);
-    return NextResponse.json({ error: verified.error }, { status: verified.status });
+    const error =
+      verified.status === 429 && (!verified.error || verified.error === "too_many_requests")
+        ? "Too many sign-in attempts. Wait a moment and try again."
+        : verified.error;
+    return NextResponse.json(
+      { error },
+      { status: verified.status, ...(verified.retryAfter ? { headers: { "Retry-After": verified.retryAfter } } : {}) },
+    );
   }
   if (client) signInFailures.clear(client);
 

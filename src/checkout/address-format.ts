@@ -7,6 +7,7 @@
 // absent (DONT_INCLUDE), optional (OPTIONAL: kept by this server, src/checkout/consent.ts) or required (REQUIRED: the Checkout Session collects one,
 // phone_number_collection, and Stripe refuses to confirm without it). Only a country that Shopify
 // lays out differently has an entry; every other country gets "generic" (region and postal code optional).
+import { regionName } from "../intl/display-names.ts";
 import { esc } from "./pages.ts";
 import type { CheckoutSettings, ShippingPhone } from "../shop/preferences.ts";
 
@@ -91,9 +92,7 @@ export function sameProvince(country: string | null | undefined, a: string | nul
   return !x || !y || x === y;
 }
 
-let regionNames: Intl.DisplayNames | undefined;
-const getRegionNames = () => (regionNames ??= new Intl.DisplayNames("en", { type: "region" }));
-export const countryName = (code: string): string => { try { return getRegionNames().of(code.toUpperCase()) ?? code; } catch { return code; } };
+export const countryName = (code: string): string => regionName(code.toUpperCase()) ?? code;
 
 type FieldSettings = Pick<CheckoutSettings, "fullNameRequirement" | "companyField" | "addressLine2Field">;
 

@@ -1,4 +1,3 @@
-// Lazy bridge to @vercel/functions: avoids loading its runtime dependency tree outside Vercel deployments.
 import { createRequire } from "node:module";
 import type * as VercelFunctions from "@vercel/functions";
 

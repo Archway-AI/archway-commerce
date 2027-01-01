@@ -6,7 +6,7 @@ import { publicApiVersions } from "../http/api-version.ts";
 import { locationGid, locationIdOf } from "../ucp/location.ts";
 import { availability, orderedStores, pickupById, type LocationArgs, type PickupStore } from "./locations.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
-import { decodeCursor, encodeCursor, gid, htmlToText, iso, money, parseGid, truncate } from "../format.ts";
+import { decodeCursor, encodeCursor, gid, htmlToText, iso, legacyIdFromString, money, parseGid, truncate } from "../format.ts";
 import { computeFilters, readFilterSettings } from "./facets.ts";
 import type { FilterSetting } from "./facets.ts";
 import { parseCartId } from "../cart/cart.ts";
@@ -22,7 +22,7 @@ import { shopSettings } from "../shop/settings.ts";
 import { areExperimentalAdaptersEnabled, effectiveExperimentalEnv } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import { sanitizeHtml } from "../admin/sanitize.ts";
-import { SITEMAP_PAGE_SIZE, createCatalogPort, searchTokens } from "./port.ts";
+import { SITEMAP_PAGE_SIZE, createCatalogPort, parseProductQueryDate, searchTokens } from "./port.ts";
 import type { Article, Blog, CatalogPort, Collection, Media, Option, Page, Policy, Product, ProductFilter, ProductListQuery, ProductQueryAtom, ProductQueryComparator, ProductQueryExpr, ProductRef, ProductWindow, ProductWindowRequest, SitemapType, Variant } from "./port.ts";
 
 import { ratedCurrencies, readMarkets } from "../markets/store.ts";
@@ -876,7 +876,7 @@ export function parseProductQuery(query: string | null | undefined): Pick<Produc
   let terms = 0;
   for (const m of (query ?? "").matchAll(PRODUCT_QUERY_TOKENS)) {
     if (m[0] === "OR") { current.alternative = true; current.negateNext = false; continue; }
-    if (m[0] === "AND") { current.negateNext = false; continue; }
+    if (m[0] === "AND") { current.alternative = false; current.negateNext = false; continue; }
     if (m[0] === "-" || m[0] === "NOT") { current.negateNext = !current.negateNext; continue; }
     if (m[0] === "(") {
       parents.push(current);
@@ -897,6 +897,7 @@ export function parseProductQuery(query: string | null | undefined): Pick<Produc
     const rawValue = (quoted ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
     const comp = rawComp as ProductQueryComparator;
     const textValue = comp ? `${comp}${rawValue}` : rawValue;
+    const brokenComp = (comp === "<" || comp === ">") && rawValue.startsWith("=");
 
     if (!field) {
       if (textValue === "*" && !current.negateNext) {
@@ -933,20 +934,31 @@ export function parseProductQuery(query: string | null | undefined): Pick<Produc
       case "variants.sku":
         addProductQueryTerm(current, productQueryAtom({ kind: "sku", value: textValue }));
         break;
-      case "id":
-        addProductQueryTerm(current, productQueryAtom({ kind: "id", op: comp, value: rawValue }));
+      case "id": {
+        const parsedGid = brokenComp ? null : parseGid(rawValue);
+        const legacyId = brokenComp || (parsedGid && parsedGid.type !== "Product")
+          ? null
+          : legacyIdFromString(parsedGid ? parsedGid.id : rawValue);
+        if (legacyId === null) addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: false }), false);
+        else addProductQueryTerm(current, productQueryAtom({ kind: "id", op: comp, value: String(legacyId) }));
         break;
+      }
       case "price":
       case "variants.price": {
-        const parsed = NUMERIC_LITERAL.test(rawValue) ? Number(rawValue) : Number.NaN;
+        const parsed = !brokenComp && NUMERIC_LITERAL.test(rawValue) ? Number(rawValue) : Number.NaN;
         if (!Number.isFinite(parsed)) addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: false }), false);
         else addProductQueryTerm(current, productQueryAtom({ kind: "price", op: comp, value: parsed }));
         break;
       }
       case "created_at":
-      case "updated_at":
-        addProductQueryTerm(current, productQueryAtom({ kind: "date", field, op: comp, value: rawValue }));
+      case "updated_at": {
+        if (brokenComp || !parseProductQueryDate(rawValue)) {
+          addProductQueryTerm(current, productQueryAtom({ kind: "boolean", value: false }), false);
+        } else {
+          addProductQueryTerm(current, productQueryAtom({ kind: "date", field, op: comp, value: rawValue }));
+        }
         break;
+      }
       case "available_for_sale": {
         const lower = textValue.toLowerCase();
         if (lower === "true" || lower === "1") addProductQueryTerm(current, productQueryAtom({ kind: "available_for_sale", value: true }));
@@ -968,8 +980,14 @@ export function parseProductQuery(query: string | null | undefined): Pick<Produc
         break;
     }
   }
-  if (!valid || parents.length) {
+  if (!valid || (terms <= MAX_PRODUCT_QUERY_TERMS && parents.length)) {
     return { search: null, filters: [{ queryExpr: productQueryAtom({ kind: "boolean", value: false }) }] };
+  }
+  while (parents.length) {
+    const inner = buildProductQueryGroup(current);
+    current = parents.pop()!;
+    if (inner) addProductQueryTerm(current, inner);
+    else { current.alternative = false; current.negateNext = false; }
   }
   const expr = buildProductQueryGroup(current);
   if (!expr || (expr.op === "atom" && expr.atom.kind === "boolean" && expr.atom.value)) {

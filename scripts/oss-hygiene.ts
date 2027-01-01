@@ -379,16 +379,11 @@ function addSpanTokens(span: string, add: (token: string) => void): void {
   }
 }
 
-/** A character COMPOUND_SPAN can match: a letter, a digit or a separator. Any other character ends every span. */
 function isSpanChar(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 45 || code === 46 || code === 95;
 }
 
-/**
- * Calls `visit` with each compound span of `text`, and with each span the text would have if every escape were a space.
- * Every escape starts with a character that ends spans (% or a backslash), so a space in its place changes only the run of span characters after it.
- * Matching that run alone gives the same spans as matching the whole rewritten text, without copying it.
- */
+// Escapes start with % or \, which already end spans, so re-scanning only the span run after each escape avoids copying text.
 function forEachSpan(text: string, visit: (span: string) => void): void {
   const spans = new RegExp(COMPOUND_SPAN);
   for (let m = spans.exec(text); m !== null; m = spans.exec(text)) visit(m[0]);
@@ -415,17 +410,14 @@ export function extractIdentifierTokens(text: string): Set<string> {
   return tokens;
 }
 
-/** Spans and tokens already found harmless, carried from file to file. Only valid for one blocklist. */
 type CleanCache = { spans: Set<string>; tokens: Set<string> };
 const newCleanCache = (): CleanCache => ({ spans: new Set(), tokens: new Set() });
 
-/** Digest prefixes of the blocked tokens in `text`. */
 function blockedTokenDigests(text: string, blocked: ReadonlySet<string>, clean: CleanCache): string[] {
   const hits = new Set<string>();
   let found = false;
   const check = (token: string) => {
     if (clean.tokens.has(token)) return;
-    // Tokens are lowercase already, so this is hashIdentifierToken without the second lowercasing and the process-wide map.
     const digest = hash("sha256", token, "hex");
     if (blocked.has(digest)) {
       found = true;
@@ -443,7 +435,6 @@ function blockedTokenDigests(text: string, blocked: ReadonlySet<string>, clean: 
   return [...hits];
 }
 
-/** Where `text` names a blocked token, or null when it names none. */
 function blockedTokenHit(text: string, blocked: ReadonlySet<string>, clean: CleanCache): BlockedTokenHit | null {
   const digests = blockedTokenDigests(text, blocked, clean);
   if (digests.length === 0) return null;
@@ -453,7 +444,6 @@ function blockedTokenHit(text: string, blocked: ReadonlySet<string>, clean: Clea
 
 const scansBlockedTokens = (file: RepoFile): file is Required<RepoFile> => file.text !== undefined && !APPLIED_MIGRATION.test(file.path);
 
-/** Below this many bytes of text, starting workers costs more than it saves. */
 const PARALLEL_SCAN_MIN_BYTES = 4 * 1024 * 1024;
 
 /**
@@ -471,7 +461,6 @@ export async function scanBlockedTokens(
     const clean = newCleanCache();
     return new Map(scanned.map((f) => [f.path, blockedTokenHit(f.text, blocked, clean)]));
   }
-  // Largest first onto the lightest shard, so the shards finish together.
   const shards = Array.from({ length: workers }, () => ({ bytes: 0, files: [] as [string, string][] }));
   for (const f of [...scanned].sort((a, b) => b.text.length - a.text.length)) {
     const shard = shards.reduce((min, s) => (s.bytes < min.bytes ? s : min));
@@ -724,7 +713,6 @@ if (import.meta.main && isMainThread) {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const files = await readTrackedFilesConcurrently(root);
   const allowLists = loadAllowLists();
-  // The other rules run here while the workers scan for blocked tokens. A file with a hit means one more pass, in the same order as always.
   const scanning = scanBlockedTokens(files);
   const noHits = new Map(files.map((f) => [f.path, null]));
   let violations = checkOssHygiene(files, allowLists, { skipSelf: true, blockedTokenScan: noHits });

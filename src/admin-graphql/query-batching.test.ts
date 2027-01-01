@@ -41,7 +41,6 @@ import { setLogSink } from "../ops/log.ts";
 import { adminGraphqlRoutes } from "./routes.ts";
 
 const execFileAsync = promisify(execFile);
-type Json = Record<string, any>;
 
 type SqlTrace = {
   total: number;
@@ -291,19 +290,45 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
     await tDb.drop();
   });
 
-  async function gql(query: string, variables: Json = {}): Promise<Json> {
+  async function gql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
     const res = await app.request(`/admin/api/${API_VERSION}/graphql.json`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-shopify-access-token": token },
       body: JSON.stringify({ query, variables }),
     });
     assert.equal(res.status, 200);
-    const body = await res.json() as Json;
+    const body = (await res.json()) as { data?: T; errors?: unknown };
     assert.equal(body.errors, undefined, JSON.stringify(body.errors));
-    return body.data;
+    return body.data as T;
   }
 
   test("products(first: 20) and products(first: 50) stay constant O(1) SQL queries without N+1", async (t) => {
+    type ProductsData = {
+      products: {
+        nodes: {
+          id: string;
+          title: string;
+          handle: string;
+          options: { name: string; values: string[]; optionValues: { name: string; hasVariants: boolean }[] }[];
+          media: { nodes: { id: string; alt: string | null }[] };
+          collections: { nodes: { id: string; title: string }[] };
+          tier: { value: string } | null;
+          metafields: { nodes: { key: string; value: string }[] };
+          variants: {
+            nodes: {
+              id: string;
+              sku: string | null;
+              price: string;
+              inventoryQuantity: number;
+              selectedOptions: { name: string; value: string }[];
+              image: { url: string } | null;
+              bin: { value: string } | null;
+              metafields: { nodes: { key: string; value: string }[] };
+            }[];
+          };
+        }[];
+      };
+    };
     const query = `query($first: Int!) {
       products(first: $first) {
         nodes {
@@ -327,22 +352,22 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
     }`;
 
     // Warm schema & document cache once before measuring steady-state SQL counts.
-    await gql(query, { first: 1 });
+    await gql<ProductsData>(query, { first: 1 });
 
-    const r20 = await traceSql(() => gql(query, { first: 20 }));
-    const r50 = await traceSql(() => gql(query, { first: 50 }));
+    const r20 = await traceSql(() => gql<ProductsData>(query, { first: 20 }));
+    const r50 = await traceSql(() => gql<ProductsData>(query, { first: 50 }));
 
     assert.equal(r20.value.products.nodes.length, 20);
     assert.equal(r50.value.products.nodes.length, 50);
-    const sample = r50.value.products.nodes.find((p: Json) => p.handle === "batch-prod-10");
+    const sample = r50.value.products.nodes.find((p) => p.handle === "batch-prod-10");
     assert.ok(sample);
-    assert.equal(sample.tier.value, "tier-10");
+    assert.equal(sample.tier?.value, "tier-10");
     assert.equal(sample.options[0].name, "Size");
     assert.equal(sample.collections.nodes[0].title, "Catalog All");
     assert.equal(sample.variants.nodes.length, 2);
     assert.equal(sample.variants.nodes[0].selectedOptions[0].value, "S");
-    assert.equal(sample.variants.nodes[0].bin.value, "bin-10");
-    assert.equal(sample.variants.nodes[0].image.url, "https://cdn.example.test/p-10.jpg");
+    assert.equal(sample.variants.nodes[0].bin?.value, "bin-10");
+    assert.equal(sample.variants.nodes[0].image?.url, "https://cdn.example.test/p-10.jpg");
 
     t.diagnostic(`products(first:20) dataQueries=${r20.trace.dataQueries} (resolver=${r20.trace.dataQueries - 2}); products(first:50) dataQueries=${r50.trace.dataQueries} (resolver=${r50.trace.dataQueries - 2})`);
     assert.equal(r20.trace.overlaps, 0);
@@ -354,6 +379,37 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
   });
 
   test("orders(first: 20) and orders(first: 50) stay constant O(1) SQL queries without N+1", async (t) => {
+    type OrdersData = {
+      orders: {
+        nodes: {
+          id: string;
+          name: string;
+          discountCodes: string[];
+          channel?: { value: string } | null;
+          customer: {
+            id: string;
+            email: string | null;
+            numberOfOrders: string;
+            amountSpent: { amount: string; currencyCode: string };
+            defaultAddress: { city: string | null } | null;
+          } | null;
+          lineItems: {
+            nodes: {
+              id: string;
+              title: string;
+              quantity: number;
+              product?: { id: string; handle: string } | null;
+              variant?: { id: string; sku: string | null } | null;
+            }[];
+          };
+          fulfillments: {
+            id: string;
+            status: string;
+            fulfillmentLineItems?: { nodes: { quantity: number }[] };
+          }[];
+        }[];
+      };
+    };
     const standardQuery = `query($first: Int!) {
       orders(first: $first) {
         nodes {
@@ -404,9 +460,9 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
       }
     }`;
 
-    await gql(standardQuery, { first: 1 });
-    const s20 = await traceSql(() => gql(standardQuery, { first: 20 }));
-    const s50 = await traceSql(() => gql(standardQuery, { first: 50 }));
+    await gql<OrdersData>(standardQuery, { first: 1 });
+    const s20 = await traceSql(() => gql<OrdersData>(standardQuery, { first: 20 }));
+    const s50 = await traceSql(() => gql<OrdersData>(standardQuery, { first: 50 }));
     assert.equal(s20.value.orders.nodes.length, 20);
     assert.equal(s50.value.orders.nodes.length, 50);
     assert.equal(s20.trace.overlaps, 0);
@@ -414,22 +470,22 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
     assert.equal(s50.trace.dataQueries, s20.trace.dataQueries, "standard orders SQL count must remain constant from 20 to 50");
     assert.ok(s50.trace.dataQueries - 2 <= 15, `expected <= 15 resolver SQL queries for standard orders(first: 50), got ${s50.trace.dataQueries - 2}`);
 
-    await gql(fullQuery, { first: 1 });
-    const r20 = await traceSql(() => gql(fullQuery, { first: 20 }));
-    const r50 = await traceSql(() => gql(fullQuery, { first: 50 }));
+    await gql<OrdersData>(fullQuery, { first: 1 });
+    const r20 = await traceSql(() => gql<OrdersData>(fullQuery, { first: 20 }));
+    const r50 = await traceSql(() => gql<OrdersData>(fullQuery, { first: 50 }));
 
     assert.equal(r20.value.orders.nodes.length, 20);
     assert.equal(r50.value.orders.nodes.length, 50);
-    const sample = r50.value.orders.nodes.find((o: Json) => o.channel?.value === "web-1");
+    const sample = r50.value.orders.nodes.find((o) => o.channel?.value === "web-1");
     assert.ok(sample);
     assert.deepEqual(sample.discountCodes, ["BATCH10"]);
-    assert.equal(sample.customer.defaultAddress.city, "Toronto");
-    assert.equal(sample.customer.numberOfOrders, "1");
-    assert.equal(sample.customer.amountSpent.amount, "20.0"); // 25.00 captured - 5.00 refunded
-    assert.equal(sample.lineItems.nodes[0].product.handle, "batch-prod-1");
-    assert.equal(sample.lineItems.nodes[0].variant.sku, "SKU-1-S");
+    assert.equal(sample.customer?.defaultAddress?.city, "Toronto");
+    assert.equal(sample.customer?.numberOfOrders, "1");
+    assert.equal(sample.customer?.amountSpent.amount, "20.0"); // 25.00 captured - 5.00 refunded
+    assert.equal(sample.lineItems.nodes[0].product?.handle, "batch-prod-1");
+    assert.equal(sample.lineItems.nodes[0].variant?.sku, "SKU-1-S");
     assert.equal(sample.fulfillments.length, 1);
-    assert.equal(sample.fulfillments[0].fulfillmentLineItems.nodes[0].quantity, 2);
+    assert.equal(sample.fulfillments[0].fulfillmentLineItems?.nodes[0].quantity, 2);
 
     t.diagnostic(
       `orders standard(20/50) dataQueries=${s20.trace.dataQueries}/${s50.trace.dataQueries} (resolver=${s50.trace.dataQueries - 2}); ` +
@@ -444,6 +500,18 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
   });
 
   test("customers(first: 50) batches addresses and SQL GROUP BY order totals in constant queries", async (t) => {
+    type CustomersData = {
+      customers: {
+        nodes: {
+          id: string;
+          email: string | null;
+          numberOfOrders: string;
+          amountSpent: { amount: string; currencyCode: string };
+          defaultAddress: { city: string | null } | null;
+          addresses: { city: string | null }[];
+        }[];
+      };
+    };
     const query = `query($first: Int!) {
       customers(first: $first) {
         nodes {
@@ -455,18 +523,18 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
       }
     }`;
 
-    await gql(query, { first: 1 });
-    const r20 = await traceSql(() => gql(query, { first: 20 }));
-    const r50 = await traceSql(() => gql(query, { first: 50 }));
+    await gql<CustomersData>(query, { first: 1 });
+    const r20 = await traceSql(() => gql<CustomersData>(query, { first: 20 }));
+    const r50 = await traceSql(() => gql<CustomersData>(query, { first: 50 }));
 
     assert.equal(r50.value.customers.nodes.length, 50);
-    const unpaid = r50.value.customers.nodes.find((c: Json) => c.email === "batch-cust-0@example.com");
-    const refunded = r50.value.customers.nodes.find((c: Json) => c.email === "batch-cust-1@example.com");
-    const paid = r50.value.customers.nodes.find((c: Json) => c.email === "batch-cust-2@example.com");
-    assert.equal(unpaid.amountSpent.amount, "0.0");
-    assert.equal(refunded.amountSpent.amount, "20.0");
-    assert.equal(paid.amountSpent.amount, "25.0");
-    assert.equal(paid.numberOfOrders, "1");
+    const unpaid = r50.value.customers.nodes.find((c) => c.email === "batch-cust-0@example.com");
+    const refunded = r50.value.customers.nodes.find((c) => c.email === "batch-cust-1@example.com");
+    const paid = r50.value.customers.nodes.find((c) => c.email === "batch-cust-2@example.com");
+    assert.equal(unpaid?.amountSpent.amount, "0.0");
+    assert.equal(refunded?.amountSpent.amount, "20.0");
+    assert.equal(paid?.amountSpent.amount, "25.0");
+    assert.equal(paid?.numberOfOrders, "1");
 
     t.diagnostic(`customers(first:20) dataQueries=${r20.trace.dataQueries}; customers(first:50) dataQueries=${r50.trace.dataQueries}`);
     assert.equal(r50.trace.overlaps, 0);
@@ -491,9 +559,9 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
         body: JSON.stringify({ query }),
       });
       assert.equal(res.status, 200);
-      const body = await res.json() as Json;
+      const body = (await res.json()) as { data?: { products: { nodes: { id: string }[] } }; errors?: unknown };
       assert.equal(body.errors, undefined, JSON.stringify(body.errors));
-      return body.data;
+      return body.data!;
     };
 
     await run(); // warm
@@ -529,16 +597,31 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
   });
 
   test("Admin REST product detail, customer detail, and customer list collapse read waterfalls with zero client overlap", async (t) => {
-    const get = async (path: string) => {
+    type ProductDetail = {
+      id: string;
+      options: { name: string }[];
+      variants: { selectedOptions: { name: string; value: string }[]; onHand: number; inventoryLevels: unknown[] }[];
+      collections: unknown[];
+    };
+    type CustomerDetail = {
+      id: string;
+      addresses: unknown[];
+      defaultAddress: { city: string | null } | null;
+      paymentMethods: { last4: string }[];
+      privacyRequests: unknown[];
+    };
+    type CustomerList = {
+      customers: { id: string; ordersCount: number; totalSpentMinor: string; defaultAddress: { city: string | null } | null }[];
+    };
+    const get = async <T>(path: string): Promise<T> => {
       const res = await app.request(`/admin/v1/orgs/${orgId}${path}`, {
         headers: { authorization: `Bearer ${token}` },
       });
       assert.equal(res.status, 200);
-      return await res.json() as Json;
+      return (await res.json()) as T;
     };
 
-    // 1. GET /products/:productId — 2 data queries inside 1 read-only tx (auth + product + bundled children)
-    const prod = await traceSql(() => get(`/products/${seededProductIds[0]}`));
+    const prod = await traceSql(() => get<ProductDetail>(`/products/${seededProductIds[0]}`));
     assert.equal(prod.value.id, seededProductIds[0]);
     assert.equal(prod.value.options.length, 1);
     assert.equal(prod.value.options[0].name, "Size");
@@ -554,11 +637,10 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
     t.diagnostic(`GET /products/:id catalogQueries=${prodCatalogQueries.length} totalDataQueries=${prod.trace.dataQueries}`);
     assert.ok(prodCatalogQueries.length <= 2, `expected <= 2 product/child SQL queries, got ${prodCatalogQueries.length}: ${JSON.stringify(prodCatalogQueries)}`);
 
-    // 2. GET /customers/:customerId — 2 data queries inside 1 read-only tx
-    const cust = await traceSql(() => get(`/customers/${seededCustomerIds[0]}`));
+    const cust = await traceSql(() => get<CustomerDetail>(`/customers/${seededCustomerIds[0]}`));
     assert.equal(cust.value.id, seededCustomerIds[0]);
     assert.equal(cust.value.addresses.length, 1);
-    assert.equal(cust.value.defaultAddress.city, "Toronto");
+    assert.equal(cust.value.defaultAddress?.city, "Toronto");
     assert.equal(cust.value.paymentMethods.length, 1);
     assert.equal(cust.value.paymentMethods[0].last4, "4242");
     assert.equal(cust.value.privacyRequests.length, 1);
@@ -568,14 +650,13 @@ describe("Admin GraphQL SQL batching, read-only org tx, lazy loading, and Admin 
     t.diagnostic(`GET /customers/:id customerQueries=${custDetailQueries.length} totalDataQueries=${cust.trace.dataQueries}`);
     assert.ok(custDetailQueries.length <= 2, `expected <= 2 customer/child SQL queries, got ${custDetailQueries.length}: ${JSON.stringify(custDetailQueries)}`);
 
-    // 3. GET /customers?includeStats=true&includeDefaultAddress=true — zero client overlap, complete data
-    const list = await traceSql(() => get(`/customers?first=50&includeStats=true&includeDefaultAddress=true`));
+    const list = await traceSql(() => get<CustomerList>(`/customers?first=50&includeStats=true&includeDefaultAddress=true`));
     assert.equal(list.value.customers.length, 50);
-    const first = list.value.customers.find((c: Json) => c.id === seededCustomerIds[1]);
+    const first = list.value.customers.find((c) => c.id === seededCustomerIds[1]);
     assert.ok(first);
     assert.equal(first.ordersCount, 1);
     assert.equal(first.totalSpentMinor, "2000");
-    assert.equal(first.defaultAddress.city, "Toronto");
+    assert.equal(first.defaultAddress?.city, "Toronto");
     assert.equal(list.trace.overlaps, 0);
     assert.equal(list.trace.warnings, 0);
   });

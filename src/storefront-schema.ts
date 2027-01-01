@@ -16,8 +16,10 @@ export function loadStorefrontSchema(): GraphQLSchema {
 }
 
 /** Extracts enum value names directly from the cached Storefront SDL without running buildSchema(). */
-export function storefrontEnumValues(enumName: string): ReadonlySet<string> {
-  const cached = enumCache.get(enumName);
+export function storefrontEnumValues(enumName: string, options: { includeDeprecated?: boolean } = {}): ReadonlySet<string> {
+  const includeDeprecated = options.includeDeprecated ?? true;
+  const cacheKey = `${enumName}:${includeDeprecated ? "all" : "active"}`;
+  const cached = enumCache.get(cacheKey);
   if (cached) return cached;
   const escaped = enumName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = new RegExp(`(?:^|\\n)\\s*enum\\s+${escaped}\\b[^{]*\\{([^}]*)\\}`).exec(storefrontSdl());
@@ -25,11 +27,11 @@ export function storefrontEnumValues(enumName: string): ReadonlySet<string> {
   const values = new Set<string>();
   for (const rawLine of match[1]!.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, "").trim();
-    if (!line) continue;
+    if (!line || (!includeDeprecated && /@deprecated\b/.test(line))) continue;
     const token = /^([_A-Za-z][_0-9A-Za-z]*)/.exec(line)?.[1];
     if (token) values.add(token);
   }
-  enumCache.set(enumName, values);
+  enumCache.set(cacheKey, values);
   return values;
 }
 

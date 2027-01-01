@@ -93,6 +93,7 @@ test("a cookie used again after sign-out is refused, while another cookie of the
   const res = await signOutRequest(copied);
   expect(res.status).toBe(303);
   expect(res.headers.get("location")).toBe("/sign-in?signed_out=1");
+  expect(res.headers.get("cache-control")).toBe("private, no-store");
   expect(clearsCookie(res)).toBe(true);
   expect(engine.revoked.size).toBe(1);
 

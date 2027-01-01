@@ -155,3 +155,49 @@ describe("signInClient and TRUST_PROXY_HOPS", () => {
     }
   });
 });
+
+test("forwards engine 429 Retry-After with a clear user-facing error message and private no-store caching", async () => {
+  vi.stubEnv("VERCEL", "1");
+  vi.stubEnv("TRUST_PROXY", "");
+  try {
+    vi.mocked(verifyStaffKey).mockReset();
+    vi.mocked(verifyStaffKey)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        error: "Too many sign-in attempts. Wait a moment and try again.",
+        retryAfter: "42",
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        error: "too_many_requests",
+        retryAfter: "15",
+      });
+
+    const call = (ip: string) => POST(new Request("https://admin.example.test/api/auth/sign-in", {
+      method: "POST",
+      headers: {
+        origin: "https://admin.example.test",
+        "content-type": "application/json",
+        "x-real-ip": ip,
+      },
+      body: '{"key":"test-key"}',
+    }));
+
+    const first = await call("198.51.100.201");
+    expect(first.status).toBe(429);
+    expect(first.headers.get("Retry-After")).toBe("42");
+    expect(first.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await first.json()).toEqual({ error: "Too many sign-in attempts. Wait a moment and try again." });
+
+    const second = await call("198.51.100.202");
+    expect(second.status).toBe(429);
+    expect(second.headers.get("Retry-After")).toBe("15");
+    expect(second.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await second.json()).toEqual({ error: "Too many sign-in attempts. Wait a moment and try again." });
+  } finally {
+    vi.mocked(verifyStaffKey).mockImplementation(async () => ({ ok: false, error: "Invalid fixture", status: 401 }));
+    vi.unstubAllEnvs();
+  }
+});

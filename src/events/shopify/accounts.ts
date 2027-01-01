@@ -13,6 +13,7 @@ import {
 import { attemptErrorCode } from "../../subscriptions/billing-errors.ts";
 import { claimOfAttempt } from "../../subscriptions/cycle-charges.ts";
 import { decimal, gid } from "../../format.ts";
+import { regionName } from "../../intl/display-names.ts";
 import { returnName } from "../../returns/store.ts";
 import { loadShopSettings } from "../../shop/settings.ts";
 import { shopIdOf } from "../../shop/domain.ts";
@@ -27,12 +28,11 @@ type Payload = Record<string, unknown>;
 type Customer = typeof customers.$inferSelect;
 type Address = typeof customerAddresses.$inferSelect;
 
-let regionNames: Intl.DisplayNames | undefined;
-const getRegionNames = () => (regionNames ??= new Intl.DisplayNames(["en"], { type: "region" }));
 /** `CA` -> `Canada`; a code the runtime does not know stays as it is. */
 const countryName = (code: string | null): string | null => {
   if (!code) return null;
-  try { return getRegionNames().of(code.trim()) ?? code.trim(); } catch { return code.trim(); }
+  const trimmed = code.trim();
+  return regionName(trimmed) ?? trimmed;
 };
 
 /** The numeric id an outbox payload carries (a number, a digit string, or a gid). */

@@ -11,7 +11,8 @@ import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { orderedQuantity } from "../orders/state.ts";
-import { tickBatch } from "../catalog/loaders.ts";
+import { memoBatcher } from "../catalog/loaders.ts";
+import { regionName } from "../intl/display-names.ts";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { withTx, type Db } from "../db/client.ts";
 import {
@@ -51,19 +52,6 @@ export const once = <T>(ctx: AccountCtx, key: string, load: () => Promise<T>): P
   if (!hit) ctx.memo.set(key, (hit = load()));
   return hit;
 };
-
-const requestBatches = new WeakMap<Map<string, Promise<unknown>>, Map<string, (id: string) => Promise<unknown>>>();
-
-function batcher<V>(ctx: AccountCtx, name: string, load: (ids: string[]) => Promise<Map<string, V>>): (id: string) => Promise<V | undefined> {
-  let map = requestBatches.get(ctx.memo);
-  if (!map) requestBatches.set(ctx.memo, (map = new Map()));
-  let fn = map.get(name) as ((id: string) => Promise<V | undefined>) | undefined;
-  if (!fn) {
-    fn = tickBatch(load);
-    map.set(name, fn as (id: string) => Promise<unknown>);
-  }
-  return fn;
-}
 
 /** An id as a storefront may hand it back: Next.js route parameters keep their percent-encoding, so `gid%3A%2F%2F...` is read as `gid://...`. */
 export const plainId = (id: string): string => {
@@ -119,12 +107,7 @@ export function connection<T>(items: T[], args: PageArgs, keyOf: (item: T) => st
 
 // ---- addresses --------------------------------------------------------------------------------------------
 
-let cachedRegionNames: Intl.DisplayNames | undefined;
-const getRegionNames = () => (cachedRegionNames ??= new Intl.DisplayNames(["en"], { type: "region" }));
-const countryName = (code: string | null): string | null => {
-  if (!code) return null;
-  try { return getRegionNames().of(code) ?? code; } catch { return code; }
-};
+const countryName = (code: string | null): string | null => (code ? regionName(code) ?? code : null);
 
 type AddressFields = {
   id: string; firstName: string | null; lastName: string | null; company: string | null; address1: string | null; address2: string | null;
@@ -253,7 +236,7 @@ type LineEntry = {
 
 async function linesOf(ctx: AccountCtx, order: OrderRow): Promise<LineEntry[]> {
   return once(ctx, `lines:${order.id}`, async () => {
-    const load = batcher<LineEntry[]>(ctx, "order-lines", async (orderIds) => {
+    const load = memoBatcher<LineEntry[]>(ctx.memo, "order-lines", async (orderIds) => {
       const { orgId } = ctx.principal;
       const [allLines, refundSums] = await Promise.all([
         ctx.db.select().from(orderLines)
@@ -317,7 +300,7 @@ type DiscountRow = typeof orderDiscounts.$inferSelect;
 
 const discountsOf = (ctx: AccountCtx, order: OrderRow): Promise<DiscountRow[]> =>
   once(ctx, `discounts:${order.id}`, async () => {
-    const load = batcher<DiscountRow[]>(ctx, "order-discounts", async (orderIds) => {
+    const load = memoBatcher<DiscountRow[]>(ctx.memo, "order-discounts", async (orderIds) => {
       const rows = await ctx.db.select().from(orderDiscounts)
         .where(and(eq(orderDiscounts.orgId, ctx.principal.orgId), inArray(orderDiscounts.orderId, orderIds)))
         .orderBy(asc(orderDiscounts.code));
@@ -334,7 +317,7 @@ type RefundRow = typeof refunds.$inferSelect;
 type TransactionRow = typeof paymentTransactions.$inferSelect;
 
 const editDiffOf = async (ctx: AccountCtx, orderId: string): Promise<string> => {
-  const load = batcher<string>(ctx, "order-edit-diffs", async (orderIds) => {
+  const load = memoBatcher<string>(ctx.memo, "order-edit-diffs", async (orderIds) => {
     const rows = await ctx.db.select({
       orderId: orderEdits.orderId,
       diff: sql<string>`coalesce(sum(${orderEdits.priceDifferenceMinor}), 0)::text`,
@@ -349,7 +332,7 @@ const editDiffOf = async (ctx: AccountCtx, orderId: string): Promise<string> => 
 };
 
 const fulfillmentsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<{ rows: FulfillmentRow[]; lineRows: FulfillmentLineRow[] }> => {
-  const load = batcher<{ rows: FulfillmentRow[]; lineRows: FulfillmentLineRow[] }>(ctx, "order-fulfillments", async (orderIds) => {
+  const load = memoBatcher<{ rows: FulfillmentRow[]; lineRows: FulfillmentLineRow[] }>(ctx.memo, "order-fulfillments", async (orderIds) => {
     const { orgId } = ctx.principal;
     const rows = await ctx.db.select().from(fulfillments)
       .where(and(eq(fulfillments.orgId, orgId), inArray(fulfillments.orderId, orderIds)))
@@ -370,7 +353,7 @@ const fulfillmentsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<{ 
 };
 
 const refundsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<RefundRow[]> => {
-  const load = batcher<RefundRow[]>(ctx, "order-refunds", async (orderIds) => {
+  const load = memoBatcher<RefundRow[]>(ctx.memo, "order-refunds", async (orderIds) => {
     const rows = await ctx.db.select().from(refunds)
       .where(and(eq(refunds.orgId, ctx.principal.orgId), inArray(refunds.orderId, orderIds), eq(refunds.status, "succeeded")))
       .orderBy(asc(refunds.createdAt), asc(refunds.id));
@@ -382,7 +365,7 @@ const refundsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<RefundR
 };
 
 const transactionsOfOrder = async (ctx: AccountCtx, orderId: string): Promise<TransactionRow[]> => {
-  const load = batcher<TransactionRow[]>(ctx, "order-transactions", async (orderIds) => {
+  const load = memoBatcher<TransactionRow[]>(ctx.memo, "order-transactions", async (orderIds) => {
     const rows = await ctx.db.select().from(paymentTransactions)
       .where(and(eq(paymentTransactions.orgId, ctx.principal.orgId), inArray(paymentTransactions.orderId, orderIds)))
       .orderBy(asc(paymentTransactions.createdAt), asc(paymentTransactions.id));

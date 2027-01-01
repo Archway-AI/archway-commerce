@@ -69,7 +69,7 @@ test.each([
   vi.stubGlobal("fetch", upstream);
   const response = await run();
   expect(response.status).toBe(200);
-  expect(response.headers.get("Cache-Control")).toBe(name === "packing slips" ? "no-store" : "private, no-store");
+  expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   const init = upstream.mock.calls[0]![1]!;
   expect(new Headers(init.headers).get("x-archway-admin-session")).toBe("session-id");
   expect(init.redirect).toBe("error");

@@ -6,7 +6,6 @@ import { CardSkeleton } from "../../../../components/card-skeleton.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ProductDetail, SellingPlanGroupView } from "../../../../lib/engine-types.ts";
-import type { ProductView } from "../../../../lib/inv/catalog.ts";
 import { neighbours } from "../../../../lib/format.ts";
 import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
@@ -107,7 +106,7 @@ export default async function EditProductPage({ params }: { params: Promise<{ id
           timeZone={timeZone}
         />
         <Suspense fallback={<CardSkeleton label="Loading inventory and metafields" height="h-48" />}>
-          <ProductInvCards productId={id} initialProduct={detail as unknown as ProductView} />
+          <ProductInvCards productId={id} initialProduct={detail} />
         </Suspense>
       </div>
     </RecordVersionProvider>

@@ -530,7 +530,17 @@ function priceFilterSql(orgId: string, range: { min: bigint | null; max: bigint 
 
 const queryComparators = { ">": gt, ">=": gte, "<": lt, "<=": lte, "": eq } as const;
 
-export function queryExprHasPrice(expr: ProductQueryExpr): boolean {
+export function parseProductQueryDate(raw: string): { date: Date; bareDay: boolean } | null {
+  if (!raw || /^[=<>]/.test(raw)) return null;
+  const bareDay = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+  const date = new Date(bareDay ? `${raw}T00:00:00.000Z` : raw);
+  // PostgreSQL rejects year 0 and 5+ digit ISO years with 22008.
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999) return null;
+  if (bareDay && date.toISOString().slice(0, 10) !== raw) return null;
+  return { date, bareDay };
+}
+
+function queryExprHasPrice(expr: ProductQueryExpr): boolean {
   switch (expr.op) {
     case "atom": return expr.atom.kind === "price";
     case "not": return queryExprHasPrice(expr.item);
@@ -538,7 +548,7 @@ export function queryExprHasPrice(expr: ProductQueryExpr): boolean {
   }
 }
 
-export function queryExprHasPositiveWord(expr: ProductQueryExpr, negated = false): boolean {
+function queryExprHasPositiveWord(expr: ProductQueryExpr, negated = false): boolean {
   switch (expr.op) {
     case "atom": return !negated && expr.atom.kind === "word";
     case "not": return queryExprHasPositiveWord(expr.item, !negated);
@@ -602,18 +612,26 @@ function queryAtomSql(orgId: string, atom: ProductQueryAtom, currency: string, p
       return priceFilterSql(orgId, range, presentment);
     }
     case "date": {
-      const date = new Date(atom.value);
+      const parsed = parseProductQueryDate(atom.value);
+      if (!parsed) return sql`false`;
       const column = atom.field === "created_at" ? p.createdAt : p.updatedAt;
-      if (Number.isNaN(date.getTime())) return sql`false`;
-      if (!atom.op && /^\d{4}-\d{2}-\d{2}$/.test(atom.value)) {
-        return and(gte(column, date), lt(column, new Date(date.getTime() + 86_400_000)))!;
+      if (parsed.bareDay) {
+        const start = sql`${parsed.date.toISOString()}::timestamptz`;
+        const nextDay = sql`${start} + interval '24 hours'`;
+        switch (atom.op) {
+          case "": return and(sql`${column} >= ${start}`, sql`${column} < ${nextDay}`)!;
+          case "<=": return sql`${column} < ${nextDay}`;
+          case ">": return sql`${column} >= ${nextDay}`;
+          case ">=": return sql`${column} >= ${start}`;
+          case "<": return sql`${column} < ${start}`;
+        }
       }
-      return queryComparators[atom.op](column, date);
+      return queryComparators[atom.op](column, parsed.date);
     }
   }
 }
 
-export function productQuerySql(orgId: string, expr: ProductQueryExpr, currency: string, presentment: Presentment | null): SQL {
+function productQuerySql(orgId: string, expr: ProductQueryExpr, currency: string, presentment: Presentment | null): SQL {
   switch (expr.op) {
     case "atom": return queryAtomSql(orgId, expr.atom, currency, presentment);
     case "not": return not(productQuerySql(orgId, expr.item, currency, presentment));

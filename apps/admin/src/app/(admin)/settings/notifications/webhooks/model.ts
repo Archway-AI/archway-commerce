@@ -216,7 +216,7 @@ export function requestFor(op: WebhookOp): EngineRequest | { problem: string } {
 
 // ---- plain words ----------------------------------------------------------------------------------------------------------
 
-/** The engine's refusal in words a merchant can act on: field names become what the form calls them, and no address or setting name shows. */
+/** Rewrites engine webhook errors into form field terms, including the self-hosted ARCHWAY_WEBHOOK_KEY setup hint when webhooks are not configured. */
 export function plainWebhookError(status: number, message: string | null): string {
   const text = (message ?? "").trim();
   if (/ARCHWAY_WEBHOOK_KEY|not configured/i.test(text)) return "Webhooks are not set up for this store yet. Set ARCHWAY_WEBHOOK_KEY on the server and restart the engine.";

@@ -51,7 +51,7 @@ import { ordersCutoff } from "../apps/guard.ts";
 import {
   files, govRequests, checkouts, collectionProducts, collections, customerAddresses, customers, fulfillmentHolds, fulfillmentLines, fulfillmentOrders, fulfillments,
   inventoryLevels, locations, media, orderDiscounts, orderEdits, orderLines, orders, paymentAccounts, paymentTransactions, providerOperations,
-  productOptions, productOptionValues, products, refundLines, refundPlans, refunds, returnDispositions, returnLines, returns, shops, variantOptionValues, variants,
+  productOptions, productOptionValues, products, refundLines, refundPlans, refunds, shops, variantOptionValues, variants,
 } from "../db/schema.ts";
 import { foLineStates, readSnapshot } from "../fulfillment/orders.ts";
 import { findFulfillmentOrderNode } from "./fulfillment-services.ts";
@@ -67,9 +67,9 @@ import { currentOrderMoney, currentTotal, displayCurrentTotal, importedSubtotal,
 import { linePrice, ownLineDiscounts, pricesHoldTax, shopperPrices, shownTaxesIncluded, refundExcess, shopifyCharges, shopifyFulfillment, shopifyTotalMinor, shopifyTransactionAmount, spreadLineDiscount } from "../orders/imported-refunds.ts";
 import { orderLineGroupId } from "../orders/line-item-group.ts";
 import { displayOrderName } from "../orders/name.ts";
-import { marketRefundLedger, refundGroups, refundHistoryAt, refundParts, refundRequestIds, refundTransactions } from "../orders/shopify-refunds.ts";
-import type { RefundGroup } from "../orders/shopify-refunds.ts";
-import { ACTIVE_FULFILLMENT, orderLineColumns, orderedQuantity } from "../orders/state.ts";
+import { marketRefundLedger, refundGroups, refundHistoryAt, refundParts, refundRequestIds, refundTransactions, returnRefundsByOrderIds } from "../orders/shopify-refunds.ts";
+import type { OrderReturnRefunds, RefundGroup } from "../orders/shopify-refunds.ts";
+import { lineStatesByOrderIds, orderedQuantity } from "../orders/state.ts";
 import type { LineState } from "../orders/state.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { resolveAbandonedCheckoutNode } from "./abandoned-checkouts.ts";
@@ -1280,54 +1280,40 @@ function loadOrderRefundPlans(ctx: AdminGraphqlCtx, orderId: string) {
   }).then((rows) => rows ?? []);
 }
 
-type ReturnRefundEntry = { requestId: string; requestedMinor: bigint; lines: Record<string, string>; returnedQuantity: Map<string, number> };
+const returnRefundInputs = new WeakMap<Map<string, Promise<unknown>>, Map<string, { orderId: string; ids: string[] }>>();
 
 function loadOrderReturnRefunds(
   ctx: AdminGraphqlCtx,
   orderId: string,
   rows: (typeof refunds.$inferSelect)[],
   plans: { requestId: string }[],
-): Promise<{ links: Map<string, string>; allocations: ReturnRefundEntry[] }> {
-  const ids = [...new Set([...plans.map((p) => p.requestId), ...rows.flatMap((r) => (r.baseRefundRequestId ? [r.baseRefundRequestId] : []))])];
+): Promise<OrderReturnRefunds> {
+  const ids = [...new Set([...plans.map((p) => p.requestId), ...rows.flatMap((r) => (r.baseRefundRequestId ? [r.baseRefundRequestId] : []))])].sort();
   if (!ids.length) return Promise.resolve({ links: new Map(), allocations: [] });
-  return batched<{ links: Map<string, string>; allocations: ReturnRefundEntry[] }>(ctx, "order-return-refunds", orderId, async (orderIds) => {
-    const requests = await ctx.db.select({
-      orderId: returns.orderId, id: govRequests.id, returnId: returns.id, params: govRequests.params, lines: govRequests.returnLineAmounts,
-    }).from(govRequests)
-      .innerJoin(returns, and(
-        eq(returns.orgId, govRequests.orgId),
-        inArray(returns.orderId, orderIds),
-        sql`${returns.id}::text = ${govRequests.params} ->> 'returnId'`,
-      ))
-      .where(and(eq(govRequests.orgId, ctx.orgId), eq(govRequests.action, "cm.payment.refund")));
-    const byOrder = new Map<string, { links: Map<string, string>; found: { id: string; returnId: string; requestedMinor: bigint; lines: Record<string, string> }[] }>();
-    const returnIds: string[] = [];
-    for (const r of requests) {
-      let bucket = byOrder.get(r.orderId);
-      if (!bucket) byOrder.set(r.orderId, (bucket = { links: new Map(), found: [] }));
-      bucket.links.set(r.id, r.returnId);
-      const params = r.params as { amountMinor?: unknown };
-      if (typeof params.amountMinor === "number" && r.lines && Object.keys(r.lines).length) {
-        bucket.found.push({ id: r.id, returnId: r.returnId, requestedMinor: BigInt(params.amountMinor), lines: r.lines });
-        returnIds.push(r.returnId);
-      }
-    }
-    const returned = returnIds.length
-      ? await ctx.db.select({ returnId: returnLines.returnId, orderLineId: returnLines.orderLineId, quantity: returnLines.quantity })
-        .from(returnLines)
-        .where(and(eq(returnLines.orgId, ctx.orgId), inArray(returnLines.orderId, orderIds), inArray(returnLines.returnId, [...new Set(returnIds)])))
-      : [];
-    const returnedByReturn = Map.groupBy(returned, (l) => l.returnId);
-    const out = new Map<string, { links: Map<string, string>; allocations: ReturnRefundEntry[] }>();
-    for (const [oid, bucket] of byOrder) {
-      const allocations = bucket.found.map((f) => {
-        const returnedQuantity = new Map<string, number>();
-        for (const l of returnedByReturn.get(f.returnId) ?? []) {
-          returnedQuantity.set(l.orderLineId, (returnedQuantity.get(l.orderLineId) ?? 0) + l.quantity);
-        }
-        return { requestId: f.id, requestedMinor: f.requestedMinor, lines: f.lines, returnedQuantity };
-      });
-      out.set(oid, { links: bucket.links, allocations });
+  const key = `${orderId}:${ids.join(",")}`;
+  let inputs = returnRefundInputs.get(ctx.memo);
+  if (!inputs) returnRefundInputs.set(ctx.memo, (inputs = new Map()));
+  inputs.set(key, { orderId, ids });
+  return batched<OrderReturnRefunds>(ctx, "order-return-refunds", key, async (keys) => {
+    const currentInputs = returnRefundInputs.get(ctx.memo)!;
+    const idsByOrder = new Map<string, string[]>();
+    const entries = keys.map((k) => {
+      const input = currentInputs.get(k)!;
+      currentInputs.delete(k);
+      const existing = idsByOrder.get(input.orderId);
+      if (existing) existing.push(...input.ids);
+      else idsByOrder.set(input.orderId, [...input.ids]);
+      return [k, input] as const;
+    });
+    const byOrder = await returnRefundsByOrderIds(ctx.db, ctx.orgId, idsByOrder);
+    const out = new Map<string, OrderReturnRefunds>();
+    for (const [k, { orderId: oid, ids: wanted }] of entries) {
+      const res = byOrder.get(oid);
+      if (!res) continue;
+      const wantedSet = new Set(wanted);
+      const links = new Map([...res.links].filter(([id]) => wantedSet.has(id)));
+      const allocations = res.allocations.filter((a) => wantedSet.has(a.requestId));
+      out.set(k, { links, allocations });
     }
     return out;
   }).then((entry) => entry ?? { links: new Map(), allocations: [] });
@@ -1365,43 +1351,30 @@ function loadMoneyHistory(ctx: AdminGraphqlCtx, order: OrderRow, receipt?: Retur
 // The mutation, the order and direct node reads must all project the same group.
 async function loadRefundGroups(ctx: AdminGraphqlCtx, order: OrderRow, receipt: ReturnMoneyReceipt | undefined = orderReceipt(ctx, order)) {
   return once(ctx, `refund-groups:${order.id}:${receipt?.requestId ?? "current"}`, async () => {
+    let rows: (typeof refunds.$inferSelect)[];
+    let lines: (typeof refundLines.$inferSelect)[];
+    let txRows: TransactionRow[];
+    let states: LineState[];
+    let plans: { requestId: string; result: Record<string, unknown> }[];
     if (!receipt) {
-      const { rows, lines } = await loadRefundRows(ctx, order);
+      ({ rows, lines } = await loadRefundRows(ctx, order));
       if (!rows.length) {
         return {
           groups: [] as RefundGroup[],
           byReturn: new Map<string, RefundGroup[]>(),
           txRows: [] as TransactionRow[],
           shop: undefined,
-          node: () => null as unknown as ReturnType<typeof refundNode>,
+          node: (): ReturnType<typeof refundNode> => { throw new Error("unreachable"); },
         };
       }
-      const [txRows, states, plans] = await Promise.all([
+      [txRows, states, plans] = await Promise.all([
         allOrderTransactions(ctx, order), loadOrderStates(ctx, order), loadOrderRefundPlans(ctx, order.id),
       ]);
-      const groups = refundGroups(rows, lines, plans, txRows);
-      const { links, allocations: returns } = await loadOrderReturnRefunds(ctx, order.id, rows, plans);
-      const lineMap = new Map(states.map((s) => [s.line.id, s]));
-      const shopPrices = await loadShopLineMoney(ctx, order);
-      const ledger = marketRefundLedger(order, groups, lines, states, returns, txRows);
-      const byReturn = new Map<string, RefundGroup[]>();
-      const linked = new Map<string, string>();
-      for (const group of groups) {
-        const id = refundRequestIds(group).map(requestId => links.get(requestId)).find(Boolean);
-        if (!id) continue;
-        linked.set(group.key, id);
-        const list = byReturn.get(id) ?? [];
-        list.push(group);
-        byReturn.set(id, list);
-      }
-      return { groups, byReturn, txRows, shop: ledger?.shop, node: (group: RefundGroup) => {
-        const parts = ledger?.parts.get(group.key) ?? refundParts(order, group, lines, states, returns);
-        return refundNode(ctx, group, linked.get(group.key), order, parts, lineMap, txRows, shopPrices, ledger?.shop);
-      } };
+    } else {
+      ([{ rows, lines, txRows }, states, plans] = await Promise.all([
+        loadMoneyHistory(ctx, order, receipt), loadOrderStates(ctx, order), loadOrderRefundPlans(ctx, order.id),
+      ]));
     }
-    const [{ rows, lines, txRows }, states, plans] = await Promise.all([
-      loadMoneyHistory(ctx, order, receipt), loadOrderStates(ctx, order), loadOrderRefundPlans(ctx, order.id),
-    ]);
     const groups = refundGroups(rows, lines, plans, txRows);
     const { links, allocations: returns } = await loadOrderReturnRefunds(ctx, order.id, rows, plans);
     const lineMap = new Map(states.map((s) => [s.line.id, s]));
@@ -1447,69 +1420,8 @@ export async function findRefundNode(ctx: AdminGraphqlCtx, order: OrderRow, id: 
 
 const loadOrderStates = (ctx: AdminGraphqlCtx, order: OrderRow): Promise<LineState[]> =>
   batched<LineState[]>(ctx, "order-states", order.id, async (orderIds) => {
-    const lines = await ctx.db.select(orderLineColumns).from(orderLines)
-      .where(and(eq(orderLines.orgId, ctx.orgId), inArray(orderLines.orderId, orderIds)))
-      .orderBy(asc(orderLines.shopifyLinePosition), asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
-    if (!lines.length) return new Map();
-    const applied = sql`exists (select 1 from ${refundPlans} where ${refundPlans.orgId} = ${refundLines.orgId}
-      and ${refundPlans.requestId} = ${refundLines.refundId} and ${refundPlans.restocked})`;
-    const nonRestocked = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.dispositionType} <> 'RESTOCKED')`;
-    const resolved = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.resolvesDispositionId} is not null)`;
-    const [done, claims, disposed] = await Promise.all([
-      ctx.db.select({ orderLineId: fulfillmentLines.orderLineId, quantity: sql<number>`sum(${fulfillmentLines.quantity})::int` })
-        .from(fulfillmentLines)
-        .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
-        .where(and(eq(fulfillmentLines.orgId, ctx.orgId), inArray(fulfillmentLines.orderId, orderIds), inArray(fulfillments.status, [...ACTIVE_FULFILLMENT])))
-        .groupBy(fulfillmentLines.orderLineId),
-      ctx.db.select({
-        orderLineId: refundLines.orderLineId,
-        cancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL'), 0)::int`,
-        confirmedCancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL' and ${refunds.status} <> 'pending'), 0)::int`,
-        returned: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'RETURN'), 0)::int`,
-        noRestock: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'NO_RESTOCK' and ${refunds.status} <> 'failed'), 0)::int`,
-        refunded: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refunds.status} <> 'failed'), 0)::int`,
-      }).from(refundLines)
-        .innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
-        .where(and(eq(refundLines.orgId, ctx.orgId), inArray(refundLines.orderId, orderIds),
-          inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
-          sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
-        .groupBy(refundLines.orderLineId),
-      ctx.db.select({
-        id: returnLines.id, orderLineId: returnLines.orderLineId,
-        quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(${nonRestocked}, 0) - coalesce(${resolved}, 0))::int`,
-      }).from(returnLines).leftJoin(returnDispositions, and(
-        eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
-      )).where(and(eq(returnLines.orgId, ctx.orgId), inArray(returnLines.orderId, orderIds)))
-        .groupBy(returnLines.orgId, returnLines.id),
-    ]);
-    const byLine = new Map(done.map((d) => [d.orderLineId, d.quantity]));
-    const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
-    const disposedByLine = new Map<string, number>();
-    for (const row of disposed) disposedByLine.set(row.orderLineId, (disposedByLine.get(row.orderLineId) ?? 0) + row.quantity);
-    const grouped = new Map<string, LineState[]>();
-    for (const line of lines) {
-      const ordered = orderedQuantity(line);
-      const fulfilled = byLine.get(line.id) ?? 0;
-      const claim = claimsByLine.get(line.id);
-      const cancelledByRefund = claim?.cancelled ?? 0;
-      const confirmedCancelled = claim?.confirmedCancelled ?? 0;
-      const returnedByRefund = claim?.returned ?? 0;
-      const noRestockRefunded = claim?.noRestock ?? 0;
-      const refunded = claim?.refunded ?? 0;
-      const currentQuantity = Math.max(0, ordered - refunded);
-      const returnable = Math.max(0, fulfilled - returnedByRefund - (disposedByLine.get(line.id) ?? 0));
-      const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);
-      const nonFulfillableQuantity = Math.min(Math.max(0, ordered - fulfilled), cancelledByRefund);
-      const refundableQuantity = Math.max(0, ordered - refunded);
-      let list = grouped.get(line.orderId);
-      if (!list) grouped.set(line.orderId, (list = []));
-      list.push({
-        line, ordered, fulfilled, cancelledByRefund, confirmedCancelled,
-        returnedByRefund, noRestockRefunded, refunded, currentQuantity,
-        returnable, remaining, nonFulfillableQuantity, refundableQuantity,
-      });
-    }
-    return grouped;
+    const byOrder = await lineStatesByOrderIds(ctx.db, ctx.orgId, orderIds);
+    return new Map([...byOrder].map(([id, entry]) => [id, entry.states]));
   }).then((states) => states ?? []);
 
 /**
@@ -1575,7 +1487,7 @@ function loadOrderFulfillments(ctx: AdminGraphqlCtx, order: OrderRow) {
   return once(ctx, `order-fulfillments:${order.id}`, async () => {
     const rows = await loadOrderFulfillmentRows(ctx, order.id);
     if (!rows.length) {
-      return { rows, node: () => null as unknown as ReturnType<typeof fulfillmentNode> };
+      return { rows, node: (): ReturnType<typeof fulfillmentNode> => { throw new Error("unreachable"); } };
     }
     const [lines, states, prices] = await Promise.all([
       loadOrderFulfillmentLines(ctx, order.id),

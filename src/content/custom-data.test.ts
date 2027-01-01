@@ -292,12 +292,19 @@ describe("reference loading SQL filtering", () => {
     }, 201);
 
     const captured: string[] = [];
-    const original = pg.Client.prototype.query as (...args: unknown[]) => unknown;
-    (pg.Client.prototype as unknown as { query: (...args: unknown[]) => unknown }).query = function (this: unknown, ...args: unknown[]) {
-      const q = typeof args[0] === "string" ? args[0] : ((args[0] as { text?: string } | undefined)?.text ?? "");
-      captured.push(q);
-      return original.apply(this, args);
-    };
+    const original = pg.Client.prototype.query;
+    pg.Client.prototype.query = new Proxy(original, {
+      apply(target, client: pg.Client, args) {
+        const first = args[0];
+        const q = typeof first === "string"
+          ? first
+          : first && typeof first === "object" && "text" in first && typeof first.text === "string"
+            ? first.text
+            : "";
+        captured.push(q);
+        return Reflect.apply(target, client, args);
+      },
+    });
     let r: Awaited<ReturnType<typeof s.gql>>;
     try {
       r = await s.gql(`query ($handle: String!) {
@@ -311,14 +318,14 @@ describe("reference loading SQL filtering", () => {
         }
       }`, { handle: product.handle });
     } finally {
-      (pg.Client.prototype as unknown as { query: unknown }).query = original;
+      pg.Client.prototype.query = original;
     }
 
     assert.equal(r.errors, undefined, JSON.stringify(r.errors));
     assert.deepEqual(r.data.product.c.reference, { __typename: "Collection", handle: "ref-col-a" });
     assert.deepEqual(r.data.product.p.reference, { __typename: "Page", handle: "ref-page-a" });
     assert.deepEqual(r.data.product.v.reference, { __typename: "ProductVariant", id: `gid://shopify/ProductVariant/${variant.legacy_id}` });
-    assert.deepEqual(r.data.menu.items.map((i: any) => i.resource), [
+    assert.deepEqual((r.data.menu.items as { resource: unknown }[]).map((i) => i.resource), [
       { __typename: "Blog", handle: "ref-blog-a" },
       { __typename: "Article", handle: "ref-art-a" },
     ]);

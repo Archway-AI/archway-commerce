@@ -78,18 +78,15 @@ function nameOf(e: Expression): string | null {
 }
 const moneyNamed = (e: Expression) => MONEY_NAME.test(nameOf(e) ?? "");
 
-/** Whether `callee` is written as one of TO_NUMBER. Only an identifier or a Math property access can be, so others skip getText. */
 function toNumberCallee(callee: Expression, sf: SourceFile): boolean {
   if (isIdentifier(callee) ? !TO_NUMBER.has(callee.text) : !(isPropertyAccessExpression(callee) && MATH_TO_NUMBER.has(callee.name.text))) return false;
   return TO_NUMBER.has(callee.getText(sf));
 }
 
-/** Parentheses keep an expression's type, unlike the casts strip() also removes. */
 function unparen(e: Expression): Expression {
   while (isParenthesizedExpression(e)) e = e.expression;
   return e;
 }
-/** An operand whose type is a string whatever surrounds it: arithmetic with it is concatenation. */
 const stringOperand = (e: Expression) => { const u = unparen(e); return isStringLiteral(u) || isNoSubstitutionTemplateLiteral(u) || isTemplateExpression(u); };
 
 /** Whether `node` is (inside conversions and parentheses) an operand of arithmetic, which the arithmetic rules judge. */
@@ -209,12 +206,6 @@ const has = (t: Type | undefined, flags: number) => !!t && ((t.flags & flags) !=
 const bigintLike = (t: Type | undefined) => has(t, TypeFlags.BigIntLike);
 const stringLike = (t: Type | undefined) => has(t, TypeFlags.StringLike);
 
-/**
- * Walks one file and returns the expressions whose types its verdicts need, and the function that turns those types into findings.
- * The scan asks the type checker about every file's expressions in one call.
- * A case whose verdict cannot depend on a type asks for none: string literal operands (concatenation), a numeric literal on both sides,
- * a conversion of a name that says minor units (always listed) or says id or size (never listed), and a minor-unit name in SQL.
- */
 function scanFile(sf: SourceFile, file: string): { needs: Expression[]; finish: (types: (Type | undefined)[]) => { findings: Finding[]; unreadable: string[] } } {
   const pending: Pending[] = [];
   const sqlTexts: { node: Node; parts: (string | Expression)[] }[] = [];
@@ -317,7 +308,6 @@ function withMigrations(root: string, findings: Finding[], dbAfter: string | nul
   return all.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
 }
 
-/** The TypeScript findings, and the files of the program under `root` outside node_modules (what the findings were read from). */
 function scanTypeScript(root: string, tsconfig: string): { findings: Finding[]; inputs: string[] } {
   const api = new API({ cwd: root });
   try {
@@ -335,7 +325,6 @@ function scanTypeScript(root: string, tsconfig: string): { findings: Finding[]; 
       if (!sf) { unreadable.push(rel); continue; }
       scanned.push(scanFile(sf, rel));
     }
-    // One round trip for every type the scan needs.
     const all = scanned.flatMap((s) => s.needs);
     const types = all.length ? project.checker.getTypeAtLocation(all) : [];
     let k = 0;
@@ -352,13 +341,6 @@ function scanTypeScript(root: string, tsconfig: string): { findings: Finding[]; 
     api.close();
   }
 }
-
-// ---- the cache -------------------------------------------------------------------------------------------------------------------------
-//
-// The TypeScript findings are a function of the bytes of the program's files, its compiler options and the compiler, and this script.
-// The key hashes all of them: the tsconfig chain, pnpm-lock.yaml (the compiler, @types and every dependency), this script and the baseline,
-// every non-test .ts file under src/ (the tsconfig's roots, so a new file changes the key), and every other file the last scan's program read
-// (test support, packages/, scripts/lib/ and JSON that src/ imports). Migrations are scanned on every run and are not cached.
 
 const MONEY_TSCONFIG = "tsconfig.money.json";
 const CACHE_PATH = "node_modules/.cache/archway-money-arithmetic.json";
@@ -394,7 +376,6 @@ function readCache(path: string): CacheEntry | null {
   }
 }
 
-/** Writes the entry unless a keyed file changed or vanished since `started`: then the scan may have read other bytes than the key would. */
 function writeCache(root: string, started: number, scanned: { findings: Finding[]; inputs: string[] }): void {
   const files = keyedFiles(root, scanned.inputs);
   const mtime = (rel: string) => { try { return statSync(join(root, rel)).mtimeMs; } catch { return null; } };
@@ -408,7 +389,6 @@ function writeCache(root: string, started: number, scanned: { findings: Finding[
   } catch { /* the cache only saves time */ }
 }
 
-/** scan() on tsconfig.money.json, with the TypeScript findings from the cache when every input is byte for byte what they were read from. */
 function scanWithCache(root: string, dbAfter: string | null, useCache: boolean): Finding[] {
   const entry = useCache ? readCache(join(root, CACHE_PATH)) : null;
   if (entry && entry.key === inputKey(root, keyedFiles(root, entry.inputs))) return withMigrations(root, entry.findings, dbAfter);

@@ -49,6 +49,7 @@ export function SaveBar({
 function LeaveConfirmation() {
   const [pending, setPending] = useState<HTMLAnchorElement | null>(null);
   const approved = useRef<HTMLAnchorElement | null>(null);
+  const clearTimer = useRef<number | null>(null);
 
   useEffect(() => {
     const onUnload = (event: BeforeUnloadEvent) => {
@@ -70,6 +71,7 @@ function LeaveConfirmation() {
     return () => {
       window.removeEventListener("beforeunload", onUnload);
       document.removeEventListener("click", onClick, true);
+      if (clearTimer.current !== null) window.clearTimeout(clearTimer.current);
     };
   }, []);
 
@@ -82,10 +84,19 @@ function LeaveConfirmation() {
       confirmLabel="Leave page"
       danger
       onConfirm={() => {
+        const target = pending;
         setPending(null);
         // Replay the original link so its routing and click handlers still run.
-        approved.current = pending;
-        try { pending?.click(); } finally { approved.current = null; }
+        approved.current = target;
+        try {
+          target?.click();
+        } finally {
+          if (clearTimer.current !== null) window.clearTimeout(clearTimer.current);
+          clearTimer.current = window.setTimeout(() => {
+            clearTimer.current = null;
+            approved.current = null;
+          }, 0);
+        }
       }}
     />
   );

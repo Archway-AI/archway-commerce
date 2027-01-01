@@ -9,7 +9,7 @@ pnpm install --frozen-lockfile
 ./scripts/quickstart.sh --mcp
 ```
 
-`pnpm install` adds `@modelcontextprotocol/sdk`, which the MCP server imports. The quickstart boots the Docker Compose stack, mints a 30-day agent key for the demo owner and prints a filled-in `claude mcp add` command and a Cursor and Claude Desktop JSON block. Paste one and you are done.
+`pnpm install` adds `@modelcontextprotocol/sdk`, which the MCP server imports. The quickstart boots the Docker Compose stack, mints a 30-day agent key for the demo owner and prints a filled-in `claude mcp add` command and a Cursor and Claude Desktop JSON block.
 
 ## Config files
 

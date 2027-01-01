@@ -9,6 +9,7 @@ import { storefrontOrigin } from "../content/common.ts";
 import type { Ctx, ResolverMap } from "../context.ts";
 import { customerAddresses, orderLines, orders } from "../db/schema.ts";
 import { gid, iso, money as formatMoney } from "../format.ts";
+import { regionName } from "../intl/display-names.ts";
 import { allocateByWeight } from "../money/allocate.ts";
 import { multiplyMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import type { MailingAddress as OrderMailingAddress } from "../orders/address.ts";
@@ -455,11 +456,7 @@ function presentCart(snapshot: CartSnapshot, ctx: Ctx) {
 type Cart = ReturnType<typeof presentCart>;
 type PageArgs = { first?: number | null; last?: number | null; after?: string | null; before?: string | null; reverse?: boolean | null };
 
-let regionNames: Intl.DisplayNames | undefined;
-const countryName = (code: string) => {
-  try { return (regionNames ??= new Intl.DisplayNames(["en"], { type: "region" })).of(code) ?? code; }
-  catch { return code; }
-};
+const countryName = (code: string) => regionName(code) ?? code;
 
 function cartDeliveryAddress(address: DeliveryAddress) {
   const name = [address.firstName, address.lastName].filter(Boolean).join(" ") || null;

@@ -8,7 +8,7 @@ PREBUILT=0
 WITH_MCP=0
 API_VERSION="2026-10"
 DEMO_STOREFRONT_TOKEN="prototype-not-a-secret"
-REQUIRED_COMPOSE_VARS=(POSTGRES_PASSWORD POSTGRES_APP_PASSWORD)
+REQUIRED_COMPOSE_VARS=(POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ADMIN_SESSION_SECRET)
 
 usage() {
   cat <<'EOF'
@@ -100,43 +100,55 @@ read_env_value() {
   fi
 }
 
-# Prints the names of required Compose variables that are empty in both the shell and .env, one per line.
+compose_var_value() {
+  local name="$1"
+  local value="${!name:-}"
+  if [ -z "$value" ]; then
+    value="$(read_env_value "$name" "")"
+  fi
+  printf '%s' "$value"
+}
+
 missing_compose_vars() {
-  local name value
+  local name
   for name in "${REQUIRED_COMPOSE_VARS[@]}"; do
-    value="${!name:-}"
-    if [ -z "$value" ]; then
-      value="$(read_env_value "$name" "")"
-    fi
-    if [ -z "$value" ]; then
+    if [ -z "$(compose_var_value "$name")" ]; then
       printf '%s\n' "$name"
     fi
   done
 }
 
 validate_compose_env() {
-  local missing
+  local missing session_secret
   missing="$(missing_compose_vars)"
-  if [ -z "$missing" ]; then
-    return 0
+  if [ -n "$missing" ]; then
+    {
+      echo "The existing .env has no value for:"
+      printf '  %s\n' $missing
+      echo
+      echo "Docker Compose needs these to start PostgreSQL and Merchant Admin. A .env copied from .env.example leaves them empty."
+      echo "Fix it one of two ways:"
+      echo "  1. Move it aside and let the quickstart generate a complete one:"
+      echo "       mv .env .env.bak && ./scripts/quickstart.sh"
+      echo "  2. Fill each empty value with its own random hex string:"
+      for name in $missing; do
+        echo "       ${name}=\$(openssl rand -hex 32)"
+      done
+    } >&2
+    return 1
   fi
-  {
-    echo "The existing .env has no value for:"
-    printf '  %s\n' $missing
-    echo
-    echo "Docker Compose needs these to start PostgreSQL. A .env copied from .env.example leaves them empty."
-    echo "Fix it one of two ways:"
-    echo "  1. Move it aside and let the quickstart generate a complete one:"
-    echo "       mv .env .env.bak && ./scripts/quickstart.sh"
-    echo "  2. Fill each empty value with its own random hex string:"
-    for name in $missing; do
-      echo "       ${name}=\$(openssl rand -hex 32)"
-    done
-  } >&2
-  return 1
+  session_secret="$(compose_var_value ADMIN_SESSION_SECRET | awk '{ gsub(/^[[:space:]]+|[[:space:]]+$/, ""); printf "%s", $0 }')"
+  if [ "${#session_secret}" -lt 32 ]; then
+    {
+      echo "ADMIN_SESSION_SECRET must be at least 32 characters for Merchant Admin in Docker Compose."
+      echo "Generate one with:"
+      echo "  ADMIN_SESSION_SECRET=\$(openssl rand -hex 32)"
+    } >&2
+    return 1
+  fi
+  return 0
 }
 
-# Reads one field ("id" or "key") from scripts/gov-keys.ts create output on stdin.
 key_field() {
   awk -v f="$1" '$1 == f { print $2; exit }'
 }
@@ -145,14 +157,17 @@ json_string() {
   local value="$1"
   value="${value//\\/\\\\}"
   value="${value//\"/\\\"}"
+  value="${value//$'\t'/\\t}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\n'/\\n}"
   printf '"%s"' "$value"
 }
 
-# Prints a claude mcp add command and an mcpServers JSON block for the operator MCP server.
 print_mcp_config() {
   local api_url="$1" org_id="$2" agent_key="$3" repo_root="$4"
   local cli_path="${repo_root}/packages/mcp/src/cli.ts"
-  local quoted_cli
+  local node_bin quoted_cli
+  node_bin="$(command -v node 2>/dev/null || printf '%s' node)"
   quoted_cli="$(printf '%q' "$cli_path")"
   cat <<EOF
 MCP server with --toolsets core (under 45 tools instead of the full server's 360 or so)
@@ -172,7 +187,7 @@ Cursor (~/.cursor/mcp.json) or Claude Desktop (claude_desktop_config.json):
 {
   "mcpServers": {
     "archway-commerce": {
-      "command": "node",
+      "command": $(json_string "$node_bin"),
       "args": [$(json_string "$cli_path"), "--toolsets", "core"],
       "env": {
         "ARCHWAY_API_URL": $(json_string "$api_url"),

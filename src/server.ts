@@ -12,6 +12,7 @@ import { isIP } from "node:net";
 import { serve } from "@hono/node-server";
 import { attachDatabasePool } from "./ops/vercel.ts";
 import { Hono } from "hono";
+import type { Context } from "hono";
 import { cors } from "hono/cors";
 import { and, eq } from "drizzle-orm";
 import { GraphQLError, Kind, experimentalExecuteIncrementally, getOperationAST } from "graphql";
@@ -83,7 +84,7 @@ import { customerMcpRoutes, mcpUnauthorized } from "./customer/mcp.ts";
 import { customerRoutes } from "./customer/routes.ts";
 import { errorBody } from "./http/errors.ts";
 import { API_VERSION, unsupportedVersion } from "./http/api-version.ts";
-import { appendVary, httpCompression } from "./http/compression.ts";
+import { httpCompression } from "./http/compression.ts";
 import { negotiateEncoding } from "./http/content-negotiation.ts";
 import { discoveryRoutes, isPlaygroundEnabled } from "./http/discovery.ts";
 import { strictTransportSecurity } from "./http/transport-security.ts";
@@ -755,11 +756,7 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     const preferredEncoding = key ? negotiateEncoding(c.req.header("accept-encoding")) : undefined;
     if (key) {
       const hit = await cache.getEncoded(key, preferredEncoding);
-      if (hit) {
-        const headers: Record<string, string> = { "Content-Type": "application/json", Vary: "Accept-Encoding" };
-        if (hit.encoding) headers["Content-Encoding"] = hit.encoding;
-        return c.body(hit.body as string, 200, headers);
-      }
+      if (hit) return encodedJsonResponse(c, hit);
     }
     // The schema declares @defer and @stream, so graphql-js needs the incremental entry point; we only serve whole responses.
     const execute = () => experimentalExecuteIncrementally({ schema, document, variableValues: variables, operationName, contextValue: ctx });
@@ -778,18 +775,19 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
       const json = JSON.stringify(answer);
       cache.set(key, json);
       const encoded = await cache.getEncoded(key, preferredEncoding);
-      if (encoded) {
-        const headers: Record<string, string> = { "Content-Type": "application/json", Vary: "Accept-Encoding" };
-        if (encoded.encoding) headers["Content-Encoding"] = encoded.encoding;
-        return c.body(encoded.body as string, 200, headers);
-      }
-      appendVary(c.res.headers, "Accept-Encoding");
-      return c.body(json, 200, { "Content-Type": "application/json" });
+      if (encoded) return encodedJsonResponse(c, encoded);
+      return c.body(json, 200, { "Content-Type": "application/json", Vary: "Accept-Encoding" });
     }
     return c.json(answer);
   });
 
   return app;
+}
+
+function encodedJsonResponse(c: Context, hit: { body: string | Uint8Array; encoding?: "br" | "gzip" }) {
+  const headers: Record<string, string> = { "Content-Type": "application/json", Vary: "Accept-Encoding" };
+  if (hit.encoding) headers["Content-Encoding"] = hit.encoding;
+  return c.body(hit.body instanceof Uint8Array ? new Uint8Array(hit.body) : hit.body, 200, headers);
 }
 
 /**
@@ -861,7 +859,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
   const empty = settingsFromEnv({});
   const deployment = opsDepsFromEnv(env, db, empty, governance);
   const limiter = deploymentLimiters(env);
-  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 20, windowMs: 60_000 });
+  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 30, windowMs: 60_000 });
   const tenantLimit = tenantRateLimit(env);
   const adminThrottle = new CostThrottle();
   const documentSecret = threeDSecureSecret(env, settingsFromEnv(env).customer.secret);
@@ -989,7 +987,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
     }
     // Only a known method and path may enter the production job loop above.
     if (path.startsWith("/internal/") && path !== "/internal/ops/health") return c.json({ error: "not found" }, 404);
-    if (req.method === "GET" && path === "/admin/v1/me") {
+    if (path === "/admin/v1/me") {
       const client = clientOf(c);
       if (client) {
         const wait = await meAuthFailures.retryAfterSeconds(client);
@@ -1023,7 +1021,7 @@ export async function createShopApp(db: Db, options: ShopAppOptions = {}) {
       return mcpUnauthorized(requestPublicOrigin(req), (req.headers.get("authorization") ?? "").trim() !== "");
     }
     if (resolved.kind === "refused") {
-      if (resolved.status === 401 && req.method === "GET" && path === "/admin/v1/me") {
+      if (resolved.status === 401 && path === "/admin/v1/me") {
         const wait = await clientRetryAfter(c, meAuthFailures);
         if (wait) return throttled(c, wait);
       }

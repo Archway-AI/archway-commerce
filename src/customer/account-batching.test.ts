@@ -52,6 +52,15 @@ describe("customer account batching, read-only tx, rate limits, and return-porta
   });
 
   test("batches Order.lineItems, fulfillments, refunds, transactions via tickBatch and skips order_edits when unedited", async () => {
+    type OrderBatchNode = {
+      id: string;
+      name: string;
+      totalPrice: { amount: string; currencyCode: string };
+      lineItems: { nodes: { title: string; quantity: number; refundableQuantity: number }[] };
+      fulfillments: { nodes: { status: string }[] };
+      refunds: { totalRefunded: { amount: string } }[];
+      transactions: { kind: string; status: string; transactionAmount: { presentmentMoney: { amount: string } } }[];
+    };
     const email = "batcher@example.com";
     const createdOrders = [];
     for (let i = 0; i < 5; i++) {
@@ -60,12 +69,19 @@ describe("customer account batching, read-only tx, rate limits, and return-porta
     const { tokens } = await signIn(cApp, client, email);
 
     const executedSql: string[] = [];
-    const origQuery = dbCtx.pool.query.bind(dbCtx.pool);
-    (dbCtx.pool as { query: typeof origQuery }).query = ((config: unknown, ...rest: unknown[]) => {
-      const text = typeof config === "string" ? config : (config as { text?: string })?.text ?? "";
-      executedSql.push(text);
-      return (origQuery as (...args: unknown[]) => unknown)(config, ...rest);
-    }) as typeof origQuery;
+    const origQuery = dbCtx.pool.query;
+    dbCtx.pool.query = new Proxy(origQuery, {
+      apply(target, thisArg, args) {
+        const first = args[0];
+        const text = typeof first === "string"
+          ? first
+          : first && typeof first === "object" && "text" in first && typeof first.text === "string"
+            ? first.text
+            : "";
+        executedSql.push(text);
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
 
     try {
       const res = await query(cApp, tokens.access_token, `
@@ -87,7 +103,7 @@ describe("customer account batching, read-only tx, rate limits, and return-porta
       `);
       assert.equal(res.status, 200);
       assert.equal(res.json.errors, undefined, JSON.stringify(res.json.errors));
-      const nodes = res.json.data.customer.orders.nodes as Array<Record<string, any>>;
+      const nodes = res.json.data.customer.orders.nodes as OrderBatchNode[];
       assert.equal(nodes.length, 5);
       for (const n of nodes) {
         assert.equal(n.lineItems.nodes.length, 1);

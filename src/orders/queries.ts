@@ -257,7 +257,6 @@ export async function listOrders(db: Queryable, orgId: string, opts: ListOptions
   const rows = await db.select().from(orders).where(and(...where)).orderBy(...orderBy).limit(limit + 1);
   const page = rows.slice(0, limit);
   const customerIds = [...new Set(page.map((o) => o.customerId).filter((id): id is string => id !== null))];
-  // Line counts and customer names for the page are independent; run them together.
   const [counts, people] = await Promise.all([
     page.length
       ? db.select({ orderId: orderLines.orderId, n: sql<number>`count(*)::int`, items: sql<number>`coalesce(sum(${orderLines.quantity}), 0)::int` }).from(orderLines)

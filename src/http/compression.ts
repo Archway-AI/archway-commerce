@@ -1,4 +1,3 @@
-// Response compression (br/gzip) and ETag conditional helpers for HTTP routes.
 import { promisify } from "node:util";
 import { brotliCompress as brotliCompressCb, constants as zlibConstants, gzip as gzipCb } from "node:zlib";
 import type { MiddlewareHandler } from "hono";
@@ -10,7 +9,7 @@ const gzipAsync = promisify(gzipCb);
 export const MIN_COMPRESS_BYTES = 1024;
 const MAX_COMPRESS_BYTES = 16 * 1024 * 1024;
 
-export const COMPRESSIBLE_CONTENT_TYPES: ReadonlySet<string> = new Set([
+const COMPRESSIBLE_CONTENT_TYPES: ReadonlySet<string> = new Set([
   "application/json",
   "application/graphql-response+json",
   "text/csv",
@@ -20,8 +19,7 @@ export const COMPRESSIBLE_CONTENT_TYPES: ReadonlySet<string> = new Set([
   "application/xml",
 ]);
 
-/** True when the media type (ignoring parameters such as charset) is in the compressible allowlist. */
-export function isCompressibleContentType(contentType: string | null | undefined): boolean {
+function isCompressibleContentType(contentType: string | null | undefined): boolean {
   if (!contentType) return false;
   const mediaType = contentType.split(";", 1)[0]!.trim().toLowerCase();
   return COMPRESSIBLE_CONTENT_TYPES.has(mediaType);

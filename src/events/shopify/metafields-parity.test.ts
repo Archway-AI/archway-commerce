@@ -14,7 +14,15 @@ import { shopIdOf } from "../../shop/domain.ts";
 import { outboxDepsFromEnv } from "../../webhooks/outbox.ts";
 import { deliverWebhooks, settleWebhookDeliveries, type EventsConfig } from "../webhooks.ts";
 
-type Json = any;
+type WebhookMetafield = {
+  namespace: string;
+  key: string;
+  value: string;
+  owner_resource: string;
+  owner_id: number;
+};
+type WebhookBody = Record<string, unknown> & { metafields?: WebhookMetafield[] };
+type WebhookSubResponse = { webhookSubscription: { uuid: string; endpoint: { callbackUrl: string } } };
 
 describe("webhook metafields parity, PII withholding, and PATCH uri parity", () => {
   let t: Awaited<ReturnType<typeof testDatabase>>;
@@ -32,17 +40,17 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
     inline: false,
   };
 
-  const sent: { url: string; topic: string; body: Json }[] = [];
-  const sink = (async (url: unknown, init: { body?: unknown; headers?: HeadersInit }) => {
+  const sent: { url: string; topic: string; body: WebhookBody }[] = [];
+  const sink: typeof fetch = async (input, init) => {
     sent.push({
-      url: String(url),
-      topic: String(new Headers(init.headers).get("x-shopify-topic")),
-      body: JSON.parse(String(init.body)),
+      url: typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+      topic: String(new Headers(init?.headers).get("x-shopify-topic")),
+      body: JSON.parse(String(init?.body)) as WebhookBody,
     });
     return new Response("", { status: 200 });
-  }) as unknown as typeof fetch;
+  };
 
-  const api = async (key: string, method: string, path: string, body?: unknown) => {
+  const api = async <T = Record<string, unknown>>(key: string, method: string, path: string, body?: unknown) => {
     const res = await app.request(`/admin/v1/orgs/${shop.orgId}${path}`, {
       method,
       headers: {
@@ -52,7 +60,7 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    return { status: res.status, json: (await res.json()) as Json };
+    return { status: res.status, json: (await res.json()) as T };
   };
 
   const drain = async () => {
@@ -95,7 +103,7 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
     });
     assert.equal(piiSub.status, 201);
 
-    const noPiiSub = await api(ownerKey, "POST", "/webhooks", {
+    const noPiiSub = await api<WebhookSubResponse>(ownerKey, "POST", "/webhooks", {
       topic: "orders/updated",
       webhookSubscription: { uri: noPiiUrl, metafieldNamespaces: ["custom"] },
     });
@@ -128,15 +136,15 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
     const [order] = await t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.checkoutId, co.checkout.id)));
     assert.ok(order);
 
-    const madeApp = await api(ownerKey, "POST", "/apps", { title: "Order Meta Helper", kind: "custom", scopes: ["write_orders"] });
+    const madeApp = await api<{ app: { id: string } }>(ownerKey, "POST", "/apps", { title: "Order Meta Helper", kind: "custom", scopes: ["write_orders"] });
     assert.equal(madeApp.status, 201, JSON.stringify(madeApp.json));
-    const installedApp = await api(ownerKey, "POST", `/apps/${madeApp.json.app.id}/install`, {});
+    const installedApp = await api<{ accessToken: string }>(ownerKey, "POST", `/apps/${madeApp.json.app.id}/install`, {});
     assert.equal(installedApp.status, 200, JSON.stringify(installedApp.json));
     const setMfRes = await app.request("/admin/api/2026-10/graphql.json", {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-shopify-access-token": installedApp.json.accessToken as string,
+        "x-shopify-access-token": installedApp.json.accessToken,
       },
       body: JSON.stringify({
         query: `mutation($metafields: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $metafields) { metafields { namespace key value ownerType } userErrors { field message code } } }`,
@@ -151,7 +159,10 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
         },
       }),
     });
-    const setMf = { status: setMfRes.status, json: (await setMfRes.json()) as Json };
+    const setMf = {
+      status: setMfRes.status,
+      json: (await setMfRes.json()) as { data?: { metafieldsSet?: { userErrors: unknown[] } } },
+    };
     assert.equal(setMf.status, 200, JSON.stringify(setMf.json));
     assert.deepEqual(setMf.json.data?.metafieldsSet?.userErrors, [], JSON.stringify(setMf.json));
 
@@ -161,7 +172,7 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
 
     const piiDelivery = sent.find((d) => d.url === piiUrl && d.topic === "orders/updated");
     assert.ok(piiDelivery, "PII subscriber received orders/updated");
-    assert.equal(piiDelivery.body.metafields.length, 1);
+    assert.equal(piiDelivery.body.metafields?.length, 1);
     assert.equal(piiDelivery.body.metafields[0].namespace, "custom");
     assert.equal(piiDelivery.body.metafields[0].key, "delivery_secret");
     assert.equal(piiDelivery.body.metafields[0].value, "Gate code 4815 for Alice");
@@ -188,7 +199,7 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
     });
     assert.equal(piiSub.status, 201);
 
-    const noPiiSub = await api(ownerKey, "POST", "/webhooks", {
+    const noPiiSub = await api<WebhookSubResponse>(ownerKey, "POST", "/webhooks", {
       topic: "customers/update",
       webhookSubscription: { uri: noPiiUrl, metafieldNamespaces: ["custom"] },
     });
@@ -200,9 +211,9 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
       200,
     );
 
-    const created = await api(ownerKey, "POST", "/customers", { email: "meta-cust@example.test", firstName: "Grace" });
+    const created = await api<{ id: string }>(ownerKey, "POST", "/customers", { email: "meta-cust@example.test", firstName: "Grace" });
     assert.equal(created.status, 201);
-    const customerId = created.json.id as string;
+    const customerId = created.json.id;
     const [cust] = await t.db.select().from(customers).where(and(eq(customers.orgId, shop.orgId), eq(customers.id, customerId)));
 
     const setMf = await api(ownerKey, "PUT", "/metafields", {
@@ -223,7 +234,7 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
 
     const piiDelivery = sent.find((d) => d.url === piiUrl && d.topic === "customers/update");
     assert.ok(piiDelivery);
-    assert.equal(piiDelivery.body.metafields.length, 1);
+    assert.equal(piiDelivery.body.metafields?.length, 1);
     assert.equal(piiDelivery.body.metafields[0].owner_resource, "customer");
     assert.equal(piiDelivery.body.metafields[0].owner_id, Number(cust.legacyId));
     assert.equal(piiDelivery.body.metafields[0].value, "Private VIP note");
@@ -275,26 +286,26 @@ describe("webhook metafields parity, PII withholding, and PATCH uri parity", () 
 
     const shopDelivery = sent.find((d) => d.url === shopUrl && d.topic === "shop/update");
     assert.ok(shopDelivery);
-    assert.equal(shopDelivery.body.metafields.length, 1);
+    assert.equal(shopDelivery.body.metafields?.length, 1);
     assert.equal(shopDelivery.body.metafields[0].owner_resource, "shop");
     assert.equal(shopDelivery.body.metafields[0].owner_id, shopIdOf(shop.orgId));
     assert.equal(shopDelivery.body.metafields[0].value, "enterprise");
   });
 
   test("PATCH /webhooks/:id accepts uri for owners and refuses uri destination changes from non-PII agents", async () => {
-    const created = await api(ownerKey, "POST", "/webhooks", {
+    const created = await api<WebhookSubResponse>(ownerKey, "POST", "/webhooks", {
       topic: "orders/paid",
       webhookSubscription: { uri: "https://hooks.example.test/original" },
     });
     assert.equal(created.status, 201);
-    const id = created.json.webhookSubscription.uuid as string;
+    const id = created.json.webhookSubscription.uuid;
 
     const blocked = await api(agentKey, "PATCH", `/webhooks/${id}`, {
       webhookSubscription: { uri: "https://attacker.example/steal" },
     });
     assert.equal(blocked.status, 403, JSON.stringify(blocked.json));
 
-    const updated = await api(ownerKey, "PATCH", `/webhooks/${id}`, {
+    const updated = await api<WebhookSubResponse>(ownerKey, "PATCH", `/webhooks/${id}`, {
       webhookSubscription: { uri: "https://hooks.example.test/updated-via-uri" },
     });
     assert.equal(updated.status, 200, JSON.stringify(updated.json));

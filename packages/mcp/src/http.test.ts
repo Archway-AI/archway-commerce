@@ -69,11 +69,23 @@ describe("streamable HTTP transport", () => {
     assert.match((JSON.parse(answer.body) as { error: { message: string } }).error.message, /over 4000000 bytes/);
   });
 
-  test("a streamed body that passes the cap is cut off with 413, not a 500", async () => {
-    const chunks = Array.from({ length: 70 }, () => Buffer.alloc(64 * 1024, 0x20));
-    const answer = await send({ body: chunks });
-    assert.equal(answer.status, 413);
-    assert.match(answer.body, /over 4000000 bytes/);
+  test("a streamed body that passes the cap is cut off with 413 without parsing discarded chunks on end", async () => {
+    const origParse = JSON.parse;
+    let parsedOversized = 0;
+    JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+      if (typeof text === "string" && text.length >= 64 * 1024) parsedOversized++;
+      return origParse(text, reviver);
+    }) as typeof JSON.parse;
+    try {
+      const chunks = Array.from({ length: 70 }, () => Buffer.alloc(64 * 1024, 0x20));
+      const answer = await send({ body: chunks });
+      assert.equal(answer.status, 413);
+      assert.match(answer.body, /over 4000000 bytes/);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(parsedOversized, 0, "discarded oversized buffers must not be parsed when the stream ends");
+    } finally {
+      JSON.parse = origParse;
+    }
     assert.equal((await send({ body: LIST })).status, 200, "the server keeps answering");
   });
 

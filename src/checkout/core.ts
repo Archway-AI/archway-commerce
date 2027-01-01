@@ -187,7 +187,6 @@ async function cartOfLink(db: Db, deps: Pick<CheckoutDeps, "paymentsShop">, toke
   return found && servesShop(deps.paymentsShop, found.orgId) ? { orgId: found.orgId, cartId: found.id } : undefined;
 }
 
-/** Resolves the wallet provider ("paypal" | "braintree") bound to a checkout handle for a given cart link. */
 async function walletReturnProvider(
   db: Db,
   deps: Pick<CheckoutDeps, "paymentsShop">,

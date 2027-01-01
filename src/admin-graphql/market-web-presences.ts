@@ -1,3 +1,4 @@
+import { languageName } from "../intl/display-names.ts";
 import { shopSettings } from "../shop/settings.ts";
 import { canonicalLocale, primaryLocale } from "../translations/store.ts";
 import { once, type AdminGraphqlCtx } from "./context.ts";
@@ -25,9 +26,6 @@ type WebPresence = {
   alternateLocales: () => ShopLocale[];
   markets: (args: PageArgs) => Connection<ReturnType<typeof readMarketNode>>;
 };
-
-let languageDisplayNames: Intl.DisplayNames | undefined;
-const languageNames = () => (languageDisplayNames ??= new Intl.DisplayNames(["en"], { type: "language" }));
 
 // A public API host isn't necessarily a storefront. Only publish actual storefront links.
 function storefrontRoot(ctx: AdminGraphqlCtx) {
@@ -60,7 +58,7 @@ function presenceIndex(ctx: AdminGraphqlCtx) {
     function localeFor(code: string, enabled: boolean) {
       let locale = locales.get(code);
       if (!locale) {
-        locale = { locale: code, name: languageNames().of(code) ?? code, primary: code === primary, published: false, marketWebPresences: [] };
+        locale = { locale: code, name: languageName(code) ?? code, primary: code === primary, published: false, marketWebPresences: [] };
         locales.set(code, locale);
       }
       locale.published ||= enabled;

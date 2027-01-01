@@ -4,7 +4,6 @@
 import { createAdminApiClient } from "@shopify/admin-api-client";
 
 const API_URL = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
-// ARCHWAY_OWNER_KEY first. ARCHWAY_ADMIN_TOKEN last, because the one in .env is the shared read-only token and cannot write.
 const tokenVar = (["ARCHWAY_OWNER_KEY", "ARCHWAY_ADMIN_KEY", "ARCHWAY_ADMIN_TOKEN"] as const).find((name) => process.env[name]);
 if (!tokenVar) throw new Error("Set ARCHWAY_OWNER_KEY to the cmk_ owner key ./scripts/quickstart.sh printed, or mint one with scripts/gov-keys.ts (see examples/README.md)");
 const accessToken = process.env[tokenVar]!;

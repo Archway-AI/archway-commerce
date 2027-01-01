@@ -21,6 +21,24 @@ export function tickBatch<V>(load: (keys: string[]) => Promise<Map<string, V>>) 
   };
 }
 
+const memoBatches = new WeakMap<Map<string, Promise<unknown>>, Map<string, (key: string) => Promise<unknown>>>();
+
+/** Returns a named `tickBatch` loader scoped to a request's `memo` map so callers share one batch per tick. */
+export function memoBatcher<V>(
+  memo: Map<string, Promise<unknown>>,
+  name: string,
+  load: (keys: string[]) => Promise<Map<string, V>>,
+): (key: string) => Promise<V | undefined> {
+  let loaders = memoBatches.get(memo);
+  if (!loaders) memoBatches.set(memo, (loaders = new Map()));
+  let loader = loaders.get(name) as ((key: string) => Promise<V | undefined>) | undefined;
+  if (!loader) {
+    loader = tickBatch(load);
+    loaders.set(name, loader as (key: string) => Promise<unknown>);
+  }
+  return loader;
+}
+
 export type CatalogLoaders = ReturnType<typeof createLoaders>;
 
 export function createLoaders(port: CatalogPort) {

@@ -191,7 +191,6 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   // Serve locally-stored media bytes publicly (outside /admin/v1/* auth, with strict nosniff + CSP headers).
   registerMediaServeRoute(app, storage, scoped);
 
-  // Never allow proxies or browsers to cache Admin API responses (minted keys, secrets, PII), unless a route explicitly sets a stricter no-store directive.
   app.use("/admin/v1/*", async (c, next) => {
     await next();
     const existing = c.res.headers.get("Cache-Control");
@@ -200,8 +199,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
     }
   });
 
-  // Throttle repeated failed bearer auth probes on GET /admin/v1/me per client IP (socket IP when TRUST_PROXY is unset).
-  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 20, windowMs: 60_000 });
+  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 30, windowMs: 60_000 });
   app.use("/admin/v1/me", async (c, next) => {
     const client = clientOf(c);
     if (client) {
