@@ -236,8 +236,8 @@ importers:
         version: 23.2.0(@types/node@26.6.11)
     devDependencies:
       '@babel/parser':
-        specifier: ^7.29.17
-        version: 7.29.17
+        specifier: ^8.1.9
+        version: 8.1.9
       '@shopify/admin-api-client':
         specifier: ^2.0.1
         version: 2.0.1
@@ -489,9 +489,17 @@ packages:
     resolution: {integrity: sha512-iY5lvqFhfgMXp4o4zWads4NvQZXizBxzCoADPOgFMcMwk1XefAdBJbc9i1y94aflY57lokjOjRTa3AOOW9R7BQ==}
     engines: {node: '>=6.9.0'}
 
+  '@babel/helper-string-parser@8.1.8':
+    resolution: {integrity: sha512-yChLiSYYpijYyl5NaJLhLMhO6gklmgKBG1BwibczlNPZ1U2PHMbv/y32xaHRabHOYVnicMkJdjRuXz0YrEXrjA==}
+    engines: {node: ^22.18.0 || >=24.11.0}
+
   '@babel/helper-validator-identifier@7.29.17':
     resolution: {integrity: sha512-AG+olLB+teKhkQ2WYJeaZqJwNLjtWTz1waQIP/tEYITzVzpdHLP7IXx2c/bH2JTsNCgvWlkqdCv91xcb8lul8Q==}
     engines: {node: '>=6.9.0'}
+
+  '@babel/helper-validator-identifier@8.1.8':
+    resolution: {integrity: sha512-AsMTyD+ItvJOXOuGcAWztopWLgcJ1lm8EJzuaPLRF73jsQoQav09idG8ytLXKVixDZuaaU/x0Udp8+c9ixlj9w==}
+    engines: {node: ^22.18.0 || >=24.11.0}
 
   '@babel/helper-validator-option@7.29.17':
     resolution: {integrity: sha512-Pr+bjfbd4TYVax16KyHVyElTnid5nbWQWQvA/dPlESoKVZ8B4eTAUhoqug/mtD9hWAEgIQIOyvjUBMI9HjdrGw==}
@@ -509,6 +517,11 @@ packages:
   '@babel/parser@7.29.18':
     resolution: {integrity: sha512-4FReFlhYgNWMP0TtJaRKdaaARKakI6Gy6j47eOX5fEqVDO3UyftaxM9vHWvGLgWcX88sYJ8w+3ofHuBTrrpXDA==}
     engines: {node: '>=6.0.0'}
+    hasBin: true
+
+  '@babel/parser@8.1.9':
+    resolution: {integrity: sha512-TzWdWYNtpmAFzJ/CVivK0FpOSUuh0DpYrPYFPp7jFv3TzNEmPJwLDtPXLx/4owCcQPQTdvIFJDRIl6Xpf5fmXw==}
+    engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
 
   '@babel/runtime@8.1.5':
@@ -529,6 +542,10 @@ packages:
   '@babel/types@7.29.18':
     resolution: {integrity: sha512-mE7CnaDw8d6YZeACu9N6OVAI/XJ0G4QmWGBfQ0jC+1UOvZheAwPeygLhDZ1sCce9lR4q/NuCfa4r6Jqs86Mgcg==}
     engines: {node: '>=6.9.0'}
+
+  '@babel/types@8.1.8':
+    resolution: {integrity: sha512-w3mTVpalNxUkJYefGAdlRZv+58cxy/DbyR1/78a98hZosWRkGxWGy4Kj4kuMxB0N25vOrKo26G1TU4N+43Loqw==}
+    engines: {node: ^22.18.0 || >=24.11.0}
 
   '@base-ui/react@1.9.0':
     resolution: {integrity: sha512-S8CSYosASBKtpL8SWUfS78rFElfLijiCgA7oHOK22jCJ95FULsYyKwBNFOgudt0RA+/7yNc7F81bOvQnRgbBiQ==}
@@ -5032,7 +5049,11 @@ snapshots:
 
   '@babel/helper-string-parser@7.29.17': {}
 
+  '@babel/helper-string-parser@8.1.8': {}
+
   '@babel/helper-validator-identifier@7.29.17': {}
+
+  '@babel/helper-validator-identifier@8.1.8': {}
 
   '@babel/helper-validator-option@7.29.17': {}
 
@@ -5048,6 +5069,10 @@ snapshots:
   '@babel/parser@7.29.18':
     dependencies:
       '@babel/types': 7.29.18
+
+  '@babel/parser@8.1.9':
+    dependencies:
+      '@babel/types': 8.1.8
 
   '@babel/runtime@8.1.5': {}
 
@@ -5078,6 +5103,11 @@ snapshots:
     dependencies:
       '@babel/helper-string-parser': 7.29.17
       '@babel/helper-validator-identifier': 7.29.17
+
+  '@babel/types@8.1.8':
+    dependencies:
+      '@babel/helper-string-parser': 8.1.8
+      '@babel/helper-validator-identifier': 8.1.8
 
   '@base-ui/react@1.9.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
