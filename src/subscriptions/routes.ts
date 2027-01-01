@@ -4,9 +4,11 @@ import { and, eq } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { WriteError } from "../admin/input.ts";
+import { withReadOnlyOrgTx } from "../db/client.ts";
 import { sellingPlanGroups, subscriptionContracts } from "../db/schema.ts";
 import { credentialOf } from "../governance/auth.ts";
 import { GovernanceError, isOwnerPerson } from "../governance/port.ts";
+import { findOrder } from "../orders/common.ts";
 import { present as presentContract, readContracts } from "./contracts.ts";
 import { groupInput, present, readGroups } from "./plans.ts";
 
@@ -52,13 +54,32 @@ export function registerSubscriptionRoutes(app: Hono, kit: AdminKit): void {
     const customerId = c.req.query("customerId");
     const originOrderId = c.req.query("originOrderId");
     if (originOrderId !== undefined && !UUID.test(originOrderId)) throw new WriteError(400, "originOrderId must be a UUID");
+    const originOrderRef = c.req.query("originOrderRef")?.trim() || undefined;
     const rawLimit = c.req.query("limit");
     let limit: number | undefined;
     if (rawLimit !== undefined) {
       limit = Number(rawLimit);
       if (!/^\d+$/.test(rawLimit) || limit < 1 || limit > 500) throw new WriteError(400, "limit must be between 1 and 500");
     }
-    return { contracts: (await readContracts(db, orgId, { customerId: customerId || undefined, originOrderId, limit })).map(presentContract) };
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      let resolvedOrderId = originOrderId?.toLowerCase();
+      if (originOrderRef) {
+        let refOrderId: string;
+        if (UUID.test(originOrderRef)) {
+          refOrderId = originOrderRef.toLowerCase();
+        } else {
+          try {
+            refOrderId = (await findOrder(db, orgId, originOrderRef)).id;
+          } catch (error) {
+            if (error instanceof WriteError && error.status === 404) return { contracts: [] };
+            throw error;
+          }
+        }
+        if (resolvedOrderId && resolvedOrderId !== refOrderId) return { contracts: [] };
+        resolvedOrderId = refOrderId;
+      }
+      return { contracts: (await readContracts(db, orgId, { customerId: customerId || undefined, originOrderId: resolvedOrderId, limit })).map(presentContract) };
+    });
   }));
   app.get(`${org}/subscription-contracts/:contractId`, read(async (_db, orgId, c) => {
     const [contract] = await readContracts(db, orgId, { id: id(c, "contractId") });

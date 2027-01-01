@@ -3,7 +3,7 @@
 // requests without a body) and get 409 when the row has moved on.
 import type { Context } from "hono";
 import { Hono } from "hono";
-import type { Db } from "../db/client.ts";
+import { withReadOnlyOrgTx, type Db } from "../db/client.ts";
 import { authenticate, credentialOf } from "../governance/auth.ts";
 import { personalDataGuard } from "../governance/pii.ts";
 import { staffScopeGuard } from "../governance/staff-scopes.ts";
@@ -244,11 +244,13 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
     // `name` is the organization's own name (the orgs table); `shopName` is the store's name. An organization holds one shop, and the two are often
     // different ("Harbor Group" owns "Harbor Goods"). Read the store's name from `shopName`.
     let org: { id: string; name: string; shopName?: string; currency: string | null; timezone: string } | null = null;
+    let expiresAt: Date | null = null;
     if (orgId) {
-      const [[shop], [orgRow]] = await Promise.all([
+      const [[shop], [orgRow], expiry] = await withReadOnlyOrgTx(db, orgId, () => Promise.all([
         db.select({ name: shops.name, currency: shops.currency, timezone: shops.ianaTimezone }).from(shops).where(eq(shops.orgId, orgId)),
         db.select({ name: orgs.name }).from(orgs).where(eq(orgs.id, orgId)),
-      ]);
+        sharedToken ? Promise.resolve(null) : keyExpiry(orgId, actor.id),
+      ]));
       if (shop || orgRow) {
         org = {
           id: orgId,
@@ -258,6 +260,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
           timezone: shop?.timezone ?? "UTC",
         };
       }
+      expiresAt = expiry;
     }
     return c.json({
       id: actor.id,
@@ -273,7 +276,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
       // What the key was granted (customer_pii, finance, and a scoped staff key's resource scopes): the admin shows the Finance pages to a staff key that holds `finance`.
       scopes: [...scopes],
       // When the key stops working (null: never), so a session made from it can end then. The shared token has no expiry.
-      expiresAt: sharedToken ? null : (await keyExpiry(orgId, actor.id))?.toISOString() ?? null,
+      expiresAt: expiresAt?.toISOString() ?? null,
     });
   });
 

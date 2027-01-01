@@ -212,3 +212,86 @@ test("GET /products returns taxonomy category labels within two queries and supp
   assert.deepEqual(ascPage.products.map((p: { handle: string }) => p.handle), ["tee", "tied-a", "tied-b", "newest"]);
   assert.equal((await get("products?sort=invalid")).status, 400);
 });
+
+test("GET /products?fields=editor_meta returns distinct vendors/productTypes and created_at DESC prev/next neighbors without full product scans", async (t) => {
+  t.after(setLogSink(() => {}));
+  const { db, drop } = await testDatabase("product_editor_meta");
+  t.after(drop);
+  const { orgId } = await seedShop(db);
+  const other = await seedShop(db);
+  const [tee] = await db.select().from(products).where(eq(products.orgId, orgId));
+  await db.update(products).set({ vendor: "Beta Co", productType: "Shirts", createdAt: new Date("2026-01-01T00:00:00.000Z") }).where(eq(products.id, tee.id));
+
+  const tiedAt = new Date("2026-06-01T12:00:00.000Z");
+  const idA = "01900000-0000-7000-8000-000000000011";
+  const idB = "01900000-0000-7000-8000-000000000012";
+  const idNewest = "01900000-0000-7000-8000-000000000013";
+  const otherProdId = "01900000-0000-7000-8000-000000000099";
+  await db.insert(products).values([
+    { orgId, id: idA, legacyId: 301n, handle: "tied-a", title: "Tied A", vendor: "Alpha Supply", productType: "Hats", createdAt: tiedAt },
+    { orgId, id: idB, legacyId: 302n, handle: "tied-b", title: "Tied B", vendor: "Beta Co", productType: "", createdAt: tiedAt },
+    { orgId, id: idNewest, legacyId: 303n, handle: "newest", title: "Newest", vendor: "", productType: "Accessories", createdAt: new Date("2026-12-01T00:00:00.000Z") },
+    { orgId: other.orgId, id: otherProdId, legacyId: 304n, handle: "foreign", title: "Foreign", vendor: "Leak Vendor", productType: "Leak Type", createdAt: new Date("2026-06-01T12:00:00.000Z") },
+  ]);
+
+  const staff = await createKey(db, { orgId, kind: "person", role: "staff", display: "Staff" });
+  const app = await createShopApp(db, { env: {} });
+  const get = (path: string) =>
+    app.request(`/admin/v1/orgs/${orgId}/${path}`, { headers: { authorization: "Bearer " + staff.key } });
+
+  // Without productId: 2 distinct queries on products, 0 queries on variants/media/inventory_levels, prev/next null.
+  let productQueries = 0;
+  let heavyQueries = 0;
+  const original = pg.Client.prototype.query;
+  pg.Client.prototype.query = new Proxy(original, {
+    apply(query, client, args) {
+      const text = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
+      if (/\bcm__products\b/.test(text)) productQueries++;
+      if (/\bcm__(variants|media|inventory_levels)\b/.test(text)) heavyQueries++;
+      return Reflect.apply(query, client, args);
+    },
+  });
+  let baseMeta: unknown;
+  try {
+    const res = await get("products?fields=editor_meta");
+    assert.equal(res.status, 200);
+    baseMeta = await res.json();
+  } finally {
+    pg.Client.prototype.query = original;
+  }
+  assert.equal(productQueries, 2);
+  assert.equal(heavyQueries, 0);
+  assert.deepEqual(baseMeta, {
+    vendors: ["Alpha Supply", "Beta Co"],
+    productTypes: ["Accessories", "Hats", "Shirts"],
+    prev: null,
+    next: null,
+  });
+
+  // Order in created_at DESC, id DESC is: [idNewest, idB, idA, tee]
+  const atNewest = await (await get(`products?fields=editor_meta&productId=${idNewest}`)).json();
+  assert.deepEqual(atNewest.prev, null);
+  assert.deepEqual(atNewest.next, { id: idB, title: "Tied B" });
+
+  const atTiedB = await (await get(`products?fields=editor_meta&productId=${idB}`)).json();
+  assert.deepEqual(atTiedB.prev, { id: idNewest, title: "Newest" });
+  assert.deepEqual(atTiedB.next, { id: idA, title: "Tied A" });
+
+  const atTiedA = await (await get(`products?fields=editor_meta&productId=${idA}`)).json();
+  assert.deepEqual(atTiedA.prev, { id: idB, title: "Tied B" });
+  assert.deepEqual(atTiedA.next, { id: tee.id, title: tee.title });
+
+  const atOldest = await (await get(`products?fields=editor_meta&productId=${tee.id}`)).json();
+  assert.deepEqual(atOldest.prev, { id: idA, title: "Tied A" });
+  assert.deepEqual(atOldest.next, null);
+
+  // Unknown or foreign productId yields null neighbors without leaking other orgs.
+  const atForeign = await (await get(`products?fields=editor_meta&productId=${otherProdId}`)).json();
+  assert.deepEqual(atForeign.prev, null);
+  assert.deepEqual(atForeign.next, null);
+  assert.deepEqual(atForeign.vendors, ["Alpha Supply", "Beta Co"]);
+
+  // Validation on fields and productId.
+  assert.equal((await get("products?fields=unknown")).status, 400);
+  assert.equal((await get("products?fields=editor_meta&productId=not-a-uuid")).status, 400);
+});

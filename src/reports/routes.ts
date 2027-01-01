@@ -89,9 +89,14 @@ export function registerReportRoutes(app: Hono, kit: AdminKit): void {
     });
   };
 
+  const metaRangeFor = async (orgId: string, c: Context) => {
+    const meta = await shopMeta(db, orgId);
+    return { meta, range: parseRange(q(c), meta.timezone) };
+  };
   const rangeFor = async (orgId: string, c: Context) => {
-    const { timezone } = await shopMeta(db, orgId);
-    return parseRange(q(c), timezone);
+    const rawTz = c.req.query("timezone");
+    const defaultTz = rawTz ? "UTC" : (await shopMeta(db, orgId)).timezone;
+    return parseRange(q(c), defaultTz);
   };
 
   app.get(`${org}/reports`, read(async (_db, orgId) => {
@@ -104,27 +109,57 @@ export function registerReportRoutes(app: Hono, kit: AdminKit): void {
   }));
 
   app.get(`${org}/reports/overview`, read(async (_db, orgId, c) => {
-    const { timezone } = await shopMeta(db, orgId);
-    return analyticsOverview(db, orgId, parseOverviewParams(q(c), timezone));
+    const meta = await shopMeta(db, orgId);
+    return analyticsOverview(db, orgId, parseOverviewParams(q(c), meta.timezone), { meta });
   }));
 
-  reportRoute("sales", async (orgId, c) => salesOverTime(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("sales-over-time", async (orgId, c) => salesOverTimeSemantic(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("sales-by-product", async (orgId, c) => salesByProduct(db, orgId, await rangeFor(orgId, c), "product"));
-  reportRoute("sales-by-variant", async (orgId, c) => salesByProduct(db, orgId, await rangeFor(orgId, c), "variant"));
-  reportRoute("sales-by-discount", async (orgId, c) => salesByDiscount(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("sales-by-channel", async (orgId, c) => salesByChannel(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("sales", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return salesOverTime(db, orgId, range, { currency: meta.currency });
+  });
+  reportRoute("sales-over-time", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return salesOverTimeSemantic(db, orgId, range, { currency: meta.currency });
+  });
+  reportRoute("sales-by-product", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return salesByProduct(db, orgId, range, "product", { currency: meta.currency });
+  });
+  reportRoute("sales-by-variant", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return salesByProduct(db, orgId, range, "variant", { currency: meta.currency });
+  });
+  reportRoute("sales-by-discount", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return salesByDiscount(db, orgId, range, { currency: meta.currency });
+  });
+  reportRoute("sales-by-channel", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return salesByChannel(db, orgId, range, { currency: meta.currency });
+  });
   reportRoute("orders", async (orgId, c) => ordersOverTime(db, orgId, await rangeFor(orgId, c)));
   reportRoute("orders-over-time", async (orgId, c) => ordersOverTimeSemantic(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("average-order-value", async (orgId, c) => averageOrderValue(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("average-order-value", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return averageOrderValue(db, orgId, range, { currency: meta.currency });
+  });
   reportRoute("returning-customer-rate", async (orgId, c) => returningCustomerRate(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("customer-cohorts", async (orgId, c) => customerCohorts(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("customer-cohorts", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return customerCohorts(db, orgId, range, { currency: meta.currency });
+  });
   reportRoute("tax-liability", async (orgId, c) => taxLiability(db, orgId, await rangeFor(orgId, c)));
   reportRoute("sessions", async (orgId, c) => sessionsOverTime(db, orgId, await rangeFor(orgId, c)));
   reportRoute("inventory", async (orgId, c) => inventoryOnHand(db, orgId, { locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined }));
   reportRoute("inventory-value", async (orgId, c) => inventoryOnHand(db, orgId, { locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined }));
   reportRoute("conversion-funnel", async (orgId, c) => conversionFunnel(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("profit-by-product", async (orgId, c) => profitByProduct(db, orgId, await rangeFor(orgId, c)));
-  reportRoute("inventory-sell-through", async (orgId, c) => inventorySellThrough(db, orgId, await rangeFor(orgId, c)));
+  reportRoute("profit-by-product", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return profitByProduct(db, orgId, range, { currency: meta.currency });
+  });
+  reportRoute("inventory-sell-through", async (orgId, c) => {
+    const { meta, range } = await metaRangeFor(orgId, c);
+    return inventorySellThrough(db, orgId, range, { currency: meta.currency });
+  });
   reportRoute("low-stock", async (orgId) => lowStock(db, orgId));
 }

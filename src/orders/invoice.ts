@@ -1,19 +1,26 @@
 // Invoice lines and taxes are the sale as placed. Later order changes and money movements are separate,
 // so a refund doesn't reduce both the amount invoiced and the amount paid.
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { WriteError } from "../admin/input.ts";
 import { withTx, type Db } from "../db/client.ts";
-import { orderEdits, orderLines, paymentTransactions, shops } from "../db/schema.ts";
+import { orderEdits, orderLines, orders as ordersTable, paymentTransactions, shops } from "../db/schema.ts";
 import { multiplyMinor, negateMinor, subtractMinor } from "../money/money.ts";
 import { fixedDecimal } from "../format.ts";
 import { shopImageUrl } from "../fulfillment/slip-html.ts";
 import { html } from "../http/html.ts";
 import { addressLines, mailingAddress } from "./address.ts";
-import { findOrder } from "./common.ts";
 import { currentTotal } from "./edit.ts";
 import { linePrice, orderPrices, shownTaxesIncluded } from "./imported-refunds.ts";
 
 export const MAX_INVOICES = 50;
+
+type ParsedOrderRef = { kind: "number"; value: number } | { kind: "legacy"; value: bigint } | { kind: "id"; value: string };
+const parseOrderRef = (ref: string): ParsedOrderRef => {
+  if (/^\d{1,9}$/.test(ref)) return { kind: "number", value: Number(ref) };
+  if (/^\d{10,18}$/.test(ref)) return { kind: "legacy", value: BigInt(ref) };
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref)) return { kind: "id", value: ref.toLowerCase() };
+  throw new WriteError(404, "order not found");
+};
 
 // A single snapshot keeps the transaction list consistent with captured and refunded totals.
 export async function invoicesOf(db: Db, orgId: string, refs: string[], pii: boolean, origins: readonly string[]) {
@@ -27,9 +34,32 @@ export async function invoicesOf(db: Db, orgId: string, refs: string[], pii: boo
       name: store.name, logoUrl: shopImageUrl(store.logo ?? "", { orgId, origins }),
       email: pii ? store.contact ?? store.email : null, address: pii ? mailingAddress(store.address) : null,
     };
-    const orders = [];
-    for (const ref of refs) orders.push(await findOrder(tx, orgId, ref));
-    const ids = orders.map((order) => order.id);
+    const parsedRefs = refs.map(parseOrderRef);
+    const numbers = [...new Set(parsedRefs.filter((r): r is Extract<ParsedOrderRef, { kind: "number" }> => r.kind === "number").map((r) => r.value))];
+    const legacyIds = [...new Set(parsedRefs.filter((r): r is Extract<ParsedOrderRef, { kind: "legacy" }> => r.kind === "legacy").map((r) => r.value))];
+    const uuids = [...new Set(parsedRefs.filter((r): r is Extract<ParsedOrderRef, { kind: "id" }> => r.kind === "id").map((r) => r.value))];
+    const predicates = [
+      numbers.length ? inArray(ordersTable.number, numbers) : undefined,
+      legacyIds.length ? inArray(ordersTable.legacyId, legacyIds) : undefined,
+      uuids.length ? inArray(ordersTable.id, uuids) : undefined,
+    ].filter((p): p is NonNullable<typeof p> => p !== undefined);
+    const found = await tx.select().from(ordersTable).where(and(eq(ordersTable.orgId, orgId), or(...predicates)));
+    const byId = new Map<string, typeof ordersTable.$inferSelect>();
+    const byNumber = new Map<number, typeof ordersTable.$inferSelect>();
+    const byLegacy = new Map<bigint, typeof ordersTable.$inferSelect>();
+    for (const row of found) {
+      byId.set(row.id.toLowerCase(), row);
+      byNumber.set(row.number, row);
+      byLegacy.set(row.legacyId, row);
+    }
+    const orders = parsedRefs.map((ref) => {
+      const row = ref.kind === "number" ? byNumber.get(ref.value)
+        : ref.kind === "legacy" ? byLegacy.get(ref.value)
+        : byId.get(ref.value);
+      if (!row) throw new WriteError(404, "order not found");
+      return row;
+    });
+    const ids = [...new Set(orders.map((order) => order.id))];
     const lines = await tx.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, ids),
       isNull(orderLines.addedByEditId), isNull(orderLines.addedByReturnId))).orderBy(orderLines.shopifyLinePosition, orderLines.id);
     const edits = await tx.select({ orderId: orderEdits.orderId, priceDifferenceMinor: orderEdits.priceDifferenceMinor })

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
+import pg from "pg";
 import { adminRoutes } from "../admin/routes.ts";
 import { FakeStripe, beginCheckout, chargeObject, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
@@ -621,5 +622,87 @@ describe("orders API imported filter", () => {
     } finally {
       restricted.pool.off("acquire", onAcquire);
     }
+
+    // All multi-query order admin/comments GET routes run inside withReadOnlyOrgTx with zero pg.Client overlap.
+    const active = new WeakMap<pg.Client, number>();
+    let overlaps = 0;
+    const original = pg.Client.prototype.query;
+    pg.Client.prototype.query = new Proxy(original, {
+      apply(query, client: pg.Client, args) {
+        const pending = active.get(client) ?? 0;
+        if (pending) overlaps++;
+        active.set(client, pending + 1);
+        const done = () => active.set(client, active.get(client)! - 1);
+        const cb = args.at(-1);
+        if (typeof cb === "function") args[args.length - 1] = (...v: unknown[]) => { done(); return cb(...v); };
+        const res = Reflect.apply(query, client, args);
+        if (res instanceof Promise) res.then(done, done);
+        return res;
+      },
+    });
+    try {
+      for (const suffix of [
+        "/orders/1001/fulfillments?includeEvents=true",
+        "/orders/1001/fulfillment-orders",
+        "/orders/1001/packing-slip",
+        "/orders/1001/edits",
+        "/orders/1001/edit-sessions",
+        "/orders/1001/risk",
+        "/orders/1001/post-purchase-offers",
+        "/orders/1001/comments",
+      ]) {
+        const res = await rApp.request(`/admin/v1/orgs/${rShop.orgId}${suffix}`, {
+          headers: { authorization: `Bearer ${owner.key}` },
+        });
+        assert.equal(res.status, 200, suffix);
+      }
+      assert.equal(overlaps, 0);
+    } finally {
+      pg.Client.prototype.query = original;
+    }
+  });
+
+  test("GET /orders/:idOrNumber/fulfillments?includeEvents=true batch-loads events in 1 query and matches /fulfillments/:id/events", async () => {
+    const order = await mixed.place([{ variant: mixed.shop.B, quantity: 2 }]);
+    const lineId = (await mixed.t.pool.query("select id from base.cm__order_lines where org_id = $1 and order_id = $2", [mixed.shop.orgId, order.id])).rows[0].id as string;
+    const f1 = await mixed.ok("POST", `/orders/${order.number}/fulfillments`, { lines: [{ orderLineId: lineId, quantity: 1 }], trackingNumber: "TRK-EV-1" }, 201);
+    const f2 = await mixed.ok("POST", `/orders/${order.number}/fulfillments`, { lines: [{ orderLineId: lineId, quantity: 1 }], trackingNumber: "TRK-EV-2" }, 201);
+    const f1Id = f1.fulfillment.id as string;
+    const f2Id = f2.fulfillment.id as string;
+    await mixed.ok("POST", `/fulfillments/${f1Id}/events`, { status: "IN_TRANSIT", message: "Departed hub", happenedAt: "2026-12-01T10:00:00.000Z" }, 201);
+    await mixed.ok("POST", `/fulfillments/${f1Id}/events`, { status: "OUT_FOR_DELIVERY", message: "On vehicle", happenedAt: "2026-12-02T09:00:00.000Z" }, 201);
+
+    // Default and includeEvents=false omit events; invalid value returns 400.
+    const plain = await mixed.ok("GET", `/orders/${order.number}/fulfillments`, undefined);
+    assert.equal(plain.fulfillments.length, 2);
+    assert.equal("events" in plain.fulfillments[0], false);
+    const explicitFalse = await mixed.ok("GET", `/orders/${order.number}/fulfillments?includeEvents=false`, undefined);
+    assert.equal("events" in explicitFalse.fulfillments[0], false);
+    assert.equal((await mixed.admin("GET", `/orders/${order.number}/fulfillments?includeEvents=maybe`)).status, 400);
+
+    // includeEvents=true fetches all fulfillment events in a single batched query.
+    let eventQueries = 0;
+    const original = pg.Client.prototype.query;
+    pg.Client.prototype.query = new Proxy(original, {
+      apply(query, client, args) {
+        const text = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
+        if (/\bcm__fulfillment_events\b/i.test(text)) eventQueries++;
+        return Reflect.apply(query, client, args);
+      },
+    });
+    let withEvents: { fulfillments: { id: string; events: unknown[] }[] };
+    try {
+      withEvents = (await mixed.ok("GET", `/orders/${order.number}/fulfillments?includeEvents=true`, undefined)) as { fulfillments: { id: string; events: unknown[] }[] };
+    } finally {
+      pg.Client.prototype.query = original;
+    }
+    assert.equal(eventQueries, 1, `expected 1 batched fulfillment_events query, got ${eventQueries}`);
+
+    const directF1Events = (await mixed.ok("GET", `/fulfillments/${f1Id}/events`, undefined)).events;
+    const row1 = withEvents.fulfillments.find((f) => f.id === f1Id)!;
+    const row2 = withEvents.fulfillments.find((f) => f.id === f2Id)!;
+    assert.deepEqual(row1.events, directF1Events);
+    assert.equal(row1.events.length, 2);
+    assert.deepEqual(row2.events, []);
   });
 });

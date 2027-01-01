@@ -5,6 +5,7 @@ import { and, asc, eq, gt } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
 import { pageArgs, pageOf } from "../admin/paging.ts";
+import { withReadOnlyOrgTx } from "../db/client.ts";
 import { orderComments } from "../db/schema.ts";
 import { findOrder } from "./common.ts";
 
@@ -12,12 +13,12 @@ const present = (r: typeof orderComments.$inferSelect) => ({ id: r.id, orderId: 
 
 export function registerCommentRoutes(app: Hono, kit: AdminKit): void {
   const { db, org, read } = kit;
-  app.get(`${org}/orders/:idOrNumber/comments`, read(async (_db, orgId, c) => {
+  app.get(`${org}/orders/:idOrNumber/comments`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => {
     const order = await findOrder(db, orgId, c.req.param("idOrNumber") ?? "");
     const { limit, after } = pageArgs(c);
     const t = orderComments;
     const rows = await db.select().from(t).where(and(eq(t.orgId, orgId), eq(t.orderId, order.id), after ? gt(t.id, after) : undefined)).orderBy(asc(t.id)).limit(limit + 1);
     const { items, pageInfo } = pageOf(rows, limit);
     return { comments: items.map(present), pageInfo };
-  }));
+  })));
 }

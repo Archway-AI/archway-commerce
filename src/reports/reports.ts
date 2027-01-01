@@ -200,8 +200,10 @@ export const n = (v: unknown) => Number(v ?? 0);
 export type Row = Record<string, unknown>;
 export const rowsOf = async (db: Db, query: SQL) => (await db.execute<Row>(query)).rows;
 
+export type ShopMeta = { currency: string | null; timezone: string };
+
 /** Shop currency and configured IANA timezone (defaults to UTC if unset). */
-export async function shopMeta(db: Db, orgId: string): Promise<{ currency: string | null; timezone: string }> {
+export async function shopMeta(db: Db, orgId: string): Promise<ShopMeta> {
   const [row] = await rowsOf(db, sql`select currency, iana_timezone from base.cm__shops where org_id = ${orgId}`);
   const currency = (row?.currency as string | undefined) ?? null;
   const rawTz = (row?.iana_timezone as string | null | undefined) ?? null;
@@ -413,8 +415,8 @@ async function querySalesBuckets(db: Db, orgId: string, r: Range, opts?: { curre
 }
 
 /** Sales over time (v1 compatible shape: keeps `shipping_charges`). */
-export async function salesOverTime(db: Db, orgId: string, r: Range) {
-  const core = await querySalesBuckets(db, orgId, r);
+export async function salesOverTime(db: Db, orgId: string, r: Range, opts?: { currency?: string | null }) {
+  const core = await querySalesBuckets(db, orgId, r, opts);
   const v1 = (x: SalesBucket) => ({
     orders: x.orders, gross_sales: x.gross_sales, discounts: x.discounts, returns: x.returns, net_sales: x.net_sales, shipping_charges: x.shipping, taxes: x.taxes,
     ...(x.return_fees === undefined ? {} : { return_fees: x.return_fees }), total_sales: x.total_sales,
@@ -538,7 +540,7 @@ export async function salesByProduct<T extends "product" | "variant", S extends 
       ? Promise.resolve(opts.overall)
       : opts?.skipReconciliation
         ? Promise.resolve(null)
-        : querySalesBuckets(db, orgId, { ...r, interval: "total" }),
+        : querySalesBuckets(db, orgId, { ...r, interval: "total" }, opts?.currency !== undefined ? { currency: opts.currency } : undefined),
   ]);
 
   const rows = lines.map((l) => {
@@ -602,7 +604,7 @@ export async function salesByProduct<T extends "product" | "variant", S extends 
  * Sales by discount: groups orders and refunds by applied `cm__order_discounts` (code, automatic, or draft/import).
  * Refunds on discounted orders count in the period the refund happens (`f.created_at`).
  */
-export async function salesByDiscount(db: Db, orgId: string, r: Range, opts?: { overall?: OverallSalesSummary }) {
+export async function salesByDiscount(db: Db, orgId: string, r: Range, opts?: { overall?: OverallSalesSummary; currency?: string | null }) {
   const [sold, returned, distinctRows, overall] = await Promise.all([
     rowsOf(db, sql`
       with gift_products as (select id from base.cm__products where org_id = ${orgId} and is_gift_card),
@@ -762,7 +764,7 @@ export async function salesByDiscount(db: Db, orgId: string, r: Range, opts?: { 
         ((select coalesce(sum(tax_minor), 0) from s) - (select coalesce(sum(tax_minor), 0) from rf))::text as taxes`),
     opts?.overall
       ? Promise.resolve(opts.overall)
-      : salesOverTimeSemantic(db, orgId, { ...r, interval: "total" }),
+      : salesOverTimeSemantic(db, orgId, { ...r, interval: "total" }, opts?.currency !== undefined ? { currency: opts.currency } : undefined),
   ]);
 
   type DiscountRow = {
@@ -1028,7 +1030,7 @@ export async function salesByChannel(
       ? Promise.resolve(opts.overall)
       : opts?.skipReconciliation
         ? Promise.resolve(null)
-        : salesOverTimeSemantic(db, orgId, { ...r, interval: "total" }),
+        : salesOverTimeSemantic(db, orgId, { ...r, interval: "total" }, opts?.currency !== undefined ? { currency: opts.currency } : undefined),
   ]);
 
   type ChannelRow = {
@@ -1169,8 +1171,8 @@ export async function ordersOverTimeSemantic(db: Db, orgId: string, r: Range) {
 }
 
 /** Average order value: total_sales over the sales' orders, in minor units rounded half up. The same buckets and rules as the sales report. */
-export async function averageOrderValue(db: Db, orgId: string, r: Range) {
-  const sales = await salesOverTime(db, orgId, r);
+export async function averageOrderValue(db: Db, orgId: string, r: Range, opts?: { currency?: string | null }) {
+  const sales = await salesOverTime(db, orgId, r, opts);
   return {
     report: "average_order_value", money: "minor_units" as const, currency: sales.currency, ...r,
     columns: ["date", "orders", "total_sales", "average_order_value"],
@@ -1345,8 +1347,8 @@ function cohortTotals(customers: number, first: bigint, total: bigint) {
   };
 }
 
-export async function customerCohorts(db: Db, orgId: string, r: Range) {
-  const { currency } = await shopMeta(db, orgId);
+export async function customerCohorts(db: Db, orgId: string, r: Range, opts?: { currency?: string | null }) {
+  const currency = opts?.currency !== undefined ? opts.currency : (await shopMeta(db, orgId)).currency;
   const rows = await rowsOf(db, sql`
     with ranked as (
       select o.id, o.placed_at, coalesce(o.customer_id::text, lower(o.email)) as customer,
@@ -1537,8 +1539,8 @@ export async function conversionFunnel(db: Db, orgId: string, r: Range) {
  * and margin are null, never 0, so a missing cost cannot pass as a 100% margin. Totals count only products with a recorded cost in profit and margin.
  * Cost is the variant's cost now (the catalog keeps no cost history).
  */
-export async function profitByProduct(db: Db, orgId: string, r: Range) {
-  const sales = await salesByProduct(db, orgId, r, "product");
+export async function profitByProduct(db: Db, orgId: string, r: Range, opts?: { currency?: string | null }) {
+  const sales = await salesByProduct(db, orgId, r, "product", opts);
   const costs = await rowsOf(db, sql`
     select l.product_id::text as id,
       coalesce(sum(sized.qty) filter (where v.cost_minor is not null), 0)::int as units_costed,
@@ -1599,12 +1601,12 @@ export const dayNumber = (day: string) => Math.round(Date.parse(`${day}T00:00:00
  * catalog keeps no stock history, so receipts inside the period are not separated out). sell_through = sold / (sold + ending); days remaining =
  * ending stock at the period's sales pace, null when nothing sold. The window is `from`..`to`, default the 30 days ending today in the shop's zone.
  */
-export async function inventorySellThrough(db: Db, orgId: string, range: Range) {
+export async function inventorySellThrough(db: Db, orgId: string, range: Range, opts?: { currency?: string | null }) {
   const to = range.to ?? todayIn(range.timezone);
   const from = range.from ?? new Date((dayNumber(to) - 29) * 86_400_000).toISOString().slice(0, 10);
   const r: Range = { ...range, from, to, interval: "total" };
   const days = dayNumber(to) - dayNumber(from) + 1;
-  const sold = await salesByProduct(db, orgId, r, "variant");
+  const sold = await salesByProduct(db, orgId, r, "variant", opts);
   const stock = await rowsOf(db, sql`
     select v.id::text as variant_id, p.title as product_title, v.title as variant_title, v.sku,
       sum(i.on_hand + i.damaged + i.quality_control + i.safety_stock + i.other_unavailable)::int as on_hand,

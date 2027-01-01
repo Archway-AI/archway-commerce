@@ -1,7 +1,7 @@
 // Admin reads for the operator side: products with their variants, stock by variant, customers and the shop's policies. Each list is a page
 // of at most 100 in id order with `pageInfo.nextCursor` (the last id), the shape the orders list already has (src/admin/paging.ts). Customers are what an operator
 // needs to find one (name, email, marketing state); a redacted customer is listed without personal fields.
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { withReadOnlyOrgTx, withTx, type Queryable, type Tx } from "../db/client.ts";
 import { categoryFullName } from "../catalog/taxonomy-path.ts";
@@ -159,7 +159,50 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
     return previewCollectionRules(db, orgId, await readBody(c));
   }));
 
-  app.get(`${org}/products`, readPage(async (db, orgId, c) => {
+  app.get(`${org}/products`, read(async (pool, orgId, c) => {
+    const rawFields = c.req.query("fields")?.trim();
+    if (rawFields !== undefined && rawFields !== "" && rawFields !== "editor_meta") {
+      throw new WriteError(400, "fields must be editor_meta");
+    }
+    if (rawFields === "editor_meta") {
+      const rawProductId = c.req.query("productId")?.trim();
+      const productId = rawProductId ? uuid(rawProductId, "productId") : null;
+      return withReadOnlyOrgTx(pool, orgId, async () => {
+        const [vendorRows, typeRows, prevRows, nextRows] = await Promise.all([
+          pool.selectDistinct({ vendor: products.vendor }).from(products)
+            .where(and(eq(products.orgId, orgId), ne(products.vendor, "")))
+            .orderBy(asc(products.vendor)),
+          pool.selectDistinct({ productType: products.productType }).from(products)
+            .where(and(eq(products.orgId, orgId), ne(products.productType, "")))
+            .orderBy(asc(products.productType)),
+          productId
+            ? pool.select({ id: products.id, title: products.title }).from(products)
+                .where(and(
+                  eq(products.orgId, orgId),
+                  sql`(${products.createdAt}, ${products.id}) > (select p.created_at, p.id from ${products} p where p.org_id = ${orgId} and p.id = ${productId})`,
+                ))
+                .orderBy(asc(products.createdAt), asc(products.id))
+                .limit(1)
+            : Promise.resolve([]),
+          productId
+            ? pool.select({ id: products.id, title: products.title }).from(products)
+                .where(and(
+                  eq(products.orgId, orgId),
+                  sql`(${products.createdAt}, ${products.id}) < (select p.created_at, p.id from ${products} p where p.org_id = ${orgId} and p.id = ${productId})`,
+                ))
+                .orderBy(desc(products.createdAt), desc(products.id))
+                .limit(1)
+            : Promise.resolve([]),
+        ]);
+        return {
+          vendors: vendorRows.map((r) => r.vendor),
+          productTypes: typeRows.map((r) => r.productType),
+          prev: prevRows[0] ?? null,
+          next: nextRows[0] ?? null,
+        };
+      });
+    }
+    return withTx(pool, async (db) => {
     // The importer's lookup: one product by handle (null when there is none).
     const handle = c.req.query("handle");
     if (handle !== undefined) {
@@ -246,6 +289,7 @@ export function registerAdminReads(app: Hono, kit: AdminKit): void {
       })),
       pageInfo,
     };
+    }, { orgId, accessMode: "read only" });
   }));
 
   app.get(`${org}/products/:productId`, readPage(async (db, orgId, c) => {
