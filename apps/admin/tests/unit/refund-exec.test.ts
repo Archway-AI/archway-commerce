@@ -16,6 +16,7 @@ import {
   lookupOrderRefundStatus,
   parseCoordinatedRefundIntent,
   prepareCoordinatedIntentForRetry,
+  receiptRefundIds,
   reconcileApprovalReceipt,
   reconcileIntentWithOrderRefunds,
   reconcileIntentWithServerState,
@@ -1432,5 +1433,230 @@ describe("P1-4 authoritative multi-leg approval recovery (>16 legs, missing expe
       requestId: "req-interrupted-direct",
       refundIds: ["rf_gc_settled", "re_missing_provider_leg"],
     });
+  });
+
+  it("does NOT inject envelope requestId into explicit refundIds for gift-card + replacement-gift-card-only refunds (R2 Medium #3)", () => {
+    const requestId = "req-gc-repl-only-1";
+    // Real server payload when remaining === 0n: refund.id is the envelope requestId, while cm__refunds ONLY has gc_entry_1 and repl_rf_1.
+    const gcOnlyResponse = {
+      refund: {
+        id: requestId,
+        status: "succeeded",
+        refundIds: ["gc_entry_1", "repl_rf_1"],
+        legs: [
+          { refundId: "gc_entry_1", provider: "gift_card", status: "succeeded", amountMinor: "1000" },
+          { refundId: "repl_rf_1", provider: "replacement_gift_card", status: "succeeded", amountMinor: "500" },
+        ],
+        amountMinor: 1500,
+        currency: "USD",
+      },
+      refundIds: ["gc_entry_1", "repl_rf_1"],
+      legs: [
+        { refundId: "gc_entry_1", provider: "gift_card", status: "succeeded", amountMinor: "1000" },
+        { refundId: "repl_rf_1", provider: "replacement_gift_card", status: "succeeded", amountMinor: "500" },
+      ],
+    };
+
+    const classified = classifyRefundAnswer(okAnswer(gcOnlyResponse, { requestId }));
+    expect(classified.kind).toBe("settled");
+    if (classified.kind === "settled") {
+      expect(classified.refundIds).toEqual(["gc_entry_1", "repl_rf_1"]);
+      expect(classified.refundIds).not.toContain(requestId);
+    }
+
+    const receipt = {
+      legId: "return" as const,
+      label: "Step 1: Return fulfilled items",
+      idempotencyKey: "gc-repl:return",
+      status: "pending_provider" as const,
+      providerStatus: "pending",
+      refundId: requestId,
+      refundIds: ["gc_entry_1", "repl_rf_1"],
+      settlementLegs: gcOnlyResponse.legs,
+      requestId,
+      amountMinor: 1500,
+      error: null,
+      replacementCard: null,
+    };
+    expect(receiptRefundIds(receipt)).toEqual(["gc_entry_1", "repl_rf_1"]);
+    expect(receiptRefundIds(receipt)).not.toContain(requestId);
+
+    // Order refunds table has ONLY gc_entry_1 and repl_rf_1 — NO row has id === requestId!
+    const orderRefunds = [
+      { id: "gc_entry_1", stripeRefundId: null, providerRefundId: null, giftTransactionId: "tx_gc_1", status: "succeeded", amountMinor: "1000" },
+      { id: "repl_rf_1", stripeRefundId: null, providerRefundId: null, giftTransactionId: "tx_repl_1", status: "succeeded", amountMinor: "500" },
+    ];
+    const orderRefundTxs = [
+      { id: "tx_gc_1", provider: "gift_card", kind: "refund", status: "succeeded", amountMinor: "1000", stripeObjectId: "gc_entry_1", providerEventId: requestId },
+      { id: "tx_repl_1", provider: "gift_card", kind: "refund", status: "succeeded", amountMinor: "500", stripeObjectId: "gc_card_repl", providerEventId: requestId },
+    ];
+    expect(lookupOrderRefundStatus(orderRefunds, receiptRefundIds(receipt))).toBe("settled");
+
+    // Approval reconciliation with envelope outcome.detail.body ALSO settles cleanly (never stuck in pending_provider!).
+    const approval: OrderApprovalRef = {
+      id: requestId,
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Gift card + replacement refund",
+      params: { idOrNumber: "ord-gc", amountMinor: 1500 },
+      outcome: { ok: true, detail: { status: 201, body: gcOnlyResponse } },
+    };
+    const reconciled = reconcileApprovalReceipt(receipt, approval, orderRefunds, orderRefundTxs);
+    expect(reconciled.status).toBe("succeeded");
+    expect(reconciled.refundIds).toEqual(["gc_entry_1", "repl_rf_1"]);
+
+    const recovery = deriveServerRefundRecovery({
+      orderId: "ord-gc",
+      orderNumber: 4004,
+      refunds: orderRefunds,
+      refundTransactions: orderRefundTxs,
+      approvals: [approval],
+      trackedApprovalIds: new Set([requestId]),
+    });
+    expect(recovery).toHaveLength(1);
+    expect(recovery[0]).toMatchObject({
+      kind: "settled",
+      requestId,
+      refundIds: ["gc_entry_1", "repl_rf_1"],
+    });
+  });
+
+  it("honors approval.outcome.summary.refundLegCount / pendingLegCount / failedLegCount when refundPlans is omitted (R2 Medium #4)", () => {
+    // Case 1: 2-leg refund summary emitted by GET /approvals/:id via viewOf(), only 1 succeeded row visible -> MUST stay pending_provider!
+    const req2 = "apr-summary-2legs";
+    const approval2: OrderApprovalRef = {
+      id: req2,
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Two-leg split refund",
+      params: { idOrNumber: "ord-sum-2", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "pending",
+          refundLegCount: 2,
+          pendingLegCount: 1,
+          failedLegCount: 0,
+        },
+      },
+    };
+    const receipt2 = {
+      legId: "return" as const,
+      label: "Step 1: Return fulfilled items",
+      idempotencyKey: "sum-2:return",
+      status: "pending_approval" as const,
+      providerStatus: "pending_approval",
+      refundId: null,
+      requestId: req2,
+      approvalStatus: "pending" as const,
+      approvalTerminal: false,
+      amountMinor: 2500,
+      error: "Waiting for approval",
+      replacementCard: null,
+    };
+    const only1Of2Visible = [
+      { id: req2, stripeRefundId: "re_sum2_leg1", status: "succeeded", amountMinor: "1500" },
+    ];
+
+    const rec2Pending = reconcileApprovalReceipt(receipt2, approval2, only1Of2Visible);
+    expect(rec2Pending.status).toBe("pending_provider");
+    expect(rec2Pending.providerStatus).toBe("awaiting_order_record");
+
+    const srv2Pending = deriveServerRefundRecovery({
+      orderId: "ord-sum-2",
+      orderNumber: 5002,
+      refunds: only1Of2Visible,
+      approvals: [approval2],
+    });
+    expect(srv2Pending).toHaveLength(1);
+    expect(srv2Pending[0]).toMatchObject({
+      kind: "pending_provider",
+      requestId: req2,
+      providerStatus: "awaiting_order_record",
+    });
+
+    // Once both 2 legs are present and succeeded -> settles cleanly!
+    const both2Visible = [
+      ...only1Of2Visible,
+      { id: derivedRefundLegId(req2, 1), stripeRefundId: "re_sum2_leg2", status: "succeeded", amountMinor: "1000" },
+    ];
+    const rec2Settled = reconcileApprovalReceipt(receipt2, approval2, both2Visible);
+    expect(rec2Settled.status).toBe("succeeded");
+    expect(rec2Settled.refundIds).toEqual(["re_sum2_leg1", "re_sum2_leg2"]);
+
+    // Case 2: 18-leg refund summary with 17 visible succeeded rows (refundPlans omitted) -> MUST stay pending_provider!
+    const req18 = "apr-summary-18legs";
+    const approval18: OrderApprovalRef = {
+      id: req18,
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "18-leg split refund",
+      params: { idOrNumber: "ord-sum-18", amountMinor: 1800 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "pending",
+          refundLegCount: 18,
+          pendingLegCount: 1,
+          failedLegCount: 0,
+        },
+      },
+    };
+    const first17Rows = Array.from({ length: 17 }, (_, idx) => ({
+      id: idx === 0 ? req18 : derivedRefundLegId(req18, idx),
+      stripeRefundId: `re_sum18_${idx + 1}`,
+      status: "succeeded",
+      amountMinor: "100",
+    }));
+    const rec18Pending = reconcileApprovalReceipt({ ...receipt2, requestId: req18 }, approval18, first17Rows);
+    expect(rec18Pending.status).toBe("pending_provider");
+    expect(rec18Pending.providerStatus).toBe("awaiting_order_record");
+
+    const all18Rows = [
+      ...first17Rows,
+      { id: derivedRefundLegId(req18, 17), stripeRefundId: "re_sum18_18", status: "succeeded", amountMinor: "100" },
+    ];
+    const rec18Settled = reconcileApprovalReceipt({ ...receipt2, requestId: req18 }, approval18, all18Rows);
+    expect(rec18Settled.status).toBe("succeeded");
+    expect(rec18Settled.refundIds).toHaveLength(18);
+
+    // Case 3: summary.failedLegCount > 0 with 0 visible rows (or missing failed row) fails closed to failed (NEVER settled!).
+    const reqFail = "apr-summary-failed";
+    const approvalFail: OrderApprovalRef = {
+      id: reqFail,
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Failed split leg",
+      params: { idOrNumber: "ord-sum-fail", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "failed",
+          refundLegCount: 2,
+          pendingLegCount: 0,
+          failedLegCount: 1,
+        },
+      },
+    };
+    const recFailEmpty = reconcileApprovalReceipt({ ...receipt2, requestId: reqFail }, approvalFail, []);
+    expect(recFailEmpty.status).toBe("failed");
+    expect(recFailEmpty.approvalTerminal).toBe(true);
+
+    const recFailPartial = reconcileApprovalReceipt(
+      { ...receipt2, requestId: reqFail },
+      approvalFail,
+      [{ id: reqFail, stripeRefundId: "re_ok_only", status: "succeeded", amountMinor: "1500" }],
+    );
+    expect(recFailPartial.status).toBe("failed");
+    expect(recFailPartial.approvalTerminal).toBe(true);
   });
 });

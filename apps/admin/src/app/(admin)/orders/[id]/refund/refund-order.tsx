@@ -63,6 +63,7 @@ type OrderRefundSummary = OrderRefundRef;
 type Tender = { gateway: string; input: string; maxMinor: number };
 type Delivery = { cards: LegReplacementCardReceipt[]; done: boolean };
 type PendingSingleRefund = {
+  requestId?: string | null;
   refundId: string | null;
   refundIds: string[];
   legs?: RefundSettlementLeg[];
@@ -81,16 +82,48 @@ function refundKeyPrefix(orderId: string): string {
   return `ui-refund-${orderId}`;
 }
 
+function planLegIds(plan: OrderRefundPlanRef): string[] {
+  const out: string[] = [];
+  for (const id of [...plan.refundIds, ...(plan.legs?.map((leg) => leg.refundId) ?? [])]) {
+    const trimmed = id.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+function expandRefundIdsWithPlans(
+  source: { requestId?: string | null; refundId?: string | null; refundIds?: readonly string[] },
+  refundPlans: readonly OrderRefundPlanRef[] = [],
+): string[] {
+  const explicitFromSource = (source.refundIds ?? []).map((id) => id.trim()).filter(Boolean);
+  const matchTokens = new Set<string>([
+    ...(source.requestId?.trim() ? [source.requestId.trim()] : []),
+    ...explicitFromSource,
+    ...(source.refundId?.trim() ? [source.refundId.trim()] : []),
+  ]);
+  const matchedPlans = refundPlans.filter((plan) => {
+    if (source.requestId && plan.requestId === source.requestId) return true;
+    if (matchTokens.has(plan.requestId)) return true;
+    return planLegIds(plan).some((id) => matchTokens.has(id));
+  });
+  const planIds = matchedPlans.flatMap(planLegIds);
+  const envelopeOnlyRequestIds = new Set(
+    matchedPlans
+      .filter((plan) => {
+        const ids = planLegIds(plan);
+        return ids.length > 0 && !ids.includes(plan.requestId);
+      })
+      .map((plan) => plan.requestId),
+  );
+  const filteredSource = explicitFromSource.filter((id) => !envelopeOnlyRequestIds.has(id));
+  const explicit = [...new Set([...filteredSource, ...planIds])];
+  if (explicit.length > 0) return explicit;
+  return source.refundId?.trim() ? [source.refundId.trim()] : [];
+}
+
 function heldRefundIds(held: Held | null, refundPlans: readonly OrderRefundPlanRef[] = []): string[] {
   if (!held) return [];
-  const plan = held.requestId ? refundPlans.find((p) => p.requestId === held.requestId) : undefined;
-  const raw = [
-    ...(held.refundIds ?? []),
-    ...(held.refundId ? [held.refundId] : []),
-    ...(plan?.refundIds ?? []),
-    ...(plan?.legs?.map((leg) => leg.refundId) ?? []),
-  ];
-  return [...new Set(raw.filter(Boolean))];
+  return expandRefundIdsWithPlans(held, refundPlans);
 }
 
 const field = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
@@ -371,6 +404,7 @@ export function RefundOrder({
         } else if (held.deadEnd === "provider_pending") {
           const primaryId = held.refundId ?? ids[0] ?? null;
           setPendingSingleRefund({
+            requestId: held.requestId ?? null,
             refundId: primaryId,
             refundIds: ids,
             providerStatus: "pending",
@@ -411,11 +445,7 @@ export function RefundOrder({
 
   useEffect(() => {
     if (!pendingSingleRefund) return;
-    const ids = pendingSingleRefund.refundIds.length > 0
-      ? pendingSingleRefund.refundIds
-      : pendingSingleRefund.refundId
-        ? [pendingSingleRefund.refundId]
-        : [];
+    const ids = expandRefundIdsWithPlans(pendingSingleRefund, liveRefundPlans);
     if (ids.length === 0) return;
     const liveStatus = lookupOrderRefundStatus(liveRefunds, ids);
     if (liveStatus !== "settled" && liveStatus !== "failed") return;
@@ -434,7 +464,7 @@ export function RefundOrder({
       }
     });
     return () => { live = false; };
-  }, [liveRefunds, keyPrefix, pendingSingleRefund, setFeedback]);
+  }, [liveRefunds, liveRefundPlans, keyPrefix, pendingSingleRefund, setFeedback]);
 
   const picks = cards.flatMap((c) => {
     const locked = restockLock(c.status, cancelled, c.lines) !== null;
@@ -518,11 +548,10 @@ export function RefundOrder({
       for (const id of receiptRefundIds(r)) ids.add(id);
     }
     if (pendingSingleRefund) {
-      for (const id of pendingSingleRefund.refundIds) ids.add(id);
-      if (pendingSingleRefund.refundId) ids.add(pendingSingleRefund.refundId);
+      for (const id of expandRefundIdsWithPlans(pendingSingleRefund, liveRefundPlans)) ids.add(id);
     }
     return ids;
-  }, [coordinatedRun, pendingSingleRefund]);
+  }, [coordinatedRun, pendingSingleRefund, liveRefundPlans]);
 
   const serverRecoveryItems = useMemo(
     () =>
@@ -607,8 +636,9 @@ export function RefundOrder({
     const snap = await fetchLiveOrderSnapshot();
     if (!snap) return null;
     const plan = requestId ? snap.refundPlans.find((p) => p.requestId === requestId) : undefined;
-    const effectiveIds = plan
-      ? [...new Set([...refundIds, ...plan.refundIds, ...(plan.legs?.map((l) => l.refundId) ?? [])])]
+    const planIds = plan ? planLegIds(plan) : [];
+    const effectiveIds = planIds.length > 0
+      ? [...new Set([...refundIds.filter((id) => id !== requestId || planIds.includes(id)), ...planIds])]
       : refundIds;
     return {
       status: lookupOrderRefundStatus(snap.refunds, effectiveIds),
@@ -654,8 +684,8 @@ export function RefundOrder({
         }
       }
       if (pendingSingleRefund) {
-        for (const id of pendingSingleRefund.refundIds) currentRefundIds.add(id);
-        if (pendingSingleRefund.refundId) currentRefundIds.add(pendingSingleRefund.refundId);
+        for (const id of expandRefundIdsWithPlans(pendingSingleRefund, liveRefundPlans)) currentRefundIds.add(id);
+        if (pendingSingleRefund.requestId) currentApprovalIds.add(pendingSingleRefund.requestId);
       }
       setTrackedApprovalIds([...currentApprovalIds]);
       setTrackedRefundIds([...currentRefundIds]);
@@ -898,6 +928,7 @@ export function RefundOrder({
         });
       }
       setPendingSingleRefund({
+        requestId: result.answer?.requestId ?? null,
         refundId: classified.refundId,
         refundIds: ids,
         ...(classified.legs ? { legs: classified.legs } : {}),
@@ -968,6 +999,10 @@ export function RefundOrder({
   );
   const storedCards = coordinatedRun ? collectReplacementCards(coordinatedRun.outcome.receipts) : [];
   const displayedFeedback = feedback ?? (coordinatedRun ? feedbackForCoordinatedOutcome(coordinatedRun.outcome) : null);
+  const pendingSingleIds = useMemo(
+    () => (pendingSingleRefund ? expandRefundIdsWithPlans(pendingSingleRefund, liveRefundPlans) : []),
+    [pendingSingleRefund, liveRefundPlans],
+  );
   const handleStartOver = startOver || pendingSingleRefund
     ? () => {
         sharedStore.set(keyPrefix, null);
@@ -1020,10 +1055,10 @@ export function RefundOrder({
             </div>
           </div>
           <p className="text-xs text-muted">{pendingSingleRefund.message}</p>
-          {pendingSingleRefund.refundIds.length > 0 ? (
+          {pendingSingleIds.length > 0 ? (
             <p className="text-xs text-muted">
-              {pendingSingleRefund.refundIds.length > 1 ? "Refund IDs: " : "Refund ID: "}
-              <code className="font-mono text-fg">{pendingSingleRefund.refundIds.join(", ")}</code>
+              {pendingSingleIds.length > 1 ? "Refund IDs: " : "Refund ID: "}
+              <code className="font-mono text-fg">{pendingSingleIds.join(", ")}</code>
             </p>
           ) : pendingSingleRefund.refundId ? (
             <p className="text-xs text-muted">

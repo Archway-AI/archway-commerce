@@ -156,4 +156,93 @@ describe("GET /approvals order-scoped and target-scoped filtering beyond 200 sto
     const emptyTargetId = await w.admin("GET", "/approvals?status=all&targetId=", undefined, ownerKey);
     assert.equal(emptyTargetId.status, 400);
   });
+
+  test("resolves short Shopify GIDs against orders.legacyId (never orders.number) and #<number> against orders.number", async () => {
+    const orderByNumber = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+    const orderByShortLegacy = await w.place([{ variant: w.shop.B, quantity: 1 }]);
+
+    // Force orderByShortLegacy.legacy_id to collide numerically with orderByNumber.number (1-9 digits).
+    const shortLegacyId = orderByNumber.number;
+    assert.notEqual(orderByShortLegacy.number, shortLegacyId);
+    await w.t.pool.query(
+      "update base.cm__orders set legacy_id = $1 where org_id = $2 and id = $3",
+      [shortLegacyId, w.shop.orgId, orderByShortLegacy.id],
+    );
+
+    const reqNumberHash = randomUUIDv7();
+    const reqNumberPlain = randomUUIDv7();
+    const reqShortGid = randomUUIDv7();
+    const reqShortLegacyOrderUuid = randomUUIDv7();
+    const futureExpiry = new Date(Date.now() + 7 * 86_400_000);
+    const now = new Date();
+    const requester = JSON.stringify({ kind: "person", id: "staff-1", display: "Staff", role: "staff", orgId: w.shop.orgId });
+
+    await w.t.pool.query(
+      `insert into base.cm__gov_requests
+        (org_id, id, action, params, params_sha256, moves_money, level, requester, requester_id, idempotency_key, status, executor, reason, expires_at, created_at, updated_at)
+       values
+        ($1, $2, 'cm.payment.refund', $3::jsonb, $4, true, 1, $5::jsonb, 'staff-1', $6, 'pending', 'commerce', 'hash number ref', $7, $8, $8),
+        ($1, $9, 'cm.payment.refund', $10::jsonb, $11, true, 1, $5::jsonb, 'staff-1', $12, 'pending', 'commerce', 'plain number ref', $7, $8, $8),
+        ($1, $13, 'cm.payment.refund', $14::jsonb, $15, true, 1, $5::jsonb, 'staff-1', $16, 'pending', 'commerce', 'short gid ref', $7, $8, $8),
+        ($1, $17, 'cm.payment.refund', $18::jsonb, $19, true, 1, $5::jsonb, 'staff-1', $20, 'pending', 'commerce', 'uuid ref for short legacy order', $7, $8, $8)`,
+      [
+        w.shop.orgId,
+        reqNumberHash, JSON.stringify({ idOrNumber: `#${orderByNumber.number}`, amountMinor: 100 }), randomUUID(), requester, `k-${reqNumberHash}`, futureExpiry, now,
+        reqNumberPlain, JSON.stringify({ idOrNumber: String(orderByNumber.number), amountMinor: 150 }), randomUUID(), `k-${reqNumberPlain}`,
+        reqShortGid, JSON.stringify({ idOrNumber: `gid://shopify/Order/${shortLegacyId}`, amountMinor: 200 }), randomUUID(), `k-${reqShortGid}`,
+        reqShortLegacyOrderUuid, JSON.stringify({ orderId: orderByShortLegacy.id, amountMinor: 250 }), randomUUID(), `k-${reqShortLegacyOrderUuid}`,
+      ],
+    );
+
+    // gid://shopify/Order/<shortLegacyId> MUST resolve to orderByShortLegacy (via legacyId), NOT orderByNumber (via number)!
+    const byShortGid = await w.admin(
+      "GET",
+      `/approvals?status=all&action=cm.payment.refund&orderId=${encodeURIComponent(`gid://shopify/Order/${shortLegacyId}`)}`,
+      undefined,
+      ownerKey,
+    );
+    assert.equal(byShortGid.status, 200, JSON.stringify(byShortGid.json));
+    assert.deepEqual(
+      (byShortGid.json.approvals as { id: string }[]).map((a) => a.id).sort(),
+      [reqShortGid, reqShortLegacyOrderUuid].sort(),
+    );
+
+    // #<orderNumber> MUST resolve directly to orders.number and match both #<number> and plain <number> approvals!
+    const byHashNumber = await w.admin(
+      "GET",
+      `/approvals?status=all&action=cm.payment.refund&orderId=${encodeURIComponent(`#${orderByNumber.number}`)}`,
+      undefined,
+      ownerKey,
+    );
+    assert.equal(byHashNumber.status, 200, JSON.stringify(byHashNumber.json));
+    assert.deepEqual(
+      (byHashNumber.json.approvals as { id: string }[]).map((a) => a.id).sort(),
+      [reqNumberHash, reqNumberPlain].sort(),
+    );
+
+    // targetId with #<number> and short Shopify GID follows the same exact routing.
+    const byTargetHash = await w.admin(
+      "GET",
+      `/approvals?status=all&targetId=${encodeURIComponent(`#${orderByNumber.number}`)}`,
+      undefined,
+      ownerKey,
+    );
+    assert.equal(byTargetHash.status, 200);
+    assert.deepEqual(
+      (byTargetHash.json.approvals as { id: string }[]).map((a) => a.id).sort(),
+      [reqNumberHash, reqNumberPlain].sort(),
+    );
+
+    const byTargetShortGid = await w.admin(
+      "GET",
+      `/approvals?status=all&targetId=${encodeURIComponent(`gid://shopify/Order/${shortLegacyId}`)}`,
+      undefined,
+      ownerKey,
+    );
+    assert.equal(byTargetShortGid.status, 200);
+    assert.deepEqual(
+      (byTargetShortGid.json.approvals as { id: string }[]).map((a) => a.id).sort(),
+      [reqShortGid, reqShortLegacyOrderUuid].sort(),
+    );
+  });
 });

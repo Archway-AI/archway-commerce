@@ -152,13 +152,12 @@ function parseRefundIdList(raw: unknown): string[] {
 }
 
 function collectRefundIds(
-  refundId: string | null,
   rawIds: readonly string[],
   legs: readonly RefundSettlementLeg[],
 ): string[] {
   if (rawIds.length === 0 && legs.length === 0) return [];
   const ids: string[] = [];
-  for (const id of [...rawIds, ...legs.map((l) => l.refundId), ...(refundId ? [refundId] : [])]) {
+  for (const id of [...rawIds, ...legs.map((l) => l.refundId)]) {
     if (id && !ids.includes(id)) ids.push(id);
   }
   return ids;
@@ -243,7 +242,7 @@ export function inspectRefundPayload(data: unknown): RefundPayloadInspection {
   if (!refundRecord && legs.length === 0 && rawIds.length === 0) return { kind: "not_refund" };
 
   const refundId = nonEmptyString(refundRecord?.id) ?? nonEmptyString(record.id) ?? rawIds[0] ?? legs[0]?.refundId ?? null;
-  const refundIds = collectRefundIds(refundId, rawIds, legs);
+  const refundIds = collectRefundIds(rawIds, legs);
 
   if (refundRecord && "status" in refundRecord && refundRecord.status !== undefined) {
     return classifyRefundStatusValue(refundRecord.status, refundId, record, refundRecord, refundIds, legs);
