@@ -152,11 +152,44 @@ const PENDING_STATUSES = new Set([
   "settling", "settlement_pending", "authorizing", "pendingsettlement", "capturedpendingsettlement",
   "pending_settlement",
 ]);
-const PENDING_PROVIDER_STATUSES = new Set([
-  "pending", "processing", "submitted_for_settlement", "settling", "settlement_pending",
-  "authorizing", "pendingsettlement", "capturedpendingsettlement", "pending_settlement",
-  "pending_provider", "requires_action", "requires_capture", "requires_confirmation",
-  "reconciling", "queued", "in_progress", "submitted", "open", "action", "unknown",
+const NON_TERMINAL_PROVIDER_STATUSES = new Set([
+  "pending",
+  "processing",
+  "submitted",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "pendingsettlement",
+  "capturedpendingsettlement",
+  "pending_settlement",
+  "pending_provider",
+  "created",
+  "saved",
+  "approved",
+  "payer_action_required",
+  "authorizing",
+  "open",
+  "action",
+  "requires_action",
+  "requires_capture",
+  "requires_confirmation",
+  "requires_payment_method",
+  "reconciling",
+  "queued",
+  "in_progress",
+  "unknown",
+]);
+const CONFIRMED_FAILED_PROVIDER_STATUSES = new Set([
+  "failed",
+  "declined",
+  "denied",
+  "error",
+  "refused",
+  "rejected",
+  "expired",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
 ]);
 const CAPTURE_POSITIVE_STATUSES = new Set(["paid", "partially_paid", "captured"]);
 const VOID_POSITIVE_STATUSES = new Set(["voided"]);
@@ -362,6 +395,9 @@ function scanPayload(root: Record<string, unknown>, action: string): PayloadScan
     if (ctx === "root" || ctx === "wrapper" || ctx === "financial" || ctx === "async") {
       inspectStatusValue(obj.status, `${prefix}status`, ctx, false);
       inspectStatusValue(obj.state, `${prefix}state`, ctx, false);
+      if ((ctx === "root" || ctx === "wrapper") && typeof obj.outcome === "string") {
+        inspectStatusValue(obj.outcome, `${prefix}outcome`, ctx, false);
+      }
     } else if (ctx === "order") {
       const orderStatus = lowerString(obj.status);
       if (orderStatus && FAILED_STATUSES.has(orderStatus)) noteRefused(`${prefix}status=${orderStatus}`);
@@ -463,6 +499,7 @@ function reconciliationContradictions(fields: {
   checkoutReleased: boolean | undefined;
 }): string[] {
   const { resolved, resolutionStatus, resolution, state, providerStatus, nextDueAt, checkoutReleased } = fields;
+  const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const contradictions: string[] = [];
   if (resolved === true) {
     if (resolutionStatus !== "resolved") contradictions.push(`resolved=true with resolutionStatus=${resolutionStatus ?? "missing"}`);
@@ -476,16 +513,61 @@ function reconciliationContradictions(fields: {
         contradictions.push(`resolved=true with state=${state} (expected ${expectedState} for resolution=${resolution})`);
       }
     }
-    if (providerStatus !== null && PENDING_PROVIDER_STATUSES.has(providerStatus)) {
-      contradictions.push(`resolved=true with pending providerStatus=${providerStatus}`);
+    if (providerStatus === null) {
+      contradictions.push("resolved=true with missing providerStatus");
+    } else if (NON_TERMINAL_PROVIDER_STATUSES.has(providerStatus)) {
+      contradictions.push(`resolved=true with non-terminal providerStatus=${providerStatus}`);
+    } else if (state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(providerStatus)) {
+      contradictions.push(`resolved=true with state=confirmed and failed providerStatus=${providerStatus}`);
     }
-  } else {
-    if (resolved === false && resolutionStatus === "resolved") {
+  } else if (resolved === false) {
+    if (resolutionStatus === "resolved") {
       contradictions.push("resolved=false with resolutionStatus=resolved");
     }
-    if (checkoutReleased === false && resolutionStatus === "resolved") {
-      contradictions.push("checkoutReleased=false with resolutionStatus=resolved");
+    if (state === "confirmed" || state === "refused") {
+      contradictions.push(`resolved=false with terminal state=${state}`);
     }
+    switch (resolutionStatus) {
+      case "ownership_bound_pending":
+      case "provider_pending":
+        if (state !== "reconciling") {
+          contradictions.push(`resolutionStatus=${resolutionStatus} requires state=reconciling (got ${state ?? "missing"})`);
+        }
+        if (!hasNextDueAt) {
+          contradictions.push(`resolutionStatus=${resolutionStatus} requires non-null nextDueAt`);
+        }
+        break;
+      case "checkout_release_pending":
+        if (state !== "reconciling") {
+          contradictions.push(`resolutionStatus=checkout_release_pending requires state=reconciling (got ${state ?? "missing"})`);
+        }
+        if (!hasNextDueAt) {
+          contradictions.push("resolutionStatus=checkout_release_pending requires non-null nextDueAt");
+        }
+        if (checkoutReleased !== false) {
+          contradictions.push("resolutionStatus=checkout_release_pending requires checkoutReleased=false");
+        }
+        break;
+      case "provider_failed":
+        if (state !== "needs_manual_resolution") {
+          contradictions.push(`resolutionStatus=provider_failed requires state=needs_manual_resolution (got ${state ?? "missing"})`);
+        }
+        if (nextDueAt !== null) {
+          contradictions.push(`resolutionStatus=provider_failed requires nextDueAt=null (got ${String(nextDueAt)})`);
+        }
+        break;
+      case "local_settlement_pending":
+        if (state !== "reconciling" && state !== "needs_manual_resolution") {
+          contradictions.push(`resolutionStatus=local_settlement_pending requires state=reconciling|needs_manual_resolution (got ${state ?? "missing"})`);
+        } else if (state === "reconciling" && !hasNextDueAt) {
+          contradictions.push("resolutionStatus=local_settlement_pending with state=reconciling requires non-null nextDueAt");
+        } else if (state === "needs_manual_resolution" && nextDueAt !== null) {
+          contradictions.push(`resolutionStatus=local_settlement_pending with state=needs_manual_resolution requires nextDueAt=null (got ${String(nextDueAt)})`);
+        }
+        break;
+    }
+  } else if (checkoutReleased === false && resolutionStatus === "resolved") {
+    contradictions.push("checkoutReleased=false with resolutionStatus=resolved");
   }
   return contradictions;
 }
@@ -969,13 +1051,18 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
   const resourceKind = lowerString(summary.resourceKind);
   const hasResourceId = summary.hasResourceId;
   const resolution = lowerString(summary.resolution);
-  const state = lowerString(summary.state) ?? lowerString(summary.status);
+  const summaryStatus = lowerString(summary.status);
+  const state = lowerString(summary.state) ?? summaryStatus;
   const resolutionStatus = lowerString(summary.resolutionStatus);
   const resolved = typeof summary.resolved === "boolean" ? summary.resolved : null;
   const providerStatus = lowerString(summary.providerStatus);
   const nextDueAt = summary.nextDueAt;
   const hasNextDueAt = nextDueAt !== null && nextDueAt !== undefined;
   const checkoutReleased = typeof summary.checkoutReleased === "boolean" ? summary.checkoutReleased : undefined;
+
+  if (summaryStatus === "failed") {
+    return { outcome: "refused" };
+  }
 
   const contradictions = reconciliationContradictions({
     resolved,
@@ -995,6 +1082,9 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
   }
 
   if (resolutionStatus && FAILED_STATUSES.has(resolutionStatus)) {
+    return { outcome: "refused" };
+  }
+  if (summaryStatus && FAILED_STATUSES.has(summaryStatus) && !(summaryStatus === "refused" && resolved === true && state === "refused")) {
     return { outcome: "refused" };
   }
   if (state === "refused" && resolved !== true) {
@@ -1024,8 +1114,9 @@ function classifyReconciliationSummary(summary: Record<string, unknown>): Approv
     && resolution !== null
     && isReconciliationResolution(resolution)
     && state === RESOLVED_STATE_BY_RESOLUTION[resolution]
-    && "providerStatus" in summary
-    && (providerStatus === null || !PENDING_PROVIDER_STATUSES.has(providerStatus))
+    && providerStatus !== null
+    && !NON_TERMINAL_PROVIDER_STATUSES.has(providerStatus)
+    && !(state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(providerStatus))
   ) {
     return { outcome: "applied" };
   }

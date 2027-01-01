@@ -18,7 +18,7 @@
 //      before that never showed one, so nothing is lost when the code is made late.
 // Re-running a request whose plan exists skips step 1 and returns the stored answer once step 3 is done.
 import { createHash, randomUUIDv7 } from "node:crypto";
-import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { returnCapacity } from "../returns/packages.ts";
 import { claimsReturnedUnits } from "../returns/claims.ts";
 import { withTx } from "../db/client.ts";
@@ -939,6 +939,8 @@ export function projectRefundPlanView(row: {
   };
 }
 
+const TERMINAL_FAILED_GOV_STATUSES = ["failed", "rejected", "expired", "closed"] as const;
+
 /** Authoritative planned refund legs for an order, used by Admin recovery instead of guessing derived IDs. */
 export async function refundPlansForOrder(db: Queryable, orgId: string, orderId: string): Promise<OrderRefundPlanView[]> {
   const rows = await db
@@ -949,7 +951,15 @@ export async function refundPlansForOrder(db: Queryable, orgId: string, orderId:
       createdAt: refundPlans.createdAt,
     })
     .from(refundPlans)
-    .where(and(eq(refundPlans.orgId, orgId), eq(refundPlans.orderId, orderId)))
+    .leftJoin(
+      govRequests,
+      and(eq(govRequests.orgId, refundPlans.orgId), eq(govRequests.id, refundPlans.requestId)),
+    )
+    .where(and(
+      eq(refundPlans.orgId, orgId),
+      eq(refundPlans.orderId, orderId),
+      or(isNull(govRequests.status), notInArray(govRequests.status, [...TERMINAL_FAILED_GOV_STATUSES])),
+    ))
     .orderBy(asc(refundPlans.createdAt), asc(refundPlans.requestId));
   return rows.map(projectRefundPlanView);
 }

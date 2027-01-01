@@ -212,6 +212,36 @@ describe("operator MCP server", () => {
     assert.ok(JSON.stringify(listed).includes('"createdAt"') && JSON.stringify(listed).includes('"expiresAt"'), "the list keeps createdAt and expiresAt");
   });
 
+  test("a non-PII agent polling commerce_approval_status on an approved refund sees applied via preserved outcome.summary without leaking PII", async () => {
+    await w.setRules({ "cm.payment.refund": { level: 3 } });
+    const order = await w.paidOrder();
+    assert.ok(order.email);
+    const buyerEmail = order.email;
+    const privateReason = "Buyer Grace Hopper called about shipping box";
+    const asked = result(await client.callTool({ name: "cm_payment_refund", arguments: { idempotencyKey: key(), idOrNumber: String(order.number), amountMinor: 100, reason: privateReason } }));
+    assert.equal(asked.outcome, "pending_approval", JSON.stringify(asked));
+    const approved = await w.asPerson("owner", "POST", `/approvals/${asked.approval.id}/approve`, { note: "Verified with Grace" });
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    const polled = result(await client.callTool({ name: "commerce_approval_status", arguments: { id: asked.approval.id } }));
+    assert.deepEqual([polled.outcome, polled.status], ["applied", "executed"], JSON.stringify(polled));
+    assert.deepEqual(polled.result, {
+      ok: true,
+      summary: {
+        httpStatus: 201,
+        resourceKind: "refund",
+        hasResourceId: true,
+        status: "succeeded",
+        refundLegCount: 1,
+        pendingLegCount: 0,
+        failedLegCount: 0,
+      },
+    });
+    const serialized = JSON.stringify(polled);
+    for (const secret of [privateReason, "Grace Hopper", "Verified with Grace", buyerEmail]) {
+      assert.equal(serialized.includes(secret), false, `approval status leaked ${secret}`);
+    }
+  });
+
   const canariesPlanted: string[] = [];
   test("every governed action's stored params, listed over MCP: a canary in each text field is hidden from the agent without the scope and shown to a person", async () => {
     for (const [i, action] of (Object.keys(ACTIONS) as ActionName[]).entries()) {
@@ -321,9 +351,10 @@ describe("operator MCP server", () => {
   test("a refund is pending for an agent even when policy would let it run, and money does not move", async () => {
     await w.setRules({ "cm.payment.refund": { level: 3 } });
     const order = await w.paidOrder();
+    const refundCallsBefore = w.stripe.refundCalls.length;
     const r = result(await client.callTool({ name: "cm_payment_refund", arguments: { idempotencyKey: key(), idOrNumber: String(order.number), amountMinor: 100, reason: "late" } }));
     assert.equal(r.outcome, "pending_approval", JSON.stringify(r));
-    assert.equal(w.stripe.refundCalls.length, 0);
+    assert.equal(w.stripe.refundCalls.length, refundCallsBefore);
     const [row] = (await w.asPerson("owner", "GET", "/approvals?status=pending")).json.approvals.filter((a: Json) => a.id === r.approval.id);
     assert.deepEqual([row.action, row.movesMoney, row.status], ["cm.payment.refund", true, "pending"]);
   });

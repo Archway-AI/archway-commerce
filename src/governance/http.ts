@@ -102,6 +102,7 @@ const SUMMARY_STATUSES: ReadonlySet<string> = new Set([
   "declined",
   "refused",
   "processing",
+  "requires_action",
   "reconciling",
   "needs_manual_resolution",
   "confirmed",
@@ -166,7 +167,11 @@ const SUMMARY_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
   "captured",
   "denied",
   "created",
+  "saved",
+  "approved",
+  "payer_action_required",
   "refused",
+  "rejected",
   "error",
   "submitted_for_settlement",
   "settling",
@@ -219,6 +224,13 @@ const SUMMARY_FAILED_LEG_STATUSES: ReadonlySet<string> = new Set([
   "expired",
 ]);
 
+const SUMMARY_RESOURCE_KINDS: ReadonlySet<string> = new Set([
+  "order",
+  "refund",
+  "payment",
+  "reconciliation",
+]);
+
 const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 const PAYMENT_BODY_KEYS = ["payment", "payments", "capture", "captures", "void", "voids", "transaction", "transactions"] as const;
@@ -251,6 +263,9 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
 
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
 const hasAnyId = (obj: Record<string, unknown>, keys: readonly string[]): boolean =>
   keys.some((key) => isNonEmptyString(obj[key]));
 
@@ -258,6 +273,86 @@ function normalizedAllowlisted(value: unknown, allowed: ReadonlySet<string>): st
   if (typeof value !== "string") return undefined;
   const norm = value.trim().toLowerCase();
   return allowed.has(norm) ? norm : undefined;
+}
+
+function hasBodyError(body: Record<string, unknown>): boolean {
+  const err = body.error;
+  if (err !== undefined && err !== null && err !== false) {
+    if (typeof err !== "string" || err.trim().length > 0) return true;
+  }
+  if (Array.isArray(body.errors) && body.errors.length > 0) return true;
+  if (Array.isArray(body.userErrors) && body.userErrors.length > 0) return true;
+  return false;
+}
+
+/**
+ * Strictly allowlists safe, non-PII execution summary fields (closed enums, booleans, bounded integers, and ISO-8601 UTC timestamps).
+ * Strips every other property so raw strings, emails, notes, addresses, or once-only secrets can never pass through.
+ */
+export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const summary: OutcomeSummary = {};
+
+  if (typeof value.httpStatus === "number" && Number.isInteger(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599) {
+    summary.httpStatus = value.httpStatus;
+  }
+  const resourceKind = normalizedAllowlisted(value.resourceKind, SUMMARY_RESOURCE_KINDS);
+  if (resourceKind !== undefined) {
+    summary.resourceKind = resourceKind as OutcomeSummaryResourceKind;
+  }
+  if (typeof value.hasResourceId === "boolean") {
+    summary.hasResourceId = value.hasResourceId;
+  }
+  const financialStatus = normalizedAllowlisted(value.financialStatus, SUMMARY_FINANCIAL_STATUSES);
+  if (financialStatus !== undefined) {
+    summary.financialStatus = financialStatus;
+  }
+  const status = normalizedAllowlisted(value.status, SUMMARY_STATUSES);
+  if (status !== undefined) {
+    summary.status = status;
+  }
+  if (isNonNegativeInt(value.refundLegCount)) {
+    summary.refundLegCount = value.refundLegCount;
+  }
+  if (isNonNegativeInt(value.pendingLegCount)) {
+    summary.pendingLegCount = value.pendingLegCount;
+  }
+  if (isNonNegativeInt(value.failedLegCount)) {
+    summary.failedLegCount = value.failedLegCount;
+  }
+  const resolution = normalizedAllowlisted(value.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
+  if (resolution !== undefined) {
+    summary.resolution = resolution;
+  }
+  const state = normalizedAllowlisted(value.state, SUMMARY_RECONCILIATION_STATES);
+  if (state !== undefined) {
+    summary.state = state;
+  }
+  const resolutionStatus = normalizedAllowlisted(value.resolutionStatus, SUMMARY_RESOLUTION_STATUSES);
+  if (resolutionStatus !== undefined) {
+    summary.resolutionStatus = resolutionStatus;
+  }
+  if (typeof value.resolved === "boolean") {
+    summary.resolved = value.resolved;
+  }
+  if (value.providerStatus === null) {
+    summary.providerStatus = null;
+  } else {
+    const providerStatus = normalizedAllowlisted(value.providerStatus, SUMMARY_PROVIDER_STATUSES);
+    if (providerStatus !== undefined) {
+      summary.providerStatus = providerStatus;
+    }
+  }
+  if (value.nextDueAt === null) {
+    summary.nextDueAt = null;
+  } else if (typeof value.nextDueAt === "string" && SUMMARY_ISO_RE.test(value.nextDueAt) && Number.isFinite(Date.parse(value.nextDueAt))) {
+    summary.nextDueAt = value.nextDueAt;
+  }
+  if (typeof value.checkoutReleased === "boolean") {
+    summary.checkoutReleased = value.checkoutReleased;
+  }
+
+  return Object.keys(summary).length > 0 ? summary : undefined;
 }
 
 function hasPaymentResourceIds(body: Record<string, unknown>): boolean {
@@ -340,10 +435,13 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       summary.financialStatus = financialStatus;
     }
 
-    if (body.ok === false || body.success === false || body.applied === false) {
+    if (body.ok === false || body.success === false || body.applied === false || hasBodyError(body)) {
       summary.status = "failed";
     } else {
-      const status = normalizedAllowlisted(refund?.status ?? payment?.status ?? body.status ?? body.state, SUMMARY_STATUSES);
+      const status = normalizedAllowlisted(
+        refund?.status ?? payment?.status ?? body.status ?? body.state ?? body.outcome,
+        SUMMARY_STATUSES,
+      );
       if (status !== undefined) {
         summary.status = status;
       }
@@ -388,7 +486,7 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       } else if (isNonEmptyString(body.providerStatus)) {
         summary.providerStatus = normalizedAllowlisted(body.providerStatus, SUMMARY_PROVIDER_STATUSES) ?? "unknown";
       }
-      if (typeof body.nextDueAt === "string" && SUMMARY_ISO_RE.test(body.nextDueAt)) {
+      if (typeof body.nextDueAt === "string" && SUMMARY_ISO_RE.test(body.nextDueAt) && Number.isFinite(Date.parse(body.nextDueAt))) {
         summary.nextDueAt = body.nextDueAt;
       } else if (body.nextDueAt === null) {
         summary.nextDueAt = null;

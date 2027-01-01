@@ -603,6 +603,331 @@ describe("payment reconciliation helpers", () => {
     );
     expect(validResolved).not.toBeNull();
     expect(isResolutionFullyResolved(validResolved!)).toBe(true);
+  });
+
+  it("enforces the canonical server/CLI/MCP reconciliation contract across all resolution, state, providerStatus, and pending-branch invariants (R2 High #2)", () => {
+    const baseResolved = {
+      ok: true as const,
+      operationId: "op-canon-1",
+      resolution: "confirm" as const,
+      state: "confirmed" as const,
+      resolutionStatus: "resolved" as const,
+      resolved: true,
+      providerStatus: "settled" as string | null,
+      nextDueAt: null as string | null,
+    };
+
+    // 1. Unknown/arbitrary resolution values must be rejected in BOTH parser and contradiction checker.
+    for (const badResolution of ["override", "force_resolve", "unknown", ""]) {
+      const payload = { ...baseResolved, resolution: badResolution };
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), badResolution).toBeNull();
+      expect(reconciliationResponseContradiction(payload), badResolution).not.toBeNull();
+    }
+
+    // 2. resolution <-> state consistency when resolved === true.
+    const mismatchedResolutionStates: unknown[] = [
+      { ...baseResolved, resolution: "confirm", state: "refused" },
+      { ...baseResolved, resolution: "bind_candidate", state: "refused" },
+      { ...baseResolved, resolution: "refund_or_void", state: "confirmed", providerStatus: "voided" },
+      { ...baseResolved, resolution: "mark_failed", state: "confirmed", providerStatus: "declined" },
+    ];
+    for (const payload of mismatchedResolutionStates) {
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), JSON.stringify(payload)).toBeNull();
+      expect(reconciliationResponseContradiction(payload as Parameters<typeof reconciliationResponseContradiction>[0])).not.toBeNull();
+    }
+
+    // 3. resolved === true rejects providerStatus === null.
+    const nullProviderStatus = { ...baseResolved, providerStatus: null };
+    expect(parseResolveReconciliationResponse(nullProviderStatus, "op-canon-1")).toBeNull();
+    expect(reconciliationResponseContradiction(nullProviderStatus)).not.toBeNull();
+
+    // 4. resolved === true rejects every canonical NON_TERMINAL_PROVIDER_STATUSES value (case-insensitively).
+    const nonTerminalStatuses = [
+      "pending",
+      "processing",
+      "submitted",
+      "submitted_for_settlement",
+      "settling",
+      "settlement_pending",
+      "pendingsettlement",
+      "capturedpendingsettlement",
+      "pending_settlement",
+      "pending_provider",
+      "created",
+      "saved",
+      "approved",
+      "payer_action_required",
+      "authorizing",
+      "action",
+      "open",
+      "requires_action",
+      "requires_capture",
+      "requires_confirmation",
+      "requires_payment_method",
+      "reconciling",
+      "queued",
+      "in_progress",
+      "unknown",
+      "SUBMITTED_FOR_SETTLEMENT",
+      "PendingSettlement",
+      "PAYER_ACTION_REQUIRED",
+    ];
+    for (const status of nonTerminalStatuses) {
+      const payload = { ...baseResolved, providerStatus: status };
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), status).toBeNull();
+      expect(reconciliationResponseContradiction(payload), status).not.toBeNull();
+    }
+
+    // 5. resolved === true + state === "confirmed" rejects every CONFIRMED_FAILED_PROVIDER_STATUSES value...
+    const confirmedFailedStatuses = [
+      "failed",
+      "declined",
+      "denied",
+      "error",
+      "refused",
+      "rejected",
+      "expired",
+      "settlement_declined",
+      "processor_declined",
+      "gateway_rejected",
+    ];
+    for (const status of confirmedFailedStatuses) {
+      const payload = { ...baseResolved, state: "confirmed" as const, providerStatus: status };
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), status).toBeNull();
+      expect(reconciliationResponseContradiction(payload), status).not.toBeNull();
+    }
+    // ...but ALLOWS "voided" on state === "confirmed" (confirming a void / order_void)!
+    const confirmedVoid = parseResolveReconciliationResponse(
+      { ...baseResolved, resolution: "confirm", state: "confirmed", providerStatus: "voided" },
+      "op-canon-1",
+    );
+    expect(confirmedVoid).not.toBeNull();
+    expect(isResolutionFullyResolved(confirmedVoid!)).toBe(true);
+
+    // Valid resolved refund_or_void and mark_failed responses with state="refused" parse cleanly.
+    for (const validRefused of [
+      { ...baseResolved, resolution: "refund_or_void", state: "refused", providerStatus: "voided", checkoutReleased: true },
+      { ...baseResolved, resolution: "mark_failed", state: "refused", providerStatus: "declined" },
+      { ...baseResolved, resolution: "bind_candidate", state: "confirmed", providerStatus: "succeeded" },
+    ]) {
+      const parsed = parseResolveReconciliationResponse(validRefused, "op-canon-1");
+      expect(parsed, JSON.stringify(validRefused)).not.toBeNull();
+      expect(isResolutionFullyResolved(parsed!), JSON.stringify(validRefused)).toBe(true);
+    }
+
+    // 6. resolved === false invariants across all pending resolutionStatus values.
+    const invalidUnresolvedPayloads: unknown[] = [
+      // Terminal state="confirmed" with resolved=false
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      // ownership_bound_pending / provider_pending require state="reconciling" AND non-null nextDueAt
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "bind_candidate",
+        state: "needs_manual_resolution",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "processing",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "processing",
+        nextDueAt: null,
+      },
+      // checkout_release_pending requires state="reconciling", nextDueAt!==null, AND checkoutReleased===false
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "needs_manual_resolution",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+        checkoutReleased: false,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: null,
+        checkoutReleased: false,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      // provider_failed requires state="needs_manual_resolution" AND nextDueAt===null
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      // local_settlement_pending forbids reconciling+null nextDueAt and needs_manual_resolution+non-null nextDueAt
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+    ];
+    for (const payload of invalidUnresolvedPayloads) {
+      expect(parseResolveReconciliationResponse(payload, "op-canon-1"), JSON.stringify(payload)).toBeNull();
+    }
+
+    // Valid unresolved responses across all 5 non-resolved resolutionStatus values parse cleanly.
+    const validUnresolvedPayloads = [
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "bind_candidate",
+        state: "reconciling",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "submitted_for_settlement",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "voided",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+        checkoutReleased: false,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "bind_candidate",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "failed",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: "2026-12-20T18:00:00.000Z",
+      },
+      {
+        ok: true,
+        operationId: "op-canon-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "paid",
+        nextDueAt: null,
+      },
+    ];
+    for (const payload of validUnresolvedPayloads) {
+      const parsed = parseResolveReconciliationResponse(payload, "op-canon-1");
+      expect(parsed, JSON.stringify(payload)).not.toBeNull();
+      expect(isResolutionFullyResolved(parsed!), JSON.stringify(payload)).toBe(false);
+    }
 
     // normalizeReconciliationCounts and reconcileRefreshedQueue preserve pending settlement items and lift under-reported counts.
     const pendingItem: ReconciliationItem = {

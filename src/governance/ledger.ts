@@ -353,16 +353,17 @@ export type ListRequestsFilter = {
 };
 
 const SHOPIFY_ORDER_GID = /^gid:\/\/shopify\/Order\/(\d{1,18})$/i;
-
-function stripOrderGid(raw: string): string {
-  const trimmed = raw.trim();
-  const match = SHOPIFY_ORDER_GID.exec(trimmed);
-  return match ? match[1]! : trimmed;
-}
+const ORDER_NUMBER_HASH = /^#(\d{1,9})$/;
 
 async function resolveOrderRefKeys(db: Queryable, orgId: string, rawRef: string): Promise<string[]> {
-  const stripped = stripOrderGid(rawRef);
-  const match = orderRefMatch(stripped);
+  const trimmed = rawRef.trim();
+  const gidMatch = SHOPIFY_ORDER_GID.exec(trimmed);
+  const hashMatch = ORDER_NUMBER_HASH.exec(trimmed);
+  const match = gidMatch
+    ? eq(orders.legacyId, BigInt(gidMatch[1]!))
+    : hashMatch
+      ? eq(orders.number, Number(hashMatch[1]!))
+      : orderRefMatch(trimmed);
   const [order] = match
     ? await db
       .select({ id: orders.id, number: orders.number, legacyId: orders.legacyId })
@@ -377,8 +378,15 @@ async function resolveOrderRefKeys(db: Queryable, orgId: string, rawRef: string)
       `u:gid://shopify/order/${order.legacyId}`,
     ];
   }
-  const trimmed = rawRef.trim();
-  const keys = [orderRefKey(stripped), `u:${trimmed.toLowerCase()}`];
+  const keys = gidMatch
+    ? [
+      ...(gidMatch[1]!.length >= 10 ? [orderRefKey(gidMatch[1]!)] : []),
+      `u:gid://shopify/order/${BigInt(gidMatch[1]!)}`,
+      `u:${trimmed.toLowerCase()}`,
+    ]
+    : hashMatch
+      ? [`n:${Number(hashMatch[1]!)}`, `u:#${Number(hashMatch[1]!)}`, `u:${trimmed.toLowerCase()}`]
+      : [orderRefKey(trimmed), `u:${trimmed.toLowerCase()}`];
   return [...new Set(keys)];
 }
 

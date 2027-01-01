@@ -240,7 +240,7 @@ export function ReconciliationQueue({
             ? decrementReconciliationCounts(counts, activeItem)
             : recomputeReconciliationCounts(nextItems),
         );
-        setReceipts((prev) => [result.data, ...prev]);
+        setReceipts((prev) => [result.data, ...prev.filter((r) => r.operationId !== result.data.operationId)]);
         setActiveItem(null);
         router.refresh();
       } else {
@@ -252,7 +252,7 @@ export function ReconciliationQueue({
             ? transitionReconciliationCounts(counts, activeItem, updatedItem)
             : recomputeReconciliationCounts(nextItems),
         );
-        setReceipts((prev) => [result.data, ...prev]);
+        setReceipts((prev) => [result.data, ...prev.filter((r) => r.operationId !== result.data.operationId)]);
         setActiveItem(null);
         await refreshQueueFromServer({
           operationId: activeItem.operationId,

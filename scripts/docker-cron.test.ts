@@ -538,8 +538,8 @@ describe("health snapshot and --check-health", () => {
     });
     const run = await launch(
       t,
-      ["--once"],
-      { CRON_SECRET: SECRET, COMMERCE_API_URL: url, CRON_HEALTH_FILE: healthFile },
+      ["--once", "--health-file", healthFile],
+      { CRON_SECRET: SECRET, COMMERCE_API_URL: url },
     ).closed;
     assert.equal(run.code, 0, run.stderr);
 
@@ -754,5 +754,195 @@ describe("health snapshot and --check-health", () => {
     assert.equal(evaluateCronHealth(JSON.stringify({ consecutiveFailures: -1, lastTickAt: new Date().toISOString() }), { filePath: "/tmp/x" }).ok, false);
     assert.equal(evaluateCronHealth(JSON.stringify({ consecutiveFailures: 0, lastTickAt: null }), { filePath: "/tmp/x" }).ok, false);
     assert.equal(evaluateCronHealth(JSON.stringify({ consecutiveFailures: 0, lastTickAt: "not-a-date" }), { filePath: "/tmp/x" }).ok, false);
+  });
+
+  test("multi-cadence failure masking: 5m route failing 3x interleaved with clean 1m ticks still fails --check-health and preserves failedJobs/lastError", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-multicadence-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    let failFiveMin = true;
+    const url = await listen(t, (req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/internal/cron/sweep-checkouts" && failFiveMin) {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: `db timeout ${SECRET}` }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const scheduler = createCronScheduler(
+      { ...configFor(url), healthFile, maxConsecutiveFailures: 3 },
+      [
+        route("/internal/outbox/deliver", "* * * * *"),
+        route("/internal/cron/sweep-checkouts", "*/5 * * * *"),
+      ],
+      recorder().log,
+    );
+
+    // 05:00: 1m succeeds, 5m fails (1st failure).
+    await scheduler.runDue(new Date("2026-03-04T05:00:00Z"));
+    // 05:01: clean 1m tick MUST NOT wipe failedJobs or lastError for the failing 5m route.
+    await scheduler.runDue(new Date("2026-03-04T05:01:00Z"));
+    const afterOne = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(afterOne.ok, false);
+    assert.equal(afterOne.consecutiveFailures, 0);
+    assert.deepEqual(afterOne.failedJobs, ["/internal/cron/sweep-checkouts"]);
+    assert.equal(afterOne.lastError, "/internal/cron/sweep-checkouts:http_500");
+    assert.equal(afterOne.jobs["/internal/cron/sweep-checkouts"]?.consecutiveFailures, 1);
+    assert.equal(checkCronHealthFile({ filePath: healthFile }).ok, true);
+
+    // 05:05 & 05:06: 2nd failure on 5m route interleaved with clean 1m tick.
+    await scheduler.runDue(new Date("2026-03-04T05:05:00Z"));
+    await scheduler.runDue(new Date("2026-03-04T05:06:00Z"));
+    assert.equal((JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot).jobs["/internal/cron/sweep-checkouts"]?.consecutiveFailures, 2);
+    assert.equal(checkCronHealthFile({ filePath: healthFile }).ok, true);
+
+    // 05:10 & 05:11: 3rd failure on 5m route followed by clean 1m tick (top-level consecutiveFailures=0, per-job=3).
+    await scheduler.runDue(new Date("2026-03-04T05:10:00Z"));
+    await scheduler.runDue(new Date("2026-03-04T05:11:00Z"));
+    const afterThree = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(afterThree.ok, false);
+    assert.equal(afterThree.consecutiveFailures, 0);
+    assert.deepEqual(afterThree.failedJobs, ["/internal/cron/sweep-checkouts"]);
+    assert.equal(afterThree.lastError, "/internal/cron/sweep-checkouts:http_500");
+    assert.equal(afterThree.jobs["/internal/cron/sweep-checkouts"]?.consecutiveFailures, 3);
+
+    const checkFailed = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(checkFailed.code, 1);
+    assert.match(checkFailed.stderr, /\/internal\/cron\/sweep-checkouts=3\/3/);
+    assert.match(checkFailed.stderr, /failedJobs=\/internal\/cron\/sweep-checkouts/);
+    assert.doesNotMatch(checkFailed.stderr, new RegExp(SECRET));
+
+    // 05:15: 5m route recovers -> failedJobs and lastError clear, --check-health exits 0.
+    failFiveMin = false;
+    await scheduler.runDue(new Date("2026-03-04T05:15:00Z"));
+    const recovered = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(recovered.ok, true);
+    assert.deepEqual(recovered.failedJobs, []);
+    assert.equal(recovered.lastError, null);
+    assert.equal(recovered.jobs["/internal/cron/sweep-checkouts"]?.consecutiveFailures, 0);
+
+    const checkRecovered = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(checkRecovered.code, 0, checkRecovered.stderr);
+  });
+
+  test("all-skipped wedged ticks do not advance lastTickAt, while genuinely idle minutes still advance it", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-wedged-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    let holdSlow = false;
+    let releaseSlow: (() => void) | null = null;
+    const arrived = Promise.withResolvers<void>();
+    const url = await listen(t, (_req, res) => {
+      if (holdSlow) {
+        arrived.resolve();
+        releaseSlow = () => {
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ ok: true }));
+        };
+        return;
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const { lines, log } = recorder();
+    const scheduler = createCronScheduler(
+      { ...configFor(url, 30_000), healthFile },
+      [route("/internal/cron/slow-job", "*/5 * * * *")],
+      log,
+    );
+
+    // 05:00: initial healthy tick records lastTickAt.
+    await scheduler.runDue(new Date("2026-03-04T05:00:00Z"));
+    const firstTickAt = (JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot).lastTickAt!;
+    assert.ok(firstTickAt);
+
+    // Wait a tiny bit so any subsequent timestamp would be distinct.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // 05:01: genuinely idle minute (zero due routes) DOES advance lastTickAt.
+    await scheduler.runDue(new Date("2026-03-04T05:01:00Z"));
+    const idleTickAt = (JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot).lastTickAt!;
+    assert.ok(Date.parse(idleTickAt) > Date.parse(firstTickAt), "genuinely idle minute advances lastTickAt");
+
+    // 05:05: start a wedged call that stays in-flight.
+    holdSlow = true;
+    const hungTick = scheduler.runDue(new Date("2026-03-04T05:05:00Z"));
+    await arrived.promise;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // 05:10: due route is skipped because previous call is still in-flight -> lastTickAt MUST NOT advance.
+    const skippedResults = await scheduler.runDue(new Date("2026-03-04T05:10:00Z"));
+    assert.deepEqual(skippedResults, []);
+    const afterSkipped = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(afterSkipped.lastTickAt, idleTickAt);
+    assert.ok(lines.some((l) => l.level === "warn" && l.entry.skipped === "previous call still running"));
+
+    // Once stale window passes without any completed tick, evaluateCronHealth fails with stale.
+    const staleEval = evaluateCronHealth(readFileSync(healthFile, "utf8"), {
+      filePath: healthFile,
+      nowMs: Date.parse(idleTickAt) + 200_000,
+    });
+    assert.equal(staleEval.ok, false);
+    if (!staleEval.ok) assert.match(staleEval.reason, /stale/);
+
+    releaseSlow!();
+    await hungTick;
+    await scheduler.stop();
+  });
+
+  test("--once without --health-file or --status-file leaves CRON_HEALTH_FILE untouched", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-once-no-clobber-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const existingDaemonFile = join(dir, "daemon-health.json");
+    const absentDaemonFile = join(dir, "absent-health.json");
+
+    const sentinel = JSON.stringify({
+      ok: false,
+      updatedAt: "2026-04-01T09:00:00.000Z",
+      lastTickAt: "2026-04-01T09:00:00.000Z",
+      lastSuccessAt: "2026-04-01T08:50:00.000Z",
+      consecutiveFailures: 2,
+      maxConsecutiveFailures: 3,
+      intervalSeconds: 60,
+      lastError: "/internal/cron/sweep-tax:http_500",
+      failedJobs: ["/internal/cron/sweep-tax"],
+      jobs: {
+        "/internal/cron/sweep-tax": {
+          route: "/internal/cron/sweep-tax",
+          lastRunAt: "2026-04-01T09:00:00.000Z",
+          lastSuccessAt: "2026-04-01T08:50:00.000Z",
+          consecutiveFailures: 2,
+          lastStatus: 500,
+          lastError: "http_500",
+        },
+      },
+    }, null, 2) + "\n";
+    writeFileSync(existingDaemonFile, sentinel);
+
+    const url = await listen(t, (_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const runExisting = await launch(
+      t,
+      ["--once"],
+      { CRON_SECRET: SECRET, COMMERCE_API_URL: url, CRON_HEALTH_FILE: existingDaemonFile },
+    ).closed;
+    assert.equal(runExisting.code, 0, runExisting.stderr);
+    assert.equal(readFileSync(existingDaemonFile, "utf8"), sentinel, "--once must not overwrite existing CRON_HEALTH_FILE");
+
+    const runAbsent = await launch(
+      t,
+      ["--once"],
+      { CRON_SECRET: SECRET, COMMERCE_API_URL: url, CRON_HEALTH_FILE: absentDaemonFile },
+    ).closed;
+    assert.equal(runAbsent.code, 0, runAbsent.stderr);
+    assert.deepEqual(readdirSync(dir), ["daemon-health.json"], "--once must not create CRON_HEALTH_FILE when no explicit flag is passed");
   });
 });
