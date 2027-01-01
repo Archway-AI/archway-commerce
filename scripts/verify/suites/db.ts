@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -24,6 +24,14 @@ import { PayPalClient } from "../../../src/payments/paypal-client.ts";
 import { encodeOperationId, listPaymentReconciliationItems } from "../../../src/payments/reconciliation-api.ts";
 import { loadCommerceMigrations } from "../../lib/commerce-migrations.ts";
 import { migrate } from "../../lib/migrate.ts";
+import {
+  defaultPgToolProbe,
+  parsePgMajorVersion,
+  requirePgTool,
+  resolvePgTool,
+  type PgToolName,
+  type PgToolProbe,
+} from "../../lib/pg-tools.ts";
 import { runtimeProof } from "../../runtime-proof.ts";
 import { checkTarget, createEmptyDatabase, databaseUrl, dropDatabases } from "../db-lifecycle.ts";
 import type { RunStep, Suite } from "../run.ts";
@@ -40,47 +48,18 @@ const RLS_CHECK_TABLES = [
   "cm__products",
 ] as const;
 
-const CANDIDATE_PG_BIN_DIRS = [
-  "",
-  "/opt/homebrew/opt/postgresql@18/bin",
-  "/usr/local/opt/postgresql@18/bin",
-  "/usr/lib/postgresql/18/bin",
-] as const;
-
-type BinProbe = (cmd: string, args: string[]) => { ok: boolean; stdout?: string };
-
-const defaultProbe: BinProbe = (cmd, args) => {
-  if (cmd.startsWith("/") && !existsSync(cmd)) return { ok: false };
-  const res = spawnSync(cmd, args, { encoding: "utf8" });
-  return { ok: !res.error && res.status === 0, stdout: res.stdout };
-};
-
-function parseMajorVersion(output: string | undefined): number {
-  const match = /\b(\d+)\.\d+/.exec(output ?? "");
-  return match ? Number.parseInt(match[1]!, 10) : 0;
-}
-
 export function resolvePgBackupBinary(
-  bin: "pg_dump" | "pg_restore",
+  bin: PgToolName,
   minMajor = 0,
-  probe: BinProbe = defaultProbe,
+  probe: PgToolProbe = defaultPgToolProbe,
 ): string | null {
-  let fallback: string | null = null;
-  let best: { path: string; major: number } | null = null;
-  for (const dir of CANDIDATE_PG_BIN_DIRS) {
-    const candidate = dir ? join(dir, bin) : bin;
-    const res = probe(candidate, ["--version"]);
-    if (!res.ok) continue;
-    const major = parseMajorVersion(res.stdout);
-    if (!fallback) fallback = candidate;
-    if (major >= minMajor && (!best || major > best.major)) {
-      best = { path: candidate, major };
-    }
-  }
-  return best?.path ?? (minMajor === 0 ? fallback : null);
+  const resolved = resolvePgTool(bin, { minMajor, probe });
+  if (!resolved) return null;
+  if (minMajor > 0 && resolved.versionMajor < minMajor) return null;
+  return resolved.bin;
 }
 
-export function pgBackupToolsProblem(probe: BinProbe = defaultProbe): string | undefined {
+export function pgBackupToolsProblem(probe: PgToolProbe = defaultPgToolProbe): string | undefined {
   const missing: string[] = [];
   for (const bin of ["pg_dump", "pg_restore"] as const) {
     if (!resolvePgBackupBinary(bin, 0, probe)) missing.push(bin);
@@ -761,12 +740,10 @@ export async function runPopulatedUpgradeAndRestore(sourceUrl: string, restoreUr
     assert.equal(sourceSnap.legacyReversalOps, 4, "populated beta.10 fixture must seed 4 legacy 8-hex reversal keys");
 
     await createEmptyDatabase(sourceUrl, restoreDbName);
-    const serverMajor = parseMajorVersion((await source.query<{ server_version: string }>("SHOW server_version")).rows[0]?.server_version);
-    const pgDumpBin = resolvePgBackupBinary("pg_dump", serverMajor) ?? resolvePgBackupBinary("pg_dump", 0);
-    const pgRestoreBin = resolvePgBackupBinary("pg_restore", serverMajor) ?? resolvePgBackupBinary("pg_restore", 0);
-    if (!pgDumpBin || !pgRestoreBin) {
-      throw new Error(`PostgreSQL ${serverMajor || 18} pg_dump/pg_restore binaries are required`);
-    }
+    const serverMajor = parsePgMajorVersion((await source.query<{ server_version: string }>("SHOW server_version")).rows[0]?.server_version);
+    const minMajor = serverMajor || 18;
+    const pgDumpBin = requirePgTool("pg_dump", { minMajor }).bin;
+    const pgRestoreBin = requirePgTool("pg_restore", { minMajor }).bin;
     const dumpTarget = pgCliTarget(sourceUrl);
     runPgBinary(pgDumpBin, ["--format=custom", "--no-owner", "--no-privileges", "--file", dumpFile, dumpTarget.cleanUrl], dumpTarget.childEnv);
     const restoreTarget = pgCliTarget(restoreUrl);
@@ -797,7 +774,7 @@ export async function runPopulatedUpgradeAndRestore(sourceUrl: string, restoreUr
 
 export const db: Suite = {
   name: "db",
-  summary: "check-migration-order, db-reset (all db/*.sql + tenant RLS), db-migrate-remote.ts applied twice to an empty database (second run: nothing to apply), populated upgrade + pg_dump/pg_restore + forced RLS + invariants, schema, tenant-rls, governance and migration-ledger tests",
+  summary: "check-migration-order, db-reset (all db/*.sql + tenant RLS), db-migrate-remote.ts applied twice to an empty database (second run: nothing to apply), populated upgrade + pg_dump/pg_restore + forced RLS + invariants, schema, tenant-rls, governance, migration-ledger, and MCP integration tests",
   estimate: "about 5-10 min",
   needs: ["database"],
   async plan(ctx) {
@@ -830,6 +807,14 @@ export const db: Suite = {
       repoTests(ctx, "schema, tenant-rls, governance and migration-ledger tests", [
         "src/db/schema.test.ts", "src/db/tenant-rls.test.ts", "src/governance/**/*.test.ts", "scripts/lib/migrate.test.ts", "scripts/check-migration-order.test.ts",
       ]),
+      {
+        kind: "run",
+        name: "MCP integration tests (@archway-ai/mcp)",
+        command: ["node", "--test", "packages/mcp/src/mcp.test.ts"],
+        env: { DATABASE_URL: ctx.db().url },
+        required: true,
+        timeoutMs: 10 * 60_000,
+      },
     ];
   },
 };

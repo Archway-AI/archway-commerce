@@ -162,7 +162,9 @@ for (const [name, suffix, dockerfile] of [["app", "engine", "Dockerfile"], ["adm
     assert.ok(web);
     assert.equal(web.type, "web");
     assert.equal(web.runtime, "image");
-    const image = base[name].image.replace(/\$\{ARCHWAY_IMAGE_TAG:-\$\{COMMERCE_IMAGE_TAG:-([^}]+)\}\}/, "$1");
+    const image = base[name].image
+      .replace(/^\$\{ARCHWAY_(?:ENGINE|ADMIN)_IMAGE:-([\s\S]+)\}$/, "$1")
+      .replace(/\$\{ARCHWAY_IMAGE_TAG:-\$\{COMMERCE_IMAGE_TAG:-([^}]+)\}\}/, "$1");
     assert.equal(web.image.url, image);
     const env = Object.fromEntries(web.envVars.map(e => [e.key, e.value]));
     const port = production[name].environment.PORT;
@@ -180,15 +182,51 @@ for (const [name, suffix, dockerfile] of [["app", "engine", "Dockerfile"], ["adm
   });
 }
 
-test("Docker Compose accepts the VPS configuration", t => {
-  const env: Record<string, string> = { COMMERCE_DOMAIN: "api.example.org", ADMIN_DOMAIN: "admin.example.org", ACME_EMAIL: "ops@example.org" };
-  for (const [, key] of read(file).matchAll(/\$\{(\w+):\?/g)) env[key] ??= randomBytes(32).toString("hex");
-  const result = spawnSync("docker", ["compose", "-f", file, "config", "--quiet"], {
-    cwd: root, encoding: "utf8", env: { ...process.env, ...env, COMPOSE_DISABLE_ENV_FILE: "1" },
-  });
-  if (result.error && "code" in result.error && result.error.code === "ENOENT") return t.skip("Docker CLI unavailable");
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
+test("Docker Compose accepts the VPS configuration and renders tag and digest image overrides", t => {
+  const placeholderEnv = (composePath: string) => {
+    const env: Record<string, string> = { COMMERCE_DOMAIN: "api.example.org", ADMIN_DOMAIN: "admin.example.org", ACME_EMAIL: "ops@example.org" };
+    for (const [, key] of read(composePath).matchAll(/\$\{(\w+):\?/g)) env[key] ??= randomBytes(32).toString("hex");
+    return env;
+  };
+  const renderImages = (composePath: string, overrides: Record<string, string> = {}) => {
+    const env: Record<string, string | undefined> = { ...process.env, ...placeholderEnv(composePath), COMPOSE_DISABLE_ENV_FILE: "1" };
+    delete env.ARCHWAY_IMAGE_TAG;
+    delete env.COMMERCE_IMAGE_TAG;
+    delete env.ARCHWAY_ENGINE_IMAGE;
+    delete env.ARCHWAY_ADMIN_IMAGE;
+    Object.assign(env, overrides);
+    const result = spawnSync("docker", ["compose", "-f", composePath, "config", "--images"], {
+      cwd: root, encoding: "utf8", env,
+    });
+    if (result.error && "code" in result.error && result.error.code === "ENOENT") return null;
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim().split("\n").filter(Boolean);
+  };
+
+  const defaultTag = render.services.find(s => s.name === "archway-commerce-engine")!.image.url.split(":")[1];
+  const engineDigest = "ghcr.io/archway-ai/archway-commerce@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+  const adminDigest = "ghcr.io/archway-ai/archway-commerce-admin@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+  for (const composePath of ["docker-compose.prebuilt.yml", file]) {
+    const defaults = renderImages(composePath);
+    if (defaults === null) return t.skip("Docker CLI unavailable");
+    assert.ok(defaults.includes(`ghcr.io/archway-ai/archway-commerce:${defaultTag}`), composePath);
+    assert.ok(defaults.includes(`ghcr.io/archway-ai/archway-commerce-admin:${defaultTag}`), composePath);
+
+    const tagged = renderImages(composePath, { ARCHWAY_IMAGE_TAG: "0.1.0-beta.99" })!;
+    assert.ok(tagged.includes("ghcr.io/archway-ai/archway-commerce:0.1.0-beta.99"), composePath);
+    assert.ok(tagged.includes("ghcr.io/archway-ai/archway-commerce-admin:0.1.0-beta.99"), composePath);
+
+    const pinned = renderImages(composePath, {
+      ARCHWAY_ENGINE_IMAGE: engineDigest,
+      ARCHWAY_ADMIN_IMAGE: adminDigest,
+    })!;
+    assert.ok(pinned.includes(engineDigest), composePath);
+    assert.ok(pinned.includes(adminDigest), composePath);
+    assert.equal(pinned.some(img => img.startsWith("ghcr.io/archway-ai/archway-commerce:")), false, composePath);
+    assert.equal(pinned.some(img => img.startsWith("ghcr.io/archway-ai/archway-commerce-admin:")), false, composePath);
+  }
 });
 
 test("VPS README passes --env-file .env to every Compose command", () => {
@@ -215,10 +253,16 @@ test("cron defines a process healthcheck across all Compose stacks instead of di
     assert.ok(Array.isArray(hc.test) && hc.test.join(" ").includes("scripts/docker-cron.ts"), `${composeFile}: cron healthcheck must verify scripts/docker-cron.ts`);
   }
 
-  const prodCron = production.cron;
-  const prodHc = prodCron.healthcheck as { test?: string[]; start_period?: string };
-  assert.deepEqual(prodHc.test, ["CMD", "node", "scripts/docker-cron.ts", "--check-health"]);
-  assert.ok(prodHc.start_period, "production cron healthcheck must set start_period so the initial boot tick completes");
-  assert.equal(prodCron.environment.CRON_HEALTH_FILE, "${CRON_HEALTH_FILE:-/tmp/archway-cron-health.json}");
-  assert.equal(prodCron.environment.CRON_MAX_CONSECUTIVE_FAILURES, "${CRON_MAX_CONSECUTIVE_FAILURES:-3}");
+  for (const composeFile of [
+    "docker-compose.prebuilt.yml",
+    "deploy/vps/docker-compose.caddy.yml",
+    "deploy/production/docker-compose.production.yml",
+  ]) {
+    const cron = compose(composeFile).cron;
+    const hc = cron.healthcheck as { test?: string[]; start_period?: string };
+    assert.deepEqual(hc.test, ["CMD", "node", "scripts/docker-cron.ts", "--check-health"], composeFile);
+    assert.ok(hc.start_period, `${composeFile}: cron healthcheck must set start_period so the initial boot tick completes`);
+    assert.equal(cron.environment.CRON_HEALTH_FILE, "${CRON_HEALTH_FILE:-/tmp/archway-cron-health.json}", composeFile);
+    assert.equal(cron.environment.CRON_MAX_CONSECUTIVE_FAILURES, "${CRON_MAX_CONSECUTIVE_FAILURES:-3}", composeFile);
+  }
 });
