@@ -1,7 +1,7 @@
 import { CardDescription, CardHeader } from "@archwayai/ui/ui";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { BTN_DANGER, INPUT } from "./form-styles.ts";
+import { BTN_DANGER, INPUT, LABEL } from "./form-styles.ts";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "./page.tsx";
 import { InfoTip } from "./settings-patterns.tsx";
 import { EmptyState, StatusBadge } from "./ui.tsx";
@@ -102,7 +102,7 @@ export function Row({ label, children }: { label: string; children: ReactNode })
 export function Field({ label, htmlFor, hint, error, children }: { label: string; htmlFor: string; hint?: string | undefined; error?: string | null | undefined; children: ReactNode }) {
   return (
     <div>
-      <label htmlFor={htmlFor} className="mb-1.5 block text-[13px] leading-[18px] font-medium text-fg">{label}</label>
+      <label htmlFor={htmlFor} className={LABEL}>{label}</label>
       {children}
       {hint && !error && <p className="mt-1 text-[13px] leading-[18px] text-muted">{hint}</p>}
       {error && <p role="alert" className="mt-1 text-[13px] leading-[18px] text-danger">{error}</p>}

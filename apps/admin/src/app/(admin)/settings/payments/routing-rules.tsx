@@ -7,9 +7,9 @@ import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
 import { checkoutConditions, conditions, routingRequest, type RoutingSettings } from "./routing.ts";
 
-function RuleFields({ targets }: Pick<RoutingSettings, "targets">) {
+export function RoutingRuleFields({ targets }: Pick<RoutingSettings, "targets">) {
   return (
-    <div className="grid gap-3 text-xs sm:grid-cols-2">
+    <div className="grid gap-3 text-[13px] leading-[18px] sm:grid-cols-2">
       <label>Rule name<input className={inputClass} name="name" required maxLength={255} pattern=".*\S.*" /></label>
       <label>Priority (1–1000)<input className={inputClass} name="priority" required type="number" min={1} max={1000} /></label>
       {["primary", "first", "second"].map((key, i) => (
@@ -69,7 +69,7 @@ export function RoutingRules({ rules, targets }: RoutingSettings) {
           const result = await run("/payments/routing-rules", { body: request.body }, "Rule created.");
           if (result.kind === "ok" || result.kind === "pending") setCreating(false);
         }}>
-          <fieldset disabled={busy}><RuleFields targets={targets} /></fieldset>
+          <fieldset disabled={busy}><RoutingRuleFields targets={targets} /></fieldset>
           <div className="flex justify-end gap-2">
             <button type="button" disabled={busy} className={secondaryButton} onClick={() => { setCreating(false); setNotice(null); }}>Cancel</button>
             <button disabled={busy} className={primaryButton}>Save rule</button>
