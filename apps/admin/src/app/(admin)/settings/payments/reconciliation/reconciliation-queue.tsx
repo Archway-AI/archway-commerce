@@ -72,7 +72,6 @@ export function ReconciliationQueue({
   const router = useRouter();
   const [items, setItems] = useState<ReconciliationItem[]>(initialItems);
   const itemsRef = useRef<ReconciliationItem[]>(initialItems);
-  itemsRef.current = items;
   const queueEpochRef = useRef(0);
   const [counts, setCounts] = useState<ReconciliationCounts>(() =>
     normalizeReconciliationCounts(initialItems, initialCounts),
