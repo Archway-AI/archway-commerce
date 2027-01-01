@@ -7,6 +7,74 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.9] - 2027-01-01
+
+### Added
+
+- Added the Payment Reconciliation Queue across the engine API
+  (`GET /admin/v1/orgs/:orgId/payments/reconciliation` and Level-1 governed
+  `POST /admin/v1/orgs/:orgId/payments/reconciliation/:operationId/resolve`),
+  Merchant Admin (`/settings/payments/reconciliation`), and CLI
+  (`archway payments reconciliation list|resolve`). (#54)
+- Added `db/0946_paypal_pending_refund_reconciliation.sql` with the partial index
+  `cm__refunds_paypal_pending_ix` and per-shop backfill so unscheduled historical
+  and externally originated PayPal pending refunds are polled to terminal state
+  without re-issuing refund writes. (#54)
+- Added unified mixed Return and Cancel partial-fulfillment refunds in Merchant
+  Admin with deterministic two-leg idempotency keys (`<baseKey>:return`,
+  `<baseKey>:cancel`), per-leg retry receipts, pending-dominant `RiskCard`
+  rendering (`assessmentState`), and pre-save incompatible payment combination
+  guards. (#54)
+- Added pre-promote native `linux/amd64` and `linux/arm64` candidate digest
+  verification (`verify-candidate`) and post-publish anonymous GHCR pull checks
+  (`docker logout ghcr.io`) in `.github/workflows/docker-publish.yml`, plus an
+  isolated `npm pack` test for standalone `@archway/commerce-cli` and a Render
+  scheduled job runbook in `deploy/render/README.md`. (#54)
+- Added `version` to `GET /` and `X-Archway-Version` headers on engine responses
+  so `archway doctor --demo` runs with zero warnings on fresh loopback quickstarts.
+  (#54)
+
+### Changed
+
+- Updated `docker-compose.prebuilt.yml`, `deploy/vps/docker-compose.caddy.yml`,
+  `deploy/render/render.yaml`, `deploy/render/README.md`,
+  `deploy/production/docker-compose.production.yml`, and
+  `deploy/production/README.md` to pin `0.1.0-beta.9`.
+- Updated `scripts/generate-compatibility-matrix.ts` to scan resolver argument
+  refusals (`81` conditionally supported root fields including
+  `fulfillmentOrderHold`), expanded `scripts/verify/provider-matrix-harness.ts` to
+  22 scenarios, hardened `scripts/release-smoke.ts` and `examples/tour.ts` against
+  false positives, and completed real loopback delivery and import examples in
+  `examples/`. (#54)
+- Returned explicit `outcome: "uncertain"` preserving `idempotencyKey` from
+  `@archway-ai/mcp` when an HTTP mutation drops mid-stream or returns malformed
+  2xx JSON. (#54)
+
+### Fixed
+
+- Preserved successful PayPal captures and authorizations when the provider omits
+  or alters a shipping address, persisting the remote ID under `state = "unknown"`
+  (`shipping_address_mismatch_reconciling`), guarding racing webhooks until
+  `getOrder` verifies shipping, and parking confirmed mismatches for audited
+  reconciliation instead of declining the shopper or releasing inventory. (#54)
+- Enforced strict correlation-tag matching on Braintree and PayPal refund recovery
+  with a bounded `-5 min` to `+15 min` window for legacy untagged lookups and
+  manual-review parking (`ambiguous_refund_manual_review`) on ambiguity. (#54)
+- Switched Stripe Checkout to Wasm per-line net amounts (`usesNetLinePricing`) for
+  Stripe Tax and targeted or mixed-taxability discounts, preserved reviewed tip
+  selections inside HMAC-sealed zero-balance confirmation tokens, marked locally
+  inferred mixed-tax splits as `estimated` when exempt lines or untaxed shipping
+  are present, removed mutable variant joins from `taxLiability` reports (adding
+  `unclassifiedSalesMinor` and `basisSource`), adjusted taxable principal on
+  zero-tax partial refunds, and fixed `FakeStripeHttp` to honor exempt
+  `txcd_00000000` lines and reversals. (#54)
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.8` apply
+  `db/0946_paypal_pending_refund_reconciliation.sql` before deploying the new
+  application build.
+
 ## [0.1.0-beta.8] - 2027-01-01
 
 ### Changed
@@ -296,7 +364,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.9...HEAD
+[0.1.0-beta.9]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...v0.1.0-beta.9
 [0.1.0-beta.8]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.7]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...v0.1.0-beta.7
 [0.1.0-beta.6]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.5...v0.1.0-beta.6
