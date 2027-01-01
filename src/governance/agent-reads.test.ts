@@ -488,7 +488,6 @@ const UNREAD_TABLES: Readonly<Record<string, string>> = {
   publish_announcements: NOT_ON_V1,
   reconcile_runs: NOT_ON_V1,
   redacted_emails: NOT_ON_V1,
-  refund_plans: NOT_ON_V1,
   server_event_deliveries: NOT_ON_V1,
   shipping_rates: NOT_ON_V1,
   shop_settings: NOT_ON_V1,

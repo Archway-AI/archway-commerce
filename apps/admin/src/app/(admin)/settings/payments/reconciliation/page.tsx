@@ -3,7 +3,7 @@ import { Page } from "../../../../../components/page.tsx";
 import { LoadError, settingsSession } from "../../../../../components/settings-gate.tsx";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import { getShopTimezone } from "../../../../../lib/shop-timezone.ts";
-import type { ReconciliationQueueResponse } from "./reconciliation.ts";
+import { normalizeReconciliationCounts, type ReconciliationQueueResponse } from "./reconciliation.ts";
 import { ReconciliationQueue } from "./reconciliation-queue.tsx";
 
 export const metadata: Metadata = { title: "Payment reconciliation" };
@@ -27,7 +27,7 @@ export default async function PaymentReconciliationPage() {
       {res.ok ? (
         <ReconciliationQueue
           initialItems={res.data.items}
-          initialCounts={res.data.counts}
+          initialCounts={normalizeReconciliationCounts(res.data.items, res.data.counts)}
           initialWorkerHealth={res.data.workerHealth ?? null}
           initialNextCursor={res.data.nextCursor ?? null}
           timeZone={timeZone}

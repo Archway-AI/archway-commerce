@@ -69,7 +69,7 @@ export type OrderApprovalRef = {
   decisionNote?: string | null;
   decidedAt?: string | null;
   params: Record<string, unknown>;
-  outcome?: { ok: true } | { ok: false; error: string } | { unknown: true; reason: string } | null;
+  outcome?: { ok: true; detail?: unknown; summary?: Record<string, unknown> } | { ok: false; error: string } | { unknown: true; reason: string } | null;
   createdAt?: string;
   expiresAt?: string;
 };

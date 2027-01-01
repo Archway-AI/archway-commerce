@@ -129,6 +129,35 @@ const VALID_RESOLVE_STATES = new Set<ResolveReconciliationState>([
   "needs_manual_resolution",
 ]);
 
+const TERMINAL_RESOLVE_STATES = new Set<ResolveReconciliationState>([
+  "confirmed",
+  "refused",
+]);
+
+const PENDING_PROVIDER_STATUSES = new Set<string>([
+  "pending",
+  "processing",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "in_progress",
+  "reconciling",
+  "unknown",
+  "queued",
+  "created",
+  "open",
+]);
+
+const FAILED_PROVIDER_STATUSES = new Set<string>([
+  "failed",
+  "declined",
+  "refused",
+  "rejected",
+  "error",
+  "canceled",
+  "cancelled",
+]);
+
 const VALID_RESOLUTION_STATUSES = new Set<ReconciliationResolutionStatus>([
   "resolved",
   "ownership_bound_pending",
@@ -283,8 +312,54 @@ export function isUnsettledConfirmedItem(item: ReconciliationItem): boolean {
 }
 
 /**
+ * Returns a contradiction description when a reconciliation resolution response combines mutually
+ * incompatible fields (for example `resolved: true` with a non-terminal state, pending providerStatus,
+ * scheduled `nextDueAt`, or `checkoutReleased: false`), or null when coherent.
+ */
+export function reconciliationResponseContradiction(res: ResolveReconciliationResponse): string | null {
+  const normalizedProviderStatus = res.providerStatus?.trim().toLowerCase() ?? null;
+
+  if (res.resolved) {
+    if (res.resolutionStatus !== "resolved") {
+      return `resolved=true contradicts resolutionStatus=${res.resolutionStatus}`;
+    }
+    if (!TERMINAL_RESOLVE_STATES.has(res.state)) {
+      return `resolved=true contradicts non-terminal state=${res.state}`;
+    }
+    if (res.nextDueAt !== null) {
+      return `resolved=true contradicts scheduled nextDueAt=${res.nextDueAt}`;
+    }
+    if (res.checkoutReleased === false) {
+      return "resolved=true contradicts checkoutReleased=false";
+    }
+    if (normalizedProviderStatus !== null && PENDING_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
+      return `resolved=true contradicts non-terminal providerStatus=${res.providerStatus}`;
+    }
+    if (
+      res.state === "confirmed" &&
+      normalizedProviderStatus !== null &&
+      FAILED_PROVIDER_STATUSES.has(normalizedProviderStatus)
+    ) {
+      return `state=confirmed contradicts failed providerStatus=${res.providerStatus}`;
+    }
+    return null;
+  }
+
+  if (res.resolutionStatus === "resolved") {
+    return "resolved=false contradicts resolutionStatus=resolved";
+  }
+  if (res.state === "refused") {
+    return `resolved=false contradicts terminal state=${res.state}`;
+  }
+  if (res.resolutionStatus === "checkout_release_pending" && res.checkoutReleased === true) {
+    return "resolutionStatus=checkout_release_pending contradicts checkoutReleased=true";
+  }
+  return null;
+}
+
+/**
  * Strict wire-contract boundary parser for POST /payments/reconciliation/:operationId/resolve.
- * Returns null on missing/malformed contract fields or `ok !== true` so callers fail closed.
+ * Returns null on missing/malformed contract fields, `ok !== true`, or contradictory combinations so callers fail closed.
  */
 export function parseResolveReconciliationResponse(
   raw: unknown,
@@ -326,6 +401,10 @@ export function parseResolveReconciliationResponse(
   }
   const nextDueAt = rec.nextDueAt === null ? null : rec.nextDueAt.trim();
 
+  if (rec.checkoutReleased !== undefined && typeof rec.checkoutReleased !== "boolean") {
+    return null;
+  }
+
   const provider =
     typeof rec.provider === "string" && rec.provider in PROVIDER_LABELS
       ? (rec.provider as ReconciliationProvider)
@@ -342,7 +421,7 @@ export function parseResolveReconciliationResponse(
     typeof rec.resolvedAt === "string" && rec.resolvedAt.trim() ? rec.resolvedAt.trim() : undefined;
   const checkoutReleased = typeof rec.checkoutReleased === "boolean" ? rec.checkoutReleased : undefined;
 
-  return {
+  const parsed: ResolveReconciliationResponse = {
     ok: true,
     operationId,
     ...(provider !== undefined ? { provider } : {}),
@@ -357,11 +436,18 @@ export function parseResolveReconciliationResponse(
     ...(resolvedAt !== undefined ? { resolvedAt } : {}),
     ...(checkoutReleased !== undefined ? { checkoutReleased } : {}),
   };
+
+  if (reconciliationResponseContradiction(parsed) !== null) return null;
+  return parsed;
 }
 
-/** True ONLY when the shared wire contract proves the operation is completely resolved with no scheduled follow-up. */
+/** True ONLY when the shared wire contract proves the operation is completely resolved with no scheduled follow-up or contradictory fields. */
 export function isResolutionFullyResolved(res: ResolveReconciliationResponse): boolean {
-  return res.resolved === true && res.resolutionStatus === "resolved" && res.nextDueAt === null;
+  return (
+    res.resolved === true &&
+    res.resolutionStatus === "resolved" &&
+    reconciliationResponseContradiction(res) === null
+  );
 }
 
 export function isResolutionStillPending(res: ResolveReconciliationResponse): boolean {
@@ -511,6 +597,95 @@ export function recomputeReconciliationCounts(items: readonly ReconciliationItem
   };
 }
 
+/**
+ * Ensures reported counts never under-count visible unresolved items (for example, when a freshly
+ * preserved pending settlement item is present in `items` or when server counts omit a category).
+ */
+export function normalizeReconciliationCounts(
+  items: readonly ReconciliationItem[],
+  rawCounts?: Partial<ReconciliationCounts> | null,
+): ReconciliationCounts {
+  const computed = recomputeReconciliationCounts(items);
+  if (!rawCounts || typeof rawCounts.total !== "number" || !Number.isFinite(rawCounts.total)) {
+    return computed;
+  }
+  const reconciling = Math.max(
+    typeof rawCounts.reconciling === "number" && Number.isFinite(rawCounts.reconciling) ? rawCounts.reconciling : 0,
+    computed.reconciling,
+  );
+  const needsManualResolution = Math.max(
+    typeof rawCounts.needsManualResolution === "number" && Number.isFinite(rawCounts.needsManualResolution)
+      ? rawCounts.needsManualResolution
+      : 0,
+    computed.needsManualResolution,
+  );
+  const unknown = Math.max(
+    typeof rawCounts.unknown === "number" && Number.isFinite(rawCounts.unknown) ? rawCounts.unknown : 0,
+    computed.unknown,
+  );
+  const total = Math.max(rawCounts.total, items.length, reconciling + needsManualResolution + unknown);
+  const unsettledConfirmed =
+    rawCounts.unsettledConfirmed !== undefined || computed.unsettledConfirmed !== undefined
+      ? Math.max(
+          typeof rawCounts.unsettledConfirmed === "number" && Number.isFinite(rawCounts.unsettledConfirmed)
+            ? rawCounts.unsettledConfirmed
+            : 0,
+          computed.unsettledConfirmed ?? 0,
+        )
+      : undefined;
+  return {
+    total,
+    reconciling,
+    needsManualResolution,
+    unknown,
+    ...(unsettledConfirmed !== undefined ? { unsettledConfirmed } : {}),
+  };
+}
+
+/**
+ * Merges a fresh server queue snapshot with any just-submitted pending settlement operation so reload/refresh
+ * preserves pending settlement items, retains resolution metadata, and keeps unresolved counts accurate.
+ */
+export function reconcileRefreshedQueue(
+  refreshed: ReconciliationQueueResponse,
+  pendingOp?: {
+    operationId: string;
+    resolution: ResolveReconciliationResponse;
+    fallbackItem: ReconciliationItem;
+  } | null,
+  knownPendingReceipts: readonly ResolveReconciliationResponse[] = [],
+): ReconciliationQueueResponse {
+  const receiptByOpId = new Map<string, ResolveReconciliationResponse>();
+  for (const r of knownPendingReceipts) {
+    if (!receiptByOpId.has(r.operationId)) receiptByOpId.set(r.operationId, r);
+  }
+  if (pendingOp) {
+    receiptByOpId.set(pendingOp.operationId, pendingOp.resolution);
+  }
+
+  const serverItems = refreshed.items.map((item) => {
+    const receipt = receiptByOpId.get(item.operationId);
+    if (!receipt) return item;
+    return {
+      ...item,
+      resolutionStatus: item.resolutionStatus ?? receipt.resolutionStatus,
+      providerStatus: item.providerStatus ?? receipt.providerStatus,
+      nextDueAt: item.nextDueAt ?? receipt.nextDueAt,
+    };
+  });
+
+  const nextItems =
+    pendingOp && !serverItems.some((item) => item.operationId === pendingOp.operationId)
+      ? mergeReconciliationPages(serverItems, [pendingOp.fallbackItem])
+      : serverItems;
+
+  return {
+    ...refreshed,
+    items: nextItems,
+    counts: normalizeReconciliationCounts(nextItems, refreshed.counts),
+  };
+}
+
 export function decrementReconciliationCounts(
   counts: ReconciliationCounts,
   removed: ReconciliationItem | ReconciliationState,
@@ -617,10 +792,7 @@ export async function fetchReconciliationQueue(args: {
 
   const items = json.items as ReconciliationItem[];
   const rawCounts = json.counts as ReconciliationCounts | undefined;
-  const counts =
-    rawCounts && typeof rawCounts.total === "number"
-      ? rawCounts
-      : recomputeReconciliationCounts(items);
+  const counts = normalizeReconciliationCounts(items, rawCounts);
   const nextCursor = typeof json.nextCursor === "string" && json.nextCursor.trim() ? json.nextCursor.trim() : null;
   const workerHealth =
     json.workerHealth && typeof json.workerHealth === "object" && !Array.isArray(json.workerHealth)
@@ -757,7 +929,7 @@ export async function resolveReconciliationOperation(
   if (!parsed) {
     return {
       kind: "error",
-      message: "The server returned an incomplete reconciliation response. Refresh the queue to verify the operation state before retrying.",
+      message: "The server returned an incomplete or contradictory reconciliation response. Refresh the queue to verify the operation state before retrying.",
       userErrors: [],
     };
   }

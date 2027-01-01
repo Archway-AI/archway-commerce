@@ -28,6 +28,7 @@ import {
   type CoordinatedRefundOutcome,
   type LegReplacementCardReceipt,
   type OrderApprovalRef,
+  type OrderRefundPlanRef,
   type OrderRefundRef,
   type OrderRefundTxRef,
   type PersistedCoordinatedRefundIntent,
@@ -73,19 +74,22 @@ type ServerSnapshotOverride = {
   refunds: readonly OrderRefundSummary[];
   approvals: readonly OrderApprovalRef[];
   refundTransactions: readonly OrderRefundTxRef[];
+  refundPlans: readonly OrderRefundPlanRef[];
 };
 
 function refundKeyPrefix(orderId: string): string {
   return `ui-refund-${orderId}`;
 }
 
-function heldRefundIds(held: Held | null): string[] {
+function heldRefundIds(held: Held | null, refundPlans: readonly OrderRefundPlanRef[] = []): string[] {
   if (!held) return [];
-  const raw = held.refundIds?.length
-    ? [...held.refundIds, ...(held.refundId ? [held.refundId] : [])]
-    : held.refundId
-      ? [held.refundId]
-      : [];
+  const plan = held.requestId ? refundPlans.find((p) => p.requestId === held.requestId) : undefined;
+  const raw = [
+    ...(held.refundIds ?? []),
+    ...(held.refundId ? [held.refundId] : []),
+    ...(plan?.refundIds ?? []),
+    ...(plan?.legs?.map((leg) => leg.refundId) ?? []),
+  ];
   return [...new Set(raw.filter(Boolean))];
 }
 
@@ -274,12 +278,14 @@ export function RefundOrder({
   existingRefunds = [],
   existingApprovals = [],
   existingRefundTransactions = [],
+  existingRefundPlans = [],
 }: {
   itemsFenced?: string | null;
   cancelled?: boolean;
   existingRefunds?: readonly OrderRefundSummary[];
   existingApprovals?: readonly OrderApprovalRef[];
   existingRefundTransactions?: readonly OrderRefundTxRef[];
+  existingRefundPlans?: readonly OrderRefundPlanRef[];
   orderId: string;
   orderNumber: number;
   orderLegacyId?: string | null;
@@ -326,10 +332,11 @@ export function RefundOrder({
   const liveRefunds = serverSnapshot?.orderId === orderId ? serverSnapshot.refunds : existingRefunds;
   const liveApprovals = serverSnapshot?.orderId === orderId ? serverSnapshot.approvals : existingApprovals;
   const liveRefundTxs = serverSnapshot?.orderId === orderId ? serverSnapshot.refundTransactions : existingRefundTransactions;
+  const liveRefundPlans = serverSnapshot?.orderId === orderId ? serverSnapshot.refundPlans : existingRefundPlans;
 
   const singleOutcomeShown = (held: Held) => {
     if (held.deadEnd === "provider_pending") return true;
-    const ids = heldRefundIds(held);
+    const ids = heldRefundIds(held, liveRefundPlans);
     if (ids.length > 0) {
       const liveStatus = lookupOrderRefundStatus(liveRefunds, ids);
       if (liveStatus === "settled" || liveStatus === "failed") return true;
@@ -347,7 +354,7 @@ export function RefundOrder({
       hydratedOrderRef.current = orderId;
       const heldKey = refundKeyPrefix(orderId);
       const held = sharedStore.get(heldKey);
-      const ids = heldRefundIds(held);
+      const ids = heldRefundIds(held, existingRefundPlans);
       if (held?.locked && (held.deadEnd === "provider_pending" || ids.length > 0)) {
         const liveStatus = ids.length > 0 ? lookupOrderRefundStatus(existingRefunds, ids) : null;
         if (liveStatus === "settled") {
@@ -382,6 +389,7 @@ export function RefundOrder({
         refunds: existingRefunds,
         approvals: existingApprovals,
         refundTransactions: existingRefundTransactions,
+        refundPlans: existingRefundPlans,
       });
       if (reconciled.outcome.status === "completed") {
         clearCoordinatedRefundIntent(orderId);
@@ -399,7 +407,7 @@ export function RefundOrder({
       setCoordinatedRun(reconciled);
     });
     return () => { live = false; };
-  }, [orderId, existingRefunds, existingApprovals, existingRefundTransactions, setFeedback]);
+  }, [orderId, existingRefunds, existingApprovals, existingRefundTransactions, existingRefundPlans, setFeedback]);
 
   useEffect(() => {
     if (!pendingSingleRefund) return;
@@ -525,6 +533,7 @@ export function RefundOrder({
         refunds: liveRefunds,
         approvals: liveApprovals,
         refundTransactions: liveRefundTxs,
+        refundPlans: liveRefundPlans,
         trackedApprovalIds: new Set(trackedApprovalIds),
         trackedRefundIds: new Set(trackedRefundIds),
         excludeRequestIds: coordinatedRequestIds,
@@ -537,6 +546,7 @@ export function RefundOrder({
       liveRefunds,
       liveApprovals,
       liveRefundTxs,
+      liveRefundPlans,
       trackedApprovalIds,
       trackedRefundIds,
       coordinatedRequestIds,
@@ -567,31 +577,43 @@ export function RefundOrder({
   async function fetchLiveOrderSnapshot(): Promise<{
     refunds: OrderRefundSummary[];
     refundTransactions: OrderRefundTxRef[];
+    refundPlans: OrderRefundPlanRef[];
   } | null> {
     try {
       const res = await callAdminApi<{
         refunds?: OrderRefundSummary[];
         paymentTransactions?: OrderRefundTxRef[];
+        refundPlans?: OrderRefundPlanRef[];
       }>(`/orders/${orderId}`, { method: "GET" });
       if (!res.ok || !res.data || !Array.isArray(res.data.refunds)) return null;
       const refundTransactions = Array.isArray(res.data.paymentTransactions)
         ? res.data.paymentTransactions.filter((tx) => tx.kind === "refund")
         : [];
-      return { refunds: res.data.refunds, refundTransactions };
+      const refundPlans = Array.isArray(res.data.refundPlans) ? res.data.refundPlans : [];
+      return { refunds: res.data.refunds, refundTransactions, refundPlans };
     } catch {
       return null;
     }
   }
 
-  async function checkLiveRefundIdsStatus(refundIds: readonly string[]): Promise<{
+  async function checkLiveRefundIdsStatus(
+    refundIds: readonly string[],
+    requestId?: string | null,
+  ): Promise<{
     status: "settled" | "pending_provider" | "failed" | null;
     refunds?: readonly OrderRefundSummary[];
+    refundPlans?: readonly OrderRefundPlanRef[];
   } | null> {
     const snap = await fetchLiveOrderSnapshot();
     if (!snap) return null;
+    const plan = requestId ? snap.refundPlans.find((p) => p.requestId === requestId) : undefined;
+    const effectiveIds = plan
+      ? [...new Set([...refundIds, ...plan.refundIds, ...(plan.legs?.map((l) => l.refundId) ?? [])])]
+      : refundIds;
     return {
-      status: lookupOrderRefundStatus(snap.refunds, refundIds),
+      status: lookupOrderRefundStatus(snap.refunds, effectiveIds),
       refunds: snap.refunds,
+      refundPlans: snap.refundPlans,
     };
   }
 
@@ -599,6 +621,7 @@ export function RefundOrder({
     approval: OrderApprovalRef | null;
     refunds?: readonly OrderRefundSummary[];
     refundTransactions?: readonly OrderRefundTxRef[];
+    refundPlans?: readonly OrderRefundPlanRef[];
   } | null> {
     try {
       const [approvalRes, orderSnap] = await Promise.all([
@@ -610,6 +633,7 @@ export function RefundOrder({
         approval: approvalRes.data.approval,
         refunds: orderSnap?.refunds ?? liveRefunds,
         refundTransactions: orderSnap?.refundTransactions ?? liveRefundTxs,
+        refundPlans: orderSnap?.refundPlans ?? liveRefundPlans,
       };
     } catch {
       return null;
@@ -638,11 +662,15 @@ export function RefundOrder({
 
       const [orderSnap, approvalsRes] = await Promise.all([
         fetchLiveOrderSnapshot(),
-        callAdminApi<{ approvals?: OrderApprovalRef[] }>("/approvals?status=all", { method: "GET" }).catch(() => null),
+        callAdminApi<{ approvals?: OrderApprovalRef[] }>(
+          `/approvals?status=all&action=cm.payment.refund&orderId=${encodeURIComponent(orderId)}`,
+          { method: "GET" },
+        ).catch(() => null),
       ]);
 
       const nextRefunds = orderSnap?.refunds ?? liveRefunds;
       const nextRefundTxs = orderSnap?.refundTransactions ?? liveRefundTxs;
+      const nextRefundPlans = orderSnap?.refundPlans ?? liveRefundPlans;
       let nextApprovals: OrderApprovalRef[] =
         approvalsRes?.ok && Array.isArray(approvalsRes.data?.approvals)
           ? filterOrderRefundApprovals(approvalsRes.data.approvals, orderId, orderNumber, orderLegacyId)
@@ -671,6 +699,7 @@ export function RefundOrder({
         refunds: nextRefunds,
         approvals: nextApprovals,
         refundTransactions: nextRefundTxs,
+        refundPlans: nextRefundPlans,
       });
 
       if (coordinatedRun) {
@@ -678,6 +707,7 @@ export function RefundOrder({
           refunds: nextRefunds,
           approvals: nextApprovals,
           refundTransactions: nextRefundTxs,
+          refundPlans: nextRefundPlans,
         });
         if (reconciled !== coordinatedRun) {
           if (reconciled.outcome.status === "completed") {
@@ -834,6 +864,7 @@ export function RefundOrder({
         orderId,
         refunds: liveRefunds,
         refundTransactions: liveRefundTxs,
+        refundPlans: liveRefundPlans,
         approvals: [
           {
             id: classified.requestId,

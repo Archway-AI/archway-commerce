@@ -10,10 +10,13 @@ import {
   formatReconciliationAmount,
   isResolutionFullyResolved,
   kindLabel,
+  normalizeReconciliationCounts,
   parseResolveReconciliationResponse,
   providerLabel,
   recomputeReconciliationCounts,
+  reconcileRefreshedQueue,
   reconciliationIdempotencyKey,
+  reconciliationResponseContradiction,
   resolveReconciliationOperation,
   type ReconciliationCounts,
   type ReconciliationItem,
@@ -344,19 +347,302 @@ describe("payment reconciliation helpers", () => {
       }
     }
 
-    // Even if resolved=true, non-null nextDueAt or non-"resolved" resolutionStatus must NOT count as fully resolved.
-    const stillScheduled = parseResolveReconciliationResponse({
-      ok: true,
-      operationId: "op-bt-1",
-      resolution: "confirm",
-      state: "confirmed",
-      resolutionStatus: "resolved",
-      resolved: true,
-      providerStatus: "settled",
-      nextDueAt: "2026-12-20T16:00:00.000Z",
+    // Contradictory responses (including the exact v5 audit fixture and every field-mismatch combination) MUST fail closed.
+    const contradictoryBodies: unknown[] = [
+      // Exact v5 audit fixture:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      },
+      // resolved=true paired with non-terminal states:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "needs_manual_resolution",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "unknown",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "sent",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "pending",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      // resolved=true paired with non-resolved resolutionStatus:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "provider_pending",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "checkout_release_pending",
+        resolved: true,
+        providerStatus: "succeeded",
+        nextDueAt: null,
+      },
+      // resolved=true paired with pending/processing/settling providerStatus:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "processing",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "submitted_for_settlement",
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settling",
+        nextDueAt: null,
+      },
+      // resolved=true paired with scheduled nextDueAt:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+      },
+      // resolved=true paired with checkoutReleased=false:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "succeeded",
+        nextDueAt: null,
+        checkoutReleased: false,
+      },
+      // state=confirmed + resolved=true paired with failed providerStatus:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "failed",
+        nextDueAt: null,
+      },
+      // resolved=false paired with resolutionStatus=resolved:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+      },
+      // resolved=false paired with terminal state=refused:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "mark_failed",
+        state: "refused",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "pending",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+      },
+      // checkout_release_pending paired with checkoutReleased=true:
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "succeeded",
+        nextDueAt: "2026-12-20T16:00:00.000Z",
+        checkoutReleased: true,
+      },
+    ];
+
+    for (const payload of contradictoryBodies) {
+      expect(parseResolveReconciliationResponse(payload, "op-bt-1"), JSON.stringify(payload)).toBeNull();
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          "op-bt-1",
+          { resolution: "confirm", reason: "Verified" },
+          "recon-op-bt-1-confirm-contradictory",
+        );
+        expect(res.kind, JSON.stringify(payload)).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // isResolutionFullyResolved also rejects a manually constructed contradictory object as defense-in-depth.
+    expect(
+      reconciliationResponseContradiction({
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      }),
+    ).not.toBeNull();
+    expect(
+      isResolutionFullyResolved({
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      }),
+    ).toBe(false);
+
+    // Coherent responses parse cleanly.
+    const validResolved = parseResolveReconciliationResponse(
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+      "op-bt-1",
+    );
+    expect(validResolved).not.toBeNull();
+    expect(isResolutionFullyResolved(validResolved!)).toBe(true);
+
+    // normalizeReconciliationCounts and reconcileRefreshedQueue preserve pending settlement items and lift under-reported counts.
+    const pendingItem: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      state: "reconciling",
+      resolutionStatus: "provider_pending",
+      providerStatus: "submitted_for_settlement",
+      nextDueAt: "2026-12-20T17:00:00.000Z",
+    };
+    expect(
+      normalizeReconciliationCounts([pendingItem], { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 }),
+    ).toEqual({
+      total: 1,
+      reconciling: 1,
+      needsManualResolution: 0,
+      unknown: 0,
     });
-    expect(stillScheduled).not.toBeNull();
-    expect(isResolutionFullyResolved(stillScheduled!)).toBe(false);
+    const reconciled = reconcileRefreshedQueue(
+      {
+        items: [],
+        counts: { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 },
+        nextCursor: null,
+      },
+      {
+        operationId: pendingItem.operationId,
+        resolution: {
+          ok: true,
+          operationId: pendingItem.operationId,
+          resolution: "confirm",
+          state: "reconciling",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "submitted_for_settlement",
+          nextDueAt: "2026-12-20T17:00:00.000Z",
+        },
+        fallbackItem: pendingItem,
+      },
+    );
+    expect(reconciled.items.map((i) => i.operationId)).toEqual([pendingItem.operationId]);
+    expect(reconciled.counts).toEqual({ total: 1, reconciling: 1, needsManualResolution: 0, unknown: 0 });
   });
 
   it("allows owner and staff reconciliation proxy routes and blocks agent keys", () => {
@@ -568,8 +854,19 @@ describe("ReconciliationQueue component", () => {
     expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(true);
   });
 
-  it("fails closed in the UI and keeps the row visible when HTTP 200 returns {} or {ok: false}", async () => {
-    for (const payload of [{}, { ok: false }]) {
+  it("fails closed in the UI and keeps the row visible when HTTP 200 returns {}, {ok: false}, or the v5 contradictory resolution payload", async () => {
+    const contradictoryV5 = {
+      ok: true,
+      operationId: "op-bt-1",
+      resolution: "bind_candidate",
+      state: "reconciling",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "pending",
+      nextDueAt: null,
+      checkoutReleased: false,
+    };
+    for (const payload of [{}, { ok: false }, contradictoryV5]) {
       hooks.reset();
       hooks.active = true;
       vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));

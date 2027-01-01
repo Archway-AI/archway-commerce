@@ -582,4 +582,106 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
       expect(elements(tree).some((el) => el.props["data-testid"] === `reconciliation-receipt-next-due-${UNRESOLVED_OP.operationId}`)).toBe(true);
     },
   );
+
+  it("preserves pending Braintree settlement item and accurate unresolved counts across refresh, and does not mislabel it as locally settled", async () => {
+    const braintreeSettling: ReconciliationItem = {
+      operationId: "op-bt-settling-1",
+      provider: "braintree",
+      kind: "confirm",
+      state: "unknown",
+      reason: "lease_expired",
+      orderId: "ord-bt-1",
+      orderNumber: 2050,
+      checkoutId: "chk-bt-1",
+      providerOperationId: "bt_tx_777",
+      amountMinor: "5500",
+      currency: "USD",
+      candidates: [],
+      createdAt: "2026-12-20T10:00:00.000Z",
+      updatedAt: "2026-12-20T10:05:00.000Z",
+    };
+
+    let refreshCall = 0;
+    vi.stubGlobal("fetch", async (_url: URL | string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (method === "POST") {
+        return Response.json({
+          ok: true,
+          operationId: braintreeSettling.operationId,
+          provider: "braintree",
+          resolution: "confirm",
+          state: "reconciling",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "submitted_for_settlement",
+          nextDueAt: "2026-12-20T18:00:00.000Z",
+          providerReferenceId: "bt_tx_777",
+          resolvedBy: "owner@example.com",
+          resolvedAt: "2026-12-20T17:00:00.000Z",
+        });
+      }
+      refreshCall += 1;
+      if (refreshCall === 1) {
+        // First refresh: simulate backend transiently omitting the row and reporting 0 counts -> fallback preserves item AND lifts counts to 1!
+        return Response.json({
+          items: [],
+          counts: { total: 0, reconciling: 0, needsManualResolution: 0, unknown: 0 },
+          nextCursor: null,
+        });
+      }
+      // Second explicit refresh: server returns the pending settlement item -> preserved with truthful counts & metadata!
+      return Response.json({
+        items: [
+          {
+            ...braintreeSettling,
+            state: "reconciling",
+            reason: "reconciled_provider_pending",
+            providerStatus: "submitted_for_settlement",
+            nextDueAt: "2026-12-20T18:00:00.000Z",
+          },
+        ],
+        counts: { total: 1, reconciling: 1, needsManualResolution: 0, unknown: 0 },
+        nextCursor: null,
+      });
+    });
+
+    hooks.reset();
+    hooks.active = true;
+    const render = () => {
+      hooks.begin();
+      return ReconciliationQueue({
+        initialItems: [braintreeSettling],
+        initialCounts: { total: 1, reconciling: 0, needsManualResolution: 0, unknown: 1 },
+        timeZone: "UTC",
+      });
+    };
+
+    let tree = render();
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-settling-1", "open").onClick as () => void)();
+    tree = render();
+    (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Verified submitted_for_settlement" } });
+    tree = render();
+    await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+    tree = render();
+    // Row stayed visible AND Total open / Reconciling counts are 1 (NOT 0!)
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-settling-1")).toBe(true);
+    const countsAfterPost = elements(elements(tree).find((el) => el.props["data-testid"] === "reconciliation-counts"))
+      .filter((el) => typeof el.props.label === "string" && typeof el.props.value === "string")
+      .map((el) => [el.props.label, el.props.value]);
+    expect(countsAfterPost).toEqual([
+      ["Total open", "1"],
+      ["Needs manual resolution", "0"],
+      ["Reconciling", "1"],
+      ["Outcome unknown", "0"],
+    ]);
+
+    // Explicit Refresh preserves the pending settlement item returned by server and never labels it "Locally settled order".
+    await (one(tree, (el) => el.props["data-testid"] === "reconciliation-refresh", "refresh button").onClick as () => Promise<void>)();
+    tree = render();
+    const rowAfterRefresh = elements(tree).find((el) => el.props["data-testid"] === "reconciliation-row-op-bt-settling-1");
+    expect(rowAfterRefresh).toBeDefined();
+    expect(elements(rowAfterRefresh).some((el) => el.props.label === "Locally settled order")).toBe(false);
+    expect(elements(rowAfterRefresh).some((el) => el.props.label === "Provider settlement pending")).toBe(true);
+  });
 });
