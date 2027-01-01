@@ -101,11 +101,11 @@ describe("Staff navigation and access", () => {
     expect(read("archway/[page]/page.tsx")).toContain('href="/settings/migrate-from-shopify"');
   });
 
-  it("only Users and permissions and Finance stay an owner's", () => {
+  it("only Finance and its pages are in an owner's menu and not a plain staff member's", () => {
     const owner = new Set(hrefs("owner"));
     const staff = new Set(hrefs("staff"));
     // Finance needs an owner or a key with the finance scope (src/finance/routes.ts), so a plain staff key does not see it.
-    expect([...owner].filter((h) => !staff.has(h))).toEqual(["/finance", "/finance/payouts"]);
+    expect([...owner].filter((h) => !staff.has(h))).toEqual(["/finance", "/finance/payouts", "/finance/transactions", "/finance/disputes"]);
   });
 
   it("people enter Settings through the gear in the primary navigation", () => {

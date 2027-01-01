@@ -338,7 +338,7 @@ describe("Archway New v3 KPI formatting and table/button polish", () => {
     const html = renderToStaticMarkup(createElement(TooltipProvider, null, element));
     expect(html).toContain("12,000 in stock");
     expect(html).toContain("for 1,200 variants");
-    expect(html).toMatch(/data-archway-action="cm\.product\.bulk_edit"[^>]*class="[^"]*border border-line bg-transparent[^"]*"[^>]*>Bulk edit page</);
+    expect(html).toMatch(/data-archway-action="cm\.product\.bulk_edit"[^>]*class="[^"]*border border-\[var\(--ds-edge\)\] bg-transparent[^"]*"[^>]*>Bulk edit page</);
   });
 
   it("formats Analytics returning/first-time and channel order counts and clamps Returning customer rate chart to 100%", async () => {
