@@ -1,9 +1,13 @@
 // pnpm verify fast: needs no database
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { databaseName } from "../db-lifecycle.ts";
 import type { Context } from "../run.ts";
+import { stripeTestKeyProblem } from "../safety.ts";
+import { SCENARIOS } from "../stripe-sandbox-harness.ts";
 import { FAMILIES, specFiles } from "../ui-family.ts";
 import { SUITES } from "./index.ts";
 import { runnableItems, stripeSandbox } from "./stripe-sandbox.ts";
@@ -33,14 +37,30 @@ test("fast sets no database for its unit tests", async () => {
   assert.ok(unit.command.includes("scripts/verify/cli.test.ts"), "the CLI's own tests run in fast");
 });
 
-test("stripe-sandbox runs nothing that does not tag its Stripe objects, and passes the run id as the tag", async () => {
-  const steps = await stripeSandbox.plan(ctx("stripe-sandbox"));
-  const untagged = steps.filter((s) => !s.skip && !s.gate);
-  assert.deepEqual(untagged.map((s) => s.name), runnableItems());
-  for (const s of steps.slice(1)) {
+test("stripe-sandbox runs all nine L4 items, every one tagging its Stripe objects, and passes the run id as the tag", async () => {
+  const env = { STRIPE_SECRET_KEY: "sk_test_FAKE0000000000000000" };
+  assert.equal(stripeTestKeyProblem(env), undefined, "a sk_test_ key is accepted");
+  const steps = await stripeSandbox.plan({ ...ctx("stripe-sandbox"), env });
+  const running = steps.filter((s) => !s.skip && !s.fail && !s.gate);
+  assert.equal(running.length, 9);
+  assert.equal(steps.filter((s) => s.skip).length, 0, "no silent skips");
+  assert.deepEqual(running.map((s) => s.name), runnableItems());
+  assert.equal(runnableItems().length, 9);
+  for (const s of running) {
     assert.equal(s.env?.ARCHWAY_VALIDATION, "abc12345");
     assert.ok("ARCHWAY_ALLOW_LIVE_STRIPE" in s.env! && s.env!.ARCHWAY_ALLOW_LIVE_STRIPE === undefined);
+    assert.deepEqual(s.command.slice(0, 3), ["node", "scripts/verify/stripe-sandbox-harness.ts", "--scenario"]);
+    assert.ok((SCENARIOS as readonly string[]).includes(s.command[3]), `${s.command[3]} is a harness scenario`);
+    assert.ok(existsSync(join(ctx("stripe-sandbox").repo, s.command[1])), s.command[1]);
   }
+  assert.deepEqual(running.map((s) => s.command[3]), [...SCENARIOS]);
+});
+
+test("money runs the provider matrix simulation and writes its evidence under the run's output folder", async () => {
+  const money = SUITES.find((s) => s.name === "money")!;
+  const step = (await money.plan(ctx("money"))).find((s) => s.name.startsWith("provider matrix simulation"))!;
+  assert.deepEqual(step.command, ["node", "scripts/verify/stripe-sandbox-harness.ts", "--simulate", "--out", "/tmp/out/provider-matrix.json"]);
+  assert.ok(!step.skip && !step.fail);
 });
 
 test("the ui families are main, setx, set2, ful and inv, and each spec file belongs to exactly one", () => {

@@ -1,0 +1,80 @@
+{
+  "name": "webhooks: HMAC-SHA256 signing, delivery headers and the archway_v1 envelope",
+  "source": "Authored by Archway from public documentation shapes: shopify.dev Webhooks (X-Shopify-Hmac-Sha256 is base64 of HMAC-SHA256 over the raw body; delivery headers) and Archway's own archway_v1 envelope. Signatures were computed with openssl from the secret and body below, a made-up secret; no recorded Shopify delivery.",
+  "needs": "none",
+  "steps": [
+    {
+      "op": "hmac-sign",
+      "note": "The signature is the one openssl computes: printf %s BODY | openssl dgst -sha256 -hmac SECRET -binary | base64",
+      "input": { "body": "{\"id\":820982911946154500,\"handle\":\"summer-tee\"}", "secret": "whsec_reference_fixture_secret" },
+      "expect": { "signature": "046+jzrCwq7P38cZGnwJmfeKL8ULX2ujHEwMZkQhNv0=" }
+    },
+    {
+      "op": "hmac-verify",
+      "note": "A receiver that recomputes the HMAC over the exact bytes accepts it.",
+      "input": { "body": "{\"id\":820982911946154500,\"handle\":\"summer-tee\"}", "secret": "whsec_reference_fixture_secret", "signature": "046+jzrCwq7P38cZGnwJmfeKL8ULX2ujHEwMZkQhNv0=" },
+      "expect": { "valid": true }
+    },
+    {
+      "op": "hmac-verify",
+      "note": "One added space in the body, another secret, or a signature of another length is refused.",
+      "input": { "body": "{\"id\":820982911946154500,\"handle\":\"summer-tee\"} ", "secret": "whsec_reference_fixture_secret", "signature": "046+jzrCwq7P38cZGnwJmfeKL8ULX2ujHEwMZkQhNv0=" },
+      "expect": { "valid": false }
+    },
+    {
+      "op": "hmac-verify",
+      "input": { "body": "{\"id\":820982911946154500,\"handle\":\"summer-tee\"}", "secret": "whsec_another_secret", "signature": "046+jzrCwq7P38cZGnwJmfeKL8ULX2ujHEwMZkQhNv0=" },
+      "expect": { "valid": false }
+    },
+    {
+      "op": "hmac-verify",
+      "input": { "body": "{\"id\":820982911946154500,\"handle\":\"summer-tee\"}", "secret": "whsec_reference_fixture_secret", "signature": "046+jzrCwq7P38cZGnwJmfeKL8ULX2ujHEwMZkQhNv0" },
+      "expect": { "valid": false }
+    },
+    {
+      "op": "shopify-headers",
+      "note": "The delivery headers: topic, shop domain, API version, a webhook id that is stable across retries, and triggered-at in UTC with microseconds. The HMAC header verifies over the body.",
+      "input": { "topic": "orders/create", "body": "{\"id\":1}", "secret": "whsec_reference_fixture_secret", "shopDomain": "shop.example.com", "webhookId": "11111111-1111-4111-8111-111111111111", "eventId": "22222222-2222-4222-8222-222222222222", "triggeredAt": "2026-12-01T10:00:00.123Z" },
+      "expect": {
+        "headers": {
+          "content-type": "application/json",
+          "x-shopify-topic": "orders/create",
+          "x-shopify-shop-domain": "shop.example.com",
+          "x-shopify-api-version": "2026-10",
+          "x-shopify-webhook-id": "11111111-1111-4111-8111-111111111111",
+          "x-shopify-event-id": "22222222-2222-4222-8222-222222222222",
+          "x-shopify-triggered-at": "2026-12-01T10:00:00.123000Z"
+        },
+        "hmacVerifies": true
+      }
+    },
+    {
+      "op": "archway-v1",
+      "note": "The archway_v1 envelope carries the schema name, ids, the native topic name, the time in UTC and the snapshot as data. Its signature is t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">.",
+      "input": { "eventId": "33333333-3333-4333-8333-333333333333", "orgId": "org_reference", "topic": "orders/paid", "occurredAt": "2026-12-01T10:00:00Z", "now": "2026-12-01T10:00:00Z", "secret": "whsec_reference_fixture_secret", "snapshot": { "order_id": "ord_1", "currency": "USD", "total_minor": 6620 } },
+      "expect": {
+        "envelope": {
+          "schema": "archway.commerce.event.v1",
+          "event_id": "33333333-3333-4333-8333-333333333333",
+          "org_id": "org_reference",
+          "topic": "commerce.order.paid",
+          "occurred_at": "2026-12-01T10:00:00.000Z",
+          "data": { "order_id": "ord_1", "currency": "USD", "total_minor": 6620 }
+        },
+        "headers": {
+          "x-archway-event-id": "33333333-3333-4333-8333-333333333333",
+          "x-archway-topic": "commerce.order.paid",
+          "x-archway-org-id": "org_reference",
+          "x-archway-timestamp": "1796119200"
+        },
+        "signatureVerifies": true
+      }
+    },
+    {
+      "op": "archway-v1-no-snapshot",
+      "note": "An archway_v1 delivery without a commit-time snapshot fails closed instead of sending live rows.",
+      "input": { "eventId": "e", "orgId": "o", "topic": "orders/paid", "occurredAt": "2026-12-01T10:00:00Z" },
+      "expect": { "throws": "requires a commit-time snapshot" }
+    }
+  ]
+}

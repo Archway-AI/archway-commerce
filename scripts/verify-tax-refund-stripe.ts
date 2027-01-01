@@ -22,6 +22,7 @@ import { paymentsFromSettings } from "../src/shop/payments.ts";
 import { settingsFromEnv, shopSettings } from "../src/shop/settings.ts";
 import type { TaxRegistrationPort } from "../src/tax/registrations.ts";
 import { withShopPayments } from "./lib/stripe-env.ts";
+import { tagStripePort } from "./verify/stripe-tag.ts";
 
 export type TaxRefundAddress = {
   country: string;
@@ -60,7 +61,8 @@ const isTestStripeKey = (key?: string): boolean => /^[sr]k_test_/.test(key ?? ""
 export async function runTaxRefundVerification(
   deps: TaxRefundVerificationDeps,
 ): Promise<{ checks: VerificationCheck[]; passed: boolean }> {
-  const { db, stripe, taxRegistrations, orgId, settlementCurrency } = deps;
+  const { db, taxRegistrations, orgId, settlementCurrency } = deps;
+  const stripe = tagStripePort(deps.stripe, process.env.ARCHWAY_VALIDATION);
   const currency = (deps.currency ?? "USD").toUpperCase();
   const address = deps.address ?? DEFAULT_ADDRESS;
   const checks: VerificationCheck[] = [];
