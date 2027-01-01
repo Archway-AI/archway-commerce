@@ -52,7 +52,6 @@ export function GeneralForm({ shop, checkout, zones, countries }: { shop: ShopDe
   const opened: Values = { ...openedValues(shop), autoFulfill: checkout?.autoFulfill ?? "NONE", autoArchive: checkout?.autoArchive ?? false };
   const { held, onVersion } = useHeldVersions<Versions>({ shop: shop.version, checkout: checkout?.version ?? null });
   const form = useSettingsForm<Values>(opened, (current, changed) => saveGeneral(current, changed, held, onVersion));
-  const denied = form.outcome?.kind === "error" && form.outcome.code === "owner_required" ? form.outcome : null;
   const v = form.values;
   const err = form.fieldErrors;
   const [editor, setEditor] = useState<Editor>(null);
@@ -71,16 +70,16 @@ export function GeneralForm({ shop, checkout, zones, countries }: { shop: ShopDe
 
   return (
     <div className="space-y-4">
-      <SaveBar dirty={form.dirty} disabled={Boolean(denied)} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.shop.update" />
-      {denied ? (
+      <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.shop.update" />
+      {form.outcome?.kind === "error" && form.outcome.applied?.length ? (
         <div role="alert" className="banner banner-warn space-y-1">
-          <p className="font-medium">Only the store owner can save these changes.</p>
-          {denied.applied?.length ? <p>Your store details were saved. Order processing was not saved.</p> : null}
-          <p>{denied.message}</p>
+          <p className="font-medium">Your store details were saved.</p>
+          <p className="font-medium">Order processing</p>
+          <p>{form.outcome.message}</p>
           {form.dirty && <p>Discard removes only your unsaved changes.</p>}
         </div>
       ) : <SaveNotice outcome={form.outcome} onReload={form.reload} />}
-      <fieldset aria-label="General settings" disabled={Boolean(denied)} className="min-w-0 space-y-4 disabled:[&_input]:opacity-60 disabled:[&_button]:opacity-60 disabled:[&_select]:opacity-60">
+      <fieldset aria-label="General settings" className="min-w-0 space-y-4">
         <SectionCard title="Store contact details" description="Customers see your store name in emails and at checkout.">
           <SummaryList>
             <SummaryRow label={v.name || "Store name"} value={[v.contactEmail, v.phone].filter(Boolean).join(" · ") || "No email or phone"} onClick={() => open(CONTACT_KEYS)} />

@@ -1,4 +1,4 @@
-// Notifications (staff recipients, webhooks), Metafields and metaobjects, Customer privacy and Policies.
+// Notifications (staff recipients, webhooks), Custom fields, Customer privacy and Policies.
 // Each test flips to a value computed from the current one, so it passes when run again against the shared database.
 import { expect, test, type Page } from "@playwright/test";
 import { loadFixture, signIn } from "./helpers.ts";
@@ -18,7 +18,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
   test("Notifications: sender card, delivery row, then Customer, Staff and Webhooks rows", async ({ page }) => {
     await page.goto("/settings/notifications");
     await expect(page.getByRole("heading", { name: "Notifications", level: 1 })).toBeVisible();
-    await expect(page.getByRole("region", { name: "Sender email" }).getByRole("link", { name: /Email delivery/ })).toHaveAttribute("href", "/settings/archway/email");
+    await expect(page.getByRole("region", { name: "Sender", exact: true }).getByRole("link", { name: /Email delivery/ })).toHaveAttribute("href", "/settings/archway/email");
     const links = page.locator("main").getByRole("link", { name: /^(Customer notifications|Staff notifications|Webhooks)/ });
     await expect(links).toHaveCount(3);
     await expect(links.nth(0)).toHaveAttribute("href", "/settings/notifications/customer");
@@ -116,15 +116,15 @@ test.describe("Notifications, custom data, privacy and policies", () => {
     await expect(page.getByText(/webhook was deleted/)).toBeVisible();
   });
 
-  test("The Metafields and metaobjects page shows plural owner names in order and the metaobject table", async ({ page }) => {
+  test("The Custom fields page shows plural owner names in order and the metaobject table", async ({ page }) => {
     await page.goto("/settings/custom-data");
-    await expect(page.getByRole("heading", { name: "Metafields and metaobjects", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Custom fields", level: 1 })).toBeVisible();
     const owners = page.getByRole("list", { name: "Metafield definitions" }).getByRole("link");
-    await expect(owners).toHaveCount(8);
+    await expect(owners).toHaveCount(9);
     const names = await owners.evaluateAll((els) => els.map((e) => (e.querySelector("span span") as HTMLElement | null)?.innerText.trim() ?? ""));
-    expect(names).toEqual(["Products", "Variants", "Collections", "Locations", "Pages", "Blogs", "Blog posts", "Shop"]);
+    expect(names).toEqual(["Products", "Variants", "Collections", "Customers", "Locations", "Pages", "Blogs", "Blog posts", "Shop"]);
     await expect(page.getByRole("link", { name: /Product metafields/ })).toHaveCount(0);
-    const table = page.getByRole("region", { name: "Metaobject definitions" }).getByRole("table");
+    const table = page.getByRole("region", { name: "Content types", exact: true }).getByRole("table");
     await expect(table.getByRole("columnheader")).toHaveText(["Definition name", "Entries"]);
     await expect(page.getByRole("link", { name: "Add definition" })).toHaveAttribute("href", "/settings/custom-data/metaobjects/new");
     // The old sub-page leads here.
@@ -134,7 +134,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
 
   test("Metafield owner list: Definition name, Type, Used in, pin", async ({ page }) => {
     await page.goto("/settings/custom-data/metafields/products");
-    await expect(page.getByRole("banner").getByRole("link", { name: "Metafields and metaobjects", exact: true })).toBeVisible();
+    await expect(page.getByRole("banner").getByRole("link", { name: "Custom fields", exact: true })).toBeVisible();
     await expect(page.getByRole("columnheader")).toHaveText(["Definition name", "Type", "Used in", "Pin"]);
     const first = page.locator("tbody tr").first();
     await expect(first).toContainText(/\d+ products?/);

@@ -18,7 +18,7 @@ export default async function MetafieldDefinitionPage({ params }: { params: Prom
   if (gate.denied) return gate.denied;
   const res = await engineOrgFetch<MetafieldDefinitionView>(gate.session, `/metafield-definitions/${encodeURIComponent(id)}`);
   if (!res.ok && res.status === 404) notFound();
-  const back = { href: `/settings/custom-data/metafields/${owner.slug}`, label: `${owner.label} metafield definitions` };
+  const back = { href: `/settings/custom-data/metafields/${owner.slug}`, label: `${owner.label} fields` };
   if (!res.ok) return <SettingsFrame title="Metafield definition" back={back}><LoadError what="The definition" /></SettingsFrame>;
   if (res.data.ownerType !== owner.type) notFound();
   const { role, scopes } = gate.session.principal;

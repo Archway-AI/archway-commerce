@@ -10,7 +10,7 @@ export default async function NewMetaobjectDefinitionPage() {
   const gate = await settingsSession("Add metaobject definition");
   if (gate.denied) return gate.denied;
   return (
-    <SettingsFrame title="Add definition" back={{ href: "/settings/custom-data", label: "Metafields and metaobjects" }}>
+    <SettingsFrame title="Add definition" back={{ href: "/settings/custom-data", label: "Custom fields" }}>
       <MetaobjectDefinitionForm />
     </SettingsFrame>
   );

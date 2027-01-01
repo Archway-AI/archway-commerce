@@ -83,8 +83,8 @@ describe("Settings layout and navigation", () => {
     for (const gone of ["app/api/set2", "components/set2-ui", "lib/set2"]) expect(() => statSync(join(src, gone)), gone).toThrow();
   });
 
-  it("breadcrumbs name Payments, Domains, Customer events and custom data", () => {
-    const pages = { payments: "Payments", domains: "Domains", "customer-events": "Customer events", "custom-data": "Metafields and metaobjects" };
+  it("breadcrumbs name Payments, Domains, Events and pixels and Custom fields", () => {
+    const pages = { payments: "Payments", domains: "Domains", "customer-events": "Events and pixels", "custom-data": "Custom fields" };
     for (const [dir, title] of Object.entries(pages)) {
       expect(breadcrumbsForPath(`/settings/${dir}`).map((c) => c.label)).toEqual(["Home", "Settings", title]);
     }

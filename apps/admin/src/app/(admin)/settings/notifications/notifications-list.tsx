@@ -29,7 +29,9 @@ export function NotificationsList({ notifications }: { notifications: Notificati
     const matches = filterNotifications(notifications, tab, query);
     return customized ? filterNotifications(matches, "customized", "") : matches;
   }, [notifications, tab, query, customized]);
-  const sections = groupNotifications(filtered.filter(t => !featuredHandles.has(t.handle)));
+  const additional = filtered.filter(t => !featuredHandles.has(t.handle));
+  const hasDisabled = additional.some(t => t.topic !== null && t.enabled === false);
+  const sections = groupNotifications(additional);
   const other = sections.flatMap(section => section.groups.map(({ group, items }) => (
     <SectionCard key={section.category + group} title={group}>
       <SummaryList>{items.map(item => <TemplateRow key={item.handle} handle={item.handle} label={item.title}
@@ -59,7 +61,6 @@ export function NotificationsList({ notifications }: { notifications: Notificati
         </div>
       )}
 
-      {/* Keep filters on one line. */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1" role="tablist" aria-label="Filter notifications">
             {TABS.map((t) => {
@@ -94,8 +95,8 @@ export function NotificationsList({ notifications }: { notifications: Notificati
             />
           </div>
           <button type="button" className={secondaryButton} aria-pressed={customized}
-            onClick={() => setCustomized(!customized)} title="Show customized or disabled templates">
-            {customized ? "Customized or disabled ×" : "Filter"}
+            onClick={() => setCustomized(!customized)}>
+            Customized or disabled
           </button>
         </div>
         {!filtered.length ? (
@@ -103,7 +104,7 @@ export function NotificationsList({ notifications }: { notifications: Notificati
             action={<button type="button" className={secondaryButton} onClick={() => { setTab("all"); setCustomized(false); setQuery(""); }}>Show all notifications</button>} />
         ) : <>
           <FeaturedTemplates templates={filtered} />
-          {tab !== "all" || query || customized || alertCount > 0 ? other : other.length > 0 &&
+          {tab !== "all" || query || customized || hasDisabled || alertCount > 0 ? other : other.length > 0 &&
             <Disclosure summary="More"><div className="space-y-5 pt-3">{other}</div></Disclosure>}
         </>}
     </div>

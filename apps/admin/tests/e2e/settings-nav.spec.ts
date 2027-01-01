@@ -19,9 +19,9 @@ const pages = [
   ["Apps", "Apps"],
   ["Sales channels", "Sales channels"],
   ["Domains", "Domains"],
-  ["Customer events", "Customer events"],
+  ["Events and pixels", "Events and pixels"],
   ["Notifications", "Notifications"],
-  ["Metafields and metaobjects", "Metafields and metaobjects"],
+  ["Custom fields", "Custom fields"],
   ["Languages", "Languages"],
   ["Customer privacy", "Customer privacy"],
   // 824725d2: the settings registry lists Return rules.

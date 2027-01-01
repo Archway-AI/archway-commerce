@@ -1,5 +1,4 @@
 import { ChevronRight } from "lucide-react";
-import { Disclosure } from "@archwayai/ui/ui";
 import { eventLabel } from "./event-label.ts";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
@@ -30,13 +29,13 @@ function customDataLabel(p: CustomPixel): string {
 }
 
 export default async function CustomerEventsPage() {
-  const gate = await settingsSession("Customer events");
+  const gate = await settingsSession("Events and pixels");
   if (gate.denied) return gate.denied;
   const [res, custom] = await Promise.all([
     engineOrgFetch<CustomerEventsView>(gate.session, "/customer-events"),
     engineOrgFetch<CustomPixelsResponse>(gate.session, "/custom-pixels"),
   ]);
-  if (!res.ok) return <SettingsFrame title="Events and pixels"><LoadError what="Customer events" /></SettingsFrame>;
+  if (!res.ok) return <SettingsFrame title="Events and pixels"><LoadError what="Events and pixels" /></SettingsFrame>;
   const { pixels, assumeConsent, customPixels, events } = res.data;
   const owner = gate.session.principal.role === "owner";
   const zone = gate.session.principal.timezone;
@@ -48,7 +47,8 @@ export default async function CustomerEventsPage() {
       {customPixels.supported && (
         <SectionCard
           title="Custom pixels"
-          description="Only an owner can add or change a pixel"
+          description="Only an owner can add or change a pixel. Each pixel can reach only the domains listed below."
+          info="Custom code runs on the checkout and thank-you pages in a sandbox. It cannot read the page, the payment form or cookies. A pixel receives checkout events only once the shopper gives the required consent."
         >
           {!custom.ok ? (
             <LoadError what="Custom pixels" />
@@ -71,11 +71,15 @@ export default async function CustomerEventsPage() {
                         <td className="min-w-0 px-2 py-3 sm:px-4">
                           {owner ? <Link href={`/settings/customer-events/pixels/${p.id}`} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">{p.name}</Link> : <p className="font-medium text-fg">{p.name}</p>}
                           <p className="text-[13px] text-muted">{customDataLabel(p)}</p>
+                          <p className="wrap-anywhere text-xs text-muted">
+                            {p.kind === "gtm" && p.gtm?.containerId && `${p.gtm.containerId} · `}
+                            {p.allowedDomains.length ? `Reaches ${p.allowedDomains.join(", ")}` : "No other domains"}
+                          </p>
                         </td>
                         <td className="min-w-20 px-2 py-3 [overflow-wrap:normal] sm:px-4">{p.kind === "gtm" ? "Google Tag Manager" : "Custom code"}</td>
                         <td className="px-2 py-3 sm:px-4">
                           <div className="flex items-center justify-between gap-1 whitespace-nowrap">
-                            <Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Disconnected"}</Pill>
+                            <Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill>
                             {owner && <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden />}
                           </div>
                         </td>
@@ -108,20 +112,11 @@ export default async function CustomerEventsPage() {
         )}
       </SectionCard>
       <p className="text-xs text-muted">Events are received by the store. The pixel simulator does not send live events.</p>
-      <Disclosure summary="Permissions and provider pixels" open={pixels.length > 0}>
-      {customPixels.supported && custom.ok && (
-        <SectionCard title="Custom pixel permissions" description="Code you add here runs on the checkout and thank-you pages, each pixel in its own sandbox: it cannot read the page, its payment form or its cookies, and it can only reach the domains you list. It receives the checkout events once the shopper has given the consent it needs.">
-          <ul className="divide-y divide-line">
-            {custom.data.pixels.map(p => (
-              <li key={p.id} className="py-2 text-sm">
-                {p.name}
-                <p className="text-xs text-muted">{p.kind === "gtm" && p.gtm?.containerId && `${p.gtm.containerId} · `}{p.allowedDomains.length ? `Reaches ${p.allowedDomains.join(", ")}` : "No other domains"}</p>
-              </li>
-            ))}
-          </ul>
-        </SectionCard>
-      )}
-      <SectionCard title="Provider pixels" description="A pixel receives what shoppers do on your store, such as viewing a product or adding it to the cart. It only receives it after the shopper has given the consent it needs.">
+      <SectionCard
+        title="Provider pixels"
+        description="Each pixel lists the consent it needs before it can receive events."
+        info="A provider pixel receives shopper activity, such as viewing a product or adding it to the cart, only after the shopper has given the consent it needs."
+      >
         {pixels.length === 0 ? (
           <p className="text-sm text-muted">No pixels are connected to this store.</p>
         ) : (
@@ -146,7 +141,7 @@ export default async function CustomerEventsPage() {
                           {p.events7d == null ? "Event count for the last 7 days is unknown." : `${p.events7d} ${p.events7d === 1 ? "event" : "events"} in the last 7 days.`} {p.lastEventAt ? `Last event ${formatRelativeDate(p.lastEventAt, new Date(), zone)}.` : "Last event not known."}
                         </p>
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Disconnected"}</Pill></td>
+                      <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
                       <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{dataLabel(p)}</td>
                     </tr>
                   ))}
@@ -156,7 +151,6 @@ export default async function CustomerEventsPage() {
           </div>
         )}
       </SectionCard>
-      </Disclosure>
     </SettingsFrame>
   );
 }

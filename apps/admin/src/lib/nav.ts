@@ -235,7 +235,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   subscription_policy: "Purchase options cancellation policy",
   terms_of_sale: "Terms of sale",
   "customer-accounts": "Customer accounts",
-  "custom-data": "Metafields and metaobjects",
+  "custom-data": "Custom fields",
   metafields: "Metafield definitions",
   metaobjects: "Metaobject definitions",
   payments: "Payments",
@@ -248,7 +248,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   languages: "Languages",
   "customer-privacy": "Customer privacy",
   domains: "Domains",
-  "customer-events": "Customer events",
+  "customer-events": "Events and pixels",
   // Archway Commerce platform settings.
   archway: "Archway Commerce",
   media: "Media",
@@ -299,10 +299,10 @@ export function breadcrumbsForPath(pathname: string): ShellBreadcrumb[] {
     const isLast = index === segments.length - 1;
     // The number in an app's address is an id, which the admin never shows; any other id is not a name a person reads either: its crumb says "Details".
     const isAppId = segments[index - 1] === "apps" && /^\d+$/.test(seg);
-    const isContentMetaobjects = seg === "metaobjects" && segments[index - 1] === "content";
+    const isContentType = seg === "metaobjects" && (segments[index - 1] === "content" || segments[index - 1] === "custom-data");
     const label = isAppId
       ? "App details"
-      : isContentMetaobjects
+      : isContentType
         ? "Content types"
         : (SEGMENT_LABELS[seg] ?? (ID_SEGMENT.test(seg) ? "Details" : decodeURIComponent(seg)));
     crumbs.push(isLast ? { label } : { label, href: current });

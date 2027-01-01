@@ -13,7 +13,7 @@ export default async function MetaobjectDefinitionPage({ params }: { params: Pro
   const { id } = await params;
   const gate = await settingsSession("Metaobject definition");
   if (gate.denied) return gate.denied;
-  const back = { href: "/settings/custom-data", label: "Metafields and metaobjects" };
+  const back = { href: "/settings/custom-data", label: "Custom fields" };
   // The engine has no single-definition read, so the list is read and filtered.
   const res = await engineOrgFetch<{ definitions: MetaobjectDefinitionView[] }>(gate.session, "/metaobject-definitions");
   if (!res.ok) return <SettingsFrame title="Metaobject definition" back={back}><LoadError what="The definition" /></SettingsFrame>;

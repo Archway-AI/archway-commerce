@@ -20,7 +20,7 @@ export default async function NewMetafieldDefinitionPage({ params }: { params: P
     ? await engineOrgFetch<{ templates: StandardMetafieldTemplateView[] }>(gate.session, `/standard-metafield-definition-templates?ownerType=${owner.type}`)
     : null;
   return (
-    <SettingsFrame title="Add definition" back={{ href: `/settings/custom-data/metafields/${owner.slug}`, label: `${owner.label} metafield definitions` }}>
+    <SettingsFrame title="Add definition" back={{ href: `/settings/custom-data/metafields/${owner.slug}`, label: `${owner.label} fields` }}>
       {res === null ? (
         <p role="alert" className="text-sm text-muted">
           {owner.writeScope === "write_settings"

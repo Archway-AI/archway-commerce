@@ -10,7 +10,8 @@ const NOT_IN_MENU: ReadonlySet<string> = new Set(["brand", "markets", "organizat
 
 const MENU_TITLES: Readonly<Record<string, string>> = {
   apps: "Apps",
-  "custom-data": "Metafields and metaobjects",
+  "custom-data": "Custom fields",
+  "customer-events": "Events and pixels",
 };
 
 const MENU_HREFS: Readonly<Record<string, string>> = {

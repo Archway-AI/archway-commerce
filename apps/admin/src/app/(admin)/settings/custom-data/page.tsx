@@ -11,7 +11,7 @@ export const metadata: Metadata = { title: "Custom fields" };
 export const dynamic = "force-dynamic";
 
 export default async function CustomDataPage({ searchParams }: { searchParams: Promise<DefinitionQuery> }) {
-  const gate = await settingsSession("Metafields and metaobjects");
+  const gate = await settingsSession("Custom fields");
   if (gate.denied) return gate.denied;
   const [metafields, metaobjects] = await Promise.all([
     engineOrgFetch<{ definitions: MetafieldDefinitionView[] }>(gate.session, "/metafield-definitions"),

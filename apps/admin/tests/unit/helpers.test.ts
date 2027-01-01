@@ -166,7 +166,7 @@ describe("role-filtered shell nav, commands, and breadcrumbs", () => {
     expect(breadcrumbsForPath("/settings/custom-data/metafields/products/0197c0de-1234-7abc-8def-0123456789ab")).toEqual([
       { label: "Home", href: "/" },
       { label: "Settings", href: "/settings" },
-      { label: "Metafields and metaobjects", href: "/settings/custom-data" },
+      { label: "Custom fields", href: "/settings/custom-data" },
       { label: "Metafield definitions", href: "/settings/custom-data/metafields" },
       { label: "Products", href: "/settings/custom-data/metafields/products" },
       { label: "Details" },

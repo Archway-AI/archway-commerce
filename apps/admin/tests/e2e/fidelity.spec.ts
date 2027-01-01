@@ -203,8 +203,8 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       name: "settings-custom-data",
       url: "/settings/custom-data",
       assertControls: async (p) => {
-        await expect(p.getByRole("heading", { name: "Metafields and metaobjects" })).toBeVisible();
-        await expect(p.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Metafields and metaobjects", exact: true })).toHaveAttribute("aria-current", "page");
+        await expect(p.getByRole("heading", { name: "Custom fields" })).toBeVisible();
+        await expect(p.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Custom fields", exact: true })).toHaveAttribute("aria-current", "page");
       },
     },
     {

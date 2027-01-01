@@ -124,8 +124,8 @@ describe("Wave UX-1 pure helpers", () => {
     expect(breadcrumbsForPath("/settings/custom-data/metaobjects").map((c) => c.label)).toEqual([
       "Home",
       "Settings",
-      "Metafields and metaobjects",
-      "Metaobject definitions",
+      "Custom fields",
+      "Content types",
     ]);
   });
 });

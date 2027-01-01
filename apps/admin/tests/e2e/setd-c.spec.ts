@@ -1,4 +1,4 @@
-// Apps, Sales channels, Domains, Customer events and Languages. The list pages act at once (no save bar), so they are checked
+// Apps, Sales channels, Domains, Events and pixels and Languages. The list pages act at once (no save bar), so they are checked
 // for structure (headings, columns, rows) and for what their row actions do. The app's own settings and the Languages table are saved and read back.
 // Each test works from the current data, so the spec passes when run again.
 import { expect, test, type Page } from "@playwright/test";
@@ -16,7 +16,7 @@ async function noSidewaysScroll(page: Page) {
   await page.setViewportSize({ width: 1280, height: 720 });
 }
 
-test.describe("Apps, Sales channels, Domains, Customer events, Languages", () => {
+test.describe("Apps, Sales channels, Domains, Events and pixels, Languages", () => {
   const errors: string[] = [];
   test.beforeEach(async ({ page }) => {
     errors.length = 0;
@@ -144,18 +144,19 @@ test.describe("Apps, Sales channels, Domains, Customer events, Languages", () =>
     await noSidewaysScroll(page);
   });
 
-  test("Customer events: a Pixels / Status / Data table and no custom pixels card", async ({ page }) => {
+  test("Events and pixels: provider consent, custom pixels and browser events", async ({ page }) => {
     await page.goto("/settings/customer-events");
-    await h1(page, "Customer events");
-    await headers(page, ["Pixels", "Status", "Data"]);
+    await h1(page, "Events and pixels");
+    const provider = page.getByRole("region", { name: "Provider pixels", exact: true });
+    await expect(provider.getByRole("columnheader")).toHaveText(["Pixels", "Status", "Data"]);
     const row = page.getByRole("row").filter({ hasText: "Archway pixel" });
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("Connected");
     await expect(row).toContainText("Needs analytics consent");
     await expect(row).toContainText("events in the last 7 days");
-    await expect(page.getByRole("heading", { name: "Custom pixels" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Events from the browser, last 7 days" })).toHaveCount(0);
-    await page.getByRole("button", { name: "About Pixels" }).click();
+    await expect(page.getByRole("region", { name: "Custom pixels", exact: true })).toContainText("Only an owner can add or change a pixel");
+    await expect(page.getByRole("heading", { name: "Browser events, last 7 days", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "About Provider pixels" }).click();
     await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
     await noSidewaysScroll(page);
   });
