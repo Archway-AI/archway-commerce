@@ -2,7 +2,8 @@
 import type Stripe from "stripe";
 import type { SnapshotLine } from "../checkout/start.ts";
 import type { IntervalUnit } from "../db/schema.ts";
-import { minMinor, multiplyMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { minMinor, multiplyMinor, negateMinor, shareMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { effectiveStripeTaxCode } from "../tax/product-tax-code.ts";
 import type { PlanInfo } from "./plans.ts";
 
 /** The part of a plan a checkout line keeps (the plan may change or go away later; the contract is made from this). */
@@ -56,6 +57,9 @@ export const trialShippingWaived = (lines: readonly { sellingPlan?: LinePlan; re
  */
 export const RECURRING_SHIPPING_KEY = "archway_recurring_shipping_minor";
 
+/** Session metadata flag set when a subscription checkout net-prices one-time lines directly with no session coupon. */
+export const SUBSCRIPTION_NET_ONETIME_KEY = "archway_net_onetime_lines";
+
 export const recurringShippingMetadata = (shippingMinor: bigint): Record<string, string> =>
   shippingMinor > 0n ? { [RECURRING_SHIPPING_KEY]: shippingMinor.toString() } : {};
 
@@ -80,33 +84,37 @@ export const trialDaysOf = (lines: readonly { sellingPlan?: LinePlan }[]): numbe
  */
 export function trialSignup(lines: SnapshotLine[], shippingMinor: bigint, shippingRecurs: boolean,
   receipt?: { lines: ReadonlyMap<string, bigint>; shipping: bigint } | null,
-  tax?: { total: bigint; shipping: bigint }): { lines: SnapshotLine[]; discountMinor: bigint; shippingMinor: bigint } | null {
+  tax?: { total: bigint; shipping: bigint },
+  opts?: { netOneTimeLines?: boolean }): { lines: SnapshotLine[]; discountMinor: bigint; shippingMinor: bigint } | null {
   if (!trialDaysOf(lines)) return null;
   const before = sumMinor(lines.map((l) => BigInt(l.discountMinor)));
   const payable = lines.flatMap((l, i) => (l.sellingPlan ? [] : [i]));
-  const { couponMinor: coupon, parts } = signupCoupon(lines, before);
   const shipping = shippingRecurs || trialShippingWaived(lines) ? 0n : shippingMinor;
-  const weights = [...payable.map((i) => grossOf(lines[i])), ...(shipping > 0n ? [shipping] : [])];
-  const told = receipt && payable.every((i) => receipt.lines.has(lines[i].lineId))
-    ? [...payable.map((i) => receipt.lines.get(lines[i].lineId)!), ...(shipping > 0n ? [receipt.shipping] : [])] : null;
-  const split = told && sumMinor(told) === coupon && told.every((d, k) => d >= 0n && d <= weights[k]) ? told : stripeCouponSplit(coupon, weights);
-  // Each discount's part of the coupon goes to the lines in cart order.
-  const left = parts.map((p) => p.amount);
-  let kindAt = 0;
-  const take = (need: bigint): Allocation[] => {
-    const out: Allocation[] = [];
-    while (need > 0n && kindAt < parts.length) {
-      const part = minMinor(need, left[kindAt]);
-      if (part > 0n) out.push({ ...parts[kindAt].allocation, amountMinor: part.toString() });
-      left[kindAt] = subtractMinor(left[kindAt], part);
-      need = subtractMinor(need, part);
-      if (left[kindAt] === 0n) kindAt++;
-    }
-    return out;
-  };
   const out = lines.map((l) => ({ ...l }));
-  for (const [n, i] of payable.entries()) out[i] = { ...lines[i], discountMinor: split[n].toString(), allocations: take(split[n]) };
-  const shippingDiscount = shipping > 0n ? split[payable.length] : 0n;
+  let shippingDiscount = 0n;
+  if (!opts?.netOneTimeLines) {
+    const { couponMinor: coupon, parts } = signupCoupon(lines, before);
+    const weights = [...payable.map((i) => grossOf(lines[i])), ...(shipping > 0n ? [shipping] : [])];
+    const told = receipt && payable.every((i) => receipt.lines.has(lines[i].lineId))
+      ? [...payable.map((i) => receipt.lines.get(lines[i].lineId)!), ...(shipping > 0n ? [receipt.shipping] : [])] : null;
+    const split = told && sumMinor(told) === coupon && told.every((d, k) => d >= 0n && d <= weights[k]) ? told : stripeCouponSplit(coupon, weights);
+    // Each discount's part of the coupon goes to the lines in cart order.
+    const left = parts.map((p) => p.amount);
+    let kindAt = 0;
+    const take = (need: bigint): Allocation[] => {
+      const taken: Allocation[] = [];
+      while (need > 0n && kindAt < parts.length) {
+        const part = minMinor(need, left[kindAt]);
+        if (part > 0n) taken.push({ ...parts[kindAt].allocation, amountMinor: part.toString() });
+        left[kindAt] = subtractMinor(left[kindAt], part);
+        need = subtractMinor(need, part);
+        if (left[kindAt] === 0n) kindAt++;
+      }
+      return taken;
+    };
+    for (const [n, i] of payable.entries()) out[i] = { ...lines[i], discountMinor: split[n].toString(), allocations: take(split[n]) };
+    shippingDiscount = shipping > 0n ? split[payable.length] : 0n;
+  }
   // A trial item can quote tax on its recurring price. Discard it only when the lines and shipping billed now
   // account for the entire session tax. Any other mismatch still reaches the order's normal reconciliation.
   const excludesPlanTax = tax && lines.every(l => l.taxMinor !== undefined) &&
@@ -223,4 +231,142 @@ export function trialCouponRefusal(lines: readonly CouponLine[], codes: readonly
   for (const l of lines) for (const a of l.allocations ?? []) if (BigInt(a.amountMinor) > 0n && codes.includes(a.code)) kinds.set(keyOf(a), a);
   const partial = [...kinds.values()].find((a) => { const on = payable.filter((l) => covers(l, a)).length; return on > 0 && on < payable.length; });
   return partial ? `${partial.code} applies to some of the items charged now and not to others. A cart with a free trial can take a discount only when it applies to every item charged now. Remove the discount, or the items it does not apply to.` : null;
+}
+
+export type SubscriptionDiscountPlan =
+  | { kind: "ok"; couponMinor: bigint; netOneTimeLines: boolean }
+  | { kind: "refused"; message: string };
+
+type SubscriptionTaxLine = Pick<SnapshotLine, "sellingPlan" | "unitMinor" | "quantity" | "discountMinor" | "requiresShipping" | "discountable" | "taxable" | "taxCode" | "allocations" | "discountsApplying">;
+
+export function hasDifferingTaxTreatment(lines: readonly SubscriptionTaxLine[]): boolean {
+  const priced = lines.filter((l) => grossOf(l) > 0n);
+  if (priced.length < 2) return false;
+  const firstTaxable = priced[0].taxable !== false;
+  const firstCode = effectiveStripeTaxCode(priced[0]);
+  return priced.some((l) => (l.taxable !== false) !== firstTaxable || effectiveStripeTaxCode(l) !== firstCode);
+}
+
+export function hasTargetedDiscountRules(lines: readonly SubscriptionTaxLine[]): boolean {
+  const priced = lines.filter((l) => grossOf(l) > 0n);
+  if (priced.length < 2 || priced.some((l) => l.discountsApplying === undefined)) return false;
+  const key = (l: SubscriptionTaxLine) => [...l.discountsApplying!].sort().join(",");
+  const first = key(priced[0]);
+  return priced.some((l) => key(l) !== first);
+}
+
+export function hasNonProportionalLineDiscounts(lines: readonly SubscriptionTaxLine[]): boolean {
+  const priced = lines.flatMap((l) => {
+    const gross = grossOf(l);
+    return gross > 0n ? [{ gross, discount: BigInt(l.discountMinor) }] : [];
+  });
+  if (priced.length < 2) return false;
+  return priced.some((a) => priced.some((b) => {
+    const gap = subtractMinor(multiplyMinor(a.discount, b.gross), multiplyMinor(b.discount, a.gross));
+    return multiplyMinor(2n, gap < 0n ? negateMinor(gap) : gap) > sumMinor([a.gross, b.gross]);
+  }));
+}
+
+function exactProportionalLineDiscounts(lines: readonly SubscriptionTaxLine[], couponMinor: bigint): boolean {
+  const priced = lines.flatMap((l) => {
+    const gross = grossOf(l);
+    return gross > 0n ? [{ gross, discount: BigInt(l.discountMinor) }] : [];
+  });
+  if (!priced.length) return false;
+  const totalGross = sumMinor(priced.map((p) => p.gross));
+  if (sumMinor(priced.map((p) => p.discount)) !== couponMinor) return false;
+  return priced.every((p) => multiplyMinor(couponMinor, p.gross) === multiplyMinor(p.discount, totalGross));
+}
+
+function trialOneTimeAllocationsExact(lines: readonly SubscriptionTaxLine[], signupDiscount: bigint): boolean {
+  const oneTime = lines.filter((l) => !l.sellingPlan);
+  const oneTimeDiscount = sumMinor(oneTime.map((l) => BigInt(l.discountMinor)));
+  if (oneTimeDiscount !== signupDiscount) return false;
+  if (oneTime.some((l) => BigInt(l.discountMinor) < 0n || BigInt(l.discountMinor) > grossOf(l))) return false;
+  const trialLines = lines.filter((l) => Boolean(l.sellingPlan));
+  for (const l of trialLines) {
+    for (const a of l.allocations ?? []) {
+      if (BigInt(a.amountMinor) <= 0n) continue;
+      const coveredPayable = oneTime.filter((o) => grossOf(o) > 0n && covers(o, a));
+      if (coveredPayable.some((o) => BigInt(o.discountMinor) < grossOf(o))) return false;
+    }
+  }
+  return true;
+}
+
+const STRIPE_TAX_SUBSCRIPTION_REFUSAL =
+  "This discount cannot be accurately allocated for Stripe Tax on this subscription checkout without altering renewal prices or distorting taxable versus exempt amounts. Remove the discount, or purchase one-time and recurring items separately.";
+
+/**
+ * Decides how a subscription checkout sends merchandise discounts to Stripe without altering future renewal prices or
+ * distorting Stripe Tax basis across items with different tax treatment or first-invoice shipping.
+ */
+export function planSubscriptionDiscounts(input: {
+  lines: readonly SubscriptionTaxLine[];
+  discountMinor: bigint;
+  discountCodes: readonly string[];
+  shippingMinor: bigint;
+  stripeTax: boolean;
+}): SubscriptionDiscountPlan {
+  const { lines, discountMinor, discountCodes, shippingMinor, stripeTax } = input;
+  if (discountMinor <= 0n) return { kind: "ok", couponMinor: 0n, netOneTimeLines: false };
+  const hasTrial = trialDaysOf(lines) > 0;
+  if (!stripeTax) {
+    if (hasTrial) {
+      const partial = trialCouponRefusal(lines, discountCodes);
+      if (partial) return { kind: "refused", message: partial };
+      return { kind: "ok", couponMinor: signupCouponMinor(lines, discountMinor), netOneTimeLines: false };
+    }
+    return { kind: "ok", couponMinor: discountMinor, netOneTimeLines: false };
+  }
+
+  const shippingRecurs = recurringShippingPlan(lines) !== null;
+  const shippingBilledNow = shippingMinor > 0n && !trialShippingWaived(lines) && !(hasTrial && shippingRecurs);
+  const oneTime = lines.filter((l) => !l.sellingPlan);
+  const recurring = lines.filter((l) => Boolean(l.sellingPlan));
+
+  if (hasTrial) {
+    const signup = signupCoupon(lines, discountMinor);
+    if (signup.couponMinor <= 0n) return { kind: "ok", couponMinor: 0n, netOneTimeLines: false };
+    if (trialOneTimeAllocationsExact(lines, signup.couponMinor)) {
+      return { kind: "ok", couponMinor: 0n, netOneTimeLines: true };
+    }
+    const partial = trialCouponRefusal(lines, discountCodes);
+    if (partial) return { kind: "refused", message: partial };
+    const payableOneTime = oneTime.filter((l) => grossOf(l) > 0n);
+    const everyPartCoversAll = signup.parts.every((p) => payableOneTime.every((l) => covers(l, p.allocation)));
+    if (
+      !shippingBilledNow &&
+      payableOneTime.length > 0 &&
+      !hasDifferingTaxTreatment(payableOneTime) &&
+      !payableOneTime.some((l) => l.discountable === false) &&
+      everyPartCoversAll
+    ) {
+      return { kind: "ok", couponMinor: signup.couponMinor, netOneTimeLines: false };
+    }
+    return { kind: "refused", message: STRIPE_TAX_SUBSCRIPTION_REFUSAL };
+  }
+
+  const recurringDiscount = sumMinor(recurring.map((l) => BigInt(l.discountMinor)));
+  const oneTimeDiscount = sumMinor(oneTime.map((l) => BigInt(l.discountMinor)));
+  if (recurringDiscount === 0n && oneTimeDiscount > 0n && oneTimeDiscount === discountMinor) {
+    if (oneTime.every((l) => BigInt(l.discountMinor) >= 0n && BigInt(l.discountMinor) <= grossOf(l))) {
+      return { kind: "ok", couponMinor: 0n, netOneTimeLines: true };
+    }
+  }
+  const pricedLines = lines.filter((l) => grossOf(l) > 0n);
+  if (!shippingBilledNow && pricedLines.length > 0) {
+    if (exactProportionalLineDiscounts(pricedLines, discountMinor)) {
+      return { kind: "ok", couponMinor: discountMinor, netOneTimeLines: false };
+    }
+    if (
+      !hasDifferingTaxTreatment(pricedLines) &&
+      !pricedLines.some((l) => l.discountable === false) &&
+      !hasTargetedDiscountRules(pricedLines) &&
+      !hasNonProportionalLineDiscounts(pricedLines)
+    ) {
+      return { kind: "ok", couponMinor: discountMinor, netOneTimeLines: false };
+    }
+  }
+  return { kind: "refused", message: STRIPE_TAX_SUBSCRIPTION_REFUSAL };
 }

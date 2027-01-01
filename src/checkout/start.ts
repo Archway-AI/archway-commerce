@@ -50,7 +50,7 @@ import { deferredBalance, lineChargedNow, presentTerms, scheduleKey, termsOf } f
 import type { LineDeferredPlan } from "../subscriptions/deferred.ts";
 import { loadPlans, offeredOn, planIdsOf } from "../subscriptions/plans.ts";
 import type { PlanInfo } from "../subscriptions/plans.ts";
-import { recurringParams, recurringShippingMetadata, recurringShippingPlan, signupCouponMinor, subscriptionPlanOf, trialCouponRefusal, trialDaysOf, trialShippingWaived } from "../subscriptions/checkout.ts";
+import { hasDifferingTaxTreatment, hasNonProportionalLineDiscounts, hasTargetedDiscountRules, planSubscriptionDiscounts, recurringParams, recurringShippingMetadata, recurringShippingPlan, SUBSCRIPTION_NET_ONETIME_KEY, subscriptionPlanOf, trialDaysOf, trialShippingWaived } from "../subscriptions/checkout.ts";
 import type { LinePlan } from "../subscriptions/checkout.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { thanksLink } from "./origin.ts";
@@ -73,7 +73,7 @@ import { couponIdOf, dropCoupon } from "./coupon.ts";
 import { giftShareFor, stripeMinimumMinor } from "./minimum.ts";
 import { decimal } from "../format.ts";
 import { supportsCheckoutCurrency } from "../money/currencies.ts";
-import { minorAsNumber, multiplyMinor, negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { multiplyMinor, subtractMinor, sumMinor, toStripeAmount } from "../money/money.ts";
 import { netOfQuotedTax } from "../money/tax-inclusive.ts";
 import { lockOrderNumberInTx } from "../db/shop-counters.ts";
 import { safeEqual } from "../customer/crypto.ts";
@@ -1017,6 +1017,16 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       giftCardLinesMinor,
       deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, cartVersion: cart.version, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
     };
+    if (plans.size > 0) {
+      const subPlan = planSubscriptionDiscounts({
+        lines: priced.lines,
+        discountMinor: priced.discountMinor,
+        discountCodes: priced.discountCodes,
+        shippingMinor: priced.shippingMinor,
+        stripeTax: taxMode === "stripe_tax",
+      });
+      if (subPlan.kind === "refused") throw new CheckoutRefused("discount_unavailable", subPlan.message);
+    }
     return { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp };
   }
   // Only the final route can tell an app which instruments and placements it can customize.
@@ -1399,32 +1409,6 @@ export const lineProductData = (l: { productTitle: string; variantTitle: string;
   metadata: { variant_id: l.variantId },
 });
 
-function hasDifferingTaxTreatment(lines: readonly SnapshotLine[]): boolean {
-  if (lines.length < 2) return false;
-  const firstTaxable = lines[0].taxable !== false;
-  const firstCode = effectiveStripeTaxCode(lines[0]);
-  return lines.some((l) => (l.taxable !== false) !== firstTaxable || effectiveStripeTaxCode(l) !== firstCode);
-}
-
-function hasTargetedDiscountRules(lines: readonly SnapshotLine[]): boolean {
-  if (lines.length < 2 || lines.some((l) => l.discountsApplying === undefined)) return false;
-  const keyOf = (l: SnapshotLine) => [...l.discountsApplying!].sort().join(",");
-  const first = keyOf(lines[0]);
-  return lines.some((l) => keyOf(l) !== first);
-}
-
-function hasNonProportionalLineDiscounts(lines: readonly SnapshotLine[]): boolean {
-  const priced = lines.flatMap((l) => {
-    const gross = multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity));
-    return gross > 0n ? [{ gross, discount: BigInt(l.discountMinor) }] : [];
-  });
-  if (priced.length < 2) return false;
-  return priced.some((a) => priced.some((b) => {
-    const gap = subtractMinor(multiplyMinor(a.discount, b.gross), multiplyMinor(b.discount, a.gross));
-    return multiplyMinor(2n, gap < 0n ? negateMinor(gap) : gap) > sumMinor([a.gross, b.gross]);
-  }));
-}
-
 export const usesNetLinePricing = (
   c: Pick<Created, "mode" | "tipping" | "discountMinor" | "lines" | "taxMode" | "giftCardMinor" | "storeCreditMinor">,
 ): boolean => {
@@ -1441,6 +1425,31 @@ export const usesNetLinePricing = (
     hasNonProportionalLineDiscounts(c.lines)
   );
 };
+
+/** Stripe's documented 8-digit minor-unit ceiling for two-decimal checkout currencies (999,999.99). */
+export const STRIPE_MAX_MINOR_AMOUNT = 99_999_999n;
+
+/** Validates non-negative minor units against checkout currency support, safe-integer bounds, and Stripe's minor-unit limit before wire serialization. */
+export function toStripeMinorAmount(minor: bigint, currency: string): number {
+  if (typeof minor !== "bigint" || minor < 0n) {
+    throw new CheckoutRefused("unavailable", `Invalid payment amount for ${currency}.`);
+  }
+  const code = currency.trim().toUpperCase();
+  if (!supportsCheckoutCurrency(code)) {
+    throw new CheckoutRefused("unavailable", `Checkout does not support ${currency} yet.`);
+  }
+  if (minor > STRIPE_MAX_MINOR_AMOUNT || minor > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new CheckoutRefused(
+      "unavailable",
+      `Amount ${decimal(minor, code)} ${code} exceeds the maximum amount Stripe accepts (${decimal(STRIPE_MAX_MINOR_AMOUNT, code)} ${code}).`,
+    );
+  }
+  const amount = toStripeAmount(minor, code);
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    throw new CheckoutRefused("unavailable", `Amount for ${code} cannot be represented safely for Stripe.`);
+  }
+  return amount;
+}
 
 const STRIPE_SHIPPING_NAME_MAX = 100;
 
@@ -1470,15 +1479,34 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
   // An order-wide Stripe coupon would spread the merchandise discount onto untaxed tips or non-discountable items.
   // Keep discounted lines at their exact net extended price, including indivisible discounts.
   const netLines = usesNetLinePricing(c);
+  const subPlan = subscription
+    ? planSubscriptionDiscounts({
+      lines: c.lines,
+      discountMinor: c.discountMinor,
+      discountCodes: c.discountCodes,
+      shippingMinor: c.shippingMinor,
+      stripeTax,
+    })
+    : null;
+  if (subPlan?.kind === "refused") throw new CheckoutRefused("discount_unavailable", subPlan.message);
+  const netOneTimeLines = subPlan?.netOneTimeLines ?? false;
+  if (netOneTimeLines && couponId) {
+    throw new CheckoutRefused("discount_unavailable", "Cannot apply a session coupon when one-time subscription lines are net-priced.");
+  }
   const deferredSession = !subscription && c.lines.some((l) => l.deferredPlan);
   const items: Stripe.Checkout.SessionCreateParams.LineItem[] = c.lines.map((l) => {
     const taxCode = stripeTax ? effectiveStripeTaxCode(l) : undefined;
+    const netThisLine = netLines || (netOneTimeLines && !l.sellingPlan);
+    const unitMinor = netThisLine ? lineChargedNow(l) : BigInt(l.unitMinor);
+    const quantity = netThisLine ? 1 : l.quantity;
+    const unitAmount = toStripeMinorAmount(unitMinor, c.currency);
+    if (quantity > 1) toStripeMinorAmount(multiplyMinor(unitMinor, BigInt(quantity)), c.currency);
     return {
-      quantity: netLines ? 1 : l.quantity,
+      quantity,
       metadata: { cart_line_id: l.lineId },
       price_data: {
         currency,
-        unit_amount: netLines ? minorAsNumber(lineChargedNow(l)) : Number(l.unitMinor),
+        unit_amount: unitAmount,
         // Stripe Tax adds its amount on top of exclusive prices, or finds it inside inclusive ones; the order takes that amount from the session.
         ...(stripeTax ? { tax_behavior: taxBehavior } : {}),
         // A line on a selling plan recurs on the plan's schedule; any other line of a subscription session is charged once, on its first invoice.
@@ -1487,10 +1515,10 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
       },
     };
   });
-  if (c.tipMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: minorAsNumber(c.tipMinor),
+  if (c.tipMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: toStripeMinorAmount(c.tipMinor, c.currency),
     ...(stripeTax && { tax_behavior: taxBehavior }),
     product_data: { name: "Tip", ...(stripeTax && { tax_code: NON_TAXABLE_STRIPE_TAX_CODE }) } } });
-  if (c.landedCostMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: minorAsNumber(c.landedCostMinor),
+  if (c.landedCostMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: toStripeMinorAmount(c.landedCostMinor, c.currency),
     product_data: { name: "Duties and import taxes" } } });
   // Stripe takes shipping_options in payment mode only. A gift card session, and a subscription, charge the quoted shipping as a line of its own; a
   // subscription's recurs with its plan when a line on the plan is shipped (recurringShippingPlan), else it is charged once. A gift card session adds its tax the same way,
@@ -1502,9 +1530,24 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
   const waived = subscription && trialShippingWaived(c.lines);
   // With Stripe Tax, the shipping line takes Stripe's preset shipping tax code (docs.stripe.com/tax/products-prices-tax-codes-tax-behavior).
   for (const [name, amount] of once) {
-    if (amount > 0n && !waived) items.push({ quantity: 1, price_data: { currency, unit_amount: Number(amount), ...(stripeTax ? { tax_behavior: taxBehavior } : {}),
+    if (amount > 0n && !waived) items.push({ quantity: 1, price_data: { currency, unit_amount: toStripeMinorAmount(amount, c.currency), ...(stripeTax ? { tax_behavior: taxBehavior } : {}),
       ...(shippingPlan ? { recurring: recurringParams(shippingPlan) } : {}),
       product_data: { name, ...(stripeTax ? { tax_code: SHIPPING_TAX_CODE } : {}) } } });
+  }
+  const hasTrial = subscription && trialDaysOf(c.lines) > 0;
+  const billedNowTotal = sumMinor(
+    items
+      .filter((item) => !(hasTrial && item.price_data?.recurring))
+      .map((item) => multiplyMinor(BigInt(item.price_data!.unit_amount!), BigInt(item.quantity ?? 1))),
+  );
+  toStripeMinorAmount(billedNowTotal, c.currency);
+  if (hasTrial) {
+    const recurringTotal = sumMinor(
+      items
+        .filter((item) => Boolean(item.price_data?.recurring))
+        .map((item) => multiplyMinor(BigInt(item.price_data!.unit_amount!), BigInt(item.quantity ?? 1))),
+    );
+    toStripeMinorAmount(recurringTotal, c.currency);
   }
   return {
     mode: subscription ? "subscription" : "payment",
@@ -1527,7 +1570,7 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
       shipping_options: c.offer.options.map((option) => ({
         shipping_rate_data: {
           type: "fixed_amount" as const, display_name: stripeShippingDisplayName(option.title),
-          fixed_amount: { amount: Number(option.amountMinor), currency },
+          fixed_amount: { amount: toStripeMinorAmount(BigInt(option.amountMinor), c.currency), currency },
           ...(stripeTax ? { tax_behavior: taxBehavior } : {}),
         },
       })),
@@ -1539,7 +1582,13 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
     // The environment tag rides on the session and on the payment intent (Stripe copies the latter to the charge), so session,
     // payment intent and charge events all say which deployment made them.
     // A subscription session also records the shipping it asks Stripe to bill on every cycle: the contract takes that, not the cart (src/subscriptions/checkout.ts).
-    metadata: { org_id: c.orgId, checkout_id: c.checkoutId, ...tagMetadata(deps.tag), ...(shippingPlan ? recurringShippingMetadata(c.shippingMinor) : {}) },
+    metadata: {
+      org_id: c.orgId,
+      checkout_id: c.checkoutId,
+      ...tagMetadata(deps.tag),
+      ...(shippingPlan ? recurringShippingMetadata(c.shippingMinor) : {}),
+      ...(netOneTimeLines ? { [SUBSCRIPTION_NET_ONETIME_KEY]: "1" } : {}),
+    },
     // A subscription's payments are its invoices' (Stripe takes no payment_intent_data there): the metadata rides on the subscription instead.
     ...(subscription
       ? { subscription_data: { metadata: { org_id: c.orgId, checkout_id: c.checkoutId, ...tagMetadata(deps.tag) }, ...(trialDaysOf(c.lines) ? { trial_period_days: trialDaysOf(c.lines) } : {}) } }
@@ -1591,10 +1640,11 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
       line_items: c.lines.map(l => {
         const taxCode = effectiveStripeTaxCode(l);
         return { reference: l.lineId, quantity: l.quantity,
-          amount: Number(BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)), tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive",
+          amount: toStripeMinorAmount(subtractMinor(multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)), BigInt(l.discountMinor)), c.currency),
+          tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive",
           ...(taxCode ? { tax_code: taxCode } : {}) };
       }),
-      shipping_cost: { amount: Number(c.shippingMinor), tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive" },
+      shipping_cost: { amount: toStripeMinorAmount(c.shippingMinor, c.currency), tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive" },
     }, `tax-lines-${c.checkoutId}`, STRIPE_CLIENT_CALL);
     if (!quote.id) throw new Error("Stripe returned an unsaved tax calculation");
     calculationId = quote.id;
@@ -1789,15 +1839,23 @@ export async function finishStripe(
     if (c.taxRoute?.taxProvider && c.taxRoute.taxProvider !== "stripe_tax" && !tenderApplied) {
       throw new CheckoutRefused("unavailable", "This checkout needs an explicit tax quote.");
     }
-    // A trial's one coupon is spread by Stripe over every payable line: a code that applies to some of them only is refused (trialCouponRefusal).
-    const partial = c.mode === "subscription" ? trialCouponRefusal(c.lines, c.discountCodes) : null;
-    if (partial) throw new CheckoutRefused("discount_unavailable", partial);
-    // A trial session's coupon is what its first invoice can take: the lines off a plan (signupCouponMinor); the order records the same (orders.ts).
     const netLines = usesNetLinePricing(c);
-    const couponAmount = sumMinor([c.mode === "subscription" ? signupCouponMinor(c.lines, c.discountMinor) : netLines ? 0n : c.discountMinor, tenderApplied]);
-    const name = [!netLines && c.discountMinor > 0n && "Discount", c.giftCardMinor && "Gift cards", c.storeCreditMinor && "Store credit"].filter(Boolean).join(" + ");
+    const subPlan = c.mode === "subscription"
+      ? planSubscriptionDiscounts({
+        lines: c.lines,
+        discountMinor: c.discountMinor,
+        discountCodes: c.discountCodes,
+        shippingMinor: c.shippingMinor,
+        stripeTax: tenderApplied === 0n && c.taxMode === "stripe_tax",
+      })
+      : null;
+    if (subPlan?.kind === "refused") throw new CheckoutRefused("discount_unavailable", subPlan.message);
+    const subscriptionCoupon = subPlan?.couponMinor ?? 0n;
+    const couponAmount = sumMinor([c.mode === "subscription" ? subscriptionCoupon : netLines ? 0n : c.discountMinor, tenderApplied]);
+    const hasDiscountCoupon = c.mode === "subscription" ? subscriptionCoupon > 0n : !netLines && c.discountMinor > 0n;
+    const name = [hasDiscountCoupon && "Discount", c.giftCardMinor && "Gift cards", c.storeCreditMinor && "Store credit"].filter(Boolean).join(" + ");
     const coupon = couponAmount > 0n
-      ? await stripe.createCoupon({ id: couponIdOf(c.checkoutId), amount_off: Number(couponAmount), currency: c.currency.toLowerCase(), duration: "once", max_redemptions: 1,
+      ? await stripe.createCoupon({ id: couponIdOf(c.checkoutId), amount_off: toStripeMinorAmount(couponAmount, c.currency), currency: c.currency.toLowerCase(), duration: "once", max_redemptions: 1,
         // It cannot outlive the session it is for.
         redeem_by: Math.floor(c.expiresAt.getTime() / 1000), name }, `coupon-${c.checkoutId}`, STRIPE_CLIENT_CALL)
       : undefined;

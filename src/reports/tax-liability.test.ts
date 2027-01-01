@@ -676,4 +676,91 @@ describe("tax liability report: accurate taxable sales basis", () => {
       await wz.done();
     }
   });
+
+  test("historical orders with no cm__order_lines rows classify merchandise in unclassifiedSalesMinor rather than overstating taxableSalesMinor", async () => {
+    const w0 = await orderWorld("taxliablineless", { stockA: 20 });
+    try {
+      const { orgId } = w0.shop;
+      await w0.db.update(shops).set({ taxMode: "stripe_tax", flatShippingMinor: 0n, ianaTimezone: "UTC" }).where(eq(shops.orgId, orgId));
+      const addr = mailingAddress({ countryCode: "CA", provinceCode: "ON" });
+
+      const orderNoLinesId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderNoLinesId, legacyId: 9101n, number: 9101, email: "lineless1@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 10000n, discountMinor: 1000n, shippingMinor: 0n, shippingTaxMinor: 0n,
+        taxMinor: 900n, totalMinor: 9900n, stripeAmountTotalMinor: 9900n, capturedMinor: 9900n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_ll1_${orderNoLinesId}`, placedAt: new Date(),
+      });
+
+      const rep1 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep1.basisSource, "mixed_historical");
+      assert.equal(rep1.unclassifiedSalesMinor, "9000");
+      assert.equal(rep1.rows[0].grossSalesMinor, 9000);
+      assert.equal(rep1.rows[0].taxableSalesMinor, 0);
+      assert.equal(rep1.rows[0].unclassifiedSalesMinor, "9000");
+      assert.equal(rep1.rows[0].basisSource, "mixed_historical");
+      assert.equal(rep1.rows[0].netTaxLiabilityMinor, 900);
+
+      const orderKnownShipId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderKnownShipId, legacyId: 9102n, number: 9102, email: "lineless2@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 10000n, discountMinor: 0n, shippingMinor: 500n, shippingTaxMinor: 50n,
+        taxMinor: 850n, totalMinor: 11350n, stripeAmountTotalMinor: 11350n, capturedMinor: 11350n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_ll2_${orderKnownShipId}`, placedAt: new Date(),
+      });
+
+      const rep2 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep2.rows[0].taxableSalesMinor, 500);
+      assert.equal(rep2.rows[0].unclassifiedSalesMinor, "19000");
+      assert.equal(rep2.rows[0].basisSource, "mixed_historical");
+
+      const orderNullShipId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderNullShipId, legacyId: 9103n, number: 9103, email: "lineless3@example.com", currency: "CAD",
+        financialStatus: "paid", subtotalMinor: 4000n, discountMinor: 0n, shippingMinor: 500n, shippingTaxMinor: null,
+        taxMinor: 450n, totalMinor: 4950n, stripeAmountTotalMinor: 4950n, capturedMinor: 4950n,
+        taxProvider: "stripe_tax", shippingAddress: addr, stripeCheckoutSessionId: `cs_ll3_${orderNullShipId}`, placedAt: new Date(),
+      });
+
+      const rep3 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep3.rows[0].taxableSalesMinor, 500);
+      assert.equal(rep3.rows[0].unclassifiedSalesMinor, "23500");
+
+      await w0.db.insert(refunds).values({
+        orgId, id: randomUUIDv7(), orderId: orderNoLinesId,
+        amountMinor: 9900n, shippingMinor: 0n, taxMinor: 900n, status: "succeeded", reason: "Full historical refund",
+      });
+      const repAfterRefund = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(repAfterRefund.rows[0].taxableSalesMinor, 500);
+      assert.equal(repAfterRefund.rows[0].unclassifiedSalesMinor, "14500");
+      assert.equal(repAfterRefund.rows[0].basisSource, "mixed_historical");
+
+      const csvRes = await w0.app.request(`/admin/v1/orgs/${orgId}/reports/tax-liability.csv`, {
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      assert.equal(csvRes.status, 200);
+      const { records } = parseCsvRecords(await csvRes.text());
+      assert.equal(records.length, 1);
+      assert.equal(records[0].taxable_sales, "5.00");
+      assert.equal(records[0].unclassified_sales, "145.00");
+      assert.equal(records[0].basis_source, "mixed_historical");
+
+      const orderUntaxedId = randomUUIDv7();
+      await w0.db.insert(orders).values({
+        orgId, id: orderUntaxedId, legacyId: 9104n, number: 9104, email: "lineless4@example.com", currency: "USD",
+        financialStatus: "paid", subtotalMinor: 3000n, discountMinor: 0n, shippingMinor: 0n, shippingTaxMinor: 0n,
+        taxMinor: 0n, totalMinor: 3000n, stripeAmountTotalMinor: 3000n, capturedMinor: 3000n,
+        taxProvider: "stripe_tax", shippingAddress: mailingAddress({ countryCode: "US", provinceCode: "NY" }),
+        stripeCheckoutSessionId: `cs_ll4_${orderUntaxedId}`, placedAt: new Date(),
+      });
+      const rep4 = await withOrg(orgId, () => taxLiability(w0.db, orgId, parseRange(() => undefined, "UTC")));
+      const usdRow = rep4.rows.find((r) => r.currency === "USD")!;
+      assert.equal(usdRow.taxableSalesMinor, 0);
+      assert.equal(usdRow.unclassifiedSalesMinor, "0");
+      assert.equal(usdRow.basisSource, "recorded");
+    } finally {
+      await settleBackgroundEmails();
+      await w0.done();
+    }
+  });
 });
