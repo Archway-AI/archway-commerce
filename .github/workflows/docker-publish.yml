@@ -376,8 +376,20 @@ jobs:
             "${tags[@]}" \
             "${repo}@${amd64_digest}" \
             "${repo}@${arm64_digest}"
+          published_index_digest=""
           for tag in "${tag_list[@]}"; do
             raw_manifest=$(docker buildx imagetools inspect --raw "$tag")
+            tag_index_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag" | tr -d '[:space:]')
+            if [[ ! "$tag_index_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected published manifest index digest for ${tag}: ${tag_index_digest}" >&2
+              exit 1
+            fi
+            if [[ -z "$published_index_digest" ]]; then
+              published_index_digest="$tag_index_digest"
+            elif [[ "$tag_index_digest" != "$published_index_digest" ]]; then
+              echo "Published manifest ${tag} index digest (${tag_index_digest}) does not match earlier tag (${published_index_digest})" >&2
+              exit 1
+            fi
             published_amd64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | .digest] | if length == 1 then .[0] else empty end')
             published_arm64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64" and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | .digest] | if length == 1 then .[0] else empty end')
             if [[ "$published_amd64" != "$expected_amd64" ]]; then
@@ -389,7 +401,22 @@ jobs:
               exit 1
             fi
           done
+          if [[ ! "$published_index_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Missing published manifest index digest" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/published-digests
+          printf '%s\n' "$published_index_digest" > /tmp/published-digests/index
+          printf '%s\n' "$expected_amd64" > /tmp/published-digests/amd64
+          printf '%s\n' "$expected_arm64" > /tmp/published-digests/arm64
           docker buildx imagetools inspect "${repo}:${DOCKER_METADATA_VERSION}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: published-digest-${{ matrix.name }}
+          path: /tmp/published-digests/*
+          if-no-files-found: error
+          retention-days: 1
 
   verify-prebuilt:
     needs: publish
@@ -530,26 +557,26 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          name: published-digest-engine
           path: /tmp/digests/engine
-          pattern: digest-engine-*
-          merge-multiple: true
 
       - uses: actions/download-artifact@v8
         with:
+          name: published-digest-admin
           path: /tmp/digests/admin
-          pattern: digest-admin-*
-          merge-multiple: true
 
       - name: Publish multi-arch digest summary
         env:
           COMMERCE_IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
         run: |
           set -euo pipefail
+          engine_index=$(tr -d '[:space:]' < /tmp/digests/engine/index)
           engine_amd64=$(tr -d '[:space:]' < /tmp/digests/engine/amd64)
           engine_arm64=$(tr -d '[:space:]' < /tmp/digests/engine/arm64)
+          admin_index=$(tr -d '[:space:]' < /tmp/digests/admin/index)
           admin_amd64=$(tr -d '[:space:]' < /tmp/digests/admin/amd64)
           admin_arm64=$(tr -d '[:space:]' < /tmp/digests/admin/arm64)
-          for digest in "$engine_amd64" "$engine_arm64" "$admin_amd64" "$admin_arm64"; do
+          for digest in "$engine_index" "$engine_amd64" "$engine_arm64" "$admin_index" "$admin_amd64" "$admin_arm64"; do
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "Unexpected digest in summary: $digest" >&2
               exit 1
@@ -560,11 +587,13 @@ jobs:
             echo ""
             echo "- Tag: \`${COMMERCE_IMAGE_TAG}\`"
             echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Manifest child digests: verified via \`docker buildx imagetools inspect --raw\` against candidate digests"
+            echo "- Engine OCI index: \`ghcr.io/archway-ai/archway-commerce:${COMMERCE_IMAGE_TAG}@${engine_index}\`"
+            echo "- Admin OCI index: \`ghcr.io/archway-ai/archway-commerce-admin:${COMMERCE_IMAGE_TAG}@${admin_index}\`"
+            echo "- Manifest child digests: verified unwrapped platform manifests via \`docker buildx imagetools inspect --raw\` against verified candidates"
             echo "- Anonymous GHCR pull: verified on \`linux/amd64\` (\`ubuntu-latest\`) and \`linux/arm64\` (\`ubuntu-24.04-arm\`) after \`docker logout ghcr.io\`"
             echo ""
-            echo "| Image | linux/amd64 | linux/arm64 |"
-            echo "| --- | --- | --- |"
-            echo "| \`ghcr.io/archway-ai/archway-commerce\` | \`${engine_amd64}\` | \`${engine_arm64}\` |"
-            echo "| \`ghcr.io/archway-ai/archway-commerce-admin\` | \`${admin_amd64}\` | \`${admin_arm64}\` |"
+            echo "| Image | Multi-arch OCI index | Verified linux/amd64 child | Verified linux/arm64 child |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`ghcr.io/archway-ai/archway-commerce\` | \`${engine_index}\` | \`${engine_amd64}\` | \`${engine_arm64}\` |"
+            echo "| \`ghcr.io/archway-ai/archway-commerce-admin\` | \`${admin_index}\` | \`${admin_amd64}\` | \`${admin_arm64}\` |"
           } >> "$GITHUB_STEP_SUMMARY"

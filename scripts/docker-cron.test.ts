@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,13 +9,19 @@ import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  checkCronHealthFile,
   createCronScheduler,
+  DEFAULT_HEALTH_FILE,
+  DEFAULT_INTERVAL_SECONDS,
+  DEFAULT_MAX_CONSECUTIVE_FAILURES,
+  evaluateCronHealth,
   inspectCronResponseBody,
   isDue,
   parseCronArgs,
   parseCronRoutes,
   parseCronSchedule,
   readCronConfig,
+  readCronHealthSettings,
   type CronLog,
   type CronStatusSnapshot,
 } from "./docker-cron.ts";
@@ -487,4 +493,266 @@ describe("the minute timer and shutdown", () => {
       assert.deepEqual([result.code, result.signal], [0, null], result.stderr);
     });
   }
+});
+
+describe("health snapshot and --check-health", () => {
+  test("readCronHealthSettings and parseCronArgs validate boundaries", () => {
+    assert.deepEqual(readCronHealthSettings({}), {
+      healthFile: DEFAULT_HEALTH_FILE,
+      maxConsecutiveFailures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+      maxConsecutiveFailuresFromEnv: false,
+    });
+    assert.deepEqual(
+      readCronHealthSettings({ CRON_HEALTH_FILE: " /var/run/cron.json ", CRON_MAX_CONSECUTIVE_FAILURES: "5" }),
+      { healthFile: "/var/run/cron.json", maxConsecutiveFailures: 5, maxConsecutiveFailuresFromEnv: true },
+    );
+    for (const bad of ["0", "-1", "1.5", "three"]) {
+      assert.throws(
+        () => readCronHealthSettings({ CRON_MAX_CONSECUTIVE_FAILURES: bad }),
+        /CRON_MAX_CONSECUTIVE_FAILURES/,
+      );
+    }
+
+    assert.deepEqual(
+      parseCronArgs(["--check-health", "--health-file", "/tmp/h.json", "--max-stale-seconds", "90"]),
+      { once: false, checkHealth: true, healthFile: "/tmp/h.json", maxStaleSeconds: 90 },
+    );
+    assert.deepEqual(
+      parseCronArgs(["--check-health", "--health-file=/tmp/h2.json", "--max-stale-seconds=45"]),
+      { once: false, checkHealth: true, healthFile: "/tmp/h2.json", maxStaleSeconds: 45 },
+    );
+    assert.throws(() => parseCronArgs(["--once", "--check-health"]), /cannot be combined/);
+    assert.throws(() => parseCronArgs(["--health-file"]), /--health-file needs a file path/);
+    assert.throws(() => parseCronArgs(["--max-stale-seconds", "0"]), /--max-stale-seconds must be a positive integer/);
+    assert.throws(() => parseCronArgs(["--max-stale-seconds=abc"]), /--max-stale-seconds must be a positive integer/);
+  });
+
+  test("atomic health file creation records all required fields without leaking secrets and passes --check-health", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-health-ok-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    const url = await listen(t, (_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true, leaked: `${SECRET} shopper@example.com` }));
+    });
+    const run = await launch(
+      t,
+      ["--once"],
+      { CRON_SECRET: SECRET, COMMERCE_API_URL: url, CRON_HEALTH_FILE: healthFile },
+    ).closed;
+    assert.equal(run.code, 0, run.stderr);
+
+    // No temp file left behind after atomic renameSync.
+    assert.deepEqual(readdirSync(dir), ["health.json"]);
+    const raw = readFileSync(healthFile, "utf8");
+    assert.doesNotMatch(raw, new RegExp(`${SECRET}|shopper@example.com`));
+
+    const snap = JSON.parse(raw) as CronStatusSnapshot;
+    assert.equal(snap.ok, true);
+    assert.ok(snap.updatedAt && Number.isFinite(Date.parse(snap.updatedAt)));
+    assert.ok(snap.lastTickAt && Number.isFinite(Date.parse(snap.lastTickAt)));
+    assert.equal(snap.lastSuccessAt, snap.lastTickAt);
+    assert.equal(snap.consecutiveFailures, 0);
+    assert.equal(snap.maxConsecutiveFailures, DEFAULT_MAX_CONSECUTIVE_FAILURES);
+    assert.equal(snap.intervalSeconds, DEFAULT_INTERVAL_SECONDS);
+    assert.equal(snap.lastError, null);
+    assert.deepEqual(snap.failedJobs, []);
+
+    // --check-health succeeds without CRON_SECRET via CRON_HEALTH_FILE and --health-file.
+    const checkViaEnv = await launch(t, ["--check-health"], { CRON_HEALTH_FILE: healthFile }).closed;
+    assert.equal(checkViaEnv.code, 0, checkViaEnv.stderr);
+    assert.equal(checkViaEnv.stderr, "");
+
+    const checkViaFlag = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(checkViaFlag.code, 0, checkViaFlag.stderr);
+    assert.equal(checkViaFlag.stderr, "");
+  });
+
+  test("single transient failure stays under threshold and recovers to consecutiveFailures=0 on next clean tick", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-transient-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    let mode: "ok" | "fail" = "ok";
+    const url = await listen(t, (req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (mode === "fail" && req.url === "/internal/cron/sweep-tax") {
+        res.end(JSON.stringify({ failed: 2, note: SECRET }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const scheduler = createCronScheduler(
+      { ...configFor(url), healthFile, maxConsecutiveFailures: 3 },
+      [route("/internal/cron/sweep-tax"), route("/internal/cron/sweep-checkouts")],
+      recorder().log,
+    );
+
+    // Tick 1: healthy baseline.
+    await scheduler.runAll();
+    const baseline = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(baseline.ok, true);
+    assert.equal(baseline.consecutiveFailures, 0);
+    assert.ok(baseline.lastSuccessAt);
+
+    // Tick 2: single transient failure -> consecutiveFailures=1 < 3, health check still exits 0.
+    mode = "fail";
+    await scheduler.runAll();
+    const afterOneFail = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(afterOneFail.ok, false);
+    assert.equal(afterOneFail.consecutiveFailures, 1);
+    assert.equal(afterOneFail.lastSuccessAt, baseline.lastSuccessAt);
+    assert.deepEqual(afterOneFail.failedJobs, ["/internal/cron/sweep-tax"]);
+    assert.equal(afterOneFail.lastError, "/internal/cron/sweep-tax:failed=2");
+
+    const checkTransient = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(checkTransient.code, 0, checkTransient.stderr);
+
+    // Tick 3: recovery -> consecutiveFailures resets to 0 and failedJobs clears.
+    mode = "ok";
+    await scheduler.runAll();
+    const recovered = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.consecutiveFailures, 0);
+    assert.equal(recovered.lastError, null);
+    assert.deepEqual(recovered.failedJobs, []);
+    assert.ok(recovered.lastSuccessAt && Date.parse(recovered.lastSuccessAt) >= Date.parse(baseline.lastSuccessAt));
+
+    const checkRecovered = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(checkRecovered.code, 0, checkRecovered.stderr);
+  });
+
+  test("sustained failures at or above threshold fail --check-health with concise stderr diagnostic", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-sustained-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    let fail = false;
+    const url = await listen(t, (req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (fail && req.url === "/internal/cron/sweep-tax") {
+        res.statusCode = 500;
+        res.end(`secret=${SECRET}`);
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const scheduler = createCronScheduler(
+      { ...configFor(url), healthFile, maxConsecutiveFailures: 3 },
+      [route("/internal/cron/sweep-tax", "*/15 * * * *"), route("/internal/cron/sweep-checkouts", "*/5 * * * *")],
+      recorder().log,
+    );
+
+    // Initial clean tick so lastSuccessAt is recorded.
+    await scheduler.runAll();
+    const firstSuccessAt = (JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot).lastSuccessAt!;
+    assert.ok(firstSuccessAt);
+
+    // Three consecutive failed ticks reach threshold=3.
+    fail = true;
+    await scheduler.runAll();
+    await scheduler.runAll();
+    assert.equal(checkCronHealthFile({ filePath: healthFile }).ok, true);
+    // An env override of CRON_MAX_CONSECUTIVE_FAILURES=2 fails immediately at 2 consecutive failures.
+    const checkOverride = await launch(
+      t,
+      ["--check-health", "--health-file", healthFile],
+      { CRON_MAX_CONSECUTIVE_FAILURES: "2" },
+    ).closed;
+    assert.equal(checkOverride.code, 1);
+    assert.match(checkOverride.stderr, /consecutiveFailures=2\/2/);
+    assert.match(checkOverride.stderr, new RegExp(`lastSuccessAt=${firstSuccessAt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    assert.match(checkOverride.stderr, /failedJobs=\/internal\/cron\/sweep-tax/);
+
+    // A tick where zero routes are due updates lastTickAt without clearing consecutiveFailures.
+    await scheduler.runDue(new Date("2026-03-04T05:01:00Z"));
+    assert.equal((JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot).consecutiveFailures, 2);
+
+    // Third failed tick hits default threshold=3.
+    await scheduler.runAll();
+    const checkFailed = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(checkFailed.code, 1);
+    assert.match(checkFailed.stderr, /consecutiveFailures=3\/3/);
+    assert.match(checkFailed.stderr, /failedJobs=\/internal\/cron\/sweep-tax/);
+    assert.match(checkFailed.stderr, /lastSuccessAt=/);
+    assert.doesNotMatch(checkFailed.stderr, new RegExp(SECRET));
+  });
+
+  test("stale tick timestamp fails --check-health under default and --max-stale-seconds thresholds", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-stale-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    const nowMs = Date.now();
+    const staleIso = new Date(nowMs - 240_000).toISOString();
+    writeFileSync(
+      healthFile,
+      JSON.stringify({
+        ok: true,
+        updatedAt: staleIso,
+        lastTickAt: staleIso,
+        lastSuccessAt: staleIso,
+        consecutiveFailures: 0,
+        maxConsecutiveFailures: 3,
+        intervalSeconds: 60,
+        lastError: null,
+        failedJobs: [],
+        jobs: {},
+      }),
+    );
+
+    const staleRun = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(staleRun.code, 1);
+    assert.match(staleRun.stderr, /stale/);
+    assert.match(staleRun.stderr, /consecutiveFailures=0\/3/);
+    assert.match(staleRun.stderr, /lastSuccessAt=/);
+    assert.match(staleRun.stderr, /failedJobs=none/);
+
+    // Recent tick (30s ago) passes default 180s window, but fails --max-stale-seconds 10.
+    const recentIso = new Date(nowMs - 30_000).toISOString();
+    writeFileSync(
+      healthFile,
+      JSON.stringify({
+        ok: true,
+        updatedAt: recentIso,
+        lastTickAt: recentIso,
+        lastSuccessAt: recentIso,
+        consecutiveFailures: 0,
+        maxConsecutiveFailures: 3,
+        intervalSeconds: 60,
+        lastError: null,
+        failedJobs: [],
+        jobs: {},
+      }),
+    );
+    const okDefault = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(okDefault.code, 0, okDefault.stderr);
+
+    const failTight = await launch(t, ["--check-health", "--health-file", healthFile, "--max-stale-seconds", "10"], {}).closed;
+    assert.equal(failTight.code, 1);
+    assert.match(failTight.stderr, /max=10s/);
+  });
+
+  test("missing, corrupt, and schema-invalid health files fail --check-health with clear diagnostics", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-invalid-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const missingFile = join(dir, "does-not-exist.json");
+    const missingRun = await launch(t, ["--check-health", "--health-file", missingFile], {}).closed;
+    assert.equal(missingRun.code, 1);
+    assert.match(missingRun.stderr, /missing or unreadable/);
+    assert.match(missingRun.stderr, /consecutiveFailures=unknown/);
+
+    const corruptFile = join(dir, "corrupt.json");
+    writeFileSync(corruptFile, "{truncated-json");
+    const corruptRun = await launch(t, ["--check-health", "--health-file", corruptFile], {}).closed;
+    assert.equal(corruptRun.code, 1);
+    assert.match(corruptRun.stderr, /corrupt JSON/);
+
+    assert.equal(evaluateCronHealth("[]", { filePath: "/tmp/x" }).ok, false);
+    assert.equal(evaluateCronHealth(JSON.stringify({ consecutiveFailures: -1, lastTickAt: new Date().toISOString() }), { filePath: "/tmp/x" }).ok, false);
+    assert.equal(evaluateCronHealth(JSON.stringify({ consecutiveFailures: 0, lastTickAt: null }), { filePath: "/tmp/x" }).ok, false);
+    assert.equal(evaluateCronHealth(JSON.stringify({ consecutiveFailures: 0, lastTickAt: "not-a-date" }), { filePath: "/tmp/x" }).ok, false);
+  });
 });

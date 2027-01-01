@@ -1,7 +1,8 @@
 // contract: every conformance:* script of package.json, against the real engine on this suite's database, for both seeded shops where the suite
 // takes a shop (STOREFRONT_TOKEN), as CI and VAL2 run them. Seeding loads the public mock.shop catalogue, so this suite needs the network.
 // The public reference suite (conformance/reference) needs neither database nor network. Without ARCHWAY_ORACLE_DIR the recorded
-// oracle runners report SKIPPED; the maintainer release gate is `node conformance/run.ts --require-oracle` (see conformance/COVERAGE.md).
+// oracle runners report SKIPPED; the maintainer release gate requires all 96 expected Storefront fixtures via
+// `node conformance/run.ts --require-complete-corpus` (or `--strict-oracle`), or `pnpm verify contract --strict-oracle` / `ARCHWAY_RELEASE_QUALIFICATION=1` (see conformance/COVERAGE.md).
 // Not included: conformance/cart/flow.ts (no package.json script; CI runs it on its own database and server).
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";

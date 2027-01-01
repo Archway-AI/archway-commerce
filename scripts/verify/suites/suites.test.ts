@@ -69,12 +69,14 @@ test("money runs the provider matrix simulation, writes its evidence, and includ
 
   const testsStep = steps.find((s) => s.name === "money, order, refund, return and subscription tests")!;
   assert.ok(testsStep);
+  assert.ok(testsStep.env?.DATABASE_URL, "money release-safety tests must run with DATABASE_URL set");
   const required = [
     "src/checkout/checkout.test.ts",
     "src/checkout/store-credit.test.ts",
     "src/payments/paypal-async-refund.test.ts",
     "src/payments/reconciliation-api.test.ts",
     "src/tax/variant-taxable.test.ts",
+    "src/tax/stripe-amount-bounds.test.ts",
     "src/reports/tax-liability.test.ts",
     "scripts/verify/stripe-sandbox-harness.test.ts",
   ];
