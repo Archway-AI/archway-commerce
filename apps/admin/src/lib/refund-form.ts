@@ -1,5 +1,4 @@
 // Group refund lines by fulfillment status so partially fulfilled lines expose independent CANCEL and RETURN capacities.
-// Both quote previews (POST /orders/:id/refunds/suggest) and submissions (POST /orders/:id/refunds) share buildRefundLineItems.
 
 export type RefundFormLine = {
   id: string;
@@ -31,6 +30,50 @@ export type RefundCard = { status: CardStatus; lines: RefundCardLine[] };
 
 export function refundSelectionKey(status: CardStatus, lineId: string): string {
   return `${status}:${lineId}`;
+}
+
+export function buildMixedLinePicks(
+  line: RefundFormLine,
+  selection: {
+    returnQuantity: number;
+    cancelQuantity: number;
+    restockReturn?: boolean;
+    restockCancel?: boolean;
+  },
+): RefundPick[] {
+  const refundableMax = Math.max(0, line.refundableQuantity ?? (line.quantity - line.refundedQuantity));
+  const hasServerCapacities = line.cancellableQuantity !== undefined || line.returnableQuantity !== undefined;
+  const cancellableMax = hasServerCapacities
+    ? Math.min(refundableMax, Math.max(0, line.cancellableQuantity ?? 0))
+    : Math.min(refundableMax, Math.max(0, line.quantity - line.fulfilledQuantity));
+  const returnableMax = hasServerCapacities
+    ? Math.min(refundableMax, Math.max(0, line.returnableQuantity ?? 0))
+    : Math.min(refundableMax, Math.max(0, line.fulfilledQuantity));
+
+  const picks: RefundPick[] = [];
+  if (selection.cancelQuantity > 0) {
+    picks.push({
+      lineId: line.id,
+      productTitle: line.productTitle,
+      refundableMax,
+      restockableMax: cancellableMax,
+      quantity: selection.cancelQuantity,
+      status: "unfulfilled",
+      restock: selection.restockCancel ?? cancellableMax > 0,
+    });
+  }
+  if (selection.returnQuantity > 0) {
+    picks.push({
+      lineId: line.id,
+      productTitle: line.productTitle,
+      refundableMax,
+      restockableMax: returnableMax,
+      quantity: selection.returnQuantity,
+      status: "fulfilled",
+      restock: selection.restockReturn ?? returnableMax > 0,
+    });
+  }
+  return picks;
 }
 
 /** Split lines across Unfulfilled (CANCEL) and Fulfilled (RETURN) cards using exact server capacities when provided. */
@@ -218,6 +261,319 @@ export function buildRefundLineItems(
   }
 
   return { ok: true, items, splitDispositionError: null };
+}
+
+export type RefundLegKind = "single" | "return" | "cancel";
+
+export type RefundExecutionLeg = {
+  id: RefundLegKind;
+  label: string;
+  keySuffix: "" | ":return" | ":cancel";
+  items: RefundLineItemPayload[];
+  shippingMinor: number | null;
+};
+
+export type RefundExecutionPlan =
+  | { ok: true; mode: "single"; legs: [RefundExecutionLeg]; error: null }
+  | { ok: true; mode: "coordinated"; legs: [RefundExecutionLeg, RefundExecutionLeg]; error: null }
+  | { ok: false; mode: "invalid"; legs: []; error: string };
+
+export function deriveLegIdempotencyKey(baseKey: string, legId: RefundLegKind): string {
+  if (legId === "return") return `${baseKey}:return`;
+  if (legId === "cancel") return `${baseKey}:cancel`;
+  return baseKey;
+}
+
+function validateRefundPicks(picks: readonly RefundPick[]): string | null {
+  const byLine = new Map<string, RefundPick[]>();
+  for (const pick of picks) {
+    if (pick.quantity <= 0) continue;
+    const bucket = byLine.get(pick.lineId);
+    if (bucket) bucket.push(pick);
+    else byLine.set(pick.lineId, [pick]);
+  }
+  for (const group of byLine.values()) {
+    const label = group.find((p) => p.productTitle)?.productTitle;
+    const itemText = label ? `"${label}"` : "this item";
+    const totalQuantity = group.reduce((sum, p) => sum + p.quantity, 0);
+    const cap = group.find((p) => p.refundableMax !== undefined)?.refundableMax;
+    if (cap !== undefined && totalQuantity > cap) {
+      return `Only ${cap} unit(s) of ${itemText} can still be refunded across unfulfilled and fulfilled quantities.`;
+    }
+    for (const status of ["fulfilled", "unfulfilled"] as const) {
+      const side = group.filter((p) => p.status === status);
+      if (side.length > 1 && new Set(side.map((p) => p.restock)).size > 1) {
+        return `Conflicting restock selections for ${itemText} in the same fulfillment group.`;
+      }
+      const restockSide = side.filter((p) => p.restock);
+      if (restockSide.length > 0) {
+        const restockQty = restockSide.reduce((sum, p) => sum + p.quantity, 0);
+        const restockCap = restockSide.find((p) => p.restockableMax !== undefined)?.restockableMax;
+        if (restockCap !== undefined && restockQty > restockCap) {
+          const restockType = status === "fulfilled" ? "RETURN" : "CANCEL";
+          return `Only ${restockCap} unit(s) of ${itemText} can be ${restockType}-restocked. Lower the quantity or uncheck Restock items to refund as NO_RESTOCK.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function buildRefundExecutionPlan(
+  picks: readonly RefundPick[],
+  restockLocationId?: string,
+  shippingMinor: number | null = null,
+): RefundExecutionPlan {
+  const validationError = validateRefundPicks(picks);
+  if (validationError) {
+    return { ok: false, mode: "invalid", legs: [], error: validationError };
+  }
+
+  const single = buildRefundLineItems(picks, restockLocationId);
+  if (single.ok) {
+    return {
+      ok: true,
+      mode: "single",
+      legs: [
+        {
+          id: "single",
+          label: "Refund",
+          keySuffix: "",
+          items: single.items,
+          shippingMinor,
+        },
+      ],
+      error: null,
+    };
+  }
+
+  const fulfilledPicks = picks.filter((p) => p.quantity > 0 && p.status === "fulfilled");
+  const unfulfilledPicks = picks.filter((p) => p.quantity > 0 && p.status === "unfulfilled");
+  const collapseSide = (sidePicks: readonly RefundPick[], status: CardStatus): RefundLineItemPayload[] => {
+    const byLine = new Map<string, { quantity: number; restock: boolean }>();
+    for (const pick of sidePicks) {
+      const existing = byLine.get(pick.lineId);
+      if (existing) {
+        existing.quantity += pick.quantity;
+        existing.restock = existing.restock || pick.restock;
+      } else {
+        byLine.set(pick.lineId, { quantity: pick.quantity, restock: pick.restock });
+      }
+    }
+    const items: RefundLineItemPayload[] = [];
+    for (const [lineItemId, entry] of byLine) {
+      const restockType = !entry.restock ? "NO_RESTOCK" : status === "fulfilled" ? "RETURN" : "CANCEL";
+      items.push({
+        lineItemId,
+        quantity: entry.quantity,
+        restockType,
+        ...(restockType === "RETURN" && restockLocationId ? { locationId: restockLocationId } : {}),
+      });
+    }
+    return items;
+  };
+
+  const returnItems = collapseSide(fulfilledPicks, "fulfilled");
+  const cancelItems = collapseSide(unfulfilledPicks, "unfulfilled");
+
+  return {
+    ok: true,
+    mode: "coordinated",
+    legs: [
+      {
+        id: "return",
+        label: "Step 1: Return fulfilled items",
+        keySuffix: ":return",
+        items: returnItems,
+        shippingMinor,
+      },
+      {
+        id: "cancel",
+        label: "Step 2: Cancel unfulfilled items",
+        keySuffix: ":cancel",
+        items: cancelItems,
+        shippingMinor: null,
+      },
+    ],
+    error: null,
+  };
+}
+
+export type SuggestedRefundQuote = {
+  amountMinor: string;
+  subtotalMinor: string;
+  totalTaxMinor: string;
+  maximumRefundableMinor: string;
+  shipping: { amountMinor: string; maximumRefundableMinor: string };
+  suggestedTransactions: { gateway: string; amountMinor: string; maximumRefundableMinor: string }[];
+};
+
+function toMinorBigInt(value: string | number | bigint | null | undefined): bigint {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? BigInt(Math.trunc(value)) : 0n;
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      return BigInt(value.trim());
+    } catch {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? BigInt(Math.trunc(parsed)) : 0n;
+    }
+  }
+  return 0n;
+}
+
+export function combineSuggestedRefunds(quotes: readonly SuggestedRefundQuote[]): SuggestedRefundQuote {
+  if (quotes.length === 0) {
+    return {
+      amountMinor: "0",
+      subtotalMinor: "0",
+      totalTaxMinor: "0",
+      maximumRefundableMinor: "0",
+      shipping: { amountMinor: "0", maximumRefundableMinor: "0" },
+      suggestedTransactions: [],
+    };
+  }
+  if (quotes.length === 1) return quotes[0]!;
+
+  let amountMinor = 0n;
+  let subtotalMinor = 0n;
+  let totalTaxMinor = 0n;
+  let shippingAmountMinor = 0n;
+  const gatewayOrder: string[] = [];
+  const gatewayMax = new Map<string, bigint>();
+  const gatewayRawSum = new Map<string, bigint>();
+
+  for (const quote of quotes) {
+    amountMinor += toMinorBigInt(quote.amountMinor);
+    subtotalMinor += toMinorBigInt(quote.subtotalMinor);
+    totalTaxMinor += toMinorBigInt(quote.totalTaxMinor);
+    shippingAmountMinor += toMinorBigInt(quote.shipping.amountMinor);
+    for (const tx of quote.suggestedTransactions) {
+      if (!gatewayMax.has(tx.gateway)) {
+        gatewayOrder.push(tx.gateway);
+        gatewayMax.set(tx.gateway, toMinorBigInt(tx.maximumRefundableMinor));
+      } else {
+        const currentMax = gatewayMax.get(tx.gateway)!;
+        const candidateMax = toMinorBigInt(tx.maximumRefundableMinor);
+        if (candidateMax > currentMax) gatewayMax.set(tx.gateway, candidateMax);
+      }
+      gatewayRawSum.set(tx.gateway, (gatewayRawSum.get(tx.gateway) ?? 0n) + toMinorBigInt(tx.amountMinor));
+    }
+  }
+
+  const exceedsAnyGatewayMax = gatewayOrder.some(
+    (gw) => (gatewayRawSum.get(gw) ?? 0n) > (gatewayMax.get(gw) ?? 0n),
+  );
+  const suggestedTransactions: SuggestedRefundQuote["suggestedTransactions"] = [];
+  if (!exceedsAnyGatewayMax) {
+    for (const gw of gatewayOrder) {
+      suggestedTransactions.push({
+        gateway: gw,
+        amountMinor: (gatewayRawSum.get(gw) ?? 0n).toString(),
+        maximumRefundableMinor: (gatewayMax.get(gw) ?? 0n).toString(),
+      });
+    }
+  } else {
+    let remaining = amountMinor;
+    for (const gw of gatewayOrder) {
+      const cap = gatewayMax.get(gw) ?? 0n;
+      const take = remaining > cap ? cap : remaining > 0n ? remaining : 0n;
+      remaining -= take;
+      suggestedTransactions.push({
+        gateway: gw,
+        amountMinor: take.toString(),
+        maximumRefundableMinor: cap.toString(),
+      });
+    }
+  }
+
+  return {
+    amountMinor: amountMinor.toString(),
+    subtotalMinor: subtotalMinor.toString(),
+    totalTaxMinor: totalTaxMinor.toString(),
+    maximumRefundableMinor: quotes[0]!.maximumRefundableMinor,
+    shipping: {
+      amountMinor: shippingAmountMinor.toString(),
+      maximumRefundableMinor: quotes[0]!.shipping.maximumRefundableMinor,
+    },
+    suggestedTransactions,
+  };
+}
+
+export function allocateTransactionsForLegs(
+  tenders: readonly RefundTender[],
+  legQuotedAmountsMinor: readonly number[],
+): RefundTender[][] {
+  const pool = tenders
+    .filter((t) => t.amountMinor > 0)
+    .map((t) => ({ gateway: t.gateway, remaining: Math.max(0, Math.trunc(t.amountMinor)) }));
+  const totalEntered = pool.reduce((sum, entry) => sum + entry.remaining, 0);
+  const allocations: RefundTender[][] = [];
+  let unallocated = totalEntered;
+
+  for (let i = 0; i < legQuotedAmountsMinor.length; i += 1) {
+    const isLast = i === legQuotedAmountsMinor.length - 1;
+    const quoted = Math.max(0, Math.trunc(legQuotedAmountsMinor[i] ?? 0));
+    let target = isLast ? unallocated : Math.min(unallocated, quoted);
+    unallocated -= target;
+
+    const legTenders: RefundTender[] = [];
+    for (const entry of pool) {
+      if (target <= 0) break;
+      if (entry.remaining <= 0) continue;
+      const take = Math.min(entry.remaining, target);
+      entry.remaining -= take;
+      target -= take;
+      legTenders.push({ gateway: entry.gateway, amountMinor: take });
+    }
+    allocations.push(legTenders);
+  }
+  return allocations;
+}
+
+export type CoordinatedRefundLegRequest = {
+  legId: "return" | "cancel";
+  label: string;
+  idempotencyKey: string;
+  amountMinor: number;
+  body: RefundBody;
+};
+
+export function buildCoordinatedRefundRequests(args: {
+  baseKey: string;
+  plan: Extract<RefundExecutionPlan, { mode: "coordinated" }>;
+  legQuotes: readonly SuggestedRefundQuote[];
+  transactions: readonly RefundTender[];
+  reason: string;
+  notify: boolean;
+}): CoordinatedRefundLegRequest[] {
+  const quotedAmounts = args.plan.legs.map((_, idx) => Number(toMinorBigInt(args.legQuotes[idx]?.amountMinor)));
+  const allocated = allocateTransactionsForLegs(args.transactions, quotedAmounts);
+  const note = args.reason.trim();
+
+  return args.plan.legs.map((leg, idx) => {
+    const legTenders = allocated[idx] ?? [];
+    const amountMinor = legTenders.reduce((sum, t) => sum + t.amountMinor, 0);
+    const shippingMinor = leg.shippingMinor ?? 0;
+    const body: RefundBody = {
+      ...(leg.items.length ? { refundLineItems: leg.items } : {}),
+      ...(shippingMinor > 0 ? { shipping: { amountMinor: shippingMinor } } : {}),
+      transactions: legTenders.map((t) => ({
+        kind: "REFUND" as const,
+        ...(t.gateway ? { gateway: t.gateway } : {}),
+        amountMinor: t.amountMinor,
+      })),
+      ...(note ? { note } : {}),
+      notify: idx === args.plan.legs.length - 1 ? args.notify : false,
+    };
+    return {
+      legId: leg.id as "return" | "cancel",
+      label: leg.label,
+      idempotencyKey: deriveLegIdempotencyKey(args.baseKey, leg.id),
+      amountMinor,
+      body,
+    };
+  });
 }
 
 type SuggestRefundBody = {

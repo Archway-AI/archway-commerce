@@ -13,10 +13,11 @@ const FAKE_RESTRICTED = "rk_live_FAKE0000000000000000";
 
 test("parses a suite and its options", () => {
   assert.deepEqual(parseCli(["db", "--out", "/tmp/x", "--keep-db", "--only", "invariants", "--base-ref", "HEAD~1"], {}), {
-    kind: "run", suite: "db", out: "/tmp/x", dryRun: false, keepDb: true, only: "invariants", verbose: false, baseRef: "HEAD~1", chromium: "/usr/bin/chromium",
+    kind: "run", suite: "db", out: "/tmp/x", dryRun: false, keepDb: true, only: "invariants", verbose: false, baseRef: "HEAD~1", chromium: "/usr/bin/chromium", strictOracle: false,
   });
-  const run = parseCli(["ui", "--dry-run"], { CHROMIUM_PATH: "/opt/chromium" });
+  const run = parseCli(["ui", "--dry-run", "--strict-oracle"], { CHROMIUM_PATH: "/opt/chromium" });
   assert.equal(run.kind === "run" && run.dryRun, true);
+  assert.equal(run.kind === "run" && run.strictOracle, true);
   assert.equal(run.kind === "run" && run.chromium, "/opt/chromium");
   assert.equal(run.kind === "run" && run.baseRef, "origin/m1/v1");
 });

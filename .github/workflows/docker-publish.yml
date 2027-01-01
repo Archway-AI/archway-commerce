@@ -110,8 +110,165 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
+  verify-candidate:
     needs: build
+    if: ${{ github.repository_owner == 'Archway-AI' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: digest-engine-${{ matrix.arch }}
+          path: /tmp/digests/engine
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: digest-admin-${{ matrix.arch }}
+          path: /tmp/digests/admin
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Generate credentials and candidate digest override
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          engine_digest=$(tr -d '[:space:]' < "/tmp/digests/engine/${ARCH}")
+          admin_digest=$(tr -d '[:space:]' < "/tmp/digests/admin/${ARCH}")
+          for digest in "$engine_digest" "$admin_digest"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected candidate digest: $digest" >&2
+              exit 1
+            fi
+          done
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          engine_image="${repo}@${engine_digest}"
+          admin_image="${repo}-admin@${admin_digest}"
+          echo "ENGINE_CANDIDATE_IMAGE=${engine_image}" >> "$GITHUB_ENV"
+          echo "ADMIN_CANDIDATE_IMAGE=${admin_image}" >> "$GITHUB_ENV"
+          cat > /tmp/docker-compose.candidate.yml <<EOF
+          services:
+            db-init:
+              image: "${engine_image}"
+            app:
+              image: "${engine_image}"
+            admin:
+              image: "${admin_image}"
+            cron:
+              image: "${engine_image}"
+          EOF
+          (
+            umask 077
+            : > .env
+            for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET ARCHWAY_WEBHOOK_KEY ARCHWAY_CUSTOMER_SECRET; do
+              value=$(openssl rand -hex 32)
+              echo "::add-mask::$value"
+              echo "$name=$value" >> "$GITHUB_ENV"
+              printf '%s=%s\n' "$name" "$value" >> .env
+            done
+            secrets_key=$(openssl rand -base64 32)
+            echo "::add-mask::$secrets_key"
+            echo "ARCHWAY_SECRETS_KEY=$secrets_key" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_SECRETS_KEY=%s\n' "$secrets_key" >> .env
+            echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' >> .env
+          )
+
+      - name: Pull candidate digest images
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml config --quiet
+          images=$(docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml config --images)
+          echo "$images"
+          grep -Fxq "$ENGINE_CANDIDATE_IMAGE" <<< "$images"
+          grep -Fxq "$ADMIN_CANDIDATE_IMAGE" <<< "$images"
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml pull
+          test "$(docker image inspect --format '{{.Architecture}}' "$ENGINE_CANDIDATE_IMAGE")" = "$ARCH"
+          test "$(docker image inspect --format '{{.Architecture}}' "$ADMIN_CANDIDATE_IMAGE")" = "$ARCH"
+
+      - name: Bootstrap database and seed the quickstart shop
+        run: |
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml up -d --wait --wait-timeout 120 db
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml run --rm --no-deps -T db-init
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml run --rm --no-deps -T app node scripts/seed-mockshop.ts
+
+      - name: Start the candidate stack
+        run: docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml up -d --wait --wait-timeout 180
+
+      - name: Verify candidate engine health and runtime proof
+        timeout-minutes: 2
+        run: |
+          test "$(curl -fsS http://127.0.0.1:4318/health)" = '{"ok":true}'
+          test "$(curl -fsS http://127.0.0.1:4318/ready)" = '{"ok":true}'
+          test "$(curl -fsS http://127.0.0.1:3713/api/health)" = '{"ok":true}'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3713/sign-in)" = 200
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml exec -T app node scripts/runtime-proof.ts
+
+      - name: Sign in with a new demo owner key and run strict checkout tour, release smoke, and doctor
+        run: |
+          set -o pipefail
+          owner_key=$(docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml run --rm --no-deps -T app node scripts/gov-keys.ts create \
+            --org "$ARCHWAY_ADMIN_TOKEN_ORG" --kind person --role owner --display "Demo Owner" |
+            awk '$1 == "key" { print $2 }')
+          test -n "$owner_key"
+          echo "::add-mask::$owner_key"
+          printf '%s' "$owner_key" |
+            jq -Rs '{key: .}' |
+            curl -fsS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3713' \
+              --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
+          ARCHWAY_OWNER_KEY="$owner_key" ARCHWAY_API_URL="http://127.0.0.1:4318" ADMIN_BASE_URL="http://127.0.0.1:3713" \
+            node examples/tour.ts --strict --refund
+          node scripts/release-smoke.ts \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713 \
+            --org-id "$ARCHWAY_ADMIN_TOKEN_ORG" \
+            --admin-token "$owner_key" \
+            --with-refund \
+            --json
+          node packages/cli/src/cli.ts doctor \
+            --demo \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml ps -a
+          docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml logs --no-color --tail 200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.prebuilt.yml -f /tmp/docker-compose.candidate.yml down -v --remove-orphans
+
+  publish:
+    needs: [build, verify-candidate]
     if: ${{ github.repository_owner == 'Archway-AI' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -193,7 +350,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -203,11 +359,17 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - uses: docker/login-action@v4
+      - uses: actions/download-artifact@v8
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
+          path: /tmp/digests/engine
+          pattern: digest-engine-*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests/admin
+          pattern: digest-admin-*
+          merge-multiple: true
 
       - name: Generate credentials for this run
         env:
@@ -239,8 +401,10 @@ jobs:
             printf 'ARCHWAY_IMAGE_TAG=%s\n' "$PUBLISHED_IMAGE_TAG" >> .env
           )
 
-      - name: Pull published prebuilt images
+      - name: Pull published prebuilt images anonymously
         run: |
+          set -euo pipefail
+          docker logout ghcr.io
           docker compose -f docker-compose.prebuilt.yml config --quiet
           images=$(docker compose -f docker-compose.prebuilt.yml config --images)
           echo "$images"
@@ -261,6 +425,7 @@ jobs:
         timeout-minutes: 2
         run: |
           test "$(curl -fsS http://127.0.0.1:4318/health)" = '{"ok":true}'
+          test "$(curl -fsS http://127.0.0.1:4318/ready)" = '{"ok":true}'
           test "$(curl -fsS http://127.0.0.1:3713/api/health)" = '{"ok":true}'
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3713/sign-in)" = 200
           docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
@@ -278,7 +443,7 @@ jobs:
             curl -fsS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3713' \
               --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
           ARCHWAY_OWNER_KEY="$owner_key" ARCHWAY_API_URL="http://127.0.0.1:4318" ADMIN_BASE_URL="http://127.0.0.1:3713" \
-            node examples/tour.ts --strict
+            node examples/tour.ts --strict --refund
           node scripts/release-smoke.ts \
             --api-url http://127.0.0.1:4318 \
             --admin-url http://127.0.0.1:3713 \
@@ -290,6 +455,32 @@ jobs:
             --demo \
             --api-url http://127.0.0.1:4318 \
             --admin-url http://127.0.0.1:3713
+
+      - name: Publish multi-arch digest summary
+        run: |
+          set -euo pipefail
+          engine_amd64=$(tr -d '[:space:]' < /tmp/digests/engine/amd64)
+          engine_arm64=$(tr -d '[:space:]' < /tmp/digests/engine/arm64)
+          admin_amd64=$(tr -d '[:space:]' < /tmp/digests/admin/amd64)
+          admin_arm64=$(tr -d '[:space:]' < /tmp/digests/admin/arm64)
+          for digest in "$engine_amd64" "$engine_arm64" "$admin_amd64" "$admin_arm64"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected digest in summary: $digest" >&2
+              exit 1
+            fi
+          done
+          {
+            echo "## Published multi-arch images"
+            echo ""
+            echo "- Tag: \`${COMMERCE_IMAGE_TAG}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Anonymous GHCR pull: verified (\`docker logout ghcr.io\` + \`docker compose -f docker-compose.prebuilt.yml pull\`)"
+            echo ""
+            echo "| Image | linux/amd64 | linux/arm64 |"
+            echo "| --- | --- | --- |"
+            echo "| \`ghcr.io/archway-ai/archway-commerce\` | \`${engine_amd64}\` | \`${engine_arm64}\` |"
+            echo "| \`ghcr.io/archway-ai/archway-commerce-admin\` | \`${admin_amd64}\` | \`${admin_arm64}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Container logs
         if: failure()

@@ -19,6 +19,7 @@ import type { Created } from "./start.ts";
 import { logger } from "../ops/log.ts";
 import { preallocateCheckoutOrderCounters, withPreallocatedOrder } from "../db/shop-counters.ts";
 import { minorAsNumber, subtractMinor, sumMinor } from "../money/money.ts";
+import { parseStoredTipSelection, type TipSelection } from "./tip.ts";
 
 export const freeSessionId = (checkoutId: string) => `free_${checkoutId}`;
 export const isFreeSession = (sessionId: string) => sessionId.startsWith("free_");
@@ -52,6 +53,7 @@ export type ZeroDueTerms = {
   shippingMinor: bigint;
   taxMinor: bigint;
   tipMinor: bigint;
+  tip?: TipSelection;
   totalMinor: bigint;
   shipping: boolean;
   shippingOptionIds: string[];
@@ -71,6 +73,7 @@ export type ZeroDueConfirmClaims = {
   cartVersion: number;
   digest: string;
   idemKey: string;
+  tip?: TipSelection;
   exp: number;
 };
 
@@ -168,6 +171,7 @@ export function zeroDueTermsOf(c: Created, cartToken: string, cartVersion: numbe
     shippingMinor: c.shippingMinor,
     taxMinor: c.taxMinor ?? 0n,
     tipMinor: c.tipMinor ?? 0n,
+    ...(c.tipSelection ? { tip: c.tipSelection } : {}),
     totalMinor: c.totalMinor,
     shipping: c.shipping,
     shippingOptionIds: shippingOptionIdsOf(c),
@@ -195,6 +199,7 @@ export function zeroDueTermsDigest(terms: ZeroDueTerms): string {
     shippingMinor: terms.shippingMinor.toString(),
     taxMinor: terms.taxMinor.toString(),
     tipMinor: terms.tipMinor.toString(),
+    ...(terms.tip ? { tip: terms.tip } : {}),
     totalMinor: terms.totalMinor.toString(),
     shipping: terms.shipping,
     shippingOptionIds: terms.shippingOptionIds,
@@ -223,6 +228,7 @@ export function signZeroDueConfirmToken(secret: string, terms: ZeroDueTerms, now
     cartVersion: terms.cartVersion,
     digest,
     idemKey,
+    ...(terms.tip ? { tip: terms.tip } : {}),
   }, ZERO_DUE_CONFIRM_TTL_MS, now);
 }
 
@@ -243,6 +249,8 @@ export function verifyZeroDueConfirmToken(secret: string, token: unknown, now = 
   }
   const expectedIdemKey = sha256(`zero-due-confirm:${payload.orgId}:${payload.cartId}:${payload.cartVersion}:${payload.digest}`);
   if (!safeEqual(payload.idemKey, expectedIdemKey)) return null;
+  const tip = parseStoredTipSelection(payload.tip);
+  if (tip === null) return null;
   return {
     v: 1,
     orgId: payload.orgId,
@@ -251,6 +259,7 @@ export function verifyZeroDueConfirmToken(secret: string, token: unknown, now = 
     cartVersion: payload.cartVersion,
     digest: payload.digest,
     idemKey: payload.idemKey,
+    ...(tip ? { tip } : {}),
     exp: payload.exp,
   };
 }

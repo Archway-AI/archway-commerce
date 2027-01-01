@@ -50,6 +50,7 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   ARCHWAY_PG_PGBOUNCER_TRANSACTION: "the shared database pool's transaction mode disables statement names for every shop",
   MOCKSHOP_SNAPSHOT: "seed script and test fixtures only: a recorded catalog file that replaces the network fetch; no shop reads it",
   ARCHWAY_ORACLE_DIR: "verification and conformance tooling only (scripts/verify/oracle/paths.ts, conformance/lib/oracle.ts): optional external oracle root directory outside git; no shop reads it",
+  ARCHWAY_RELEASE_QUALIFICATION: "verification tooling only (scripts/verify/suites/contract.ts): enables strict external oracle failure when set; no shop reads it",
   CLOUDINARY_MAP_PATH: "optional path to a demo catalog image mapping file for local seed and conformance scripts; no shop reads it",
   PGHOST: "migration tooling only (scripts/lib/database-url.ts): the host the PostgreSQL driver falls back to when a database URL names none, read so the pooled-host refusal sees the host the driver will use; no shop reads it",
   PG_CONTAINER: "schema snapshot and test tooling only (scripts/db-schema-snapshot.ts, src/db/schema.test.ts): optional Docker Postgres 18 container name to run pg_dump inside; no shop reads it",

@@ -1,9 +1,10 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { withTx, type Db, type Tx } from "../db/client.ts";
-import { checkouts, editTaxTransfers, orderEdits, orderEditTaxPayments, orders, paymentTransactions, refunds, type EditTaxCredit, type RefundTaxLeg } from "../db/schema.ts";
+import { checkouts, editTaxTransfers, orderEdits, orderEditTaxPayments, orderLines, orders, paymentTransactions, refunds, type EditTaxCredit, type RefundTaxLeg } from "../db/schema.ts";
 import { orderPayload, queueEvent } from "../orders/common.ts";
 import { editSaleLines, hasSingleTaxLine, sameRate } from "../orders/edit-sale-lines.ts";
 import { minorAsNumber, negateMinor, shareMinorRounded, subtractMinor, sumMinor } from "../money/money.ts";
+import { assessTaxSplit, lineNetMinor, TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 
 export const NOT_RECORDED = "not-recorded";
 
@@ -280,6 +281,19 @@ export async function reserveRefundTax(db: Db, orgId: string, orderId: string): 
           const flat = takeLegs(legs, row, true);
           await tx.update(refunds).set({ taxReversalLegs: legs }).where(where);
           if (flat) await flagRefundTax(tx, orgId, orderId, FLAT(row.id));
+          if (sales[0].keptByStripe && order.taxMinor > 0n && row.amountMinor < order.capturedMinor
+            && legs.some((l) => l.sourceEditId === null && !l.transaction)) {
+            const activeLines = (await tx.select().from(orderLines)
+              .where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, orderId))))
+              .filter((l) => l.quantity > 0);
+            const assessment = assessTaxSplit({
+              orderTaxMinor: order.taxMinor,
+              lines: activeLines.map((l) => ({ netMinor: lineNetMinor(l.unitPriceMinor, l.quantity, l.discountMinor), taxMinor: l.taxMinor })),
+              shipping: { netMinor: order.shippingMinor, taxMinor: order.shippingTaxMinor },
+              providerPerLineReversals: false,
+            });
+            if (!assessment.verified) await flagRefundTax(tx, orgId, orderId, TAX_SPLIT_FLAG);
+          }
         }
         continue;
       }

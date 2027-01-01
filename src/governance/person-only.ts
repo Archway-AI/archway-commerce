@@ -12,6 +12,7 @@ export function requirePerson(actor: Pick<Actor, "kind">, what: string): void {
 }
 
 export const EVIDENCE_ACTION = "cm.finance.dispute_evidence.submit";
+export const RECONCILIATION_RESOLVE_ACTION = "cm.payment.reconciliation_resolve";
 
 export const isAuthorizationWrite = (action: string) => action === "cm.orders.capture" || action === "cm.orders.void";
 

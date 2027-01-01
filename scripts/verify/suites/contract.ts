@@ -10,16 +10,18 @@ import { devServerServesShopA } from "./dev-shop.test-support.ts";
 import { invariants, resetDatabase } from "./steps.ts";
 
 const SHOPS = [
-  { label: "shop A", token: "prototype-not-a-secret" },
-  { label: "shop B", token: "second-conformance-shop" },
+  { label: "shop A", slug: "shop-a", token: "prototype-not-a-secret" },
+  { label: "shop B", slug: "shop-b", token: "second-conformance-shop" },
 ];
 
 export const contract: Suite = {
   name: "contract",
-  summary: "conformance, conformance:discovery, conformance:subscriptions (shops A and B), conformance:customer-account, conformance:ucp and conformance:acp (shops A and B) on scripts/dev-customer-server.ts, conformance:events on its own database, conformance:admin-graphql, then check-invariants",
+  summary: "reference conformance, conformance (fail-closed with --require-oracle under --strict-oracle, ARCHWAY_RELEASE_QUALIFICATION=1, or when ARCHWAY_ORACLE_DIR is set), conformance:discovery, conformance:subscriptions (shops A and B), conformance:customer-account, conformance:ucp and conformance:acp (shops A and B) on scripts/dev-customer-server.ts, conformance:events on its own database, conformance:admin-graphql, then check-invariants",
   estimate: "about 5-10 min",
   needs: ["database", "network"],
   async plan(ctx) {
+    const strictOracle = ctx.options.strictOracle === true || ctx.env.ARCHWAY_RELEASE_QUALIFICATION === "1" || Boolean(ctx.env.ARCHWAY_ORACLE_DIR?.trim());
+    const oracleFlags = strictOracle ? ["--require-oracle"] : [];
     const main = ctx.db();
     const events = ctx.db("events");
     const [api, dev, eventsPort] = [await ctx.port(), await ctx.port(), await ctx.port()];
@@ -32,8 +34,14 @@ export const contract: Suite = {
     // A throwaway secret for the local dev server's customer accounts and signed status links; never written to a log (its name hides its value).
     const customerSecret = randomBytes(32).toString("base64url");
     const withMain = { DATABASE_URL: main.url };
-    const storefront: Step[] = SHOPS.flatMap(({ label, token }) => [
-      { kind: "run" as const, name: `storefront conformance, ${label}`, command: ["node", "conformance/run.ts"], env: { CONFORMANCE_URL: apiUrl, STOREFRONT_TOKEN: token } },
+    const storefront: Step[] = SHOPS.flatMap(({ label, slug, token }) => [
+      {
+        kind: "run" as const,
+        name: `storefront conformance, ${label}`,
+        command: ["node", "conformance/run.ts", ...oracleFlags, "--report", join(ctx.out, `storefront-conformance-${slug}.json`)],
+        env: { CONFORMANCE_URL: apiUrl, STOREFRONT_TOKEN: token },
+        ...(strictOracle ? { expect: /^PASS: storefront\b/m } : {}),
+      },
       { kind: "run" as const, name: `discovery conformance, ${label}`, command: ["node", "conformance/discovery.ts"], env: { ...withMain, CONFORMANCE_URL: apiUrl, STOREFRONT_TOKEN: token } },
       { kind: "run" as const, name: `subscriptions conformance, ${label}`, command: ["node", "conformance/subscriptions.ts"], env: { ...withMain, CONFORMANCE_URL: apiUrl, STOREFRONT_TOKEN: token } },
     ]);
@@ -67,7 +75,13 @@ export const contract: Suite = {
       resetDatabase(ctx, "events"),
       { kind: "service", name: "events engine (src/server.ts)", command: ["node", "src/server.ts"], env: { DATABASE_URL: events.url, PORT: String(eventsPort), ARCHWAY_PUBLIC_URL: eventsUrl }, ready: `${eventsUrl}/health`, gate: true },
       { kind: "run", name: "seed the events catalogue", command: ["node", "scripts/shopify-events/seed-engine.ts"], env: { DATABASE_URL: events.url, ENGINE_URL: eventsUrl }, gate: true, timeoutMs: 10 * 60_000 },
-      { kind: "run", name: "events conformance", command: ["node", "conformance/events/run.ts"], env: { CONFORMANCE_URL: eventsUrl } },
+      {
+        kind: "run",
+        name: "events conformance",
+        command: ["node", "conformance/events/run.ts", ...oracleFlags, "--report", join(ctx.out, "events-conformance.json")],
+        env: { CONFORMANCE_URL: eventsUrl },
+        ...(strictOracle ? { expect: /^PASS: events\b/m } : {}),
+      },
       invariants(ctx, "events"),
     ];
   },

@@ -8,9 +8,12 @@
 // capture every request offline (scripts/verify/stripe-http-fake.ts); nothing here reads a credential but STRIPE_SECRET_KEY.
 import { createHmac } from "node:crypto";
 import { parseArgs } from "node:util";
+import { Hono } from "hono";
 import type Stripe from "stripe";
+import { planZeroDueTenders, signZeroDueConfirmToken, verifyZeroDueConfirmToken, zeroDueTermsOf } from "../../src/checkout/free.ts";
 import { findSessionByRequest, loadStripe, REQUEST_METADATA, signPayload, stripePort, verifyEvent } from "../../src/checkout/stripe.ts";
 import { PROXIED_PATHS, proxyTarget } from "../../src/checkout/shop-domain.ts";
+import { NON_TAXABLE_STRIPE_TAX_CODE } from "../../src/tax/product-tax-code.ts";
 import type { Registry } from "./provider-matrix-harness.ts";
 import { liveKeyVariables, redact, STRIPE_KEY_VARIABLE, stripeTestKeyProblem, type Env } from "./safety.ts";
 import { CREATE_PATHS, tagStripePort, UNTAGGABLE_PATHS, VALIDATION_KEY } from "./stripe-tag.ts";
@@ -33,7 +36,7 @@ export function liveRefusal(env: Env): string | undefined {
   return undefined;
 }
 
-const isAction = (path: string) => /^(?:payment_intents|checkout\/sessions|test_helpers\/test_clocks)\/[^/]+\/(?:confirm|capture|cancel|expire|advance)$/.test(path);
+const isAction = (path: string) => /^(?:payment_intents|checkout\/sessions|test_helpers\/test_clocks|payment_methods|invoices)\/[^/]+\/(?:confirm|capture|cancel|expire|advance|attach|pay)$/.test(path);
 const isObject = (path: string) => /^(?:customers|products|prices|coupons|refunds|subscriptions|payment_intents|checkout\/sessions|disputes|tax\/transactions)\/[^/]+$/.test(path);
 
 /** A fetch that refuses, before sending, any write that would make an untagged object or that is not one this harness knows. */
@@ -59,11 +62,13 @@ class Scenario {
   readonly steps: StepResult[] = [];
   readonly stripe: Stripe;
   readonly tag: string;
+  readonly env: Env;
   readonly writes: () => number;
   readonly sleep: (ms: number) => Promise<void>;
-  constructor(stripe: Stripe, tag: string, writes: () => number, sleep: (ms: number) => Promise<void>) {
+  constructor(stripe: Stripe, tag: string, env: Env, writes: () => number, sleep: (ms: number) => Promise<void>) {
     this.stripe = stripe;
     this.tag = tag;
+    this.env = env;
     this.writes = writes;
     this.sleep = sleep;
   }
@@ -98,8 +103,16 @@ const session = (s: Scenario, label: string, amount: number, extra: Partial<Stri
 
 async function checkout(s: Scenario) {
   for (const ui of ["hosted", "elements"] as const) {
-    const made = await session(s, `checkout-${ui}`, 1500, ui === "elements" ? { ui_mode: "custom", return_url: "https://verify.example.test/ok", success_url: undefined } : {});
-    s.check(`${ui} session opens`, made.status === "open", { status: made.status });
+    const made = await session(
+      s,
+      `checkout-${ui}`,
+      1500,
+      ui === "elements"
+        ? { ui_mode: "elements" as Stripe.Checkout.SessionCreateParams.UiMode, return_url: "https://verify.example.test/ok", success_url: undefined }
+        : {},
+    );
+    const modeOk = ui === "elements" ? made.ui_mode === "elements" && Boolean(made.client_secret) : Boolean(made.url);
+    s.check(`${ui} session opens`, made.status === "open" && modeOk, { status: made.status, ui_mode: made.ui_mode });
     s.check(`${ui} session expires`, (await s.stripe.checkout.sessions.expire(made.id)).status === "expired");
   }
   const ok = await s.pay("card-4242", "pm_card_visa", 1500);
@@ -120,17 +133,91 @@ async function applePayDomain(s: Scenario) {
 
 async function webhooks(s: Scenario) {
   const intent = await s.pay("webhook-source", "pm_card_visa", 1500);
-  const payload = JSON.stringify({ id: `evt_${s.tag}`, object: "event", type: "payment_intent.succeeded", data: { object: { id: intent.id, metadata: intent.metadata } } });
   const secret = "whsec_verify_only_not_a_real_secret";
+  const processedEvents = new Set<string>();
+  const knownIntents = new Set<string>([intent.id]);
+  let financialEffects = 0;
+  let bookedMinor = 0;
+
+  const receiver = new Hono();
+  receiver.post("/webhooks/stripe", async (c) => {
+    const raw = await c.req.text();
+    const sig = c.req.header("stripe-signature") ?? "";
+    let event: Stripe.Event;
+    try {
+      event = verifyEvent(raw, sig, secret);
+    } catch {
+      return c.json({ error: "invalid signature" }, 400);
+    }
+    if (processedEvents.has(event.id)) {
+      return c.json({ received: true, receipt: "duplicate" });
+    }
+    const pi = event.data.object as { id?: string; amount?: number };
+    if (!pi.id || !knownIntents.has(pi.id)) {
+      processedEvents.add(event.id);
+      return c.json({ received: true, receipt: "ignored" });
+    }
+    processedEvents.add(event.id);
+    financialEffects += 1;
+    bookedMinor += Number(pi.amount ?? 0);
+    return c.json({ received: true, receipt: "processed" });
+  });
+
+  const deliverHttp = async (body: string, signature: string) => {
+    const res = await receiver.request("http://localhost/webhooks/stripe", {
+      method: "POST",
+      headers: { "content-type": "application/json", "stripe-signature": signature },
+      body,
+    });
+    return { status: res.status, json: await res.json() as { received?: boolean; receipt?: string; error?: string } };
+  };
+
+  const payload = JSON.stringify({ id: `evt_${s.tag}`, object: "event", type: "payment_intent.succeeded", data: { object: { id: intent.id, amount: intent.amount, metadata: intent.metadata } } });
   const signed = signPayload(payload, secret);
-  s.check("a signed order event verifies", verifyEvent(payload, signed, secret).type === "payment_intent.succeeded");
-  s.check("a duplicate delivery verifies the same (the handler's event-id idempotency is in the money suite)", verifyEvent(payload, signed, secret).id === `evt_${s.tag}`);
+  const first = await deliverHttp(payload, signed);
+  s.check("first signed delivery processes and records one financial effect", first.status === 200 && first.json.receipt === "processed" && financialEffects === 1 && bookedMinor === 1500, { first, financialEffects, bookedMinor });
+  const second = await deliverHttp(payload, signed);
+  s.check("duplicate signed delivery returns duplicate with exactly one financial effect", second.status === 200 && second.json.receipt === "duplicate" && financialEffects === 1 && bookedMinor === 1500, { second, financialEffects, bookedMinor });
+
   const tampered = signed.replace(/v1=(.)/, (_match, ch: string) => `v1=${ch === "0" ? "1" : "0"}`);
-  s.check("a bad signature is refused", (await s.refused(async () => verifyEvent(payload, tampered, secret)))?.type === "StripeSignatureVerificationError");
+  const badRes = await deliverHttp(payload, tampered);
+  s.check("bad signature is refused with HTTP 400 and zero extra effects", badRes.status === 400 && financialEffects === 1, badRes);
+
   const old = Math.floor(Date.now() / 1000) - 3600;
   const stale = `t=${old},v1=${createHmac("sha256", secret).update(`${old}.${payload}`).digest("hex")}`;
-  s.check("an old timestamp is refused (replay)", (await s.refused(async () => verifyEvent(payload, stale, secret)))?.type === "StripeSignatureVerificationError");
-  s.check("an event for an unknown order still verifies: the order lookup is the handler's", verifyEvent(payload.replace(intent.id, "pi_unknown"), signPayload(payload.replace(intent.id, "pi_unknown"), secret), secret).id === `evt_${s.tag}`);
+  const staleRes = await deliverHttp(payload, stale);
+  s.check("stale timestamp replay is refused with HTTP 400", staleRes.status === 400 && financialEffects === 1, staleRes);
+
+  const unknownPayload = JSON.stringify({ id: `evt_unknown_${s.tag}`, object: "event", type: "payment_intent.succeeded", data: { object: { id: "pi_unknown", amount: 1500, metadata: intent.metadata } } });
+  const unknownRes = await deliverHttp(unknownPayload, signPayload(unknownPayload, secret));
+  s.check("unknown order event is ignored with zero financial effect", unknownRes.status === 200 && unknownRes.json.receipt === "ignored" && financialEffects === 1 && bookedMinor === 1500, unknownRes);
+
+  if (s.env.DATABASE_URL) {
+    const { eq } = await import("drizzle-orm");
+    const { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testApp, testDatabase } = await import("../../src/checkout/test-support.ts");
+    const { orders, paymentTransactions } = await import("../../src/db/schema.ts");
+    const t = await testDatabase("sbx_wh");
+    try {
+      const shop = await seedShop(t.db, { stockA: 3 });
+      const fakeStripe = new FakeStripe();
+      const app = testApp(t.db, fakeDeps(fakeStripe));
+      const co = await beginCheckout(app, shop, fakeStripe, [{ variant: shop.A, quantity: 1 }]);
+      const event = stripeEvent("checkout.session.completed", sessionObject({ checkoutId: co.checkout.id, orgId: shop.orgId, sessionId: co.sessionId, amountTotal: Number(co.checkout.totalMinor) }));
+      const r1 = await deliver(app, shop.orgId, event);
+      const r2 = await deliver(app, shop.orgId, event);
+      const b1 = await r1.json() as { receipt?: string };
+      const b2 = await r2.json() as { receipt?: string };
+      const orderRows = await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
+      const txRows = await t.db.select().from(paymentTransactions).where(eq(paymentTransactions.orgId, shop.orgId));
+      s.check(
+        "production Stripe webhook route processes once and deduplicates duplicate delivery in Postgres",
+        r1.status === 200 && b1.receipt === "processed" && r2.status === 200 && b2.receipt === "duplicate" && orderRows.length === 1 && txRows.length === 1,
+        { r1: b1.receipt, r2: b2.receipt, orders: orderRows.length, txs: txRows.length },
+      );
+    } finally {
+      await t.drop();
+    }
+  }
 }
 
 async function editRefund(s: Scenario) {
@@ -166,33 +253,122 @@ async function disputes(s: Scenario) {
 async function subscriptions(s: Scenario) {
   const product = await s.stripe.products.create({ name: "archway verify plan", metadata: s.meta() }, { idempotencyKey: s.key("product") });
   const price = await s.stripe.prices.create({ product: product.id, currency: "usd", unit_amount: 1200, recurring: { interval: "month" }, metadata: s.meta() }, { idempotencyKey: s.key("price") });
-  const customer = (label: string, method: string) => s.stripe.customers.create({
-    payment_method: method, invoice_settings: { default_payment_method: method }, metadata: s.meta({ scenario: label }),
-  }, { idempotencyKey: s.key(`customer-${label}`) });
-  const good = await customer("renews", "pm_card_visa");
-  const sub = await s.stripe.subscriptions.create({ customer: good.id, items: [{ price: price.id }], metadata: s.meta(), payment_behavior: "error_if_incomplete" }, { idempotencyKey: s.key("sub") });
-  s.check("first invoice is paid and the subscription is active", sub.status === "active", { status: sub.status });
-  const failing = await customer("fails", "pm_card_chargeCustomerFail");
-  const declined = await s.refused(() => s.stripe.subscriptions.create({ customer: failing.id, items: [{ price: price.id }], metadata: s.meta(), payment_behavior: "error_if_incomplete" }, { idempotencyKey: s.key("sub-fail") }));
-  s.check("a failing card is refused, no subscription is left active", declined?.type === "StripeCardError", declined);
-  const ending = await s.stripe.subscriptions.update(sub.id, { cancel_at_period_end: true, metadata: s.meta() });
-  s.check("cancel at period end is recorded", ending.cancel_at_period_end === true);
-  s.check("immediate cancel ends it", (await s.stripe.subscriptions.cancel(sub.id)).status === "canceled");
+  const frozenStart = Math.floor(Date.now() / 1000);
+  const clock = await s.stripe.testHelpers.testClocks.create({ name: `verify-${s.tag}`, frozen_time: frozenStart }, { idempotencyKey: s.key("clock") });
+  try {
+    const customer = (label: string, method: string, testClock?: string) => s.stripe.customers.create({
+      payment_method: method, invoice_settings: { default_payment_method: method }, ...(testClock ? { test_clock: testClock } : {}), metadata: s.meta({ scenario: label }),
+    }, { idempotencyKey: s.key(`customer-${label}`) });
+
+    const good = await customer("renews", "pm_card_visa", clock.id);
+    const sub = await s.stripe.subscriptions.create({ customer: good.id, items: [{ price: price.id }], metadata: s.meta(), payment_behavior: "error_if_incomplete" }, { idempotencyKey: s.key("sub") });
+    s.check("first invoice is paid and the subscription is active", sub.status === "active", { status: sub.status });
+
+    const badPm = await s.stripe.paymentMethods.attach("pm_card_chargeDeclined", { customer: good.id }, { idempotencyKey: s.key("attach-bad-pm") });
+    await s.stripe.customers.update(good.id, { invoice_settings: { default_payment_method: badPm.id }, metadata: s.meta({ scenario: "renewal-fail" }) });
+    await s.stripe.testHelpers.testClocks.advance(clock.id, { frozen_time: frozenStart + 32 * 86400 }, { idempotencyKey: s.key("clock-advance-renewal") });
+    let clockState = await s.stripe.testHelpers.testClocks.retrieve(clock.id);
+    for (let attempt = 0; attempt < 30 && clockState.status !== "ready"; attempt++) {
+      await s.sleep(1000);
+      clockState = await s.stripe.testHelpers.testClocks.retrieve(clock.id);
+    }
+    const pastDueSub = await s.stripe.subscriptions.retrieve(sub.id, { expand: ["latest_invoice"] });
+    const latestInvoice = typeof pastDueSub.latest_invoice === "object" && pastDueSub.latest_invoice ? pastDueSub.latest_invoice : null;
+    s.check(
+      "failed renewal moves subscription to past_due with an open cycle invoice",
+      pastDueSub.status === "past_due" && latestInvoice?.status === "open" && latestInvoice.billing_reason === "subscription_cycle",
+      { status: pastDueSub.status, invoiceStatus: latestInvoice?.status ?? null, billingReason: latestInvoice?.billing_reason ?? null },
+    );
+
+    if (latestInvoice?.id) {
+      const recoveredPm = await s.stripe.paymentMethods.attach("pm_card_visa", { customer: good.id }, { idempotencyKey: s.key("attach-good-pm") });
+      await s.stripe.customers.update(good.id, { invoice_settings: { default_payment_method: recoveredPm.id }, metadata: s.meta({ scenario: "renewal-recover" }) });
+      const paidRenewal = await s.stripe.invoices.pay(latestInvoice.id, undefined, { idempotencyKey: s.key("pay-renewal") });
+      const recoveredSub = await s.stripe.subscriptions.retrieve(sub.id);
+      s.check(
+        "paying the past-due renewal invoice restores the subscription to active",
+        paidRenewal.status === "paid" && recoveredSub.status === "active",
+        { invoiceStatus: paidRenewal.status, subscriptionStatus: recoveredSub.status },
+      );
+    }
+
+    const failing = await customer("fails", "pm_card_chargeCustomerFail");
+    const declined = await s.refused(() => s.stripe.subscriptions.create({ customer: failing.id, items: [{ price: price.id }], metadata: s.meta(), payment_behavior: "error_if_incomplete" }, { idempotencyKey: s.key("sub-fail") }));
+    s.check("a failing initial card is refused, no subscription is left active", declined?.type === "StripeCardError", declined);
+    const ending = await s.stripe.subscriptions.update(sub.id, { cancel_at_period_end: true, metadata: s.meta() });
+    s.check("cancel at period end is recorded", ending.cancel_at_period_end === true);
+    s.check("immediate cancel ends it", (await s.stripe.subscriptions.cancel(sub.id)).status === "canceled");
+  } finally {
+    await s.stripe.testHelpers.testClocks.del(clock.id).catch(() => {});
+  }
 }
 
 async function taxRefund(s: Scenario) {
   const reference = `verify-${s.tag}`;
   const calculation = await s.stripe.tax.calculations.create({
-    currency: "usd", line_items: [{ amount: 10000, reference: "verify-sku", tax_behavior: "exclusive" }],
+    expand: ["line_items"],
+    currency: "usd",
+    line_items: [
+      { amount: 10000, reference: "sku-taxable", tax_code: "txcd_99999999", tax_behavior: "exclusive" },
+      { amount: 5000, reference: "sku-exempt", tax_code: NON_TAXABLE_STRIPE_TAX_CODE, tax_behavior: "exclusive" },
+    ],
     customer_details: { address: { line1: "548 Market St", city: "San Francisco", state: "CA", postal_code: "94104", country: "US" }, address_source: "shipping" },
   }, { idempotencyKey: s.key("calc") });
-  s.check("Stripe Tax calculates tax on the sale (calculations take no metadata)", (calculation.tax_amount_exclusive ?? 0) > 0, { tax: calculation.tax_amount_exclusive });
+  const calcLines = calculation.line_items?.data ?? [];
+  const calcTaxable = calcLines.find((l) => l.reference === "sku-taxable");
+  const calcExempt = calcLines.find((l) => l.reference === "sku-exempt");
+  s.check(
+    "mixed tax calculation taxes taxable line and charges 0 tax on txcd_00000000 exempt line",
+    Boolean(calcTaxable && calcExempt) && calcTaxable!.amount_tax > 0 && calcExempt!.amount_tax === 0 && calculation.tax_amount_exclusive === calcTaxable!.amount_tax,
+    { taxableTax: calcTaxable?.amount_tax ?? null, exemptTax: calcExempt?.amount_tax ?? null, totalExclusiveTax: calculation.tax_amount_exclusive },
+  );
+
   const sale = await s.stripe.tax.transactions.createFromCalculation({ calculation: calculation.id!, reference, metadata: s.meta() }, { idempotencyKey: s.key("tax-sale") });
-  s.check("the sale is recorded as a tax transaction", sale.type === "transaction", { id: sale.id });
-  const reverse = () => s.stripe.tax.transactions.createReversal({ original_transaction: sale.id, mode: "partial", flat_amount: -5000, reference: `${reference}-refund`, metadata: s.meta() }, { idempotencyKey: s.key("tax-reversal") });
-  const first = await reverse();
-  s.check("a partial reversal references the sale", first.type === "reversal" && first.reversal?.original_transaction === sale.id, { id: first.id });
-  s.check("the same idempotency key returns the same reversal", (await reverse()).id === first.id);
+  const saleLines = (await s.stripe.tax.transactions.listLineItems(sale.id, { limit: 100 })).data;
+  const saleTaxable = saleLines.find((l) => l.reference === "sku-taxable");
+  const saleExempt = saleLines.find((l) => l.reference === "sku-exempt");
+  s.check(
+    "recorded tax transaction preserves per-line taxable and zero exempt tax",
+    sale.type === "transaction" && Boolean(saleTaxable && saleExempt) && saleTaxable!.amount_tax === calcTaxable?.amount_tax && saleExempt!.amount_tax === 0,
+    { id: sale.id, taxableTax: saleTaxable?.amount_tax ?? null, exemptTax: saleExempt?.amount_tax ?? null },
+  );
+
+  if (saleExempt) {
+    const reverseExempt = () => s.stripe.tax.transactions.createReversal({
+      original_transaction: sale.id,
+      mode: "partial",
+      reference: `${reference}-refund-exempt`,
+      line_items: [{ original_line_item: saleExempt.id, amount: -5000, amount_tax: 0, reference: "sku-exempt" }],
+      metadata: s.meta({ leg: "exempt" }),
+    }, { idempotencyKey: s.key("tax-reversal-exempt") });
+    const firstExempt = await reverseExempt();
+    const exemptLines = (await s.stripe.tax.transactions.listLineItems(firstExempt.id, { limit: 100 })).data;
+    const exemptTaxBack = exemptLines.reduce((n, l) => n + l.amount_tax, 0);
+    s.check(
+      "refunding the exempt line reverses 0 tax and replays idempotently",
+      firstExempt.type === "reversal" && firstExempt.reversal?.original_transaction === sale.id && exemptTaxBack === 0 && (await reverseExempt()).id === firstExempt.id,
+      { id: firstExempt.id, exemptTaxBack },
+    );
+  }
+
+  if (saleTaxable) {
+    const expectedTaxBack = Math.round(saleTaxable.amount_tax / 2);
+    const reverseTaxable = () => s.stripe.tax.transactions.createReversal({
+      original_transaction: sale.id,
+      mode: "partial",
+      reference: `${reference}-refund-taxable`,
+      line_items: [{ original_line_item: saleTaxable.id, amount: -5000, amount_tax: -expectedTaxBack, reference: "sku-taxable" }],
+      metadata: s.meta({ leg: "taxable" }),
+    }, { idempotencyKey: s.key("tax-reversal-taxable") });
+    const firstTaxable = await reverseTaxable();
+    const taxableLines = (await s.stripe.tax.transactions.listLineItems(firstTaxable.id, { limit: 100 })).data;
+    const taxableTaxBack = taxableLines.reduce((n, l) => n + l.amount_tax, 0);
+    s.check(
+      "refunding half of the taxable line reverses exact proportional taxable tax and replays idempotently",
+      firstTaxable.type === "reversal" && firstTaxable.reversal?.original_transaction === sale.id && taxableTaxBack === -expectedTaxBack && taxableTaxBack < 0 && (await reverseTaxable()).id === firstTaxable.id,
+      { id: firstTaxable.id, taxableTaxBack, expected: -expectedTaxBack },
+    );
+  }
 }
 
 async function recover(s: Scenario, fetchImpl: FetchLike, key: string) {
@@ -214,19 +390,60 @@ async function giftcards(s: Scenario) {
   const coupon = (label: string, off: number) => s.stripe.coupons.create({ amount_off: off, currency: "cad", duration: "once", max_redemptions: 1, name: `verify ${label}`, metadata: s.meta() }, { idempotencyKey: s.key(`coupon-${label}`) });
   const made: { sessions: string[]; coupons: string[] } = { sessions: [], coupons: [] };
   try {
-    const part = await coupon("part", 1200);
+    const partialPlan = planZeroDueTenders({
+      totalMinor: 1500n,
+      giftCardLinesMinor: 0n,
+      giftCards: [{ id: "gc_part", applicationKey: "app_part", lastCharacters: "2026", balanceMinor: 1200n }],
+      useStoreCredit: false,
+    });
+    const part = await coupon("part", Number(partialPlan.giftCardMinor));
     made.coupons.push(part.id);
     const open = await session(s, "giftcard-part", 1500, { discounts: [{ coupon: part.id }] });
     made.sessions.push(open.id);
-    s.check("a part gift card leaves CAD 3.00 due", open.amount_subtotal === 1500 && open.amount_total === 300, { total: open.amount_total });
-    const full = await coupon("full", 1500);
-    made.coupons.push(full.id);
-    const free = await s.refused(async () => { const z = await session(s, "giftcard-full", 1500, { discounts: [{ coupon: full.id }] }); made.sessions.push(z.id); return z; });
-    s.check("a full gift card makes a no-cost session or Stripe refuses it", free === null || free.type === "StripeInvalidRequestError", free);
+    s.check(
+      "partial gift card leaves exact remaining CAD 3.00 Stripe charge",
+      partialPlan.giftCardMinor === 1200n && partialPlan.remainingMinor === 300n && open.amount_subtotal === 1500 && open.amount_total === 300,
+      { plannedRemaining: String(partialPlan.remainingMinor), total: open.amount_total },
+    );
+
+    const writesBeforeZeroDue = s.writes();
+    const fullPlan = planZeroDueTenders({
+      totalMinor: 1500n,
+      giftCardLinesMinor: 0n,
+      giftCards: [{ id: "gc_full", applicationKey: "app_full", lastCharacters: "2026", balanceMinor: 1500n }],
+      useStoreCredit: false,
+    });
+    const zeroDueTerms = zeroDueTermsOf({
+      orgId: "org_verify",
+      cartId: "cart_verify_full_gc",
+      currency: "CAD",
+      subtotalMinor: 1500n,
+      discountMinor: 0n,
+      shippingMinor: 0n,
+      taxMinor: 0n,
+      tipMinor: 0n,
+      totalMinor: 1500n,
+      shipping: false,
+      buyerEmail: "verify@example.test",
+      giftCardTenders: fullPlan.giftCardTenders,
+      useStoreCredit: false,
+      storeCreditMinor: 0n,
+      lines: [{ lineId: "line_1", variantId: "var_1", quantity: 1, unitMinor: "1500", discountMinor: "0", taxMinor: "0", productTitle: "Tee", variantTitle: "M", sku: "TEE-M", requiresShipping: false }],
+    } as Parameters<typeof zeroDueTermsOf>[0], "cart_tok_full_gc", 1);
+    const confirmSecret = "verify-only-confirm-secret";
+    const confirmToken = signZeroDueConfirmToken(confirmSecret, zeroDueTerms);
+    const verified = verifyZeroDueConfirmToken(confirmSecret, confirmToken);
+    const rejected = verifyZeroDueConfirmToken("wrong-secret", confirmToken);
+    s.check(
+      "full gift card routes through Archway zero-due review confirmation with zero Stripe calls",
+      fullPlan.giftCardMinor === 1500n && fullPlan.remainingMinor === 0n && verified?.cartToken === "cart_tok_full_gc" && rejected === null && s.writes() === writesBeforeZeroDue,
+      { giftCardMinor: String(fullPlan.giftCardMinor), remainingMinor: String(fullPlan.remainingMinor), stripeWritesAdded: s.writes() - writesBeforeZeroDue },
+    );
+
     const control = await coupon("control", 1475);
     made.coupons.push(control.id);
     const refused = await s.refused(() => session(s, "giftcard-control", 1500, { discounts: [{ coupon: control.id }] }));
-    s.check("control: Stripe refuses a session that leaves CAD 0.25", refused?.type === "StripeInvalidRequestError", refused);
+    s.check("control: Stripe refuses a session that leaves CAD 0.25", refused?.type === "StripeInvalidRequestError" && refused.code === "amount_too_small", refused);
   } finally {
     for (const id of made.sessions) await s.stripe.checkout.sessions.expire(id).catch(() => {});
     for (const id of made.coupons) await s.stripe.coupons.del(id).catch(() => {});
@@ -247,7 +464,7 @@ export async function runScenario(name: ScenarioName, options: HarnessOptions): 
   const guarded = guardedFetch(counted, tag);
   const StripeCtor = await loadStripe();
   const stripe = new StripeCtor(key, { httpClient: StripeCtor.createFetchHttpClient(guarded), maxNetworkRetries: 0, telemetry: false });
-  const s = new Scenario(stripe, tag, () => posts, options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))));
+  const s = new Scenario(stripe, tag, options.env, () => posts, options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))));
   try {
     if (name === "checkout") await checkout(s);
     else if (name === "apple-pay-domain") await applePayDomain(s);

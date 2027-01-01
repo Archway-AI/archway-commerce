@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { checkouts, orders, paymentSnapshots as snapshots, paymentTransactions, providerOperations as ops, refunds } from "../db/schema.ts";
-import type { Purchase, Refund, Route } from "./port.ts";
+import type { Purchase, Refund, RefundCandidate, Route } from "./port.ts";
 import { rejectProvider } from "./braintree-sdk.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -42,6 +42,9 @@ export const braintreeRefundOrderId = (operationKey: string) =>
 
 export const braintreeManualResolutionSnapshotId = (requestDigest: string) =>
   digest(["braintree:refund:manual_resolution", requestDigest]).slice(0, 32);
+
+export const braintreeAmbiguousCandidatesSnapshotId = (requestDigest: string) =>
+  digest(["braintree:refund:ambiguous_candidates", requestDigest]).slice(0, 32);
 
 export function scoped(route: Route, table: typeof ops | typeof checkouts = ops) {
   return and(
@@ -315,13 +318,32 @@ export function operationStore(db: Db, route: Route) {
     });
   }
 
-  async function markAmbiguousRefund(key: string, at: Date): Promise<void> {
-    await db.update(ops).set({
-      state: "unknown",
-      lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
-      nextDueAt: null,
-      updatedAt: at,
-    }).where(and(where(key), inArray(ops.state, ["sent", "unknown"])));
+  async function markAmbiguousRefund(key: string, at: Date, candidates?: readonly RefundCandidate[]): Promise<void> {
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select().from(ops).where(where(key)).for("update");
+      if (row && candidates && candidates.length > 0) {
+        await tx.insert(snapshots).values({
+          orgId,
+          id: braintreeAmbiguousCandidatesSnapshotId(row.requestDigest),
+          money: {
+            kind: "braintree_ambiguous_refund_candidates",
+            operationKey: key,
+            candidates,
+            recordedAt: at.toISOString(),
+          },
+          currency: candidates[0].currency,
+          lines: [],
+          tax: {},
+          createdAt: at,
+        }).onConflictDoNothing();
+      }
+      await tx.update(ops).set({
+        state: "unknown",
+        lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+        nextDueAt: null,
+        updatedAt: at,
+      }).where(and(where(key), inArray(ops.state, ["sent", "unknown"])));
+    });
   }
 
   async function recordManualRefundResolution(params: {

@@ -9,14 +9,16 @@ import type { Context } from "../run.ts";
 import { stripeTestKeyProblem } from "../safety.ts";
 import { SCENARIOS } from "../stripe-sandbox-harness.ts";
 import { FAMILIES, specFiles } from "../ui-family.ts";
-import { SUITES } from "./index.ts";
+import { RELEASE, SUITES } from "./index.ts";
+import { RELEASE_SAFETY_TESTS } from "./money.ts";
 import { runnableItems, stripeSandbox } from "./stripe-sandbox.ts";
 
 let port = 5000;
-const ctx = (suite: string): Context => ({
+const ctx = (suite: string, over: Partial<Context> = {}): Context => ({
   repo: fileURLToPath(new URL("../../../", import.meta.url)), out: "/tmp/out", runid: "abc12345", suite, env: {}, port: async () => ++port,
-  options: { baseRef: "origin/m1/v1", chromium: "/usr/bin/chromium" },
+  options: { baseRef: "origin/m1/v1", chromium: "/usr/bin/chromium", strictOracle: false },
   db: (part) => ({ name: databaseName(suite, "abc12345", part), url: `postgres://u:p@127.0.0.1/${databaseName(suite, "abc12345", part)}` }),
+  ...over,
 });
 
 test("every suite plans steps with unique names, each an existing command, and a database step first when it needs Postgres", async () => {
@@ -56,11 +58,61 @@ test("stripe-sandbox runs all nine L4 items, every one tagging its Stripe object
   assert.deepEqual(running.map((s) => s.command[3]), [...SCENARIOS]);
 });
 
-test("money runs the provider matrix simulation and writes its evidence under the run's output folder", async () => {
+test("money runs the provider matrix simulation, writes its evidence, and includes all release-safety regression tests", async () => {
+  assert.ok(RELEASE.parts.includes("money"));
   const money = SUITES.find((s) => s.name === "money")!;
-  const step = (await money.plan(ctx("money"))).find((s) => s.name.startsWith("provider matrix simulation"))!;
+  const steps = await money.plan(ctx("money"));
+  const step = steps.find((s) => s.name.startsWith("provider matrix simulation"))!;
   assert.deepEqual(step.command, ["node", "scripts/verify/stripe-sandbox-harness.ts", "--simulate", "--out", "/tmp/out/provider-matrix.json"]);
   assert.ok(!step.skip && !step.fail);
+
+  const testsStep = steps.find((s) => s.name === "money, order, refund, return and subscription tests")!;
+  assert.ok(testsStep);
+  const required = [
+    "src/checkout/checkout.test.ts",
+    "src/checkout/store-credit.test.ts",
+    "src/payments/paypal-async-refund.test.ts",
+    "src/tax/variant-taxable.test.ts",
+    "src/reports/tax-liability.test.ts",
+    "scripts/verify/stripe-sandbox-harness.test.ts",
+  ];
+  assert.deepEqual([...RELEASE_SAFETY_TESTS], required);
+  for (const file of required) {
+    assert.ok(testsStep.command.includes(file), `money suite must include ${file}`);
+    assert.ok(existsSync(join(ctx("money").repo, file)), `${file} must exist`);
+  }
+  assert.equal(steps.filter((s) => s.fail).length, 0);
+});
+
+test("contract runs public reference conformance and enforces --require-oracle under --strict-oracle, ARCHWAY_RELEASE_QUALIFICATION=1, or ARCHWAY_ORACLE_DIR", async () => {
+  assert.ok(RELEASE.parts.includes("contract"));
+  const contract = SUITES.find((s) => s.name === "contract")!;
+
+  for (const normalCtx of [
+    ctx("contract"),
+    ctx("contract", { env: { ARCHWAY_RELEASE_QUALIFICATION: "0" } }),
+  ]) {
+    const normalSteps = await contract.plan(normalCtx);
+    const refStep = normalSteps.find((s) => s.command.includes("conformance/reference/run.ts"));
+    assert.ok(refStep, "contract must include conformance/reference/run.ts");
+    for (const s of normalSteps.filter((st) => st.command.includes("conformance/run.ts") || st.command.includes("conformance/events/run.ts"))) {
+      assert.equal(s.command.includes("--require-oracle"), false, `${s.name} should not require oracle by default`);
+    }
+  }
+
+  for (const strictCtx of [
+    ctx("contract", { env: { ARCHWAY_ORACLE_DIR: "/tmp/oracle" } }),
+    ctx("contract", { env: { ARCHWAY_RELEASE_QUALIFICATION: "1" } }),
+    ctx("contract", { options: { baseRef: "origin/m1/v1", chromium: "/usr/bin/chromium", strictOracle: true } }),
+  ]) {
+    const strictSteps = await contract.plan(strictCtx);
+    const oracleRunners = strictSteps.filter((st) => st.command.includes("conformance/run.ts") || st.command.includes("conformance/events/run.ts"));
+    assert.equal(oracleRunners.length, 3, "two storefront shops plus events");
+    for (const s of oracleRunners) {
+      assert.ok(s.command.includes("--require-oracle"), `${s.name} must pass --require-oracle`);
+      assert.ok(s.kind === "run" && s.expect instanceof RegExp, `${s.name} must assert PASS output`);
+    }
+  }
 });
 
 test("the ui families are main, setx, set2, ful and inv, and each spec file belongs to exactly one", () => {

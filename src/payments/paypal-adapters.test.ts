@@ -669,7 +669,7 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
   assert.deepEqual(postRefused, {
     kind: "provider",
     code: "conflict",
-    unknown: false,
-    reason: "shipping_address_mismatch",
+    unknown: true,
+    reason: "shipping_address_mismatch_after_capture",
   });
 });

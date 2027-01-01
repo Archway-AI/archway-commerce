@@ -31,7 +31,7 @@ import type { Db, Tx } from "../db/client.ts";
 import { bundleParts } from "../bundles/stock.ts";
 import { planReservation, rankLocations } from "../fulfillment/allocation.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
-import { calculateTip, type TipSettings } from "./tip.ts";
+import { calculateTip, normalizeTipSelection, type TipSelection, type TipSettings } from "./tip.ts";
 import { quoteFingerprint, ownShippingCovers, checkoutQuoteInputs } from "./live-quote.ts";
 import type { LiveQuote } from "./live-quote.ts";
 import { agentCheckouts, carts, checkouts, customerTokens, customers, inventoryLevels, inventoryReservations } from "../db/schema.ts";
@@ -73,7 +73,7 @@ import { couponIdOf, dropCoupon } from "./coupon.ts";
 import { giftShareFor, stripeMinimumMinor } from "./minimum.ts";
 import { decimal } from "../format.ts";
 import { supportsCheckoutCurrency } from "../money/currencies.ts";
-import { minorAsNumber, multiplyMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import { minorAsNumber, multiplyMinor, negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { netOfQuotedTax } from "../money/tax-inclusive.ts";
 import { lockOrderNumberInTx } from "../db/shop-counters.ts";
 import { safeEqual } from "../customer/crypto.ts";
@@ -186,6 +186,7 @@ export type Created = {
   buyerEmail: string | null;
   tipping?: TipSettings;
   tipMinor?: bigint;
+  tipSelection?: TipSelection;
   subtotalMinor: bigint;
   discountMinor: bigint;
   shippingMinor: bigint;
@@ -936,7 +937,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     shippingMinor = options[0]?.discountedMinor ?? 0n;
   }
   const tipping = plans.size || deferred ? undefined : opts.preview ? opts.express?.tipping : opts.tipping;
-  const tipMinor = calculateTip(tipping, subtractMinor(pricing.subtotalMinor, pricing.discountMinor), opts.express ? opts.express.tip : opts.tip);
+  const tipSelection = normalizeTipSelection(opts.express ? opts.express.tip : opts.tip);
+  const tipMinor = calculateTip(tipping, subtractMinor(pricing.subtotalMinor, pricing.discountMinor), tipSelection);
   const baseTotal = pricing.subtotalMinor - pricing.discountMinor + shippingMinor;
   const sessionExpiresAt = new Date(now.getTime() + SESSION_MINUTES * 60_000);
   const expiresAt = new Date(sessionExpiresAt.getTime() + HOLD_MARGIN_MINUTES * 60_000);
@@ -1006,7 +1008,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     }
     const { shippingPhone, emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field } = policy.settings ? unpackRow(checkoutColumns, policy.settings) : checkoutDefaults;
     const priced: Created = {
-      captureMethod, ...landed, ...(tipping?.tippingEnabled && { tipping, tipMinor }), ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
+      captureMethod, ...landed, ...(tipping?.tippingEnabled && { tipping, tipMinor, ...(tipSelection ? { tipSelection } : {}) }), ...(policy.fraudRoute && { fraudProvider: policy.fraudRoute.provider }), kind: "created", taxRoute, orgId, cartId: cart.id, checkoutId, currency: cart.currency, buyerEmail: cart.buyerEmail,
       shippingPhone, formSettings: { emailMarketingLabel, emailMarketingPreselectCountries, fullNameRequirement, companyField, addressLine2Field },
       subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, totalMinor, discountCodes: codeRows.map((r) => r.code),
       ...(opts.express && inputs.functions.some((fn) => fn.deliveryCustomization) && { deliveryOptionOrder: ship.options.map((o) => o.id) }),
@@ -1397,15 +1399,48 @@ export const lineProductData = (l: { productTitle: string; variantTitle: string;
   metadata: { variant_id: l.variantId },
 });
 
-/**
- * True when Stripe Checkout must price each line at its exact net extended amount (with no session-level merchandise coupon):
- * - tipping enabled (so a session coupon cannot spread onto the untaxed tip), or
- * - any line is non-discountable (so a session coupon / Stripe Tax calculation cannot spread discounts onto non-discountable lines).
- * - any line is on a pre-order or try-before-you-buy plan: such a line charges its deposit, a part of its net amount (lineChargedNow).
- * Only applies in one-time payment mode, when a merchandise discount is active or a line is on such a plan.
- */
-export const usesNetLinePricing = (c: Pick<Created, "mode" | "tipping" | "discountMinor" | "lines">): boolean =>
-  c.mode !== "subscription" && ((c.discountMinor > 0n && (Boolean(c.tipping) || c.lines.some((l) => l.discountable === false))) || c.lines.some((l) => l.deferredPlan));
+function hasDifferingTaxTreatment(lines: readonly SnapshotLine[]): boolean {
+  if (lines.length < 2) return false;
+  const firstTaxable = lines[0].taxable !== false;
+  const firstCode = effectiveStripeTaxCode(lines[0]);
+  return lines.some((l) => (l.taxable !== false) !== firstTaxable || effectiveStripeTaxCode(l) !== firstCode);
+}
+
+function hasTargetedDiscountRules(lines: readonly SnapshotLine[]): boolean {
+  if (lines.length < 2 || lines.some((l) => l.discountsApplying === undefined)) return false;
+  const keyOf = (l: SnapshotLine) => [...l.discountsApplying!].sort().join(",");
+  const first = keyOf(lines[0]);
+  return lines.some((l) => keyOf(l) !== first);
+}
+
+function hasNonProportionalLineDiscounts(lines: readonly SnapshotLine[]): boolean {
+  const priced = lines.flatMap((l) => {
+    const gross = multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity));
+    return gross > 0n ? [{ gross, discount: BigInt(l.discountMinor) }] : [];
+  });
+  if (priced.length < 2) return false;
+  return priced.some((a) => priced.some((b) => {
+    const gap = subtractMinor(multiplyMinor(a.discount, b.gross), multiplyMinor(b.discount, a.gross));
+    return multiplyMinor(2n, gap < 0n ? negateMinor(gap) : gap) > sumMinor([a.gross, b.gross]);
+  }));
+}
+
+export const usesNetLinePricing = (
+  c: Pick<Created, "mode" | "tipping" | "discountMinor" | "lines" | "taxMode" | "giftCardMinor" | "storeCreditMinor">,
+): boolean => {
+  if (c.mode === "subscription") return false;
+  if (c.lines.some((l) => l.deferredPlan)) return true;
+  if (c.discountMinor <= 0n) return false;
+  const automaticTax = sumMinor([c.giftCardMinor ?? 0n, c.storeCreditMinor ?? 0n]) === 0n && c.taxMode === "stripe_tax";
+  return (
+    automaticTax ||
+    Boolean(c.tipping) ||
+    c.lines.some((l) => l.discountable === false) ||
+    hasDifferingTaxTreatment(c.lines) ||
+    hasTargetedDiscountRules(c.lines) ||
+    hasNonProportionalLineDiscounts(c.lines)
+  );
+};
 
 const STRIPE_SHIPPING_NAME_MAX = 100;
 

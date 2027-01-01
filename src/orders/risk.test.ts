@@ -29,6 +29,7 @@ describe("the risk rules", () => {
   test("an ordinary repeat order is LOW and every fact speaks for it", () => {
     const r = assessSignals(calm());
     assert.equal(r.level, "LOW");
+    assert.equal(r.assessmentState, "complete");
     assert.equal(r.score, 0);
     assert.deepEqual(names(r, "NEGATIVE"), []);
     assert.deepEqual(names(r, "POSITIVE").sort(), ["avs", "country", "cvc", "radar", "returning_customer"]);
@@ -80,6 +81,7 @@ describe("the risk rules", () => {
   test("without the charge the assessment says so and leaves Radar and the card checks out", () => {
     const r = assessSignals(calm({ charge: null }));
     assert.equal(r.level, "LOW");
+    assert.equal(r.assessmentState, "pending");
     assert.deepEqual(names(r, "NEUTRAL"), ["charge"]);
     assert.match(r.facts.find((f) => f.signal === "charge")!.description, /Stripe has not reported the card payment yet/);
     assert.equal(r.facts.some((f) => f.signal === "radar" || f.signal === "cvc"), false);
@@ -102,6 +104,7 @@ describe("the risk rules", () => {
     for (const [paymentContext, expected] of cases) {
       const r = assessSignals(calm({ charge: null, paymentContext }));
       assert.equal(r.level, "LOW");
+      assert.equal(r.assessmentState, "not_applicable");
       const f = r.facts.find((x) => x.signal === "charge_not_applicable");
       assert.ok(f, `expected charge_not_applicable for ${JSON.stringify(paymentContext)}`);
       assert.equal(f.sentiment, "NEUTRAL");
@@ -182,10 +185,12 @@ describe("assessing orders through the app", () => {
     const order = await w.place([{ variant: w.shop.B, quantity: 1 }]);
     const r = await risk(order);
     assert.equal(r.riskLevel, "LOW");
+    assert.equal(r.assessment.assessmentState, "pending");
     assert.equal(r.assessment.provider, "archway");
     assert.ok(r.assessment.facts.some((f: Json) => f.signal === "charge" && f.sentiment === "NEUTRAL"), "Stripe's charge has not arrived yet");
     const d = (await w.admin("GET", `/orders/${order.number}`)).json;
     assert.equal(d.risk.riskLevel, "LOW");
+    assert.equal(d.risk.assessmentState, "pending");
     assert.equal(d.order.riskLevel, "LOW");
     const ev = (await w.events("orders/risk_assessment_changed")).filter((e) => e.order_id === Number(order.legacyId));
     assert.equal(ev.length, 1);
@@ -200,6 +205,7 @@ describe("assessing orders through the app", () => {
     assert.equal((await deliver(w.app, w.shop.orgId, event)).status, 200);
     const r = await risk(order);
     assert.equal(r.riskLevel, "HIGH");
+    assert.equal(r.assessment.assessmentState, "complete");
     assert.equal(r.history.length, 2, "LOW when placed, HIGH when the charge arrived");
     assert.deepEqual(r.assessment.facts.filter((f: Json) => f.sentiment === "NEGATIVE").map((f: Json) => f.signal).sort(), ["cvc", "radar", "radar_rule"]);
     const held = await reload(order.id);
@@ -313,6 +319,7 @@ describe("assessing orders through the app", () => {
     });
     const gcOrder = await confirmReview(gcCart.cart!.credentials.token, gcCart.cart!.credentials.key);
     const gcRisk = await risk(gcOrder);
+    assert.equal(gcRisk.assessment.assessmentState, "not_applicable");
     const gcFact = gcRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
     assert.ok(gcFact, JSON.stringify(gcRisk.assessment.facts));
     assert.match(gcFact.description, /gift card/i);
@@ -331,6 +338,7 @@ describe("assessing orders through the app", () => {
     await w.t.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, scCart.cart!.cart.id)));
     const scOrder = await confirmReview(scCart.cart!.credentials.token, scCart.cart!.credentials.key);
     const scRisk = await risk(scOrder);
+    assert.equal(scRisk.assessment.assessmentState, "not_applicable");
     const scFact = scRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
     assert.ok(scFact, JSON.stringify(scRisk.assessment.facts));
     assert.match(scFact.description, /store credit/i);
@@ -353,6 +361,7 @@ describe("assessing orders through the app", () => {
     await w.t.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, comboCart.cart!.cart.id)));
     const comboOrder = await confirmReview(comboCart.cart!.credentials.token, comboCart.cart!.credentials.key);
     const comboRisk = await risk(comboOrder);
+    assert.equal(comboRisk.assessment.assessmentState, "not_applicable");
     const comboFact = comboRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
     assert.ok(comboFact, JSON.stringify(comboRisk.assessment.facts));
     assert.match(comboFact.description, /gift card and store credit/i);
@@ -370,6 +379,7 @@ describe("assessing orders through the app", () => {
     });
     const freeOrder = await confirmReview(freeCart.cart!.credentials.token, freeCart.cart!.credentials.key);
     const freeRisk = await risk(freeOrder);
+    assert.equal(freeRisk.assessment.assessmentState, "not_applicable");
     const freeFact = freeRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
     assert.ok(freeFact, JSON.stringify(freeRisk.assessment.facts));
     assert.match(freeFact.description, /free order/i);
@@ -379,6 +389,7 @@ describe("assessing orders through the app", () => {
     // 5. Genuine Stripe card order still shows waiting-for-Stripe until charge.succeeded arrives
     const stripeOrder = await w.place([{ variant: w.shop.B, quantity: 1 }], { email: "risk-stripe@example.com" });
     const stripeRisk = await risk(stripeOrder);
+    assert.equal(stripeRisk.assessment.assessmentState, "pending");
     const pendingFact = stripeRisk.assessment.facts.find((f: Json) => f.signal === "charge");
     assert.ok(pendingFact, JSON.stringify(stripeRisk.assessment.facts));
     assert.match(pendingFact.description, /Stripe has not reported the card payment yet/);
@@ -407,6 +418,7 @@ describe("assessing orders through the app", () => {
       }
       await withTx(w.t.db, (tx) => assessOrder(tx, w.shop.orgId, placed.id, new Date()), { orgId: w.shop.orgId });
       const provRisk = await risk(placed);
+      assert.equal(provRisk.assessment.assessmentState, "not_applicable");
       const provFact = provRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
       assert.ok(provFact, JSON.stringify(provRisk.assessment.facts));
       assert.match(provFact.description, new RegExp(`${label}.*Stripe Radar card checks do not apply`));

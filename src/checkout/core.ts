@@ -109,6 +109,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     if (!isCheckoutPaymentConfigured(deps, adyen)) {
       if (!input.allowZeroDueWithoutProvider || !input.reviewZeroDue) return { kind: "not_configured" };
       const prepared = await prepareCheckoutOrReview(db, deps, input.token, input.key, {
+        tip: input.tip,
         shipmentRates: parseShipmentRates(input.shippingRates),
         pickOnPage: deps.checkoutUi !== "hosted",
         zeroDueOnly: true,
@@ -229,6 +230,7 @@ export async function confirmZeroDueSession(
   input: {
     token: string;
     key: string;
+    tip?: unknown;
     shippingRate?: string;
     shippingRates?: string;
     hostOrgId?: string;
@@ -262,6 +264,7 @@ export async function confirmZeroDueSession(
     const configured = isCheckoutPaymentConfigured(deps, adyen);
     try {
       const prepared = await prepareCheckout(db, deps, input.token, input.key, {
+        tip: input.tip !== undefined ? input.tip : claims.tip,
         shipmentRates: parseShipmentRates(input.shippingRates),
         subscriptionShippingRateId: input.shippingRate || null,
         pickOnPage: deps.checkoutUi !== "hosted",

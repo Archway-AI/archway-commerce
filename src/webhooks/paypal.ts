@@ -9,7 +9,7 @@ import type { Context, Hono } from "hono";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { preorgPayPalMerchant } from "../db/preorg.ts";
-import { checkouts, orders, paymentAccounts as accounts, providerEvents, providerOperations as ops, refunds } from "../db/schema.ts";
+import { checkouts, orders, paymentAccounts as accounts, paymentSnapshots as snapshots, providerEvents, providerOperations as ops, refunds } from "../db/schema.ts";
 import { decimal } from "../format.ts";
 import { readBoundedBytes } from "../http/body.ts";
 import { MAX_WEBHOOK_BODY_BYTES } from "../http/query-budget.ts";
@@ -17,7 +17,7 @@ import { setOrgId } from "../ops/log.ts";
 import { onRoute } from "../payments/card-operations.ts";
 import { invalidatePaymentRoutes } from "../payments/events.ts";
 import { parseWireJson, paypalByokOptions } from "../payments/gateway-wire.ts";
-import { recordPayPalRefundSettlement } from "../payments/paypal-adapter.ts";
+import { paypalExternalRefundSnapshotId, recordPayPalRefundSettlement, serializePayPalOperation } from "../payments/paypal-adapter.ts";
 import { PayPalClient } from "../payments/paypal-client.ts";
 import { paypalPartnerConfig } from "../payments/paypal-connect-config.ts";
 import { normalizePayPalEvent, type PayPalEvent, verifyPayPalWebhook } from "../payments/paypal-webhooks.ts";
@@ -94,6 +94,20 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
           isNull(refunds.providerRefundId),
         ));
       }
+      const recordExternalRefundObservation = (status: "pending" | "succeeded" | "failed") =>
+        tx.insert(snapshots).values({
+          orgId,
+          id: paypalExternalRefundSnapshotId(route, id, status),
+          money: {
+            kind: "paypal_external_refund_observation",
+            value: serializePayPalOperation({ id, paymentId: resolvedCaptureId, amount, status }),
+            observedAt: now.toISOString(),
+          },
+          currency: amount.currency,
+          lines: [],
+          tax: {},
+          createdAt: now,
+        }).onConflictDoNothing();
       if (state === "pending") {
         const [prior] = await tx.select().from(refunds).where(and(
           eq(refunds.orgId, orgId), eq(refunds.paymentProvider, "paypal"),
@@ -122,6 +136,8 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
         }
         if (refundOp) {
           await recordPayPalRefundSettlement(tx, route, refundOp, { id, paymentId: resolvedCaptureId, amount, status: "pending" }, now);
+        } else {
+          await recordExternalRefundObservation("pending");
         }
         return "received";
       }
@@ -130,6 +146,16 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
         refund: { id, paymentId, amount, status: refundStatus } }, now);
       if (refundOp) {
         await recordPayPalRefundSettlement(tx, route, refundOp, { id, paymentId: resolvedCaptureId, amount, status: refundStatus }, now);
+      } else {
+        await recordExternalRefundObservation(refundStatus);
+        await tx.update(ops).set({ nextDueAt: null, lastErrorCode: null, updatedAt: now }).where(and(
+          eq(ops.orgId, orgId),
+          eq(ops.paymentProvider, "paypal"),
+          eq(ops.providerAccountId, accountId),
+          eq(ops.merchantAccountId, merchantAccountId),
+          eq(ops.operation, "refund_poll"),
+          eq(ops.remoteId, id),
+        ));
       }
     } else {
       const outcome = event.resource.dispute_outcome?.outcome_code;
@@ -228,7 +254,7 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
   }
   if (rows.length !== 1 || (fact.checkoutId && fact.checkoutId !== rows[0].checkoutId)) throw new Error("Unknown checkout");
   await applyGatewayCheckout(tx, route, { ...rows[0], paymentId, chargeId: captureId, state, amount,
-    authorizationExpiresAt: event.resource.expiration_time ? new Date(event.resource.expiration_time) : undefined }, now);
+    authorizationExpiresAt: event.resource.expiration_time ? new Date(event.resource.expiration_time) : undefined }, now, { shippingVerified: false });
   return "received";
 }
 

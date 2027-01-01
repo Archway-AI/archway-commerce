@@ -14,7 +14,7 @@ import type { ActionName } from "./actions.ts";
 import type { Actor, Decision, Level, Params } from "./port.ts";
 import { moduleActions } from "../modules/registry.ts";
 import { isOwnerPerson } from "./port.ts";
-import { EVIDENCE_ACTION, isAuthorizationWrite, isRoutingWrite, ASSIGN_CONTRACT_APP_REASON, refusesContractAppAssigner, refusesSubscriptionActor, subscriptionRefusalReason } from "./person-only.ts";
+import { EVIDENCE_ACTION, RECONCILIATION_RESOLVE_ACTION, isAuthorizationWrite, isRoutingWrite, ASSIGN_CONTRACT_APP_REASON, refusesContractAppAssigner, refusesSubscriptionActor, subscriptionRefusalReason } from "./person-only.ts";
 
 export type OverRule = { above: number; level: Level } | { atOrAboveMajor: number; level: Level };
 export type Rule = { level: Level; over?: OverRule; twoPeople?: boolean };
@@ -311,6 +311,7 @@ export const DEFAULT_RULES: Rules = {
   "cm.webhook.retry_delivery": { level: 2 },
   "cm.webhook.replay_deliveries": { level: 2 },
   "cm.payment.refund": { level: 2, over: { atOrAboveMajor: 50, level: 1 } },
+  "cm.payment.reconciliation_resolve": { level: 1 },
   // A selling plan changes what shoppers are offered and at what price, so a person approves it (as for discounts). A customer managing their own
   // subscription is act-and-notify; deleting a group is a person's decision.
   "cm.selling_plan_group.create": { level: 1 },
@@ -654,6 +655,9 @@ export function evaluate(rules: Rules, action: string, params: Params, actor: Ac
   }
   if (isRoutingWrite(action) && (actor.kind !== "person" || actor.app)) {
     return { decision: "deny", reason: "Only a person can change payment routing", level: 1, movesMoney, code: "person_only" };
+  }
+  if (action === RECONCILIATION_RESOLVE_ACTION && (actor.kind !== "person" || actor.app)) {
+    return { decision: "deny", reason: "Only a person can resolve a payment reconciliation item", level: 1, movesMoney, code: "person_only" };
   }
   if (action === "cm.fraud.override_evaluation" && (actor.kind !== "person" || actor.app)) {
     return { decision: "deny", reason: "Only a person can override a fraud evaluation", level: 1, movesMoney, code: "person_only" };

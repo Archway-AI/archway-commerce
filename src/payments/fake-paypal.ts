@@ -76,6 +76,7 @@ export class FakePayPal {
   readonly referrals = new Map<string, Body>();
   readonly merchants = new Map<string, MerchantStatus>();
   nextRefundStatus?: "COMPLETED" | "PENDING" | "FAILED" | "CANCELLED";
+  nextCaptureStatus?: "COMPLETED" | "PENDING" | "DECLINED";
   readonly #now: () => number;
   readonly #tokens = new Map<string, { client: string; expires: number }>();
   readonly #owners = new Map<string, string>();
@@ -97,6 +98,11 @@ export class FakePayPal {
     const refund = this.refunds.get(id);
     if (!refund) throw new Error("Missing refund");
     refund.status = status;
+  }
+  setCaptureStatus(id: string, status: "COMPLETED" | "PENDING" | "DECLINED") {
+    const capture = this.captures.get(id);
+    if (!capture) throw new Error("Missing capture");
+    capture.status = status;
   }
   expire(id: string) {
     const auth = this.authorizations.get(id);
@@ -358,7 +364,9 @@ export class FakePayPal {
 
   #capture(order: Order, owner: string, amount: Amount, final_capture: boolean, authorization_id?: string, invoice?: string) {
     const unit = order.purchase_units[0];
-    const capture: Capture = { id: this.#id("C"), amount, final_capture, status: "COMPLETED", create_time: this.#date(),
+    const status = this.nextCaptureStatus ?? "COMPLETED";
+    this.nextCaptureStatus = undefined;
+    const capture: Capture = { id: this.#id("C"), amount, final_capture, status, create_time: this.#date(),
       custom_id: unit.custom_id, invoice_id: invoice ?? unit.invoice_id, supplementary_data: { related_ids: { order_id: order.id, authorization_id } } };
     this.captures.set(capture.id, capture);
     const payments = unit.payments ??= {};

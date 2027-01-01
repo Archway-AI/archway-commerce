@@ -11,6 +11,7 @@ import { BUTTON_SECONDARY } from "./page.tsx";
 export function SaveBar({
   dirty,
   saving = false,
+  saveDisabled = false,
   onSave,
   onDiscard,
   action,
@@ -19,6 +20,7 @@ export function SaveBar({
 }: {
   dirty: boolean;
   saving?: boolean | undefined;
+  saveDisabled?: boolean | undefined;
   onSave: () => void;
   onDiscard: () => void;
   /** Governed action name for the analytics layer. */
@@ -39,7 +41,7 @@ export function SaveBar({
       </span>
       <span className="flex items-center gap-2">
         <button type="button" onClick={onDiscard} disabled={saving} className={BUTTON_SECONDARY}>Discard</button>
-        <button type="button" onClick={onSave} disabled={saving} data-archway-action={action}
+        <button type="button" onClick={onSave} disabled={saving || saveDisabled} data-archway-action={action}
           className="inline-flex items-center rounded-[var(--radius-sm)] bg-on-primary px-3 min-h-8 py-1 text-sm font-medium text-primary disabled:opacity-50">{saving ? "Saving…" : "Save"}</button>
       </span>
     </div>

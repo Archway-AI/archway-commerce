@@ -65,6 +65,30 @@ describe("compatibility matrix", () => {
     assert.equal(category("Customer Account", "orderRequestReturn"), "conditionally_supported");
   });
 
+  it("classifies operations with argument-level rejections as conditionally_supported and names the rejected argument", () => {
+    const fieldOf = (surface: string, name: string) => matrix.fields.find((f) => f.surface === surface && f.name === name);
+    const hold = fieldOf("Admin GraphQL", "fulfillmentOrderHold");
+    assert.equal(hold?.category, "conditionally_supported");
+    assert.match(hold?.detail ?? "", /notifyMerchant/);
+
+    const refund = fieldOf("Admin GraphQL", "refundCreate");
+    assert.equal(refund?.category, "conditionally_supported");
+    assert.match(refund?.detail ?? "", /processedAt/);
+    assert.match(refund?.detail ?? "", /refundMethods/);
+
+    const decline = fieldOf("Admin GraphQL", "returnDeclineRequest");
+    assert.equal(decline?.category, "conditionally_supported");
+    assert.match(decline?.detail ?? "", /notifyCustomer/);
+
+    const productCreate = fieldOf("Admin GraphQL", "productCreate");
+    assert.equal(productCreate?.category, "conditionally_supported");
+    assert.match(productCreate?.detail ?? "", /giftCard/);
+
+    const cartCreate = fieldOf("Storefront", "cartCreate");
+    assert.equal(cartCreate?.category, "conditionally_supported");
+    assert.match(cartCreate?.detail ?? "", /sourceName/);
+  });
+
   it("lists the API version aliases", () => {
     for (const version of ["2026-01", "2026-04", "2026-07", "2026-10"]) {
       assert.match(matrix.markdown, new RegExp(`\\| \`${version}\` \\| \`2026-10\` \\|`));

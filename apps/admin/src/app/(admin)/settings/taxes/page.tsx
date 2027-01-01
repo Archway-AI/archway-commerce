@@ -69,6 +69,20 @@ export default async function TaxesAndDutiesPage() {
       ? "Some tax details could not be loaded right now. Try refreshing the page."
       : null;
 
+  const paymentProviders = paymentsRes.ok
+    ? {
+        primaryProvider: paymentsRes.data.provider?.connected
+          ? (paymentsRes.data.provider.id ?? paymentsRes.data.provider.name)
+          : null,
+        enabledProviders: [
+          ...(paymentsRes.data.paypalConnect && paymentsRes.data.paypalConnect.authMode !== null && !paymentsRes.data.paypalConnect.disconnected ? ["paypal"] : []),
+          ...(paymentsRes.data.methods ?? [])
+            .filter((m) => m.enabled && (m.id === "stripe" || m.id === "paypal" || m.id === "braintree"))
+            .map((m) => m.id),
+        ],
+      }
+    : undefined;
+
   return (
     <TaxesAndDutiesClient
       initialTaxMode={taxMode}
@@ -82,6 +96,7 @@ export default async function TaxesAndDutiesPage() {
       collections={collections}
       markets={markets}
       experimentalAdaptersEnabled={experimentalAdaptersEnabled}
+      paymentProviders={paymentProviders}
       loadError={loadError}
     />
   );

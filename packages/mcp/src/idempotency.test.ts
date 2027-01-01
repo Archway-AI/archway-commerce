@@ -18,7 +18,6 @@ const CONSEQUENTIAL = [
 
 type Seen = { method: string; path: string; key: string | null };
 
-/** An engine that keeps the first answer per Idempotency-Key, as the governance ledger does, and can lose the answer to the first attempt. */
 function fakeEngine(opts: { loseFirstAnswer?: boolean } = {}) {
   const seen: Seen[] = [];
   const applied = new Map<string, unknown>();
@@ -115,5 +114,74 @@ describe("consequential writes require a caller-supplied idempotencyKey", () => 
     assert.equal(r.isError, undefined);
     assert.equal(answer(r).outcome, "read");
     assert.deepEqual(seen.map((s) => [s.method, s.key]), [["GET", null]]);
+  });
+
+  test("a response body stream drop after HTTP 200 headers returns uncertain with idempotencyKey instead of throwing or reporting applied", async () => {
+    const seenKeys: (string | null)[] = [];
+    const reqId = "00000000-0000-4000-8000-000000000099";
+    let attempt = 0;
+    const fetchImpl = (async (_input: URL | RequestInfo, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      seenKeys.push(headers["idempotency-key"] ?? null);
+      attempt++;
+      if (attempt === 1) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"ok":'));
+            controller.error(new Error(`premature close carrying ${config.agentKey}`));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/json", "x-governance-request": reqId } });
+      }
+      return Response.json(
+        { status: "pending_approval", requestId: reqId, level: 2, reason: "moves money" },
+        { status: 202, headers: { "x-governance-request": reqId } },
+      );
+    }) as typeof fetch;
+
+    const { byName } = buildTools(manifest, engineClient(config, fetchImpl));
+    const refund = byName.get("cm_payment_refund")!;
+    const key = "refund-stream-drop-1042";
+
+    const firstResult = await refund.run({ ...REFUND, idempotencyKey: key });
+    assert.equal(firstResult.isError, true);
+    const first = answer(firstResult);
+    assert.equal(first.outcome, "uncertain");
+    assert.equal(first.action, "cm.payment.refund");
+    assert.equal(first.status, 200);
+    assert.equal(first.idempotencyKey, key);
+    assert.equal(first.receipt?.requestId, reqId);
+    assert.match(first.message, /interrupted the response body after HTTP 200/);
+    assert.match(first.next, /same idempotencyKey/);
+    assert.doesNotMatch(JSON.stringify(first), new RegExp(config.agentKey));
+
+    const retry = answer(await refund.run({ ...REFUND, idempotencyKey: key }));
+    assert.equal(retry.outcome, "pending_approval");
+    assert.equal(retry.approval.id, reqId);
+    assert.deepEqual(seenKeys, [key, key]);
+  });
+
+  test("HTTP 200 with malformed, empty, or non-object JSON on a consequential write returns uncertain instead of applied", async () => {
+    const cases: [string, string, RegExp][] = [
+      ["malformed JSON", "{truncated", /malformed JSON/],
+      ["empty body", "", /empty response body/],
+      ["non-object JSON array", "[1,2,3]", /non-object JSON body/],
+      ["non-object JSON primitive", "42", /non-object JSON body/],
+    ];
+    for (const [label, rawBody, pattern] of cases) {
+      const fetchImpl = (async () =>
+        new Response(rawBody, { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+      const { byName } = buildTools(manifest, engineClient(config, fetchImpl));
+      const key = `refund-${label.replaceAll(" ", "-")}`;
+      const result = await byName.get("cm_payment_refund")!.run({ ...REFUND, idempotencyKey: key });
+      assert.equal(result.isError, true, label);
+      const parsed = answer(result);
+      assert.equal(parsed.outcome, "uncertain", label);
+      assert.equal(parsed.action, "cm.payment.refund", label);
+      assert.equal(parsed.status, 200, label);
+      assert.equal(parsed.idempotencyKey, key, label);
+      assert.match(parsed.message, pattern, label);
+      assert.match(parsed.next, /same idempotencyKey/, label);
+    }
   });
 });

@@ -16,7 +16,11 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { STRIPE_CLIENT_CALL, signPayload, stripePort, verifyEvent } from "../../src/checkout/stripe.ts";
 import type { StripePort } from "../../src/checkout/stripe.ts";
-import { braintreeRefundOrderId } from "../../src/payments/braintree-operations.ts";
+import {
+  BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+  braintreeManualResolutionSnapshotId,
+  braintreeRefundOrderId,
+} from "../../src/payments/braintree-operations.ts";
 import { FakeBraintree } from "../../src/payments/fake-braintree.ts";
 import { FakePayPal, fakePayPalSignature } from "../../src/payments/fake-paypal.ts";
 import { braintreeVerifier } from "../../src/payments/braintree-webhooks.ts";
@@ -45,7 +49,7 @@ export const REQUIRED = [
   "stripe/manual-capture-partial", "stripe/void-authorization", "stripe/refund-partial-idempotent", "stripe/decline-classified", "stripe/lost-response-reconciles", "stripe/webhook-signature",
   "stripe-tax/calculate-record-reverse", "stripe-tax/mixed-taxable-non-taxable-refund",
   "paypal/auto-capture-partial-refund", "paypal/manual-capture-partial", "paypal/void-and-expiry", "paypal/lost-write-converges", "paypal/webhook-verify-normalize", "paypal/address-agreement-and-pending-refund-failure",
-  "braintree/authorize-capture-refund", "braintree/void-and-decline", "braintree/three-d-secure-gate", "braintree/lost-response-converges", "braintree/webhook-verify-normalize", "braintree/lost-settled-refund-recovers",
+  "braintree/authorize-capture-refund", "braintree/void-and-decline", "braintree/three-d-secure-gate", "braintree/lost-response-converges", "braintree/webhook-verify-normalize", "braintree/lost-settled-refund-recovers", "braintree/unrelated-external-refund-not-adopted",
 ] as const;
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
@@ -203,40 +207,79 @@ const stripeScenarios: Registry = {
     },
   },
   "stripe-tax/mixed-taxable-non-taxable-refund": {
-    provider: "stripe-tax", run: async () => {
-      const { fake, port } = stripeWorld();
-      const taxableCode = "txcd_99999999";
-      const cart = [
-        { reference: "sku-taxable", amount: 10000, ...taxLineFields({ taxable: true, taxCode: taxableCode }) },
-        { reference: "sku-nontaxable", amount: 5000, ...taxLineFields({ taxable: false, taxCode: taxableCode }) },
-      ];
-      const lineItems = cart.map((line) => {
-        const taxCode = effectiveStripeTaxCode(line);
-        return { amount: line.amount, reference: line.reference, tax_behavior: "exclusive" as const, ...(taxCode ? { tax_code: taxCode } : {}) };
-      });
-      expect(lineItems[0].tax_code === taxableCode && lineItems[1].tax_code === NON_TAXABLE_STRIPE_TAX_CODE, "variants.taxable=false to resolve to txcd_00000000 while taxable sibling keeps its code");
-      const quote = await port.calculateTax({
-        currency: "usd",
-        line_items: lineItems,
-        customer_details: { address: { country: "US", state: "CA", postal_code: "94104" }, address_source: "shipping" },
-      }, "calc-mixed-1", CALL);
-      expect(quote.id && quote.amount_total > 15000, "mixed cart calculation to add tax");
-      const calcReq = fake.requests.find((r) => r.method === "POST" && r.path === "tax/calculations");
-      expect(calcReq?.params["line_items[0][reference]"] === "sku-taxable" && calcReq?.params["line_items[0][tax_code]"] === taxableCode, "taxable line to send its taxable tax_code");
-      expect(calcReq?.params["line_items[1][reference]"] === "sku-nontaxable" && calcReq?.params["line_items[1][tax_code]"] === NON_TAXABLE_STRIPE_TAX_CODE, "non-taxable variant to send tax_code=txcd_00000000");
-      const sale = await port.recordTax(quote.id!, "order-mixed-1001", CALL);
-      const reversal = await port.reverseTax(sale.id, 5000, "refund-mixed-1001", "reversal-mixed-1", CALL);
-      expect((await port.reverseTax(sale.id, 5000, "refund-mixed-1001", "reversal-mixed-1", CALL)).id === reversal.id, "reversal replay to return the same reversal");
-      const lines = await port.retrieveTaxTransactionLines(reversal.id, CALL);
-      const taxBack = lines.lineItems.reduce((n, l) => n + l.amountTax, 0);
-      expect(lines.type === "reversal" && lines.originalTransaction === sale.id && taxBack < 0, "mixed-cart refund reversal to produce negative tax");
-      return {
-        terminalProviderState: `${lines.type} tax ${taxBack}, exempt=${NON_TAXABLE_STRIPE_TAX_CODE}`,
-        finalLocalState: `taxable=${taxableCode}, nontaxable=${NON_TAXABLE_STRIPE_TAX_CODE}, reversed ${-taxBack}`,
-      };
-    },
+    provider: "stripe-tax", run: () => runMixedTaxScenario(),
   },
 };
+
+export async function runMixedTaxScenario(options: { omitExemptTaxCode?: boolean } = {}): Promise<Outcome> {
+  const { fake, port } = stripeWorld();
+  const taxableCode = "txcd_99999999";
+  const cart = [
+    { reference: "sku-taxable", amount: 10000, ...taxLineFields({ taxable: true, taxCode: taxableCode }) },
+    { reference: "sku-nontaxable", amount: 5000, ...taxLineFields({ taxable: false, taxCode: taxableCode }) },
+  ];
+  const lineItems = cart.map((line, idx) => {
+    const taxCode = options.omitExemptTaxCode && idx === 1 ? taxableCode : effectiveStripeTaxCode(line);
+    return { amount: line.amount, reference: line.reference, tax_behavior: "exclusive" as const, ...(taxCode ? { tax_code: taxCode } : {}) };
+  });
+  expect(lineItems[0].tax_code === taxableCode, "taxable sibling to keep its taxable code");
+  if (!options.omitExemptTaxCode) {
+    expect(lineItems[1].tax_code === NON_TAXABLE_STRIPE_TAX_CODE, "variants.taxable=false to resolve to txcd_00000000");
+  }
+  const quote = await port.calculateTax({
+    expand: ["line_items"],
+    currency: "usd",
+    line_items: lineItems,
+    customer_details: { address: { country: "US", state: "CA", postal_code: "94104" }, address_source: "shipping" },
+  }, "calc-mixed-1", CALL);
+  expect(quote.id, "tax calculation id");
+  expect(quote.lineTaxes?.["sku-taxable"] === 825, `taxable $100 line tax to equal 825, got ${quote.lineTaxes?.["sku-taxable"]}`);
+  expect(quote.lineTaxes?.["sku-nontaxable"] === 0, `exempt $50 line tax to equal 0, got ${quote.lineTaxes?.["sku-nontaxable"]}`);
+  expect(quote.amount_total === 15825, `mixed cart total to equal 15825 (total tax 825), got ${quote.amount_total}`);
+  const calcReq = fake.requests.find((r) => r.method === "POST" && r.path === "tax/calculations");
+  expect(calcReq?.params["line_items[0][reference]"] === "sku-taxable" && calcReq?.params["line_items[0][tax_code]"] === taxableCode, "taxable line to send its taxable tax_code");
+  expect(calcReq?.params["line_items[1][reference]"] === "sku-nontaxable" && calcReq?.params["line_items[1][tax_code]"] === NON_TAXABLE_STRIPE_TAX_CODE, "non-taxable variant to send tax_code=txcd_00000000");
+
+  const sale = await port.recordTax(quote.id!, "order-mixed-1001", CALL);
+  const saleLines = await port.retrieveTaxTransactionLines(sale.id, CALL);
+  const recordedTaxable = saleLines.lineItems.find((l) => l.reference === "sku-taxable");
+  const recordedExempt = saleLines.lineItems.find((l) => l.reference === "sku-nontaxable");
+  expect(recordedTaxable?.amount === 10000 && recordedTaxable.amountTax === 825, "recorded taxable line to hold 10000 net and 825 tax");
+  expect(recordedExempt?.amount === 5000 && recordedExempt.amountTax === 0, "recorded exempt line to hold 5000 net and 0 tax");
+
+  const exemptReversal = await port.reverseTax(sale.id, 5000, "refund-mixed-exempt-1001", "reversal-mixed-exempt-1", CALL, [
+    { reference: "sku-nontaxable", amountMinor: 5000, taxMinor: 0 },
+  ]);
+  expect((await port.reverseTax(sale.id, 5000, "refund-mixed-exempt-1001", "reversal-mixed-exempt-1", CALL, [
+    { reference: "sku-nontaxable", amountMinor: 5000, taxMinor: 0 },
+  ])).id === exemptReversal.id, "exempt reversal replay to return the same reversal");
+  const exemptLines = await port.retrieveTaxTransactionLines(exemptReversal.id, CALL);
+  const exemptTaxBack = exemptLines.lineItems.reduce((n, l) => n + l.amountTax, 0);
+  expect(
+    exemptLines.type === "reversal" && exemptLines.originalTransaction === sale.id && exemptLines.lineItems.length === 1
+      && exemptLines.lineItems[0].reference === "sku-nontaxable" && exemptLines.lineItems[0].amount === -5000 && exemptTaxBack === 0,
+    `refunding $50 exempt item to reverse 0 tax, got ${exemptTaxBack}`,
+  );
+
+  const taxableReversal = await port.reverseTax(sale.id, 5413, "refund-mixed-taxable-1001", "reversal-mixed-taxable-1", CALL, [
+    { reference: "sku-taxable", amountMinor: 5000, taxMinor: 413 },
+  ]);
+  expect((await port.reverseTax(sale.id, 5413, "refund-mixed-taxable-1001", "reversal-mixed-taxable-1", CALL, [
+    { reference: "sku-taxable", amountMinor: 5000, taxMinor: 413 },
+  ])).id === taxableReversal.id, "taxable reversal replay to return the same reversal");
+  const taxableLines = await port.retrieveTaxTransactionLines(taxableReversal.id, CALL);
+  const taxableTaxBack = taxableLines.lineItems.reduce((n, l) => n + l.amountTax, 0);
+  expect(
+    taxableLines.type === "reversal" && taxableLines.originalTransaction === sale.id && taxableLines.lineItems.length === 1
+      && taxableLines.lineItems[0].reference === "sku-taxable" && taxableLines.lineItems[0].amount === -5000 && taxableTaxBack === -413,
+    `refunding $50 of taxable item to reverse -413 tax, got ${taxableTaxBack}`,
+  );
+
+  return {
+    terminalProviderState: `sale tax 825 (exempt 0), exempt reversal tax 0, taxable reversal tax ${taxableTaxBack}, exempt=${NON_TAXABLE_STRIPE_TAX_CODE}`,
+    finalLocalState: `taxable=825, exempt=0, exemptRev=0, taxableRev=${taxableTaxBack}`,
+  };
+}
 
 const payPalRoute = { orgId: "org", accountId: "account", merchantAccountId: "merchant", live: false, paymentProvider: "paypal" } as const;
 const epoch = Date.parse("2026-12-21T00:00:00Z");
@@ -470,9 +513,11 @@ const braintreeScenarios: Registry = {
   "braintree/lost-settled-refund-recovers": {
     provider: "braintree", run: async () => {
       const fake = new FakeBraintree("test", "CAD");
-      const sale = (await fake.transaction.sale(btSale("order-lost-refund", fake.nonce(), true, "12.34"))).transaction!;
+      const sale = (await fake.transaction.sale(btSale("order-lost-refund", fake.nonce(), true, "20.00"))).transaction!;
       fake.settle(sale.id);
-      const refundOrderId = braintreeRefundOrderId("refund-op-lost-1");
+      const unrelated = (await fake.transaction.refund(sale.id, "5.00")).transaction!;
+      const opId = "refund-1";
+      const refundOrderId = braintreeRefundOrderId(opId);
       expect(/^rf_[0-9a-f]{32}$/.test(refundOrderId), "deterministic rf_<hash> refund orderId");
       fake.loseNextResponse = true;
       let lost = false;
@@ -484,21 +529,121 @@ const braintreeScenarios: Registry = {
       expect(lost, "the lost refund response to surface as a timeout");
       const parent = await fake.transaction.find(sale.id);
       const refundIds = parent.refundIds ?? [];
-      expect(refundIds.length === 1, "parent transaction to expose one refund id");
+      expect(refundIds.length === 2, "parent transaction to expose both the external refund and the lost correlated refund");
       const children = await Promise.all(refundIds.map((id) => fake.transaction.find(id)));
-      const matched = children.filter((c) => c.refundedTransactionId === sale.id && c.orderId === refundOrderId && c.amount === "5.00");
-      expect(matched.length === 1, "one child refund to match parent refundIds and rf_<hash> orderId");
+      const correlated = children.filter((c) => c.refundedTransactionId === sale.id && c.orderId === refundOrderId && c.amount === "5.00");
+      expect(correlated.length === 1 && correlated[0].id !== unrelated.id, "exact rf_<hash> correlation to isolate our refund from an unrelated matching-amount refund");
       const credits = [...fake.transactions.values()].filter((t) => t.refundedTransactionId === sale.id);
-      expect(credits.length === 1, "no duplicate refund to be created");
+      expect(credits.length === 2, "no duplicate refund to be created");
       return {
-        terminalProviderState: `${parent.status} (refund ${matched[0].status})`,
-        finalLocalState: "recovered 1 refund via refundIds + rf_ orderId, no duplicate",
+        terminalProviderState: `${parent.status} (refund ${correlated[0].status})`,
+        finalLocalState: "recovered 1 correlated refund via rf_ orderId beside external refund, no duplicate",
+      };
+    },
+  },
+  "braintree/unrelated-external-refund-not-adopted": {
+    provider: "braintree", run: async () => {
+      const fake = new FakeBraintree("test", "CAD");
+      const sale = (await fake.transaction.sale(btSale("order-ext-refund", fake.nonce(), true, "20.00"))).transaction!;
+      fake.settle(sale.id);
+      const foreignOpOrderId = braintreeRefundOrderId("foreign-external-op");
+      const externalA = (await fake.transaction.refund(sale.id, { amount: "5.00", orderId: foreignOpOrderId })).transaction!;
+      const externalB = (await fake.transaction.refund(sale.id, "5.00")).transaction!;
+      const ourOpId = "refund-2";
+      const expectedOrderId = braintreeRefundOrderId(ourOpId);
+      const parent = await fake.transaction.find(sale.id);
+      const children = await Promise.all((parent.refundIds ?? []).map((id) => fake.transaction.find(id)));
+      const correlated = children.filter((c) => c.refundedTransactionId === sale.id && c.amount === "5.00" && c.orderId === expectedOrderId);
+      expect(correlated.length === 0 && externalA.id !== externalB.id, "unrelated matching-amount external refunds must yield 0 exact correlation matches");
+      expect(BRAINTREE_AMBIGUOUS_REFUND_ERROR === "ambiguous_refund_manual_review" && /^[0-9a-f]{32}$/.test(braintreeManualResolutionSnapshotId(ourOpId)), "ambiguous refund requires manual resolution");
+      return {
+        terminalProviderState: `${parent.status} (2 external credits, 0 correlated)`,
+        finalLocalState: "refused silent adoption of unrelated matching-amount external refunds",
       };
     },
   },
 };
 
-/** With DATABASE_URL: the checkout, order and refund state machines in a throwaway Postgres database, against FakeStripe. */
+async function setupBraintreePostgresFixture(tag: string) {
+  const { randomUUID } = await import("node:crypto");
+  const { and, eq } = await import("drizzle-orm");
+  const { checkoutDepsFor } = await import("../../src/checkout/config.ts");
+  const { newCart, seedShop, testDatabase } = await import("../../src/checkout/test-support.ts");
+  const { orders, providerOperations, refunds, shops } = await import("../../src/db/schema.ts");
+  const { seedKey, testKey } = await import("../../src/governance/test-support.ts");
+  const { registerMerchantAccount, registerPaymentAccount } = await import("../../src/payments/accounts.ts");
+  const { braintreeGateway } = await import("../../src/payments/braintree-adapter.ts");
+  const { pollBraintreeTransactions } = await import("../../src/payments/braintree-poller.ts");
+  const { createApp } = await import("../../src/server.ts");
+  const { paymentsFromSettings } = await import("../../src/shop/payments.ts");
+  const { settingsFromEnv } = await import("../../src/shop/settings.ts");
+
+  const t = await testDatabase(tag);
+  const shop = await seedShop(t.db, { stockA: 10, stockB: 10 });
+  const { orgId } = shop;
+  const credentials = {
+    merchantId: "bt_matrix_merchant",
+    merchantAccountId: "bt_matrix_cad",
+    privateKey: "bt_matrix_private",
+    publicKey: "bt_matrix_public",
+    environment: "sandbox" as const,
+  };
+  const account = await registerPaymentAccount(t.db, orgId, {
+    paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true,
+  });
+  const child = await registerMerchantAccount(t.db, orgId, {
+    providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD", isDefault: true,
+  });
+  await t.db.update(shops)
+    .set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id })
+    .where(eq(shops.orgId, orgId));
+  const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
+  const gateway = braintreeGateway(t.db, route, credentials, { gateway: fake });
+  const settings = { ...settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "braintree" }), braintree: credentials };
+  const payments = paymentsFromSettings(settings, {}, [gateway], orgId);
+  const deps = { ...checkoutDepsFor({}, settings, payments), paymentsShop: orgId };
+  const app = await createApp(t.db, deps);
+  const ownerKey = testKey("bt-matrix-owner");
+  await seedKey(t.db, orgId, ownerKey);
+
+  async function placeSettledOrder() {
+    const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }, { variant: shop.B, quantity: 1 }], [], "buyer@example.org",
+      { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });
+    const path = `/checkouts/cn/${cart.token}`;
+    const pageRes = await app.request(`${path}?key=${cart.key}`);
+    const page = await pageRes.text();
+    expect(pageRes.status === 200, `checkout page 200, got ${pageRes.status}`);
+    const attr = (field: string) => new RegExp(`data-${field}="([^"]+)"`).exec(page)![1];
+    const confirmRes = await app.request(`${path}/confirm`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost" },
+      body: JSON.stringify({ key: cart.key, sessionId: attr("session-id"), revision: attr("revision"), email: "buyer@example.org", nonce: fake.nonce("card") }),
+    });
+    expect(confirmRes.status === 200, `checkout confirm 200, got ${confirmRes.status}`);
+    const tx = [...fake.transactions.values()].at(-1)!;
+    fake.settle(tx.id);
+    const [order] = await t.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.providerPaymentId, tx.id)));
+    expect(order, "placed Braintree order");
+    return { order, tx };
+  }
+
+  async function postRefund(orderId: string, amountMinor: number, reason: string, idempotencyKey = randomUUID()) {
+    const res = await app.request(`/admin/v1/orgs/${orgId}/orders/${orderId}/refunds`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerKey}`,
+        "content-type": "application/json",
+        "idempotency-key": idempotencyKey,
+      },
+      body: JSON.stringify({ amountMinor, reason }),
+    });
+    return { status: res.status, json: await res.json() as { refund?: { id: string; status: string }; error?: string } };
+  }
+
+  return { t, orgId, fake, gateway, placeSettledOrder, postRefund, pollBraintreeTransactions, orders, providerOperations, refunds, and, eq };
+}
+
 const postgresScenarios = (): Registry => ({
   "stripe-tax/checkout-refund-postgres": {
     provider: "stripe-tax", backing: "postgres", run: async () => {
@@ -520,6 +665,76 @@ const postgresScenarios = (): Registry => ({
         return { terminalProviderState: `tax sale ${stripe.taxSales.size}, reversal ${stripe.taxReversals.length}`, finalLocalState: `${result.checks.length} checks passed in Postgres: order paid, refund reversed once` };
       } finally {
         await t.drop();
+      }
+    },
+  },
+  "braintree/lost-settled-refund-recovers": {
+    provider: "braintree", backing: "postgres", run: async () => {
+      const fx = await setupBraintreePostgresFixture("matrix_bt_rec");
+      try {
+        const { order, tx } = await fx.placeSettledOrder();
+        const external = (await fx.fake.transaction.refund(tx.id, "5.00")).transaction!;
+        fx.fake.loseNextResponse = true;
+        const crashed = await fx.postRefund(order.id, 500, "Lost settled refund");
+        expect(crashed.status === 502, `lost response refund to return 502, got ${crashed.status}`);
+        const [opBefore] = await fx.t.db.select().from(fx.providerOperations).where(fx.and(
+          fx.eq(fx.providerOperations.orgId, fx.orgId),
+          fx.eq(fx.providerOperations.operation, "refund"),
+        ));
+        expect(opBefore && opBefore.state === "unknown" && opBefore.remoteId === null, "unknown refund op with null remoteId before recovery");
+        const credits = [...fx.fake.transactions.values()].filter((c) => c.refundedTransactionId === tx.id);
+        expect(credits.length === 2, "external refund plus our 1 correlated refund on parent");
+        const correlated = credits.find((c) => c.id !== external.id)!;
+        expect(correlated.orderId === braintreeRefundOrderId(opBefore.operationKey), "correlated child carries rf_<hash> orderId");
+        fx.fake.settle(correlated.id);
+        await fx.pollBraintreeTransactions(fx.t.db, fx.gateway, fx.orgId, new Date(Date.now() + 60_000));
+        const [orderAfter] = await fx.t.db.select().from(fx.orders).where(fx.eq(fx.orders.id, order.id));
+        const [refundAfter] = await fx.t.db.select().from(fx.refunds).where(fx.and(fx.eq(fx.refunds.orgId, fx.orgId), fx.eq(fx.refunds.orderId, order.id)));
+        const creditsAfter = [...fx.fake.transactions.values()].filter((c) => c.refundedTransactionId === tx.id);
+        expect(refundAfter?.providerRefundId === correlated.id && refundAfter.status === "succeeded", "poller to bind exact correlated refund id (not external) and settle it");
+        expect(orderAfter?.refundedMinor === 500n && creditsAfter.length === 2, "order refundedMinor=500 and zero duplicate refunds created");
+        return {
+          terminalProviderState: `${tx.status} (refund settled)`,
+          finalLocalState: "recovered 1 refund via braintreeGateway + pollBraintreeTransactions (postgres), ignored external refund",
+        };
+      } finally {
+        await fx.t.drop();
+      }
+    },
+  },
+  "braintree/unrelated-external-refund-not-adopted": {
+    provider: "braintree", backing: "postgres", run: async () => {
+      const fx = await setupBraintreePostgresFixture("matrix_bt_neg");
+      try {
+        const { order, tx } = await fx.placeSettledOrder();
+        fx.fake.loseNextResponse = true;
+        const crashed = await fx.postRefund(order.id, 500, "Ambiguous refund check");
+        expect(crashed.status === 502, `lost response refund to return 502, got ${crashed.status}`);
+        const [opBefore] = await fx.t.db.select().from(fx.providerOperations).where(fx.and(
+          fx.eq(fx.providerOperations.orgId, fx.orgId),
+          fx.eq(fx.providerOperations.operation, "refund"),
+        ));
+        expect(opBefore && opBefore.state === "unknown" && opBefore.remoteId === null, "unknown refund op before reconciliation");
+        const createdCredit = [...fx.fake.transactions.values()].find((c) => c.refundedTransactionId === tx.id)!;
+        createdCredit.orderId = braintreeRefundOrderId("unrelated-external-op");
+        const secondExternal = await fx.fake.transaction.refund(tx.id, "5.00");
+        expect(secondExternal.success === true, "second unrelated external matching-amount refund created");
+        const found = await fx.gateway.findOperation(opBefore.operationKey, once);
+        expect(!found.ok && found.error.kind === "provider" && found.error.code === "conflict" && found.error.reason === "ambiguous_refund",
+          "braintreeGateway.findOperation must refuse to silently adopt unrelated matching-amount refunds");
+        await fx.t.db.update(fx.providerOperations).set({ lastErrorCode: null, nextDueAt: new Date(Date.now() - 1000) })
+          .where(fx.eq(fx.providerOperations.operationKey, opBefore.operationKey));
+        await fx.pollBraintreeTransactions(fx.t.db, fx.gateway, fx.orgId, new Date(Date.now() + 60_000));
+        const [opParked] = await fx.t.db.select().from(fx.providerOperations).where(fx.eq(fx.providerOperations.operationKey, opBefore.operationKey));
+        const [orderFlagged] = await fx.t.db.select().from(fx.orders).where(fx.eq(fx.orders.id, order.id));
+        expect(opParked?.remoteId === null && opParked.lastErrorCode === BRAINTREE_AMBIGUOUS_REFUND_ERROR, "operation parked for manual review with remoteId=null");
+        expect(orderFlagged?.refundedMinor === 0n && /requires manual review/i.test(orderFlagged.attentionReason ?? ""), "order refundedMinor stays 0 and attention flag raised");
+        return {
+          terminalProviderState: `${tx.status} (2 unrelated credits)`,
+          finalLocalState: "braintreeGateway + pollBraintreeTransactions (postgres) refused silent adoption and flagged manual review",
+        };
+      } finally {
+        await fx.t.drop();
       }
     },
   },

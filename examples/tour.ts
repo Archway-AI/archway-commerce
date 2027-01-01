@@ -1,9 +1,12 @@
 // End-to-end zero-key tour: probes Discovery and /ready, builds a Storefront cart with WELCOME10 and DEMO-GIFT-CARD-2026,
 // completes a $0 hosted checkout, and optionally verifies the order via Admin GraphQL when ARCHWAY_OWNER_KEY is set.
-// Pass --strict (or TOUR_STRICT=1) in release gates to fail closed if /ready is not HTTP 200 ok, $0 checkout is skipped
-// or returns no order number, or Admin GraphQL does not return that exact order.
-// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts [--strict])
+// Pass --strict (or TOUR_STRICT=1) in release gates to validate ARCHWAY_OWNER_KEY, GET / (apiVersion=2026-10) and GET /ready
+// BEFORE placing any order, and fail closed if the direct order lookup mismatches.
+// Pass --refund (or --cleanup) with ARCHWAY_OWNER_KEY to refund the placed demo order back to DEMO-GIFT-CARD-2026 so
+// repeated automated runs do not exhaust the seeded gift card.
+// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts [--strict] [--refund|--cleanup])
 
+import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 
 const DEFAULT_API_VERSION = "2026-10";
@@ -46,6 +49,8 @@ type AdminOrder = {
   name: string;
   displayFinancialStatus?: string | null;
   totalPriceSet?: { shopMoney?: Money | null } | null;
+  totalShippingPriceSet?: { shopMoney?: Money | null } | null;
+  lineItems?: { nodes: { id: string; quantity: number }[] } | null;
 };
 
 type DemoAddress = {
@@ -246,29 +251,56 @@ const CART_FIELDS = `
   }
 `;
 
-const ADMIN_ORDERS_QUERY = `query TourRecentOrders {
-  orders(first: 5, reverse: true, sortKey: CREATED_AT) {
-    nodes {
-      id
-      legacyResourceId
-      name
-      displayFinancialStatus
-      totalPriceSet {
-        shopMoney { amount currencyCode }
-      }
+const ADMIN_ORDER_BY_ID_QUERY = `query TourOrderById($id: ID!) {
+  order(id: $id) {
+    id
+    legacyResourceId
+    name
+    displayFinancialStatus
+    totalPriceSet {
+      shopMoney { amount currencyCode }
+    }
+    totalShippingPriceSet {
+      shopMoney { amount currencyCode }
+    }
+    lineItems(first: 20) {
+      nodes { id quantity }
     }
   }
 }`;
 
+const ADMIN_REFUND_MUTATION = `mutation TourRefund($input: RefundInput!, $key: String!) {
+  refundCreate(input: $input) @idempotent(key: $key) {
+    refund {
+      totalRefundedSet {
+        shopMoney { amount currencyCode }
+      }
+    }
+    userErrors { field message }
+  }
+}`;
+
+const MONEY_SCALE = 1_000_000n;
+function toMicros(amount: string): bigint {
+  const m = /^(\d+)(?:\.(\d{1,6}))?$/.exec(amount.trim());
+  if (!m) throw new Error(`Invalid money amount: ${JSON.stringify(amount)}`);
+  return BigInt(m[1]!) * MONEY_SCALE + BigInt((m[2] ?? "").padEnd(6, "0"));
+}
+
 async function main(): Promise<void> {
   const { values: cli } = parseArgs({
     args: process.argv.slice(2),
-    options: { strict: { type: "boolean", default: false } },
+    options: {
+      strict: { type: "boolean", default: false },
+      refund: { type: "boolean", default: false },
+      cleanup: { type: "boolean", default: false },
+    },
     strict: true,
     allowPositionals: false,
   });
   const strictEnv = process.env.TOUR_STRICT?.trim().toLowerCase();
   const strict = cli.strict || strictEnv === "1" || strictEnv === "true";
+  const refundOrder = Boolean(cli.refund || cli.cleanup);
 
   const apiUrl = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
   const adminUrl = (process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
@@ -277,7 +309,35 @@ async function main(): Promise<void> {
   const ownerKey = rawAdminKey && rawAdminKey.startsWith("cmk_") ? rawAdminKey : undefined;
   const log = (line: string) => console.log(line);
 
+  if ((strict || refundOrder) && !ownerKey) {
+    throw new Error(
+      strict
+        ? "Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) before creating a cart or placing an order"
+        : "--refund/--cleanup requires ARCHWAY_OWNER_KEY (cmk_...) before creating a cart or placing an order",
+    );
+  }
+
   let apiVersion = DEFAULT_API_VERSION;
+  let resolvedOrgId: string | undefined;
+
+  async function resolveOwnerOrgId(): Promise<string> {
+    if (resolvedOrgId) return resolvedOrgId;
+    const meRes = await fetch(`${apiUrl}/admin/v1/me`, {
+      headers: {
+        authorization: `Bearer ${ownerKey!}`,
+        accept: "application/json",
+      },
+    });
+    if (meRes.status !== 200) {
+      throw new Error(`GET /admin/v1/me answered HTTP ${meRes.status} (check ARCHWAY_OWNER_KEY)`);
+    }
+    const me = (await meRes.json().catch(() => null)) as { orgId?: unknown } | null;
+    if (typeof me?.orgId !== "string" || !me.orgId.trim()) {
+      throw new Error("GET /admin/v1/me did not return an orgId");
+    }
+    resolvedOrgId = me.orgId.trim();
+    return resolvedOrgId;
+  }
 
   async function storefront<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
     const res = await fetch(`${apiUrl}/api/${apiVersion}/graphql.json`, {
@@ -296,14 +356,19 @@ async function main(): Promise<void> {
     return body.data;
   }
 
-  async function admin<T>(query: string): Promise<{ data: T; extensions?: { cost?: Cost } }> {
+  async function admin<T>(
+    query: string,
+    variables: Record<string, unknown> = {},
+    extraHeaders: Record<string, string> = {},
+  ): Promise<{ data: T; extensions?: { cost?: Cost } }> {
     const res = await fetch(`${apiUrl}/admin/api/${apiVersion}/graphql.json`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-shopify-access-token": ownerKey!,
+        ...extraHeaders,
       },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, variables }),
     });
     const body = (await res.json().catch(() => ({}))) as {
       data?: T;
@@ -333,11 +398,14 @@ async function main(): Promise<void> {
 
   if (discoveryRes.ok) {
     const discovery = (await discoveryRes.json().catch(() => null)) as { service?: string; apiVersion?: string } | null;
+    if (strict && discovery?.apiVersion !== DEFAULT_API_VERSION) {
+      throw new Error(`GET / discovery apiVersion=${JSON.stringify(discovery?.apiVersion ?? null)}, expected ${JSON.stringify(DEFAULT_API_VERSION)}`);
+    }
     if (discovery?.apiVersion && /^\d{4}-\d{2}$/.test(discovery.apiVersion)) {
       apiVersion = discovery.apiVersion;
     }
     log(`1. Engine        ${discovery?.service ?? "archway-commerce"}  api=${apiVersion}  (${apiUrl})`);
-  } else if (discoveryRes.status === 404) {
+  } else if (discoveryRes.status === 404 && !strict) {
     log(`1. Engine        ${apiUrl}  api=${apiVersion} (discovery endpoint not present on this image tag)`);
   } else {
     throw new Error(`GET / answered HTTP ${discoveryRes.status}`);
@@ -354,6 +422,10 @@ async function main(): Promise<void> {
     log("   Readiness     skipped (older image tag without /ready)");
   } else {
     throw new Error(`GET /ready answered HTTP ${readyRes.status}. Check: docker compose logs app db`);
+  }
+
+  if (strict || refundOrder) {
+    await resolveOwnerOrgId();
   }
 
   const catalog = await storefront<{
@@ -513,20 +585,39 @@ async function main(): Promise<void> {
   log(`   Thank-you URL ${thanksUrl}`);
 
   if (!ownerKey) {
-    if (strict) {
-      throw new Error("Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) to verify the placed order via Admin GraphQL");
-    }
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
     log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
     return;
   }
 
-  const adminRes = await admin<{ orders: { nodes: AdminOrder[] } }>(ADMIN_ORDERS_QUERY);
-  const nodes = adminRes.data.orders.nodes;
-  const matched = nodes.find((o) => o.name === orderName);
-  if (!matched) {
-    const seen = nodes.map((o) => o.name).join(", ") || "none";
-    throw new Error(`Admin GraphQL did not return order ${orderName} (returned: ${seen})`);
+  const orgId = await resolveOwnerOrgId();
+  const orderNumber = orderName.replace(/^#/, "");
+  const restOrderRes = await fetch(`${apiUrl}/admin/v1/orgs/${encodeURIComponent(orgId)}/orders/${encodeURIComponent(orderNumber)}`, {
+    headers: {
+      authorization: `Bearer ${ownerKey}`,
+      accept: "application/json",
+    },
+  });
+  if (restOrderRes.status !== 200) {
+    throw new Error(`Direct Admin lookup for order ${orderName} answered HTTP ${restOrderRes.status}`);
+  }
+  const restOrderBody = (await restOrderRes.json().catch(() => null)) as {
+    order?: { id?: string; legacyId?: string; name?: string };
+  } | null;
+  const restOrder = restOrderBody?.order;
+  if (!restOrder || restOrder.name !== orderName) {
+    throw new Error(`Direct Admin lookup did not return order ${orderName} (returned: ${restOrder?.name ?? "none"})`);
+  }
+  const rawOrderId = restOrder.legacyId ?? restOrder.id;
+  if (!rawOrderId) {
+    throw new Error(`Direct Admin lookup for order ${orderName} returned no order id`);
+  }
+  const orderGid = rawOrderId.startsWith("gid://") ? rawOrderId : `gid://shopify/Order/${rawOrderId}`;
+
+  const adminRes = await admin<{ order: AdminOrder | null }>(ADMIN_ORDER_BY_ID_QUERY, { id: orderGid });
+  const matched = adminRes.data.order;
+  if (!matched || matched.name !== orderName) {
+    throw new Error(`Admin GraphQL did not return order ${orderName} (returned: ${matched?.name ?? "none"})`);
   }
   if (matched.displayFinancialStatus !== "PAID") {
     throw new Error(
@@ -538,6 +629,42 @@ async function main(): Promise<void> {
   const totalText = formatMoney(matched.totalPriceSet?.shopMoney);
   log(`5. Admin API     Order ${matched.name}  ${totalText}  ${matched.displayFinancialStatus}  (${formatCost(adminRes.extensions?.cost)})`);
   log(`   Merchant UI   ${adminOrderUrl}`);
+
+  if (refundOrder) {
+    const orderTotal = matched.totalPriceSet?.shopMoney;
+    if (!orderTotal) throw new Error(`Order ${matched.name} lacks totalPriceSet.shopMoney for cleanup refund`);
+    const lines = matched.lineItems?.nodes ?? [];
+    if (lines.length === 0) throw new Error(`Order ${matched.name} has no line items to refund`);
+    const shippingMicros = matched.totalShippingPriceSet?.shopMoney ? toMicros(matched.totalShippingPriceSet.shopMoney.amount) : 0n;
+    const key = randomUUID();
+    const refundRes = await admin<{
+      refundCreate: {
+        refund: { totalRefundedSet: { shopMoney: Money } } | null;
+        userErrors: UserError[];
+      };
+    }>(
+      ADMIN_REFUND_MUTATION,
+      {
+        input: {
+          orderId: matched.id,
+          refundLineItems: lines.map((line) => ({ lineItemId: line.id, quantity: line.quantity })),
+          ...(shippingMicros > 0n ? { shipping: { fullRefund: true } } : {}),
+        },
+        key,
+      },
+      { "idempotency-key": key },
+    );
+    checkUserErrors("refundCreate", refundRes.data.refundCreate.userErrors);
+    const refunded = refundRes.data.refundCreate.refund?.totalRefundedSet.shopMoney;
+    if (!refunded) throw new Error("refundCreate returned no refund total");
+    if (refunded.currencyCode.trim().toUpperCase() !== orderTotal.currencyCode.trim().toUpperCase()
+      || toMicros(refunded.amount) !== toMicros(orderTotal.amount)) {
+      throw new Error(
+        `Cleanup refund returned ${formatMoney(refunded)}, expected ${formatMoney(orderTotal)}`,
+      );
+    }
+    log(`6. Cleanup       Refunded ${formatMoney(refunded)} back to gift card ...${appliedCard?.lastCharacters ?? "2026"}`);
+  }
 }
 
 try {

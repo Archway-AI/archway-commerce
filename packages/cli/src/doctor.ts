@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { API_VERSION } from "../../../src/http/api-version.ts";
+import { API_VERSION } from "./constants.ts";
 
 export type Check = { name: string; status: "ok" | "warn" | "fail" | "skip"; detail: string };
 export type DoctorOptions = {
@@ -126,32 +126,33 @@ export function compareVersions(a: string, b: string): number {
 
 export const PREBUILT_REMEDIATION = "docker compose -f docker-compose.prebuilt.yml pull && docker compose -f docker-compose.prebuilt.yml up -d";
 
+const SEMVER = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
 async function engineVersionCheck(o: DoctorOptions, apiUrl: string, health: Probed, ready: Probed, playground: Probed | null): Promise<Check> {
   const name = "engine / image version";
   if (health.status !== "ok") return { name, status: "skip", detail: "engine /health did not answer; start the engine first" };
-  const [root, ucp] = await Promise.all([
-    probe(o, name, `${apiUrl}/`, { headers: { accept: "application/json" } }, true),
-    probe(o, name, `${apiUrl}/.well-known/ucp`, { headers: { accept: "application/json" } }, true),
-  ]);
+  const root = await probe(o, name, `${apiUrl}/`, { headers: { accept: "application/json" } }, true);
   const local = o.localVersion === undefined ? repoVersion() : o.localVersion;
   const discovery = root.body && typeof root.body === "object" ? (root.body as { apiVersion?: unknown; version?: unknown }) : {};
-  const reported = [typeof discovery.version === "string" ? discovery.version : null, root.version, health.version].find((v) => v) ?? null;
+  const reported = [typeof discovery.version === "string" ? discovery.version.trim() : null, root.version?.trim() ?? null, ready.version?.trim() ?? null, health.version?.trim() ?? null]
+    .find((v) => v && v !== "unknown") ?? null;
   const missing = [ready.code === 404 && "/ready", playground?.code === 404 && "/playground"].filter((p): p is string => Boolean(p));
+  const comparable = Boolean(reported && local && SEMVER.test(reported) && SEMVER.test(local));
   const problems = [
-    ...(missing.length ? [`it answers /health but not ${missing.join(" or ")}${ucp.code === 404 ? " or /.well-known/ucp" : ""}`] : []),
+    ...(missing.length ? [`it answers /health but not ${missing.join(" or ")}`] : []),
     ...(typeof discovery.apiVersion === "string" && discovery.apiVersion !== API_VERSION ? [`it serves API ${discovery.apiVersion}, this checkout ${API_VERSION}`] : []),
-    ...(reported && local && compareVersions(reported, local) < 0 ? [`it reports version ${reported}, older than this checkout's ${local}`] : []),
+    ...(comparable && compareVersions(reported!, local!) < 0 ? [`it reports version ${reported}, older than this checkout's ${local}`] : []),
   ];
   const advice = `The engine is older than this checkout, often a stale prebuilt Docker image. Pull the current images: ${PREBUILT_REMEDIATION}. From source, rebuild with docker compose up -d --build`;
   if (problems.length) return { name, status: "fail", detail: `${problems.join("; ")}. ${advice}` };
-  if (reported && local && compareVersions(reported, local) > 0) {
+  if (comparable && compareVersions(reported!, local!) > 0) {
     return { name, status: "warn", detail: `the engine reports version ${reported}, newer than this checkout's ${local}; update the checkout (git pull) so the CLI matches` };
   }
-  if (ucp.code === 404) {
-    return { name, status: "warn", detail: `${apiUrl}/.well-known/ucp answered 404: no shop is mapped to this host, or the engine predates it. If it is a prebuilt image, run ${PREBUILT_REMEDIATION}` };
+  if (!reported) {
+    return { name, status: "warn", detail: `${apiUrl}/ did not report an engine version (missing version in GET / and X-Archway-Version header); if it is an older prebuilt image, run ${PREBUILT_REMEDIATION}` };
   }
-  const served = ["/ready", ...(playground ? ["/playground"] : []), ...(ucp.status === "ok" ? ["/.well-known/ucp"] : [])];
-  return { name, status: "ok", detail: `serves ${served.join(", ")} at API ${API_VERSION}${reported ? `; engine ${reported}` : ""}${local ? `; checkout ${local}` : ""}` };
+  const served = ["/ready", ...(playground ? ["/playground"] : [])];
+  return { name, status: "ok", detail: `serves ${served.join(", ")} at API ${API_VERSION}; engine ${reported}${local ? `; checkout ${local}` : ""}` };
 }
 
 async function playgroundCheck(o: DoctorOptions, apiUrl: string, setting: (name: string) => string | undefined): Promise<Probed | null> {

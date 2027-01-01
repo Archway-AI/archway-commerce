@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { executeCoordinatedRefund } from "./refund-exec.ts";
 import {
+  allocateTransactionsForLegs,
+  buildCoordinatedRefundRequests,
+  buildMixedLinePicks,
+  buildRefundExecutionPlan,
   buildRefundLineItems,
   buildSuggestBody,
   canConfirmRefund,
+  combineSuggestedRefunds,
+  deriveLegIdempotencyKey,
   maxSelectableForCardLine,
   refundBody,
   refundCards,
@@ -10,6 +17,7 @@ import {
   restockLock,
   type RefundFormLine,
   type RefundQuoteState,
+  type SuggestedRefundQuote,
 } from "./refund-form.ts";
 
 const makeLine = (over: Partial<RefundFormLine> = {}): RefundFormLine => ({
@@ -308,5 +316,233 @@ describe("partial-fulfillment refund cards and quote/submit parity", () => {
       items: [{ lineItemId: "line-1", quantity: 2, restockType: "NO_RESTOCK" }],
       splitDispositionError: null,
     });
+  });
+});
+
+describe("atomic mixed Return + Cancel coordinated execution plan", () => {
+  it("stays single-leg when only one disposition is chosen, and builds a 2-leg ordered RETURN + CANCEL plan when both are chosen", () => {
+    const line = makeLine({
+      quantity: 3,
+      fulfilledQuantity: 1,
+      refundableQuantity: 3,
+      cancellableQuantity: 2,
+      returnableQuantity: 1,
+    });
+
+    const singleCancel = buildRefundExecutionPlan(
+      buildMixedLinePicks(line, { returnQuantity: 0, cancelQuantity: 2 }),
+      "loc-west",
+      500,
+    );
+    expect(singleCancel.ok).toBe(true);
+    expect(singleCancel.mode).toBe("single");
+    expect(singleCancel.legs).toHaveLength(1);
+    expect(singleCancel.legs[0]).toMatchObject({
+      id: "single",
+      keySuffix: "",
+      items: [{ lineItemId: "line-1", quantity: 2, restockType: "CANCEL" }],
+      shippingMinor: 500,
+    });
+
+    const coordinated = buildRefundExecutionPlan(
+      buildMixedLinePicks(line, { returnQuantity: 1, cancelQuantity: 2 }),
+      "loc-west",
+      500,
+    );
+    expect(coordinated.ok).toBe(true);
+    expect(coordinated.mode).toBe("coordinated");
+    expect(coordinated.legs).toHaveLength(2);
+    expect(coordinated.legs[0]).toMatchObject({
+      id: "return",
+      keySuffix: ":return",
+      items: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN", locationId: "loc-west" }],
+      shippingMinor: 500,
+    });
+    expect(coordinated.legs[1]).toMatchObject({
+      id: "cancel",
+      keySuffix: ":cancel",
+      items: [{ lineItemId: "line-1", quantity: 2, restockType: "CANCEL" }],
+      shippingMinor: null,
+    });
+    expect(deriveLegIdempotencyKey("ui-refund-ord-1-abc", "return")).toBe("ui-refund-ord-1-abc:return");
+    expect(deriveLegIdempotencyKey("ui-refund-ord-1-abc", "cancel")).toBe("ui-refund-ord-1-abc:cancel");
+    expect(deriveLegIdempotencyKey("ui-refund-ord-1-abc", "single")).toBe("ui-refund-ord-1-abc");
+  });
+
+  it("rejects mixed picks that exceed refundableQuantity or restockableMax", () => {
+    const line = makeLine({
+      quantity: 3,
+      fulfilledQuantity: 1,
+      refundedQuantity: 1,
+      refundableQuantity: 2,
+      cancellableQuantity: 2,
+      returnableQuantity: 1,
+    });
+
+    const overRefundable = buildRefundExecutionPlan(
+      buildMixedLinePicks(line, { returnQuantity: 1, cancelQuantity: 2 }),
+    );
+    expect(overRefundable.ok).toBe(false);
+    expect(overRefundable.error).toContain("Only 2 unit(s)");
+
+    const overReturnable = buildRefundExecutionPlan([
+      { lineId: "line-1", productTitle: "Canvas Tote", refundableMax: 3, restockableMax: 1, quantity: 2, status: "fulfilled", restock: true },
+      { lineId: "line-1", productTitle: "Canvas Tote", refundableMax: 3, restockableMax: 2, quantity: 1, status: "unfulfilled", restock: true },
+    ]);
+    expect(overReturnable.ok).toBe(false);
+    expect(overReturnable.error).toContain("RETURN-restocked");
+  });
+
+  it("combines per-leg suggested quotes with exact BigInt sums and respects multi-tender gateway caps", () => {
+    const leg1: SuggestedRefundQuote = {
+      amountMinor: "2700",
+      subtotalMinor: "2500",
+      totalTaxMinor: "200",
+      maximumRefundableMinor: "8100",
+      shipping: { amountMinor: "0", maximumRefundableMinor: "500" },
+      suggestedTransactions: [
+        { gateway: "gift_card", amountMinor: "2700", maximumRefundableMinor: "3000" },
+        { gateway: "stripe", amountMinor: "0", maximumRefundableMinor: "5100" },
+      ],
+    };
+    const leg2: SuggestedRefundQuote = {
+      amountMinor: "5400",
+      subtotalMinor: "5000",
+      totalTaxMinor: "400",
+      maximumRefundableMinor: "8100",
+      shipping: { amountMinor: "0", maximumRefundableMinor: "500" },
+      suggestedTransactions: [
+        { gateway: "gift_card", amountMinor: "3000", maximumRefundableMinor: "3000" },
+        { gateway: "stripe", amountMinor: "2400", maximumRefundableMinor: "5100" },
+      ],
+    };
+
+    const combined = combineSuggestedRefunds([leg1, leg2]);
+    expect(combined).toEqual({
+      amountMinor: "8100",
+      subtotalMinor: "7500",
+      totalTaxMinor: "600",
+      maximumRefundableMinor: "8100",
+      shipping: { amountMinor: "0", maximumRefundableMinor: "500" },
+      suggestedTransactions: [
+        { gateway: "gift_card", amountMinor: "3000", maximumRefundableMinor: "3000" },
+        { gateway: "stripe", amountMinor: "5100", maximumRefundableMinor: "5100" },
+      ],
+    });
+
+    const allocated = allocateTransactionsForLegs(
+      [
+        { gateway: "gift_card", amountMinor: 3000 },
+        { gateway: "stripe", amountMinor: 5100 },
+      ],
+      [2700, 5400],
+    );
+    expect(allocated).toEqual([
+      [{ gateway: "gift_card", amountMinor: 2700 }],
+      [
+        { gateway: "gift_card", amountMinor: 300 },
+        { gateway: "stripe", amountMinor: 5100 },
+      ],
+    ]);
+  });
+
+  it("executes both legs with deterministic derived keys, surfaces exact per-leg receipts on Leg 2 failure, and retries only Leg 2", async () => {
+    const plan = buildRefundExecutionPlan(
+      buildMixedLinePicks(makeLine(), { returnQuantity: 1, cancelQuantity: 2 }),
+      "loc-east",
+      0,
+    );
+    expect(plan.ok && plan.mode === "coordinated").toBe(true);
+    if (!plan.ok || plan.mode !== "coordinated") return;
+
+    const legQuotes: SuggestedRefundQuote[] = [
+      {
+        amountMinor: "2500", subtotalMinor: "2500", totalTaxMinor: "0", maximumRefundableMinor: "7500",
+        shipping: { amountMinor: "0", maximumRefundableMinor: "0" },
+        suggestedTransactions: [{ gateway: "stripe", amountMinor: "2500", maximumRefundableMinor: "7500" }],
+      },
+      {
+        amountMinor: "5000", subtotalMinor: "5000", totalTaxMinor: "0", maximumRefundableMinor: "7500",
+        shipping: { amountMinor: "0", maximumRefundableMinor: "0" },
+        suggestedTransactions: [{ gateway: "stripe", amountMinor: "5000", maximumRefundableMinor: "7500" }],
+      },
+    ];
+    const requests = buildCoordinatedRefundRequests({
+      baseKey: "ui-refund-ord-1-fixed",
+      plan,
+      legQuotes,
+      transactions: [{ gateway: "stripe", amountMinor: 7500 }],
+      reason: "customer changed mind",
+      notify: true,
+    });
+    expect(requests.map((r) => [r.legId, r.idempotencyKey, r.amountMinor, r.body.notify])).toEqual([
+      ["return", "ui-refund-ord-1-fixed:return", 2500, false],
+      ["cancel", "ui-refund-ord-1-fixed:cancel", 5000, true],
+    ]);
+
+    const sent: { key: string; body: unknown }[] = [];
+    const partial = await executeCoordinatedRefund({
+      baseKey: "ui-refund-ord-1-fixed",
+      legs: requests,
+      call: async (body, key) => {
+        sent.push({ key, body });
+        if (key.endsWith(":return")) {
+          return { ok: true, status: 201, data: { refund: { id: "ref-ret-1" } }, pending: null, error: null, requestId: "req-1" };
+        }
+        return { ok: false, status: 409, data: { error: "Cancel inventory conflict" }, pending: null, error: "Cancel inventory conflict", requestId: "req-2" };
+      },
+    });
+    expect(sent.map((s) => s.key)).toEqual(["ui-refund-ord-1-fixed:return", "ui-refund-ord-1-fixed:cancel"]);
+    expect(partial.status).toBe("partial_failure");
+    expect(partial.receipts).toMatchObject([
+      { legId: "return", idempotencyKey: "ui-refund-ord-1-fixed:return", status: "succeeded", refundId: "ref-ret-1", amountMinor: 2500, error: null },
+      { legId: "cancel", idempotencyKey: "ui-refund-ord-1-fixed:cancel", status: "failed", refundId: null, amountMinor: 5000, error: "Cancel inventory conflict." },
+    ]);
+
+    sent.length = 0;
+    const retried = await executeCoordinatedRefund({
+      baseKey: "ui-refund-ord-1-fixed",
+      legs: requests,
+      priorReceipts: partial.receipts,
+      call: async (body, key) => {
+        sent.push({ key, body });
+        return { ok: true, status: 201, data: { refund: { id: "ref-can-2" } }, pending: null, error: null, requestId: "req-3" };
+      },
+    });
+    expect(sent.map((s) => s.key)).toEqual(["ui-refund-ord-1-fixed:cancel"]);
+    expect(retried.status).toBe("completed");
+    expect(retried.receipts.map((r) => [r.legId, r.status, r.refundId])).toEqual([
+      ["return", "succeeded", "ref-ret-1"],
+      ["cancel", "succeeded", "ref-can-2"],
+    ]);
+  });
+
+  it("stops before Leg 2 if Leg 1 fails or has an unknown outcome", async () => {
+    const plan = buildRefundExecutionPlan(buildMixedLinePicks(makeLine(), { returnQuantity: 1, cancelQuantity: 2 }));
+    if (!plan.ok || plan.mode !== "coordinated") throw new Error("expected coordinated plan");
+    const requests = buildCoordinatedRefundRequests({
+      baseKey: "refund-1",
+      plan,
+      legQuotes: [
+        { amountMinor: "2500", subtotalMinor: "2500", totalTaxMinor: "0", maximumRefundableMinor: "7500", shipping: { amountMinor: "0", maximumRefundableMinor: "0" }, suggestedTransactions: [] },
+        { amountMinor: "5000", subtotalMinor: "5000", totalTaxMinor: "0", maximumRefundableMinor: "7500", shipping: { amountMinor: "0", maximumRefundableMinor: "0" }, suggestedTransactions: [] },
+      ],
+      transactions: [{ gateway: "stripe", amountMinor: 7500 }],
+      reason: "",
+      notify: false,
+    });
+    const keys: string[] = [];
+    const stopped = await executeCoordinatedRefund({
+      baseKey: "refund-1",
+      legs: requests,
+      call: async (_body, key) => {
+        keys.push(key);
+        throw new Error("socket closed");
+      },
+    });
+    expect(keys).toEqual(["refund-1:return"]);
+    expect(stopped.status).toBe("stopped_at_first_leg");
+    expect(stopped.receipts[0]?.status).toBe("unknown");
+    expect(stopped.receipts[1]?.status).toBe("pending");
   });
 });

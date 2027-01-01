@@ -1755,7 +1755,7 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(runText, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo[\s\S]*--api-url http:\/\/127\.0\.0\.1:4318[\s\S]*--admin-url http:\/\/127\.0\.0\.1:3713/);
   });
 
-  test("docker-publish.yml builds native amd64 and arm64 images, merges manifests, exports the tag, and verifies prebuilt GHCR images", () => {
+  test("docker-publish.yml verifies candidate digests on native amd64 and arm64 before promoting and verifies anonymous prebuilt pulls", () => {
     const publishWf = parseYaml(readFileSync(join(REPO_ROOT, ".github/workflows/docker-publish.yml"), "utf8"));
     const publishJobs = getJobs(publishWf);
     const buildJob = publishJobs.build as unknown as Record<string, YamlValue>;
@@ -1778,18 +1778,58 @@ describe("release-gate workflows and Dependabot config", () => {
       !(publishJobs.build.steps ?? []).some((step) => String(step.uses ?? "").startsWith("docker/setup-qemu-action")),
       "native runners must not emulate arm64 under QEMU",
     );
-    assert.deepEqual(normalizeNeeds(publishJobs.publish.needs), ["build"]);
+
+    const candidate = publishJobs["verify-candidate"];
+    assert.ok(candidate, "verify-candidate job must exist");
+    assert.deepEqual(normalizeNeeds(candidate.needs), ["build"]);
+    assert.equal(candidate.if, "${{ github.repository_owner == 'Archway-AI' }}");
+    assert.equal(candidate["runs-on"], "${{ matrix.runner }}");
+    const candidateRaw = candidate as unknown as Record<string, YamlValue>;
+    assert.deepEqual(candidateRaw.permissions, { contents: "read", packages: "read" });
+    const candStrategy = candidateRaw.strategy as Record<string, YamlValue>;
+    const candMatrix = candStrategy.matrix as Record<string, YamlValue>;
+    const candInclude = candMatrix.include as Array<Record<string, YamlValue>>;
+    assert.deepEqual(
+      candInclude.map((m) => `${m.arch}:${m.platform}@${m.runner}`),
+      [
+        "amd64:linux/amd64@ubuntu-latest",
+        "arm64:linux/arm64@ubuntu-24.04-arm",
+      ],
+    );
+    const candOverride = getStep(candidate, "Generate credentials and candidate digest override");
+    assert.match(String(candOverride.run), /engine_image="\$\{repo\}@\$\{engine_digest\}"/);
+    assert.match(String(candOverride.run), /admin_image="\$\{repo\}-admin@\$\{admin_digest\}"/);
+    const candPull = getStep(candidate, "Pull candidate digest images");
+    assert.match(String(candPull.run), /docker compose -f docker-compose\.prebuilt\.yml -f \/tmp\/docker-compose\.candidate\.yml pull/);
+    assert.match(String(candPull.run), /docker image inspect --format '\{\{\.Architecture\}\}' "\$ENGINE_CANDIDATE_IMAGE"/);
+    const candProof = getStep(candidate, "Verify candidate engine health and runtime proof");
+    assert.match(String(candProof.run), /http:\/\/127\.0\.0\.1:4318\/ready/);
+    assert.match(String(candProof.run), /node scripts\/runtime-proof\.ts/);
+    const candSmoke = getStep(candidate, "Sign in with a new demo owner key and run strict checkout tour, release smoke, and doctor");
+    const candSmokeRun = String(candSmoke.run);
+    assert.match(candSmokeRun, /node examples\/tour\.ts --strict --refund/);
+    assert.match(candSmokeRun, /node scripts\/release-smoke\.ts[\s\S]*--with-refund[\s\S]*--json/);
+    assert.match(candSmokeRun, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo/);
+    const candStop = getStep(candidate, "Stop the stack");
+    assert.equal(candStop.if, "always()");
+
+    assert.deepEqual(normalizeNeeds(publishJobs.publish.needs), ["build", "verify-candidate"]);
     assert.equal(publishJobs.publish.outputs?.image_tag, "${{ steps.meta.outputs.version }}");
     const mergeStep = getStep(publishJobs.publish, "Create and push multi-arch manifest list");
     assert.match(String(mergeStep.run), /docker buildx imagetools create/);
     assert.match(String(mergeStep.run), /\/tmp\/digests\/amd64 \/tmp\/digests\/arm64/);
+
     const verify = publishJobs["verify-prebuilt"];
     assert.ok(verify, "verify-prebuilt job must exist");
     assert.deepEqual(normalizeNeeds(verify.needs), ["publish"]);
     assert.equal(verify.if, "${{ github.repository_owner == 'Archway-AI' }}");
     assert.equal(verify["runs-on"], "ubuntu-latest");
     const verifyRaw = verify as unknown as Record<string, YamlValue>;
-    assert.deepEqual(verifyRaw.permissions, { contents: "read", packages: "read" });
+    assert.deepEqual(verifyRaw.permissions, { contents: "read" });
+    assert.ok(
+      !(verify.steps ?? []).some((step) => String(step.uses ?? "").startsWith("docker/login-action")),
+      "verify-prebuilt must not log into GHCR before testing anonymous pulls",
+    );
     const setupNode = (verify.steps ?? []).find((step) => step.uses === "actions/setup-node@v7");
     assert.ok(setupNode && isYamlObject(setupNode.with));
     assert.equal(setupNode.with["node-version-file"], ".nvmrc");
@@ -1798,17 +1838,27 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.equal(credsStep.env.PUBLISHED_IMAGE_TAG, "${{ needs.publish.outputs.image_tag }}");
     assert.match(String(credsStep.run), /umask 077/);
     assert.match(String(credsStep.run), /COMMERCE_IMAGE_TAG=\$PUBLISHED_IMAGE_TAG/);
-    const pullStep = getStep(verify, "Pull published prebuilt images");
+    const pullStep = getStep(verify, "Pull published prebuilt images anonymously");
+    assert.match(String(pullStep.run), /docker logout ghcr\.io/);
     assert.match(String(pullStep.run), /docker compose -f docker-compose\.prebuilt\.yml pull/);
     assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce:\$COMMERCE_IMAGE_TAG/);
     assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce-admin:\$COMMERCE_IMAGE_TAG/);
     const proofStep = getStep(verify, "Verify engine health and runtime proof");
+    assert.match(String(proofStep.run), /http:\/\/127\.0\.0\.1:4318\/ready/);
     assert.match(String(proofStep.run), /docker compose -f docker-compose\.prebuilt\.yml exec -T app node scripts\/runtime-proof\.ts/);
     const smokeStep = getStep(verify, "Sign in with a new demo owner key and run strict checkout tour and release smoke");
     const smokeRun = String(smokeStep.run);
-    assert.match(smokeRun, /node examples\/tour\.ts --strict/);
+    assert.match(smokeRun, /node examples\/tour\.ts --strict --refund/);
     assert.match(smokeRun, /node scripts\/release-smoke\.ts[\s\S]*--org-id "\$ARCHWAY_ADMIN_TOKEN_ORG"[\s\S]*--admin-token "\$owner_key"[\s\S]*--with-refund[\s\S]*--json/);
     assert.match(smokeRun, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo/);
+    const summaryStep = getStep(verify, "Publish multi-arch digest summary");
+    const summaryRun = String(summaryStep.run);
+    assert.match(summaryRun, /\/tmp\/digests\/engine\/amd64/);
+    assert.match(summaryRun, /\/tmp\/digests\/engine\/arm64/);
+    assert.match(summaryRun, /\/tmp\/digests\/admin\/amd64/);
+    assert.match(summaryRun, /\/tmp\/digests\/admin\/arm64/);
+    assert.match(summaryRun, /GITHUB_SHA/);
+    assert.match(summaryRun, /GITHUB_STEP_SUMMARY/);
     const stopStep = getStep(verify, "Stop the stack");
     assert.equal(stopStep.if, "always()");
     assert.equal(stopStep.run, "docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans");

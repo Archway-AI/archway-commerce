@@ -1,33 +1,57 @@
 # Release verification evidence
 
-This reference lists every reproducible command that verifies an Archway Commerce release. It separates offline checks, local PostgreSQL 18 checks, running engine checks, and credentialed vendor sandbox checks.
+This reference defines the four-tier release evidence model for Archway Commerce, lists the emitted release verification artifacts, specifies every reproducible command per tier, and provides the 11-step merchant rehearsal checklist.
 
-Offline and local PostgreSQL 18 runs do not prove live vendor behavior. Live Stripe, Stripe Tax, PayPal, and Braintree sandbox runs execute only when an operator supplies sandbox credentials and records the run output.
+Offline and local PostgreSQL 18 runs do not prove live vendor behavior. Live Stripe, Stripe Tax, PayPal Complete Payments, and Braintree sandbox runs execute only when an operator supplies sandbox credentials and archives the redacted output for that commit.
 
-## Offline checks without credentials
+## Four-tier release evidence model
+
+Every release separates verification into four distinct tiers. Each tier answers a different question and fails closed when its required checks are missing or fail.
+
+| Tier | Scope | What it proves | Primary commands |
+| --- | --- | --- | --- |
+| Tier 1. Offline provider matrix simulation | In-process HTTP fakes with a tax-code-honoring Stripe fake, public reference conformance, schema checks, CLI checks, loopback example tests, and static guardrails | Deterministic money, pricing Wasm, tax-code routing (`txcd_00000000` incurs zero simulated tax and exempt-line refunds reverse zero tax), webhook signatures, and API contract wiring with zero credentials | `node scripts/verify/stripe-sandbox-harness.ts --simulate`, `node conformance/reference/run.ts`, `pnpm verify fast` |
+| Tier 2. PostgreSQL 18 integration and upgrade recovery | Throwaway and upgraded PostgreSQL 18 databases with forced tenant RLS (`commerce_app`), money invariants, provider replay workers, and backup restore | Forced tenant isolation, clean and upgraded schema migrations over populated prior-release pending financial rows (PayPal pending refunds and Braintree unsettled operations), reconciliation queue state, and backup-restore total equality | `pnpm verify money`, `pnpm verify db`, `pnpm verify release`, `node scripts/runtime-proof.ts` |
+| Tier 3. Live provider sandbox qualification | Credentialed Stripe, Stripe Tax, PayPal Complete Payments, and Braintree test accounts plus private Shopify oracle conformance | Real provider redirect, Elements, 3DS, manual capture, void, partial refund, targeted discount tax-base parity, mixed-cart taxable and exempt reversals, delayed webhook, and Shopify oracle behavioral parity | `pnpm verify stripe-sandbox`, `pnpm verify:sandboxes --deep`, `ARCHWAY_ORACLE_DIR=<dir> node conformance/run.ts --require-oracle`, `ARCHWAY_RELEASE_QUALIFICATION=1 pnpm verify contract` |
+| Tier 4. Native multi-arch GHCR candidate verification and anonymous pull | `verify-candidate` pulls candidate `linux/amd64` and `linux/arm64` digests with workflow credentials on native runners before `publish`, then `verify-prebuilt` runs `docker logout ghcr.io` after `publish` on `ubuntu-latest` to verify anonymous OSS pulls of the promoted multi-arch tag | Both architectures boot PostgreSQL 18 with forced RLS, pass `scripts/runtime-proof.ts`, pass `examples/tour.ts --strict --refund`, pass `scripts/release-smoke.ts --with-refund --json`, and allow anonymous OSS pulls of the promoted multi-arch tag | `.github/workflows/docker-publish.yml`, `node examples/tour.ts --strict --refund`, `node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY" --with-refund --json` |
+
+## Emitted release verification artifacts
+
+Release verification writes four concrete artifacts tied to the tested commit. Inspect these files and workflow summaries before promoting a release tag.
+
+| Artifact | Producer | Recorded contents |
+| --- | --- | --- |
+| `VERDICT.json` | `pnpm verify <suite>` via `scripts/verify/verdict.ts` (schema `1`) | `suite`, `runid`, `startedAt`, `finishedAt`, `git` (`sha` and `dirty`), `node`, `postgres`, `databases` (`created`, `dropped`, `kept`), `steps[]` (`suite`, `name`, `command`, `exitCode`, `durationMs`, `status`, `reason`, `required`, `log`), `overall` (`pass`, `fail`, or `incomplete`), and `exitCode`. |
+| `REPORT.md` | `pnpm verify <suite>` via `scripts/verify/verdict.ts` | Redacted Markdown summary of passed, failed, and skipped step counts, the per-step results table, failing log tails, and rerun commands. |
+| `provider-matrix.json` | `node scripts/verify/stripe-sandbox-harness.ts --simulate --out <file>` and `pnpm verify money` (`archway.provider-matrix/v1`) | `schema`, `commit`, `generatedAt`, `backing` (`in-process` or `postgres+in-process`), `status`, `missing[]`, and `entries[]` (`commit`, `adapterVersion`, `provider`, `scenario`, `executedAt`, `terminalProviderState`, `finalLocalState`, `status`, `backing`). Refuses to write secret-shaped values. |
+| `GITHUB_STEP_SUMMARY` | `.github/workflows/docker-publish.yml` (`verify-prebuilt` job) | Promoted image tag, `GITHUB_SHA`, confirmation of anonymous GHCR pull after `docker logout ghcr.io`, and verified `linux/amd64` and `linux/arm64` digests for `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. |
+
+`pnpm verify contract` also writes JSON conformance reports (`reference-conformance.json`, `storefront-conformance-shop-a.json`, `storefront-conformance-shop-b.json`, and `events-conformance.json`) inside the run output directory.
+
+## Tier 1 offline checks without credentials
 
 Run these commands from the repository root after `pnpm install --frozen-lockfile`. None of them requires PostgreSQL, network access, or vendor credentials.
 
 | Check | Exact scope | Command |
 | --- | --- | --- |
-| Offline provider matrix | 20 required scenarios across Stripe, Stripe Tax, PayPal Complete Payments, and Braintree against in-process fakes, using `backing: in-process` | `node scripts/verify/stripe-sandbox-harness.ts --simulate` |
+| Offline provider matrix | 21 required scenarios across Stripe (6), Stripe Tax (2), PayPal Complete Payments (6), and Braintree (7) against in-process fakes (`backing` is `in-process`), with the tax-code-honoring Stripe fake enforcing zero tax and zero refund tax reversal on `txcd_00000000` | `node scripts/verify/stripe-sandbox-harness.ts --simulate` |
 | Public reference conformance | 3 rights-cleared Archway cases across 20 steps in `cart-discount-gift-card-tender.json`, `partial-fulfillment-refund-quantities.json`, and `webhook-envelope-hmac.json` | `node conformance/reference/run.ts` |
 | Compatibility matrix currency | Verifies all 584 Query and Mutation root fields in [docs/compatibility-matrix.md](compatibility-matrix.md) against the executable schemas | `node scripts/generate-compatibility-matrix.ts --check` |
 | Release smoke and tour tests | Offline loopback tests for `scripts/release-smoke.ts`, `examples/tour.ts`, and `examples/storefront-graphql/cart-checkout.ts`, including `@idempotent(key: $key)` on `refundCreate` | `node --test scripts/release-smoke.test.ts scripts/tour.test.ts` |
-| Three end-to-end example tests | 15 loopback contract tests for `examples/shopify-app-webhook-loop`, `examples/storefront-to-refund`, and `examples/shopify-import-rehearsal` | `node --test examples/shopify-app-webhook-loop/index.test.ts examples/storefront-to-refund/index.test.ts examples/shopify-import-rehearsal/index.test.ts` |
-| CLI package tests | 43 tests for `@archway/commerce-cli`, including zero-install startup checks in `packages/cli/src/standalone.test.ts` | `pnpm --filter @archway/commerce-cli test` |
-| Verification runner tests | 32 unit tests for `scripts/verify/stripe-sandbox-harness.ts`, `scripts/verify/provider-matrix-harness.ts`, suite planners, safety guards, and verdicts | `node --test scripts/verify/stripe-sandbox-harness.test.ts scripts/verify/suites/suites.test.ts scripts/verify/cli.test.ts scripts/verify/safety.test.ts scripts/verify/verdict.test.ts scripts/verify/db-lifecycle.test.ts` |
+| Three end-to-end example tests | 24 loopback contract tests for `examples/shopify-app-webhook-loop` (8 tests), `examples/storefront-to-refund` (13 tests), and `examples/shopify-import-rehearsal` (3 tests, including real `archway.migration.v1` canonical NDJSON parser validation) | `node --test examples/shopify-app-webhook-loop/index.test.ts examples/storefront-to-refund/index.test.ts examples/shopify-import-rehearsal/index.test.ts` |
+| CLI package tests | Unit and standalone startup tests for `@archway/commerce-cli`, including zero-install checks in `packages/cli/src/standalone.test.ts` | `pnpm --filter @archway/commerce-cli test` |
+| Verification runner tests | Unit tests for `scripts/verify/stripe-sandbox-harness.ts`, `scripts/verify/provider-matrix-harness.ts`, suite planners, safety guards, and verdicts | `node --test scripts/verify/stripe-sandbox-harness.test.ts scripts/verify/suites/suites.test.ts scripts/verify/cli.test.ts scripts/verify/safety.test.ts scripts/verify/verdict.test.ts scripts/verify/db-lifecycle.test.ts` |
 | Typecheck and static guardrails | CI TypeScript compilation, migration safety, environment classification, money arithmetic baseline, and clean-export checks | `pnpm exec tsc -p tsconfig.ci.json` and `pnpm check:guardrails` |
 | Fast verification suite | Runs typecheck, migration order, money arithmetic, and no-database unit tests with `DATABASE_URL` unset | `pnpm verify fast` |
 
 ### Offline provider matrix scenarios
 
-`scripts/verify/provider-matrix-harness.ts` runs 20 required in-process scenarios and writes an `archway.provider-matrix/v1` JSON report when passed `--out <file>`. The runner fails closed when any required scenario is missing, fails, or writes a secret-shaped value.
+`scripts/verify/provider-matrix-harness.ts` runs 21 required in-process scenarios and writes an `archway.provider-matrix/v1` JSON report when passed `--out <file>`. The runner fails closed when any required scenario is missing, fails, or writes a secret-shaped value.
 
-- Stripe has 6 scenarios: `manual-capture-partial`, `void-authorization`, `refund-partial-idempotent`, `decline-classified`, `lost-response-reconciles`, and `webhook-signature`.
-- Stripe Tax has 2 scenarios: `calculate-record-reverse` and `mixed-taxable-non-taxable-refund`. The mixed scenario verifies that `variants.taxable=false` resolves to `txcd_00000000` through `src/tax/product-tax-code.ts`, keeps the taxable sibling code on the wire, and records negative tax on refund reversal.
-- PayPal Complete Payments has 6 scenarios: `auto-capture-partial-refund`, `manual-capture-partial`, `void-and-expiry`, `lost-write-converges`, `webhook-verify-normalize`, and `address-agreement-and-pending-refund-failure`. The sixth scenario checks `SET_PROVIDED_ADDRESS` mismatch refusal, `NO_SHIPPING` for digital orders, `PAYMENT.REFUND.PENDING` and `PAYMENT.REFUND.FAILED` normalization, and refund status refresh.
-- Braintree has 6 scenarios: `authorize-capture-refund`, `void-and-decline`, `three-d-secure-gate`, `lost-response-converges`, `webhook-verify-normalize`, and `lost-settled-refund-recovers`. The sixth scenario verifies recovery of a timed-out settled refund through parent `refundIds` and `rf_<hash>` order ID correlation without creating a duplicate refund.
+- Stripe runs 6 scenarios. They are `manual-capture-partial`, `void-authorization`, `refund-partial-idempotent`, `decline-classified`, `lost-response-reconciles`, and `webhook-signature`.
+- Stripe Tax runs 2 scenarios. They are `calculate-record-reverse` and `mixed-taxable-non-taxable-refund`. The mixed scenario verifies that `variants.taxable=false` resolves to `txcd_00000000` through `src/tax/product-tax-code.ts`, keeps the taxable sibling code on the wire, charges zero simulated tax on the exempt line, and reverses zero simulated tax when refunding the exempt line.
+- PayPal Complete Payments runs 6 scenarios. They are `auto-capture-partial-refund`, `manual-capture-partial`, `void-and-expiry`, `lost-write-converges`, `webhook-verify-normalize`, and `address-agreement-and-pending-refund-failure`.
+- Braintree runs 7 scenarios. They are `authorize-capture-refund`, `void-and-decline`, `three-d-secure-gate`, `lost-response-converges`, `webhook-verify-normalize`, `lost-settled-refund-recovers`, and `unrelated-external-refund-not-adopted`.
 
 ### Machine-generated compatibility matrix counts
 
@@ -35,57 +59,85 @@ Regenerate [docs/compatibility-matrix.md](compatibility-matrix.md) with `node sc
 
 | API | `implemented` | `conditionally_supported` | `explicitly_refused` | `schema_only` | Total |
 | --- | --- | --- | --- | --- | --- |
-| Storefront | 54 | 3 | 18 | 0 | 75 |
-| Admin GraphQL | 445 | 10 | 0 | 0 | 455 |
+| Storefront | 46 | 11 | 18 | 0 | 75 |
+| Admin GraphQL | 387 | 68 | 0 | 0 | 455 |
 | Customer Account | 21 | 2 | 31 | 0 | 54 |
-| All APIs | 520 | 15 | 49 | 0 | 584 |
+| All APIs | 454 | 81 | 49 | 0 | 584 |
 
-## PostgreSQL 18 checks without vendor credentials
+## Tier 2 PostgreSQL 18 integration and upgrade recovery
 
 Point `DATABASE_URL` at a local loopback PostgreSQL 18 server. None of these commands requires Stripe, PayPal, or Braintree credentials.
 
-- Set `DATABASE_URL` and run `node scripts/verify/stripe-sandbox-harness.ts --simulate --out <file>` to run all 21 provider matrix scenarios. Setting `DATABASE_URL` adds the PostgreSQL-backed `stripe-tax/checkout-refund-postgres` scenario under `backing: postgres+in-process`. That scenario executes 8 checks across checkout, order payment, and single tax reversal in a throwaway database.
-- Run `pnpm verify money` to execute money, order, refund, return, and subscription tests, the 21-scenario provider matrix in `provider-matrix.json`, `src/money/property.test.ts`, and seeded database invariants against a throwaway PostgreSQL 18 database.
-- Run `pnpm verify release` to run `fast`, `money`, `contract`, `db`, and `ui` when Chromium is installed, and emit `VERDICT.json` and `REPORT.md`. Run `pnpm verify --list` to inspect all suite names.
+- Set `DATABASE_URL` and run `node scripts/verify/stripe-sandbox-harness.ts --simulate --out <file>` to run all 22 provider matrix scenarios under `postgres+in-process` backing. Setting `DATABASE_URL` adds `stripe-tax/checkout-refund-postgres` and switches both `braintree/lost-settled-refund-recovers` and `braintree/unrelated-external-refund-not-adopted` to `postgres` backing against `braintreeGateway` and `pollBraintreeTransactions` in throwaway PostgreSQL 18 databases.
+- Run `pnpm verify money` to execute money, order, refund, return, taxability, PayPal async refund, Braintree refund recovery, and subscription tests, the 22-scenario provider matrix in `provider-matrix.json`, `src/money/property.test.ts`, and seeded database invariants against a throwaway PostgreSQL 18 database.
+- Run `pnpm verify db` and `node scripts/runtime-proof.ts` to verify forced tenant RLS under `commerce_app`, migration idempotency, upgrade recovery of pre-existing pending PayPal refunds and Braintree operations, and backup-restore total equality.
+- Run `pnpm verify release` to run `fast`, `money`, `contract`, `db`, and `ui` (when Chromium is installed) and emit `VERDICT.json` and `REPORT.md`. Run `pnpm verify --list` to inspect all suite names.
 
-## Checks against a running local engine
-
-Start a disposable demo stack with `./scripts/quickstart.sh --prebuilt` or `./scripts/quickstart.sh`, then export the printed `ARCHWAY_OWNER_KEY`.
-
-Run the strict release smoke with refund verification:
-
-```sh
-node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY" --with-refund --json
-```
-
-`scripts/release-smoke.ts` fails closed on `/health`, `/ready`, discovery, `/playground`, and the Admin UI. It then verifies Storefront catalog selection, cart creation, `WELCOME10`, `DEMO-GIFT-CARD-2026`, zero-balance GET review and POST confirmation, receipt order number extraction, exact Admin GraphQL order lookup with `PAID`, and `refundCreate` with `@idempotent(key: $key)`.
-
-Run the strict zero-key quickstart tour:
-
-```sh
-ARCHWAY_OWNER_KEY="$ARCHWAY_OWNER_KEY" node examples/tour.ts --strict
-```
-
-`examples/tour.ts --strict` fails closed when `/ready` does not answer HTTP 200 with `ok=true`. It also fails closed when checkout skips explicit POST confirmation, omits an order number, or disagrees with Admin GraphQL.
-
-Run the three end-to-end example scripts against the disposable demo shop:
-
-```sh
-node examples/shopify-app-webhook-loop/index.ts
-node examples/storefront-to-refund/index.ts
-node examples/shopify-import-rehearsal/index.ts
-```
-
-## Checks that require vendor credentials or private fixtures
+## Tier 3 live provider sandbox qualification
 
 These checks do not run in offline CI and fail closed when their required inputs are absent. Do not cite them as passed for a commit unless you ran them on that commit and archived the redacted output.
 
 | Check | Required inputs | Behavior when inputs are absent | Command |
 | --- | --- | --- | --- |
-| Stripe L4 test-mode scenarios | `STRIPE_SECRET_KEY=sk_test_...`, `ARCHWAY_VALIDATION=<runid>`, network access, and local PostgreSQL 18 for the suite | Refuses to run with exit code 2 without sending a request. Also refuses any `sk_live_` or `rk_live_` key in the environment or `.env`. | `pnpm verify stripe-sandbox` or `node scripts/verify/stripe-sandbox-harness.ts --scenario <name>` |
+| Stripe L4 test-mode scenarios | `STRIPE_SECRET_KEY=sk_test_...`, `ARCHWAY_VALIDATION=<runid>`, network access, and local PostgreSQL 18 for the suite | Refuses to run with exit code 2 without sending a request. Refuses any `sk_live_` or `rk_live_` key in the environment or `.env`. | `pnpm verify stripe-sandbox` or `node scripts/verify/stripe-sandbox-harness.ts --scenario <name>` |
 | Vendor sandbox connectivity and deep reads | Sandbox credentials per provider in the environment | Without flags, inspects variable names locally without calling vendors. `--check` and `--deep` contact only configured sandboxes and refuse live credentials. | `pnpm verify:sandboxes`, `pnpm verify:sandboxes --check`, `pnpm verify:sandboxes --deep` |
-| Recorded Shopify oracle conformance | Private oracle directory in `ARCHWAY_ORACLE_DIR` plus a seeded local engine | Reports `SKIPPED` when `ARCHWAY_ORACLE_DIR` is unset. Passing `--require-oracle` exits non-zero. | `ARCHWAY_ORACLE_DIR=<dir> node conformance/run.ts --require-oracle` |
+| Recorded Shopify oracle conformance | Private oracle directory in `ARCHWAY_ORACLE_DIR` plus a seeded local engine | Reports `SKIPPED` when `ARCHWAY_ORACLE_DIR` is unset. Passing `--require-oracle`, `--strict-oracle`, or `ARCHWAY_RELEASE_QUALIFICATION=1` exits non-zero. | `ARCHWAY_ORACLE_DIR=<dir> node conformance/run.ts --require-oracle` or `ARCHWAY_RELEASE_QUALIFICATION=1 pnpm verify contract` |
 
 The 9 Stripe L4 test-mode scenarios in `scripts/verify/stripe-sandbox-harness.ts` are `checkout`, `apple-pay-domain`, `webhooks`, `edit-refund`, `disputes`, `subscriptions`, `tax-refund`, `recover`, and `giftcards`. Every created Stripe object carries `metadata.archway_validation=<runid>`.
 
-See [docs/payments-release-runbook.md](payments-release-runbook.md) for sandbox preflight checklists, live-payment guards, and rollback procedures. See [conformance/COVERAGE.md](../conformance/COVERAGE.md) for Storefront fixture provenance and oracle coverage totals.
+## Tier 4 native multi-arch GHCR candidate verification
+
+`.github/workflows/docker-publish.yml` builds candidate `linux/amd64` and `linux/arm64` digests for both the engine and Merchant Admin images on native runners (`ubuntu-latest` and `ubuntu-24.04-arm`). Before `publish` promotes the multi-arch manifest list, `verify-candidate` pulls each platform's candidate digests with workflow credentials (`packages: read`) on its native runner, confirms the image architecture, boots PostgreSQL 18 with forced tenant RLS, and runs `scripts/runtime-proof.ts`, `examples/tour.ts --strict --refund`, `scripts/release-smoke.ts --with-refund --json`, and `packages/cli/src/cli.ts doctor --demo`.
+
+After `publish` promotes the multi-arch tag, `verify-prebuilt` runs `docker logout ghcr.io` on `ubuntu-latest` with no GHCR login step to verify anonymous OSS pulls of the promoted tag. It repeats the runtime proof, strict tour with `--refund`, release smoke, and doctor checks, then writes both platform digests for both images and `GITHUB_SHA` to `GITHUB_STEP_SUMMARY`.
+
+Run the strict zero-key quickstart tour with refund cleanup against a booted candidate stack.
+
+```sh
+ARCHWAY_OWNER_KEY="$ARCHWAY_OWNER_KEY" node examples/tour.ts --strict --refund
+```
+
+`examples/tour.ts --strict --refund` validates Admin credentials before creating an order, fails closed when `/ready` does not answer HTTP 200 with `ok=true`, verifies explicit POST confirmation, receipt order number extraction, and Admin GraphQL `PAID` agreement, and refunds the demo order back to `DEMO-GIFT-CARD-2026` so the gift card balance stays intact for subsequent checks.
+
+Run the strict release smoke with refund verification against the booted candidate stack.
+
+```sh
+node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY" --with-refund --json
+```
+
+`scripts/release-smoke.ts` fails closed on `/health`, `/ready`, discovery API version currency, `/playground`, and the Admin UI. It then verifies Storefront catalog selection, cart creation, `WELCOME10`, `DEMO-GIFT-CARD-2026`, zero-balance GET review with a signed confirmation token, POST confirmation, receipt order number extraction, exact Admin GraphQL order lookup with `PAID`, and `refundCreate` with `@idempotent(key: $key)`, matching currency, and exact refunded minor units.
+
+Run the three end-to-end developer and migration examples against the disposable demo shop.
+
+```sh
+ARCHWAY_WEBHOOKS_ALLOW_HTTP=1 node examples/shopify-app-webhook-loop/index.ts
+node examples/storefront-to-refund/index.ts
+node examples/shopify-import-rehearsal/index.ts
+```
+
+## Eleven-step merchant rehearsal checklist
+
+Before migrating an operating Shopify store, run this complete 11-step rehearsal on a disposable staging shop configured with your target payment, tax, and shipping sandboxes. Archive the redacted `VERDICT.json`, `REPORT.md`, and `provider-matrix.json` outputs before switching traffic.
+
+| Step | Rehearsal action | Verification command or workflow | Pass criterion |
+| --- | --- | --- | --- |
+| 1 | Install and configure a store | Run `./scripts/quickstart.sh --prebuilt` (or deploy [deploy/vps](../deploy/vps/README.md) or [deploy/render](../deploy/render/README.md)), run `node scripts/runtime-proof.ts`, and run `pnpm archway doctor`. | `/health` and `/ready` return HTTP `200`, `runtime-proof.ts` proves forced RLS under `commerce_app`, and `archway doctor` reports zero errors. |
+| 2 | Import a representative Shopify catalog and historical orders | Run `node examples/shopify-import-rehearsal/index.ts` on staging, then run `node scripts/import-shopify/cli.ts` against your store export. | Imported product counts, variant counts, inventory levels, historical order totals, and historical refunded totals match source fixtures to the exact cent, and imported customers move from `DISABLED` to `INVITED`. |
+| 3 | Configure payments, taxes, shipping, and notifications | Save per-shop sandbox credentials under Merchant Admin **Settings > Archway Commerce > Payment provider credentials**, then configure **Settings > Payments**, **Settings > Taxes and duties**, **Settings > Shipping and delivery**, and **Settings > Notifications**. Verify cron scheduling per [deploy/render/README.md](../deploy/render/README.md#run-scheduled-jobs). | Provider capability checks show supported routes, test connections succeed, and `ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` live loopback or HTTPS webhook verification passes. |
+| 4 | Sell physical and digital products | Place one order containing a shippable physical variant and one containing a non-shippable digital variant through Storefront GraphQL and hosted checkout. | Physical order creates an open fulfillment order with a validated shipping address. Digital order skips shipping requirements and completes cleanly. |
+| 5 | Complete discounted taxable and exempt purchases | Create a cart with one taxable variant (`taxable=true`), one exempt variant (`taxable=false`, mapped to `txcd_00000000`), and a targeted discount code, then complete checkout under Stripe Tax. | Stripe Checkout receives exact Wasm net-line amounts. Taxable line incurs tax, exempt line incurs zero tax, and Wasm, Stripe receipt, order lines, and tax liability report agree to the cent. |
+| 6 | Redeem gift cards and store credit | Run `node examples/storefront-to-refund/index.ts` (zero-balance gift card) and place a split-tender order combining store credit or gift card with a test card. | Opening `checkoutUrl` via GET never spends stored value. Explicit POST confirmation commits the balance once and records exact tender allocations. |
+| 7 | Partially fulfill an order | Fulfill 1 of 2 units on a 2-unit order through Admin GraphQL `fulfillmentCreate` (or Merchant Admin order detail). | Order transitions to `PARTIALLY_FULFILLED` with `remainingQuantity: 1` and `1` unit in a `SUCCESS` fulfillment. |
+| 8 | Cancel the remaining inventory | Cancel and refund the 1 unshipped unit with `refundCreate` (`restockType: "CANCEL"`) and `@idempotent(key: $key)`. | Committed inventory releases by 1 unit, `displayFinancialStatus` becomes `PARTIALLY_REFUNDED`, the 1 shipped unit remains fulfilled, and `currentTotal + totalRefunded = originalTotal`. |
+| 9 | Return and refund shipped goods | Process a return and refund (`restockType: "RETURN"`) for a shipped unit on a separate mixed-taxability order. | Refund settles on the provider, restocked inventory increments once, exempt-line refunds reverse zero tax, and unverified mixed-tax splits raise `TAX_SPLIT_FLAG` on `orders.attention_reason`. |
+| 10 | Reconcile provider payments, tax, stock, and reporting | Open Merchant Admin **Sales over time** (`/reports/sales-over-time`) and **Tax liability** (`/reports/tax-liability`), run `/internal/cron/reconcile-stripe`, and inspect `/settings/payments/reconciliation`. | Captured totals, refunded totals, net taxable sales, tax liability, and inventory adjustments reconcile with zero unresolved discrepancies. |
+| 11 | Recover an interrupted payment and a delayed refund | Exercise a post-capture discrepancy or pending PayPal or Braintree refund in sandbox, run `/internal/cron/replay-stripe-events`, and inspect `/settings/payments/reconciliation` and `archway payments reconciliation list`. | Completed captures never turn into declines, pending refunds converge on settlement, untagged external refunds are never silently adopted, and operator resolution writes an audited trail. |
+
+## Merchant Admin reconciliation queue and CLI workflow
+
+When a payment provider reports a post-capture discrepancy (such as a PayPal capture whose returned shipping address is absent or altered) or an ambiguous untagged refund (Braintree or PayPal), the engine preserves the remote financial identity and queues the operation for operator review instead of silently discarding or guessing ownership. Mixed-tax refund split warnings are tracked separately on the order in `orders.attention_reason` (`TAX_SPLIT_FLAG`), while `/settings/payments/reconciliation` tracks unresolved provider operations (`cm__provider_operations`) and pending refunds (`cm__refunds`).
+
+- **Merchant Admin queue.** Open **Settings > Payments > Reconciliation** (`/settings/payments/reconciliation`) with an owner key to list open `reconciling`, `needs_manual_resolution`, and `unknown` operations, inspect the immutable payment snapshot alongside live provider facts and refund candidates, and record an audited resolution (`confirm`, `refund_or_void`, `bind_candidate`, or `mark_failed`).
+- **CLI workflow.** Run `archway payments reconciliation list` to inspect open operations and refund candidates, then run `archway payments reconciliation resolve --operation-id <id> --resolution <confirm|refund_or_void|bind_candidate|mark_failed> [--provider-reference-id <id>] --reason "<text>"` with an owner key (`cmk_...`). Pass `--provider-reference-id <id>` when `--resolution` is `bind_candidate`, and pass `--idempotency-key <key>` when retrying after a transient failure. Every resolution requires an explicit reason and writes a governance audit record.
+
+See [docs/payments-release-runbook.md](payments-release-runbook.md) for sandbox preflight checklists, live-payment guards, reconciliation resolution rules, and rollback procedures. See [conformance/COVERAGE.md](../conformance/COVERAGE.md) for Storefront fixture provenance and oracle coverage totals.

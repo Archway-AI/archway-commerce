@@ -38,8 +38,9 @@ test("quickstart.sh prints usage on --help and exits 2 on unknown options", () =
   for (const shell of SHELLS) {
     const help = spawnSync(shell, [QUICKSTART_SH, "--help"], { encoding: "utf8" });
     assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--mcp\]/);
+    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--mcp\] \[--allow-legacy-image\]/);
     assert.match(help.stdout, /--mcp\s+Also mint a 30-day agent key/);
+    assert.match(help.stdout, /--allow-legacy-image\s+Permit HTTP 404 from \/ready/);
 
     const bad = spawnSync(shell, [QUICKSTART_SH, "--nope"], { encoding: "utf8" });
     assert.equal(bad.status, 2);
@@ -269,10 +270,18 @@ test("print_mcp_config escapes JSON strings including control chars, resolves no
   }
 });
 
-test("quickstart.sh treats a 404 from /ready as an older image tag, still prints the owner key, and exits 0", () => {
+test("quickstart.sh requires HTTP 200 from /ready by default and fails clearly on 404", () => {
   const run = runQuickstartWithStubs(["--prebuilt"], FILLED_ENV, "404");
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /\/ready \(HTTP 404\)/);
+  assert.match(run.stderr, /--allow-legacy-image/);
+  assert.doesNotMatch(run.stdout, /Demo owner key/);
+});
+
+test("quickstart.sh permits /ready 404 only when --allow-legacy-image is explicitly passed", () => {
+  const run = runQuickstartWithStubs(["--prebuilt", "--allow-legacy-image"], FILLED_ENV, "404");
   assert.equal(run.status, 0, run.stdout + run.stderr);
-  assert.match(run.stdout, /\/ready returned 404 \(not included in this image tag\)/);
+  assert.match(run.stdout, /\/ready returned 404 \(permitted via --allow-legacy-image\)/);
   assert.match(run.stdout, new RegExp(`Demo owner key: +${OWNER_KEY}$`, "m"));
   assert.match(run.stdout, /Storefront GraphQL: +http:\/\/127\.0\.0\.1:4318\/api\/2026-10\/graphql\.json$/m);
   assert.match(run.stdout, /Discovery: +not available in this image tag$/m);
@@ -280,11 +289,13 @@ test("quickstart.sh treats a 404 from /ready as an older image tag, still prints
   assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
 });
 
-test("quickstart.sh fails with the PostgreSQL hint when /ready returns 503", () => {
-  const run = runQuickstartWithStubs([], FILLED_ENV, "503");
-  assert.equal(run.status, 1, run.stdout + run.stderr);
-  assert.match(run.stderr, /\/ready returned HTTP 503, so it cannot reach PostgreSQL/);
-  assert.doesNotMatch(run.stdout, /Demo owner key/);
+test("quickstart.sh fails with the PostgreSQL hint when /ready returns 503 even with --allow-legacy-image", () => {
+  for (const args of [[], ["--allow-legacy-image"]]) {
+    const run = runQuickstartWithStubs(args, FILLED_ENV, "503");
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stderr, /\/ready returned HTTP 503, so it cannot reach PostgreSQL/);
+    assert.doesNotMatch(run.stdout, /Demo owner key/);
+  }
 });
 
 test("quickstart.sh --prebuilt keeps --prebuilt in the MCP next step", () => {

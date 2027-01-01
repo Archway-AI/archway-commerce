@@ -14,12 +14,14 @@ type MockMode =
   | "checkout_503"
   | "unexpected_get_303"
   | "external_post_redirect_303"
+  | "discovery_2025"
   | "ready_404"
   | "ready_not_ok"
   | "checkout_200_no_form"
   | "receipt_missing_order_name"
   | "admin_wrong_order"
-  | "admin_null_financial_status";
+  | "admin_null_financial_status"
+  | "refund_mismatch";
 
 type MockServerHandle = {
   baseUrl: string;
@@ -117,7 +119,7 @@ async function startMockEngine(
       requests.push({ method, path });
       sendJson(res, 200, {
         service: "archway-commerce",
-        apiVersion: "2026-10",
+        apiVersion: mode === "discovery_2025" ? "2025-01" : "2026-10",
         endpoints: {
           health: "/health",
           ready: "/ready",
@@ -125,6 +127,35 @@ async function startMockEngine(
           adminGraphql: "/admin/api/2026-10/graphql.json",
         },
       });
+      return;
+    }
+
+    if (method === "GET" && path === "/admin/v1/me") {
+      const auth = String(req.headers.authorization ?? "");
+      requests.push({ method, path, authHeader: auth });
+      if (auth !== `Bearer ${expectedAdminKey}`) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      sendJson(res, 200, { orgId: "00000000-0000-4000-8000-000000000001" });
+      return;
+    }
+
+    if (method === "GET" && /^\/admin\/v1\/orgs\/00000000-0000-4000-8000-000000000001\/orders\/\d+$/.test(path)) {
+      const auth = String(req.headers.authorization ?? "");
+      requests.push({ method, path, authHeader: auth, operation: "adminRestOrder" });
+      if (auth !== `Bearer ${expectedAdminKey}`) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+      if (!orderPlaced) {
+        sendJson(res, 404, { error: "order not found" });
+        return;
+      }
+      const orderPayload = mode === "admin_wrong_order"
+        ? { id: "ord-500999", legacyId: "500999", name: "#999" }
+        : { id: "ord-500001", legacyId: "500001", name: receiptOrderName };
+      sendJson(res, 200, { order: orderPayload });
       return;
     }
 
@@ -317,38 +348,65 @@ async function startMockEngine(
 
     if (method === "POST" && path === "/admin/api/2026-10/graphql.json") {
       const key = String(req.headers["x-shopify-access-token"] ?? "");
-      requests.push({ method, path, authHeader: key, operation: "adminOrders" });
+      const body = JSON.parse(await readBody(req)) as { query: string; variables?: Record<string, unknown> };
       if (key !== expectedAdminKey) {
+        requests.push({ method, path, authHeader: key, operation: "adminUnauthorized" });
         sendJson(res, 401, { errors: "[API] Invalid API key or access token" });
         return;
       }
-      const adminNodes = !orderPlaced
-        ? []
+      if (body.query.includes("orders(")) {
+        sendJson(res, 400, { errors: [{ message: "bounded orders() list scan must not be used" }] });
+        return;
+      }
+      if (body.query.includes("refundCreate")) {
+        requests.push({ method, path, authHeader: key, operation: "adminRefund" });
+        const refundedMoney = mode === "refund_mismatch"
+          ? { amount: "0.01", currencyCode: "USD" }
+          : { amount: "27.50", currencyCode: "CAD" };
+        sendJson(res, 200, {
+          data: {
+            refundCreate: {
+              refund: { totalRefundedSet: { shopMoney: refundedMoney } },
+              userErrors: [],
+            },
+          },
+        });
+        return;
+      }
+      requests.push({ method, path, authHeader: key, operation: "adminOrderById" });
+      const adminOrder = !orderPlaced
+        ? null
         : mode === "admin_wrong_order"
-          ? [{
+          ? {
             id: "gid://shopify/Order/500999",
             legacyResourceId: "500999",
             name: "#999",
             displayFinancialStatus: "PAID",
             totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
-          }]
+            totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+            lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+          }
           : mode === "admin_null_financial_status"
-            ? [{
+            ? {
               id: "gid://shopify/Order/500001",
               legacyResourceId: "500001",
               name: receiptOrderName,
               displayFinancialStatus: null,
               totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
-            }]
-            : [{
+              totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+              lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+            }
+            : {
               id: "gid://shopify/Order/500001",
               legacyResourceId: "500001",
               name: receiptOrderName,
               displayFinancialStatus: "PAID",
               totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
-            }];
+              totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+              lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+            };
       sendJson(res, 200, {
-        data: { orders: { nodes: adminNodes } },
+        data: { order: adminOrder },
         extensions: {
           cost: {
             requestedQueryCost: 12,
@@ -475,7 +533,8 @@ describe("examples/tour.ts", () => {
       assert.equal(run.stdout.includes(ownerKey), false, "must never print ARCHWAY_OWNER_KEY");
       assert.equal(run.stderr.includes(ownerKey), false, "must never print ARCHWAY_OWNER_KEY to stderr");
       assert.equal(run.stdout.includes(storefrontToken), false, "must never print storefront token");
-      assert.ok(mock.requests.some((r) => r.operation === "adminOrders" && r.authHeader === ownerKey));
+      assert.ok(mock.requests.some((r) => r.operation === "adminRestOrder"));
+      assert.ok(mock.requests.some((r) => r.operation === "adminOrderById" && r.authHeader === ownerKey));
     } finally {
       await mock.close();
     }
@@ -618,18 +677,38 @@ describe("examples/tour.ts", () => {
     }
   });
 
-  test("strict mode fails closed on non-200 /ready, skipped checkout, missing order number, missing owner key, or Admin GraphQL order mismatch", async () => {
+  test("strict mode fails closed BEFORE creating any cart or order on missing/invalid owner key or wrong apiVersion, and on later mismatches", async () => {
     const ownerKey = "cmk_strict_fail_owner_key";
+    const preflightCases: { name: string; mode: MockMode; key?: string; expectedError: RegExp }[] = [
+      { name: "missing owner key before any request", mode: "happy", key: undefined, expectedError: /requires ARCHWAY_OWNER_KEY/ },
+      { name: "invalid owner key rejected at /admin/v1/me before cartCreate", mode: "happy", key: "cmk_wrong_owner_key", expectedError: /GET \/admin\/v1\/me answered HTTP 401/ },
+      { name: "discovery apiVersion 2025-01 before cartCreate", mode: "discovery_2025", key: ownerKey, expectedError: /apiVersion="2025-01", expected "2026-10"/ },
+      { name: "ready 404 before cartCreate", mode: "ready_404", key: ownerKey, expectedError: /GET \/ready answered HTTP 404/ },
+      { name: "ready missing ok=true before cartCreate", mode: "ready_not_ok", key: ownerKey, expectedError: /readiness check did not return ok=true/ },
+    ];
+    for (const c of preflightCases) {
+      const mock = await startMockEngine(c.mode, ownerKey);
+      try {
+        const run = await runScript(TOUR_SCRIPT, ["--strict"], {
+          ARCHWAY_API_URL: mock.baseUrl,
+          ADMIN_BASE_URL: "http://127.0.0.1:3713",
+          ...(c.key ? { ARCHWAY_OWNER_KEY: c.key } : {}),
+        });
+        assert.equal(run.code, 1, `${c.name}: expected exit 1, got ${run.code}`);
+        assert.match(run.stderr, c.expectedError, c.name);
+        assert.equal(mock.requests.some((r) => r.operation === "cartCreate" || r.path.startsWith("/checkouts/")), false, `${c.name}: must NOT create cart or place order`);
+      } finally {
+        await mock.close();
+      }
+    }
+
     const cases: { name: string; mode: MockMode; withOwnerKey: boolean; expectedError: RegExp; useEnv?: boolean }[] = [
-      { name: "ready 404", mode: "ready_404", withOwnerKey: true, expectedError: /GET \/ready answered HTTP 404/ },
-      { name: "ready missing ok=true", mode: "ready_not_ok", withOwnerKey: true, expectedError: /readiness check did not return ok=true/ },
       { name: "depleted gift card fails closed", mode: "depleted_empty", withOwnerKey: true, expectedError: /Checkout cannot complete with \$0 due/ },
       { name: "partial gift card leaves balance due", mode: "depleted_partial_503", withOwnerKey: true, expectedError: /Checkout cannot complete with \$0 due/, useEnv: true },
       { name: "external redirect on POST instead of $0 receipt", mode: "external_post_redirect_303", withOwnerKey: true, expectedError: /redirected to unexpected URL/ },
       { name: "HTTP 200 page without confirm_token form", mode: "checkout_200_no_form", withOwnerKey: true, expectedError: /confirm_token/ },
       { name: "missing order number on thank-you page", mode: "receipt_missing_order_name", withOwnerKey: true, expectedError: /concrete order number/ },
-      { name: "missing owner key skips Admin verification", mode: "happy", withOwnerKey: false, expectedError: /requires ARCHWAY_OWNER_KEY/ },
-      { name: "Admin GraphQL returns a different order (no fallback to nodes[0])", mode: "admin_wrong_order", withOwnerKey: true, expectedError: /Admin GraphQL did not return order #101 \(returned: #999\)/ },
+      { name: "direct Admin lookup returns a different order", mode: "admin_wrong_order", withOwnerKey: true, expectedError: /did not return order #101 \(returned: #999\)/ },
     ];
     for (const c of cases) {
       const mock = await startMockEngine(c.mode, ownerKey);
@@ -650,6 +729,47 @@ describe("examples/tour.ts", () => {
       } finally {
         await mock.close();
       }
+    }
+  });
+
+  test("--refund and --cleanup refund the placed order cleanly and fail closed on refund mismatch or missing owner key", async () => {
+    const ownerKey = "cmk_cleanup_owner_key_secret";
+    for (const flag of ["--refund", "--cleanup"]) {
+      const mock = await startMockEngine("happy", ownerKey);
+      try {
+        const run = await runScript(TOUR_SCRIPT, [flag], {
+          ARCHWAY_API_URL: mock.baseUrl,
+          ADMIN_BASE_URL: "http://127.0.0.1:3713",
+          ARCHWAY_OWNER_KEY: ownerKey,
+        });
+        assert.equal(run.code, 0, `${flag}: ${run.stderr}`);
+        assert.match(run.stdout, /6\. Cleanup\s+Refunded 27\.50 CAD back to gift card \.\.\.2026/);
+        assert.ok(mock.requests.some((r) => r.operation === "adminRefund"));
+      } finally {
+        await mock.close();
+      }
+    }
+
+    const noKeyMock = await startMockEngine("happy", ownerKey);
+    try {
+      const noKey = await runScript(TOUR_SCRIPT, ["--cleanup"], { ARCHWAY_API_URL: noKeyMock.baseUrl });
+      assert.equal(noKey.code, 1);
+      assert.match(noKey.stderr, /requires ARCHWAY_OWNER_KEY/);
+      assert.equal(noKeyMock.requests.length, 0);
+    } finally {
+      await noKeyMock.close();
+    }
+
+    const mismatchMock = await startMockEngine("refund_mismatch", ownerKey);
+    try {
+      const mismatch = await runScript(TOUR_SCRIPT, ["--refund"], {
+        ARCHWAY_API_URL: mismatchMock.baseUrl,
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(mismatch.code, 1);
+      assert.match(mismatch.stderr, /Cleanup refund returned 0\.01 USD, expected 27\.50 CAD/);
+    } finally {
+      await mismatchMock.close();
     }
   });
 });

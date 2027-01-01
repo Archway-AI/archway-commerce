@@ -368,6 +368,7 @@ const coreActions = {
   "cm.webhook.retry_delivery": { movesMoney: false },
   "cm.webhook.replay_deliveries": { movesMoney: false },
   "cm.payment.refund": { movesMoney: true, measure: (p) => num(p.amountMinor), measureUnit: "minor", measured: "the refund's amount in currency minor units", resumable: true, showsOnce: true, safe: ["idOrNumber"] },
+  "cm.payment.reconciliation_resolve": { movesMoney: true, resumable: true, safe: ["operationId", "providerReferenceId"] },
   // Subscriptions (lane S): selling plan groups, and what a customer or staff does to a subscription contract. None of them moves money by itself:
   // cancel, pause and skip stop future charges, resume lets them go on, and every charge is Stripe's own renewal.
   "cm.selling_plan_group.create": { movesMoney: false },

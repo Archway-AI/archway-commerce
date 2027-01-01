@@ -8,7 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { writeCart } from "../cart/cart.ts";
 import { availableStoreCreditMinor } from "../customer/store-credit-tender.ts";
 import { withTx } from "../db/client.ts";
-import { carts, checkouts, giftCards, landedCostAccounts, locations, orders, paymentTransactions, shops, storeCreditEntries, storeCreditHolds } from "../db/schema.ts";
+import { carts, checkouts, giftCards, landedCostAccounts, locations, orders, paymentTransactions, shops, shopSettingsRows, storeCreditEntries, storeCreditHolds } from "../db/schema.ts";
 import { issueGiftCard } from "../giftcards/store.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { checkInvariants } from "./invariants.ts";
@@ -421,6 +421,140 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
       assert.deepEqual(await checkInvariants(w.t.pool), []);
     } finally {
       await w.db.update(shops).set({ taxMode: "none" }).where(eq(shops.orgId, w.shop.orgId));
+    }
+  });
+
+  test("100% store credit checkout with nonzero preset and custom tips leaves balance untouched on review, charges exact tip on POST, and rejects tampering", async () => {
+    const email = "sc-nonzero-tip@example.test";
+    const { customerId, accessToken } = await signedInCustomer(w, email, "sc-nztip");
+    await w.ok("POST", `/customers/${customerId}/store-credit/credit`, {
+      creditAmount: { amount: "100.00", currencyCode: "CAD" },
+    }, 200);
+    await w.db.insert(shopSettingsRows).values({
+      orgId: w.shop.orgId,
+      settings: {
+        "checkout.tippingEnabled": "true",
+        "checkout.tippingPresets": "500,1000,1500",
+        "checkout.tippingCustomEnabled": "true",
+        "checkout.tippingMaxBps": "5000",
+      },
+    }).onConflictDoUpdate({
+      target: shopSettingsRows.orgId,
+      set: {
+        settings: {
+          "checkout.tippingEnabled": "true",
+          "checkout.tippingPresets": "500,1000,1500",
+          "checkout.tippingCustomEnabled": "true",
+          "checkout.tippingMaxBps": "5000",
+        },
+      },
+    });
+    try {
+      const app = testApp(w.db, fakeDeps(w.stripe, { paymentsShop: w.shop.orgId, statusLinkSecret: SECRET }));
+      const bare = testApp(w.db, fakeDeps(w.stripe, { paymentsShop: w.shop.orgId, stripe: undefined, stripePublishableKey: undefined, statusLinkSecret: SECRET }));
+      const stripeBefore = w.stripe.sessions.size;
+
+      const presetMade = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+          buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+        },
+      });
+      assert.ok(presetMade.cart);
+      await w.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, presetMade.cart.cart.id)));
+
+      const reviewRes = await app.request(`/checkouts/cn/${presetMade.cart.credentials.token}/tip?key=${presetMade.cart.credentials.key}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ bps: "1000" }).toString(),
+      });
+      assert.equal(reviewRes.status, 200);
+      const reviewHtml = await reviewRes.text();
+      assert.match(reviewHtml, /Review and place your order/);
+      assert.match(reviewHtml, /<dt>Tip<\/dt>/);
+      const form = extractReviewForm(reviewHtml);
+      assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 10000n);
+      assert.deepEqual(
+        await w.db.select().from(storeCreditHolds).where(and(eq(storeCreditHolds.orgId, w.shop.orgId), eq(storeCreditHolds.customerId, customerId))),
+        [],
+      );
+      assert.deepEqual(
+        await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, presetMade.cart.cart.id))),
+        [],
+      );
+      assert.equal(w.stripe.sessions.size, stripeBefore);
+
+      const badBodies: Record<string, string>[] = [
+        { confirm_token: form.confirmToken, bps: "500" },
+        { confirm_token: form.confirmToken, bps: "0" },
+        { confirm_token: form.confirmToken, minor: "400" },
+        { confirm_token: `${form.confirmToken.slice(0, -2)}zz` },
+      ];
+      for (const badBody of badBodies) {
+        const res = await app.request(form.action, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+          body: new URLSearchParams(badBody).toString(),
+        });
+        assert.ok([400, 403, 409].includes(res.status), `expected rejection, got ${res.status}`);
+        assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 10000n);
+      }
+
+      const submit = () => app.request(form.action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: form.confirmToken }).toString(),
+      });
+      const first = await submit();
+      assert.equal(first.status, 303);
+      const repeat = await submit();
+      assert.equal(repeat.status, 303);
+      assert.equal(repeat.headers.get("location"), first.headers.get("location"));
+      assert.equal(w.stripe.sessions.size, stripeBefore);
+
+      const sessionId = new URL(first.headers.get("location")!).searchParams.get("session_id")!;
+      const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.stripeCheckoutSessionId, sessionId)));
+      assert.equal(order.tipMinor, 200n);
+      assert.equal(order.totalMinor, 2700n);
+      assert.equal(order.storeCreditMinor, 2700n);
+      assert.equal(order.capturedMinor, 2700n);
+      assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 7300n);
+
+      const customMade = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+          buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+        },
+      });
+      assert.ok(customMade.cart);
+      await w.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, customMade.cart.cart.id)));
+
+      const customReview = await bare.request(`/checkouts/cn/${customMade.cart.credentials.token}/tip?key=${customMade.cart.credentials.key}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ bps: "custom", minor: "350" }).toString(),
+      });
+      assert.equal(customReview.status, 200);
+      assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 7300n);
+      const customForm = extractReviewForm(await customReview.text());
+      const customConfirm = await bare.request(customForm.action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: customForm.confirmToken }).toString(),
+      });
+      assert.equal(customConfirm.status, 303);
+      const customSid = new URL(customConfirm.headers.get("location")!).searchParams.get("session_id")!;
+      const [customOrder] = await w.db.select().from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.stripeCheckoutSessionId, customSid)));
+      assert.equal(customOrder.tipMinor, 350n);
+      assert.equal(customOrder.totalMinor, 2850n);
+      assert.equal(customOrder.storeCreditMinor, 2850n);
+      assert.equal(customOrder.capturedMinor, 2850n);
+      assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 4450n);
+      assert.deepEqual(await checkInvariants(w.t.pool), []);
+    } finally {
+      await w.db.delete(shopSettingsRows).where(eq(shopSettingsRows.orgId, w.shop.orgId));
     }
   });
 });

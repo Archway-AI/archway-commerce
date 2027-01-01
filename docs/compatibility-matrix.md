@@ -6,8 +6,8 @@ Each Query and Mutation root field of the committed SDL contracts is classified 
 
 | Category | Meaning |
 | --- | --- |
-| `implemented` | Wired to a resolver with no documented runtime fence. |
-| `conditionally_supported` | Wired to a resolver that is bounded by a documented runtime fence (see Workflow and operational parity limits). |
+| `implemented` | Wired to a resolver with no documented runtime fence or argument-level refusal. |
+| `conditionally_supported` | Wired to a resolver that is bounded by a documented runtime fence or explicit argument/input-field refusal (see Workflow and operational parity limits and per-field Detail). |
 | `explicitly_refused` | In the SDL for compatibility. Every call answers `UNSUPPORTED_OPERATION` from `rejectUnsupportedRoots`. |
 | `schema_only` | In the SDL with neither a resolver nor a refusal. The default field resolver answers null, or an error for a non-null field. |
 
@@ -15,10 +15,10 @@ Each Query and Mutation root field of the committed SDL contracts is classified 
 
 | API | `implemented` | `conditionally_supported` | `explicitly_refused` | `schema_only` | total |
 | --- | --- | --- | --- | --- | --- |
-| Storefront | 54 | 3 | 18 | 0 | 75 |
-| Admin GraphQL | 445 | 10 | 0 | 0 | 455 |
+| Storefront | 46 | 11 | 18 | 0 | 75 |
+| Admin GraphQL | 387 | 68 | 0 | 0 | 455 |
 | Customer Account | 21 | 2 | 31 | 0 | 54 |
-| **All APIs** | 520 | 15 | 49 | 0 | 584 |
+| **All APIs** | 454 | 81 | 49 | 0 | 584 |
 
 ## API version aliasing
 
@@ -46,7 +46,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 
 ## Storefront root fields
 
-75 root fields: 54 `implemented`, 3 `conditionally_supported`, 18 `explicitly_refused`, 0 `schema_only`.
+75 root fields: 46 `implemented`, 11 `conditionally_supported`, 18 `explicitly_refused`, 0 `schema_only`.
 
 | Field | Root | Category | Detail |
 | --- | --- | --- | --- |
@@ -86,20 +86,20 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `urlRedirects` | Query | `implemented` | resolver |
 | `cartAttributesUpdate` | Mutation | `implemented` | resolver |
 | `cartBillingAddressUpdate` | Mutation | `implemented` | resolver |
-| `cartBuyerIdentityUpdate` | Mutation | `implemented` | resolver |
+| `cartBuyerIdentityUpdate` | Mutation | `conditionally_supported` | Rejects buyerIdentity.companyLocationId and buyerIdentity.preferences for guest carts. (src/cart/cart.ts) |
 | `cartClone` | Mutation | `implemented` | resolver |
-| `cartCreate` | Mutation | `implemented` | resolver |
-| `cartDeliveryAddressesAdd` | Mutation | `implemented` | resolver |
+| `cartCreate` | Mutation | `conditionally_supported` | Rejects input.sourceName, buyerIdentity.companyLocationId/preferences, delivery.addresses[] with selected: false, oneTimeUse: true, or copyFromCustomerAddressId, and nested lines[].parent. (src/cart/cart.ts) |
+| `cartDeliveryAddressesAdd` | Mutation | `conditionally_supported` | Rejects selected: false, oneTimeUse: true, and address.copyFromCustomerAddressId. (src/cart/cart.ts) |
 | `cartDeliveryAddressesRemove` | Mutation | `implemented` | resolver |
-| `cartDeliveryAddressesReplace` | Mutation | `implemented` | resolver |
-| `cartDeliveryAddressesUpdate` | Mutation | `implemented` | resolver |
+| `cartDeliveryAddressesReplace` | Mutation | `conditionally_supported` | Rejects selected: false, oneTimeUse: true, and address.copyFromCustomerAddressId. (src/cart/cart.ts) |
+| `cartDeliveryAddressesUpdate` | Mutation | `conditionally_supported` | Rejects selected: false, oneTimeUse: true, and address.copyFromCustomerAddressId. (src/cart/cart.ts) |
 | `cartDiscountCodesUpdate` | Mutation | `implemented` | resolver |
 | `cartGiftCardCodesAdd` | Mutation | `implemented` | resolver |
 | `cartGiftCardCodesRemove` | Mutation | `implemented` | resolver |
 | `cartGiftCardCodesUpdate` | Mutation | `implemented` | resolver |
-| `cartLinesAdd` | Mutation | `implemented` | resolver |
-| `cartLinesRemove` | Mutation | `implemented` | resolver |
-| `cartLinesUpdate` | Mutation | `implemented` | resolver |
+| `cartLinesAdd` | Mutation | `conditionally_supported` | Rejects nested lines[].parent; cartLinesUpdate also rejects lines[].viewKey. (src/cart/cart.ts) |
+| `cartLinesRemove` | Mutation | `conditionally_supported` | Rejects viewKeys (Cart line view keys are unavailable). (src/cart/cart.ts) |
+| `cartLinesUpdate` | Mutation | `conditionally_supported` | Rejects nested lines[].parent; cartLinesUpdate also rejects lines[].viewKey. (src/cart/cart.ts) |
 | `cartMetafieldDelete` | Mutation | `implemented` | resolver |
 | `cartMetafieldsSet` | Mutation | `implemented` | resolver |
 | `cartNoteUpdate` | Mutation | `implemented` | resolver |
@@ -128,12 +128,12 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 
 ## Admin GraphQL root fields
 
-455 root fields: 445 `implemented`, 10 `conditionally_supported`, 0 `explicitly_refused`, 0 `schema_only`.
+455 root fields: 387 `implemented`, 68 `conditionally_supported`, 0 `explicitly_refused`, 0 `schema_only`.
 
 | Field | Root | Category | Detail |
 | --- | --- | --- | --- |
-| `abandonedCheckouts` | Query | `implemented` | resolver |
-| `abandonedCheckoutsCount` | Query | `implemented` | resolver |
+| `abandonedCheckouts` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for abandoned checkouts). (src/admin-graphql/abandoned-checkouts.ts) |
+| `abandonedCheckoutsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for abandoned checkouts). (src/admin-graphql/abandoned-checkouts.ts) |
 | `article` | Query | `implemented` | resolver |
 | `articleAuthors` | Query | `implemented` | resolver |
 | `articleTags` | Query | `implemented` | resolver |
@@ -171,24 +171,24 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `customerSegmentMembers` | Query | `implemented` | resolver |
 | `customerSegmentMembership` | Query | `implemented` | resolver |
 | `customers` | Query | `implemented` | resolver |
-| `customersCount` | Query | `implemented` | resolver |
+| `customersCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for counts). (src/admin-graphql/connections.ts) |
 | `deliveryCustomization` | Query | `implemented` | resolver |
 | `deliveryCustomizations` | Query | `implemented` | resolver |
 | `deliveryProfile` | Query | `implemented` | resolver |
 | `deliveryProfiles` | Query | `implemented` | resolver |
 | `discountCodesCount` | Query | `implemented` | resolver |
 | `discountNode` | Query | `implemented` | resolver |
-| `discountNodes` | Query | `implemented` | resolver |
-| `discountNodesCount` | Query | `implemented` | resolver |
+| `discountNodes` | Query | `conditionally_supported` | Rejects savedSearchId (Saved discount searches are unsupported). (src/admin-graphql/automatic-discounts.ts) |
+| `discountNodesCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved discount searches are unsupported). (src/admin-graphql/automatic-discounts.ts) |
 | `discountRedeemCodeBulkCreation` | Query | `implemented` | resolver |
 | `discountRedeemCodeSavedSearches` | Query | `implemented` | resolver |
 | `discountTags` | Query | `implemented` | resolver |
 | `domain` | Query | `implemented` | resolver |
 | `draftOrder` | Query | `implemented` | resolver |
-| `draftOrderAvailableDeliveryOptions` | Query | `implemented` | resolver |
+| `draftOrderAvailableDeliveryOptions` | Query | `conditionally_supported` | Rejects sessionToken and cross-market shipping country mismatches. (src/admin-graphql/draft-orders.ts) |
 | `draftOrderSavedSearches` | Query | `implemented` | resolver |
-| `draftOrders` | Query | `implemented` | resolver |
-| `draftOrdersCount` | Query | `implemented` | resolver |
+| `draftOrders` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for draft orders). (src/admin-graphql/draft-orders.ts) |
+| `draftOrdersCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for draft orders). (src/admin-graphql/draft-orders.ts) |
 | `fileSavedSearches` | Query | `implemented` | resolver |
 | `files` | Query | `implemented` | resolver |
 | `fulfillment` | Query | `implemented` | resolver |
@@ -196,8 +196,8 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `fulfillmentOrders` | Query | `implemented` | resolver |
 | `fulfillmentService` | Query | `implemented` | resolver |
 | `giftCard` | Query | `implemented` | resolver |
-| `giftCards` | Query | `implemented` | resolver |
-| `giftCardsCount` | Query | `implemented` | resolver |
+| `giftCards` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for gift cards). (src/admin-graphql/gift-cards.ts) |
+| `giftCardsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for gift cards). (src/admin-graphql/gift-cards.ts) |
 | `inventoryItem` | Query | `implemented` | resolver |
 | `inventoryItems` | Query | `implemented` | resolver |
 | `inventoryLevel` | Query | `implemented` | resolver |
@@ -207,7 +207,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `inventoryShipment` | Query | `implemented` | resolver |
 | `inventoryShipments` | Query | `implemented` | resolver |
 | `inventoryTransfer` | Query | `implemented` | resolver |
-| `inventoryTransfers` | Query | `implemented` | resolver |
+| `inventoryTransfers` | Query | `conditionally_supported` | Rejects savedSearchId and sortKey: SOURCE_NAME. (src/admin-graphql/inventory-transfers.ts) |
 | `job` | Query | `implemented` | resolver |
 | `location` | Query | `implemented` | resolver |
 | `locationByIdentifier` | Query | `implemented` | resolver |
@@ -238,9 +238,9 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `orderEditSession` | Query | `implemented` | resolver |
 | `orderSavedSearches` | Query | `implemented` | resolver |
 | `orders` | Query | `implemented` | resolver |
-| `ordersCount` | Query | `implemented` | resolver |
+| `ordersCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for counts). (src/admin-graphql/connections.ts) |
 | `page` | Query | `implemented` | resolver |
-| `pages` | Query | `implemented` | resolver |
+| `pages` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for pages). (src/admin-graphql/editorial.ts) |
 | `pagesCount` | Query | `implemented` | resolver |
 | `paymentCustomization` | Query | `implemented` | resolver |
 | `paymentCustomizations` | Query | `implemented` | resolver |
@@ -259,7 +259,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `productVariantsCount` | Query | `implemented` | resolver |
 | `productVendors` | Query | `implemented` | resolver |
 | `products` | Query | `implemented` | resolver |
-| `productsCount` | Query | `implemented` | resolver |
+| `productsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for counts). (src/admin-graphql/connections.ts) |
 | `publicApiVersions` | Query | `implemented` | resolver |
 | `publication` | Query | `implemented` | resolver |
 | `publications` | Query | `implemented` | resolver |
@@ -302,8 +302,8 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `translatableResourcesByIds` | Query | `implemented` | resolver |
 | `urlRedirect` | Query | `implemented` | resolver |
 | `urlRedirectSavedSearches` | Query | `implemented` | resolver |
-| `urlRedirects` | Query | `implemented` | resolver |
-| `urlRedirectsCount` | Query | `implemented` | resolver |
+| `urlRedirects` | Query | `conditionally_supported` | Rejects savedSearchId; urlRedirects also rejects sortKey: RELEVANCE. (src/admin-graphql/navigation.ts) |
+| `urlRedirectsCount` | Query | `conditionally_supported` | Rejects savedSearchId; urlRedirects also rejects sortKey: RELEVANCE. (src/admin-graphql/navigation.ts) |
 | `validation` | Query | `implemented` | resolver |
 | `validations` | Query | `implemented` | resolver |
 | `webPixel` | Query | `implemented` | resolver |
@@ -312,9 +312,9 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `webhookSubscriptions` | Query | `implemented` | resolver |
 | `webhookSubscriptionsCount` | Query | `implemented` | resolver |
 | `appUninstall` | Mutation | `implemented` | resolver |
-| `articleCreate` | Mutation | `implemented` | resolver |
+| `articleCreate` | Mutation | `conditionally_supported` | Rejects inline blog creation input (use an existing blogId). (src/admin-graphql/editorial.ts) |
 | `articleDelete` | Mutation | `implemented` | resolver |
-| `articleUpdate` | Mutation | `implemented` | resolver |
+| `articleUpdate` | Mutation | `conditionally_supported` | Rejects inline blog creation input (use an existing blogId). (src/admin-graphql/editorial.ts) |
 | `backupRegionUpdate` | Mutation | `implemented` | resolver |
 | `blogCreate` | Mutation | `implemented` | resolver |
 | `blogDelete` | Mutation | `implemented` | resolver |
@@ -325,22 +325,22 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `cartTransformCreate` | Mutation | `implemented` | resolver |
 | `cartTransformDelete` | Mutation | `implemented` | resolver |
 | `channelUpdate` | Mutation | `implemented` | resolver |
-| `collectionCreate` | Mutation | `implemented` | resolver |
+| `collectionCreate` | Mutation | `conditionally_supported` | Rejects unlisted CollectionInput fields and unsupported sortOrder values. (src/admin-graphql/customer-collection.ts) |
 | `collectionDelete` | Mutation | `implemented` | resolver |
 | `collectionDuplicate` | Mutation | `implemented` | resolver |
 | `collectionReorderProducts` | Mutation | `implemented` | resolver |
-| `collectionUpdate` | Mutation | `implemented` | resolver |
+| `collectionUpdate` | Mutation | `conditionally_supported` | Rejects redirectNewHandle: true (Automatic redirects are not supported), unlisted CollectionInput fields, and unsupported sortOrder values. (src/admin-graphql/customer-collection.ts) |
 | `customerAddTaxExemptions` | Mutation | `implemented` | resolver |
 | `customerAddressCreate` | Mutation | `implemented` | resolver |
 | `customerAddressDelete` | Mutation | `implemented` | resolver |
 | `customerAddressUpdate` | Mutation | `implemented` | resolver |
-| `customerCreate` | Mutation | `implemented` | resolver |
+| `customerCreate` | Mutation | `conditionally_supported` | Rejects CustomerInput fields outside email, firstName, lastName, locale, note, phone, tags, taxExempt, and taxExemptions. (src/admin-graphql/customer-collection.ts) |
 | `customerEmailMarketingConsentUpdate` | Mutation | `implemented` | resolver |
 | `customerPaymentMethodSendUpdateEmail` | Mutation | `implemented` | resolver |
 | `customerRemoveTaxExemptions` | Mutation | `implemented` | resolver |
 | `customerReplaceTaxExemptions` | Mutation | `implemented` | resolver |
 | `customerSmsMarketingConsentUpdate` | Mutation | `implemented` | resolver |
-| `customerUpdate` | Mutation | `implemented` | resolver |
+| `customerUpdate` | Mutation | `conditionally_supported` | Rejects CustomerInput fields outside email, firstName, lastName, locale, note, phone, tags, taxExempt, and taxExemptions. (src/admin-graphql/customer-collection.ts) |
 | `customerUpdateDefaultAddress` | Mutation | `implemented` | resolver |
 | `deliveryCustomizationActivation` | Mutation | `implemented` | resolver |
 | `deliveryCustomizationCreate` | Mutation | `implemented` | resolver |
@@ -350,11 +350,11 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `deliveryProfileRemove` | Mutation | `implemented` | resolver |
 | `deliveryProfileUpdate` | Mutation | `implemented` | resolver |
 | `discountAutomaticActivate` | Mutation | `implemented` | resolver |
-| `discountAutomaticBasicCreate` | Mutation | `implemented` | resolver |
-| `discountAutomaticBasicUpdate` | Mutation | `implemented` | resolver |
+| `discountAutomaticBasicCreate` | Mutation | `conditionally_supported` | Rejects customerGets.value.discountAmount.appliesOnEachItem: true, non-ALL context, and unlisted discount input fields. (src/admin-graphql/discount-metafields.ts) |
+| `discountAutomaticBasicUpdate` | Mutation | `conditionally_supported` | Rejects customerGets.value.discountAmount.appliesOnEachItem: true, non-ALL context, and unlisted discount input fields. (src/admin-graphql/discount-metafields.ts) |
 | `discountAutomaticBulkDelete` | Mutation | `implemented` | resolver |
-| `discountAutomaticBxgyCreate` | Mutation | `implemented` | resolver |
-| `discountAutomaticBxgyUpdate` | Mutation | `implemented` | resolver |
+| `discountAutomaticBxgyCreate` | Mutation | `conditionally_supported` | Rejects fixed-amount BXGY effect.amount (percentage only) and unlisted customerGets fields. (src/admin-graphql/offers.ts) |
+| `discountAutomaticBxgyUpdate` | Mutation | `conditionally_supported` | Rejects fixed-amount BXGY effect.amount (percentage only) and unlisted customerGets fields. (src/admin-graphql/offers.ts) |
 | `discountAutomaticDeactivate` | Mutation | `implemented` | resolver |
 | `discountAutomaticDelete` | Mutation | `implemented` | resolver |
 | `discountAutomaticFreeShippingCreate` | Mutation | `implemented` | resolver |
@@ -362,13 +362,13 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `discountBulkTagsAdd` | Mutation | `implemented` | resolver |
 | `discountBulkTagsRemove` | Mutation | `implemented` | resolver |
 | `discountCodeActivate` | Mutation | `implemented` | resolver |
-| `discountCodeBasicCreate` | Mutation | `implemented` | resolver |
-| `discountCodeBasicUpdate` | Mutation | `implemented` | resolver |
+| `discountCodeBasicCreate` | Mutation | `conditionally_supported` | Rejects customerGets.value.discountAmount.appliesOnEachItem: true, non-ALL context, and unlisted discount input fields. (src/admin-graphql/discount-metafields.ts) |
+| `discountCodeBasicUpdate` | Mutation | `conditionally_supported` | Rejects customerGets.value.discountAmount.appliesOnEachItem: true, non-ALL context, and unlisted discount input fields. (src/admin-graphql/discount-metafields.ts) |
 | `discountCodeBulkActivate` | Mutation | `implemented` | resolver |
 | `discountCodeBulkDeactivate` | Mutation | `implemented` | resolver |
 | `discountCodeBulkDelete` | Mutation | `implemented` | resolver |
-| `discountCodeBxgyCreate` | Mutation | `implemented` | resolver |
-| `discountCodeBxgyUpdate` | Mutation | `implemented` | resolver |
+| `discountCodeBxgyCreate` | Mutation | `conditionally_supported` | Rejects fixed-amount BXGY effect.amount (percentage only) and unlisted customerGets fields. (src/admin-graphql/offers.ts) |
+| `discountCodeBxgyUpdate` | Mutation | `conditionally_supported` | Rejects fixed-amount BXGY effect.amount (percentage only) and unlisted customerGets fields. (src/admin-graphql/offers.ts) |
 | `discountCodeDeactivate` | Mutation | `implemented` | resolver |
 | `discountCodeDelete` | Mutation | `implemented` | resolver |
 | `discountCodeFreeShippingCreate` | Mutation | `implemented` | resolver |
@@ -378,14 +378,14 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `draftOrderBulkAddTags` | Mutation | `implemented` | resolver |
 | `draftOrderBulkDelete` | Mutation | `implemented` | resolver |
 | `draftOrderBulkRemoveTags` | Mutation | `implemented` | resolver |
-| `draftOrderCalculate` | Mutation | `implemented` | resolver |
+| `draftOrderCalculate` | Mutation | `conditionally_supported` | Rejects unlisted lineItems fields outside variantId, quantity, customAttributes, and priceOverride. (src/admin-graphql/draft-orders.ts) |
 | `draftOrderComplete` | Mutation | `implemented` | resolver |
-| `draftOrderCreate` | Mutation | `implemented` | resolver |
+| `draftOrderCreate` | Mutation | `conditionally_supported` | Rejects unlisted lineItems fields outside variantId, quantity, customAttributes, and priceOverride. (src/admin-graphql/draft-orders.ts) |
 | `draftOrderCreateFromOrder` | Mutation | `implemented` | resolver |
 | `draftOrderDelete` | Mutation | `implemented` | resolver |
 | `draftOrderDuplicate` | Mutation | `implemented` | resolver |
-| `draftOrderInvoicePreview` | Mutation | `implemented` | resolver |
-| `draftOrderUpdate` | Mutation | `implemented` | resolver |
+| `draftOrderInvoicePreview` | Mutation | `conditionally_supported` | Rejects unlisted lineItems fields outside variantId, quantity, customAttributes, and priceOverride. (src/admin-graphql/draft-orders.ts) |
+| `draftOrderUpdate` | Mutation | `conditionally_supported` | Rejects unlisted lineItems fields outside variantId, quantity, customAttributes, and priceOverride. (src/admin-graphql/draft-orders.ts) |
 | `fileCreate` | Mutation | `implemented` | resolver |
 | `fileDelete` | Mutation | `implemented` | resolver |
 | `fileUpdate` | Mutation | `implemented` | resolver |
@@ -395,7 +395,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `fulfillmentOrderAcceptCancellationRequest` | Mutation | `implemented` | resolver |
 | `fulfillmentOrderAcceptFulfillmentRequest` | Mutation | `implemented` | resolver |
 | `fulfillmentOrderClose` | Mutation | `implemented` | resolver |
-| `fulfillmentOrderHold` | Mutation | `implemented` | resolver |
+| `fulfillmentOrderHold` | Mutation | `conditionally_supported` | Rejects fulfillmentHold.notifyMerchant: true (Merchant notification is unsupported). (src/admin-graphql/fulfillment-holds.ts) |
 | `fulfillmentOrderMove` | Mutation | `implemented` | resolver |
 | `fulfillmentOrderRejectCancellationRequest` | Mutation | `implemented` | resolver |
 | `fulfillmentOrderRejectFulfillmentRequest` | Mutation | `implemented` | resolver |
@@ -413,7 +413,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `inventoryAdjustQuantities` | Mutation | `implemented` | resolver |
 | `inventoryBulkToggleActivation` | Mutation | `implemented` | resolver |
 | `inventoryDeactivate` | Mutation | `implemented` | resolver |
-| `inventoryItemUpdate` | Mutation | `implemented` | resolver |
+| `inventoryItemUpdate` | Mutation | `conditionally_supported` | Rejects unlisted InventoryItemInput properties and requires measurement.weight when measurement is provided. (src/admin-graphql/mutations.ts) |
 | `inventoryMoveQuantities` | Mutation | `implemented` | resolver |
 | `inventorySetQuantities` | Mutation | `implemented` | resolver |
 | `inventoryShipmentAddItems` | Mutation | `implemented` | resolver |
@@ -421,7 +421,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `inventoryShipmentCreateInTransit` | Mutation | `implemented` | resolver |
 | `inventoryShipmentDelete` | Mutation | `implemented` | resolver |
 | `inventoryShipmentMarkInTransit` | Mutation | `implemented` | resolver |
-| `inventoryShipmentReceive` | Mutation | `implemented` | resolver |
+| `inventoryShipmentReceive` | Mutation | `conditionally_supported` | Rejects dateReceived and CANCELED receive reasons or bulkReceiveAction. (src/admin-graphql/inventory-transfers.ts) |
 | `inventoryShipmentRemoveItems` | Mutation | `implemented` | resolver |
 | `inventoryShipmentSetBarcode` | Mutation | `implemented` | resolver |
 | `inventoryShipmentSetTracking` | Mutation | `implemented` | resolver |
@@ -462,11 +462,11 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `orderCancel` | Mutation | `implemented` | resolver |
 | `orderCapture` | Mutation | `implemented` | resolver |
 | `orderClose` | Mutation | `implemented` | resolver |
-| `orderCreateManualPayment` | Mutation | `implemented` | resolver |
-| `orderEditAddCustomItem` | Mutation | `implemented` | resolver |
+| `orderCreateManualPayment` | Mutation | `conditionally_supported` | Rejects paymentMethodName other than manual and partial manual payments below the unpaid balance. (src/admin-graphql/mutations.ts) |
+| `orderEditAddCustomItem` | Mutation | `conditionally_supported` | Rejects locationId and taxable: false (Per-item tax exemptions are unavailable). (src/admin-graphql/order-edits.ts) |
 | `orderEditAddLineItemDiscount` | Mutation | `implemented` | resolver |
 | `orderEditAddShippingLine` | Mutation | `implemented` | resolver |
-| `orderEditAddVariant` | Mutation | `implemented` | resolver |
+| `orderEditAddVariant` | Mutation | `conditionally_supported` | Rejects locationId (uses shop inventory routing rules). (src/admin-graphql/order-edits.ts) |
 | `orderEditBegin` | Mutation | `conditionally_supported` | No edit while an item refund or a return is open on the order. Checked at begin and again at commit. (src/orders/edit-session.ts) |
 | `orderEditCommit` | Mutation | `conditionally_supported` | No edit while an item refund or a return is open on the order. Checked at begin and again at commit. (src/orders/edit-session.ts) |
 | `orderEditRemoveDiscount` | Mutation | `implemented` | resolver |
@@ -476,7 +476,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `orderEditUpdateShippingLine` | Mutation | `implemented` | resolver |
 | `orderMarkAsPaid` | Mutation | `implemented` | resolver |
 | `orderOpen` | Mutation | `implemented` | resolver |
-| `orderUpdate` | Mutation | `implemented` | resolver |
+| `orderUpdate` | Mutation | `conditionally_supported` | Rejects OrderInput fields other than id, note, tags, and shippingAddress. (src/admin-graphql/mutations.ts) |
 | `pageCreate` | Mutation | `implemented` | resolver |
 | `pageDelete` | Mutation | `implemented` | resolver |
 | `pageUpdate` | Mutation | `implemented` | resolver |
@@ -492,9 +492,9 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `priceListFixedPricesByProductUpdate` | Mutation | `implemented` | resolver |
 | `priceListFixedPricesDelete` | Mutation | `implemented` | resolver |
 | `priceListFixedPricesUpdate` | Mutation | `implemented` | resolver |
-| `productCreate` | Mutation | `implemented` | resolver |
-| `productDelete` | Mutation | `implemented` | resolver |
-| `productDuplicate` | Mutation | `implemented` | resolver |
+| `productCreate` | Mutation | `conditionally_supported` | Rejects giftCard, requiresSellingPlan, templateSuffix, giftCardTemplateSuffix, combinedListingRole, claimOwnership, and linked metafield options (linkedMetafield, linkedMetafieldValue). (src/admin-graphql/mutations.ts) |
+| `productDelete` | Mutation | `conditionally_supported` | Rejects synchronous: false (Asynchronous product operations are not supported). (src/admin-graphql/catalog-lifecycle.ts) |
+| `productDuplicate` | Mutation | `conditionally_supported` | Rejects synchronous: false (Asynchronous product operations are not supported). (src/admin-graphql/catalog-lifecycle.ts) |
 | `productJoinSellingPlanGroups` | Mutation | `implemented` | resolver |
 | `productLeaveSellingPlanGroups` | Mutation | `implemented` | resolver |
 | `productOptionUpdate` | Mutation | `implemented` | resolver |
@@ -502,25 +502,25 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `productOptionsDelete` | Mutation | `implemented` | resolver |
 | `productOptionsReorder` | Mutation | `implemented` | resolver |
 | `productReorderMedia` | Mutation | `implemented` | resolver |
-| `productUpdate` | Mutation | `implemented` | resolver |
+| `productUpdate` | Mutation | `conditionally_supported` | Rejects requiresSellingPlan, templateSuffix, giftCardTemplateSuffix, and deleteConflictingConstrainedMetafields. (src/admin-graphql/mutations.ts) |
 | `productVariantAppendMedia` | Mutation | `implemented` | resolver |
 | `productVariantDetachMedia` | Mutation | `implemented` | resolver |
 | `productVariantJoinSellingPlanGroups` | Mutation | `implemented` | resolver |
 | `productVariantLeaveSellingPlanGroups` | Mutation | `implemented` | resolver |
-| `productVariantsBulkCreate` | Mutation | `implemented` | resolver |
+| `productVariantsBulkCreate` | Mutation | `conditionally_supported` | Rejects optionValues[].linkedMetafieldValue, typed barcodes[].type (or more than one barcode), and unlisted variant or inventoryItem fields. (src/admin-graphql/variant-operations.ts) |
 | `productVariantsBulkDelete` | Mutation | `implemented` | resolver |
 | `productVariantsBulkReorder` | Mutation | `implemented` | resolver |
-| `productVariantsBulkUpdate` | Mutation | `implemented` | resolver |
+| `productVariantsBulkUpdate` | Mutation | `conditionally_supported` | Rejects optionValues, metafields, inventoryQuantities, quantityAdjustments, taxCode, mediaSrc, unitPriceMeasurement, showUnitPrice, requiresComponents, published, typed barcodes[].type, and inventoryItem.measurement.shippingPackageId. (src/admin-graphql/mutations.ts) |
 | `publicationUpdate` | Mutation | `implemented` | resolver |
-| `publishablePublish` | Mutation | `implemented` | resolver |
-| `publishableUnpublish` | Mutation | `implemented` | resolver |
-| `refundCreate` | Mutation | `conditionally_supported` | A refund by item or one that pays a return is refused on edited or exchanged orders, and on orders with more than one Stripe sale. A refund by amount stays available. (src/orders/refund.ts) |
+| `publishablePublish` | Mutation | `conditionally_supported` | Rejects input[].publishDate (Scheduled publishing is unavailable). (src/admin-graphql/publications.ts) |
+| `publishableUnpublish` | Mutation | `conditionally_supported` | Rejects input[].publishDate (Scheduled publishing is unavailable). (src/admin-graphql/publications.ts) |
+| `refundCreate` | Mutation | `conditionally_supported` | A refund by item or one that pays a return is refused on edited or exchanged orders, and on orders with more than one Stripe sale. A refund by amount stays available. (src/orders/refund.ts) Rejects input.processedAt, input.discrepancyReason, input.refundMethods, input.refundDuties, and input.allowOverRefunding. (src/admin-graphql/mutations.ts) |
 | `removeFromReturn` | Mutation | `conditionally_supported` | Item-level return changes follow the return fence. (src/returns/remove.ts) |
-| `returnApproveRequest` | Mutation | `conditionally_supported` | Returns are refused on edited or exchanged orders and on orders with more than one Stripe sale. Exchange lines are refused everywhere. (src/returns/store.ts) |
+| `returnApproveRequest` | Mutation | `conditionally_supported` | Returns are refused on edited or exchanged orders and on orders with more than one Stripe sale. Exchange lines are refused everywhere. (src/returns/store.ts) Rejects input.notifyCustomer: true (Customer notification is unavailable). (src/admin-graphql/returns.ts) |
 | `returnCancel` | Mutation | `implemented` | resolver |
 | `returnClose` | Mutation | `implemented` | resolver |
 | `returnCreate` | Mutation | `conditionally_supported` | Returns are refused on edited or exchanged orders and on orders with more than one Stripe sale. Exchange lines are refused everywhere. (src/returns/store.ts) |
-| `returnDeclineRequest` | Mutation | `implemented` | resolver |
+| `returnDeclineRequest` | Mutation | `conditionally_supported` | Rejects input.notifyCustomer: true (Customer notification is unavailable). (src/admin-graphql/returns.ts) |
 | `returnProcess` | Mutation | `conditionally_supported` | Exchange lines, duty refunds, shipping refunds and tip refunds are refused with FEATURE_NOT_ENABLED. Over-refunding and refund methods are refused. A financial transfer needs a non-base governance mode. (src/admin-graphql/return-process.ts) |
 | `returnReopen` | Mutation | `implemented` | resolver |
 | `returnRequest` | Mutation | `conditionally_supported` | Returns are refused on edited or exchanged orders and on orders with more than one Stripe sale. Exchange lines are refused everywhere. (src/returns/store.ts) |
@@ -544,17 +544,17 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `shippingPackageMakeDefault` | Mutation | `implemented` | resolver |
 | `shippingPackageUpdate` | Mutation | `implemented` | resolver |
 | `shopPolicyUpdate` | Mutation | `implemented` | resolver |
-| `stagedUploadsCreate` | Mutation | `implemented` | resolver |
+| `stagedUploadsCreate` | Mutation | `conditionally_supported` | Rejects resource values other than BULK_MUTATION_VARIABLES. (src/admin-graphql/bulk-operations.ts) |
 | `standardMetafieldDefinitionEnable` | Mutation | `implemented` | resolver |
-| `subscriptionBillingAttemptCreate` | Mutation | `implemented` | resolver |
+| `subscriptionBillingAttemptCreate` | Mutation | `conditionally_supported` | Rejects paymentProcessingPolicy: SKIP_PAYMENT_AND_CREATE_UNPAID_ORDER. (src/admin-graphql/subscription-billing.ts) |
 | `subscriptionBillingCycleBulkCharge` | Mutation | `implemented` | resolver |
-| `subscriptionBillingCycleScheduleEdit` | Mutation | `implemented` | resolver |
+| `subscriptionBillingCycleScheduleEdit` | Mutation | `conditionally_supported` | Rejects input.billingDate (Editing one cycle's billing date is unsupported). (src/admin-graphql/subscription-billing.ts) |
 | `subscriptionBillingCycleSkip` | Mutation | `implemented` | resolver |
 | `subscriptionBillingCycleUnskip` | Mutation | `implemented` | resolver |
 | `subscriptionContractActivate` | Mutation | `implemented` | resolver |
-| `subscriptionContractAtomicCreate` | Mutation | `implemented` | resolver |
+| `subscriptionContractAtomicCreate` | Mutation | `conditionally_supported` | Rejects discountCodes, lines[].discounts, lines[].line.pricingPolicy, billingPolicy minCycles/maxCycles/anchors, deliveryPolicy anchors, localDelivery/pickup, and non-title shippingOption fields. (src/admin-graphql/subscription-drafts.ts) |
 | `subscriptionContractCancel` | Mutation | `implemented` | resolver |
-| `subscriptionContractCreate` | Mutation | `implemented` | resolver |
+| `subscriptionContractCreate` | Mutation | `conditionally_supported` | Rejects billingPolicy minCycles/maxCycles/anchors, deliveryPolicy anchors, localDelivery/pickup delivery methods, and non-title shippingOption fields. (src/admin-graphql/subscription-drafts.ts) |
 | `subscriptionContractFail` | Mutation | `implemented` | resolver |
 | `subscriptionContractPause` | Mutation | `implemented` | resolver |
 | `subscriptionContractSetNextBillingDate` | Mutation | `implemented` | resolver |
@@ -562,10 +562,10 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `subscriptionDraftCommit` | Mutation | `implemented` | resolver |
 | `subscriptionDraftDiscountCodeApply` | Mutation | `implemented` | resolver |
 | `subscriptionDraftDiscountRemove` | Mutation | `implemented` | resolver |
-| `subscriptionDraftLineAdd` | Mutation | `implemented` | resolver |
+| `subscriptionDraftLineAdd` | Mutation | `conditionally_supported` | Rejects input.pricingPolicy (Pricing policies are not supported). (src/admin-graphql/subscription-drafts.ts) |
 | `subscriptionDraftLineRemove` | Mutation | `implemented` | resolver |
-| `subscriptionDraftLineUpdate` | Mutation | `implemented` | resolver |
-| `subscriptionDraftUpdate` | Mutation | `implemented` | resolver |
+| `subscriptionDraftLineUpdate` | Mutation | `conditionally_supported` | Rejects input.pricingPolicy (Pricing policies are not supported). (src/admin-graphql/subscription-drafts.ts) |
+| `subscriptionDraftUpdate` | Mutation | `conditionally_supported` | Rejects input.paymentMethodId, input.billingPolicy, input.deliveryPolicy, localDelivery/pickup, and non-title shippingOption fields. (src/admin-graphql/subscription-drafts.ts) |
 | `tagsAdd` | Mutation | `implemented` | resolver |
 | `tagsRemove` | Mutation | `implemented` | resolver |
 | `transactionVoid` | Mutation | `implemented` | resolver |

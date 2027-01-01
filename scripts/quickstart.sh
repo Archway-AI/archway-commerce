@@ -6,22 +6,24 @@ DEMO_ORG_ID="00000000-0000-4000-8000-000000000001"
 COMPOSE_FILE="docker-compose.yml"
 PREBUILT=0
 WITH_MCP=0
+ALLOW_LEGACY_IMAGE=0
 API_VERSION="2026-10"
 DEMO_STOREFRONT_TOKEN="prototype-not-a-secret"
 REQUIRED_COMPOSE_VARS=(POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ADMIN_SESSION_SECRET)
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--prebuilt] [--mcp] [-h|--help]
+Usage: ./scripts/quickstart.sh [--prebuilt] [--mcp] [--allow-legacy-image] [-h|--help]
 
 Boot Archway Commerce locally with Docker Compose, PostgreSQL 18 forced tenant
 RLS, seeded mock.shop catalog data, tenant-isolation proof, and a demo owner key.
 
 Options:
-  --prebuilt  Use prebuilt GHCR images (docker-compose.prebuilt.yml) instead of building locally.
-  --mcp       Also mint a 30-day agent key and print ready-to-paste MCP configs
-              (claude mcp add, Cursor and Claude Desktop) with --toolsets core.
-  -h, --help  Show this help text and exit.
+  --prebuilt            Use prebuilt GHCR images (docker-compose.prebuilt.yml) instead of building locally.
+  --mcp                 Also mint a 30-day agent key and print ready-to-paste MCP configs
+                        (claude mcp add, Cursor and Claude Desktop) with --toolsets core.
+  --allow-legacy-image  Permit HTTP 404 from /ready when running an older image tag that predates /ready.
+  -h, --help            Show this help text and exit.
 EOF
 }
 
@@ -254,6 +256,10 @@ main() {
         WITH_MCP=1
         shift
         ;;
+      --allow-legacy-image)
+        ALLOW_LEGACY_IMAGE=1
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -331,8 +337,13 @@ main() {
   case "$ready_status" in
     200) ;;
     404)
-      ready_missing=1
-      echo "Notice: ${api_url}/ready returned 404 (not included in this image tag). This image also predates Discovery and the GraphQL Playground, so the banner skips them."
+      if [ "$ALLOW_LEGACY_IMAGE" -eq 1 ]; then
+        ready_missing=1
+        echo "Notice: ${api_url}/ready returned 404 (permitted via --allow-legacy-image). This image also predates Discovery and the GraphQL Playground, so the banner skips them."
+      else
+        echo "The engine did not expose ${api_url}/ready (HTTP 404). Pull a current release image or rerun with --allow-legacy-image if you intentionally pinned an older tag." >&2
+        exit 1
+      fi
       ;;
     *)
       echo "The engine is up but ${api_url}/ready returned HTTP ${ready_status:-000}, so it cannot reach PostgreSQL. Check: ${compose_cmd[*]} logs app db" >&2

@@ -33,7 +33,7 @@ export type Failure =
     kind: "provider";
     code: "configuration" | "unsupported" | "invalid" | "conflict" | "saved_draft" | "malformed";
     unknown: boolean;
-    reason?: "shipping_address_mismatch" | "ambiguous_refund";
+    reason?: "shipping_address_mismatch" | "shipping_address_mismatch_after_capture" | "ambiguous_refund";
   };
 export type Result<T> = Promise<{ ok: true; value: T } | { ok: false; error: Failure }>;
 export type PaymentState = "open" | "action" | "processing" | "authorized" | "paid" | "declined" | "expired" | "voided";
@@ -68,6 +68,14 @@ export type Purchase = Write & {
   shippingAddress?: ShippingAddressInput;
 };
 export type Refund = { id: string; paymentId: string; amount: Amount; status: "pending" | "succeeded" | "failed" };
+export type RefundCandidate = {
+  id: string;
+  status: string;
+  amountMinor: string;
+  currency: string;
+  createdAt: string | null;
+  correlationTag: string | null;
+};
 
 export interface PaymentGatewayPort {
   readonly route: Route;
