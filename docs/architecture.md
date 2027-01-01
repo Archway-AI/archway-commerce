@@ -136,7 +136,8 @@ Each number below lists its hardware, the run count and a command to reproduce i
 
 | Measurement | Result | Runs | Conditions |
 | --- | --- | --- | --- |
-| Cold `./scripts/quickstart.sh --prebuilt` | 37.5 s | 1 | Apple Silicon, `v0.1.0-beta.6`, cold arm64 GHCR pull, warm local `postgres:18` image, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts` and owner key mint |
+| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | 37.5 s | 1 | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR app and admin pull, **warm local `postgres:18` image**, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint |
+| Database-only fresh bootstrap (`bootstrapRuntimeDatabase`) | 13.4 s | 1 | 8-vCPU Linux 6.12 x86_64, local PostgreSQL 18.7 under concurrent test load; core and loyalty migrations, forced RLS activation, and runtime role setup (excludes image pull, seed, and app start) |
 | Live full-loop tour (`node examples/tour.ts`) | 0.73 s | 1 | Apple Silicon, Docker Desktop; Discovery, `/ready`, Storefront catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `$0` hosted checkout redirect to `/orders/thanks`, and Admin GraphQL order read |
 | Engine image size | 347 MB on disk, 81.7 MB compressed content | 1 | Multi-stage build, `node:26-alpine` runtime stage (`Dockerfile`) |
 | Admin image size | 308 MB on disk, 74.7 MB compressed content | 1 | Multi-stage build, `node:26-alpine` runtime stage (`apps/admin/Dockerfile`) |
@@ -147,6 +148,18 @@ Each number below lists its hardware, the run count and a command to reproduce i
 | `node scripts/run-guardrails.ts`, warm cache | Median 176 ms, range 174 to 190 ms, 5 of 5 checks passing | 5 | Apple Silicon, Node.js 26.15. The first run after a cache clear took 2.45 s of wall time |
 
 SQL query counts are deterministic for a given schema and seed, so one run is enough to establish them.
+
+### Startup timing breakdown
+
+The `37.5 s` (`37.466 s`, `n=1`) quickstart observation measured a prebuilt `--prebuilt` run on Apple Silicon with a **warm local `postgres:18` image**. Do not treat that number as a cold-cache or from-source build time. Separate startup stages have different limiters:
+
+| Stage | Measured or expected timing | Primary limiter |
+| --- | --- | --- |
+| Cold image pull (all images uncached) | Longer than `37.5 s` (varies with bandwidth) | Network download and decompression of `postgres:18`, engine (`81.7 MB` compressed), and admin (`74.7 MB` compressed). The `37.5 s` run already had `postgres:18` cached locally. |
+| Local source build (`./scripts/quickstart.sh` without `--prebuilt`) | Several minutes on a cold BuildKit cache | `pnpm install` and Next.js production build inside `Dockerfile` and `apps/admin/Dockerfile`. Not included in `--prebuilt`. |
+| Empty-volume migration and RLS bootstrap (`db-init`) | `13.4 s` (`13.388 s`, `n=1`, Linux x86_64, PG 18.7) | Applying all numbered core and loyalty SQL migrations, forced tenant RLS policies, and `commerce_app` grants on a new database volume. |
+| Prebuilt quickstart with warm `postgres:18` (`./scripts/quickstart.sh --prebuilt`) | `37.5 s` (`37.466 s`, `n=1`, Apple Silicon, `v0.1.0-beta.6`) | Cold GHCR app and admin pull, empty-volume `db-init`, `mock.shop` seed, `scripts/runtime-proof.ts`, and owner key mint. |
+| Warm boot (`docker compose up -d` on an existing migrated volume) | A few seconds | PostgreSQL readiness plus engine module import (median `992.5 ms`, range `882.0` to `1,178.9 ms`, `n=5`). Skips pulls, migrations, and seeding. |
 
 ### Reproduce
 
