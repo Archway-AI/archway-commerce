@@ -74,7 +74,7 @@
     "graphql": "17.0.2",
     "hono": "^4.13.23",
     "liquidjs": "10.31.0",
-    "nodemailer": "10.6.3",
+    "nodemailer": "11.4.1",
     "parse5": "8.1.1",
     "pg": "8.23.1",
     "smol-toml": "^1.9.1",
