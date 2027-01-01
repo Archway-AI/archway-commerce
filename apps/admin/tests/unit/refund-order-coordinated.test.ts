@@ -119,9 +119,28 @@ vi.mock("../../src/components/use-governed-action.ts", async () => {
   };
 });
 
+vi.mock("../../src/lib/principal.ts", () => ({
+  requireServerSession: async () => ({
+    principal: {
+      id: "user-1",
+      name: "Store owner",
+      kind: "person",
+      role: "owner",
+      orgId: "org-1",
+      orgName: "Fieldwork Goods",
+      currency: "USD",
+      timezone: "UTC",
+    },
+    key: "fixture",
+    exp: 1800000000,
+    sid: "fixture-sid",
+  }),
+}));
+
 import { ConfirmDialog } from "../../src/components/ui/dialog.tsx";
 import { StatusBadge } from "../../src/components/ui.tsx";
 import { RefundOrder } from "../../src/app/(admin)/orders/[id]/refund/refund-order.tsx";
+import RefundPage from "../../src/app/(admin)/orders/[id]/refund/page.tsx";
 import { setHeldScope, sharedStore } from "../../src/lib/held-request.ts";
 import {
   clearCoordinatedRefundIntent,
@@ -200,6 +219,7 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
   const renderPartial = (
     existingRefunds: { id: string; stripeRefundId?: string | null; providerRefundId?: string | null; status: string; amountMinor?: string }[] = [],
     existingApprovals: import("../../src/lib/refund-exec.ts").OrderApprovalRef[] = [],
+    existingRefundPlans: import("../../src/lib/refund-exec.ts").OrderRefundPlanRef[] = [],
   ) => {
     hooks.begin();
     return RefundOrder({
@@ -211,6 +231,7 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
       locations: [{ id: "loc-east", name: "East Warehouse" }],
       existingRefunds,
       existingApprovals,
+      existingRefundPlans,
       lines: [
         {
           id: "line-1",
@@ -730,7 +751,7 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
           },
         };
       }
-      if (path === "/approvals?status=all" && init?.method === "GET") {
+      if (path === "/approvals?status=all&action=cm.payment.refund&orderId=ord-1" && init?.method === "GET") {
         return {
           ok: true,
           status: 200,
@@ -751,7 +772,9 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
 
     tree = renderPartial(serverRefunds, serverApprovals);
     expect(api.calls.some((c) => c.method === "GET" && c.path === "/orders/ord-1")).toBe(true);
-    expect(api.calls.some((c) => c.method === "GET" && c.path === "/approvals?status=all")).toBe(true);
+    expect(
+      api.calls.some((c) => c.method === "GET" && c.path === "/approvals?status=all&action=cm.payment.refund&orderId=ord-1"),
+    ).toBe(true);
     const settledItems = elements(tree).filter((el) => el.props["data-testid"] === "server-recovery-item-settled");
     expect(settledItems.length).toBeGreaterThanOrEqual(2);
   });
@@ -1050,6 +1073,280 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     hooks.runEffects();
     await settle();
 
+    expect(sharedStore.get("ui-refund-ord-1")).toBeNull();
+    expect(governed.feedback).toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+  });
+
+  it("RefundPage loader requests order-scoped refund approvals and forwards server refundPlans to RefundOrder", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal("fetch", async (url: URL | string) => {
+      const parsed = new URL(String(url));
+      requestedUrls.push(`${parsed.pathname}${parsed.search}`);
+      if (parsed.pathname.endsWith("/orders/ord-250")) {
+        return Response.json({
+          order: {
+            id: "ord-250",
+            number: 1250,
+            legacyId: "10000001250",
+            created: "2026-12-20T10:00:00.000Z",
+            email: "buyer@example.com",
+            currency: "USD",
+            totals: {
+              subtotalMinor: "5000",
+              discountMinor: "0",
+              shippingMinor: "0",
+              taxMinor: "0",
+              totalMinor: "5000",
+              capturedMinor: "5000",
+              refundedMinor: "0",
+            },
+            financialStatus: "paid",
+            fulfillmentStatus: "unfulfilled",
+            status: "open",
+            attentionReason: null,
+            hold: null,
+            lineCount: 1,
+          },
+          lines: [],
+          discounts: [],
+          paymentTransactions: [],
+          refunds: [
+            { id: "apr-old-250", stripeRefundId: "re_250_leg1", status: "succeeded", amountMinor: "2500", shippingMinor: "0", taxMinor: "0", reason: null, created: "2026-12-20T10:05:00.000Z" },
+          ],
+          refundPlans: [
+            {
+              requestId: "apr-old-250",
+              refundIds: ["re_250_leg1", "re_250_leg2"],
+              legs: [
+                { refundId: "re_250_leg1", provider: "stripe", status: "succeeded", amountMinor: "2500" },
+                { refundId: "re_250_leg2", provider: "stripe", status: "pending", amountMinor: "2500" },
+              ],
+              replacementGiftCardId: null,
+              createdAt: "2026-12-20T10:05:00.000Z",
+            },
+          ],
+          customer: null,
+        });
+      }
+      if (parsed.pathname.endsWith("/locations")) {
+        return Response.json({ locations: [] });
+      }
+      if (parsed.pathname.endsWith("/approvals")) {
+        return Response.json({
+          approvals: [
+            {
+              id: "apr-old-250",
+              action: "cm.payment.refund",
+              status: "executed",
+              level: 1,
+              reason: "Older approval beyond 200 store records",
+              movesMoney: true,
+              executor: "commerce",
+              approval: "person",
+              requester: { id: "staff-1", kind: "person", display: "Staff" },
+              approverId: "owner-1",
+              decisionNote: null,
+              decidedAt: "2026-12-20T10:04:00.000Z",
+              params: { idOrNumber: "ord-250", amountMinor: 5000 },
+              outcome: { ok: true },
+              createdAt: "2026-12-20T10:00:00.000Z",
+              expiresAt: "2026-12-27T10:00:00.000Z",
+            },
+          ],
+        });
+      }
+      throw new Error(`unexpected fetch: ${parsed.pathname}${parsed.search}`);
+    });
+
+    const pageElement = await RefundPage({ params: Promise.resolve({ id: "ord-250" }) });
+    expect(
+      requestedUrls.some((u) => u.endsWith("/approvals?status=all&action=cm.payment.refund&orderId=ord-250")),
+      JSON.stringify(requestedUrls),
+    ).toBe(true);
+    expect(isValidElement<Props>(pageElement)).toBe(true);
+    if (isValidElement<Props>(pageElement)) {
+      expect(pageElement.props.existingRefundPlans).toEqual([
+        {
+          requestId: "apr-old-250",
+          refundIds: ["re_250_leg1", "re_250_leg2"],
+          legs: [
+            { refundId: "re_250_leg1", provider: "stripe", status: "succeeded", amountMinor: "2500" },
+            { refundId: "re_250_leg2", provider: "stripe", status: "pending", amountMinor: "2500" },
+          ],
+          replacementGiftCardId: null,
+          createdAt: "2026-12-20T10:05:00.000Z",
+        },
+      ]);
+    }
+  });
+
+  it("keeps server recovery pending in a fresh session when refundPlans declares a missing 2nd leg while leg 1 succeeded", async () => {
+    expect(storage.items.size).toBe(0);
+    const serverRefunds = [
+      { id: "apr-2leg-fresh", stripeRefundId: "re_fresh_1", status: "succeeded", amountMinor: "1500" },
+    ];
+    const serverApprovals: import("../../src/lib/refund-exec.ts").OrderApprovalRef[] = [
+      {
+        id: "apr-2leg-fresh",
+        action: "cm.payment.refund",
+        status: "executed",
+        reason: "Split payment refund",
+        params: { idOrNumber: "ord-1", amountMinor: 2500 },
+        outcome: { ok: true },
+        createdAt: "2026-12-20T10:00:00.000Z",
+      },
+    ];
+    const serverRefundPlans: import("../../src/lib/refund-exec.ts").OrderRefundPlanRef[] = [
+      {
+        requestId: "apr-2leg-fresh",
+        refundIds: ["re_fresh_1", "re_fresh_2"],
+        legs: [
+          { refundId: "re_fresh_1", provider: "stripe", status: "succeeded", amountMinor: "1500" },
+          { refundId: "re_fresh_2", provider: "stripe", status: "pending", amountMinor: "1000" },
+        ],
+      },
+    ];
+
+    let tree = renderPartial(serverRefunds, serverApprovals, serverRefundPlans);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(serverRefunds, serverApprovals, serverRefundPlans);
+
+    const pendingItem = elements(tree).find((el) => el.props["data-testid"] === "server-recovery-item-pending_provider");
+    expect(pendingItem).toBeDefined();
+    expect(text(pendingItem)).toContain("re_fresh_1");
+    expect(text(pendingItem)).toContain("re_fresh_2");
+    expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-settled")).toBe(false);
+  });
+
+  it("expands partial single-ID pendingSingleRefund via liveRefundPlans so it never auto-clears while a second planned leg is pending (R2 Medium #4)", async () => {
+    let tree = renderPartial();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial();
+
+    (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)", "unfulfilled").onChange as (e: unknown) => void)({ target: { value: "1" } });
+    tree = renderPartial();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial();
+
+    (one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund button").onClick as () => void)();
+    tree = renderPartial();
+    const dialog = one(tree, (el) => el.type === ConfirmDialog, "confirm dialog");
+
+    // Simulate a response carrying ONLY the first leg ID ("re_partial_1") while the server refundPlan has BOTH legs.
+    governed.singleHandler = async () => ({
+      ok: true,
+      status: 201,
+      pending: null,
+      error: null,
+      requestId: "req-partial-single",
+      data: {
+        refund: { id: "re_partial_1", status: "pending", amountMinor: 2500, currency: "USD" },
+      },
+    });
+
+    await (dialog.onConfirm as () => Promise<void>)();
+    await settle();
+
+    const plan = [
+      {
+        requestId: "req-partial-single",
+        refundIds: ["re_partial_1", "re_partial_2"],
+        legs: [
+          { refundId: "re_partial_1", provider: "stripe", status: "succeeded", amountMinor: "1500" },
+          { refundId: "re_partial_2", provider: "stripe", status: "pending", amountMinor: "1000" },
+        ],
+      },
+    ];
+
+    // Leg 1 succeeded, Leg 2 still pending -> pendingSingleRefund MUST remain locked and visible!
+    const halfSettled = [
+      { id: "r1", stripeRefundId: "re_partial_1", status: "succeeded" },
+      { id: "r2", stripeRefundId: "re_partial_2", status: "pending" },
+    ];
+    tree = renderPartial(halfSettled, [], plan);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(halfSettled, [], plan);
+
+    const pendingBox = elements(tree).find((el) => el.props["data-testid"] === "refund-pending-provider");
+    expect(pendingBox).toBeDefined();
+    expect(text(pendingBox)).toContain("re_partial_1");
+    expect(text(pendingBox)).toContain("re_partial_2");
+    expect(governed.feedback).not.toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+
+    // Once BOTH planned legs settle -> pendingSingleRefund clears cleanly!
+    const bothSettled = [
+      { id: "r1", stripeRefundId: "re_partial_1", status: "succeeded" },
+      { id: "r2", stripeRefundId: "re_partial_2", status: "succeeded" },
+    ];
+    tree = renderPartial(bothSettled, [], plan);
+    hooks.runEffects();
+    await settle();
+    expect(sharedStore.get("ui-refund-ord-1")).toBeNull();
+    expect(governed.feedback).toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+  });
+
+  it("keeps server recovery pending when approval.outcome.summary has refundLegCount=2 and only 1 row is visible without refundPlans, and settles gift-card+replacement refunds without requestId rows (R2 Medium #3 & #4)", async () => {
+    // Part A: real approval.outcome.summary with refundLegCount=2 and NO refundPlans -> stays pending when only 1 succeeded row exists!
+    const serverApprovals: import("../../src/lib/refund-exec.ts").OrderApprovalRef[] = [
+      {
+        id: "apr-summary-only-2",
+        action: "cm.payment.refund",
+        status: "executed",
+        reason: "Split refund",
+        params: { idOrNumber: "ord-1", amountMinor: 2500 },
+        outcome: {
+          ok: true,
+          summary: {
+            httpStatus: 201,
+            resourceKind: "refund",
+            hasResourceId: true,
+            status: "pending",
+            refundLegCount: 2,
+            pendingLegCount: 1,
+            failedLegCount: 0,
+          },
+        },
+      },
+    ];
+    let tree = renderPartial(
+      [{ id: "apr-summary-only-2", stripeRefundId: "re_s1", status: "succeeded", amountMinor: "1500" }],
+      serverApprovals,
+      [],
+    );
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(
+      [{ id: "apr-summary-only-2", stripeRefundId: "re_s1", status: "succeeded", amountMinor: "1500" }],
+      serverApprovals,
+      [],
+    );
+    expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-pending_provider")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-settled")).toBe(false);
+
+    // Part B: held gift-card + replacement-card-only refund where refund.id === requestId and NO cm__refunds row has id === requestId settles cleanly!
+    hooks.reset();
+    governed.feedback = null;
+    sharedStore.set("ui-refund-ord-1", {
+      key: "ui-refund-ord-1-single",
+      fingerprint: '{"transactions":[{"amountMinor":1500}]}',
+      locked: true,
+      startedAt: Date.now(),
+      deadEnd: "provider_pending",
+      requestId: "req-gc-repl-held",
+      refundId: "req-gc-repl-held",
+      refundIds: ["gc_entry_1", "repl_rf_1"],
+    });
+    const gcRows = [
+      { id: "gc_entry_1", stripeRefundId: null, providerRefundId: null, status: "succeeded", amountMinor: "1000" },
+      { id: "repl_rf_1", stripeRefundId: null, providerRefundId: null, status: "succeeded", amountMinor: "500" },
+    ];
+    tree = renderPartial(gcRows, [], []);
+    hooks.runEffects();
+    await settle();
     expect(sharedStore.get("ui-refund-ord-1")).toBeNull();
     expect(governed.feedback).toEqual({ kind: "ok", message: "The previous pending refund has settled." });
   });

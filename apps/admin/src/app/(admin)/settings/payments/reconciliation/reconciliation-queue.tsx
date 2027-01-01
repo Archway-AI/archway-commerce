@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../../components/page.tsx";
 import { EmptyState, StatCard, StatusBadge } from "../../../../../components/ui.tsx";
@@ -35,8 +35,10 @@ import {
   isUnsettledConfirmedItem,
   kindLabel,
   mergeReconciliationPages,
+  normalizeReconciliationCounts,
   providerLabel,
   recomputeReconciliationCounts,
+  reconcileRefreshedQueue,
   resolveReconciliationOperation,
   settlementStageOf,
   transitionReconciliationCounts,
@@ -69,11 +71,17 @@ export function ReconciliationQueue({
 }) {
   const router = useRouter();
   const [items, setItems] = useState<ReconciliationItem[]>(initialItems);
-  const [counts, setCounts] = useState<ReconciliationCounts>(initialCounts);
+  const itemsRef = useRef<ReconciliationItem[]>(initialItems);
+  const queueEpochRef = useRef(0);
+  const [counts, setCounts] = useState<ReconciliationCounts>(() =>
+    normalizeReconciliationCounts(initialItems, initialCounts),
+  );
   const [workerHealth, setWorkerHealth] = useState<ReconciliationWorkerHealth | null>(initialWorkerHealth);
   const [nextCursor, setNextCursor] = useState<string | null>(initialNextCursor);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [filters, setFilters] = useState<ReconciliationFilters>({
     provider: "all",
     state: "all",
@@ -137,17 +145,21 @@ export function ReconciliationQueue({
   }
 
   async function handleLoadMore() {
-    if (!nextCursor || loadingMore) return;
+    if (!nextCursor || loadingMore || refreshing || submitting) return;
+    const epoch = queueEpochRef.current;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
       const result = await fetchReconciliationPage({ cursor: nextCursor });
+      if (epoch !== queueEpochRef.current) return;
       if (!result.ok) {
         setLoadMoreError(result.error);
         return;
       }
-      setItems((prev) => mergeReconciliationPages(prev, result.data.items));
-      setCounts(result.data.counts);
+      const merged = mergeReconciliationPages(itemsRef.current, result.data.items);
+      itemsRef.current = merged;
+      setItems(merged);
+      setCounts(normalizeReconciliationCounts(merged, result.data.counts));
       setNextCursor(result.data.nextCursor ?? null);
       if (result.data.workerHealth !== undefined) {
         setWorkerHealth(result.data.workerHealth);
@@ -157,34 +169,49 @@ export function ReconciliationQueue({
     }
   }
 
+  function applyQueueSnapshot(next: {
+    items: ReconciliationItem[];
+    counts: ReconciliationCounts;
+    nextCursor?: string | null;
+    workerHealth?: ReconciliationWorkerHealth | null;
+  }) {
+    itemsRef.current = next.items;
+    setItems(next.items);
+    setCounts(next.counts);
+    setNextCursor(next.nextCursor ?? null);
+    if (next.workerHealth !== undefined) {
+      setWorkerHealth(next.workerHealth);
+    }
+  }
+
+  async function handleRefreshQueue() {
+    if (refreshing || submitting) return;
+    const epoch = ++queueEpochRef.current;
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      const refreshed = await fetchReconciliationQueue();
+      if (epoch !== queueEpochRef.current) return;
+      if (!refreshed.ok) {
+        setRefreshError(refreshed.error);
+        return;
+      }
+      applyQueueSnapshot(reconcileRefreshedQueue(refreshed.data, null, pendingReceipts));
+      router.refresh();
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
   async function refreshQueueFromServer(pendingOp: {
     operationId: string;
     resolution: ResolveReconciliationResponse;
     fallbackItem: ReconciliationItem;
   }) {
+    const epoch = ++queueEpochRef.current;
     const refreshed = await fetchReconciliationQueue();
-    if (!refreshed.ok) return;
-
-    const serverItems = refreshed.data.items.map((item) =>
-      item.operationId === pendingOp.operationId
-        ? {
-            ...item,
-            resolutionStatus: item.resolutionStatus ?? pendingOp.resolution.resolutionStatus,
-            providerStatus: item.providerStatus ?? pendingOp.resolution.providerStatus,
-            nextDueAt: item.nextDueAt ?? pendingOp.resolution.nextDueAt,
-          }
-        : item,
-    );
-    const hasPendingRow = serverItems.some((item) => item.operationId === pendingOp.operationId);
-    const nextItems = hasPendingRow
-      ? serverItems
-      : mergeReconciliationPages(serverItems, [pendingOp.fallbackItem]);
-    setItems(nextItems);
-    setCounts(refreshed.data.counts);
-    setNextCursor(refreshed.data.nextCursor ?? null);
-    if (refreshed.data.workerHealth !== undefined) {
-      setWorkerHealth(refreshed.data.workerHealth);
-    }
+    if (epoch !== queueEpochRef.current || !refreshed.ok) return;
+    applyQueueSnapshot(reconcileRefreshedQueue(refreshed.data, pendingOp, pendingReceipts));
   }
 
   async function handleSubmitResolution(e: FormEvent) {
@@ -214,27 +241,30 @@ export function ReconciliationQueue({
         return;
       }
 
+      queueEpochRef.current += 1;
       if (isResolutionFullyResolved(result.data)) {
-        const nextItems = items.filter((it) => it.operationId !== activeItem.operationId);
+        const nextItems = itemsRef.current.filter((it) => it.operationId !== activeItem.operationId);
+        itemsRef.current = nextItems;
         setItems(nextItems);
-        setCounts(
+        setCounts((prev) =>
           nextCursor
-            ? decrementReconciliationCounts(counts, activeItem)
+            ? decrementReconciliationCounts(prev, activeItem)
             : recomputeReconciliationCounts(nextItems),
         );
-        setReceipts((prev) => [result.data, ...prev]);
+        setReceipts((prev) => [result.data, ...prev.filter((r) => r.operationId !== result.data.operationId)]);
         setActiveItem(null);
         router.refresh();
       } else {
         const updatedItem = applyPendingResolutionToItem(activeItem, result.data);
-        const nextItems = items.map((it) => (it.operationId === activeItem.operationId ? updatedItem : it));
+        const nextItems = itemsRef.current.map((it) => (it.operationId === activeItem.operationId ? updatedItem : it));
+        itemsRef.current = nextItems;
         setItems(nextItems);
-        setCounts(
+        setCounts((prev) =>
           nextCursor
-            ? transitionReconciliationCounts(counts, activeItem, updatedItem)
+            ? transitionReconciliationCounts(prev, activeItem, updatedItem)
             : recomputeReconciliationCounts(nextItems),
         );
-        setReceipts((prev) => [result.data, ...prev]);
+        setReceipts((prev) => [result.data, ...prev.filter((r) => r.operationId !== result.data.operationId)]);
         setActiveItem(null);
         await refreshQueueFromServer({
           operationId: activeItem.operationId,
@@ -391,6 +421,24 @@ export function ReconciliationQueue({
       )}
 
       <section aria-label="Filter reconciliation queue" className="rounded-[var(--radius-lg)] border border-line bg-surface p-3.5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          {refreshError ? (
+            <span role="alert" data-testid="reconciliation-refresh-error" className="text-xs text-danger">
+              {refreshError}
+            </span>
+          ) : (
+            <span className="text-xs text-muted">Filter or refresh unresolved payment operations</span>
+          )}
+          <button
+            type="button"
+            data-testid="reconciliation-refresh"
+            disabled={refreshing || submitting}
+            onClick={() => void handleRefreshQueue()}
+            className={BUTTON_SECONDARY}
+          >
+            {refreshing ? "Refreshing…" : "Refresh queue"}
+          </button>
+        </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label htmlFor="recon-provider" className="mb-1 block text-xs font-medium text-muted">Provider</label>
@@ -500,7 +548,13 @@ export function ReconciliationQueue({
                             <Link href={`/orders/${item.orderId}`} className="block font-medium text-fg underline underline-offset-4">
                               {item.orderNumber !== null ? `Order #${item.orderNumber}` : item.orderId}
                             </Link>
-                            <StatusBadge label="Locally settled order" tone="success" />
+                            {stage === "locally_settled" ? (
+                              <StatusBadge label="Locally settled order" tone="success" />
+                            ) : resolutionMeta && item.resolutionStatus !== "resolved" ? (
+                              <StatusBadge label={resolutionMeta.label} tone={resolutionMeta.tone} />
+                            ) : (
+                              <StatusBadge label={stageInfo.shortLabel} tone={stageInfo.tone} />
+                            )}
                           </div>
                         ) : stage === "provider_confirmed_awaiting_order" ? (
                           <span className="font-medium text-warning">Awaiting local order</span>
@@ -591,7 +645,7 @@ export function ReconciliationQueue({
             <button
               type="button"
               data-testid="reconciliation-load-more"
-              disabled={loadingMore}
+              disabled={loadingMore || refreshing || submitting}
               onClick={() => void handleLoadMore()}
               className={BUTTON_SECONDARY}
             >

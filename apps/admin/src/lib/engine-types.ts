@@ -167,6 +167,18 @@ export type OrderDetailResponse = {
       locationId: string | null;
     }[];
   }[];
+  refundPlans?: {
+    requestId: string;
+    refundIds: string[];
+    legs: {
+      refundId: string;
+      provider: string;
+      status: string;
+      amountMinor: string;
+    }[];
+    replacementGiftCardId: string | null;
+    createdAt: string;
+  }[];
   edits?: OrderEditView[];
   /** The engine's fence (src/orders/fence.ts): the plain refusal for item refunds and returns, and for edits, or null when they are open. */
   fence?: { unitRefunds: string | null; edits: string | null };

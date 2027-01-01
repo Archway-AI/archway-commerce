@@ -2,6 +2,11 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { operatorManifest } from "../../../src/events/manifest.ts";
+import { viewOf } from "../../../src/governance/http.ts";
+import { redactPersonal } from "../../../src/governance/pii.ts";
+import type { GovRequest } from "../../../src/governance/port.ts";
+import type { OrderRow } from "../../../src/orders/common.ts";
+import { orderBrief } from "../../../src/orders/views.ts";
 import type { Config } from "./config.ts";
 import { engineClient } from "./engine.ts";
 import { buildTools, classifyWriteAnswer } from "./tools.ts";
@@ -296,12 +301,37 @@ describe("MCP write application-response validation", () => {
     assert.equal(uncertainRes.isError, true);
     assert.equal(parse(uncertainRes).outcome, "uncertain");
 
+    const incompatibleLeg = toolWith((async () =>
+      Response.json({
+        refund: { id: "rf_1", status: "succeeded" },
+        legs: [
+          { refundId: "rf_1", provider: "stripe", status: "succeeded", amountMinor: "50" },
+          { refundId: "rf_2", provider: "stripe", status: "paid", amountMinor: "50" },
+        ],
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    const incompatibleLegRes = await incompatibleLeg.run({ ...REFUND, idempotencyKey: "refund-multi-paid-leg" });
+    assert.equal(incompatibleLegRes.isError, true);
+    assert.equal(parse(incompatibleLegRes).outcome, "uncertain");
+
+    const nestedPendingLeg = toolWith((async () =>
+      Response.json({
+        refund: {
+          id: "rf_1",
+          status: "succeeded",
+          legs: [
+            { refundId: "rf_1", provider: "gift_card", status: "succeeded", amountMinor: "50" },
+            { refundId: "rf_2", provider: "stripe", status: "pending", amountMinor: "50" },
+          ],
+        },
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    assert.equal(parse(await nestedPendingLeg.run({ ...REFUND, idempotencyKey: "refund-nested-pending" })).outcome, "pending");
+
     const allSettled = toolWith((async () =>
       Response.json({
         refund: { id: "rf_1", status: "succeeded" },
         legs: [
-          { id: "rf_1", status: "succeeded" },
-          { id: "rf_2", status: "settled" },
+          { refundId: "rf_1", provider: "gift_card", status: "succeeded", amountMinor: "50" },
+          { refundId: "rf_2", provider: "stripe", status: "succeeded", amountMinor: "50" },
         ],
       }, { status: 201 })) as typeof fetch, "cm_payment_refund");
     const settledRes = await allSettled.run({ ...REFUND, idempotencyKey: "refund-multi-ok" });
@@ -326,6 +356,20 @@ describe("MCP write application-response validation", () => {
     });
     assert.equal(settled.isError, undefined);
     assert.equal(parse(settled).outcome, "applied");
+
+    // Confirmed void operations legitimately pair resolution=confirm + state=confirmed + providerStatus=voided.
+    const confirmedVoid = classify({
+      ok: true,
+      operationId: "op_void_1",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "voided",
+      nextDueAt: null,
+    });
+    assert.equal(confirmedVoid.isError, undefined);
+    assert.equal(parse(confirmedVoid).outcome, "applied");
 
     // H2: resolved refund_or_void and mark_failed return state="refused" with resolved=true and must classify as applied.
     for (const [label, body] of [
@@ -370,6 +414,7 @@ describe("MCP write application-response validation", () => {
         resolved: false,
         providerStatus: "PENDING",
         nextDueAt: "2026-04-01T10:10:00.000Z",
+        ...(resolutionStatus === "checkout_release_pending" ? { checkoutReleased: false } : {}),
       });
       assert.equal(res.isError, undefined, resolutionStatus);
       assert.equal(parse(res).outcome, "pending", resolutionStatus);
@@ -388,18 +433,18 @@ describe("MCP write application-response validation", () => {
     assert.equal(providerFailed.isError, true);
     assert.equal(parse(providerFailed).outcome, "refused");
 
-    const unresolvedRefused = classify({
+    const reversalProviderFailed = classify({
       ok: true,
       operationId: "op_4",
       resolution: "refund_or_void",
-      state: "refused",
+      state: "needs_manual_resolution",
       resolutionStatus: "provider_failed",
       resolved: false,
       providerStatus: "FAILED",
       nextDueAt: null,
     });
-    assert.equal(unresolvedRefused.isError, true);
-    assert.equal(parse(unresolvedRefused).outcome, "refused");
+    assert.equal(reversalProviderFailed.isError, true);
+    assert.equal(parse(reversalProviderFailed).outcome, "refused");
 
     // Missing L1 contract fields (including omitted nextDueAt, providerStatus, resolution, or invalid state) never classify as applied.
     for (const [label, incomplete] of [
@@ -453,35 +498,424 @@ describe("MCP write application-response validation", () => {
       assert.equal(parse(res).outcome, "uncertain", label);
     }
 
-    const scheduledNextDue = classify({
-      ok: true,
-      operationId: "op_1",
-      resolution: "confirm",
-      state: "confirmed",
-      resolutionStatus: "resolved",
-      resolved: true,
-      providerStatus: "COMPLETED",
-      nextDueAt: "2026-04-01T10:15:00.000Z",
-    });
-    assert.equal(parse(scheduledNextDue).outcome, "pending");
+    // P1-6: contradictory reconciliation responses (including exact v5 audit fixture) MUST fail closed with isError=true and never return applied or non-error pending.
+    const contradictoryCases: [string, Record<string, unknown>][] = [
+      ["v5 audit fixture (reconciling + resolved=true + pending + checkoutReleased=false)", {
+        ok: true,
+        operationId: "op_v5_1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+        checkoutReleased: false,
+      }],
+      ["resolved=true with non-null nextDueAt", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["resolved=true with state=reconciling", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with state=unknown", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "unknown",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with state=sent", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "sent",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with state=pending", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "pending",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with confirm + refused state mismatch", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with refund_or_void + confirmed state mismatch", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "refund_or_void",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "REFUNDED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with mark_failed + confirmed state mismatch", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "mark_failed",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "FAILED",
+        nextDueAt: null,
+      }],
+      ["resolved=true with pending providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "pending",
+        nextDueAt: null,
+      }],
+      ["resolved=true with processing providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "processing",
+        nextDueAt: null,
+      }],
+      ["resolved=true with submitted_for_settlement providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "submitted_for_settlement",
+        nextDueAt: null,
+      }],
+      ["resolved=true with settling providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settling",
+        nextDueAt: null,
+      }],
+      ["resolved=true with unknown providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "unknown",
+        nextDueAt: null,
+      }],
+      ["resolved=true with checkoutReleased=false", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "REFUNDED",
+        nextDueAt: null,
+        checkoutReleased: false,
+      }],
+      ["resolved=false with resolutionStatus=resolved", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: false,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with providerStatus=created", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "created",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with providerStatus=saved", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "saved",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with providerStatus=approved", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "approved",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with providerStatus=payer_action_required", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "payer_action_required",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with providerStatus=requires_payment_method", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "requires_payment_method",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with providerStatus=null", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: null,
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with state=confirmed and providerStatus=failed", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "failed",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with state=confirmed and providerStatus=declined", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "declined",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with state=confirmed and providerStatus=settlement_declined", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settlement_declined",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: resolved=true with state=confirmed and providerStatus=gateway_rejected", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "gateway_rejected",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: checkout_release_pending with checkoutReleased=true", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        resolutionStatus: "checkout_release_pending",
+        resolved: false,
+        providerStatus: "REFUNDED",
+        nextDueAt: "2026-04-01T10:20:00.000Z",
+        checkoutReleased: true,
+      }],
+      ["R2 bypass: provider_pending with terminal state=confirmed and nextDueAt=null", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "provider_pending",
+        resolved: false,
+        providerStatus: "PENDING",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: ownership_bound_pending with nextDueAt=null", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "bind_candidate",
+        state: "reconciling",
+        resolutionStatus: "ownership_bound_pending",
+        resolved: false,
+        providerStatus: "PENDING",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: provider_failed with terminal state=refused", {
+        ok: true,
+        operationId: "op_4",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "FAILED",
+        nextDueAt: null,
+      }],
+      ["R2 bypass: provider_failed with non-null nextDueAt", {
+        ok: true,
+        operationId: "op_4",
+        resolution: "bind_candidate",
+        state: "needs_manual_resolution",
+        resolutionStatus: "provider_failed",
+        resolved: false,
+        providerStatus: "FAILED",
+        nextDueAt: "2026-04-01T10:20:00.000Z",
+      }],
+      ["R2 bypass: local_settlement_pending with terminal state=confirmed", {
+        ok: true,
+        operationId: "op_5",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "local_settlement_pending",
+        resolved: false,
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:20:00.000Z",
+      }],
+    ];
+    for (const [label, body] of contradictoryCases) {
+      const res = classify(body);
+      assert.equal(res.isError, true, label);
+      const parsed = parse(res);
+      assert.equal(parsed.outcome, "uncertain", label);
+      assert.match(String(parsed.message), /contradictory reconciliation response/, label);
+    }
   });
 
-  test("capture, void, and order cancel enforce action-specific positive proof without bare ok:true fallback", () => {
+  test("capture, void, refund, and order cancel enforce action-specific positive proof and reject opposite financial outcomes", () => {
     const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
     const runAction = (action: string, body: unknown) =>
       classifyWriteAnswer(engine, action, { status: 200, body, governanceRequest: null }, `k-${action}`);
 
-    assert.equal(parse(runAction("cm.orders.capture", { order: { id: "ord_1", status: "open", financialStatus: "paid" } })).outcome, "applied");
-    assert.equal(parse(runAction("cm.orders.capture", { order: { id: "ord_1", status: "open", financialStatus: "pending" } })).outcome, "pending");
-    assert.equal(parse(runAction("cm.orders.capture", { order: { id: "ord_1", status: "open", financialStatus: "authorized" } })).outcome, "uncertain");
-    assert.equal(parse(runAction("cm.orders.capture", { capture: null, order: {} })).outcome, "uncertain");
+    // Capture accepts ONLY paid, partially_paid, captured with resource identity.
+    for (const action of ["cm.orders.capture", "cm.payment.capture"] as const) {
+      assert.equal(parse(runAction(action, { order: { id: "ord_1", status: "open", financialStatus: "paid" } })).outcome, "applied");
+      assert.equal(parse(runAction(action, { order: { id: "ord_1", status: "open", financialStatus: "partially_paid" } })).outcome, "applied");
+      assert.equal(parse(runAction(action, { payment: { id: "pay_1", status: "captured" } })).outcome, "applied");
+      assert.equal(parse(runAction(action, { order: { id: "ord_1", status: "open", financialStatus: "pending" } })).outcome, "pending");
 
-    assert.equal(parse(runAction("cm.orders.void", { order: { id: "ord_1", status: "cancelled", financialStatus: "voided" } })).outcome, "applied");
-    assert.equal(parse(runAction("cm.orders.void", { order: { id: "ord_1", status: "open", financialStatus: "authorized" } })).outcome, "uncertain");
+      for (const [label, bad] of [
+        ["v5 probe: payment voided", { payment: { id: "pay_1", status: "voided" } }],
+        ["order voided", { order: { id: "ord_1", status: "cancelled", financialStatus: "voided" } }],
+        ["order refunded", { order: { id: "ord_1", status: "open", financialStatus: "refunded" } }],
+        ["order partially_refunded", { order: { id: "ord_1", status: "open", financialStatus: "partially_refunded" } }],
+        ["order authorized", { order: { id: "ord_1", status: "open", financialStatus: "authorized" } }],
+        ["payment declined", { payment: { id: "pay_1", status: "declined" } }],
+        ["payment failed", { payment: { id: "pay_1", status: "failed" } }],
+        ["payment succeeded without capture status", { payment: { id: "pay_1", status: "succeeded" } }],
+        ["capture null with empty order", { capture: null, order: {} }],
+        ["order missing id", { order: { status: "open", financialStatus: "paid" } }],
+        ["top-level status paid without resource id", { status: "paid" }],
+        ["contradictory order voided with captured payment", { payment: { id: "pay_1", status: "captured" }, order: { id: "ord_1", financialStatus: "voided" } }],
+      ] as const) {
+        const res = runAction(action, bad);
+        assert.equal(res.isError, true, `${action} ${label}`);
+        assert.notEqual(parse(res).outcome, "applied", `${action} ${label}`);
+      }
+    }
+
+    // Void accepts ONLY voided with resource identity.
+    for (const action of ["cm.orders.void", "cm.payment.void"] as const) {
+      assert.equal(parse(runAction(action, { order: { id: "ord_1", status: "cancelled", financialStatus: "voided" } })).outcome, "applied");
+      assert.equal(parse(runAction(action, { payment: { id: "pay_1", status: "voided" } })).outcome, "applied");
+      assert.equal(parse(runAction(action, { order: { id: "ord_1", status: "open", financialStatus: "pending" } })).outcome, "pending");
+
+      for (const [label, bad] of [
+        ["v5 probe: payment captured", { payment: { id: "pay_1", status: "captured" } }],
+        ["payment paid", { payment: { id: "pay_1", status: "paid" } }],
+        ["order paid", { order: { id: "ord_1", status: "open", financialStatus: "paid" } }],
+        ["order partially_paid", { order: { id: "ord_1", status: "open", financialStatus: "partially_paid" } }],
+        ["order authorized", { order: { id: "ord_1", status: "open", financialStatus: "authorized" } }],
+        ["order refunded", { order: { id: "ord_1", status: "open", financialStatus: "refunded" } }],
+        ["payment failed", { payment: { id: "pay_1", status: "failed" } }],
+        ["order missing id", { order: { status: "cancelled", financialStatus: "voided" } }],
+        ["top-level status voided without resource id", { status: "voided" }],
+      ] as const) {
+        const res = runAction(action, bad);
+        assert.equal(res.isError, true, `${action} ${label}`);
+        assert.notEqual(parse(res).outcome, "applied", `${action} ${label}`);
+      }
+    }
+
+    // Refund accepts ONLY succeeded with refund resource identity.
+    for (const [label, bad] of [
+      ["v5 probe: refund paid", { refund: { id: "rf_1", status: "paid" } }],
+      ["refund captured", { refund: { id: "rf_1", status: "captured" } }],
+      ["refund authorized", { refund: { id: "rf_1", status: "authorized" } }],
+      ["refund voided", { refund: { id: "rf_1", status: "voided" } }],
+      ["refund settled", { refund: { id: "rf_1", status: "settled" } }],
+      ["refund failed", { refund: { id: "rf_1", status: "failed" } }],
+      ["refund cancelled", { refund: { id: "rf_1", status: "cancelled" } }],
+      ["order refunded without refund entity", { order: { id: "ord_1", financialStatus: "refunded" } }],
+      ["top-level status succeeded without refund id", { status: "succeeded" }],
+    ] as const) {
+      const res = runAction("cm.payment.refund", bad);
+      assert.equal(res.isError, true, `refund ${label}`);
+      assert.notEqual(parse(res).outcome, "applied", `refund ${label}`);
+    }
 
     assert.equal(parse(runAction("cm.order.cancel", { order: { id: "ord_1", status: "cancelled", financialStatus: "voided" } })).outcome, "applied");
     assert.equal(parse(runAction("cm.order.cancel", { order: null })).outcome, "uncertain");
     assert.equal(parse(runAction("cm.order.cancel", { order: { id: "ord_1", status: "open" } })).outcome, "uncertain");
+
+    // cm.order.collect_balance classifies body.outcome accurately on direct writes.
+    assert.equal(parse(runAction("cm.order.collect_balance", { outcome: "paid", order: { id: "ord_1", status: "open", financialStatus: "paid" } })).outcome, "applied");
+    assert.equal(parse(runAction("cm.order.collect_balance", { outcome: "processing", order: { id: "ord_1", status: "open", financialStatus: "partially_paid" } })).outcome, "pending");
+    assert.equal(parse(runAction("cm.order.collect_balance", { outcome: "requires_action", order: { id: "ord_1", status: "open", financialStatus: "partially_paid" } })).outcome, "pending");
+    const declinedBalance = runAction("cm.order.collect_balance", { outcome: "declined", order: { id: "ord_1", status: "open", financialStatus: "partially_paid" } });
+    assert.equal(declinedBalance.isError, true);
+    assert.equal(parse(declinedBalance).outcome, "refused");
 
     // L1 / R2-M3: bare { ok: true } or { ok: true, order: {} } on financial writes never classifies as applied.
     for (const action of ["cm.payment.refund", "cm.orders.capture", "cm.orders.void", "cm.order.cancel"] as const) {
@@ -600,32 +1034,372 @@ describe("MCP write application-response validation", () => {
       Response.json({ approval: { ...baseApproval, action: "cm.price.set", outcome: { ok: true } } }, { status: 200 })) as typeof fetch, "commerce_approval_status");
     assert.equal(parse(await nonMoneyBareOk.run({ id: approvalId })).outcome, "applied");
 
-    // H3: GET /approvals/:id outcome.summary projection classifies pending, refused, uncertain, and applied accurately.
-    const summaryCases: [string, string, Record<string, unknown>, "applied" | "pending" | "refused" | "uncertain"][] = [
-      ["refund summary pending", "cm.payment.refund", { httpStatus: 201, status: "pending", resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
-      ["refund summary httpStatus 202", "cm.payment.refund", { httpStatus: 202, status: null, resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
-      ["refund summary processing", "cm.payment.refund", { httpStatus: 200, status: "processing", resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
-      ["refund summary succeeded", "cm.payment.refund", { httpStatus: 201, status: "succeeded", resolutionStatus: null, resolved: null, nextDueAt: null }, "applied"],
-      ["refund summary failed", "cm.payment.refund", { httpStatus: 201, status: "failed", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
-      ["refund summary cancelled", "cm.payment.refund", { httpStatus: 200, status: "cancelled", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
-      ["refund summary empty status", "cm.payment.refund", { httpStatus: 200, status: null, resolutionStatus: null, resolved: null, nextDueAt: null }, "uncertain"],
-      ["recon summary confirmed resolved", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "confirmed", resolutionStatus: "resolved", resolved: true, nextDueAt: null }, "applied"],
-      ["recon summary refused resolved (refund_or_void/mark_failed)", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "refused", resolutionStatus: "resolved", resolved: true, nextDueAt: null }, "applied"],
-      ["recon summary ownership_bound_pending", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "reconciling", resolutionStatus: "ownership_bound_pending", resolved: false, nextDueAt: "2026-04-01T10:15:00.000Z" }, "pending"],
-      ["recon summary resolved with nextDueAt", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "confirmed", resolutionStatus: "resolved", resolved: true, nextDueAt: "2026-04-01T10:15:00.000Z" }, "pending"],
-      ["recon summary provider_failed", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "needs_manual_resolution", resolutionStatus: "provider_failed", resolved: false, nextDueAt: null }, "refused"],
-      ["recon summary refused without resolved=true", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "refused", resolutionStatus: null, resolved: false, nextDueAt: null }, "refused"],
-      ["capture summary paid", "cm.orders.capture", { httpStatus: 200, status: "paid", resolutionStatus: null, resolved: null, nextDueAt: null }, "applied"],
-      ["capture summary pending", "cm.orders.capture", { httpStatus: 200, status: "pending", resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
-      ["capture summary declined", "cm.orders.capture", { httpStatus: 200, status: "declined", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
-      ["void summary voided", "cm.orders.void", { httpStatus: 200, status: "voided", resolutionStatus: null, resolved: null, nextDueAt: null }, "applied"],
-      ["void summary failed", "cm.orders.void", { httpStatus: 200, status: "failed", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
+    // P1-5 & P1-6 end-to-end: pipe REAL executor payloads through REAL viewOf() from src/governance/http.ts into commerce_approval_status.
+    const makeOrder = (overrides: Partial<OrderRow>): OrderRow => ({
+      id: "00000000-0000-4000-8000-000000009999",
+      number: 1042,
+      status: "open",
+      financialStatus: "paid",
+      fulfillmentStatus: "unfulfilled",
+      tags: ["vip"],
+      note: "private note",
+      cancelledAt: null,
+      cancelReason: null,
+      version: 2,
+      ...overrides,
+    } as OrderRow);
+
+    const viewFromExecutor = (action: GovRequest["action"], detail: { status: number; body: unknown }) =>
+      viewOf({
+        id: approvalId,
+        orgId: ORG,
+        action,
+        params: {},
+        paramsSha256: "0".repeat(64),
+        movesMoney: true,
+        level: 2,
+        reason: "moves money",
+        requester: { id: "agent-1", kind: "agent", role: "agent", display: "Ops Bot", orgId: ORG },
+        idempotencyKey: `idem-${action}`,
+        status: "executed",
+        executor: "commerce",
+        approval: "person",
+        approverId: "owner-1",
+        decisionNote: "approved",
+        decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+        outcome: { ok: true, detail },
+        createdAt: new Date("2026-04-01T09:59:00.000Z"),
+        expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+        claimedAt: null,
+        firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+        baseRequestId: null,
+      });
+
+    const realExecutorCases: [string, GovRequest["action"], { status: number; body: unknown }, "applied" | "pending" | "refused" | "uncertain", boolean?][] = [
+      // Real cm.orders.capture -> { order: orderBrief(order) }
+      ["real capture orderBrief paid", "cm.orders.capture", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "paid" })) } }, "applied"],
+      ["real capture orderBrief partially_paid", "cm.orders.capture", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "partially_paid" })) } }, "applied"],
+      ["real capture orderBrief still authorized (rejected)", "cm.orders.capture", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "authorized" })) } }, "uncertain"],
+      ["real capture orderBrief voided (rejected)", "cm.orders.capture", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "voided", status: "cancelled" })) } }, "uncertain"],
+      ["real capture orderBrief pending", "cm.orders.capture", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "pending" })) } }, "pending"],
+      ["real capture order missing id (rejected)", "cm.orders.capture", { status: 200, body: { order: { financialStatus: "paid" } } }, "uncertain"],
+      // Real cm.orders.void -> { order: orderBrief(order) }
+      ["real void orderBrief voided", "cm.orders.void", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "voided", status: "cancelled" })) } }, "applied"],
+      ["real void orderBrief paid (rejected)", "cm.orders.void", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "paid" })) } }, "uncertain"],
+      ["real void orderBrief authorized (rejected)", "cm.orders.void", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "authorized" })) } }, "uncertain"],
+      ["real void orderBrief refunded (rejected)", "cm.orders.void", { status: 200, body: { order: orderBrief(makeOrder({ financialStatus: "refunded" })) } }, "uncertain"],
+      // Real cm.payment.refund -> single-leg & multi-leg shapes
+      ["real refund single-leg succeeded", "cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "re_1", status: "succeeded", legs: [{ refundId: "rf_1", provider: "stripe", status: "succeeded", amountMinor: "500" }] },
+          legs: [{ refundId: "rf_1", provider: "stripe", status: "succeeded", amountMinor: "500" }],
+          order: { id: "00000000-0000-4000-8000-000000009999", number: 1042 },
+        },
+      }, "applied"],
+      ["real refund multi-leg with pending leg", "cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "re_2", status: "pending" },
+          legs: [
+            { refundId: "rf_1", provider: "gift_card", status: "succeeded", amountMinor: "200" },
+            { refundId: "rf_2", provider: "paypal", status: "pending", amountMinor: "300" },
+          ],
+          order: { id: "00000000-0000-4000-8000-000000009999", number: 1042 },
+        },
+      }, "pending"],
+      ["real refund multi-leg with failed leg", "cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: { id: "re_3", status: "failed" },
+          legs: [
+            { refundId: "rf_1", provider: "gift_card", status: "succeeded", amountMinor: "200" },
+            { refundId: "rf_2", provider: "stripe", status: "failed", amountMinor: "300" },
+          ],
+        },
+      }, "refused"],
+      ["real refund with paid status (rejected)", "cm.payment.refund", {
+        status: 201,
+        body: { refund: { id: "re_4", status: "paid" } },
+      }, "uncertain"],
+      ["real refund null with order paid (rejected)", "cm.payment.refund", {
+        status: 200,
+        body: { refund: null, order: orderBrief(makeOrder({ financialStatus: "paid" })) },
+      }, "uncertain"],
+      // Real cm.payment.reconciliation_resolve -> coherent & contradictory shapes
+      ["real recon confirm resolved", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_1",
+          provider: "paypal",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "COMPLETED",
+          nextDueAt: null,
+          providerReferenceId: "CAP-1",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+        },
+      }, "applied"],
+      ["real recon refund_or_void resolved", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_2",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "refused",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "REFUNDED",
+          nextDueAt: null,
+          providerReferenceId: "REF-2",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+          checkoutReleased: true,
+        },
+      }, "applied"],
+      ["real recon ownership_bound_pending", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_3",
+          provider: "braintree",
+          resolution: "bind_candidate",
+          state: "reconciling",
+          resolutionStatus: "ownership_bound_pending",
+          resolved: false,
+          providerStatus: "pending",
+          nextDueAt: "2026-04-01T10:15:00.000Z",
+          providerReferenceId: "bt_ref_1",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+        },
+      }, "pending"],
+      ["real recon checkout_release_pending", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_4",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "reconciling",
+          resolutionStatus: "checkout_release_pending",
+          resolved: false,
+          providerStatus: "succeeded",
+          nextDueAt: "2026-04-01T10:20:00.000Z",
+          providerReferenceId: "REF-4",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+          checkoutReleased: false,
+        },
+      }, "pending"],
+      ["real recon provider_failed", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_5",
+          provider: "paypal",
+          resolution: "bind_candidate",
+          state: "needs_manual_resolution",
+          resolutionStatus: "provider_failed",
+          resolved: false,
+          providerStatus: "failed",
+          nextDueAt: null,
+          providerReferenceId: "REF-5",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+        },
+      }, "refused"],
+      ["real recon v5 contradictory fixture (rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_v5",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "reconciling",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "pending",
+          nextDueAt: null,
+          checkoutReleased: false,
+        },
+      }, "uncertain", true],
+      ["real recon resolved with non-null nextDueAt (contradictory, rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_6",
+          provider: "paypal",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "COMPLETED",
+          nextDueAt: "2026-04-01T10:15:00.000Z",
+        },
+      }, "uncertain", true],
+      ["real recon resolved with submitting/settling providerStatus (contradictory, rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_7",
+          provider: "braintree",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "submitted_for_settlement",
+          nextDueAt: null,
+        },
+      }, "uncertain", true],
+      ["real recon confirmed void with providerStatus=voided (valid)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_void_1",
+          provider: "stripe",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "voided",
+          nextDueAt: null,
+        },
+      }, "applied"],
+      ["real recon R2 bypass providerStatus=created (rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_8",
+          provider: "paypal",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "created",
+          nextDueAt: null,
+        },
+      }, "uncertain", true],
+      ["real recon R2 bypass providerStatus=null (rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_9",
+          provider: "paypal",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: null,
+          nextDueAt: null,
+        },
+      }, "uncertain", true],
+      ["real recon R2 bypass state=confirmed + providerStatus=failed (rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_10",
+          provider: "paypal",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "failed",
+          nextDueAt: null,
+        },
+      }, "uncertain", true],
+      ["real recon R2 bypass checkout_release_pending + checkoutReleased=true (rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_11",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "reconciling",
+          resolutionStatus: "checkout_release_pending",
+          resolved: false,
+          providerStatus: "REFUNDED",
+          nextDueAt: "2026-04-01T10:20:00.000Z",
+          checkoutReleased: true,
+        },
+      }, "uncertain", true],
+      ["real recon R2 bypass provider_pending + state=confirmed + nextDueAt=null (rejected with isError=true)", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_12",
+          provider: "paypal",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "PENDING",
+          nextDueAt: null,
+        },
+      }, "uncertain", true],
+      // R2 Medium #6: HTTP 2xx body.error / errors / userErrors always classify as refused (never applied).
+      ["real refund HTTP 200 with body.error", "cm.payment.refund", {
+        status: 200,
+        body: { refund: { id: "re_err_1", status: "succeeded" }, error: "provider declined" },
+      }, "refused"],
+      ["real refund HTTP 200 with body.errors", "cm.payment.refund", {
+        status: 200,
+        body: { refund: { id: "re_err_2", status: "succeeded" }, errors: [{ message: "gateway failure" }] },
+      }, "refused"],
+      ["real capture HTTP 200 with body.userErrors", "cm.orders.capture", {
+        status: 200,
+        body: { order: orderBrief(makeOrder({ financialStatus: "paid" })), userErrors: [{ message: "capture failed" }] },
+      }, "refused"],
+      ["real recon HTTP 200 with body.error", "cm.payment.reconciliation_resolve", {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_err",
+          resolution: "confirm",
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus: "COMPLETED",
+          nextDueAt: null,
+          error: "downstream write failed",
+        },
+      }, "refused"],
+      // R1 L1: cm.order.collect_balance body.outcome fallback through viewOf + redactPersonal.
+      ["real collect_balance paid", "cm.order.collect_balance", {
+        status: 200,
+        body: { outcome: "paid", order: orderBrief(makeOrder({ financialStatus: "paid" })) },
+      }, "applied"],
+      ["real collect_balance processing", "cm.order.collect_balance", {
+        status: 200,
+        body: { outcome: "processing", order: orderBrief(makeOrder({ financialStatus: "partially_paid" })) },
+      }, "pending"],
+      ["real collect_balance requires_action", "cm.order.collect_balance", {
+        status: 200,
+        body: { outcome: "requires_action", order: orderBrief(makeOrder({ financialStatus: "partially_paid" })), paymentUrl: "https://checkout.stripe.com/secret" },
+      }, "pending"],
+      ["real collect_balance declined", "cm.order.collect_balance", {
+        status: 200,
+        body: { outcome: "declined", order: orderBrief(makeOrder({ financialStatus: "partially_paid" })) },
+      }, "refused"],
     ];
-    for (const [label, action, summary, expected] of summaryCases) {
-      const tool = toolWith((async () =>
-        Response.json({ approval: { ...baseApproval, action, outcome: { ok: true, summary } } }, { status: 200 })) as typeof fetch, "commerce_approval_status");
-      const parsed = parse(await tool.run({ id: approvalId }));
+    for (const [label, action, detail, expected, expectedIsError] of realExecutorCases) {
+      // Pipe through real viewOf() AND real redactPersonal() (simulating a non-PII agent key behind personalDataGuard).
+      const approval = redactPersonal(viewFromExecutor(action, detail));
+      const tool = toolWith((async () => Response.json({ approval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const res = await tool.run({ id: approvalId });
+      const parsed = parse(res);
       assert.equal(parsed.outcome, expected, label);
+      if (expectedIsError) {
+        assert.equal(res.isError, true, label);
+        assert.match(String(parsed.next), /contradictory reconciliation response/, label);
+      } else {
+        assert.equal(res.isError, undefined, label);
+      }
     }
 
     // Settled detailed refund still reports applied.

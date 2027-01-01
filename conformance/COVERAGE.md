@@ -22,7 +22,7 @@ Status words: **exact** means the whole response matches (cursors by type only, 
 | `getBlog` | `operations/blogs` | Blog page; article page (for the blog's article list) | 3 (`news` with 50 and with 2 articles, unknown blog) | exact |
 | `getBlogArticle` | `operations/blogs` | Article page | 5 (three articles, unknown article, unknown blog) | exact |
 | `getPage` | `operations/pages` | `/pages/[handle]` | 3 (`about` which does not exist on mock.shop, `contact`, `liquid`) | exact |
-| `getShopPolicies` | `operations/policies` | Footer, `/policies/[handle]`, `llms.txt`, sitemap | 2 (the second was recorded at `2026-07`; identical to the first) | exact |
+| `getShopPolicies` | `operations/policies` | Footer, `/policies/[handle]`, `llms.txt`, sitemap | 2 (the second was recorded at `2026-07`; identical to the first) | exact with policy-body allowance (`withPolicyBodyAllowance` in `conformance/run.ts`: four named sanitizer differences in `body`; titles, handles, urls, and ids match exactly) |
 | `getCollection` | `operations/collections` | `/collections/[handle]`, markdown view | 4 (`men` twice, the second recorded at `2026-07` and identical to the first; `women`; unknown handle) | exact |
 | `getCollections` | `operations/collections` | `/collections/[handle]` static params, `llms.txt` | 1 | exact |
 | `getCollectionsWithFeaturedImage` | `operations/collections` | `/collections` | 1 | exact |
@@ -113,23 +113,25 @@ Every runner (`conformance/run.ts`, `conformance/events/run.ts`, `conformance/re
 
 | Status | Meaning | Exit |
 |---|---|---:|
-| `PASS` | at least one fixture ran and none failed | 0 |
-| `FAIL` | a fixture failed, or (with `--require-oracle`) the external oracle has no fixtures | 1 |
+| `PASS` | at least one fixture ran and none failed (and under `--require-complete-corpus` or `--strict-oracle`, all 96 expected Storefront fixtures ran) | 0 |
+| `FAIL` | a fixture failed, or (with `--require-oracle`) the external oracle has no fixtures, or (with `--require-complete-corpus`, `--strict-oracle`, `CONFORMANCE_REQUIRE_COMPLETE=1`, or `ARCHWAY_RELEASE_QUALIFICATION=1`) any of the 96 expected non-cart Storefront fixtures is missing | 1 |
 | `SKIPPED` | nothing ran because `ARCHWAY_ORACLE_DIR` is unset, or holds no `conformance/fixtures` or `conformance/events/fixtures` | 0 |
 
 `conformance/run.ts` only replays the recorded non-cart fixtures, and the 7 committed `Cart*` fixtures are replayed by `conformance/cart/flow.ts`, so on a public checkout `node conformance/run.ts` prints `SKIPPED`, not `PASS`.
 
 ### Maintainer release gate
 
-A release is checked against the private oracle. `--require-oracle` turns "no oracle fixtures" into a failure, before any request is sent:
+Check every release against the complete private oracle. `--require-oracle` only rejects an empty oracle corpus, so a partial corpus can still pass under it. For Storefront release qualification, pass `--require-complete-corpus` or `--strict-oracle`, or set `CONFORMANCE_REQUIRE_COMPLETE=1` or `ARCHWAY_RELEASE_QUALIFICATION=1`. That gate requires all 96 expected non-cart fixtures to execute and pass, and writes `--manifest` with exact matches, shape-only comparisons, and accepted policy differences reported separately:
 
 ```sh
-ARCHWAY_ORACLE_DIR=<oracle checkout> PORT=<port> node conformance/run.ts --require-oracle --report out/storefront.json
+ARCHWAY_ORACLE_DIR=<oracle checkout> PORT=<port> node conformance/run.ts --require-complete-corpus --report out/storefront.json --manifest out/storefront-manifest.json
 ARCHWAY_ORACLE_DIR=<oracle checkout> CONFORMANCE_URL=<events engine> node conformance/events/run.ts --require-oracle --report out/events.json
 node conformance/reference/run.ts --report out/reference.json
 ```
 
-Without the oracle, `node conformance/run.ts --require-oracle` prints `ERROR: external oracle fixtures missing: ...` and exits 1, with the same evidence written to `--report`. A release whose three files do not all say `"status": "PASS"` has not been checked.
+The verification wrapper enforces the same Storefront complete-corpus gate across both seeded shops via `ARCHWAY_ORACLE_DIR=<oracle checkout> pnpm verify contract --strict-oracle` or `ARCHWAY_RELEASE_QUALIFICATION=1 pnpm verify contract`.
+
+Without the oracle, `node conformance/run.ts --strict-oracle` prints `ERROR: external oracle fixtures missing: ...` and exits 1. With a partial corpus, it prints `ERROR: incomplete Storefront oracle corpus: ...`, writes the same evidence to `--report` and `--manifest`, and exits 1. A release has not been qualified unless all three reports say `"status": "PASS"` and the Storefront manifest executes all 96 expected fixtures with 0 failures and 0 skips.
 
 ### Evidence file
 
