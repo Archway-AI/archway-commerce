@@ -19,6 +19,17 @@ export const isLiveForStartup = (env: NodeJS.ProcessEnv): boolean => {
   return vercel ? vercel === "production" : env.NODE_ENV === "production";
 };
 
+/**
+ * Whether tenant RLS posture must be verified at startup. Defaults to on for live deployments
+ * unless explicitly disabled with `ARCHWAY_REQUIRE_TENANT_RLS=0` or `"false"`.
+ */
+export function requiresTenantRlsPosture(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.ARCHWAY_REQUIRE_TENANT_RLS?.trim().toLowerCase();
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  return isLiveForStartup(env);
+}
+
 /** What is wrong with a set, non-blank value, or undefined when it will do. */
 type Rule = (value: string) => string | undefined;
 
@@ -78,7 +89,7 @@ const ZONOS_FIELDS = ["ZONOS_API_TOKEN", "ZONOS_ACCOUNT_NUMBER", "ZONOS_ENVIRONM
 
 const fraudProblemsIn = (env: NodeJS.ProcessEnv, live: boolean): string[] => {
   const optedIn = env.ARCHWAY_ALLOW_LIVE_PAYMENTS === "1";
-  const signifyd = settingsFromEnv(env).signifyd;
+  const signifyd = settingsFromEnv({ ...env, ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }).signifyd;
   return [
     ...Object.entries(fraudEnvironmentLabels(env)).flatMap(([name, value]) => {
       if (!value?.trim()) return [];
@@ -115,6 +126,7 @@ export function assertDeploymentEnv(env: NodeJS.ProcessEnv): void {
   if (!live && !isDeployedEnvironment(env)) return;
   const devOnly = DEV_ONLY.filter((name) => env[name]?.trim());
   if (isLiveDeployment(env) && devOnly.length) logger.error("config.dev_switch_on_live", new Error(`${devOnly.join(" and ")} set on a live deployment`), { reason: "a live deployment ignores it; remove it from the production environment" });
+  if (live && !requiresTenantRlsPosture(env)) logger.warn("config.tenant_rls_disabled", { reason: "ARCHWAY_REQUIRE_TENANT_RLS is disabled on a live deployment" });
   const alertWarning = describeOpsAlertEnvWarning(env);
   if (alertWarning) logger.warn("config.ops_alerts_invalid", { reason: alertWarning });
   const absent = absentIn(env);

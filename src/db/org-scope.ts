@@ -90,7 +90,8 @@ const REQUIRED_TENANT_TABLES = [
 ] as const;
 
 export async function assertTenantRlsPosture(pool: pg.Pool, env: NodeJS.ProcessEnv): Promise<void> {
-  if (!["true", "1"].includes(env.ARCHWAY_REQUIRE_TENANT_RLS ?? "")) return;
+  const { requiresTenantRlsPosture } = await import("../ops/env-check.ts");
+  if (!requiresTenantRlsPosture(env)) return;
   const role = await pool.query(ROLE_POSTURE);
   if (role.rows[0]?.enforced !== true) throw new Error("Tenant RLS requires a NOSUPERUSER NOBYPASSRLS database role");
   const tables = await pool.query<{ relname: string; enforced: boolean }>(`

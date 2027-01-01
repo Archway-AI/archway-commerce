@@ -24,6 +24,11 @@ test("the storefront follows activated recommendation fields, stock, ordering an
   const second = await product("rec-second");
   const fallback = await product("rec-fallback");
   const backorder = await product("rec-backorder", -1);
+  const untracked = await s.ok("POST", "/products", {
+    title: "rec-untracked", handle: "rec-untracked", status: "active", variants: [{
+      priceMinor: 500, inventoryTracked: false, inventoryPolicy: "deny",
+    }],
+  }, 201).then((made) => ({ id: made.id as string, handle: "rec-untracked", gid: gid("Product", made.legacyId) }));
   const unpublished = await product("rec-off-channel");
   await s.ok("PUT", "/products/" + unpublished.id + "/channels", { channels: [{ channel: "online_store", published: false }] });
   const unavailable = [
@@ -63,19 +68,19 @@ test("the storefront follows activated recommendation fields, stock, ordering an
     activation.set(id, await s.ok("POST", "/metafield-definitions", { ownerType: "PRODUCT", standardTemplateId: id }, 201));
   }
   await check([fallback.handle, first.handle]);
-  const refs = JSON.stringify([source, ...unavailable, second, backorder, second, first].map(item => item.gid));
+  const refs = JSON.stringify([source, ...unavailable, second, backorder, untracked, second, first].map(item => item.gid));
   await set("related_products", refs);
   await set("related_products_display", "only manual");
   await set("complementary_products", refs);
-  await check([second.handle, backorder.handle, first.handle]);
-  await check([second.handle, first.handle], "COMPLEMENTARY", { productId: source.gid });
+  await check([second.handle, backorder.handle, untracked.handle, first.handle]);
+  await check([second.handle, untracked.handle, first.handle], "COMPLEMENTARY", { productId: source.gid });
   await check(null, "RELATED", { productId: source.gid.replace("/Product/", "/Order/") });
   await check(null, "RELATED", { productId: "gid://shopify/Product/999999999999999999999999" });
   await check(null, "RELATED", { productHandle: "rec-draft" });
   await check([], "COMPLEMENTARY", { productHandle: first.handle });
 
   await set("related_products_display", "ahead");
-  await check([second.handle, backorder.handle, first.handle, fallback.handle]);
+  await check([second.handle, backorder.handle, untracked.handle, first.handle, fallback.handle]);
   await set("related_products_display", "only manual");
   await set("related_products", "[]");
   await check([]);

@@ -28,7 +28,7 @@ export function registerBackupRoutes(app: HonoApp, kit: AdminKit, depsFor: () =>
   const { org, read, write } = kit;
   const owner = async (c: Context, next: () => Promise<void>) => {
     const { actor, sharedToken } = credentialOf(c);
-    if ((!sharedToken && !isOwnerPerson(actor)) || actor.orgId?.toLowerCase() !== c.req.param("orgId")?.toLowerCase()) {
+    if (sharedToken || !isOwnerPerson(actor) || actor.orgId?.toLowerCase() !== c.req.param("orgId")?.toLowerCase()) {
       return c.json({ error: "Backups are the owner's: use an owner's key" }, 403);
     }
     return next();

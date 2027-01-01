@@ -268,6 +268,8 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
   });
 
   test("Non-Stripe providers (Adyen, Braintree, NMI) require an active checkout route and valid Adyen live prefix", async () => {
+    const expLiveEnv = { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1", ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
+    const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
     const apiKey = "AQEadyen_" + randomBytes(8).toString("hex");
     const hmacKey = randomBytes(32).toString("hex");
     const adyenLive = expandSettings({
@@ -280,10 +282,23 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       "adyen.livePrefix": "validprefix",
     });
 
-    const adyenNoRoute = buildPaymentsView({
+    const adyenLocked = buildPaymentsView({
       orgId: ORG_ID,
       settings: adyenLive,
       env: { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" },
+      routeState: {
+        currency: "USD",
+        hasAccounts: true,
+        primaryProvider: "adyen",
+        routes: [candidate({ provider: "adyen", live: true, primary: ACCT_ID, primaryProvider: "adyen" })],
+      },
+    });
+    assert.equal(adyenLocked.provider.usable, false);
+
+    const adyenNoRoute = buildPaymentsView({
+      orgId: ORG_ID,
+      settings: adyenLive,
+      env: expLiveEnv,
       routeState: NO_ROUTES,
     });
     assert.equal(adyenNoRoute.provider.connected, true);
@@ -295,7 +310,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     const adyenWithRoute = buildPaymentsView({
       orgId: ORG_ID,
       settings: adyenLive,
-      env: { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" },
+      env: expLiveEnv,
       routeState: {
         currency: "USD",
         hasAccounts: true,
@@ -307,7 +322,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     assert.equal(adyenWithRoute.methods[0]!.enabled, true);
     assert.deepEqual(adyenWithRoute.provider.problems, []);
     assert.deepEqual(
-      await checkoutConfigOutcome(checkoutDepsFor({ ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" }, adyenLive, paymentsFromSettings(adyenLive, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" }, [], ORG_ID))),
+      await checkoutConfigOutcome(checkoutDepsFor(expLiveEnv, adyenLive, paymentsFromSettings(adyenLive, expLiveEnv, [], ORG_ID))),
       { kind: "passed_config_gate" },
     );
 
@@ -316,13 +331,13 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       ...adyenLive,
       adyen: { ...adyenLive.adyen, livePrefix: "bad.prefix" },
     };
-    const badPrefixReadiness = providerReadiness(rawBadAdyen, { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" }).adyen;
+    const badPrefixReadiness = providerReadiness(rawBadAdyen, expLiveEnv).adyen;
     assert.equal(badPrefixReadiness.usable, false);
     assert.deepEqual(badPrefixReadiness.problems, ["A live account needs its live endpoint prefix."]);
     const badPrefixView = buildPaymentsView({
       orgId: ORG_ID,
       settings: rawBadAdyen,
-      env: { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" },
+      env: expLiveEnv,
       routeState: {
         currency: "USD",
         hasAccounts: true,
@@ -360,6 +375,21 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     });
     assert.equal(btWithRoute.provider.usable, true);
     assert.deepEqual(btWithRoute.provider.problems, []);
+    assert.deepEqual(
+      btWithRoute.methods.find((m) => m.id === "gift_cards"),
+      { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." },
+    );
+
+    const paypalView = buildPaymentsView({
+      orgId: ORG_ID,
+      settings: expandSettings({ "payments.primary": "paypal" }),
+      env: {},
+      routeState: NO_ROUTES,
+    });
+    assert.deepEqual(
+      paypalView.methods.find((m) => m.id === "gift_cards"),
+      { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." },
+    );
 
     // NMI requires shops.default_payment_provider === "nmi" as well as an active route (matching checkout/start.ts).
     const nmiSettings = expandSettings({
@@ -372,7 +402,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     const nmiWrongPrimary = buildPaymentsView({
       orgId: ORG_ID,
       settings: nmiSettings,
-      env: {},
+      env: expEnv,
       routeState: {
         currency: "USD",
         hasAccounts: true,
@@ -386,7 +416,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
     const nmiReady = buildPaymentsView({
       orgId: ORG_ID,
       settings: nmiSettings,
-      env: {},
+      env: expEnv,
       routeState: {
         currency: "USD",
         hasAccounts: true,
@@ -546,10 +576,11 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       assert.deepEqual(noRule.provider.problems, ["This store does not have an active Stripe payment account for checkout."]);
 
       // Active rule with a usable target in the same mode and no default account -> usable, problems empty.
+      const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
       const usableRule = buildPaymentsView({
         orgId: ORG_ID,
         settings,
-        env: {},
+        env: expEnv,
         routeState: {
           currency: "USD",
           hasAccounts: true,
@@ -566,7 +597,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       const retiredTarget = buildPaymentsView({
         orgId: ORG_ID,
         settings,
-        env: {},
+        env: expEnv,
         routeState: {
           currency: "USD",
           hasAccounts: true,
@@ -582,7 +613,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       const wrongMode = buildPaymentsView({
         orgId: ORG_ID,
         settings,
-        env: {},
+        env: expEnv,
         routeState: {
           currency: "USD",
           hasAccounts: true,
@@ -597,7 +628,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
       const eligibleFallback = buildPaymentsView({
         orgId: ORG_ID,
         settings,
-        env: {},
+        env: expEnv,
         routeState: {
           currency: "USD",
           hasAccounts: true,
@@ -635,7 +666,7 @@ describe("GET /payments usability matches checkout (shared rule)", () => {
           "adyen.hmacKey": adyenHmac,
           "adyen.environment": "test",
         }),
-        env: {},
+        env: expEnv,
         routeState: {
           currency: "USD",
           hasAccounts: true,

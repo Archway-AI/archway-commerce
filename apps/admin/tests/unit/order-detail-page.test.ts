@@ -28,7 +28,11 @@ const address = {
   province: null, provinceCode: "ON", zip: "M5V 1A1", country: "Canada", countryCode: "CA", phone: "+14165550100",
 };
 const email = "ada@example.com";
+const event = { status: "delivered", message: null, happenedAt: "2026-12-03T10:00:00Z", source: "manual" };
 let fulfillments: unknown[] = [];
+let legacyContracts = false;
+let orderPending: Promise<void> | undefined;
+let commentsPending: Promise<void> | undefined;
 type Attribute = { key: string; value: string };
 const line = (over: Record<string, unknown> = {}) => ({ id: "l1", productId: null, variantId: null, productTitle: "Tee", variantTitle: "Large", sku: null, quantity: 2, unitPriceMinor: "1000", discountMinor: "0", taxMinor: "0", requiresShipping: true, attributes: [] as Attribute[], ...over });
 let lines = [line()];
@@ -40,9 +44,21 @@ let orderStatus: "open" | "cancelled" = "open";
 
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: vi.fn(async (_s: unknown, path: string) => {
-    if (path.startsWith("/orders/ord-1/comments")) return { ok: true, status: 200, data: { comments: [] } };
-    if (path.startsWith("/orders/ord-1/post-purchase-offers")) return { ok: true, status: 200, data: { postPurchaseOffers: [] } };
-    if (path.startsWith("/orders/ord-1")) {
+    if (path === "/orders/ord-1/fulfillments?includeEvents=true") return { ok: true, status: 200, data: { fulfillments } };
+    if (path === "/fulfillment-services") return { ok: true, status: 200, data: { fulfillmentServices: [] } };
+    if (path === "/fulfillments/f3/events") return { ok: true, status: 200, data: { events: [{ ...event, id: "legacy" }] } };
+    if (legacyContracts && path.startsWith("/subscription-contracts?")) {
+      const scoped = path.includes("originOrderId=ord-1");
+      return { ok: true, status: 200, data: { contracts: [{ id: scoped ? "wanted" : "unrelated", originOrderId: scoped ? "ord-1" : "other", status: "active" }] } };
+    }
+    if (path.endsWith("/comments?first=100")) {
+      await commentsPending;
+      return { ok: true, status: 200, data: { comments: [] } };
+    }
+    if (path.endsWith("/post-purchase-offers")) return { ok: true, status: 200, data: { postPurchaseOffers: [] } };
+    if (path.endsWith("/edit-sessions")) return { ok: true, status: 200, data: { calculatedOrders: [] } };
+    if (path === "/orders/ord-1" || path === "/orders/1001") {
+      await orderPending;
       return {
         ok: true, status: 200,
         data: {
@@ -55,7 +71,7 @@ vi.mock("../../src/lib/engine.ts", () => ({
             stripe: { checkoutSessionId: null, paymentIntentId: null, chargeId: null },
           },
           lines,
-          discounts: [], paymentTransactions: [], refunds: [], customer: null, edits: [], fulfillments,
+          discounts: [], paymentTransactions: [], refunds: [], customer: { id: "cus-1", firstName: "Ada", lastName: "Lovelace", email, legacyId: "1", phone: null, acceptsMarketing: true, created: "2026-12-01T12:00:00Z" }, edits: [], fulfillments,
         },
       };
     }
@@ -70,18 +86,26 @@ vi.mock("../../src/lib/engine.ts", () => ({
   }),
 }));
 
+import { requireServerSession } from "../../src/lib/principal.ts";
 import { engineOrgFetch } from "../../src/lib/engine.ts";
 import OrderDetailPage from "../../src/app/(admin)/orders/[id]/page.tsx";
 
-const render = async () => {
-  const element = await OrderDetailPage({ params: Promise.resolve({ id: "ord-1" }) });
+const render = async (id = "ord-1") => {
+  const element = await OrderDetailPage({ params: Promise.resolve({ id }) });
   return renderToStaticMarkup(createElement(TooltipProvider, null, element));
 };
 const addressHtml = (out: string, heading: string) => out.slice(out.indexOf(heading), out.indexOf("</address>", out.indexOf(heading)));
 
 describe("order-scoped reads", () => {
   beforeEach(() => { vi.mocked(engineOrgFetch).mockClear(); });
-  afterEach(() => { metafields = []; metafieldError = null; });
+  afterEach(() => { metafields = []; metafieldError = null; legacyContracts = false; fulfillments = []; });
+
+  it("links to the customer by ID without reading unrelated orders", async () => {
+    const out = await render();
+    expect(out).toContain('href="/customers/cus-1"');
+    expect(out).not.toContain("?email=");
+    expect(vi.mocked(engineOrgFetch).mock.calls.some(([, path]) => path.startsWith("/orders?"))).toBe(false);
+  });
 
   it("opens a private printable invoice beside the packing slip", async () => {
     const out = await render();
@@ -89,12 +113,68 @@ describe("order-scoped reads", () => {
     expect(out).toContain('href="/api/packing-slips?orders=1001"');
   });
 
-  it("requests only the first 50 contracts for this order and hides empty metafields", async () => {
-    const out = await render();
+  it("starts reference reads before the order resolves and loads metafields without waiting for comments", async () => {
+    let resolveOrder!: () => void;
+    let resolveComments!: () => void;
+    orderPending = new Promise<void>((resolve) => { resolveOrder = resolve; });
+    commentsPending = new Promise<void>((resolve) => { resolveComments = resolve; });
+    const page = render("1001");
+    const paths = () => vi.mocked(engineOrgFetch).mock.calls.map(([, path]) => path);
+    try {
+      await vi.waitFor(() => expect(paths()).toEqual(expect.arrayContaining([
+        "/subscription-contracts?originOrderRef=1001&limit=20",
+        "/finance/disputes?orderRef=1001&limit=50",
+        "/orders/1001/post-purchase-offers",
+      ])));
+      resolveOrder();
+      await vi.waitFor(() => expect(paths()).toContain("/metafields?ownerType=ORDER&ownerId=ord-1"));
+    } finally {
+      resolveOrder();
+      resolveComments();
+      orderPending = commentsPending = undefined;
+      await page;
+    }
+  });
+
+  it("scopes contracts, disputes and offers to the order reference and hides empty metafields", async () => {
+    const out = await render("1001");
     const paths = vi.mocked(engineOrgFetch).mock.calls.map(([, path]) => path);
-    expect(paths.filter(path => path.startsWith("/subscription-contracts"))).toEqual(["/subscription-contracts?originOrderId=ord-1&limit=50"]);
+    expect(paths.filter(path => path.startsWith("/subscription-contracts"))).toEqual(["/subscription-contracts?originOrderRef=1001&limit=20"]);
+    expect(paths).toContain("/finance/disputes?orderRef=1001&limit=50");
+    expect(paths).toContain("/orders/1001/post-purchase-offers");
     expect(paths).toContain("/metafields?ownerType=ORDER&ownerId=ord-1");
     expect(out).not.toContain('data-testid="order-metafields"');
+  });
+
+  it("recovers the order's contracts when an older engine ignores the reference filter", async () => {
+    legacyContracts = true;
+    const out = await render();
+    expect(out).toContain('href="/subscriptions/wanted"');
+    expect(out).not.toContain('href="/subscriptions/unrelated"');
+  });
+
+  it("batches shipment events and fetches only missing histories on older engines", async () => {
+    const { FulfillmentSection } = await vi.importActual<typeof import("../../src/app/(admin)/orders/[id]/fulfillment-section.tsx")>(
+      "../../src/app/(admin)/orders/[id]/fulfillment-section.tsx",
+    );
+    const shipment = { id: "f1", status: "success", fulfillmentOrderId: null, locationId: null, shipmentStatus: null,
+      tracking: { company: null, number: null, url: null }, created: "2026-12-02T10:00:00Z", version: 1 };
+    fulfillments = [
+      { ...shipment, events: [{ ...event, id: "inline" }] },
+      { ...shipment, id: "f2", events: [] },
+      { ...shipment, id: "f3" },
+      { ...shipment, id: "f4", status: "cancelled" },
+    ];
+    const cards = await FulfillmentSection({
+      session: await requireServerSession(), orderId: "ord-1", orderNumber: 1001,
+      initialFulfillmentOrders: [], initialLocations: [], initialFulfillments: [shipment],
+    });
+    const paths = vi.mocked(engineOrgFetch).mock.calls.map(([, path]) => path);
+    expect(paths).toContain("/orders/ord-1/fulfillments?includeEvents=true");
+    expect(paths.filter(path => path.endsWith("/events"))).toEqual(["/fulfillments/f3/events"]);
+    expect(cards.props.fulfillments).toMatchObject([
+      { id: "f1", events: [{ id: "inline" }] }, { id: "f2", events: [] }, { id: "f3", events: [{ id: "legacy" }] },
+    ]);
   });
 
   it("keeps restricted metafields hidden", async () => {

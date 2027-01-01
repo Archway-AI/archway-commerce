@@ -535,4 +535,28 @@ describe("an app installs and calls the Admin API with the official library", ()
     assert.notEqual(again.session!.accessToken, session!.accessToken);
     assert.equal((await refresh(pair.refresh_token)).status, 400);
   });
+
+  test("OAuth authorize and access_token endpoints reject oversized bodies with HTTP 413", async () => {
+    const oversizedPad = "x".repeat(20_000);
+    const oversizeAuth = await fetch(`${archway}/admin/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: archway, "sec-fetch-site": "same-origin" },
+      body: `client_id=${clientId}&state=${oversizedPad}`,
+    });
+    assert.equal(oversizeAuth.status, 413);
+
+    const oversizeTokenJson = await fetch(`${archway}/admin/oauth/access_token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, pad: oversizedPad }),
+    });
+    assert.equal(oversizeTokenJson.status, 413);
+
+    const oversizeTokenForm = await fetch(`${archway}/admin/oauth/access_token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: `client_id=${clientId}&client_secret=${clientSecret}&pad=${oversizedPad}`,
+    });
+    assert.equal(oversizeTokenForm.status, 413);
+  });
 });

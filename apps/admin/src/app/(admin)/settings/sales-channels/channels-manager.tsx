@@ -10,7 +10,7 @@ import { Button } from "../../../../components/ui/button.tsx";
 import { Switch } from "../../../../components/ui/switch.tsx";
 import { buildChannelPayload, channelHint, handleOf, type SalesChannel } from "../../../../lib/channels.ts";
 
-type Banner = { tone: "ok" | "err" | "info"; text: string };
+type Banner = { tone: "ok" | "err" | "info"; text: string; linkHref?: string; linkLabel?: string };
 
 const inputCls = "w-full rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 py-1.5 text-sm text-fg placeholder:text-muted focus:border-fg focus:outline-none";
 
@@ -68,12 +68,29 @@ export function ChannelsManager({ initialChannels, storefrontDomain, canEdit }: 
 
   async function copy(path: string, label: string) {
     await navigator.clipboard?.writeText(path).catch(() => {});
-    setBanner({ tone: "ok", text: `Copied the ${label} feed address. Fetch it with your Storefront access token (the X-Shopify-Storefront-Access-Token header or a token parameter).` });
+    setBanner({
+      tone: "ok",
+      text: `Copied the ${label} feed address. Fetch it with your Storefront access token (the X-Shopify-Storefront-Access-Token header or a token parameter).`,
+      linkHref: "/settings/archway/api-access",
+      linkLabel: "Manage Storefront access token",
+    });
   }
 
   return (
     <div className="space-y-3">
-      {banner ? <div role={banner.tone === "err" ? "alert" : "status"} className={`banner banner-${banner.tone}`}>{banner.text}</div> : null}
+      {banner ? (
+        <div role={banner.tone === "err" ? "alert" : "status"} className={`banner banner-${banner.tone}`}>
+          <span>{banner.text}</span>
+          {banner.linkHref && banner.linkLabel ? (
+            <>
+              {" "}
+              <Link href={banner.linkHref} className="font-medium text-fg underline underline-offset-4">
+                {banner.linkLabel}
+              </Link>
+            </>
+          ) : null}
+        </div>
+      ) : null}
       <section aria-label="Sales channels" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
         <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
           <table className="w-full text-left text-sm">
@@ -134,7 +151,14 @@ export function ChannelsManager({ initialChannels, storefrontDomain, canEdit }: 
           </table>
         </div>
       </section>
-      <p className="text-xs text-muted">With auto-publish on, new products reach the channel unless you unpublish them. With it off, a product reaches the channel only when you publish it.</p>
+      <p className="text-xs text-muted">
+        With auto-publish on, new products reach the channel unless you unpublish them. With it off, a product reaches the channel only when you publish it. Feed URLs authenticate with{" "}
+        <code className="font-mono text-fg">X-Shopify-Storefront-Access-Token</code>:{" "}
+        <Link href="/settings/archway/api-access" className="font-medium text-fg underline underline-offset-4">
+          manage Storefront access token
+        </Link>
+        .
+      </p>
       {canEdit ? (
         <Button type="button" variant="outline" onClick={() => { setAdding(true); setFormError(null); }}>
           <Plus className="size-4" aria-hidden /> Add custom channel

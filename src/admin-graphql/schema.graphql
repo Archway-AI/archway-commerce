@@ -3603,6 +3603,11 @@ type DraftOrderCalculatePayload {
   userErrors: [UserError!]!
 }
 
+type DraftOrderCompletePayload {
+  draftOrder: DraftOrder
+  userErrors: [UserError!]!
+}
+
 type DraftOrderConnection {
   edges: [DraftOrderEdge!]!
   nodes: [DraftOrder!]!
@@ -7737,6 +7742,7 @@ type Mutation {
   draftOrderBulkDelete(search: String, savedSearchId: ID, ids: [ID!]): DraftOrderBulkDeletePayload
   draftOrderBulkRemoveTags(search: String, savedSearchId: ID, ids: [ID!], tags: [String!]!): DraftOrderBulkRemoveTagsPayload
   draftOrderCalculate(input: DraftOrderInput!): DraftOrderCalculatePayload
+  draftOrderComplete(id: ID!, paymentPending: Boolean = false): DraftOrderCompletePayload
   draftOrderCreate(input: DraftOrderInput!): DraftOrderCreatePayload
   draftOrderCreateFromOrder(orderId: ID!): DraftOrderCreateFromOrderPayload
   draftOrderDelete(input: DraftOrderDeleteInput!): DraftOrderDeletePayload

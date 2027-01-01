@@ -310,7 +310,7 @@ test("V-W4-3DS3 authorized transactions missing proof are voided before settleme
       ? { status: "authenticate_successful", liabilityShifted: true, threeDSecureAuthenticationId: randomUUID() }
       : null;
     fake.loseNextResponse = lost;
-    assert.equal((await confirm({ nonce, originalNonce, challengeToken })).status, lost ? 200 : 409);
+    assert.equal((await confirm({ nonce, originalNonce, challengeToken })).status, lost ? 200 : 402);
     if (lost) await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 1000));
     assert.equal([...fake.transactions.values()].at(-1)?.status, "voided");
   }

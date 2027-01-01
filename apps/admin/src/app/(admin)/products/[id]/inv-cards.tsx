@@ -27,8 +27,10 @@ import { MetafieldsCard } from "./metafields-card.tsx";
 import { taxCodePayload, taxCodeProblem } from "../../../../lib/inv/tax-code.ts";
 import { TaxShippingCard } from "./tax-shipping-card.tsx";
 
+export type InvProduct = Pick<ProductView, "id" | "title" | "categoryId" | "isGiftCard" | "taxCode" | "version" | "variants">;
+
 type Props = {
-  product: ProductView;
+  product: InvProduct;
   editableMetafields: boolean;
   productMetafields: MetafieldRow[];
   productDefs: MetafieldDefinition[] | null;
@@ -63,7 +65,7 @@ export function InvCards(props: Props) {
   const [variantId, setVariantId] = useState(product.variants[0]?.id ?? "");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [reloadAfter, setReloadAfter] = useState<{ product: ProductView; hiddenEdits: ReadonlyMap<string, string | null> } | null>(null);
+  const [reloadAfter, setReloadAfter] = useState<{ product: InvProduct; hiddenEdits: ReadonlyMap<string, string | null> } | null>(null);
 
   const patch = (key: keyof Drafts, value: Drafts[keyof Drafts]) => setDrafts((d) => ({ ...d, [key]: value }));
   const changeVariant = (id: string, change: Partial<VariantDraft>) =>

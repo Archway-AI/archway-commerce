@@ -10,7 +10,7 @@ import { PricingError, priceRequest } from "./engine.ts";
 import type { EngineRequest } from "./engine.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const hasCargo = spawnSync("cargo", ["--version"], { cwd: join(root, "crates/pricing") }).status === 0;
+const hasCargo = Boolean(process.env.CI) || spawnSync("cargo", ["--version"], { cwd: join(root, "crates/pricing") }).status === 0;
 
 test("the committed engine.wasm is what the crate builds to", { skip: hasCargo || process.env.CI ? false : "cargo is not installed here; CI runs this check", timeout: 600_000 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pricing-wasm-"));
@@ -254,4 +254,47 @@ test("personalized lines share collection eligibility without sharing balances o
     assert.deepEqual(result.lines[0].allocations, []);
     assert.deepEqual(result.lines[1].allocations, []);
   }
+});
+
+test("importing engine.ts does not compile engine.wasm until the first pricing call, and compiles once thereafter", () => {
+  const engineUrl = new URL("./engine.ts", import.meta.url).href;
+  const wasmUrl = new URL("./engine.wasm", import.meta.url).href;
+  const out = execFileSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const wasmBytes = fs.readFileSync(new URL(${JSON.stringify(wasmUrl)}));
+      let reads = 0;
+      let compiles = 0;
+      const origRead = fs.readFileSync;
+      fs.readFileSync = function (path, ...rest) {
+        if (String(path).endsWith("/engine.wasm")) reads++;
+        return origRead.call(this, path, ...rest);
+      };
+      syncBuiltinESMExports();
+      const OrigModule = WebAssembly.Module;
+      WebAssembly.Module = new Proxy(OrigModule, {
+        construct(target, args, newTarget) {
+          if (args[0] && Buffer.from(args[0]).equals(wasmBytes)) compiles++;
+          return Reflect.construct(target, args, newTarget);
+        },
+      });
+      const mod = await import(${JSON.stringify(engineUrl)});
+      const afterImport = { reads, compiles };
+      const first = mod.priceRequest({ currency: "USD", now: 1, lines: [{ id: "a", quantity: 1, unitMinor: 500n }] });
+      const afterFirst = { reads, compiles };
+      const second = mod.priceRequest({ currency: "USD", now: 1, lines: [{ id: "a", quantity: 2, unitMinor: 500n }] });
+      const afterSecond = { reads, compiles };
+      console.log(JSON.stringify({ afterImport, afterFirst, afterSecond, firstTotal: String(first.totalMinor), secondTotal: String(second.totalMinor) }));
+    `,
+  ], { encoding: "utf8" }).trim();
+  assert.deepEqual(JSON.parse(out), {
+    afterImport: { reads: 0, compiles: 0 },
+    afterFirst: { reads: 1, compiles: 1 },
+    afterSecond: { reads: 1, compiles: 1 },
+    firstTotal: "500",
+    secondTotal: "1000",
+  });
 });

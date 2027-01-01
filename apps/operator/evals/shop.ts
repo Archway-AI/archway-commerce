@@ -6,7 +6,7 @@ import { startHttp } from "../../../packages/mcp/src/http.ts";
 
 export async function withShop(test: (w: EngineWorld) => Promise<void>) {
   const db = new URL(process.env.DATABASE_URL!);
-  assert.ok(db.hostname === "127.0.0.1" && db.pathname === "/commerce_d2_eval");
+  assert.ok(db.hostname === "127.0.0.1" && /^\/commerce_(?:operator|d2)_eval$/.test(db.pathname));
   const world = await engineWorld(4739);
   try {
     const mcp = await startHttp(await prepare(world.config()), {

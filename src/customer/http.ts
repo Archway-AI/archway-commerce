@@ -47,20 +47,39 @@ export function trustedProxyHops(env: NodeJS.ProcessEnv = process.env): number {
 }
 
 /**
- * The caller's address, or undefined (then nothing is counted per address: a shared key would let strangers lock each other out). Behind a trusted
- * proxy it prefers x-real-ip, else counts `hops` entries from the right of x-forwarded-for so client-injected leftmost IPs cannot spoof rate limits.
- * Anywhere else it is the socket's own address and the forwarded headers are not believed.
+ * Whether `x-real-ip` is authoritatively overwritten by the platform edge (Vercel with `TRUST_PROXY` unset).
+ * When `TRUST_PROXY` is explicitly enabled, right-to-left `x-forwarded-for` is preferred over `x-real-ip`.
  */
-export function clientOf(c: Context, trust: boolean = trustedProxy(), hops: number = trustedProxyHops()): string | undefined {
+export function preferRealIpHeader(env: NodeJS.ProcessEnv = process.env): boolean {
+  const set = env.TRUST_PROXY?.trim().toLowerCase();
+  if (set === "true" || set === "1" || set === "false" || set === "0") return false;
+  return Boolean(env.VERCEL);
+}
+
+/**
+ * The caller's address, or undefined (then nothing is counted per address: a shared key would let strangers lock each other out).
+ * Behind an explicit trusted proxy (`TRUST_PROXY=true|1`), counts `hops` entries from the right of `x-forwarded-for` and only falls back
+ * to `x-real-ip` when `x-forwarded-for` is absent. On Vercel (with `TRUST_PROXY` unset), prefers `x-real-ip` overwritten by the edge.
+ * Anywhere else it is the socket's own address and forwarded headers are not believed.
+ */
+export function clientOf(
+  c: Context,
+  trust: boolean = trustedProxy(),
+  hops: number = trustedProxyHops(),
+  preferRealIp: boolean = preferRealIpHeader(),
+): string | undefined {
   if (trust) {
-    const realIp = c.req.header("x-real-ip")?.trim();
-    if (realIp) return realIp;
+    const realIp = c.req.header("x-real-ip")?.trim() || undefined;
     const forwarded = c.req.header("x-forwarded-for");
-    if (!forwarded) return undefined;
-    const entries = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
-    if (!entries.length) return undefined;
     const hopCount = Number.isInteger(hops) && hops >= 1 && hops <= 16 ? hops : 1;
-    return entries[Math.max(0, entries.length - hopCount)];
+    const forwardedIp = (() => {
+      if (!forwarded) return undefined;
+      const entries = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
+      return entries.length ? entries[Math.max(0, entries.length - hopCount)] : undefined;
+    })();
+    if (preferRealIp) return realIp ?? forwardedIp;
+    if (forwarded !== undefined) return forwardedIp;
+    return realIp;
   }
   const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
   return socket || undefined;

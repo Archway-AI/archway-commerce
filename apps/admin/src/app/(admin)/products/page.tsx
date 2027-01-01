@@ -4,8 +4,6 @@ import { CsvImportDialogButton } from "../../../components/csv-import-dialog.tsx
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { ProductStatusBadge } from "../../../components/badges.tsx";
-import { MetricsStrip } from "../../../components/metrics-strip.tsx";
-import { engineOrgFetch } from "../../../lib/engine.ts";
 import { formatInt } from "../../../lib/format.ts";
 import { mediaPreviewUrl } from "../../../lib/media-list.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
@@ -17,8 +15,6 @@ import { savedViewsFor } from "../../../lib/views.ts";
 
 export const metadata: Metadata = { title: "Products" };
 export const dynamic = "force-dynamic";
-
-const RANGES = [{ key: "30d", label: "30 days" }, { key: "90d", label: "90 days" }];
 
 /** "59 in stock for 6 variants", "0 in stock" in the critical colour, or "Inventory not tracked". In stock is what can be sold: on hand minus what is committed and reserved. */
 function inventoryCell(variants: { onHand?: number | null; available?: number | null }[] | undefined) {
@@ -37,14 +33,10 @@ function inventoryCell(variants: { onHand?: number | null; available?: number | 
 export default async function ProductsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
   const params = flat(await searchParams);
-  const [loaded, views, collectionsRes] = await Promise.all([
+  const [loaded, views] = await Promise.all([
     loadProducts(session, params),
     savedViewsFor(session, "products"),
-    engineOrgFetch<{ collections: { id: string; title: string; version?: number; kind?: string; ruleSet?: unknown }[] }>(session, "/collections?limit=100"),
   ]);
-  const manualCollections = (collectionsRes.ok ? collectionsRes.data.collections : [])
-    .filter((c) => c.kind !== "smart" && !c.ruleSet)
-    .map((c) => ({ id: c.id, title: c.title, version: c.version ?? 1 }));
 
   // The engine applies every filter (status, search, vendor, type and tag) across all pages, the same way its CSV export does.
   const items = loaded.items;
@@ -127,17 +119,6 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
       ]}
       primary={{ label: "Add product", action: "cm.product.create", href: "/products/new" }}
     >
-      <MetricsStrip
-        range={params.range ?? "30d"}
-        ranges={RANGES}
-        basePath="/products"
-        params={params}
-        metrics={[
-          { label: "Average sell-through rate", value: "No data", empty: true },
-          { label: "Products by days of inventory remaining", value: "No data", empty: true },
-          { label: "ABC product analysis", value: "No data", empty: true },
-        ]}
-      />
       <IndexTable
         resource="products"
         staffId={session.principal.id}
@@ -177,7 +158,6 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
         params={params}
         views={views}
         availableTags={[...new Set(items.flatMap((p) => p.tags ?? []))]}
-        availableCollections={manualCollections}
         selectAllConfig={{
           listPath: "/products",
           responseKey: "products",
@@ -205,28 +185,24 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
           },
           { ...setStatus("Set as unlisted", "unlisted"), overflow: true },
           { ...setStatus("Archive products", "archived"), overflow: true },
-          ...(manualCollections.length > 0
-            ? [
-                {
-                  label: "Add to collection",
-                  action: "cm.collection.update",
-                  kind: "collection" as const,
-                  collectionMode: "add" as const,
-                  method: "PUT" as const,
-                  path: "/collections/{collectionId}/products/{id}",
-                  overflow: true,
-                },
-                {
-                  label: "Remove from collection",
-                  action: "cm.collection.update",
-                  kind: "collection" as const,
-                  collectionMode: "remove" as const,
-                  method: "DELETE" as const,
-                  path: "/collections/{collectionId}/products/{id}",
-                  overflow: true,
-                },
-              ]
-            : []),
+          {
+            label: "Add to collection",
+            action: "cm.collection.update",
+            kind: "collection",
+            collectionMode: "add",
+            method: "PUT",
+            path: "/collections/{collectionId}/products/{id}",
+            overflow: true,
+          },
+          {
+            label: "Remove from collection",
+            action: "cm.collection.update",
+            kind: "collection",
+            collectionMode: "remove",
+            method: "DELETE",
+            path: "/collections/{collectionId}/products/{id}",
+            overflow: true,
+          },
           {
             label: "Remove tags",
             action: "cm.tags.bulk_update",

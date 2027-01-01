@@ -2,12 +2,13 @@ import { NextResponse } from "next/server";
 import { buildPackingSlipCsp } from "../../../lib/csp.ts";
 import { engineOrgRequest } from "../../../lib/engine.ts";
 import { routeSession } from "../../../lib/principal.ts";
+import { privateRoute } from "../../../lib/private-route.ts";
 
 // Printable packing slips and invoices. The engine answers HTML, which the JSON proxy under /api/admin cannot carry, so this route passes it through
 // with the signed-in person's key. Read-only. The page it returns may not run script.
 const REFS = /^[A-Za-z0-9-]+(,[A-Za-z0-9-]+){0,99}$/;
 
-export async function GET(request: Request) {
+export const GET = privateRoute(async (request: Request) => {
   const session = await routeSession();
   if (session instanceof Response) return session;
   const url = new URL(request.url);
@@ -32,6 +33,6 @@ export async function GET(request: Request) {
   }
   return new Response(await res.text(), {
     status: 200,
-    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": buildPackingSlipCsp(), "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" },
+    headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": buildPackingSlipCsp(), "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" },
   });
-}
+});

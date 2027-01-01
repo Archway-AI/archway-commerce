@@ -15,7 +15,8 @@ import { captureAuthorizedOrder, voidAuthorizedOrder } from "../orders/capture.t
 import { cartGid, writeCart } from "../cart/cart.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { orders, paymentAccounts, carts, checkouts, inventoryLevels, landedCostOperations, shops, shopSettingsRows, taxOperations } from "../db/schema.ts";
+import { orders, paymentAccounts, carts, checkouts, customerAccountClients, customers, inventoryLevels, landedCostOperations, shops, shopSettingsRows, storeCreditEntries, storeCreditHolds, taxOperations } from "../db/schema.ts";
+import { issueTokens } from "../customer/store.ts";
 import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { withLandedCostPort } from "../landed-cost/provider.ts";
 import { zonosCart } from "../landed-cost/test-support.ts";
@@ -472,6 +473,34 @@ test("Braintree honors express wallet configuration with a no-op payment registr
   assert.equal(fake.sales.length, 2);
 });
 
+test("Braintree with Stripe Tax enabled disables express config, quotes, and sessions cleanly", async () => {
+  const { db } = t;
+  const shop = await seedShop(db);
+  const { orgId } = shop;
+  const credentials = { merchantId: "fake_bt_tax", merchantAccountId: "fake_cad_tax", privateKey: "fake_private", publicKey: "fake_public", environment: "sandbox" as const };
+  const account = await withOrg(orgId, () => registerPaymentAccount(db, orgId, { paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true }));
+  const child = await withOrg(orgId, () => registerMerchantAccount(db, orgId, { providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD" }));
+  await db.update(shops).set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id, taxMode: "stripe_tax" }).where(eq(shops.orgId, orgId));
+  const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
+  const gateway = braintreeGateway(db, route, credentials, { gateway: fake });
+  const app = testApp(db, fakeDeps(new FakeStripe(), { paymentsShop: orgId, braintreePrimary: true, braintreeLive: false,
+    registry: id => paymentGatewayRegistry(id, [gateway]) }));
+  const headers = { origin, "content-type": "application/json" };
+  const config = await (await app.request("/checkout/express/config", { headers })).json();
+  assert.equal(config.enabled, false);
+  assert.deepEqual(config.wallets, []);
+  for (const action of ["quote", "session"]) {
+    const response = await app.request("/checkout/express/" + action, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ variantId: "12", quantity: 1, shippingAddress: { ...address, address1: "1 Main St" }, wallet: "paypal", email: "buyer@example.com" }),
+    });
+    assert.equal(response.status, 409, `${action} must fail 409 WALLET_UNAVAILABLE, not 503`);
+    assert.equal((await response.json()).error.code, "WALLET_UNAVAILABLE");
+  }
+});
+
 test("tips are outside Stripe Tax on discounted express quotes and sessions", async () => {
   const { shop, post, item, stripe } = await fixture();
   await post("quote", { ...item, tip: { minor: 1 } }, 400);
@@ -620,4 +649,87 @@ test("a fully discounted free order goes to its receipt without a wallet charge"
   assert.equal(result.totals.totalMinor, "0");
   assert.equal(new URL(result.checkoutUrl).pathname, "/orders/thanks");
   assert.equal(stripe.sessions.size, 0);
+});
+
+test("express checkout quotes and applies store credit alone, with gift cards, and for 100% coverage", async () => {
+  const { shop, post, stripe } = await fixture();
+  const { orgId } = shop;
+  const email = "credit-express@example.test";
+  const customerId = randomUUIDv7();
+  await t.db.insert(customers).values({ orgId, id: customerId, legacyId: 9001n, email, firstName: "Ada", lastName: "Lovelace" });
+  const clientId = "express-credit-client-" + randomUUIDv7();
+  await t.db.insert(customerAccountClients).values({ orgId, id: randomUUIDv7(), clientId, redirectUris: ["https://store.example.test/cb"] });
+  const { accessToken } = await withTx(t.db, tx => issueTokens(tx, orgId, customerId, clientId, new Date(), "openid email customer-account-api:full", randomUUIDv7()));
+  await t.db.insert(storeCreditEntries).values({
+    orgId, id: randomUUIDv7(), customerId, kind: "credit", currency: "CAD", amountMinor: 1000n, expiresAt: null, requestId: randomUUIDv7(),
+  });
+
+  // 1. Partial store credit (CAD 10.00 against CAD 25.00 = CAD 20.00 item + CAD 5.00 shipping)
+  const partial = await writeCart(shop.ctx, {
+    kind: "create",
+    input: {
+      lines: [{ merchandiseId: shop.A.gid, quantity: 1 }],
+      buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken },
+    },
+  });
+  assert.ok(partial.cart);
+  await t.db.update(carts).set({ useStoreCredit: true }).where(eq(carts.id, partial.cart.cart.id));
+  const partialInput = { cartToken: cartGid(partial.cart.credentials), shippingAddress: { ...address, address1: "1 Main St", lastName: "Lovelace" } };
+  const partialQuote = await post("quote", partialInput);
+  assert.equal(partialQuote.storeCreditMinor, "1000");
+  assert.equal(partialQuote.giftCardMinor, "0");
+  assert.equal(partialQuote.totalMinor, "1500");
+  assert.deepEqual(await t.db.select().from(storeCreditHolds).where(eq(storeCreditHolds.orgId, orgId)), [], "quote must not hold store credit");
+  const partialSession = await post("session", partialInput);
+  assert.deepEqual(partialSession.totals, partialQuote);
+  const [partialRow] = await t.db.select().from(checkouts).where(eq(checkouts.id, partialSession.checkoutId));
+  assert.equal(partialRow.storeCreditMinor, 1000n);
+  assert.equal(partialRow.totalMinor, 2500n);
+
+  // 2. Combined gift card (CAD 6.00) + store credit (CAD 10.00) on a fresh cart (CAD 25.00 total -> CAD 9.00 due)
+  const giftCode = "EXPRCRED00000002";
+  await withTx(t.db, tx => issueGiftCard(tx, orgId, {
+    initialMinor: 600, currency: "CAD", codeSha256: codeHash(giftCode), lastCharacters: giftCode.slice(-4), expiresAt: null, note: null,
+  }, "test", randomUUIDv7()));
+  const combo = await writeCart(shop.ctx, {
+    kind: "create",
+    input: {
+      lines: [{ merchandiseId: shop.B.gid, quantity: 2 }],
+      giftCardCodes: [giftCode],
+      buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken },
+    },
+  });
+  assert.ok(combo.cart);
+  await t.db.update(carts).set({ useStoreCredit: true }).where(eq(carts.id, combo.cart.cart.id));
+  // Release earlier hold so the full CAD 10.00 is available for the combo quote
+  await t.db.delete(storeCreditHolds).where(eq(storeCreditHolds.orgId, orgId));
+  const comboInput = { cartToken: cartGid(combo.cart.credentials), shippingAddress: { ...address, address1: "1 Main St", lastName: "Lovelace" } };
+  const comboQuote = await post("quote", comboInput);
+  assert.equal(comboQuote.giftCardMinor, "600");
+  assert.equal(comboQuote.storeCreditMinor, "1000");
+  assert.equal(comboQuote.totalMinor, "900");
+
+  // 3. 100% store credit coverage places directly without creating a Stripe session
+  await t.db.insert(storeCreditEntries).values({
+    orgId, id: randomUUIDv7(), customerId, kind: "credit", currency: "CAD", amountMinor: 2000n, expiresAt: null, requestId: randomUUIDv7(),
+  });
+  const full = await writeCart(shop.ctx, {
+    kind: "create",
+    input: {
+      lines: [{ merchandiseId: shop.B.gid, quantity: 2 }],
+      buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken },
+    },
+  });
+  assert.ok(full.cart);
+  await t.db.update(carts).set({ useStoreCredit: true }).where(eq(carts.id, full.cart.cart.id));
+  const sessionsBefore = stripe.sessions.size;
+  const fullInput = { cartToken: cartGid(full.cart.credentials), shippingAddress: { ...address, address1: "1 Main St", lastName: "Lovelace" } };
+  const fullQuote = await post("quote", fullInput);
+  assert.equal(fullQuote.storeCreditMinor, "2500");
+  assert.equal(fullQuote.totalMinor, "0");
+  const fullSession = await post("session", fullInput);
+  assert.equal(fullSession.provider, null);
+  assert.deepEqual(fullSession.totals, fullQuote);
+  assert.equal(new URL(fullSession.checkoutUrl).pathname, "/orders/thanks");
+  assert.equal(stripe.sessions.size, sessionsBefore);
 });

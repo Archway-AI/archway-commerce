@@ -18,3 +18,16 @@
 **/dist
 **/coverage
 **/out
+**/*.test.ts
+**/*.test.tsx
+**/*test-support.ts
+**/*.bench.ts
+docs/
+crates/
+apps/admin/tests/
+apps/operator/
+load/
+tests/
+tools/
+.github/
+.agents/

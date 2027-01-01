@@ -51,7 +51,7 @@ describe("Settings > Checkout and Customer accounts take effect", () => {
       return { cart, checkout, status: res.status, html: await res.text(), session: w.stripe.sessions.get(checkout.stripeSessionId!)! };
     };
     const keep = (o: Awaited<ReturnType<typeof open>>, phone: unknown) => w.app.request(`/checkouts/cn/${o.cart.token}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId: o.checkout.stripeSessionId, phone }),
+      method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: JSON.stringify({ sessionId: o.checkout.stripeSessionId, phone }),
     });
 
     // DONT_INCLUDE: no phone field, and the page cannot keep one.

@@ -395,21 +395,31 @@ export function createAdapter({ root, hooks = {}, loadError, loader = loadScript
       if (methodLabels?.card) payment.append(methodLabels.card);
       const slots = {};
       for (const [name, label] of [["number", "Card number"], ["expirationDate", "Expiration date"], ["cvv", "Security code"]]) {
+        const field = document.createElement("div");
+        field.className = "field";
+        const heading = document.createElement("label");
+        heading.id = `bt-label-${name}`;
+        heading.setAttribute("for", `bt-field-${name}`);
+        heading.textContent = label;
         const container = document.createElement("div");
+        container.id = `bt-field-${name}`;
         container.className = "hosted-field";
         container.setAttribute("aria-label", label);
-        payment.append(label, container);
+        container.setAttribute("aria-labelledby", heading.id);
+        field.append(heading, container);
+        payment.append(field);
         slots[name] = { container };
       }
       fields = keep(await sdk.hostedFields.create({ client, fields: slots }));
     }
     if (methods.includes("paypal")) {
+      const intent = grant.intent === "authorize" || config.intent === "authorize" ? "authorize" : "capture";
       const checkout = keep(await sdk.paypalCheckout.create({ client }));
-      await checkout.loadPayPalSDK({ intent: "capture", currency, dataAttributes: { "csp-nonce": cspNonce } });
+      await checkout.loadPayPalSDK({ intent, currency, dataAttributes: { "csp-nonce": cspNonce } });
       current(epoch);
       const buttons = keep(window.paypal.Buttons({
         fundingSource: window.paypal.FUNDING.PAYPAL,
-        createOrder: () => checkout.createPayment({ flow: "checkout", amount, currency, intent: "capture" }),
+        createOrder: () => checkout.createPayment({ flow: "checkout", amount, currency, intent }),
         onApprove: (data) => checkout.tokenizePayment(data).then(approved).catch(failWallet),
         onError: failWallet,
       }));
@@ -553,10 +563,21 @@ export function createAdapter({ root, hooks = {}, loadError, loader = loadScript
         const result = await post(grantPath.replace(/grant$/, "confirm"),
           { nonce, ...proof, email, ...(deviceData ? { deviceData } : {}), ...(method === "venmo" ? { method } : {}) });
         current(epoch);
-        if (!result.ok) throw new Error(STALE);
+        if (!result.ok) {
+          const body = typeof result.json === "function" ? await result.json().catch(() => null) : null;
+          current(epoch);
+          if (result.status === 402 || body?.code === "payment_declined") {
+            const declined = new Error(typeof body?.error === "string" && body.error.trim()
+              ? body.error
+              : "Your payment was declined. Try another payment method.");
+            declined.declined = true;
+            throw declined;
+          }
+          throw new Error(STALE);
+        }
         return "pending";
       } catch (error) {
-        if (error?.message === STALE) throw error;
+        if (error?.message === STALE || error?.declined) throw error;
         throw new Error(verifying ? "Card verification did not finish. Try again or choose a wallet." : FAILURE);
       } finally {
         if (generation === epoch) {

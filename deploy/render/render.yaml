@@ -1,0 +1,77 @@
+# Provision the database and activate tenant RLS before adding services.
+# Follow deploy/render/README.md for the two syncs.
+databases:
+  - name: archway-commerce-db
+    plan: 0.1c-256mb
+    postgresMajorVersion: "18"
+    databaseName: commerce
+    user: commerce_owner
+    ipAllowList: []
+
+services:
+  - type: web
+    name: archway-commerce-engine
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.6
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ARCHWAY_ENV
+        value: production
+      - key: PORT
+        value: "4318"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      # Use only the restricted login. The database connectionString uses the owner.
+      - key: DATABASE_URL
+        sync: false
+      - key: ARCHWAY_REQUIRE_TENANT_RLS
+        value: "1"
+      - key: ARCHWAY_PUBLIC_URL
+        sync: false
+      - key: ARCHWAY_ALLOW_LIVE_PAYMENTS
+        value: "0"
+      - key: ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS
+        value: "0"
+      - key: ARCHWAY_SECRETS_KEY
+        sync: false
+      - key: ARCHWAY_PLATFORM_ADMIN_KEY
+        sync: false
+      - key: CRON_SECRET
+        generateValue: true
+      - key: ARCHWAY_WEBHOOK_KEY
+        generateValue: true
+      - key: ARCHWAY_CUSTOMER_SECRET
+        generateValue: true
+
+  - type: web
+    name: archway-commerce-admin
+    runtime: image
+    image:
+      url: ghcr.io/archway-ai/archway-commerce-admin:0.1.0-beta.6
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOSTNAME
+        value: "0.0.0.0"
+      - key: PORT
+        value: "3713"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: ADMIN_COOKIE_INSECURE
+        value: "0"
+      - key: ADMIN_BASE_URL
+        sync: false
+      - key: COMMERCE_ENGINE_URL
+        sync: false
+      - key: ADMIN_SESSION_SECRET
+        generateValue: true

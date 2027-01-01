@@ -6,6 +6,7 @@ import type { CheckoutDeps } from "../checkout/config.ts";
 import { withTx, type Db } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
 import { checkouts, orders, providerOperations as ops, refunds } from "../db/schema.ts";
+import { areExperimentalAdaptersEnabled, isExperimentalProvider } from "../payments/experimental.ts";
 import type { PaymentGatewayPort, PaymentProviderId, Route } from "../payments/port.ts";
 import { adyenReferences, type AdyenStoredEvent } from "../payments/adyen-webhooks.ts";
 import { AdyenParentMissing, applyAdyenReceipt } from "../payments/adyen-settlement.ts";
@@ -30,12 +31,15 @@ type ReplayHandler = (db: Db, deps: Payments, orgId: string, row: Claim, takeLea
 
 // Register a decoder only when it can service its receipts. Stripe replay can need remote reads, so it needs a configured connection.
 // Verified Adyen and Braintree receipts can be serviced even after account retirement.
-function replayHandlers(deps: Payments) {
+function replayHandlers(deps: Payments, experimental: boolean, env?: NodeJS.ProcessEnv) {
   const handlers = new Map<PaymentProviderId, ReplayHandler>();
   handlers.set("braintree", replayBraintree);
-  handlers.set("adyen", replayAdyen);
-  handlers.set("nmi", replayGateway);
-  handlers.set("authorizenet", replayGateway);
+  if (experimental) {
+    const gateway: ReplayHandler = (db, d, orgId, row, takeLease) => replayGateway(db, d, orgId, row, takeLease, env);
+    handlers.set("adyen", replayAdyen);
+    handlers.set("nmi", gateway);
+    handlers.set("authorizenet", gateway);
+  }
   if (deps.stripe) handlers.set("stripe", replayStripe);
   return handlers;
 }
@@ -43,7 +47,8 @@ function replayHandlers(deps: Payments) {
 // A session lock cannot span statements through a transaction pooler. Claim a dedicated schedule slot
 // under a transaction lock, then release the connection before any Stripe I/O. A crashed run expires.
 // Use the database timestamp (including microseconds) as the token so a late release cannot clear a successor.
-async function claim(db: Db, orgId: string, providers: PaymentProviderId[]) {
+async function claim(db: Db, orgId: string, providers: PaymentProviderId[], experimental: boolean) {
+  const gatewayDue = experimental ? sql`(payment_provider in ('nmi', 'authorizenet') and next_due_at <= now()) or ` : sql``;
   const { rows } = await db.execute<{ token: string | null }>(sql`
     with waiting as materialized (
       select 1 from base.cm__provider_events
@@ -51,8 +56,8 @@ async function claim(db: Db, orgId: string, providers: PaymentProviderId[]) {
       union all
       select 1 from base.cm__provider_operations
       where org_id = ${orgId} and (
-        (payment_provider in ('nmi', 'authorizenet') and next_due_at <= now())
-        or (payment_provider = 'paypal'
+        ${gatewayDue}
+        (payment_provider = 'paypal'
             and (next_due_at is null or next_due_at <= now())
             and (last_error_code is null or last_error_code not in ('conflict', 'manual_review'))
             and (state = 'unknown' or (state = 'sent' and (lease_until is null or lease_until <= now()))))
@@ -71,16 +76,17 @@ async function claim(db: Db, orgId: string, providers: PaymentProviderId[]) {
   return rows[0];
 }
 
-export async function drainProviderEvents(db: Db, deps: Payments, orgId: string, deadline = Date.now() + 8000, limit = 25, signal?: AbortSignal): Promise<Counts> {
+export async function drainProviderEvents(db: Db, deps: Payments, orgId: string, deadline = Date.now() + 8000, limit = 25, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<Counts> {
   if ((orgInScope() && orgInScope() !== orgId) || (deps.paymentsShop && deps.paymentsShop !== orgId)) throw new Error("Stripe replay shop mismatch");
   return withOrg(orgId, async () => {
     const counts = empty();
-    const handlers = replayHandlers(deps);
+    const experimental = areExperimentalAdaptersEnabled(env);
+    const handlers = replayHandlers(deps, experimental, env);
     const providers = [...handlers.keys()];
     const stopped = () => signal?.aborted || Date.now() >= deadline;
     const bound = Number.isSafeInteger(limit) ? Math.min(limit, 100) : 0;
     if (stopped() || bound <= 0) return counts;
-    const slot = await claim(db, orgId, providers);
+    const slot = await claim(db, orgId, providers, experimental);
     if (!slot) return counts;
     if (!slot.token) return { ...counts, busy: true };
     let token = slot.token;
@@ -174,17 +180,19 @@ export async function drainProviderEvents(db: Db, deps: Payments, orgId: string,
         }
       }
       if (!stopped()) {
+        const gatewayDue = experimental ? sql`(payment_provider in ('nmi', 'authorizenet') and next_due_at <= now()) or ` : sql``;
         const due = await db.execute(sql`select 1 from base.cm__provider_operations
           where org_id = ${orgId} and (
-            (payment_provider in ('nmi', 'authorizenet') and next_due_at <= now())
-            or (payment_provider = 'paypal'
+            ${gatewayDue}
+            (payment_provider = 'paypal'
                 and (next_due_at is null or next_due_at <= now())
                 and (last_error_code is null or last_error_code not in ('conflict', 'manual_review'))
                 and (state = 'unknown' or (state = 'sent' and (lease_until is null or lease_until <= now()))))
           ) limit 1`);
         if (due.rows.length) {
-          const gateways = await replayGateways(db, deps, orgId);
+          const gateways = await replayGateways(db, deps, orgId, env);
           for (const gateway of gateways.values()) {
+            if (isExperimentalProvider(gateway.route.paymentProvider) && !experimental) continue;
             if (gateway.route.paymentProvider === "paypal") {
               await pollPayPalOperations(db, gateway, new Date(), stopped);
             } else {
@@ -383,10 +391,10 @@ async function replayBraintree(db: Db, _deps: Payments, orgId: string, row: Clai
   }, { orgId });
 }
 
-function replayGateways(db: Db, deps: Payments, orgId: string) {
+function replayGateways(db: Db, deps: Payments, orgId: string, env?: NodeJS.ProcessEnv) {
   if (deps.scheduledRegistry) return deps.scheduledRegistry(db, orgId);
   if (deps.registry) return deps.registry(orgId);
-  return paymentsFor(orgId).scheduledRegistry?.(db, orgId) ?? new Map<string, PaymentGatewayPort>();
+  return paymentsFor(orgId, env).scheduledRegistry?.(db, orgId) ?? new Map<string, PaymentGatewayPort>();
 }
 
 async function pollPayPalOperations(db: Db, gateway: PaymentGatewayPort, now: Date, stopped: () => boolean) {
@@ -479,8 +487,8 @@ async function pollPayPalOperations(db: Db, gateway: PaymentGatewayPort, now: Da
   }
 }
 
-async function replayGateway(db: Db, deps: Payments, orgId: string, row: Claim, takeLease: () => Promise<string>): ReturnType<ReplayHandler> {
-  const gateway = row.merchant_account_id && (await replayGateways(db, deps, orgId)).get(row.merchant_account_id);
+async function replayGateway(db: Db, deps: Payments, orgId: string, row: Claim, takeLease: () => Promise<string>, env?: NodeJS.ProcessEnv): ReturnType<ReplayHandler> {
+  const gateway = row.merchant_account_id && (await replayGateways(db, deps, orgId, env)).get(row.merchant_account_id);
   if (!gateway || gateway.route.orgId !== orgId || gateway.route.paymentProvider !== row.provider ||
       gateway.route.accountId !== row.provider_account_id || gateway.route.merchantAccountId !== row.merchant_account_id)
     throw new Error("Gateway route mismatch");

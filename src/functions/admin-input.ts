@@ -86,7 +86,10 @@ function decodedBase64Length(compact: string): number {
   return (compact.length / 4) * 3 - padding;
 }
 
-export function installFunctionInput(raw: Record<string, unknown>): InstallFunctionInput {
+export function installFunctionInput(
+  raw: Record<string, unknown>,
+  opts: { allowDeferredAppId?: boolean } = {},
+): InstallFunctionInput {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new WriteError(400, "body must be an object", [{ field: null, message: "body must be an object", code: "INVALID" }]);
   }
@@ -159,7 +162,9 @@ export function installFunctionInput(raw: Record<string, unknown>): InstallFunct
 
   let appId: string | undefined;
   if (target === CART_TRANSFORM_TARGET || target === DELIVERY_OPTIONS_TRANSFORM_TARGET || target === PAYMENT_METHODS_TRANSFORM_TARGET || target === VALIDATION_TARGET) {
-    appId = uuid(raw.appId, "appId");
+    if (raw.appId !== undefined || !opts.allowDeferredAppId) {
+      appId = uuid(raw.appId, "appId");
+    }
     if (apiVersion !== DEFAULT_API_VERSION) errors.push(err(["apiVersion"], "App-bound functions require API version 2026-10"));
   } else if (raw.appId !== undefined) {
     errors.push(err(["appId"], "Only cart transforms, validations, delivery option and payment method transforms may specify an appId"));

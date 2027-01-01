@@ -14,10 +14,17 @@ export async function GET(
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
   const range = request.headers.get("range");
-  const upstream = await fetch(`${engineBaseUrl()}/media/${encodeURIComponent(orgId)}/${encodeURIComponent(filename)}`, {
-    cache: "no-store",
-    headers: range ? { range } : {},
-  });
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${engineBaseUrl()}/media/${encodeURIComponent(orgId)}/${encodeURIComponent(filename)}`, {
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+      headers: range ? { range } : {},
+    });
+  } catch {
+    return NextResponse.json({ error: "Commerce engine is unreachable." }, { status: 503 });
+  }
   if (upstream.status === 416) {
     return new Response(null, { status: 416, headers: { "content-range": upstream.headers.get("content-range") ?? "bytes */*" } });
   }

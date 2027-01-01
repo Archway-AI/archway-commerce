@@ -6,13 +6,57 @@ The server lets an AI agent operate a single Archway Commerce shop under that sh
 
 The server calls the engine's Admin API with an agent key (`cmk_...`). It never connects to PostgreSQL directly and never holds a staff key or shared admin token.
 
+## Quick start
+
+1. Create the person the agent acts for, then the agent key. Run both from the repository root with database access. Each `create` prints the key's `id` and its one-time `key`. Pass the person's `id` to the second command. Give only the agent key to the MCP process.
+
+   ```sh
+   node --env-file=.env scripts/gov-keys.ts create --org "$ARCHWAY_ORG_ID" --kind person --role owner --display "Store Owner"
+   node --env-file=.env scripts/gov-keys.ts create --org "$ARCHWAY_ORG_ID" --kind agent --on-behalf-of <person key id> --display "Shop agent" --expires-in-days 30
+   ```
+
+2. Check the configuration. `--check` reads the operator manifest with the agent key, prints the tool count and the active toolsets, and exits `0`.
+
+   ```sh
+   ARCHWAY_API_URL=http://127.0.0.1:4318 ARCHWAY_ORG_ID=<org-uuid> ARCHWAY_AGENT_KEY=<cmk_...> \
+     node packages/mcp/src/cli.ts --check --toolsets core
+   ```
+
+## Toolsets
+
+The full server lists about 360 tools. OpenAI's agents accept at most 128 tools, and Cursor works best with 40 to 80. **Use `--toolsets core` for Cursor, OpenAI clients and Claude Desktop.** `core` lists fewer than 45 tools for catalog, inventory, orders, refunds, returns, customers, discounts, metrics and approvals.
+
+| Toolset | What it lists |
+| --- | --- |
+| `core` | The curated everyday set above |
+| `catalog` | Products, variants, prices, collections, inventory, locations, metafields, metaobjects, files and search |
+| `orders` | Orders, order edits, draft orders, fulfillment, shipping labels, returns, refunds and subscriptions |
+| `customers` | Customers, segments, customer accounts and loyalty |
+| `discounts` | Discounts and gift cards |
+| `content` | Pages, blogs, articles, menus, redirects, translations and policies |
+| `analytics` | Reports, metrics and pixels |
+| `settings` | Shop, checkout, shipping, tax, markets, webhooks, functions and everything else |
+| `all` | Every tool (the default) |
+
+Combine toolsets with commas (`--toolsets catalog,orders`). Add `--read-only` to list only read-only tools. `commerce_approval_status` is always listed, because a write can answer `pending_approval`.
+
+## Command line
+
+```text
+archway-commerce-mcp [--toolsets <csv>] [--read-only] [--http] [--port <1-65535>] [--host <address>] [--check] [-v|--version] [-h|--help]
+```
+
+The server uses stdio by default. `--http` serves Streamable HTTP at `POST /mcp`. An unknown option, a port outside `1..65535` or an unknown toolset exits with status `2`.
+
 ## Environment variables
 
 | Variable | Purpose |
 | --- | --- |
 | `ARCHWAY_API_URL` | Engine origin, such as `https://commerce.example.com`. Plain HTTP is allowed only on loopback (`127.0.0.1`, `localhost`, `[::1]`). |
 | `ARCHWAY_ORG_ID` | Target shop UUID. |
-| `ARCHWAY_AGENT_KEY` | Shop-scoped agent key (`cmk_...`) acting on behalf of a named person. Create one with `node scripts/gov-keys.ts` from the repository root. |
+| `ARCHWAY_AGENT_KEY` | Shop-scoped agent key (`cmk_...`) acting on behalf of a named person. See [Quick start](#quick-start). |
+| `ARCHWAY_MCP_TOOLSETS` | Same as `--toolsets`. The flag wins when both are set. |
+| `ARCHWAY_MCP_READ_ONLY` | `1` is the same as `--read-only`. |
 | `ARCHWAY_MCP_TOKEN` | HTTP mode only. Bearer token required from callers when listening beyond loopback. |
 | `ARCHWAY_MCP_PORT`, `ARCHWAY_MCP_HOST` | HTTP mode only. Default `4715` on `127.0.0.1`. |
 | `ARCHWAY_MCP_ALLOWED_HOSTS` | HTTP mode only. Comma-separated extra hostnames allowed behind a proxy. Requests with any `Host` or `Origin` outside `localhost`, `127.0.0.1`, `[::1]`, `ARCHWAY_MCP_HOST`, and this list receive HTTP 403. |
@@ -24,50 +68,98 @@ Run one MCP process per shop. To enable `commerce_shopify_profile_preview`, set 
 
 The tool takes no arguments and returns proposed settings, review counts, skipped sections, and a handoff checklist. Staff can download the full draft in Admin or run the [store profile command](../../docs/shopify-import.md#preview-a-store-profile). Keep Shopify credentials out of prompts, tool calls, and committed files.
 
-## Run locally
+## Client configuration
 
-Install workspace dependencies from the repository root with Node 26 and pnpm.
+Install workspace dependencies from the repository root with Node 26 and pnpm (`pnpm install --frozen-lockfile`). Replace `/path/to/archway-commerce` with your checkout's absolute path. Ready-to-copy files are in [`examples/mcp`](../../examples/mcp).
 
-```sh
-pnpm install --frozen-lockfile
+### Claude Desktop
+
+Add the server to `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`).
+
+```json
+{
+  "mcpServers": {
+    "archway-commerce": {
+      "command": "node",
+      "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
+      "env": {
+        "ARCHWAY_API_URL": "http://127.0.0.1:4318",
+        "ARCHWAY_ORG_ID": "<org-uuid>",
+        "ARCHWAY_AGENT_KEY": "<cmk_...>"
+      }
+    }
+  }
+}
 ```
 
-### Stdio transport
+### Cursor
 
-Start over stdio from the repository root or register the entrypoint with an MCP client such as Claude Code or MCP Inspector.
+Add the server to `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`. Keep `--toolsets core`: Cursor slows down and drops tools above about 80.
 
-```sh
-ARCHWAY_API_URL=http://127.0.0.1:4318 \
-ARCHWAY_ORG_ID=<org-uuid> \
-ARCHWAY_AGENT_KEY=<cmk_...> \
-pnpm --filter @archway-ai/mcp start
+```json
+{
+  "mcpServers": {
+    "archway-commerce": {
+      "command": "node",
+      "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
+      "env": {
+        "ARCHWAY_API_URL": "http://127.0.0.1:4318",
+        "ARCHWAY_ORG_ID": "<org-uuid>",
+        "ARCHWAY_AGENT_KEY": "<cmk_...>"
+      }
+    }
+  }
+}
 ```
+
+### Claude Code
 
 ```sh
 claude mcp add archway-commerce \
-  --env ARCHWAY_API_URL=https://commerce.example.com \
+  --env ARCHWAY_API_URL=http://127.0.0.1:4318 \
   --env ARCHWAY_ORG_ID=<org-uuid> \
   --env ARCHWAY_AGENT_KEY=<cmk_...> \
-  -- node /path/to/archway-commerce/packages/mcp/src/cli.ts
+  -- node /path/to/archway-commerce/packages/mcp/src/cli.ts --toolsets core
 ```
 
-### Streamable HTTP transport
+### VS Code
 
-Pass `--http` to expose `POST /mcp` (stateless per request) and `GET /health`.
+Add the server to `.vscode/mcp.json`. VS Code prompts for the agent key once and stores it securely.
+
+```json
+{
+  "inputs": [{ "type": "promptString", "id": "archway-agent-key", "description": "Archway agent key (cmk_...)", "password": true }],
+  "servers": {
+    "archway-commerce": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
+      "env": {
+        "ARCHWAY_API_URL": "http://127.0.0.1:4318",
+        "ARCHWAY_ORG_ID": "<org-uuid>",
+        "ARCHWAY_AGENT_KEY": "${input:archway-agent-key}"
+      }
+    }
+  }
+}
+```
+
+### Streamable HTTP and MCP Inspector
+
+Pass `--http` to expose `POST /mcp` (stateless per request) and `GET /health`. The server answers `OPTIONS /mcp` preflights and sends CORS headers to browser origins on its allowed host names, so MCP Inspector can connect directly.
 
 ```sh
-ARCHWAY_API_URL=http://127.0.0.1:4318 \
-ARCHWAY_ORG_ID=<org-uuid> \
-ARCHWAY_AGENT_KEY=<cmk_...> \
-node packages/mcp/src/cli.ts --http --port 4715
+ARCHWAY_API_URL=http://127.0.0.1:4318 ARCHWAY_ORG_ID=<org-uuid> ARCHWAY_AGENT_KEY=<cmk_...> \
+  node packages/mcp/src/cli.ts --http --port 4715 --toolsets core
+npx @modelcontextprotocol/inspector
 ```
 
-When binding beyond loopback, set `ARCHWAY_MCP_HOST` and `ARCHWAY_MCP_TOKEN`, and terminate TLS in front of the listener.
+In Inspector, choose the **Streamable HTTP** transport and the URL `http://127.0.0.1:4715/mcp`. When binding beyond loopback, set `ARCHWAY_MCP_HOST` and `ARCHWAY_MCP_TOKEN`, and terminate TLS in front of the listener.
 
 ## Tools and resources
 
 - **Writes.** The server generates one tool per governed action (`cm_price_set` for `cm.price.set`) using the manifest's summary and JSON Schema. Input is validated locally before any request leaves the process. Pass `idempotencyKey` to make retries safe.
-- **Reads.** Paged read-only tools accept `limit` (1 to 100) and `cursor` (`pageInfo.nextCursor`). Built-in reads include `commerce_products_list`, `commerce_products_get`, `commerce_inventory_list`, `commerce_customers_list`, `commerce_orders_list`, `commerce_orders_get`, `commerce_discounts_list`, `commerce_shipping_list`, `commerce_tax_get`, `commerce_menus_list`, `commerce_redirects_list`, `commerce_metaobjects_list`, `commerce_metrics_get`, `commerce_low_stock_list`, `commerce_content_list`, `commerce_webhooks_list`, `commerce_policies_list`, `commerce_events_catalogue`, `commerce_approvals_list`, and `commerce_approval_status`.
+- **Reads.** Each read tool's input schema is the manifest's `query` schema for that route, so the documented filters (for example `status`, `fulfillment_status`, `tag` and `email` on `commerce_orders_list`, or `from`, `to`, `interval` and `format` on the reports) are accepted and anything else is refused locally. Paged reads return `pageInfo.nextCursor`, and each tool's description names the argument that takes it back (`after` on most lists, `cursor` on orders). Built-in reads include `commerce_products_list`, `commerce_products_get`, `commerce_inventory_list`, `commerce_customers_list`, `commerce_orders_list`, `commerce_orders_get`, `commerce_discounts_list`, `commerce_shipping_list`, `commerce_tax_get`, `commerce_menus_list`, `commerce_redirects_list`, `commerce_metaobjects_list`, `commerce_metrics_get`, `commerce_low_stock_list`, `commerce_content_list`, `commerce_webhooks_list`, `commerce_policies_list`, `commerce_events_catalogue`, `commerce_approvals_list`, and `commerce_approval_status`.
 - **Resources.** `archway://events/catalogue`, `archway://events/{topic}`, `archway://shop/policies`, `archway://shop/policies/{kind}`, and `archway://governance/actions`.
 
 ## Write outcomes and limits

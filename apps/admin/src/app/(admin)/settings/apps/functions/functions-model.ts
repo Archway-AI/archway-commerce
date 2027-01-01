@@ -78,6 +78,11 @@ export function canToggleFunctionDirectly(target: string): boolean {
   return !Object.hasOwn(REGISTRATION_MANAGED_HINTS, target);
 }
 
+/** Standalone functions (not owned by an installed app) can be deleted directly; app-owned functions are removed when their app is uninstalled. */
+export function canDeleteStandaloneFunction(fn: { appId?: string | null | undefined }): boolean {
+  return !fn.appId;
+}
+
 export function registrationManagementHint(target: string): string | null {
   return REGISTRATION_MANAGED_HINTS[target] ?? null;
 }

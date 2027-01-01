@@ -8,7 +8,6 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 import { isPublicAddress } from "../events/egress.ts";
-import { createTransport } from "nodemailer";
 import { logger } from "../ops/log.ts";
 
 export type EmailMessage = { from: string; to: string; subject: string; html: string; text: string };
@@ -124,7 +123,10 @@ async function smtpConnection(options: SmtpOptions, resolve: SmtpResolver) {
 }
 
 type SmtpDelivery = (connection: Awaited<ReturnType<typeof smtpConnection>>, message: EmailMessage & { messageId: string }) => Promise<unknown>;
-const sendSmtp: SmtpDelivery = (connection, message) => createTransport(connection).sendMail(message);
+const sendSmtp: SmtpDelivery = async (connection, message) => {
+  const { createTransport } = await import("nodemailer");
+  return createTransport(connection).sendMail(message);
+};
 
 export function smtpTransport(options: SmtpOptions, ports: { resolve?: SmtpResolver; deliver?: SmtpDelivery } = {}): EmailTransport {
   const resolve = ports.resolve ?? (host => lookup(host, { all: true, verbatim: true }));

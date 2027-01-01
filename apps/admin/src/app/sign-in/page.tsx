@@ -1,3 +1,4 @@
+import { CopyButton } from "../../components/shown-once.tsx";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { BrandMark, PRODUCT_LOCKUP } from "../../components/brand-mark.tsx";
@@ -11,6 +12,7 @@ export const metadata: Metadata = {
 
 export const dynamic = "force-dynamic";
 
+const OWNER_COMMAND = 'docker compose run --rm --no-deps app node scripts/gov-keys.ts create --org <orgId> --kind person --role owner --display "Owner"';
 const SIGNOUT_INCOMPLETE = "You are signed out in this browser, but the server could not record the sign-out. Copies of this session stay valid until they expire.";
 const SIGNED_OUT_NOTICE = "You have been signed out. Sign in again when you are ready.";
 const GENERIC_ERROR_NOTICE = "Sign-in could not be completed. Try signing in again.";
@@ -168,8 +170,9 @@ export default async function SignInPage({
               Run this command on your Docker host to create an initial owner key:
             </p>
             <pre className="mt-2 overflow-x-auto rounded-[var(--radius-sm)] border border-line bg-surface p-2 font-mono text-[11px] text-fg">
-              <code>docker compose run --rm --no-deps app node scripts/gov-keys.ts create --org &lt;orgId&gt; --kind person --role owner --display &quot;Owner&quot;</code>
+              <code>{OWNER_COMMAND}</code>
             </pre>
+            <CopyButton value={OWNER_COMMAND} label="Copy command" />
           </details>
         )}
       </div>

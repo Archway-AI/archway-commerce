@@ -16,6 +16,7 @@ import { httpTestOrigin, labelTracking, LabelPortError, redact, safeProviderUrl,
 import type { DirectLabelDetails, LabelFormat, LabelPort, LabelRequest, PurchasedLabel } from "../label-port.ts";
 import { ShippingRatePortError, sortQuotes, toMinorUnits, validateRateRequest } from "../rate-port.ts";
 import type { CustomsItem, Parcel, RateQuote, RateRequest, ShippingRatePort } from "../rate-port.ts";
+import { MAX_RESPONSE_BYTES, readBoundedResponseText, ResponseTooLarge } from "./tracking.ts";
 
 export type ShipEngineOptions = {
   apiKey: string;
@@ -34,8 +35,8 @@ type Json = Record<string, unknown>;
 type Reply = { status: number; body: Json };
 /** A request that got no answer: the deadline passed, the caller aborted, or the network failed. */
 class NoReply extends Error {
-  readonly kind: "timeout" | "network";
-  constructor(kind: "timeout" | "network") { super(kind); this.kind = kind; }
+  readonly kind: "timeout" | "network" | "oversized";
+  constructor(kind: "timeout" | "network" | "oversized") { super(kind); this.kind = kind; }
 }
 
 const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
@@ -318,8 +319,9 @@ export class ShipEngineRatesLabels implements ShippingRatePort, LabelPort {
     }
     let text: string;
     try {
-      text = await response.text();
-    } catch {
+      text = await readBoundedResponseText(response, MAX_RESPONSE_BYTES);
+    } catch (e) {
+      if (e instanceof ResponseTooLarge) throw new NoReply("oversized");
       throw new NoReply(deadline.aborted || signal?.aborted ? "timeout" : "network");
     }
     let parsed: unknown = {};

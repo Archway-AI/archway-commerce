@@ -877,6 +877,7 @@ export type VariantDetail = {
   available?: number | null;
   inventoryLevels?: VariantLocationLevel[];
   barcode?: string | null;
+  taxable?: boolean;
   inventoryTracked?: boolean;
   requiresShipping?: boolean;
   location?: string | null;
@@ -910,6 +911,8 @@ export type ProductDetail = Omit<ProductSummary, "variants"> & {
   categoryId?: string | null;
   seoTitle?: string | null;
   seoDescription?: string | null;
+  isGiftCard?: boolean;
+  taxCode?: string | null;
   media?: ProductMediaItem[];
   options?: ProductOptionDetail[];
   collections?: { id: string; title: string }[];
@@ -1783,6 +1786,18 @@ export type AppWriteResponse = {
   clientSecret?: string;
   accessToken?: string;
   created?: boolean;
+};
+
+export type StorefrontTokenStatusResponse = {
+  configured: boolean;
+  endpointUrl: string | null;
+  apiVersion: string;
+};
+
+export type StorefrontTokenRotateResponse = {
+  token?: string;
+  endpointUrl: string | null;
+  apiVersion: string;
 };
 
 export type AbandonedCheckoutRecoveryStatus = "not_recovered" | "recovered";

@@ -131,6 +131,28 @@ function operationsOf(app: AppScan, schema?: GraphQLSchema): OperationCoverage[]
 
 const cell = (value: string) => value.replaceAll("|", "\\|").replace(/[\r\n]+/g, " ");
 
+const FUNCTION_EXTENSION_TYPES = new Set([
+  "function", "discounts", "product_discounts", "order_discounts", "shipping_discounts",
+  "cart_checkout_validation", "cart_transform", "delivery_customization", "payment_customization",
+  "fulfillment_constraints", "order_routing_location_rule",
+]);
+
+export const WRITE_TOKEN_GUIDANCE =
+  "ARCHWAY_ADMIN_TOKEN is read-only by default; use an OAuth cmat_ token or shop owner cmk_ key for writes, or set ARCHWAY_ADMIN_TOKEN_WRITES=1 for trusted local dev.";
+
+export function writeAccessSummary(app: AppScan): { writeScopes: string[]; mutations: string[] } {
+  const writeScopes = [...new Set([...app.requiredScopes, ...app.optionalScopes].filter((scope) => scope.startsWith("write_")))];
+  const mutations: string[] = [];
+  for (const doc of app.documents) {
+    for (const def of doc.ast.definitions) {
+      if (def.kind === Kind.OPERATION_DEFINITION && def.operation === "mutation") {
+        mutations.push(def.name?.value ?? "(anonymous mutation)");
+      }
+    }
+  }
+  return { writeScopes, mutations };
+}
+
 export function coverageTable(app: AppScan, admin: ReturnType<typeof loadAdminSchema>): string {
   const out = [
     `Admin GraphQL coverage source: ${admin.source}`,
@@ -189,9 +211,49 @@ export function coverageTable(app: AppScan, admin: ReturnType<typeof loadAdminSc
   for (const operation of operations) {
     row("Admin GraphQL", operation.name, operation.supported ? "Supported" : "Unsupported", [operation.source, operation.detail].filter(Boolean).join(". "));
   }
+  for (const call of app.restAdminCalls ?? []) {
+    row(
+      "REST Admin API",
+      call.path,
+      "Unsupported",
+      `${call.source}. Legacy REST Admin API endpoint is not implemented; migrate to Admin GraphQL or Archway REST (/admin/v1/orgs/<orgId>). Only /shop.json and /webhooks*.json probes are supported.`,
+    );
+  }
+  if (app.embedded) {
+    row(
+      "App Bridge",
+      "embedded = true",
+      "Unsupported",
+      "shopify.app.toml. Archway does not host Shopify Admin embedded iframes or App Bridge; run the app standalone (embedded = false).",
+    );
+  }
+  for (const use of app.appBridgeUses ?? []) {
+    row(
+      "App Bridge",
+      use.specifier,
+      "Unsupported",
+      `${use.source}. Archway does not provide Shopify Admin App Bridge; replace embedded UI and session-token calls with standalone OAuth or Archway Admin API calls.`,
+    );
+  }
+  for (const ext of app.extensions ?? []) {
+    const label = ext.types.length ? `${ext.path} (${ext.types.join(", ")})` : ext.path;
+    const isFn = ext.types.some((type) => FUNCTION_EXTENSION_TYPES.has(type));
+    const detail = isFn
+      ? "Shopify CLI extension format is not deployed directly. Map function extensions to Archway Wasm Functions via an archway.app.v1 manifest."
+      : "Shopify CLI extension format is not deployed directly. Map supported capabilities to an archway.app.v1 manifest (webhooks, app blocks, storefront slots) or Archway Wasm Functions.";
+    row("App extension", label, "Unsupported", detail);
+  }
   out.push("", "Unsupported fields by operation");
   for (const operation of operations) out.push(`- ${operation.name}: ${operation.unsupportedFields.join(", ") || "none"}`);
   if (!operations.length) out.push("- No static GraphQL operations found.");
+  const writes = writeAccessSummary(app);
+  if (writes.writeScopes.length || writes.mutations.length) {
+    const triggers = [
+      ...(writes.writeScopes.length ? [`write scopes (${writes.writeScopes.join(", ")})`] : []),
+      ...(writes.mutations.length ? [`GraphQL mutations (${writes.mutations.join(", ")})`] : []),
+    ].join(" and ");
+    out.push("", "Write authentication", `- Detected ${triggers}. ${WRITE_TOKEN_GUIDANCE}`);
+  }
   if (app.diagnostics.length) out.push("", "Scan diagnostics", ...app.diagnostics.map((message) => `- ${message}`));
   return out.join("\n");
 }

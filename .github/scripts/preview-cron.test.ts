@@ -17,7 +17,7 @@ const REPLAY = { processed: 0, duplicate: 0, failed: 0, skipped: 0, deadLettered
 
 type Reply = { status?: number; body?: string; location?: string };
 let server: Server;
-const preview = "https://archway-commerce-api-m1.vercel.app";
+const preview = "https://preview.example.com";
 let origin: string;
 let transportDir: string;
 let curlCalls: string;
@@ -322,18 +322,45 @@ exec "${realCurl}" "$@"
     });
   });
 
-  test("rejects any other HTTPS or loopback origin before invoking curl", async () => {
+  test("rejects mismatched origins when PREVIEW_API_ALLOWED_ORIGIN is set, and rejects invalid allowed origins before invoking curl", async () => {
+    replies = good(); seen = [];
+    assert.equal((await run(env({ PREVIEW_API_ALLOWED_ORIGIN: preview }))).code, 0);
+    assert.equal((await run(env({ PREVIEW_API_ALLOWED_ORIGIN: `${preview}/` }))).code, 0);
     for (const other of ["https://elsewhere.example", preview + ".example", preview + ":444", origin]) {
       writeFileSync(curlCalls, "");
-      assert.equal((await run(env({ PREVIEW_API_URL: other }))).code, 1);
+      assert.equal((await run(env({ PREVIEW_API_URL: other, PREVIEW_API_ALLOWED_ORIGIN: preview }))).code, 1);
       assert.equal(readFileSync(curlCalls, "utf8"), "", other);
+    }
+    for (const badAllowed of ["http://preview.example.com", `${preview}/path`, `${preview} `, "https://127.0.0.1:4318"]) {
+      writeFileSync(curlCalls, "");
+      assert.equal((await run(env({ PREVIEW_API_ALLOWED_ORIGIN: badAllowed }))).code, 1, badAllowed);
+      assert.equal(readFileSync(curlCalls, "utf8"), "", badAllowed);
     }
   });
 
-  test("calls only the pinned origin: no path, query, user or other part in the origin, and no redirect is followed", async () => {
+  test("rejects malformed, loopback, or non-origin PREVIEW_API_URL before invoking curl, and follows no redirect", async () => {
     replies = good(); seen = [];
-    for (const bad of [`${preview}/evil`, `${preview}?x=1`, `${preview}#f`, preview.replace("https://", "https://user:pass@"), preview + "@example.com", "https://example.com/internal"]) {
+    for (const bad of [
+      `${preview}/evil`,
+      `${preview}//`,
+      `${preview}?x=1`,
+      `${preview}#f`,
+      preview.replace("https://", "https://user:pass@"),
+      preview + "@example.com",
+      "https://example.com/internal",
+      ` ${preview}`,
+      `${preview} `,
+      `${preview}\nextra`,
+      "https://localhost",
+      "https://api.localhost",
+      "https://127.0.0.1:4318",
+      "https://0.0.0.0",
+      "https://preview.example.com:70000",
+      origin,
+    ]) {
+      writeFileSync(curlCalls, "");
       assert.equal((await run(env({ PREVIEW_API_URL: bad }))).code, 1, bad);
+      assert.equal(readFileSync(curlCalls, "utf8"), "", bad);
     }
     assert.equal(seen.length, 0);
     // A redirect to another path of the same server is not followed either: the secrets go only where the origin says.

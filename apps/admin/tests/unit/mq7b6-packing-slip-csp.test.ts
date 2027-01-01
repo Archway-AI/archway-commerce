@@ -50,7 +50,7 @@ test("print invoice fetches one authenticated order as script-free, private HTML
   expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get("authorization")).toBe("Bearer test-key");
   expect(await res.text()).toContain("INV-#1001");
   expect(res.headers.get("content-security-policy")).toBe(buildPackingSlipCsp());
-  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(res.headers.get("cache-control")).toBe("private, no-store");
   expect(res.headers.get("referrer-policy")).toBe("no-referrer");
   expect(res.headers.get("x-content-type-options")).toBe("nosniff");
 });

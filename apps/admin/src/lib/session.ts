@@ -36,11 +36,17 @@ export type SessionData = {
 const SID = /^[A-Za-z0-9_-]{16,100}$/;
 
 const DEV_FALLBACK_SECRET = "archway-commerce-admin-local-dev-session-key-v1";
+export const MIN_PRODUCTION_SESSION_SECRET_LENGTH = 32;
 
 function secretKey(secret?: string): Buffer {
-  const raw = secret ?? process.env.ADMIN_SESSION_SECRET ?? (process.env.NODE_ENV === "production" ? "" : DEV_FALLBACK_SECRET);
-  if (!raw) {
+  const isProd = process.env.NODE_ENV === "production";
+  const raw = secret ?? process.env.ADMIN_SESSION_SECRET ?? (isProd ? "" : DEV_FALLBACK_SECRET);
+  const trimmed = raw.trim();
+  if (!trimmed) {
     throw new Error("ADMIN_SESSION_SECRET must be set in production");
+  }
+  if (isProd && trimmed.length < MIN_PRODUCTION_SESSION_SECRET_LENGTH) {
+    throw new Error(`ADMIN_SESSION_SECRET must be at least ${MIN_PRODUCTION_SESSION_SECRET_LENGTH} characters in production`);
   }
   return createHash("sha256").update(raw, "utf8").digest();
 }

@@ -5,12 +5,13 @@ import type { Engine, EngineAnswer } from "./engine.ts";
 import { EngineUnreachable } from "./engine.ts";
 import { ArgumentError, readRequest, writeRequest } from "./request.ts";
 import type { Args } from "./request.ts";
+import type { Toolset } from "./config.ts";
 import { problems, uuidProblems } from "./validate.ts";
 
 export type OperatorManifest = {
   version: string;
   writes: { tool: string; action: string; summary: string; inputSchema: Schema; http: { method: string; path: string }; agent_outcome: string; moves_money: boolean; over?: { above: number; level: number; measured?: string } }[];
-  reads: { tool: string; method: string; path: string; summary: string }[];
+  reads: { tool: string; method: string; path: string; summary: string; query?: Schema }[];
 };
 type Schema = { type?: unknown; properties?: Record<string, Record<string, unknown>>; required?: string[]; [k: string]: unknown };
 
@@ -24,32 +25,6 @@ export type Tool = {
 };
 
 const DERIVED = ["fromMinor", "toMinor"];
-const PAGE = {
-  limit: { type: "integer", minimum: 1, maximum: 100, description: "Page size, 1 to 100" },
-  cursor: { type: "string", description: "pageInfo.nextCursor of the previous page; leave out for the first page" },
-};
-/** Reads that page, and what else they take. Everything not listed takes only the path's ids. */
-const READ_QUERY: Record<string, Record<string, Record<string, unknown>>> = {
-  products_list: { ...PAGE, status: { type: "string", enum: ["active", "draft", "archived"] } },
-  inventory_list: PAGE,
-  metrics_get: {
-    from: { type: "string", description: "Start of the reporting window (inclusive), as an ISO 8601 timestamp." },
-    to: { type: "string", description: "End of the reporting window (exclusive), as an ISO 8601 timestamp." },
-  },
-  customers_list: PAGE,
-  articles_list: { ...PAGE, blogId: { type: "string" }, handle: { type: "string" }, published: { type: "string", enum: ["true", "false"] } },
-  gift_cards_list: { ...PAGE, status: { type: "string", enum: ["active", "disabled"] } },
-  returns_list: { ...PAGE, status: { type: "string", enum: ["requested", "open", "declined", "closed"] } },
-  orders_list: {
-    ...PAGE,
-    financial_status: { type: "string" },
-    imported: { type: "string", enum: ["true", "false"], description: "true for imported orders only, false to leave out imported orders" },
-    created_at_min: { type: "string", description: "ISO 8601" },
-    created_at_max: { type: "string", description: "ISO 8601" },
-  },
-  approvals_list: { status: { type: "string", enum: ["pending", "approved", "rejected", "executed", "failed", "expired", "all"], description: "Default pending" } },
-  content_list: { kind: { type: "string" }, status: { type: "string", enum: ["published", "draft"] } },
-};
 /** Reads that are the engine's own housekeeping, not for an agent's tool list (the manifest itself is how the tools are made). */
 const NOT_TOOLS = new Set(["manifest_actions"]);
 
@@ -130,15 +105,15 @@ function answered(engine: Engine, action: string, a: EngineAnswer): ToolResult {
 function readTool(engine: Engine, r: OperatorManifest["reads"][number]): Tool {
   const path = r.path.replace("/admin/v1/orgs/{orgId}", "");
   const pathArgs = [...path.matchAll(/\{([A-Za-z]+)\}/g)].map((m) => m[1]);
-  const query = READ_QUERY[r.tool] ?? {};
+  const query = r.query?.properties ?? {};
   const schema: Schema = {
     type: "object", additionalProperties: false,
     properties: { ...Object.fromEntries(pathArgs.map((p) => [p, { type: "string", description: p === "idOrNumber" ? "The order's id or its number" : "The id" }])), ...query },
-    required: pathArgs,
+    required: [...pathArgs, ...(r.query?.required ?? [])],
   };
-  const paged = "cursor" in query;
+  const next = "after" in query ? "after" : "cursor" in query ? "cursor" : null;
   return {
-    name: r.tool.startsWith("cm_") ? r.tool : `commerce_${r.tool}`, description: `${r.summary}${paged ? " Returns pageInfo.nextCursor; pass it as cursor for the next page." : ""} Read-only.`, inputSchema: schema,
+    name: r.tool.startsWith("cm_") ? r.tool : `commerce_${r.tool}`, description: `${r.summary}${next ? ` Returns pageInfo.nextCursor; pass it as ${next} for the next page.` : ""} Read-only.`, inputSchema: schema,
     annotations: { title: r.tool, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async run(args) {
       const bad = problems(schema, args);
@@ -198,12 +173,49 @@ function approvalStatusTool(engine: Engine): Tool {
   };
 }
 
-export function buildTools(manifest: OperatorManifest, engine: Engine): Built {
+/** Which toolset a tool's domain (an action's second segment, or a read's name) belongs to; the first match wins and anything else is settings. */
+const DOMAINS: [Toolset, RegExp][] = [
+  ["analytics", /^(reports?|metrics|pixel)/],
+  ["discounts", /^(discount|gift_card)/],
+  ["customers", /^(customer|loyalty|email|waitlist)/],
+  ["content", /^(article|blog|page|menu|redirect|content|landing_page|brand|translation|polic(y|ies))/],
+  ["orders", /^(order|draft_order|fulfillment|shipping_label|returns?(_list|$)|payment|reconcile|abandoned_checkout|checkout_link|subscription|digital_grant|packing_slip)/],
+  ["catalog", /^(product|variant|price|scheduled_price|collection|bundle|inventory|low_stock|location|purchase_order|metafield|metaobject|file|staged_upload|digital_asset|selling_plan_group|tags|search|filter)/],
+];
+
+/** What an agent in a small tool budget (Cursor, OpenAI clients, Claude Desktop) reaches for: catalog, stock, orders, customers, metrics and approvals. */
+export const CORE: ReadonlySet<string> = new Set([
+  "commerce_products_list", "commerce_products_get", "commerce_inventory_list", "commerce_low_stock_list", "commerce_locations_list",
+  "commerce_orders_list", "commerce_orders_get", "commerce_order_timeline", "commerce_orders_suggested_refund", "commerce_returns_list",
+  "commerce_customers_list", "commerce_customers_get", "commerce_discounts_list", "commerce_shop_details",
+  "commerce_metrics_get", "commerce_reports_overview", "commerce_reports_sales_over_time", "commerce_approvals_list", "commerce_approval_status",
+  "cm_product_create", "cm_product_update", "cm_variant_update", "cm_price_set",
+  "cm_inventory_set", "cm_inventory_adjust", "cm_inventory_set_threshold",
+  "cm_order_update", "cm_order_comment_add", "cm_order_cancel", "cm_order_close", "cm_fulfillment_create", "cm_payment_refund",
+  "cm_return_create", "cm_return_approve", "cm_draft_order_create", "cm_draft_order_complete",
+  "cm_customer_create", "cm_customer_update", "cm_customer_comment_add", "cm_discount_create", "cm_discount_update",
+]);
+
+/** The domain toolset of a tool name: `cm_<domain>_<verb>` for writes, `commerce_<read>` for reads. */
+export function toolsetOf(name: string, actions: ReadonlyMap<string, string>): Toolset {
+  const action = actions.get(name);
+  const domain = action ? action.split(".")[1] : name.replace(/^(commerce|cm)_/, "");
+  return DOMAINS.find(([, pattern]) => pattern.test(domain))?.[0] ?? "settings";
+}
+
+export type Scope = { toolsets: readonly Toolset[]; readOnly: boolean };
+const EVERY_TOOL: Scope = { toolsets: ["all"], readOnly: false };
+
+export function buildTools(manifest: OperatorManifest, engine: Engine, scope: Scope = EVERY_TOOL): Built {
+  const actions = new Map(manifest.writes.map((w) => [w.tool, w.action]));
+  const wanted = new Set(scope.toolsets);
+  const inScope = (t: Tool) => (!scope.readOnly || t.annotations.readOnlyHint)
+    && (wanted.has("all") || t.name === "commerce_approval_status" || (wanted.has("core") && CORE.has(t.name)) || wanted.has(toolsetOf(t.name, actions)));
   const tools = [
     ...manifest.writes.map((w) => writeTool(engine, w)),
     ...manifest.reads.filter((r) => !NOT_TOOLS.has(r.tool)).map((r) => readTool(engine, r)),
     approvalStatusTool(engine),
     ...(engine.previewShopifyProfile ? [shopifyProfileTool(engine.previewShopifyProfile)] : []),
-  ];
+  ].filter(inScope);
   return { tools, byName: new Map(tools.map((t) => [t.name, t])) };
 }

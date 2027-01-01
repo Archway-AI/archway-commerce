@@ -13,6 +13,7 @@ import {
 import { attemptErrorCode } from "../../subscriptions/billing-errors.ts";
 import { claimOfAttempt } from "../../subscriptions/cycle-charges.ts";
 import { decimal, gid } from "../../format.ts";
+import { regionName } from "../../intl/display-names.ts";
 import { returnName } from "../../returns/store.ts";
 import { loadShopSettings } from "../../shop/settings.ts";
 import { shopIdOf } from "../../shop/domain.ts";
@@ -20,18 +21,18 @@ import type { ReverseDeliveryPayload } from "../reverse-delivery.ts";
 import type { ReverseDispositionPayload } from "../reverse-disposition.ts";
 import type { ReturnUpdatePayload } from "../return-update.ts";
 import { orderMoneySet } from "./orders.ts";
-import { ResourceGone, registerRenderers } from "./render.ts";
+import { ResourceGone, registerRenderers, withMetafields } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
 
 type Payload = Record<string, unknown>;
 type Customer = typeof customers.$inferSelect;
 type Address = typeof customerAddresses.$inferSelect;
 
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 /** `CA` -> `Canada`; a code the runtime does not know stays as it is. */
 const countryName = (code: string | null): string | null => {
   if (!code) return null;
-  try { return regionNames.of(code.trim()) ?? code.trim(); } catch { return code.trim(); }
+  const trimmed = code.trim();
+  return regionName(trimmed) ?? trimmed;
 };
 
 /** The numeric id an outbox payload carries (a number, a digit string, or a gid). */
@@ -99,7 +100,7 @@ async function customerResource(ctx: RenderContext, payload: Payload) {
   const addresses = c.redactedAt ? [] : await ctx.db.select().from(customerAddresses)
     .where(and(eq(customerAddresses.orgId, ctx.orgId), eq(customerAddresses.customerId, c.id))).orderBy(asc(customerAddresses.createdAt), asc(customerAddresses.legacyId));
   const rendered = addresses.map((a) => addressResource(a, c.legacyId));
-  return {
+  const resource = {
     id: Number(c.legacyId), created_at: c.createdAt.toISOString(), updated_at: c.updatedAt.toISOString(), first_name: c.firstName, last_name: c.lastName,
     // Shopify: enabled once the person has an account. Archway: once the address was proven by a sign-in (customers/enable).
     state: c.emailVerifiedAt ? "enabled" : "disabled",
@@ -117,6 +118,8 @@ async function customerResource(ctx: RenderContext, payload: Payload) {
     email_marketing_consent: await emailDecision(ctx, c),
     sms_marketing_consent: c.smsConsentAt ? smsDecision(c) : null,
   };
+  if (c.redactedAt) return resource;
+  return withMetafields(ctx, resource, { type: "CUSTOMER", resource: "customer", uuid: c.id, legacyId: Number(c.legacyId) });
 }
 
 async function emailConsent(ctx: RenderContext, payload: Payload) {
@@ -163,8 +166,9 @@ async function shopResource(ctx: RenderContext) {
   const countryCode = (address.countryCode ?? shop.country).trim();
   const currency = shop.currency.trim();
   const format = shop.moneyFormat;
-  return {
-    id: shopIdOf(orgId), name: shop.name, email: shop.email ?? shop.contactEmail, domain: storefrontHost,
+  const shopId = shopIdOf(orgId);
+  const resource = {
+    id: shopId, name: shop.name, email: shop.email ?? shop.contactEmail, domain: storefrontHost,
     province: address.provinceCode ?? null, country: countryCode, address1: address.address1 ?? null, zip: address.zip ?? null, city: address.city ?? null,
     // Where the shop was made (Shopify: the channel that created it). Archway has no such record.
     source: null,
@@ -201,6 +205,7 @@ async function shopResource(ctx: RenderContext) {
     // Archway's checkout has no marketing opt-in boxes.
     marketing_sms_consent_enabled_at_checkout: false, marketing_email_consent_enabled_at_checkout: false, transactional_sms_disabled: false,
   };
+  return withMetafields(ctx, resource, { type: "SHOP", resource: "shop", uuid: orgId, legacyId: shopId });
 }
 
 /** app/scopes_update: the app installation, with the shop it is on as a gid (as Shopify sends it). */

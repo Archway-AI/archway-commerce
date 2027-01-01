@@ -67,12 +67,22 @@ jobs:
 
       - name: Generate credentials for this run
         run: |
-          for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET; do
-            value=$(openssl rand -hex 32)
-            echo "::add-mask::$value"
-            echo "$name=$value" >> "$GITHUB_ENV"
-          done
-          echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+          (
+            umask 077
+            : > .env
+            for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET ARCHWAY_WEBHOOK_KEY ARCHWAY_CUSTOMER_SECRET; do
+              value=$(openssl rand -hex 32)
+              echo "::add-mask::$value"
+              echo "$name=$value" >> "$GITHUB_ENV"
+              printf '%s=%s\n' "$name" "$value" >> .env
+            done
+            secrets_key=$(openssl rand -base64 32)
+            echo "::add-mask::$secrets_key"
+            echo "ARCHWAY_SECRETS_KEY=$secrets_key" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_SECRETS_KEY=%s\n' "$secrets_key" >> .env
+            echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' >> .env
+          )
 
       - name: Validate the Compose files
         run: |
@@ -132,12 +142,12 @@ jobs:
 
       - name: Check the scheduler
         run: |
-          # The demo has no webhook signing key or storefront receiver; docker-cron skips
-          # those two optional routes cleanly when unconfigured while checking every other job.
+          # The generated quickstart .env sets ARCHWAY_WEBHOOK_KEY, so /internal/webhooks/deliver returns 200.
+          # Only /internal/outbox/deliver has no storefront receiver configured and is skipped cleanly.
           docker compose exec -T cron node scripts/docker-cron.ts --once > "$RUNNER_TEMP/routes.jsonl" 2>&1
           jq -es --slurpfile config vercel.json '
             (map(.route) | sort) == ($config[0].crons | map(.path) | sort) and
-            all(.[]; if .route == "/internal/webhooks/deliver" or .route == "/internal/outbox/deliver"
+            all(.[]; if .route == "/internal/outbox/deliver"
               then .status == 503 and .ok == true and .skipped == "not_configured"
               else .ok == true and .status >= 200 and .status < 300 end)
           ' "$RUNNER_TEMP/routes.jsonl"

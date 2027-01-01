@@ -1,7 +1,13 @@
 name: Preview health poll
 
+# Polls /internal/ops/health on a configured preview deployment via manual workflow_dispatch.
 # Scheduled runs are disabled on the public repository (no deployment URL variables configured).
-# Invoke manually via workflow_dispatch when targeting a configured deployment.
+#
+# Required repository variables/secrets (aligned with preview-cron.yml):
+#   - vars.PREVIEW_API_URL: well-formed https:// origin with no path
+#   - secrets.PREVIEW_CRON_SECRET (or secrets.CRON_SECRET): bearer token for /internal/ops/health
+#   - secrets.VERCEL_AUTOMATION_BYPASS_SECRET_API (optional): Vercel deployment protection bypass header
+#   - vars.PREVIEW_HEALTH_ATTENTION_BASELINE / vars.PREVIEW_HEALTH_DECLINE_THRESHOLD (optional alert limits)
 on:
   workflow_dispatch:
 
@@ -25,7 +31,7 @@ jobs:
       - name: Check preview health
         env:
           PREVIEW_API_URL: ${{ vars.PREVIEW_API_URL }}
-          CRON_SECRET: ${{ secrets.PREVIEW_CRON_SECRET }}
+          CRON_SECRET: ${{ secrets.PREVIEW_CRON_SECRET || secrets.CRON_SECRET }}
           VERCEL_AUTOMATION_BYPASS_SECRET_API: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET_API }}
           PREVIEW_HEALTH_ATTENTION_BASELINE: ${{ vars.PREVIEW_HEALTH_ATTENTION_BASELINE }}
           PREVIEW_HEALTH_DECLINE_THRESHOLD: ${{ vars.PREVIEW_HEALTH_DECLINE_THRESHOLD }}

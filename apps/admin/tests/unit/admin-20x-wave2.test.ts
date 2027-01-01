@@ -109,6 +109,12 @@ describe("Wave 2 Admin 20x optimizations", () => {
     expect(html).toContain("Austin, United States");
     expect(html).toContain("$420.00");
     expect(html).toContain(">14<");
+    expect(html).toContain('aria-label="Selection options"');
+
+    const filtered = await CustomersPage({ searchParams: Promise.resolve({ orders: "2" }) });
+    const filteredHtml = renderToStaticMarkup(createElement(TooltipProvider, null, filtered));
+    expect(filteredHtml).toContain('aria-label="Select all on page"');
+    expect(filteredHtml).not.toContain('aria-label="Selection options"');
   });
 
   it("MarketingPage requests /reports/overview with compare=none and only required cards", async () => {

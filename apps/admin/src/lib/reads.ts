@@ -6,6 +6,7 @@ import type {
   ProductListResponse,
   ProductSummary,
 } from "./engine-types.ts";
+import { neighbours } from "./format.ts";
 import type { SessionData } from "./session.ts";
 
 /** One result shape for every list read: a page of rows, the cursor of the next page, or the engine's error. */
@@ -56,6 +57,31 @@ export async function loadProducts(session: SessionData, params: Record<string, 
   const res = await engineOrgFetch<ProductListResponse>(session, `/products?${pagingQuery(params, extra).toString()}`);
   if (!res.ok) return { ...EMPTY, error: res.error };
   return { ...EMPTY, items: res.data.products, nextCursor: res.data.pageInfo?.nextCursor ?? null };
+}
+
+type ProductEditorMeta = {
+  vendors: string[];
+  productTypes: string[];
+  prev: Pick<ProductSummary, "id" | "title"> | null;
+  next: Pick<ProductSummary, "id" | "title"> | null;
+  imageUrl?: string | null | undefined;
+};
+
+export async function loadProductEditorMeta(session: SessionData, productId?: string): Promise<ProductEditorMeta> {
+  const path = "/products?fields=editor_meta" + (productId ? `&productId=${encodeURIComponent(productId)}` : "");
+  const res = await engineOrgFetch<ProductEditorMeta | ProductListResponse>(session, path);
+  if (!res.ok) return { vendors: [], productTypes: [], prev: null, next: null };
+  if (!("products" in res.data)) return res.data;
+
+  // Older engines ignore fields. Reuse the returned page without a second request.
+  const { products } = res.data;
+  const current = (p: ProductSummary) => p.id === productId;
+  return {
+    vendors: [...new Set(products.map((p) => p.vendor).filter((v): v is string => Boolean(v)))],
+    productTypes: [...new Set(products.map((p) => p.productType).filter((v): v is string => Boolean(v)))],
+    ...neighbours(products, current),
+    imageUrl: products.find(current)?.imageUrl,
+  };
 }
 
 /** Customers, a page at a time (GET /customers?first=&after=&q=&marketing=&tag=). */

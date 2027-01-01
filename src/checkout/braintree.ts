@@ -15,7 +15,7 @@ import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { ensureOrder, settlePayment } from "./orders.ts";
 import { braintreeMethods, CHECKOUT_PAYMENT_METHODS } from "./payment-methods.ts";
 import { releaseCheckout } from "./release.ts";
-import { CheckoutRefused, type Created } from "./start.ts";
+import { CheckoutRefused, PAID_CART_MESSAGE, type Created } from "./start.ts";
 import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
 
 const unavailable = () => new CheckoutRefused("payments_unavailable", "Payment is unavailable. Please try again later.");
@@ -119,23 +119,39 @@ export async function resumeBraintree(db: Db, deps: CheckoutDeps, token: string,
 }
 
 export async function walletCheckout(db: Db, deps: CheckoutDeps, token: string, key: string, handle: string, provider: "paypal" | "braintree") {
+  const keyHash = createHash("sha256").update(key).digest("hex");
   const [found] = await db.select({ saved: checkouts, buyerEmail: carts.buyerEmail, shopCountry: shops.country })
     .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
     .innerJoin(shops, eq(shops.orgId, checkouts.orgId))
-    .where(and(eq(carts.token, token), eq(carts.keySha256, createHash("sha256").update(key).digest("hex")),
+    .where(and(eq(carts.token, token), eq(carts.keySha256, keyHash),
       eq(carts.status, "checking_out"), sql`${carts.version} = ${checkouts.cartVersion} + 1`,
       deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
       eq(checkouts.checkoutHandle, handle), eq(checkouts.paymentProvider, provider),
       eq(checkouts.version, 1), eq(checkouts.status, "open"), gt(checkouts.expiresAt, new Date()),
       isNull(checkouts.closeRequestedAt), isNull(checkouts.providerPaymentId)));
   const row = found?.saved;
-  if (!row?.providerSessionId || !row.totalMinor || row.mode !== "payment" || row.taxMode !== "none" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
+  if (!row) {
+    const [completed] = await db.select({ id: checkouts.id }).from(checkouts)
+      .innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
+      .where(and(eq(carts.token, token), eq(carts.keySha256, keyHash), eq(carts.status, "completed"),
+        deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
+        eq(checkouts.checkoutHandle, handle), eq(checkouts.paymentProvider, provider)))
+      .limit(1);
+    if (completed) throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
+    throw unavailable();
+  }
+  // PayPal and Braintree wallet checkouts settle a fixed pre-calculated total without Stripe Tax calculation;
+  // refusing taxMode !== "none" preserves Stripe Tax accounting invariants (start.ts fixedPrice / orders.ts).
+  if (row.taxMode !== "none") {
+    throw new CheckoutRefused("unavailable", "This wallet checkout is unavailable when automatic tax calculation is enabled.");
+  }
+  if (!row.providerSessionId || !row.totalMinor || row.mode !== "payment" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
     kind: "created", ...row.paymentSelection, giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [],
-    taxMode: row.taxMode, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",
+    taxMode: row.taxMode, taxesIncluded: row.taxesIncluded, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",
     deliveryAddress: row.giftDeliveryAddress, attributes: row.attributes, lines: row.lines as Created["lines"], expiresAt: row.expiresAt,
   };
   return { row, checkout };

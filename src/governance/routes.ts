@@ -10,9 +10,11 @@
 // Base makes that decision and the shared admin token is refused here as everywhere.
 import { Hono } from "hono";
 import type { Context } from "hono";
-import { uuid } from "../admin/input.ts";
+import { uuid, WriteError } from "../admin/input.ts";
 import { hasBearer } from "../http/bearer.ts";
+import { readBoundedText } from "../http/body.ts";
 import { respondError } from "../http/errors.ts";
+import { MAX_ADMIN_BODY_BYTES } from "../http/query-budget.ts";
 import { actorFor, viewOf } from "./http.ts";
 import { GovernanceError } from "./port.ts";
 import type { RequestStatus } from "./port.ts";
@@ -70,7 +72,8 @@ export function governanceRoutes(rt: GovRuntime): Hono {
 
   const decision = (verdict: "approve" | "reject") => guarded(async (c, orgId) => {
     const approver = { ...actorFor(rt, c, true), orgId };
-    const text = await c.req.text();
+    const text = await readBoundedText(c.req.raw, MAX_ADMIN_BODY_BYTES);
+    if (text === null) throw new WriteError(413, `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`);
     let note: string | undefined;
     if (text.trim()) {
       let parsed: unknown;

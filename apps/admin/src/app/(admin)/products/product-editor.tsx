@@ -495,6 +495,7 @@ export function ProductEditor({
       JSON.stringify([...collectionIds].sort()) !== JSON.stringify([...savedCollectionIds].sort()));
 
   const [busy, setBusy] = useState<string | null>(null);
+  const [partialCreate, setPartialCreate] = useState<{ id: string; issues: string[] } | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [conflict, setConflict] = useState(false);
   const [confirming, setConfirming] = useState<"archive" | "delete" | null>(null);
@@ -574,6 +575,8 @@ export function ProductEditor({
         },
       });
       applyMediaOutcome(outcome);
+    } catch {
+      setFeedback({ kind: "error", message: "Could not upload media. Check your connection and try again." });
     } finally {
       setUploading(false);
     }
@@ -589,8 +592,12 @@ export function ProductEditor({
       return;
     }
     setFeedback(null);
-    const outcome = await commitProductMedia(callAdminApi, initial.id, list, savedMediaItems, f.title);
-    applyMediaOutcome(outcome);
+    try {
+      applyMediaOutcome(await commitProductMedia(callAdminApi, initial.id, list, savedMediaItems, f.title));
+    } catch {
+      setMediaItems(savedMediaItems);
+      setFeedback({ kind: "error", message: "Could not confirm media changes. Check your connection and reload this product." });
+    }
   }
 
   // ---- Option & Variant Grid Editor ------------------------------------------------------------
@@ -697,18 +704,25 @@ export function ProductEditor({
     };
   }
 
-  async function syncCollectionsForNewProduct(productId: string) {
-    const nextVersions = { ...collectionVersions };
-    for (const colId of collectionIds) {
-      const colRes = await callAdminApi<{ version?: number }>(
-        `/collections/${colId}/products/${productId}?expectedVersion=${nextVersions[colId] ?? 1}`,
-        { method: "PUT" },
-      );
-      if (colRes.ok && typeof colRes.data?.version === "number") {
-        nextVersions[colId] = colRes.data.version;
+  async function attachProductDetails(productId: string) {
+    const issues: string[] = [];
+    async function attach(label: string, path: string, body?: unknown) {
+      try {
+        const result = await callAdminApi(path, { method: "PUT", body });
+        if (result.pending) issues.push(`${label} needs approval.`);
+        else if (!result.ok) issues.push(`${label} could not be saved. ${result.error ?? ""}`);
+      } catch {
+        issues.push(`${label} could not be confirmed. Check your connection.`);
       }
     }
-    setCollectionVersions(nextVersions);
+    if (mediaItems.length) {
+      await attach("Media", `/products/${productId}/media`, mediaPayload(mediaItems, f.title));
+    }
+    for (const colId of collectionIds) {
+      const title = allCollections.find((collection) => collection.id === colId)?.title ?? colId;
+      await attach(`Collection “${title}”`, `/collections/${colId}/products/${productId}?expectedVersion=${collectionVersions[colId] ?? 1}`);
+    }
+    return issues;
   }
 
   async function handleSave(e?: FormEvent) {
@@ -741,13 +755,11 @@ export function ProductEditor({
         } else if (!res.ok || !res.data) {
           setFeedback({ kind: "error", message: res.error ?? "Could not create the product." });
         } else {
-          if (mediaItems.length > 0) {
-            await callAdminApi(`/products/${res.data.id}/media`, {
-              method: "PUT",
-              body: mediaPayload(mediaItems, f.title),
-            });
+          const issues = await attachProductDetails(res.data.id);
+          if (issues.length) {
+            setPartialCreate({ id: res.data.id, issues });
+            return;
           }
-          await syncCollectionsForNewProduct(res.data.id);
           router.push(`/products/${res.data.id}`);
           router.refresh();
         }
@@ -786,6 +798,8 @@ export function ProductEditor({
           router.refresh();
         }
       }
+    } catch {
+      setFeedback({ kind: "error", message: "Could not confirm the save. Check your connection and review your products before trying again." });
     } finally {
       setBusy(null);
     }
@@ -800,7 +814,6 @@ export function ProductEditor({
         method: "PATCH",
         body: { status: "archived", expectedVersion: version },
       });
-      setConfirming(null);
       if (res.pending) setFeedback({ kind: "pending", requestId: res.pending.requestId, reason: "" });
       else if (res.status === 409) setConflict(true);
       else if (!res.ok || !res.data) setFeedback({ kind: "error", message: res.error ?? "Could not archive the product." });
@@ -810,7 +823,10 @@ export function ProductEditor({
         setSaved((p) => ({ ...p, status: "archived" }));
         setFeedback({ kind: "ok", message: "Product archived." });
       }
+    } catch {
+      setFeedback({ kind: "error", message: "Could not confirm the archive. Check your connection and reload this product." });
     } finally {
+      setConfirming(null);
       setBusy(null);
     }
   }
@@ -821,7 +837,6 @@ export function ProductEditor({
     setBusy("delete");
     try {
       const res = await callAdminApi(`/products/${initial.id}?expectedVersion=${version}`, { method: "DELETE" });
-      setConfirming(null);
       if (res.pending) setFeedback({ kind: "pending", requestId: res.pending.requestId, reason: "" });
       else if (res.status === 409) setConflict(true);
       else if (!res.ok) setFeedback({ kind: "error", message: res.error ?? "Could not delete the product." });
@@ -829,7 +844,10 @@ export function ProductEditor({
         router.push("/products");
         router.refresh();
       }
+    } catch {
+      setFeedback({ kind: "error", message: "Could not confirm deletion. Check your connection and reload your products." });
     } finally {
+      setConfirming(null);
       setBusy(null);
     }
   }
@@ -866,6 +884,18 @@ export function ProductEditor({
     ) : fb?.kind === "error" ? (
       <Notice tone="err"><p className="font-medium">{fb.message}</p></Notice>
     ) : null;
+
+  if (partialCreate) {
+    return (
+      <Page title="Product created" breadcrumb={[{ label: "Products", href: "/products" }]}>
+        <Notice tone="err">
+          <p>The product was created, but some changes are incomplete.</p>
+          <ul>{partialCreate.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul>
+          <Link className="underline" href={`/products/${partialCreate.id}`}>Open the product to review and finish setup</Link>
+        </Notice>
+      </Page>
+    );
+  }
 
   const body = (
     <>

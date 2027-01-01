@@ -35,6 +35,11 @@ describe("Strict-Transport-Security", () => {
       "webhook without a signature": await app.request(`/webhooks/stripe/${shop.orgId}`, { method: "POST", body: "{}" }),
       "health": await app.request("/health"),
     };
-    for (const [name, res] of Object.entries(answers)) assert.equal(res.headers.get("Strict-Transport-Security"), STRICT_TRANSPORT_SECURITY, name);
+    for (const [name, res] of Object.entries(answers)) {
+      assert.equal(res.headers.get("Strict-Transport-Security"), STRICT_TRANSPORT_SECURITY, name);
+      assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff", `${name} nosniff`);
+    }
+    const preview = await app.request(`/content/preview/${shop.orgId}?token=invalid`);
+    assert.equal(preview.headers.get("X-Content-Type-Options"), "nosniff");
   });
 });

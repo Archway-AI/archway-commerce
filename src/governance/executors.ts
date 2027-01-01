@@ -36,7 +36,7 @@ import { submitDisputeEvidence } from "../finance/dispute-evidence.ts";
 import { managedShippingExecutors } from "../fulfillment/managed-shipping.ts";
 import { paypalConnectExecutors } from "../payments/paypal-connect.ts";
 import { connectExecutors } from "../payments/stripe-connect.ts";
-import { routingExecutors } from "../payments/routing-admin.ts";
+import { routingExecutorsFor } from "../payments/routing-admin.ts";
 import { platformTestExecutors, type SettingsProbes } from "../shop/platform-tests.ts";
 import { preferenceExecutors as settingsExecutors } from "../shop/preferences.ts";
 import { privacySettingsExecutors } from "../shop/privacy-settings.ts";
@@ -201,7 +201,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     // Customer accounts: privacy requests, marketing consent, the OAuth clients of storefronts.
     ...shopExecutors(write, deps.domainEnv),
     // Archway Commerce settings checks: Send test, Test connection.
-    ...routingExecutors,
+    ...routingExecutorsFor(deps.domainEnv),
     "cm.finance.dispute_evidence.submit": submitDisputeEvidence,
     ...connectExecutors,
     ...paypalConnectExecutors,

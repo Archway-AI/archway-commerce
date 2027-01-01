@@ -16,6 +16,7 @@ import { EMPTY_EVENT } from "../events.ts";
 import type { EventInput } from "../events.ts";
 import { FulfillmentPortError } from "../port.ts";
 import type { FulfillmentPort, Shipment, ShipmentRequest, Tracking } from "../port.ts";
+import { MAX_RESPONSE_BYTES, readBoundedResponseText, ResponseTooLarge } from "./tracking.ts";
 
 /** ShipBob's API hosts. A sandbox token only works on the sandbox host, a production token only on the production host. */
 export const SHIPBOB_HOSTS = { production: "https://api.shipbob.com", sandbox: "https://sandbox-api.shipbob.com" } as const;
@@ -200,7 +201,14 @@ export class ShipBobFulfillmentProvider implements FulfillmentPort {
       throw new FulfillmentPortError("unavailable", timeout ? `ShipBob did not answer ${method} ${path.split("?")[0]} within ${this.timeoutMs} ms` : `ShipBob could not be reached for ${method} ${path.split("?")[0]}`);
     }
     let text = "";
-    try { text = await res.text(); } catch { /* an unread body is an empty one */ }
+    try {
+      text = await readBoundedResponseText(res, MAX_RESPONSE_BYTES);
+    } catch (error) {
+      if (error instanceof ResponseTooLarge) {
+        throw new FulfillmentPortError("unavailable", `ShipBob response for ${method} ${path.split("?")[0]} exceeded ${MAX_RESPONSE_BYTES} bytes`);
+      }
+      /* an unread body is an empty one */
+    }
     let parsed: unknown = null;
     try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
     return { status: res.status, body: parsed, text };

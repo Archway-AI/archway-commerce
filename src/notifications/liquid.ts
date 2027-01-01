@@ -1,8 +1,13 @@
 // Sandboxed Liquid renderer for merchant-editable notification templates.
 // No file system, no network, no prototype traversal, bounded parse/render/memory/output limits.
-import { Liquid, toValueSync } from "liquidjs";
-import type { FS, Template } from "liquidjs";
-import { parse } from "parse5";
+import { createRequire } from "node:module";
+import type { FS, Liquid as LiquidEngine, Template } from "liquidjs";
+
+const requireModule = createRequire(import.meta.url);
+let liquidMod: typeof import("liquidjs") | undefined;
+const getLiquid = (): typeof import("liquidjs") => (liquidMod ??= requireModule("liquidjs") as typeof import("liquidjs"));
+let parse5Mod: typeof import("parse5") | undefined;
+const getParse5 = (): typeof import("parse5") => (parse5Mod ??= requireModule("parse5") as typeof import("parse5"));
 
 type FilterThis = { context: { getSync: (path: string[]) => unknown } };
 import { esc, formatMoney, oneLine } from "../email/templates.ts";
@@ -122,6 +127,7 @@ type RenderFrame = {
 };
 
 function createSandboxedEngine(escapeHtml: boolean, strictVariables: boolean, parseLimit: number) {
+  const { Liquid } = getLiquid();
   const engine = new Liquid({
     fs: DISABLED_FS,
     root: [],
@@ -227,6 +233,7 @@ let cachedSourceBytes = 0;
 let cachedNodes = 0;
 
 function countAstNodes(parsed: Template[]): number {
+  const { toValueSync } = getLiquid();
   const pending = [parsed];
   let nodes = 0;
   while (pending.length) {
@@ -240,7 +247,7 @@ function countAstNodes(parsed: Template[]): number {
   return nodes;
 }
 
-function parseCached(engine: Liquid, key: string, source: string, sourceBytes: number): Template[] {
+function parseCached(engine: LiquidEngine, key: string, source: string, sourceBytes: number): Template[] {
   const hit = parsedTemplates.get(key);
   if (hit) {
     parsedTemplates.delete(key);
@@ -317,7 +324,7 @@ function collectPlainText(root: P5Node): string {
 
 /** Converts rendered HTML into a readable plain-text email alternative, preserving http(s) links. */
 export function htmlToText(html: string): string {
-  const doc = parse(html, { scriptingEnabled: false }) as unknown as P5Node;
+  const doc = getParse5().parse(html, { scriptingEnabled: false }) as unknown as P5Node;
   const parts: string[] = [];
   type Frame =
     | { kind: "text"; text: string }

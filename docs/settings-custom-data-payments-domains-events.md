@@ -15,7 +15,7 @@ Metafield definitions take Shopify's `MetafieldDefinitionInput`: `name`, `namesp
 | `POST /metafield-definitions/:id/unpin` | `cm.metafield_definition.unpin` | 2 | `metafield_definitions/update` |
 | metaobject definition create, update, delete | existing | existing | `metaobject_definitions/*` |
 
-Reads: `GET /metafield-definitions?ownerType=`, `GET /metafield-definitions/:id`, `GET /metaobject-definitions`. They return `gid`, `access`, `capabilities`, `validations`, `pinnedPosition`, and counts (`metafieldsCount`, `entriesCount`). Sort pinned definitions by `pinnedPosition` (ascending, null last) to show them first; the inventory lane's product metafields card can do that after merge.
+Reads: `GET /metafield-definitions?ownerType=`, `GET /metafield-definitions/:id`, `GET /metaobject-definitions`. They return `gid`, `access`, `capabilities`, `validations`, `pinnedPosition`, and counts (`metafieldsCount`, `entriesCount`). Sort pinned definitions by `pinnedPosition` (ascending, null last) to show them first.
 
 ### Copy cart fields onto an order
 
@@ -51,7 +51,7 @@ Read only routes: `GET /payments`, `GET /domains`, `GET /customer-events`. No St
 
 ## Files
 
-AUX3's Files screen is on neither the base nor `lane/aux3`, so nothing is built here. A Files screen is still to do.
+A dedicated Files management screen in the merchant admin is not yet built; files are managed via product media and Admin API routes.
 
 ## Admin app
 

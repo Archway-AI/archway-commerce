@@ -381,4 +381,27 @@ describe("ShipBob environment", () => {
     const local = fulfillmentPortsFromSettings(settings({ shipbobToken: "t", shipbobEnvironment: "sandbox" }), { fetch: r.fetch, baseUrls: { shipbob: "http://127.0.0.1:9" } }).shipbob!;
     assert.equal(await hostOf(local, r.seen), "http://127.0.0.1:9/1.0/order/7");
   });
+
+  test("oversized responses above 2 MiB are rejected cleanly via Content-Length and chunked streaming", async () => {
+    const declaredPort = new ShipBobFulfillmentProvider({
+      token: TOKEN,
+      fetch: async () => new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json", "content-length": String(2 * 1024 * 1024 + 1024) },
+      }),
+    });
+    await assert.rejects(declaredPort.getShipment("7"), code("unavailable"));
+
+    const chunk = new Uint8Array(256 * 1024);
+    const streamedPort = new ShipBobFulfillmentProvider({
+      token: TOKEN,
+      fetch: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < 10; i++) controller.enqueue(chunk);
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    await assert.rejects(streamedPort.getShipment("7"), code("unavailable"));
+  });
 });

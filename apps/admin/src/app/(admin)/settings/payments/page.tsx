@@ -54,7 +54,7 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
         {provider.mode === "test" && <p className="text-xs text-muted">Test mode takes no real money.</p>}
         {!experimentalAdaptersEnabled && (
           <p data-testid="payments-phase1-note" className="text-xs text-muted">
-            Phase 1 supports Stripe, PayPal, and Braintree. Experimental preview adapters stay hidden unless enabled for sandbox testing.
+            Built-in providers include Stripe, PayPal, and Braintree. Enable experimental providers for sandbox testing with ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1.
           </p>
         )}
         <SummaryList>

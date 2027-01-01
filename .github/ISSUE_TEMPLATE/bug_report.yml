@@ -1,0 +1,66 @@
+name: Bug report
+description: Report a reproducible problem with Archway Commerce
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Report vulnerabilities privately](https://github.com/Archway-AI/archway-commerce/security/advisories/new).
+        Remove credentials and customer data from examples.
+  - type: input
+    id: version
+    attributes:
+      label: Commerce version or commit
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment mode
+      options:
+        - Local Node.js
+        - Compose from source
+        - Compose with prebuilt images
+        - Other self-hosted deployment
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: surface
+    attributes:
+      label: Affected API surface or component
+      placeholder: Storefront GraphQL, merchant admin, CLI
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest example that triggers the bug and any relevant runtime versions.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the error message or response if available.
+    validations:
+      required: true
+  - type: dropdown
+    id: rls
+    attributes:
+      label: PostgreSQL 18 row-level security (RLS) posture
+      description: Which database role does the running app use?
+      options:
+        - Non-superuser with NOBYPASSRLS and forced tenant RLS
+        - Superuser or role with BYPASSRLS
+        - Other or unknown
+        - Not applicable
+    validations:
+      required: true

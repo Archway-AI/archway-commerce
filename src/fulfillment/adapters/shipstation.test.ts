@@ -409,4 +409,32 @@ describe("ShipStation SHIP_NOTIFY", () => {
     m.hang = true;
     await assert.rejects(fetchShipStationShipNotify(`${m.url}/shipnotify`, { apiKey: KEY, apiSecret: SECRET, allowedOrigin: m.url, timeoutMs: 100 }), code("unavailable"));
   });
+
+  test("oversized responses above 2 MiB are rejected cleanly via Content-Length and chunked streaming", async () => {
+    const declaredPort = new ShipStationFulfillmentProvider({
+      apiKey: KEY,
+      apiSecret: SECRET,
+      baseUrl: "https://ssapi.shipstation.com",
+      fetch: async () => new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json", "content-length": String(2 * 1024 * 1024 + 1024) },
+      }),
+    });
+    await assert.rejects(declaredPort.getShipment("50001"), code("unavailable"));
+
+    const chunk = new Uint8Array(256 * 1024);
+    const streamedFetch: typeof fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 10; i++) controller.enqueue(chunk);
+        controller.close();
+      },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+    const streamedPort = new ShipStationFulfillmentProvider({
+      apiKey: KEY,
+      apiSecret: SECRET,
+      baseUrl: "https://ssapi.shipstation.com",
+      fetch: streamedFetch,
+    });
+    await assert.rejects(streamedPort.getShipment("50002"), code("unavailable"));
+  });
 });

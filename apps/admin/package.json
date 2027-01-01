@@ -1,10 +1,22 @@
 {
   "name": "@archway-ai/commerce-admin",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "Archway Commerce Admin — Next.js module rendered inside Apache-2.0 @archwayai/ui",
+  "description": "The Archway Commerce Merchant Admin, a Next.js app built on @archwayai/ui.",
   "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-commerce.git",
+    "directory": "apps/admin"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/apps/admin",
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-commerce/issues"
+  },
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "dev": "next dev --port 3713",
     "build": "next build",
@@ -18,7 +30,6 @@
     "@archwayai/console-kit": "0.2.0",
     "@archwayai/ui": "0.14.0",
     "@base-ui/react": "1.9.0",
-    "@tailwindcss/postcss": "4.3.3",
     "@tiptap/extension-link": "^3.35.1",
     "@tiptap/extension-underline": "^3.35.1",
     "@tiptap/pm": "^3.35.1",
@@ -28,20 +39,21 @@
     "clsx": "2.1.1",
     "lucide-react": "^0.511.0",
     "next": "16.5.0",
-    "postcss": "8.5.30",
     "radix-ui": "1.8.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
-    "tailwind-merge": "3.7.0",
-    "tailwindcss": "4.3.3"
+    "tailwind-merge": "3.7.0"
   },
   "devDependencies": {
     "@playwright/test": "1.64.0",
+    "@tailwindcss/postcss": "4.3.3",
     "@types/node": "24.19.2",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "eslint": "^9.39.0",
     "eslint-config-next": "16.5.0",
+    "postcss": "8.5.30",
+    "tailwindcss": "4.3.3",
     "typescript": "5.9.3",
     "vitest": "5.0.5"
   }

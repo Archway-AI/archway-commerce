@@ -30,20 +30,19 @@ Where Archway differs from Shopify:
 - A draft order returns `tax: {status}` (`none`, `manual`, `exempt`, `calculated`, `pending`). A pending draft cannot be completed.
 - In a shop with tax off, a draft still accepts a typed `taxMinor`. Removing units from a completed draft credits their share of that tax. Shopify's draft has no tax override, so a Stripe Tax shop refuses `taxMinor` (an exempt draft ignores it and stays at zero).
 
-## Edit settlement after the merge with m1/v1 (TAXREC1)
+## Edit settlement and money timeline
 
-PR #39 was merged with m1/v1 at 99078ee2. What the edit settlement does now:
+Migrations `0724` to `0732` (`docs/migrations.md`), above `0723_order_money_ledger.sql`, implement tax recalculation and ordered money-timeline settlement:
 
-- Migrations: PR #39's seven files are `0724` to `0730` (`docs/migrations.md`), above m1/v1's `0723_order_money_ledger.sql`.
-- Clock: an edit's id (a UUIDv7) and the moment Base was asked are stamped by the database clock: `dbNow` of `src/db/clock.ts`, read through `src/orders/money-clock.ts`. The edit takes that time when it holds the order's lock. A refund's, a payment's and a Base request's times come from the application clock, so the money timeline orders edits and refunds by `write_seq` (db/0517, taken under the order's lock), and places a payment or a Base request by time: before the first refund that is later on the same clock, and before an edit only when it is also earlier than the edit's time (`timelineMoney` in `src/orders/edit-balance.ts`).
+- Clock and ordering: an edit's id (a UUIDv7) and the moment Base was asked are stamped by the database clock (`dbNow` in `src/db/clock.ts`, read through `src/orders/money-clock.ts`). The edit takes that time while holding the order's lock. Every money-timeline row (edits, refunds, payments, and Base refund requests) is ordered by `write_seq` (`base.cm__money_write_seq`, taken under the order's lock) in `timelineMoney` (`src/orders/edit-balance.ts`).
 - Settlement: committing an edit puts its price difference (tax included, from the Stripe Tax quote) in the order's balance. A positive balance is collected by a payment link or marked as paid; the payment is one sale, allocated to the edits it covers (`cm__order_edit_tax_payments`), and its tax increase is recorded as the edit's own Stripe Tax sale. A credit toward an added item moves the removed merchandise's tax onto the edit's sale (`cm__edit_tax_transfers`). A negative balance is refunded through `cm.payment.refund`.
-- A payment on an intent that another order's sale already holds is not acknowledged (PR #83): the event is kept for retry and nothing is booked. A subscription invoice never links an intent tagged by an engine payment (`checkout_id`, `order_edit_id`, `draft_order_id`, `return_settlement_id`).
-- m1/v1's FENCE1 (`src/orders/fence.ts`) still refuses item refunds and returns on an edited order, and edits while an item refund or a return is live. A refund by amount is always allowed. So PR #39's tax reversal on a return of an edited order is not reachable until the fence is lifted.
-- m1/v1 refused edits on an order that was charged tax until tax on edits was rebuilt (`assertNoTax`). PR #39 is that rebuild, so the refusal is gone.
+- A payment on an intent that another order's sale already holds is not acknowledged: the event is kept for retry and nothing is booked. A subscription invoice never links an intent tagged by an engine payment (`checkout_id`, `order_edit_id`, `draft_order_id`, `return_settlement_id`).
+- The order money fence (`src/orders/fence.ts`) refuses item refunds and returns on an edited order, and refuses edits while an item refund or a return is live. A refund by amount is always allowed. Tax reversal on a return of an edited order remains gated behind that fence.
+- Order edits are enabled on taxed orders through Stripe Tax recalculation (`db/0724`–`db/0732`).
 
-## The order's balance: one formula (TAXREC1)
+## The order's balance: one formula
 
-The live balance of an order edit (`src/orders/edit-balance.ts`, `moneyTimeline` and `balanceAtTotal`) and the money ledger's planner (`src/money/ledger.ts`, `derive`, PR #54 step 1) use the same definition. The ledger has no writer; nothing here wires it into a route. `src/orders/balance-formula.test.ts` computes the balance both ways on the same histories and asserts they are equal.
+The live balance of an order edit (`src/orders/edit-balance.ts`, `moneyTimeline` and `balanceAtTotal`) and the money ledger's planner (`src/money/ledger.ts`, `derive`) use the same definition. The ledger has no writer; nothing here wires it into a route. `src/orders/balance-formula.test.ts` computes the balance both ways on the same histories and asserts they are equal.
 
 Terms. All amounts are minor units of the order's currency, tax included.
 
@@ -60,8 +59,8 @@ The rules, in the order events held the order's lock (edits and refunds by `writ
 
 1. A payment lowers the balance by its amount.
 2. An edit raises the balance by its price difference (a cut lowers it).
-3. A refund first settles credit: up to the credit there is, it lowers net paid and nothing else, so the balance rises toward zero. The rest of the refund gives back value (units, a return, goodwill): charged and net paid fall alike, so the balance does not move. A refund is never money the customer owes (OWEDFIX1), with one exception: a late Base refund (rule 5).
-4. After every event the credit is at most what the customer has net paid (OWEDFIX2). A cut that absorbed a refund by item counts as settled while that refund is live.
+3. A refund first settles credit: up to the credit there is, it lowers net paid and nothing else, so the balance rises toward zero. The rest of the refund gives back value (units, a return, goodwill): charged and net paid fall alike, so the balance does not move. A refund is never money the customer owes, with one exception: a late Base refund (rule 5).
+4. After every event the credit is at most what the customer has net paid. A cut that absorbed a refund by item counts as settled while that refund is live.
 5. A Base refund asked while the order had credit, and recorded after an edit spent that credit, owes the part the edit spent (`shortfalls`). In the ledger that is a `debt` entry.
 6. The balance is never below minus what the shop still holds (captured less refunded less pending).
 

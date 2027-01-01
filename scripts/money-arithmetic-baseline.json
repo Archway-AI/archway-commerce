@@ -55,15 +55,12 @@
    "negate: -minor": 1
   },
   "src/admin-graphql/mutations.ts": {
-   "to-number: Number(minor)": 2,
    "to-number: Number(row.priceMinor)": 1
   },
   "src/admin-graphql/queries.ts": {
    "bigint: unit * BigInt(ordered)": 1,
    "bigint: discountedTotal / BigInt(ordered)": 1,
-   "bigint: unit * BigInt(l.quantity)": 1,
-   "bigint: o.capturedMinor - o.refundedMinor": 1,
-   "bigint: spent += net": 1
+   "bigint: unit * BigInt(l.quantity)": 1
   },
   "src/admin-graphql/search.ts": {
    "to-number: Number(actual)": 1

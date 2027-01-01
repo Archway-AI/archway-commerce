@@ -1,11 +1,16 @@
 name: preview-cron
 
-# Vercel Cron runs only on production deployments, and the API is preview only, so nothing runs the cron routes in vercel.json.
-# This workflow calls them instead. GitHub may delay or skip a scheduled run when it is busy, and it runs scheduled workflows only
-# from the default branch. A failed run is the alert: it means a call was not 2xx, the sweep found a paid checkout with no order,
-# or the sweep could not settle a checkout, or a delivery route (outbox, email, webhooks, server events) reported a failed row. The log shows only routes, statuses and counts.
-# Scheduled runs are disabled on the public repository (no preview deployment configured;
-# avoids 48 dormant triggers/day while preserving manual workflow_dispatch).
+# Calls every cron route in vercel.json against a configured preview deployment on manual dispatch.
+# A failed run is the alert: a call was not 2xx, the sweep found a paid checkout with no order or could not
+# settle a checkout, or a delivery route (outbox, email, webhooks, server events) reported a failed row.
+# The log prints only routes, statuses, and counts.
+#
+# Required repository secrets/variables (aligned with health-poll.yml):
+#   - PREVIEW_API_URL (secret or repository variable): well-formed https:// origin with no path
+#   - CRON_SECRET (or PREVIEW_CRON_SECRET) secret: bearer token for /internal/* routes
+#   - VERCEL_AUTOMATION_BYPASS_SECRET_API secret: Vercel deployment protection bypass header
+#   - PREVIEW_API_ALLOWED_ORIGIN (optional variable): exact https:// origin allow-pin for PREVIEW_API_URL
+# Scheduled runs are disabled on the public repository; trigger manually via workflow_dispatch.
 on:
   workflow_dispatch:
 
@@ -18,8 +23,6 @@ concurrency:
 
 jobs:
   tick:
-    # Scheduled runs are opt-in: set the repository variable PREVIEW_CRON_ENABLED to 'true'. A manual run always calls the routes.
-    if: ${{ vars.PREVIEW_CRON_ENABLED == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -28,7 +31,8 @@ jobs:
           sparse-checkout: .github/scripts
       - name: Call the cron routes
         env:
-          PREVIEW_API_URL: ${{ secrets.PREVIEW_API_URL }}
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          PREVIEW_API_URL: ${{ secrets.PREVIEW_API_URL || vars.PREVIEW_API_URL }}
+          PREVIEW_API_ALLOWED_ORIGIN: ${{ vars.PREVIEW_API_ALLOWED_ORIGIN }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET || secrets.PREVIEW_CRON_SECRET }}
           VERCEL_AUTOMATION_BYPASS_SECRET_API: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET_API }}
         run: .github/scripts/preview-cron.sh

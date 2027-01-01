@@ -2,12 +2,13 @@
 // ShopifyPaymentsDispute shapes. Filters are parsed from the query string here, once; the queries below trust them. Every query carries org_id.
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { UserError } from "../admin/input.ts";
+import { UserError, uuid } from "../admin/input.ts";
 import type { Query } from "../admin/list-filters.ts";
 import type { Queryable } from "../db/client.ts";
 import type { CsvRow } from "../importer/csv.ts";
 import { providerBalanceTransactions as movements, providerFinanceState as feeds, balanceTransactions, disputes, fraudEvaluations, fraudOperations, fulfillments, orders, payouts as legacyPayouts } from "../db/schema.ts";
 import { decimal, decodeCursor, encodeCursor, gid, iso, money, parseGid } from "../format.ts";
+import { resolveOrderIdFilter } from "../orders/common.ts";
 import { displayOrderName } from "../orders/name.ts";
 import {
   DISPUTE_STATUSES, DISPUTE_TYPE, DISPUTE_TYPES, MONEY_TYPES, PAYOUT_STATUS, SOURCE_TYPE, disputeStatus, isDisputeStatus, isTransactionType, stripeDisputeStatusesOf,
@@ -91,10 +92,14 @@ export function transactionFilters(q: Query): TransactionFilters {
   return { ...periodOf(q), type, payout };
 }
 
-export function disputeFilter(q: Query): ShopifyDisputeStatus | null {
+export type DisputeFilters = { status: ShopifyDisputeStatus | null; orderId: string | null; orderRef: string | null };
+export function disputeFilter(q: Query): DisputeFilters {
   const status = q("status")?.toUpperCase() || null;
   if (status !== null && !isDisputeStatus(status)) throw new UserError(400, "status is not a DisputeStatus", { field: "status" });
-  return status;
+  const rawOrderId = q("orderId")?.trim();
+  const orderId = rawOrderId ? uuid(rawOrderId, "orderId") : null;
+  const orderRef = q("orderRef")?.trim() || null;
+  return { status, orderId, orderRef };
 }
 
 // ---- views --------------------------------------------------------------------------------------
@@ -305,9 +310,13 @@ function matchesStatus(status: ShopifyDisputeStatus) {
   return inArray(effectiveStatus, stripeDisputeStatusesOf(status));
 }
 
-export async function listDisputes(q: Queryable, orgId: string, status: ShopifyDisputeStatus | null, page: Page, dashboard: string, accessible?: EvidenceAccess) {
+export async function listDisputes(q: Queryable, orgId: string, f: DisputeFilters, page: Page, dashboard: string, accessible?: EvidenceAccess) {
+  const resolved = await resolveOrderIdFilter(q, orgId, f.orderId, f.orderRef);
+  if (resolved.empty) return { disputes: [], nextCursor: null };
   const rows = await disputeQuery(q).where(and(
-    eq(disputes.orgId, orgId), status ? matchesStatus(status) : undefined,
+    eq(disputes.orgId, orgId),
+    f.status ? matchesStatus(f.status) : undefined,
+    resolved.orderId ? eq(disputes.orderId, resolved.orderId) : undefined,
     pastCursor("base.cm__disputes", disputes.openedAt, disputes.legacyId, orgId, page.after),
   )).orderBy(desc(disputes.openedAt), desc(disputes.legacyId)).limit(page.limit + 1);
   return { disputes: await Promise.all(rows.slice(0, page.limit).map((r) => disputeView(r, dashboard, accessible))), nextCursor: nextCursorOf(rows, page, (r) => ["initiatedAt", r.d.openedAt, r.d.legacyId]) };

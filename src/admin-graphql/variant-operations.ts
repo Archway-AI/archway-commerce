@@ -61,7 +61,9 @@ async function createBody(ctx: AdminGraphqlCtx, productId: string, rows: Member[
   const isDefault = rows[0]?.title === "Default Title" && (!options.length || (options.length === 1 && options[0].name === "Title"));
   const replace = rows.length === 1 && (args.strategy === "REMOVE_STANDALONE_VARIANT"
     || (isDefault && args.strategy !== "PRESERVE_STANDALONE_VARIANT"));
+  const replacingDefault = replace && isDefault;
   const combinations = new Set<string>();
+  let expectedNamesKey: string | undefined;
   const items = args.variants.map((item, index) => {
     const path = ["variants", String(index)];
     const prefix = path.join(".");
@@ -83,13 +85,20 @@ async function createBody(ctx: AdminGraphqlCtx, productId: string, rows: Member[
       }
       const name = option?.name ?? choice.optionName;
       const selected = value?.name ?? choice.name;
-      if (!name || !selected || (options.length > 0 && !option)) {
+      if (!name || !selected || (options.length > 0 && !option && !replacingDefault)) {
         throw userError(400, field, "Supply a product option and its value", "NEED_TO_ADD_OPTION_VALUES");
       }
       return { name, value: selected };
     });
-    if (!picks.length || picks.length > 3 || (options.length && options.length !== picks.length)) {
+    if (!picks.length || picks.length > 3 || (options.length && !replacingDefault && options.length !== picks.length)) {
       throw userError(400, [...path, "optionValues"], "Supply one value for each of up to three options", "NEED_TO_ADD_OPTION_VALUES");
+    }
+    if (replacingDefault) {
+      const namesKey = JSON.stringify([...new Set(picks.map((p) => p.name))].sort());
+      if (expectedNamesKey === undefined) expectedNamesKey = namesKey;
+      else if (expectedNamesKey !== namesKey) {
+        throw userError(400, [...path, "optionValues"], "Supply the same option names for every variant", "NEED_TO_ADD_OPTION_VALUES");
+      }
     }
     const combination = JSON.stringify([...picks].sort((a, b) => a.name.localeCompare(b.name)));
     if (combinations.has(combination)) throw userError(400, path, "Duplicate variant options", "VARIANT_ALREADY_EXISTS");

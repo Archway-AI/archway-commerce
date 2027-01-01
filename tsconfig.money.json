@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.ci.json",
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts", "src/**/*test-support.ts", "node_modules"]
+}

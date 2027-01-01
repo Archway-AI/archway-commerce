@@ -9,15 +9,55 @@ and [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added zero-key `$0` hosted checkout completion for 100% gift-card or store-credit
+  carts, a local-only setup hint on unconfigured checkout `503` responses, and the
+  zero-dependency 5-second `examples/tour.ts` (`pnpm demo:tour`) end-to-end tour. (#33)
+- Added live-captured retina product screenshots (`docs/assets/admin-orders.png`,
+  `admin-products.png`, `graphql-playground.png`, `checkout-receipt.png`),
+  `docs/comparison.md`, `docs/architecture.md`, `ROADMAP.md`, and validated self-hosted
+  deployment templates (`deploy/vps/` Caddy auto-HTTPS Compose and `deploy/render/`
+  Render Blueprint). (#33)
+- Added engine discovery (`GET /`), database readiness (`GET /ready`), and the built-in
+  GraphQL Playground (`GET /playground` with Schema Explorer and copy-as-curl). (#27, #30)
+- Added `./scripts/quickstart.sh --mcp` (minting a 30-day agent key and printing Claude
+  Code, Cursor, and Claude Desktop MCP configs), `archway doctor` (`pnpm doctor`),
+  `archway app inspect`, `archway mcp config`, and `@archway-ai/mcp --toolsets core`
+  (trimming about 360 tools below 45). (#27, #30)
+- Added runnable Node 26 starters in `examples/` for Storefront GraphQL, Admin GraphQL,
+  unmodified `@shopify/admin-api-client`, a signed webhook receiver, MCP client configs,
+  and the loyalty module. (#27, #30)
 - Embedded a starter themes preview image (`docs/assets/storefront-themes.png`)
   and measured Apple Silicon quickstart timing for `./scripts/quickstart.sh --prebuilt`
   in `README.md`. (#29)
 
 ### Changed
 
+- Switched Engine and Admin Dockerfiles to multi-stage `node:26-alpine` runtime images
+  (`347 MB` / `81.7 MB` pull Engine; `308 MB` / `74.7 MB` pull Admin) and closed the
+  88-module `bulk-operations -> admin-graphql/schema.ts` startup leak plus eager Wasm
+  compilation and `Intl.DisplayNames` initialization, bringing Engine container cold
+  import median to `992.5 ms`. (#30, #32)
+- Batched Admin GraphQL list resolvers to constant SQL round trips (`products(first: 50)`
+  in `15` queries, `orders(first: 50)` in `21`, `customers(first: 50)` in `5`), added
+  `X-Archway-Shop-Timezone` on `/session` to remove the `GET /shop` waterfall across 20+
+  Admin pages, lazy-loaded heavy Admin dialogs, and accelerated warm repo guardrails
+  below `400 ms`. (#30, #32)
 - Updated `README.md` and `docs/apps.md` to scaffold `archway.app.v1` apps directly
   with `npx @archwayai/app-cli` from npm instead of cloning and building from source.
   (#28)
+
+### Fixed
+
+- Eliminated store-credit PostgreSQL lock-order deadlocks (`40P01`) and
+  `provider_events -> customers` lock inversions across Stripe `receiveEvent()`,
+  100% store-credit `placeFreeOrderInTx()`, `previewCheckout`, `releaseCheckout()`,
+  `ensureOrder()`, and `settlePayment()`. (#32)
+- Fixed Shopify `2026-10` edge cases across Customer Account GraphQL enums and opt-in
+  payloads, Storefront `@inContext` variable `defaultValue`, UCP Cart country/discount
+  omission, `productReorderMedia` non-nullable `userErrors`, `appUninstall` error codes,
+  REST `DELETE /webhooks/:id` representability and idempotent replay, Stripe
+  reconciliation store-credit tender accounting, Thank-You committed store-credit
+  display, and `./scripts/quickstart.sh --prebuilt` handling of `404 /ready`. (#25, #27, #30, #32)
 
 ## [0.1.0-beta.6] - 2026-12-31
 

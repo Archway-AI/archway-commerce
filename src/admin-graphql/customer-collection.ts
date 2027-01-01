@@ -1,5 +1,7 @@
+import { and, eq, like, or } from "drizzle-orm";
 import { assertKnownKeys, collectionInput, required, UserError, WriteError } from "../admin/input.ts";
 import { slugify } from "../content/common.ts";
+import { collections } from "../db/schema.ts";
 import { requirePersonalDataCredential } from "../governance/actor-pii.ts";
 import type { ActionName } from "../governance/actions.ts";
 import { canonicalJson } from "../governance/canonical.ts";
@@ -13,11 +15,28 @@ import type { GenericUserError } from "./mutations.ts";
 import { collectionNode, customerNode, findCollectionByGid, findCustomerByGid, shopNode } from "./queries.ts";
 
 const CUSTOMER_FIELDS = ["email", "firstName", "lastName", "locale", "note", "phone", "tags", "taxExempt", "taxExemptions"];
+const CUSTOMER_FIELD_SET = new Set(CUSTOMER_FIELDS);
 const COLLECTION_FIELDS = ["descriptionHtml", "handle", "image", "seo", "sortOrder", "title"];
+const COLLECTION_FIELD_SET = new Set(COLLECTION_FIELDS);
 const COLLECTION_SORT = new Map<string, string>([
   ["MANUAL", "manual"], ["BEST_SELLING", "best_selling"], ["ALPHA_ASC", "title"],
   ["PRICE_ASC", "price"], ["CREATED_DESC", "created"],
 ]);
+
+async function uniqueCollectionHandle(ctx: AdminGraphqlCtx, title: string): Promise<string> {
+  const base = slugify(title);
+  const existing = await ctx.db.select({ handle: collections.handle }).from(collections).where(and(
+    eq(collections.orgId, ctx.orgId),
+    or(eq(collections.handle, base), like(collections.handle, `${base}-%`)),
+  ));
+  const taken = new Set(existing.map((r) => r.handle.toLowerCase()));
+  if (!taken.has(base)) return base;
+  for (let i = 1; i < 10_000; i++) {
+    const candidate = `${base}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${base}-${Date.now()}`;
+}
 
 async function updateParams(ctx: AdminGraphqlCtx, action: ActionName, target: { id: string; version: number }, body: Params): Promise<Params> {
   const prior = await findPriorGovRequest(ctx, action);
@@ -35,7 +54,11 @@ async function writeCustomer(ctx: AdminGraphqlCtx, input: Record<string, unknown
   try {
     if (!update || input.email !== undefined || input.taxExemptions !== undefined) requirePersonalDataCredential(ctx.credential);
     assertKnownKeys(input, update ? [...CUSTOMER_FIELDS, "id"] : CUSTOMER_FIELDS);
-    const { id, ...profile } = input;
+    const { id } = input;
+    const profile: Record<string, unknown> = {};
+    for (const key of Object.keys(input)) {
+      if (CUSTOMER_FIELD_SET.has(key) && input[key] !== undefined) profile[key] = input[key];
+    }
     const body = customerInput(profile);
     const action = update ? "cm.customer.update" : "cm.customer.create";
     let params: Params = { body };
@@ -65,11 +88,17 @@ async function writeCollection(ctx: AdminGraphqlCtx, input: Record<string, unkno
   try {
     if (!input) throw new UserError(400, "A collection input is required");
     assertKnownKeys(input, update ? [...COLLECTION_FIELDS, "id", "redirectNewHandle"] : COLLECTION_FIELDS);
-    const { id, redirectNewHandle, sortOrder, ...body } = input;
-    if (redirectNewHandle !== undefined && redirectNewHandle !== false) {
+    const { id, redirectNewHandle, sortOrder } = input;
+    const body: Record<string, unknown> = {};
+    for (const key of Object.keys(input)) {
+      if (key === "sortOrder") continue;
+      if (COLLECTION_FIELD_SET.has(key) && input[key] !== undefined) body[key] = input[key];
+    }
+    if (body.handle === null) delete body.handle;
+    if (redirectNewHandle != null && redirectNewHandle !== false) {
       throw new UserError(400, "Automatic redirects are not supported", { field: "redirectNewHandle", code: "UNKNOWN_FIELD" });
     }
-    if (sortOrder !== undefined) {
+    if (sortOrder != null) {
       const order = typeof sortOrder === "string" ? COLLECTION_SORT.get(sortOrder) : undefined;
       if (!order) throw new UserError(400, "This collection sort order is not supported", { field: "sortOrder" });
       body.sortOrder = order;
@@ -83,7 +112,15 @@ async function writeCollection(ctx: AdminGraphqlCtx, input: Record<string, unkno
       params = await updateParams(ctx, action, row, body);
     } else {
       const title = required(parsed.title, "title");
-      body.handle ??= slugify(title);
+      if (!body.handle) {
+        const prior = await findPriorGovRequest(ctx, action);
+        const priorBody = prior?.body as Record<string, unknown> | undefined;
+        if (priorBody && priorBody.title === title && typeof priorBody.handle === "string") {
+          body.handle = priorBody.handle;
+        } else {
+          body.handle = await uniqueCollectionHandle(ctx, title);
+        }
+      }
     }
 
     const result = await runGoverned(ctx, action, params);

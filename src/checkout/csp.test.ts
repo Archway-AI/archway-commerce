@@ -172,7 +172,7 @@ describe("the checkout CSP per payment provider", () => {
     }
   });
 
-  test("direct PayPal restricts the SDK and frames to exact hosts and a fresh nonce", () => {
+  test("direct PayPal restricts the SDK and frames to exact hosts and a fresh nonce, and adds Venmo hosts only when enabled", () => {
     assert.throws(() => checkoutCsp(tenant, { provider: "paypal" }), CheckoutCspError);
     for (const live of [false, true]) {
       const csp = directives(checkoutCsp(tenant, { provider: "paypal", live, cspNonce: NONCE }));
@@ -181,6 +181,17 @@ describe("the checkout CSP per payment provider", () => {
       assert.deepEqual(csp.get("script-src"), ["'self'", ...hosts, `'nonce-${NONCE}'`]);
       assert.deepEqual(csp.get("frame-src"), hosts);
       assert.deepEqual(csp.get("connect-src"), ["'self'", ...hosts]);
+      assert.ok(!csp.get("script-src")!.some(h => h.includes("venmo")));
+
+      const venmo = directives(checkoutCsp(tenant, { provider: "paypal", live, cspNonce: NONCE, paypalVenmo: true }));
+      strict(venmo);
+      const W = ["https://*.paypal.com", "https://*.paypalobjects.com", "https://*.venmo.com"];
+      assert.deepEqual(venmo.get("script-src"), ["'self'", ...W, `'nonce-${NONCE}'`]);
+      assert.deepEqual(venmo.get("frame-src"), W);
+      assert.deepEqual(venmo.get("child-src"), W);
+      assert.deepEqual(venmo.get("connect-src"), ["'self'", ...W]);
+      assert.deepEqual(venmo.get("img-src"), ["'self'", "data:", ...W, "https://res.cloudinary.com", "https://www.paypalobjects.com"]);
+      assert.deepEqual(venmo.get("style-src"), ["'self'", ...W, `'nonce-${NONCE}'`]);
     }
   });
 

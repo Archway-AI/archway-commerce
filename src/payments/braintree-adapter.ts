@@ -377,7 +377,7 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
       supportsAsyncMethods: true,
       supportsManualCapture: true, supportsFinalPartialCapture: true,
       supportsDisputeEvidence: true,
-      supportsPayoutSync: true,
+      supportsPayoutSync: false,
       supportsPartialRefunds: true,
       supportedCurrencies: Object.freeze([...CHECKOUT_CURRENCIES]),
     }),

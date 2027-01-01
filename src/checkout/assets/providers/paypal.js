@@ -14,8 +14,19 @@ export function createAdapter(options) {
     script.src = "https://www.paypal.com/sdk/js?" + params;
     script.nonce = cspNonce;
     script.setAttribute("data-csp-nonce", cspNonce);
-    let approved = false, closed = false;
+    let approved = false, closed = false, taken = false, approvalSeq = 0, pendingTimer;
     const buttons = [];
+    const reset = () => {
+      approvalSeq++;
+      clearTimeout(pendingTimer);
+      pendingTimer = undefined;
+      approved = false;
+      taken = false;
+      pay.hidden = true;
+    };
+    const onSubmitAborted = () => { if (approved && !taken) reset(); };
+    pay.form?.addEventListener?.("checkout-submit-aborted", onSubmitAborted);
+    const hasInvalid = () => Boolean(pay.form?.querySelector?.('[aria-invalid="true"]')) || pay.form?.checkValidity?.() === false;
     return {
       async ready() {
         pay.hidden = true;
@@ -25,12 +36,40 @@ export function createAdapter(options) {
             fundingSource,
             createOrder: () => sessionId,
             onApprove(data) {
-              if (closed || data.orderID !== sessionId || approved) throw new Error("Invalid PayPal approval");
+              if (closed || data?.orderID !== sessionId || approved) throw new Error("Invalid PayPal approval");
               approved = true;
+              taken = false;
+              const seq = ++approvalSeq;
               pay.hidden = false;
-              pay.form.requestSubmit();
+              try {
+                pay.form.requestSubmit();
+              } catch (error) {
+                reset();
+                throw error;
+              }
+              if (hasInvalid()) {
+                reset();
+                return;
+              }
+              clearTimeout(pendingTimer);
+              pendingTimer = setTimeout(() => {
+                pendingTimer = undefined;
+                if (seq === approvalSeq && approved && !taken && pay.form?.dataset?.submitting !== "1" &&
+                    (hasInvalid() || (pay.form?.getAttribute && pay.form.getAttribute("aria-busy") !== "true"))) {
+                  reset();
+                }
+              }, 0);
             },
-            onError() { hooks.showError?.("PayPal could not complete your payment. Please try again."); },
+            onCancel() {
+              if (closed) return;
+              reset();
+              hooks.showError?.("");
+            },
+            onError() {
+              if (closed) return;
+              reset();
+              hooks.showError?.("PayPal could not complete your payment. Please try again.");
+            },
           });
           if (!button.isEligible()) continue;
           buttons.push(button);
@@ -42,10 +81,19 @@ export function createAdapter(options) {
       },
       take() {
         if (!approved || closed) throw new Error("PayPal approval required");
+        taken = true;
+        clearTimeout(pendingTimer);
+        pendingTimer = undefined;
         return { orderID: sessionId };
       },
+      reset,
       destroy() {
         closed = true;
+        pay.form?.removeEventListener?.("checkout-submit-aborted", onSubmitAborted);
+        clearTimeout(pendingTimer);
+        pendingTimer = undefined;
+        approved = false;
+        taken = false;
         for (const button of buttons) button.close();
       },
     };

@@ -29,10 +29,12 @@
 //   GET    orders/:order/risk                                   the newest risk assessment and the history; POST orders/:order/risk/assess  cm.order.assess_risk
 // `:order` is the order's number, its uuid or its legacy id.
 import type { Hono } from "hono";
-import { and, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { AdminKit } from "../admin/kit.ts";
 import { assertKnownKeys, readers, uuid, WriteError } from "../admin/input.ts";
-import { fulfillments } from "../db/schema.ts";
+import { withReadOnlyOrgTx } from "../db/client.ts";
+import { draftOrders, fulfillmentEvents, fulfillments, orderEditSessions, orderEdits, orderRiskAssessments, orders, shops } from "../db/schema.ts";
+import { eventView } from "../fulfillment/events.ts";
 import { createInput, updateInput } from "../fulfillment/service.ts";
 import { waiveGateInput } from "../landed-cost/gate-actions.ts";
 import { cancelInput } from "./cancel.ts";
@@ -46,17 +48,14 @@ import { listPostPurchaseOffers } from "../checkout/post-purchase.ts";
 import { outstanding } from "./edit-balance.ts";
 import { paymentSchedulesOf } from "./deferred-balance.ts";
 import { addCustomInput, addDiscountInput, addShippingLineInput, addVariantInput, beginInput, commitInput, editCommitTerms, getSession, sessionView, setQuantityInput, updateShippingLineInput } from "./edit-session.ts";
-import { assessmentView, latestAssessment } from "./risk.ts";
+import { assessmentView } from "./risk.ts";
 import { getOrderFulfillmentEligibility } from "./fulfillment-eligibility.ts";
-import { orderEditSessions, orderEdits, orderRiskAssessments, orders, shops } from "../db/schema.ts";
-import { desc } from "drizzle-orm";
 import { pageCsp } from "../fulfillment/packing-slip.ts";
 import { mayReadPersonalData } from "../governance/pii.ts";
 import { textPdf } from "../pdf.ts";
 import { invoiceHtml, invoicesOf, invoiceText } from "./invoice.ts";
 import { packingSlip } from "./packing-slip.ts";
 import { updateOrderInput } from "./update.ts";
-import { draftOrders } from "../db/schema.ts";
 import { editsOf, fulfillmentOrdersOf, fulfillmentView, fulfillmentsOf } from "./views.ts";
 
 export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
@@ -69,15 +68,41 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     const order = await findOrder(db, orgId, ref(c));
     return { idOrNumber: order.id, body };
   }));
-  app.get(`${org}/orders/:idOrNumber/fulfillments`, read(async (_db, orgId, c) => ({ fulfillments: await fulfillmentsOf(db, orgId, (await findOrder(db, orgId, ref(c))).id) })));
+  app.get(`${org}/orders/:idOrNumber/fulfillments`, read((_db, orgId, c) => {
+    const includeEventsRaw = c.req.query("includeEvents");
+    if (includeEventsRaw !== undefined && includeEventsRaw !== "" && includeEventsRaw !== "true" && includeEventsRaw !== "false") {
+      throw new WriteError(400, "includeEvents must be true or false");
+    }
+    const includeEvents = includeEventsRaw === "true";
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      const order = await findOrder(db, orgId, ref(c));
+      const rows = await fulfillmentsOf(db, orgId, order.id);
+      if (!includeEvents) return { fulfillments: rows };
+      if (!rows.length) return { fulfillments: [] };
+      const eventRows = await db.select().from(fulfillmentEvents)
+        .where(and(
+          eq(fulfillmentEvents.orgId, orgId),
+          eq(fulfillmentEvents.orderId, order.id),
+          inArray(fulfillmentEvents.fulfillmentId, rows.map((f) => f.id)),
+        ))
+        .orderBy(asc(fulfillmentEvents.happenedAt), asc(fulfillmentEvents.createdAt), asc(fulfillmentEvents.id));
+      const byFulfillment = Map.groupBy(eventRows, (e) => e.fulfillmentId);
+      return {
+        fulfillments: rows.map((f) => ({
+          ...f,
+          events: (byFulfillment.get(f.id) ?? []).map(eventView),
+        })),
+      };
+    });
+  }));
   // The one-click post-purchase offers a shopper took on the order (src/checkout/post-purchase.ts): read-only, oldest first.
-  app.get(`${org}/orders/:idOrNumber/post-purchase-offers`, read(async (_db, orgId, c) => ({
+  app.get(`${org}/orders/:idOrNumber/post-purchase-offers`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => ({
     postPurchaseOffers: await listPostPurchaseOffers(db, orgId, (await findOrder(db, orgId, ref(c))).id),
-  })));
-  app.get(`${org}/orders/:idOrNumber/fulfillment-orders`, read(async (_db, orgId, c) => {
+  }))));
+  app.get(`${org}/orders/:idOrNumber/fulfillment-orders`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => {
     const order = await findOrder(db, orgId, ref(c));
     return { fulfillmentOrders: await fulfillmentOrdersOf(db, orgId, order) };
-  }));
+  })));
   app.get(`${org}/orders/:idOrNumber/fulfillment-eligibility`, read(async (_db, orgId, c) => {
     const credential = credentialOf(c);
     if (credential.app && !credential.app.scopes.has("read_orders")) {
@@ -85,7 +110,7 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     }
     return getOrderFulfillmentEligibility(db, orgId, ref(c));
   }));
-  app.get(`${org}/orders/:idOrNumber/packing-slip`, read(async (_db, orgId, c) => packingSlip(db, orgId, (await findOrder(db, orgId, ref(c))).id)));
+  app.get(`${org}/orders/:idOrNumber/packing-slip`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => packingSlip(db, orgId, (await findOrder(db, orgId, ref(c))).id))));
   app.get(`${org}/orders/:idOrNumber/invoice`, async (c) => {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
@@ -109,7 +134,7 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     c.header("Content-Disposition", 'inline; filename="invoice.pdf"');
     return c.body(new Uint8Array(textPdf(invoices.map(invoiceText))));
   });
-  app.get(`${org}/orders/:idOrNumber/edits`, read(async (_db, orgId, c) => ({ edits: await editsOf(db, orgId, (await findOrder(db, orgId, ref(c))).id) })));
+  app.get(`${org}/orders/:idOrNumber/edits`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => ({ edits: await editsOf(db, orgId, (await findOrder(db, orgId, ref(c))).id) }))));
   app.get(`${org}/fulfillments/:fulfillmentId`, read(async (_db, orgId, c) => {
     const [f] = await db.select().from(fulfillments).where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.id, id(c, "fulfillmentId"))));
     if (!f) throw new WriteError(404, "fulfillment not found");
@@ -157,11 +182,11 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     return { idOrNumber: (await findOrder(db, orgId, ref(c))).id, body };
   }));
   // The edits still open on an order (at most one): how the Edit order screen finds the one it was left in.
-  app.get(`${org}/orders/:idOrNumber/edit-sessions`, read(async (_db, orgId, c) => {
+  app.get(`${org}/orders/:idOrNumber/edit-sessions`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => {
     const order = await findOrder(db, orgId, ref(c));
     const open = await db.select().from(orderEditSessions).where(and(eq(orderEditSessions.orgId, orgId), eq(orderEditSessions.orderId, order.id), eq(orderEditSessions.status, "open")));
     return { calculatedOrders: await Promise.all(open.map((s) => sessionView(db, order, s))) };
-  }));
+  })));
   app.get(`${org}/edit-sessions/:sessionId`, read(async (_db, orgId, c) => {
     const found = await getSession(db, orgId, session(c));
     return { calculatedOrder: await sessionView(db, found.order, found.session) };
@@ -218,13 +243,13 @@ export function registerOrderAdminRoutes(app: Hono, kit: AdminKit): void {
     if (typeof body.holdHighRiskOrders !== "boolean") throw new WriteError(400, "holdHighRiskOrders must be true or false");
     return { body };
   }));
-  app.get(`${org}/orders/:idOrNumber/risk`, read(async (_db, orgId, c) => {
+  app.get(`${org}/orders/:idOrNumber/risk`, read((_db, orgId, c) => withReadOnlyOrgTx(db, orgId, async () => {
     const order = await findOrder(db, orgId, ref(c));
     const history = await db.select().from(orderRiskAssessments).where(and(eq(orderRiskAssessments.orgId, orgId), eq(orderRiskAssessments.orderId, order.id)))
       .orderBy(desc(orderRiskAssessments.createdAt), desc(orderRiskAssessments.id));
-    const latest = await latestAssessment(db, orgId, order.id);
+    const latest = history[0] ?? null;
     return { riskLevel: order.riskLevel, assessment: latest && assessmentView(latest), history: history.map(assessmentView) };
-  }));
+  })));
   app.post(`${org}/orders/:idOrNumber/risk/assess`, write("cm.order.assess_risk", async (orgId, _body, c) => {
     const order = await findOrder(db, orgId, ref(c));
     refuseImported(order);

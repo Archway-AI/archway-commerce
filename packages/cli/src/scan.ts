@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { parse as parseTypeScript } from "@babel/parser";
 import type { parseExpression } from "@babel/parser";
@@ -7,6 +7,9 @@ import type { DocumentNode } from "graphql";
 import { parse as parseToml } from "smol-toml";
 
 export type AppDocument = { path: string; ast: DocumentNode; dynamic: boolean };
+export type RestAdminCall = { path: string; source: string };
+export type AppBridgeUsage = { specifier: string; source: string };
+export type AppExtension = { path: string; types: string[] };
 export type AppScan = {
   requiredScopes: string[];
   optionalScopes: string[];
@@ -14,12 +17,20 @@ export type AppScan = {
   topics: { topic: string; filter?: string }[];
   documents: AppDocument[];
   diagnostics: string[];
+  embedded?: boolean;
+  restAdminCalls?: RestAdminCall[];
+  appBridgeUses?: AppBridgeUsage[];
+  extensions?: AppExtension[];
 };
 
 const scopeName = /^[a-z][a-z0-9_]*$/;
 // Shopify spells topics `orders/paid` and, for newer ones, `customer.tags_added`.
 const webhookName = /^[a-z][a-z0-9_]*(?:[/.][a-z][a-z0-9_]*)+$/;
 const ignored = new Set(["node_modules", "dist", "build", "coverage"]);
+const restAdminPattern = /\/admin\/api\/[^/?#\s'"`]+\/([^\s?#"'`]+\.json)(?=$|[?#&\s'"`/])/gi;
+const supportedRestJson = /^(?:graphql|shop|webhooks(?:\/(?:count|\d+|\$\{\.\.\.\}))?)\.json$/i;
+const appBridgePackage = /^@shopify\/app-bridge(?:\/|-|$)/;
+const appBridgeScript = /shopifycloud\/app-bridge\.js/i;
 
 function table(value: unknown, name: string): Record<string, unknown> {
   if (value === undefined) return {};
@@ -60,7 +71,8 @@ function configFrom(dir: string) {
       ...names(subscription.compliance_topics, "webhooks.subscriptions.compliance_topics", webhookName),
     ].map((topic) => ({ topic, ...(filter ? { filter } : {}) }));
   });
-  return { requiredScopes, optionalScopes, topics };
+  const embedded = app.embedded === true;
+  return { requiredScopes, optionalScopes, topics, embedded };
 }
 
 function* sourceFiles(dir: string): Generator<string> {
@@ -99,22 +111,61 @@ function scanTypeScript(path: string, code: string, scan: AppScan) {
     addDocument(scan, `${path}:${line}`, text, dynamic, explicit);
   };
 
+  const recordRestCalls = (text: string, line: number) => {
+    for (const match of text.matchAll(restAdminPattern)) {
+      if (supportedRestJson.test(match[1]!)) continue;
+      const callPath = match[0];
+      const list = (scan.restAdminCalls ??= []);
+      if (!list.some((item) => item.path === callPath)) list.push({ path: callPath, source: `${path}:${line}` });
+    }
+    if (appBridgeScript.test(text)) {
+      const list = (scan.appBridgeUses ??= []);
+      if (!list.some((item) => item.specifier === "shopifycloud/app-bridge.js")) {
+        list.push({ specifier: "shopifycloud/app-bridge.js", source: `${path}:${line}` });
+      }
+    }
+  };
+
+  const recordAppBridge = (specifier: string, line: number) => {
+    if (!appBridgePackage.test(specifier)) return;
+    const list = (scan.appBridgeUses ??= []);
+    if (!list.some((item) => item.specifier === specifier)) list.push({ specifier, source: `${path}:${line}` });
+  };
+
   function walk(value: unknown) {
     if (Array.isArray(value)) {
       value.forEach(walk);
       return;
     }
     if (!value || typeof value !== "object" || !("type" in value)) return;
+    const raw = value as { type: string; loc?: { start: { line: number } } | null; source?: { value?: unknown } | null };
+    const line = raw.loc?.start.line ?? 1;
+    if (
+      (raw.type === "ImportDeclaration" || raw.type === "ExportNamedDeclaration" || raw.type === "ExportAllDeclaration")
+      && typeof raw.source?.value === "string"
+    ) {
+      recordAppBridge(raw.source.value, line);
+    }
     const node = value as ReturnType<typeof parseExpression>;
+    if (
+      node.type === "CallExpression"
+      && ((node.callee.type === "Identifier" && node.callee.name === "require") || node.callee.type === "Import")
+      && node.arguments[0]?.type === "StringLiteral"
+    ) {
+      recordAppBridge(node.arguments[0].value, line);
+    }
     if (node.type === "TaggedTemplateExpression" && node.tag.type === "Identifier" && /^(?:gql|graphql)$/i.test(node.tag.name)) {
-      candidate(node.quasi.quasis.map((part) => part.value.cooked ?? part.value.raw).join("\n"), node.loc?.start.line ?? 1, node.quasi.expressions.length > 0, true);
+      candidate(node.quasi.quasis.map((part) => part.value.cooked ?? part.value.raw).join("\n"), line, node.quasi.expressions.length > 0, true);
       node.quasi.expressions.forEach(walk);
       return;
     }
     if (node.type === "TemplateLiteral") {
-      candidate(node.quasis.map((part) => part.value.cooked ?? part.value.raw).join("\n"), node.loc?.start.line ?? 1, node.expressions.length > 0);
+      const parts = node.quasis.map((part) => part.value.cooked ?? part.value.raw);
+      candidate(parts.join("\n"), line, node.expressions.length > 0);
+      recordRestCalls(parts.join("${...}"), line);
     } else if (node.type === "StringLiteral") {
-      candidate(node.value, node.loc?.start.line ?? 1);
+      candidate(node.value, line);
+      recordRestCalls(node.value, line);
     }
     Object.values(node).forEach(walk);
   }
@@ -145,8 +196,60 @@ function addDocument(scan: AppScan, path: string, text: string, dynamic = false,
   });
 }
 
+function readExtensionTypes(filePath: string): string[] {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+  const types: string[] = [];
+  if (typeof parsed.type === "string" && parsed.type.trim()) types.push(parsed.type.trim());
+  if (Array.isArray(parsed.extensions)) {
+    for (const item of parsed.extensions) {
+      if (item && typeof item === "object" && typeof (item as Record<string, unknown>).type === "string") {
+        const t = ((item as Record<string, unknown>).type as string).trim();
+        if (t) types.push(t);
+      }
+    }
+  }
+  return [...new Set(types)];
+}
+
+function scanExtensions(root: string): AppExtension[] {
+  const extRoot = join(root, "extensions");
+  if (!existsSync(extRoot)) return [];
+  const found: AppExtension[] = [];
+  function walk(dir: string) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || ignored.has(entry.name)) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name === "shopify.extension.toml") {
+        found.push({ path: relative(root, full).replaceAll("\\", "/"), types: readExtensionTypes(full) });
+      }
+    }
+  }
+  walk(extRoot);
+  return found;
+}
+
 export function scanApp(dir: string): AppScan {
-  const scan: AppScan = { ...configFrom(dir), documents: [], diagnostics: [] };
+  const scan: AppScan = {
+    ...configFrom(dir),
+    documents: [],
+    diagnostics: [],
+    restAdminCalls: [],
+    appBridgeUses: [],
+    extensions: scanExtensions(dir),
+  };
   for (const file of sourceFiles(dir)) {
     const code = readFileSync(file, "utf8");
     const path = relative(dir, file);

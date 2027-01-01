@@ -1,0 +1,25 @@
+{
+	email {$ACME_EMAIL}
+}
+
+(edge) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+	# Caddy sets X-Forwarded-For, X-Forwarded-Host and X-Forwarded-Proto.
+	request_header -Forwarded
+	request_header -X-Real-IP
+}
+
+{$COMMERCE_DOMAIN} {
+	import edge
+	@private path /internal /internal/* /admin/v1/platform /admin/v1/platform/*
+	respond @private 404
+	reverse_proxy app:4318
+}
+
+{$ADMIN_DOMAIN} {
+	import edge
+	reverse_proxy admin:3713
+}

@@ -3,10 +3,9 @@ name: ci
 # The pull request gate for the backend. It never talks to Stripe, Vercel or any hosted service: Stripe is an in-process fake in the
 # tests, and the API under test runs on the runner against a Postgres 18 service container.
 #
-# Admin, backend checks, Rust and test shards read ARCHWAYAI_CI_POOL, a JSON list of runner labels (the commerce pool is
-# ["self-hosted","Linux","X64","archway-commerce"]: one scale-to-zero DigitalOcean droplet per job, made by the autoscaler on the Studio).
-# With the variable unset those jobs run on GitHub's ubuntu-latest.
-# The pool image has Docker and a C linker. It does not require preinstalled Postgres clients or rustup.
+# Admin, backend checks, Rust and test shards optionally read ARCHWAYAI_CI_POOL, a JSON list of self-hosted runner labels.
+# When the variable is unset (and for fork pull requests), those jobs fall back to GitHub's ubuntu-latest.
+# Custom runner images need Docker and a C linker; Postgres clients and rustup are installed on demand if absent.
 on:
   pull_request:
   push:

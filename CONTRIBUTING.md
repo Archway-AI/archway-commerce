@@ -1,5 +1,7 @@
 # Contribute to Archway Commerce
 
+Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md). For setup questions and help, see [SUPPORT.md](SUPPORT.md). To try the engine before you change it, run the [quickstart](README.md#quickstart).
+
 ## Set up and run tests
 
 Use the Node.js version in [`.nvmrc`](.nvmrc) and pnpm. Install the locked dependencies from the repository root.
@@ -19,6 +21,16 @@ pnpm typecheck
 
 Use `TEST_CONCURRENCY` to limit how many files run in parallel. See the [test runner guide](docs/testing.md) for filters, offline seed data, and database setup.
 
+Run the guardrails before you open a pull request. CI runs the same checks.
+
+```sh
+pnpm check:guardrails
+```
+
+They cover migration lock safety, `SECURITY DEFINER` grants, environment variable classification, raw request origins, money arithmetic and OSS hygiene. A failure names the rule and the file.
+
+With a local stack running, `pnpm doctor` checks Node, `.env`, the engine's `/health` and `/ready`, and the admin app. Run it first when a local test or the admin app cannot reach the engine.
+
 ## Change money code
 
 Keep amounts in integer minor units and do arithmetic on them with the helpers in `src/money/`. `node scripts/check-money-arithmetic.ts` rejects new arithmetic outside that module; when your change removes a finding, run it with `--update` to lower the baseline.
@@ -33,13 +45,13 @@ Run `node scripts/check-migration-order.ts <base-ref>` with your target branch o
 
 Start the engine and seed the demo shop with the [quickstart](README.md#quickstart). The root `pnpm install --frozen-lockfile` command already installs the admin workspace dependencies.
 
-The Docker Compose `admin` service binds `127.0.0.1:3713` by default. To avoid a port collision, either stop the Docker `admin` service first (`docker compose stop admin`) to run locally on `3713`, or pass `--port 3714` to run the local dev server alongside Docker.
+The Docker Compose `admin` service binds `127.0.0.1:3713` by default. To avoid a port collision, either stop the Docker `admin` service first (`docker compose stop admin`) and run `pnpm dev` on port `3713`, or run `next dev` directly on port `3714` alongside Docker (`apps/admin/package.json`'s `dev` script fixes `--port 3713`).
 
 In a second terminal at the repository root, use the same engine port as in the quickstart:
 
 ```sh
 cd apps/admin
-COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm dev --hostname 127.0.0.1 --port 3714
+COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_BASE_URL=http://127.0.0.1:3714 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm exec next dev --hostname 127.0.0.1 --port 3714
 ```
 
 Open `http://127.0.0.1:3714/sign-in` (or `http://127.0.0.1:3713/sign-in` if you stopped Docker `admin` and omitted `--port 3714`). Sign in with the `cmk_...` owner key minted by the [quickstart](README.md#quickstart) so read and write flows both work. (`ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and is useful only for read-only inspection via **Using a shared admin token? Specify Org ID**.) `ADMIN_COOKIE_INSECURE=1` is for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.

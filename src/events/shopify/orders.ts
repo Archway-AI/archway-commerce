@@ -35,7 +35,7 @@ import { shopFulfillmentMoney, shopOrderLines } from "../../money/shopify.ts";
 import type { RefundMoneyPart } from "../../money/shopify.ts";
 import { lineStates } from "../../orders/state.ts";
 import type { LineState } from "../../orders/state.ts";
-import { once, registerRenderers } from "./render.ts";
+import { once, registerRenderers, withMetafields } from "./render.ts";
 import type { RenderContext, Renderer } from "./render.ts";
 
 type OrderRow = typeof orders.$inferSelect;
@@ -624,7 +624,7 @@ const order: Renderer = async (ctx, payload) => {
   if (ctx.topic === "orders/create" && Object.keys(o.checkoutExperiments).length) {
     resource.note_attributes.push({ name: "checkout_experiments", value: JSON.stringify(o.checkoutExperiments) });
   }
-  return resource;
+  return withMetafields(ctx, resource, { type: "ORDER", resource: "order", uuid: o.id, legacyId: Number(o.legacyId) });
 };
 
 const edited: Renderer = async (ctx, payload) => {

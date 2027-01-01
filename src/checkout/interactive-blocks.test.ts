@@ -157,7 +157,7 @@ test("concurrent offer adds and marketing saves both commit without a PostgreSQL
       const add = app.request(blockRequest(origin, origin, { proof, token: cart.token, key: cart.key, sessionId }));
       await waitForLocks(1);
       const save = app.request(origin + "/checkouts/cn/" + cart.token, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionId, acceptsMarketing }),
+        method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ sessionId, acceptsMarketing }),
       });
       await waitForLocks(2);
       return [add, save];

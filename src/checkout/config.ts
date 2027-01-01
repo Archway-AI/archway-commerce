@@ -11,6 +11,7 @@ import { environmentTag } from "./environment.ts";
 import { checkoutOrigin } from "./origin.ts";
 import { configuredShippingCountries } from "./shipping-countries.ts";
 import type { EnvironmentTag } from "./environment.ts";
+import { areExperimentalAdaptersEnabled, isExperimentalProvider } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import { paymentsFor, paymentsFromSettings, assertStripeKeyAllowed } from "../shop/payments.ts";
 import { cartUrlOn, isPaymentMethodConfiguration, settingsFromEnv } from "../shop/settings.ts";
@@ -123,18 +124,23 @@ export function threeDSecureSecret(env: NodeJS.ProcessEnv, statusLinkSecret?: st
 }
 
 export function checkoutDepsFor(env: NodeJS.ProcessEnv, settings: ReturnType<typeof settingsFromEnv>, payments: ReturnType<typeof paymentsFromSettings>): CheckoutDeps {
+  const experimental = areExperimentalAdaptersEnabled(env);
   const { urls, checkout } = settings;
   const publicUrl = trimSlash(urls.publicUrl ?? "http://127.0.0.1:4318");
   const storefrontUrl = trimSlash(urls.storefrontUrl ?? "http://127.0.0.1:3000");
+  const tax = payments.tax && (!isExperimentalProvider(payments.tax.id) || experimental) ? payments.tax : undefined;
+  const taxFor = payments.taxFor
+    ? (id: Parameters<NonNullable<typeof payments.taxFor>>[0]) => (isExperimentalProvider(id) && !experimental ? undefined : payments.taxFor!(id))
+    : undefined;
   return {
     fakeStripeOrigin: payments.stripeAccount ? undefined : fakeStripeOrigin(env),
     stripe: payments.stripe,
     registry: payments.registry,
-    scheduledRegistry: payments.braintreeLive === undefined && !payments.nmi && !payments.authorizenet && !payments.hasPayPalAccounts ? undefined : payments.scheduledRegistry?.bind(payments),
-    hostedCardPrimary: settings.payments.primary === "nmi" || settings.payments.primary === "authorizenet" ? settings.payments.primary : undefined,
-    hostedCard: settings.payments.primary === "nmi" && payments.nmi
+    scheduledRegistry: payments.braintreeLive === undefined && (!experimental || (!payments.nmi && !payments.authorizenet)) && !payments.hasPayPalAccounts ? undefined : payments.scheduledRegistry?.bind(payments),
+    hostedCardPrimary: experimental && (settings.payments.primary === "nmi" || settings.payments.primary === "authorizenet") ? settings.payments.primary : undefined,
+    hostedCard: experimental && settings.payments.primary === "nmi" && payments.nmi
       ? { provider: "nmi", live: payments.nmi.live, tokenizationKey: payments.nmi.tokenizationKey }
-      : settings.payments.primary === "authorizenet" && payments.authorizenet
+      : experimental && settings.payments.primary === "authorizenet" && payments.authorizenet
         ? { provider: "authorizenet", live: payments.authorizenet.live, apiLoginId: payments.authorizenet.apiLoginId, clientKey: payments.authorizenet.clientKey }
         : undefined,
     paypalPrimary: settings.payments.primary === "paypal",
@@ -147,12 +153,12 @@ export function checkoutDepsFor(env: NodeJS.ProcessEnv, settings: ReturnType<typ
     threeDSecureSecret: threeDSecureSecret(env, settings.customer.secret),
     braintreeFastlaneEnabled: settings.braintree.fastlaneEnabled ?? false,
     braintreeFastlaneDomains: settings.braintree.fastlaneDomains?.slice(),
-    tax: payments.tax,
-    taxFor: payments.taxFor,
+    tax,
+    taxFor,
     webhookSecret: () => payments.webhookSecret,
-    adyen: () => payments.adyen,
-    adyenGateway: payments.adyenGateway,
-    adyenPrimary: settings.payments.primary === "adyen" || undefined,
+    adyen: () => (experimental ? payments.adyen : undefined),
+    adyenGateway: experimental ? payments.adyenGateway : undefined,
+    adyenPrimary: (experimental && settings.payments.primary === "adyen") || undefined,
     publicUrl,
     tag: environmentTag(env, publicUrl),
     storefrontUrl,

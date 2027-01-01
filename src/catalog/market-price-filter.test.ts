@@ -10,6 +10,7 @@ import {
   collectionProducts,
   collections,
   exchangeRates,
+  filterSettings,
   marketCountries,
   marketPrices,
   markets,
@@ -46,7 +47,7 @@ describe("Storefront market-currency price filter", () => {
     handle: string,
     title: string,
     priceMinor: bigint,
-    opts: { parentId?: string; inCollection?: boolean } = {},
+    opts: { parentId?: string; inCollection?: boolean; vendor?: string } = {},
   ) => {
     const productId = randomUUIDv7();
     const variantId = randomUUIDv7();
@@ -56,6 +57,7 @@ describe("Storefront market-currency price filter", () => {
       legacyId: legacyBase,
       handle,
       title,
+      vendor: opts.vendor ?? "",
       status: "active",
       publishedAt: new Date("2025-01-01T00:00:00Z"),
       combinedListingParentId: opts.parentId ?? null,
@@ -164,12 +166,18 @@ describe("Storefront market-currency price filter", () => {
     // fixed-high: $15.00 -> EUR fixed 30.00 (FX would be 13.50), CAD FX 20.99 (15 * 1.35 * 1.05 = 21.26 -> .99 = 20.99)
     // fx-expensive: $100.00 -> EUR 90.00, CAD 141.99
     // combined-parent: owns no variant of its own; combined-child has $60.00 USD, EUR fixed 14.00
-    await addProduct(101n, "fx-mid", "Alpha item", 2000n);
-    await addProduct(102n, "fixed-low", "Beta item", 5000n);
-    await addProduct(103n, "fixed-high", "Gamma item", 1500n);
-    await addProduct(104n, "fx-expensive", "Delta item", 10000n);
-    const parent = await addProduct(105n, "combined-parent", "Epsilon item", -1n);
+    await addProduct(101n, "fx-mid", "Alpha item", 2000n, { vendor: "North" });
+    await addProduct(102n, "fixed-low", "Beta item", 5000n, { vendor: "North" });
+    await addProduct(103n, "fixed-high", "Gamma item", 1500n, { vendor: "South" });
+    await addProduct(104n, "fx-expensive", "Delta item", 10000n, { vendor: "South" });
+    const parent = await addProduct(105n, "combined-parent", "Epsilon item", -1n, { vendor: "East" });
     await addProduct(106n, "combined-child", "Zeta child", 6000n, { parentId: parent.productId, inCollection: false });
+
+    await t.db.insert(filterSettings).values([
+      { orgId: shop.orgId, key: "availability", position: 0, enabled: true },
+      { orgId: shop.orgId, key: "price", position: 1, enabled: true },
+      { orgId: shop.orgId, key: "vendor", position: 2, enabled: true },
+    ]);
 
     await addMarket("United States", "united-states", 1n, "US", "USD", { isPrimary: true });
     const eu = await addMarket("Germany", "germany", 2n, "DE", "EUR", { rounding: "none" });
@@ -271,5 +279,154 @@ describe("Storefront market-currency price filter", () => {
       assert.deepEqual(nodes.map((n) => n.handle), ["fx-mid", "fixed-high"], `country=${country}`);
       for (const n of nodes) assert.equal(n.variants.nodes[0].price.currencyCode, "USD");
     }
+  });
+
+  test("collection and search facets return market-currency PRICE_RANGE ceilings and cross-facet counts under @inContext", async () => {
+    type Facet = { id: string; type: string; values: { label: string; count: number; input: string }[] };
+    const collectionFacets = async (country: string | null, filters: unknown[] = []) => {
+      const ctx = country ? `@inContext(country: ${country})` : "";
+      const data = await call<{ collection: { products: { nodes: { handle: string }[]; filters: Facet[] } } }>(
+        `query($filters: [ProductFilter!]) ${ctx} {
+          collection(handle: "all") {
+            products(first: 20, filters: $filters) {
+              nodes { handle }
+              filters { id type values { label count input } }
+            }
+          }
+        }`,
+        { filters },
+      );
+      return data.collection.products;
+    };
+    const searchFacets = async (country: string | null, filters: unknown[] = []) => {
+      const ctx = country ? `@inContext(country: ${country})` : "";
+      const data = await call<{ search: { productFilters: Facet[] } }>(
+        `query($filters: [ProductFilter!]) ${ctx} {
+          search(query: "item", first: 20, types: [PRODUCT], productFilters: $filters) {
+            productFilters { id type values { label count input } }
+          }
+        }`,
+        { filters },
+      );
+      return data.search.productFilters;
+    };
+    const priceMax = (fs: Facet[]) => Number(JSON.parse(fs.find((f) => f.type === "PRICE_RANGE")!.values[0].input).price.max);
+    const vendorCounts = (fs: Facet[]) => Object.fromEntries(fs.find((f) => f.id === "filter.p.vendor")!.values.map((v) => [v.label, v.count]));
+    const inStockCount = (fs: Facet[]) => fs.find((f) => f.id === "filter.v.availability")!.values.find((v) => v.label === "In stock")!.count;
+
+    assert.equal(priceMax((await collectionFacets("US")).filters), 100);
+    assert.equal(priceMax((await collectionFacets("DE")).filters), 90);
+    assert.equal(priceMax((await collectionFacets("CA")).filters), 141.99);
+    assert.equal(priceMax((await collectionFacets("JP")).filters), 15000);
+
+    assert.equal(priceMax((await collectionFacets("CA", [{ productVendor: "North" }])).filters), 28.5);
+    assert.equal(priceMax((await collectionFacets("DE", [{ productVendor: "North" }])).filters), 18);
+    assert.equal(priceMax((await collectionFacets("DE", [{ productVendor: "East" }])).filters), 14);
+
+    const eurBand = await collectionFacets("DE", [{ price: { min: 10, max: 20 } }]);
+    assert.equal(eurBand.nodes.length, 3);
+    assert.deepEqual(vendorCounts(eurBand.filters), { East: 1, North: 2 });
+    assert.equal(inStockCount(eurBand.filters), 3);
+
+    const eurSearchFs = await searchFacets("DE", [{ price: { min: 10, max: 20 } }]);
+    assert.deepEqual(vendorCounts(eurSearchFs), { East: 1, North: 2 });
+    assert.equal(inStockCount(eurSearchFs), 3);
+    const caGapFs = await searchFacets("CA", [{ price: { min: 28.1, max: 28.9 } }]);
+    assert.deepEqual(vendorCounts(caGapFs), { North: 1 });
+    assert.equal(inStockCount(caGapFs), 1);
+
+    await t.db.update(filterSettings).set({ enabled: false }).where(eq(filterSettings.key, "availability"));
+    try {
+      assert.equal(priceMax((await collectionFacets("DE")).filters), 90);
+      assert.equal(priceMax((await collectionFacets("DE", [{ productVendor: "North" }])).filters), 18);
+      assert.equal(priceMax((await collectionFacets("CA", [{ productVendor: "North" }])).filters), 28.5);
+      assert.equal(priceMax((await collectionFacets("JP")).filters), 15000);
+    } finally {
+      await t.db.update(filterSettings).set({ enabled: true }).where(eq(filterSettings.key, "availability"));
+    }
+  });
+
+  test("sortKey: PRICE orders products by effective market price (ascending, descending, and paginated)", async () => {
+    const sortCollection = async (country: string | null, reverse: boolean, extra = "") => {
+      const ctx = country ? `@inContext(country: ${country})` : "";
+      const data = await call<{
+        collection: {
+          products: {
+            edges: { cursor: string; node: PricedProductNode }[];
+            pageInfo: { hasNextPage: boolean; endCursor: string | null };
+          };
+        };
+      }>(
+        `query ${ctx} {
+          collection(handle: "all") {
+            products(first: 20, sortKey: PRICE, reverse: ${reverse}${extra}) {
+              edges { cursor node { handle variants(first: 5) { nodes { price { amount currencyCode } } } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }`,
+      );
+      return data.collection.products;
+    };
+
+    assert.deepEqual(
+      (await sortCollection("US", false)).edges.map((e) => e.node.handle),
+      ["fixed-high", "fx-mid", "fixed-low", "combined-parent", "fx-expensive"],
+    );
+
+    const eurAsc = await sortCollection("DE", false);
+    assert.deepEqual(
+      eurAsc.edges.map((e) => e.node.handle),
+      ["fixed-low", "combined-parent", "fx-mid", "fixed-high", "fx-expensive"],
+    );
+    const eurDesc = await sortCollection("DE", true);
+    assert.deepEqual(
+      eurDesc.edges.map((e) => e.node.handle),
+      ["fx-expensive", "fixed-high", "fx-mid", "combined-parent", "fixed-low"],
+    );
+
+    const page1 = await call<{
+      collection: { products: { nodes: { handle: string }[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } };
+    }>(
+      `query @inContext(country: DE) {
+        collection(handle: "all") {
+          products(first: 2, sortKey: PRICE) { nodes { handle } pageInfo { hasNextPage endCursor } }
+        }
+      }`,
+    );
+    assert.deepEqual(page1.collection.products.nodes.map((n) => n.handle), ["fixed-low", "combined-parent"]);
+    assert.equal(page1.collection.products.pageInfo.hasNextPage, true);
+    const page2 = await call<{
+      collection: { products: { nodes: { handle: string }[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } };
+    }>(
+      `query($after: String) @inContext(country: DE) {
+        collection(handle: "all") {
+          products(first: 2, after: $after, sortKey: PRICE) { nodes { handle } pageInfo { hasNextPage endCursor } }
+        }
+      }`,
+      { after: page1.collection.products.pageInfo.endCursor },
+    );
+    assert.deepEqual(page2.collection.products.nodes.map((n) => n.handle), ["fx-mid", "fixed-high"]);
+
+    assert.deepEqual(
+      (await sortCollection("CA", false)).edges.map((e) => e.node.handle),
+      ["fixed-high", "fx-mid", "fixed-low", "combined-parent", "fx-expensive"],
+    );
+    assert.deepEqual(
+      (await sortCollection("CA", true)).edges.map((e) => e.node.handle),
+      ["fx-expensive", "combined-parent", "fixed-low", "fx-mid", "fixed-high"],
+    );
+
+    const eurSearchAsc = await call<{ search: { nodes: { handle: string }[] } }>(
+      `query @inContext(country: DE) {
+        search(query: "item", first: 20, types: [PRODUCT], sortKey: PRICE) {
+          nodes { ... on Product { handle } }
+        }
+      }`,
+    );
+    assert.deepEqual(
+      eurSearchAsc.search.nodes.map((n) => n.handle),
+      ["fixed-low", "combined-parent", "fx-mid", "fixed-high", "fx-expensive"],
+    );
   });
 });

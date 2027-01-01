@@ -53,9 +53,9 @@ export default async function PartnerBillingPage() {
       <SectionCard title="Platform apps" description="Apps installed from the platform's catalogue.">
         {platformApps.length ? (
           <SummaryList>
-            {platformApps.map((a) => <SummaryRow key={a.id} label={a.title} value={`Installed ${formatDateShort(a.installedAt)}`} href="/apps" />)}
+            {platformApps.map((a) => <SummaryRow key={a.id} label={a.title} value={`Installed ${formatDateShort(a.installedAt)}`} href="/settings/apps" />)}
           </SummaryList>
-        ) : <p className="text-sm text-muted">No platform apps are installed. <Link href="/apps" className="underline underline-offset-4">Browse apps</Link></p>}
+        ) : <p className="text-sm text-muted">No platform apps are installed. <Link href="/settings/apps" className="underline underline-offset-4">Browse apps</Link></p>}
         <p className="mt-3 text-xs text-muted">Payment processing fees are on <Link href="/settings/billing" className="underline underline-offset-4">Billing</Link> and in <Link href="/finance" className="underline underline-offset-4">Finance</Link>.</p>
       </SectionCard>
     </SettingsFrame>

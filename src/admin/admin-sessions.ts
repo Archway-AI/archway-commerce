@@ -7,7 +7,9 @@
 // The table stays bounded. A row lives at most MAX_SIGN_OUT_AHEAD_MS. One actor (the key or shared token, not the person, so an agent cannot use
 // up its person's quota) holds at most MAX_LIVE_SIGN_OUTS_PER_ACTOR live rows. Each sign-out adds at most one row, then removes up to
 // CLEANUP_BATCH of the shop's expired rows in its own short transaction, which can fail without undoing the sign-out.
+import { eq } from "drizzle-orm";
 import type { Context, Hono } from "hono";
+import { shops } from "../db/schema.ts";
 import { MAX_LIVE_SIGN_OUTS_PER_ACTOR, revokeAdminSession } from "../governance/session-revocations.ts";
 import { ADMIN_SESSION_HEADER, credentialOf } from "../governance/auth.ts";
 import { principalIdOf } from "../governance/port.ts";
@@ -24,7 +26,13 @@ export function registerAdminSessionRoutes(app: Hono, kit: AdminKit): void {
   const refuse = (c: Context, message: string) => c.json(errorBody(400, message), 400);
   const sessionOf = (c: Context) => c.req.header(ADMIN_SESSION_HEADER);
 
-  app.get(`${org}/session`, (c) => (sessionOf(c) === undefined ? refuse(c, `${ADMIN_SESSION_HEADER} is required`) : c.body(null, 204)));
+  app.get(`${org}/session`, async (c) => {
+    if (sessionOf(c) === undefined) return refuse(c, `${ADMIN_SESSION_HEADER} is required`);
+    const orgId = credentialOf(c).actor.orgId!;
+    const [shop] = await db.select({ timezone: shops.ianaTimezone }).from(shops).where(eq(shops.orgId, orgId));
+    c.header("X-Archway-Shop-Timezone", shop?.timezone || "UTC");
+    return c.body(null, 204);
+  });
 
   app.post(`${org}/session/sign-out`, async (c) => {
     const sessionId = sessionOf(c);

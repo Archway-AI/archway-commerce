@@ -6,10 +6,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { testDatabase } from "../checkout/test-support.ts";
 import { adminRoutes } from "../admin/routes.ts";
+import { grantAppRole, restrictedConnection } from "../db/rls-test-support.ts";
 import { createShopApp } from "../server.ts";
 import { loadShopSettings } from "../shop/settings.ts";
 import { platformShopRoutes } from "../shop/platform.ts";
-import { assertDeploymentEnv } from "./env-check.ts";
+import { assertDeploymentEnv, requiresTenantRlsPosture } from "./env-check.ts";
 import { setLogSink } from "./log.ts";
 
 /** The only names a live deployment cannot start without: no shop can store them. */
@@ -300,6 +301,8 @@ describe("the server itself", () => {
   const platformKey = "cmplat_" + randomBytes(32).toString("base64url");
   const oldKey = process.env.ARCHWAY_SECRETS_KEY;
   let fixture: Awaited<ReturnType<typeof testDatabase>>;
+  let appRole: ReturnType<typeof restrictedConnection>;
+  let roleName: string;
   let orgId: string;
 
   const send = (app: { request: (path: string, init: RequestInit) => Response | Promise<Response> }, path: string, method: string, token: string, body: unknown) =>
@@ -308,6 +311,11 @@ describe("the server itself", () => {
   before(async () => {
     process.env.ARCHWAY_SECRETS_KEY = SECRETS.ARCHWAY_SECRETS_KEY;
     fixture = await testDatabase("envcheck");
+    roleName = `commerce_envcheck_${randomBytes(6).toString("hex")}`;
+    const rolePassword = randomBytes(24).toString("hex");
+    await fixture.pool.query(`create role ${roleName} login nosuperuser nobypassrls password '${rolePassword}'`);
+    await grantAppRole(fixture.pool, roleName);
+    appRole = restrictedConnection(fixture.url, roleName, rolePassword, 2);
     const created = await send(platformShopRoutes(fixture.db, platformKey), "/admin/v1/platform/shops", "POST", platformKey, { name: "Stored settings", handle: "stored-" + randomUUID() });
     assert.equal(created.status, 201);
     const shop = await created.json() as { orgId: string; staffKey: string };
@@ -320,25 +328,52 @@ describe("the server itself", () => {
   after(async () => {
     if (oldKey === undefined) delete process.env.ARCHWAY_SECRETS_KEY;
     else process.env.ARCHWAY_SECRETS_KEY = oldKey;
-    await fixture?.drop();
+    try {
+      await appRole?.pool.end();
+      if (roleName) await fixture?.pool.query(`reassign owned by ${roleName} to current_user; drop owned by ${roleName}; drop role ${roleName}`);
+    } finally {
+      await fixture?.drop();
+    }
   });
 
-  test("VERCEL_ENV=production with only the two secrets, and a shop that stores the five values, starts, answers health, and logs one line", async () => {
+  test("VERCEL_ENV=production enforces tenant RLS posture by default and starts cleanly with a restricted login", async () => {
     const stored = await loadShopSettings(fixture.db, orgId);
     assert.deepEqual(stored.urls, { ...stored.urls, ...SHOP_SETTINGS.urls });
     assert.equal(stored.email.provider, "resend");
     assert.equal(stored.customer.secret, STORED_CUSTOMER_SECRET);
 
+    await assert.rejects(createShopApp(fixture.db, { env: { VERCEL_ENV: "production", ...SECRETS } }), /NOSUPERUSER NOBYPASSRLS/);
+
     const lines: string[] = [];
     const restore = setLogSink((line, level) => { if (level === "error") lines.push(line); });
     try {
-      const app = await createShopApp(fixture.db, { env: { VERCEL_ENV: "production", ...SECRETS } });
+      const app = await createShopApp(appRole.db, { env: { VERCEL_ENV: "production", ...SECRETS } });
       assert.equal((await app.request("/health")).status, 200);
     } finally { restore(); }
     const absent = lines.filter((line) => line.includes(RECOMMENDED_MISSING));
     assert.equal(absent.length, 1, lines.join("\n"));
     for (const name of Object.keys(RECOMMENDED)) assert.match(absent[0], new RegExp(`\\b${name}\\b`));
     assertNoValue(lines.join("\n"));
+  });
+
+  test("ARCHWAY_REQUIRE_TENANT_RLS=false explicitly opts out of live startup posture verification", async () => {
+    const restore = setLogSink(() => {});
+    try {
+      const app = await createShopApp(fixture.db, { env: { VERCEL_ENV: "production", ARCHWAY_REQUIRE_TENANT_RLS: "false", ...SECRETS } });
+      assert.equal((await app.request("/health")).status, 200);
+    } finally { restore(); }
+  });
+
+  test("requiresTenantRlsPosture defaults on for live deployments unless explicitly disabled", () => {
+    assert.equal(requiresTenantRlsPosture({}), false);
+    assert.equal(requiresTenantRlsPosture({ VERCEL_ENV: "preview", NODE_ENV: "production" }), false);
+    assert.equal(requiresTenantRlsPosture({ VERCEL_ENV: "production" }), true);
+    assert.equal(requiresTenantRlsPosture({ NODE_ENV: "production" }), true);
+    assert.equal(requiresTenantRlsPosture({ ...LIVE_STRIPE, VERCEL_ENV: "preview" }), true);
+    assert.equal(requiresTenantRlsPosture({ VERCEL_ENV: "production", ARCHWAY_REQUIRE_TENANT_RLS: "0" }), false);
+    assert.equal(requiresTenantRlsPosture({ VERCEL_ENV: "production", ARCHWAY_REQUIRE_TENANT_RLS: "false" }), false);
+    assert.equal(requiresTenantRlsPosture({ ARCHWAY_REQUIRE_TENANT_RLS: "1" }), true);
+    assert.equal(requiresTenantRlsPosture({ ARCHWAY_REQUIRE_TENANT_RLS: "true" }), true);
   });
 
   test("the same without CRON_SECRET refuses, naming it", async () => {

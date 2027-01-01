@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { executeFunction, functionHostStats, MAX_ACTIVE_WORKERS, MAX_QUEUED_CALLS, shutdownFunctionHost } from "./host.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const hasCargo = spawnSync("cargo", ["--version"], { cwd: join(root, "crates/function-host") }).status === 0;
+const hasCargo = Boolean(process.env.CI) || spawnSync("cargo", ["--version"], { cwd: join(root, "crates/function-host") }).status === 0;
 
 const uleb = (n: number): number[] => {
   const out: number[] = [];

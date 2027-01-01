@@ -3,11 +3,11 @@
 // The bundle is NDJSON: a header line with the manifest, then for each table a `{"table","rows"}` line followed by its rows exactly as exported.
 // A snapshot is downloaded only through the signed route (src/ops/backups-routes.ts); nothing here names a public URL.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip, gunzipSync } from "node:zlib";
 import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
@@ -24,6 +24,7 @@ import { logger } from "./log.ts";
 export const BACKUP_BUNDLE_FORMAT = "archway.commerce.backup_bundle.v1";
 /** The largest bundle kept as text in the snapshot's row, for a storage that cannot keep a private file. */
 export const FALLBACK_MAX_BYTES = 5 * 1024 * 1024;
+export const MAX_BACKUP_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_RETENTION_DAYS = 30;
 /** How long a signed download link lives. */
 export const LINK_TTL_SECONDS = 15 * 60;
@@ -33,7 +34,7 @@ const DAY = 86_400_000;
 /** Snapshots kept per shop beyond retention, so a shop stuck with a daily schedule cannot grow without bound. */
 const MAX_SNAPSHOTS = 400;
 
-export type BackupDeps = { storage: MediaStoragePort; secret?: string; publicUrl: string; now?: () => Date };
+export type BackupDeps = { storage: MediaStoragePort; secret?: string; publicUrl: string; now?: () => Date; maxBackupBytes?: number };
 export type Snapshot = typeof backupSnapshots.$inferSelect;
 export type Schedule = typeof backupSchedules.$inferSelect;
 export type Cadence = "daily" | "weekly";
@@ -112,8 +113,14 @@ export function parseSchedule(body: Record<string, unknown>): { enabled: boolean
 
 // ---- making the snapshot -----------------------------------------------------------------------------------------------------------------
 
-/** The bundle of an export directory: the manifest header, then each table's rows as exported. */
-async function bundleExport(dir: string): Promise<{ bundle: Buffer; manifestBytes: Buffer; manifest: Manifest }> {
+class BackupTooLarge extends Error {
+  readonly code = "backup_too_large";
+  constructor(maxBytes: number) {
+    super(`Backup bundle exceeded ${maxBytes} bytes`);
+  }
+}
+
+async function bundleExport(dir: string, bundlePath: string, maxBytes: number): Promise<{ byteSize: number; manifestBytes: Buffer; manifest: Manifest }> {
   const manifestBytes = await readFile(join(dir, "manifest.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8")) as Manifest;
   async function* ndjsonChunks(): AsyncGenerator<Buffer | string> {
@@ -125,15 +132,20 @@ async function bundleExport(dir: string): Promise<{ bundle: Buffer; manifestByte
       }
     }
   }
-  const compressed: Buffer[] = [];
-  const sink = new Writable({
-    write(chunk, _encoding, callback) {
-      compressed.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      callback();
+  let byteSize = 0;
+  const meter = new Transform({
+    transform(chunk, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      byteSize += buf.byteLength;
+      if (byteSize > maxBytes) {
+        callback(new BackupTooLarge(maxBytes));
+        return;
+      }
+      callback(null, buf);
     },
   });
-  await pipeline(Readable.from(ndjsonChunks()), createGzip({ level: 6 }), sink);
-  return { bundle: Buffer.concat(compressed), manifestBytes, manifest };
+  await pipeline(Readable.from(ndjsonChunks()), createGzip({ level: 6 }), meter, createWriteStream(bundlePath, { mode: 0o600 }));
+  return { byteSize, manifestBytes, manifest };
 }
 
 /** Runs the export for a pending snapshot and stores it. Idempotent: only the call that claims the pending row does the work. Never throws for an export failure: the row says `failed`. */
@@ -152,11 +164,15 @@ export async function completeSnapshot(db: Db, deps: BackupDeps, orgId: string, 
   let key: string | undefined;
   try {
     const { manifest } = await exportTenant(db, { orgId, outDir: join(tmp, "export"), now });
-    const { bundle, manifestBytes } = await bundleExport(join(tmp, "export"));
+    const bundlePath = join(tmp, "bundle.ndjson.gz");
+    const maxBytes = deps.maxBackupBytes ?? MAX_BACKUP_BYTES;
+    const { byteSize, manifestBytes } = await bundleExport(join(tmp, "export"), bundlePath, maxBytes);
     let content: string | null = null;
     if (deps.storage.putPrivate) {
+      const bundle = await readFile(bundlePath);
       ({ key } = await deps.storage.putPrivate({ orgId, bytes: bundle, contentType: "application/gzip", namespace: "backup" }));
-    } else if (bundle.byteLength <= FALLBACK_MAX_BYTES) {
+    } else if (byteSize <= FALLBACK_MAX_BYTES) {
+      const bundle = await readFile(bundlePath);
       content = bundle.toString("base64");
     } else {
       await fail("too_large_for_database");
@@ -166,7 +182,7 @@ export async function completeSnapshot(db: Db, deps: BackupDeps, orgId: string, 
     const days = retentionDays ?? (await withOrg(orgId, () => db.select({ d: backupSchedules.retentionDays }).from(backupSchedules).where(eq(backupSchedules.orgId, orgId))))[0]?.d ?? DEFAULT_RETENTION_DAYS;
     const done = await withOrg(orgId, () => db.update(backupSnapshots).set({
       status: "completed", format: manifest.format, tableCount: manifest.tables.length, rowCount: BigInt(manifest.tables.reduce((n, t) => n + t.rowCount, 0)),
-      byteSize: BigInt(bundle.byteLength), manifestSha256: sha256(manifestBytes), storageKey: key ?? null, contentFallback: content,
+      byteSize: BigInt(byteSize), manifestSha256: sha256(manifestBytes), storageKey: key ?? null, contentFallback: content,
       // The token only binds signed links to this row: replacing its digest revokes every link made so far.
       downloadTokenSha256: sha256(randomBytes(32)), errorCode: null, completedAt, expiresAt: new Date(completedAt.getTime() + days * DAY),
     }).where(and(eq(backupSnapshots.orgId, orgId), eq(backupSnapshots.id, snapshotId), eq(backupSnapshots.status, "pending"))).returning());

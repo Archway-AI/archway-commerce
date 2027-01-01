@@ -1,5 +1,5 @@
 import { createHash, randomUUIDv7 } from "node:crypto";
-import { waitUntil } from "@vercel/functions";
+import { waitUntil } from "../ops/vercel.ts";
 import { and, desc, eq, getTableColumns, inArray, lt, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { UserError } from "../admin/input.ts";

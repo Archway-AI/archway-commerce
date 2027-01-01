@@ -20,6 +20,7 @@ import { avalaraAccountRef } from "../tax/avalara-adapter.ts";
 import { openSecret, proposalReferences, sealSecret, sealSecretWithDek } from "./secrets.ts";
 import { activeShopDek, ensureActiveShopDek, lockShopDeks, MANAGED_KEY_FIELD, shopDeksFor } from "./shop-keys.ts";
 import { CAPTURE_METHODS, ARCHWAY_SETTING_GROUPS, ignoredInRow, ignoredReason, ignoredSecrets, isAdyenLivePrefix, isStripePublishableKey, parseExpressWallets, parseNonRecurringLineAttributeKeys, parseTippingPresets, checkoutBoolean, PAYMENT_SETTING_VALUES, publicSettingsFields, SECRET_FIELDS, SETTING_FIELDS, storedSettings } from "./settings.ts";
+import { registerStorefrontTokenRoutes } from "./storefront-token.ts";
 
 const MEDIA_URLS = new Set(["media.s3Endpoint", "media.s3PublicUrl", "media.cloudflareZoneUrl", "media.imgproxyUrl", "onlineStore.socialSharingImageUrl"]);
 
@@ -217,6 +218,7 @@ export async function lockSecretWrite(tx: Tx, orgId: string) {
 const textOnly = (settings: Record<string, unknown>) => Object.fromEntries(Object.entries(settings).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
 
 export function registerShopAdminRoutes(app: Hono, kit: AdminKit) {
+  registerStorefrontTokenRoutes(app, kit);
   const path = kit.org + "/settings";
   const withEnv = (_c: unknown, next: () => Promise<void>) => withExperimentalEnv(kit.connectEnv, next);
   app.get(path, kit.read(publicSettings));

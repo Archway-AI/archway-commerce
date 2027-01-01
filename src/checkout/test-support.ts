@@ -8,15 +8,16 @@ import type Stripe from "stripe";
 import { databaseAt, ensureTemplate } from "../../scripts/lib/test-templates.ts";
 import { writeCart } from "../cart/cart.ts";
 import type { Ctx } from "../context.ts";
-import { createDb } from "../db/client.ts";
+import { issueTokens } from "../customer/store.ts";
+import { createDb, withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import type { Db } from "../db/client.ts";
-import { checkouts, discountCodes, inventoryAdjustments, inventoryLevels, locations, orgs, products, shops, variants } from "../db/schema.ts";
+import { checkouts, customerAccountClients, discountCodes, inventoryAdjustments, inventoryLevels, locations, orgs, products, shops, variants } from "../db/schema.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { webhookRoutes } from "../webhooks/stripe.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { checkoutOrigin } from "./origin.ts";
-import type { RefundLike } from "./orders.ts";
+import type { RefundLike, SessionLike } from "./orders.ts";
 import { checkoutRoutes } from "./routes.ts";
 import { signPayload, TaxReconciliationError } from "./stripe.ts";
 import type { CallOptions, CheckoutSession, ConfirmPaymentIntentParams, HistoricalTaxLine, HistoricalTaxSource, PaymentError, PaymentIntentResult, StripeEvent, StripePort, StripeTaxAddress, TaxTransactionRecord, TaxTransactionView } from "./stripe.ts";
@@ -1014,6 +1015,58 @@ export const sessionObject = (o: SessionOptions) => ({
   customer_details: { email: o.email ?? "Shopper@Example.com", name: "Ada Lovelace", phone: "+14165550100", address: { line1: "1 Main St", city: "Toronto", country: "CA", postal_code: "M5V 1A1" } },
   collected_information: { shipping_details: { name: "Ada Lovelace", address: { line1: "1 Main St", city: "Toronto", state: o.address?.state ?? "ON", country: o.address?.country ?? "CA", postal_code: o.address?.postalCode ?? "M5V 1A1" } } },
 });
+
+/** Typed SessionLike fixture matching Stripe's checkout.session shape for direct ensureOrder calls. */
+export const sessionLike = (o: SessionOptions): SessionLike => ({
+  id: o.sessionId,
+  client_reference_id: o.checkoutId,
+  metadata: { org_id: o.orgId, checkout_id: o.checkoutId },
+  payment_status: o.paymentStatus ?? "paid",
+  amount_total: o.amountTotal,
+  currency: o.currency ?? "cad",
+  payment_intent: o.paymentIntent === undefined ? "pi_test_1" : o.paymentIntent,
+  customer_email: null,
+  customer_details: {
+    business_name: null,
+    email: o.email ?? "Shopper@Example.com",
+    individual_name: null,
+    name: "Ada Lovelace",
+    phone: "+14165550100",
+    tax_exempt: "none",
+    tax_ids: [],
+    address: { line1: "1 Main St", line2: null, city: "Toronto", state: o.address?.state ?? "ON", country: o.address?.country ?? "CA", postal_code: o.address?.postalCode ?? "M5V 1A1" },
+  },
+  collected_information: {
+    shipping_details: {
+      name: "Ada Lovelace",
+      address: { line1: "1 Main St", city: "Toronto", state: o.address?.state ?? "ON", country: o.address?.country ?? "CA", postal_code: o.address?.postalCode ?? "M5V 1A1" },
+    },
+  },
+  ...(o.shipping ? {
+    shipping_options: (o.shipping.offered ?? [o.shipping.amount]).map((amount, i) => ({ shipping_amount: amount, shipping_rate: `shr_test_${i}` })),
+    shipping_cost: { amount_subtotal: o.shipping.amount, amount_tax: o.shipping.tax ?? 0, amount_total: o.shipping.amount + (o.shipping.tax ?? 0), shipping_rate: `shr_test_${o.shipping.pickedIndex ?? 0}` },
+  } : {}),
+  ...(o.tax ? { total_details: { amount_tax: o.tax.amount, amount_shipping: o.shipping?.amount ?? 0 }, automatic_tax: { enabled: true, status: o.tax.status ?? "complete" } } : {}),
+});
+
+/** Creates a customer via admin API and mints a verified Customer Account API access token for store-credit tests. */
+export async function signedInCustomer(
+  w: { db: Db; shop: { orgId: string }; ok: (method: string, path: string, body: unknown, status?: number) => Promise<Record<string, unknown>> },
+  email: string,
+  clientPrefix = "test-sc",
+) {
+  const created = await w.ok("POST", "/customers", { email, firstName: "Ada", lastName: "Lovelace" }, 201);
+  const customerId = created.id as string;
+  const clientId = `${clientPrefix}-${randomUUID()}`;
+  await w.db.insert(customerAccountClients).values({
+    orgId: w.shop.orgId,
+    id: randomUUIDv7(),
+    clientId,
+    redirectUris: ["https://store.example.test/callback"],
+  });
+  const tokens = await withTx(w.db, (tx) => issueTokens(tx, w.shop.orgId, customerId, clientId, new Date(), "openid email customer-account-api:full", randomUUID()));
+  return { customerId, accessToken: tokens.accessToken };
+}
 /** A charge as `charge.refunded` carries it. `refunds` adds the charge's refund list, which Stripe includes only when it is expanded. */
 export const chargeObject = (o: { id?: string; paymentIntent: string; amountRefunded: number; orgId: string; currency?: string; refunds?: RefundLike[] }) => ({
   id: o.id ?? "ch_test_1", object: "charge", amount_refunded: o.amountRefunded, currency: o.currency ?? "cad", payment_intent: o.paymentIntent,

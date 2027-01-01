@@ -6,7 +6,7 @@ import { giftRecipient, sealGiftCode } from "./mail.ts";
 import type { Hono } from "hono";
 import { and, eq, sql } from "drizzle-orm";
 import type { AdminKit } from "../admin/kit.ts";
-import { UserError, object } from "../admin/input.ts";
+import { UserError } from "../admin/input.ts";
 import { pageArgs, pageOf } from "../admin/paging.ts";
 import { credentialOf } from "../governance/auth.ts";
 import { isOwnerPerson } from "../governance/port.ts";
@@ -92,7 +92,7 @@ export function registerGiftCardRoutes(app: Hono, kit: AdminKit, email?: EmailDe
   }));
   // The balance of a card the caller holds the code of. The code goes in the body, not the address, so it stays out of access logs.
   app.post(`${org}/gift-cards/balance`, read(async (_db, orgId, c) => {
-    const body = object(await c.req.json().catch(() => ({})), "body");
+    const body = await kit.readBody(c);
     const card = typeof body.code === "string" ? await findByCode(db, orgId, body.code) : null;
     if (!card) throw new UserError(404, "Gift card not found");
     return { giftCard: presentGiftCard(card) };

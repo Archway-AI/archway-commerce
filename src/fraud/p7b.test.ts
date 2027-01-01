@@ -13,6 +13,7 @@ import { storeFraudReceipt } from "../webhooks/fraud.ts";
 import { sealSecret } from "../shop/secrets.ts";
 import { cronRoutes, REPLAY_CRON_PATH } from "../ops/cron.ts";
 import { drainFraudWork } from "../ops/fraud-replay-worker.ts";
+import { withExperimentalEnv } from "../payments/experimental.ts";
 import { assessOrder, appendAssessment } from "../orders/risk.ts";
 import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { settingsFromEnv, useSettingsSource } from "../shop/settings.ts";
@@ -32,7 +33,9 @@ describe("P7B fraud providers", () => {
   let restoreSettings: () => void;
   const sig = new FakeSignifyd();
   const nf = new FakeNoFraud();
+  const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
   const env: Record<string, string> = {
+    ...expEnv,
     SIGNIFYD_API_KEY: sig.apiKey, SIGNIFYD_ENVIRONMENT: "sandbox", NOFRAUD_API_KEY: "fake-nofraud-token",
     NOFRAUD_WEBHOOK_SECRET: "fake-nofraud-webhook-secret", NOFRAUD_ENVIRONMENT: "sandbox", FRAUD_PROVIDER: "signifyd", FRAUD_HOLD_UNTIL_DECISION: "true",
   };
@@ -41,6 +44,7 @@ describe("P7B fraud providers", () => {
   let second: string;
 
   const ports = {
+    env: expEnv,
     portFor: (_org: string, a: { provider: "signifyd" | "nofraud" }): FraudProviderPort => a.provider === "signifyd"
       ? signifydFraudProvider({ apiKey: sig.apiKey, environment: "sandbox", transport: sig.transport })
       : noFraudFraudProvider({ apiKey: "fake-nofraud-token", webhookSecret: "fake-nofraud-webhook-secret", environment: "sandbox", transport: nf.transport }),
@@ -64,7 +68,7 @@ describe("P7B fraud providers", () => {
   const shipped = async (orderId: string) => Number((await q("select count(*) from base.cm__fulfillments where org_id = $1 and order_id = $2 and status in ('pending', 'open', 'success')", [w.shop.orgId, orderId])).rows[0].count);
   const drain = () => drainFraudWork(w.db, w.shop.orgId, ports);
   const webhook = (provider: "signifyd" | "nofraud", signed: { rawBody: string; headers: Record<string, string> }) =>
-    w.app.request(`/webhooks/fraud/${provider}/${w.shop.orgId}`, { method: "POST", headers: signed.headers, body: signed.rawBody });
+    withExperimentalEnv(expEnv, () => w.app.request(`/webhooks/fraud/${provider}/${w.shop.orgId}`, { method: "POST", headers: signed.headers, body: signed.rawBody }));
   const tx = <T>(run: Parameters<typeof withTx<T>>[1]) => withTx(w.db, run, { orgId: w.shop.orgId });
   const fact = (o: Partial<FraudWebhookFact> & Pick<FraudWebhookFact, "caseId" | "providerRevision">): FraudWebhookFact => ({
     provider: "signifyd", eventId: `evt_${randomUUID()}`, decision: null, guarantee: null, claimId: null, score: null, reasonCodes: [], ...o,
@@ -95,6 +99,7 @@ describe("P7B fraud providers", () => {
     const states = async () => (await Promise.all(placed.map(o => evaluation(o.id)))).map(e => e.state).sort();
     let submitted = false;
     await drainFraudWork(w.db, w.shop.orgId, {
+      ...ports,
       stopped: () => submitted,
       portFor(org, account) {
         const port = ports.portFor(org, account);
@@ -572,10 +577,11 @@ describe("P7B fraud providers", () => {
 
   test("P2-2: the Signifyd port refuses a live key on a test account and production without ARCHWAY_ALLOW_LIVE_PAYMENTS", () => {
     const settings = { signifyd: { apiKey: "k", environment: "production" } };
-    assert.equal(fraudPortFor(settings, { provider: "signifyd", live: false }, { env: { ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" } }), null);
-    assert.equal(fraudPortFor(settings, { provider: "signifyd", live: true }, { env: {} }), null);
-    assert.equal(fraudPortFor({ signifyd: { apiKey: "k", environment: "sandbox" } }, { provider: "signifyd", live: true }, { env: {} }), null);
-    assert.ok(fraudPortFor({ signifyd: { apiKey: "k", environment: "sandbox" } }, { provider: "signifyd", live: false }, { env: {} }));
+    assert.equal(fraudPortFor(settings, { provider: "signifyd", live: false }, { env: { ...expEnv, ARCHWAY_ALLOW_LIVE_PAYMENTS: "1" } }), null);
+    assert.equal(fraudPortFor(settings, { provider: "signifyd", live: true }, { env: expEnv }), null);
+    assert.equal(fraudPortFor({ signifyd: { apiKey: "k", environment: "sandbox" } }, { provider: "signifyd", live: true }, { env: expEnv }), null);
+    assert.equal(fraudPortFor({ signifyd: { apiKey: "k", environment: "sandbox" } }, { provider: "signifyd", live: false }, { env: {} }), null);
+    assert.ok(fraudPortFor({ signifyd: { apiKey: "k", environment: "sandbox" } }, { provider: "signifyd", live: false }, { env: expEnv }));
   });
 
   test("erasure leaves no fraud PII: receipts are scrubbed, evaluations hold none, the provider-side obligation is listed for an operator", async () => {
@@ -604,6 +610,7 @@ describe("P7B fraud providers", () => {
     let attempts = 0;
     const now = new Date();
     const counts = await drainFraudWork(w.db, w.shop.orgId, {
+      ...ports,
       now: () => now,
       portFor(org, account) {
         if (++attempts === 1) throw new Error("setup failed");
@@ -666,7 +673,7 @@ describe("P7B fraud providers", () => {
       return sig.transport(url, init);
     });
     const cron = cronRoutes(w.db, { ...w.checkout, paymentsShop: undefined }, "test-secret");
-    const res = await cron.request(REPLAY_CRON_PATH, { headers: { authorization: "Bearer test-secret" } });
+    const res = await withExperimentalEnv(expEnv, () => cron.request(REPLAY_CRON_PATH, { headers: { authorization: "Bearer test-secret" } }));
     assert.equal(res.status, 200);
     assert.equal(duringSale, 1);
     assert.equal(await lease(), 0);

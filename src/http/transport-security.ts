@@ -9,4 +9,5 @@ export const STRICT_TRANSPORT_SECURITY = "max-age=63072000";
 export const strictTransportSecurity: MiddlewareHandler = async (c, next) => {
   await next();
   c.res.headers.set("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY);
+  c.res.headers.set("X-Content-Type-Options", "nosniff");
 };

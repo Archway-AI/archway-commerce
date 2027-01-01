@@ -16,7 +16,17 @@ export function hostedCard(provider, install, { root, hooks = {}, loadError, req
       headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(15_000),
       body: JSON.stringify({ key, sessionId, revision, ...data }),
     });
-    if (!result.ok) throw new Error(stale);
+    if (!result.ok) {
+      const body = typeof result.json === "function" ? await result.json().catch(() => null) : null;
+      if (result.status === 402 || body?.code === "payment_declined") {
+        const declined = new Error(typeof body?.error === "string" && body.error.trim()
+          ? body.error
+          : "Your payment was declined. Try another payment method.");
+        declined.declined = true;
+        throw declined;
+      }
+      throw new Error(stale);
+    }
     return result.json();
   }
   function destroy() {
@@ -85,7 +95,9 @@ export function hostedCard(provider, install, { root, hooks = {}, loadError, req
         check(epoch);
         if (result.state !== "pending") throw new Error(stale);
         return "pending";
-      } catch {
+      } catch (error) {
+        if (generation === epoch) fields?.reset?.();
+        if (error?.message === stale || error?.declined) throw error;
         throw new Error("Payment could not be confirmed. Check your order status before trying again.");
       } finally { if (generation === epoch) confirming = false; }
     },

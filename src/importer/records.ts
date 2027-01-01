@@ -1,6 +1,6 @@
 import { randomUUIDv7 } from "node:crypto";
 import { and, eq, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import { allocateLegacyIds, createPage, updatePage } from "../admin/catalog.ts";
 import { sanitizeHtml } from "../admin/sanitize.ts";
 import { pageInput, required, UserError, WriteError, object } from "../admin/input.ts";
@@ -105,14 +105,14 @@ export function registerImportedRecordRoutes(app: Hono, kit: AdminKit) {
   app.post(`${org}/imports/gift-cards`, write("cm.gift_card.import", async (_orgId, body) => ({ body: checkedForAction(body, true) })));
   app.post(`${org}/imports/records/preview`, read(async (db, orgId, c) => {
     try {
-      const input = inputOf(object(await requestJson(c), "body"));
+      const input = inputOf(await kit.readBody(c));
       if (input.kind === "giftCard") assertGiftCardDigest(input.data);
       return await runRecord({ db, orgId }, input);
     } catch (e) { throw asUserError(e); }
   }));
   app.post(`${org}/imports/resolve-metafields`, read(async (db, orgId, c) => {
     try {
-      const { fields } = object(await requestJson(c), "body");
+      const { fields } = await kit.readBody(c);
       return await resolveMetafields({ db, orgId, sourceId: null }, fields);
     } catch (e) { throw asUserError(e); }
   }));
@@ -130,7 +130,6 @@ export function registerImportedRecordRoutes(app: Hono, kit: AdminKit) {
   }));
 }
 
-const requestJson = (c: Context) => c.req.json().catch(() => null);
 function asUserError(e: unknown) {
   return e instanceof WriteError && !e.userErrors ? new UserError(e.status, e.message) : e;
 }
