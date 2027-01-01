@@ -62,11 +62,11 @@ test("CUSTUI1: customer detail page layout, deduplication, formatting, timezone,
   await expect(orderTimelineRow).toContainText("Placed order #1001 for $45.00");
   await expect(orderTimelineRow).not.toContainText("45.0 USD");
 
-  // 6. Last order placed and Timeline show the exact same shop-timezone clock time.
-  const lastOrderSection = page.locator("section", { has: page.getByRole("heading", { name: "Last order placed" }) });
+  // 6. Latest order shown and Timeline show the exact same shop-timezone clock time.
+  const lastOrderSection = page.locator("section", { has: page.getByRole("heading", { name: "Latest order shown" }) });
   const lastOrderText = await lastOrderSection.innerText();
   const lastOrderMatch = /(\d{1,2}:\d{2}\s*[ap]m)/i.exec(lastOrderText);
-  expect(lastOrderMatch, `expected clock time in Last order placed: ${lastOrderText}`).not.toBeNull();
+  expect(lastOrderMatch, `expected clock time in Latest order shown: ${lastOrderText}`).not.toBeNull();
   const timelineOrderTime = (await orderTimelineRow.locator("time").innerText()).trim();
   expect(timelineOrderTime.toLowerCase()).toBe(lastOrderMatch![1]!.replace(/\s+/g, " ").toLowerCase());
 

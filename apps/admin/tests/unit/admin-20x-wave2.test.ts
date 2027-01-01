@@ -107,7 +107,7 @@ describe("Wave 2 Admin 20x optimizations", () => {
     expect(paths.some((p) => p.includes("/customers/c1"))).toBe(false);
     expect(html).toContain("Ada Lovelace");
     expect(html).toContain("Austin, United States");
-    expect(html).toContain("$420.00");
+    expect(html).toContain("USD 420.00");
     expect(html).toContain(">14<");
   });
 

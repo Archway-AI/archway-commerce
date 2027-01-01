@@ -102,7 +102,7 @@ describe("Customer list", () => {
     expect(missing.rows[0]?.sort).not.toHaveProperty("spent");
   });
 
-  it("invalidates prior selection and open dialogs when the result scope changes", async () => {
+  it("resets the result for a new operator or query but keeps it through a row refresh", async () => {
     const first = await list();
     expect((await list()).scope).toBe(first.scope);
     for (const params of [{ orders: "2" }, { cursor: nextCursor }, { q: "other" }, { tag: "new" }]) {
@@ -114,8 +114,9 @@ describe("Customer list", () => {
       expect((await list()).scope).not.toBe(first.scope);
       state.principal[key] = original;
     }
+    expect((await list({ tag: "kept" })).scope).not.toBe((await list({ tag: "kept " })).scope);
     state.read.mockReturnValue(result(customers.slice(1)));
-    expect((await list()).scope).not.toBe(first.scope);
+    expect((await list()).scope).toBe(first.scope);
   });
 });
 

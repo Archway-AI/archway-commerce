@@ -6,7 +6,7 @@ import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { PlainBadge } from "../../../components/badges.tsx";
 import { formatInt, supportedCurrencyCode } from "../../../lib/format.ts";
-import { filterQuery, pageHrefs } from "../../../lib/index-query.ts";
+import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, dash, flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { loadList, pagingQuery } from "../../../lib/reads.ts";
@@ -68,10 +68,10 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
   });
   const { prevHref, nextHref } = pageHrefs("/customers", params, loaded.nextCursor);
 
-  // Remount only the customer table when its targets change, including an open confirmation.
+  // Keep the result through row refreshes. A different operator, access scope or query starts fresh.
   const selectionScope = createHash("sha256").update(JSON.stringify([
     principal.orgId, principal.consoleStoreId, principal.id, principal.role, principal.scopes,
-    filterQuery(params), params.cursor, rows.map(row => row.id),
+    Object.keys(params).sort().map(key => [key, params[key]]),
   ])).digest("hex");
 
   return (

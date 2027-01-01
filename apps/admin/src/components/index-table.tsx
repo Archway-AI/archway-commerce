@@ -217,7 +217,20 @@ export function IndexTable(props: IndexTableProps) {
     setSelectingStore(false);
   }
 
-  useLayoutEffect(() => cancelStoreSelection, []);
+  // Erasing customers or removing a filtered tag can change the page during refresh.
+  // Keep the result and any in-flight action, but never reuse a confirmation or a store-wide selection.
+  const customerRows = resource === "customers" ? JSON.stringify(rows.map(row => row.id)) : null;
+  const [previousRows, setPreviousRows] = useState(customerRows);
+  if (previousRows !== customerRows) {
+    setPreviousRows(customerRows);
+    setSelected(new Set(storeSelection ? [] : rows.filter(row => selected.has(row.id)).map(row => row.id)));
+    setStoreSelection(null);
+    setShowSelectedOnly(false);
+    setConfirmAction(null);
+    setTagAction(null);
+    setCollectionAction(null);
+  }
+  useLayoutEffect(() => cancelStoreSelection, [customerRows]);
 
   function selectPage() {
     cancelStoreSelection();
