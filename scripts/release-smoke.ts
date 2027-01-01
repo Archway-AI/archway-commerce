@@ -556,7 +556,6 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (gcSales.length === 0) fail(`order ${wanted} has no gift_card sale transaction`);
     if (gcSales.length !== 1) fail(`order ${wanted} has ${gcSales.length} gift_card sale transactions, expected exactly 1`);
     const gcTx = gcSales[0]!;
-    if (gcTx.giftCardId) flow.giftCardId = gcTx.giftCardId;
 
     const data = await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id: orderGid });
     const found = data.order ?? fail(`Admin GraphQL order(id: ${orderGid}) returned null for ${wanted}`);
@@ -620,27 +619,41 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       fail(`order ${wanted} gift_card debit ${gcTx.amountMinor} minor does not equal order total ${total.amount} ${orderCurrency}`);
     }
     const preCards = flow.prePurchaseCards;
-    if (gcTx.giftCardId && preCards) {
-      const matched = preCards.get(gcTx.giftCardId) ?? preCards.get(normalizeGiftCardKey(gcTx.giftCardId));
-      if (!matched) fail(`order ${wanted} debited gift card ${gcTx.giftCardId}, which was not present in pre-purchase Admin lookup`);
-      if (flow.cartPrePurchaseBalanceMicros !== undefined && matched.balanceMicros !== flow.cartPrePurchaseBalanceMicros) {
-        fail(`pre-purchase gift card balance ${Number(matched.balanceMicros) / 1e6} ${matched.currency} does not match storefront cart balance + applied (${Number(flow.cartPrePurchaseBalanceMicros) / 1e6} ${orderCurrency})`);
+    const restGiftCardId = typeof gcTx.giftCardId === "string" && gcTx.giftCardId.trim() ? gcTx.giftCardId.trim() : null;
+    let giftCardAfterPurchase: GiftCardNode | null = null;
+    if (restGiftCardId) {
+      const lookupId = restGiftCardId.startsWith("gid://") ? restGiftCardId : `gid://shopify/GiftCard/${restGiftCardId}`;
+      giftCardAfterPurchase = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: lookupId })).giftCard;
+      if (!giftCardAfterPurchase) fail(`gift card ${restGiftCardId} debited by order ${wanted} is not readable after purchase`);
+      flow.giftCardId = giftCardAfterPurchase.id;
+      if (preCards) {
+        const matched = preCards.get(giftCardAfterPurchase.id) ?? preCards.get(normalizeGiftCardKey(giftCardAfterPurchase.id));
+        if (!matched) fail(`order ${wanted} debited gift card ${restGiftCardId} (${giftCardAfterPurchase.id}), which was not present in pre-purchase Admin lookup`);
+        if (flow.cartPrePurchaseBalanceMicros !== undefined && matched.balanceMicros !== flow.cartPrePurchaseBalanceMicros) {
+          fail(`pre-purchase gift card balance ${Number(matched.balanceMicros) / 1e6} ${matched.currency} does not match storefront cart balance + applied (${Number(flow.cartPrePurchaseBalanceMicros) / 1e6} ${orderCurrency})`);
+        }
+        flow.prePurchaseGiftCardId = matched.id;
+        flow.prePurchaseBalanceMicros = matched.balanceMicros;
       }
-      flow.prePurchaseGiftCardId = matched.id;
-      flow.prePurchaseBalanceMicros = matched.balanceMicros;
+    } else {
+      if (flow.prePurchaseGiftCardId) {
+        giftCardAfterPurchase = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: flow.prePurchaseGiftCardId })).giftCard;
+      } else if (flow.giftCardLastChars) {
+        const listed = await admin<{ giftCards: { nodes: GiftCardNode[] } }>(GIFT_CARDS_QUERY, { query: flow.giftCardLastChars });
+        giftCardAfterPurchase = listed.giftCards.nodes.find((c) => c.lastCharacters.toUpperCase() === flow.giftCardLastChars!.toUpperCase()
+          && c.balance.currencyCode.trim().toUpperCase() === orderCurrency) ?? null;
+      }
+      if (!giftCardAfterPurchase) fail(`gift card ending in ${flow.giftCardLastChars ?? "unknown"} not readable after purchase`);
+      flow.giftCardId = giftCardAfterPurchase.id;
+      if (preCards && flow.prePurchaseBalanceMicros === undefined) {
+        const matched = preCards.get(giftCardAfterPurchase.id) ?? preCards.get(normalizeGiftCardKey(giftCardAfterPurchase.id));
+        if (matched) {
+          flow.prePurchaseGiftCardId = matched.id;
+          flow.prePurchaseBalanceMicros = matched.balanceMicros;
+        }
+      }
     }
     const prePurchaseBalanceMicros = flow.prePurchaseBalanceMicros ?? fail("no pre-purchase gift card balance recorded");
-    const postCardId = flow.prePurchaseGiftCardId
-      ?? (flow.giftCardId ? (flow.giftCardId.startsWith("gid://") ? flow.giftCardId : `gid://shopify/GiftCard/${flow.giftCardId}`) : undefined);
-    let giftCardAfterPurchase: GiftCardNode | null = null;
-    if (postCardId) {
-      giftCardAfterPurchase = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: postCardId })).giftCard;
-    } else if (flow.giftCardLastChars) {
-      const listed = await admin<{ giftCards: { nodes: GiftCardNode[] } }>(GIFT_CARDS_QUERY, { query: flow.giftCardLastChars });
-      giftCardAfterPurchase = listed.giftCards.nodes.find((c) => c.lastCharacters.toUpperCase() === flow.giftCardLastChars!.toUpperCase()
-        && c.balance.currencyCode.trim().toUpperCase() === orderCurrency) ?? null;
-    }
-    if (!giftCardAfterPurchase) fail(`gift card ending in ${flow.giftCardLastChars ?? "unknown"} not readable after purchase`);
     const postCardCurrency = giftCardAfterPurchase.balance.currencyCode.trim().toUpperCase();
     if (postCardCurrency !== orderCurrency) fail(`gift card currency after purchase ${postCardCurrency} does not match order currency ${orderCurrency}`);
     const postCardMicros = toMicros(giftCardAfterPurchase.balance.amount);
@@ -664,8 +677,10 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       const shippingMicros = before.totalShippingPriceSet?.shopMoney ? toMicros(before.totalShippingPriceSet.shopMoney.amount) : 0n;
 
       let giftCardBefore: GiftCardNode | null = null;
-      const lookupCardId = flow.prePurchaseGiftCardId
-        ?? (flow.giftCardId ? (flow.giftCardId.startsWith("gid://") ? flow.giftCardId : `gid://shopify/GiftCard/${flow.giftCardId}`) : undefined);
+      const rawLookupCardId = flow.giftCardId ?? flow.prePurchaseGiftCardId;
+      const lookupCardId = rawLookupCardId
+        ? (rawLookupCardId.startsWith("gid://") ? rawLookupCardId : `gid://shopify/GiftCard/${rawLookupCardId}`)
+        : undefined;
       if (lookupCardId) {
         giftCardBefore = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: lookupCardId })).giftCard;
       } else if (flow.giftCardLastChars) {

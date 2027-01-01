@@ -79,6 +79,16 @@ function refundKeyPrefix(orderId: string): string {
   return `ui-refund-${orderId}`;
 }
 
+function heldRefundIds(held: Held | null): string[] {
+  if (!held) return [];
+  const raw = held.refundIds?.length
+    ? [...held.refundIds, ...(held.refundId ? [held.refundId] : [])]
+    : held.refundId
+      ? [held.refundId]
+      : [];
+  return [...new Set(raw.filter(Boolean))];
+}
+
 const field = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
 const button = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-sm font-medium text-fg hover:bg-hover disabled:opacity-50";
 const primary = "rounded-[var(--radius-sm)] bg-fg px-4 min-h-8 py-1 text-sm font-medium text-bg disabled:opacity-50";
@@ -319,8 +329,9 @@ export function RefundOrder({
 
   const singleOutcomeShown = (held: Held) => {
     if (held.deadEnd === "provider_pending") return true;
-    if (held.refundId) {
-      const liveStatus = lookupOrderRefundStatus(liveRefunds, held.refundId);
+    const ids = heldRefundIds(held);
+    if (ids.length > 0) {
+      const liveStatus = lookupOrderRefundStatus(liveRefunds, ids);
       if (liveStatus === "settled" || liveStatus === "failed") return true;
     }
     try { return ((JSON.parse(held.fingerprint) as { transactions?: { amountMinor: number }[] }).transactions ?? []).reduce((s, t) => s + t.amountMinor, 0) > refundableMinor; } catch { return false; }
@@ -336,8 +347,9 @@ export function RefundOrder({
       hydratedOrderRef.current = orderId;
       const heldKey = refundKeyPrefix(orderId);
       const held = sharedStore.get(heldKey);
-      if (held?.locked && (held.deadEnd === "provider_pending" || held.refundId)) {
-        const liveStatus = held.refundId ? lookupOrderRefundStatus(existingRefunds, held.refundId) : null;
+      const ids = heldRefundIds(held);
+      if (held?.locked && (held.deadEnd === "provider_pending" || ids.length > 0)) {
+        const liveStatus = ids.length > 0 ? lookupOrderRefundStatus(existingRefunds, ids) : null;
         if (liveStatus === "settled") {
           sharedStore.set(heldKey, null);
           setPendingSingleRefund(null);
@@ -350,13 +362,16 @@ export function RefundOrder({
             message: "The payment provider reported that the previous pending refund failed. You can start a new refund.",
           });
         } else if (held.deadEnd === "provider_pending") {
+          const primaryId = held.refundId ?? ids[0] ?? null;
           setPendingSingleRefund({
-            refundId: held.refundId ?? null,
-            refundIds: held.refundId ? [held.refundId] : [],
+            refundId: primaryId,
+            refundIds: ids,
             providerStatus: "pending",
-            message: held.refundId
-              ? `Refund ${held.refundId} was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.`
-              : "A previous refund was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.",
+            message: ids.length > 1
+              ? `Refunds ${ids.join(", ")} were submitted to the payment provider and are still pending settlement. Review the order's refunds list or start a new refund after confirming their status.`
+              : primaryId
+                ? `Refund ${primaryId} was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.`
+                : "A previous refund was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.",
           });
         }
       }
@@ -848,6 +863,7 @@ export function RefundOrder({
           ...held,
           deadEnd: "provider_pending",
           ...(classified.refundId ? { refundId: classified.refundId } : {}),
+          ...(ids.length > 0 ? { refundIds: ids } : {}),
         });
       }
       setPendingSingleRefund({

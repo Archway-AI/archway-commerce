@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, like, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { sumMinor } from "../money/money.ts";
 import { createHash } from "node:crypto";
 import { releaseCheckout } from "../checkout/release.ts";
@@ -68,8 +68,10 @@ export const PAYPAL_CAPTURE_PENDING_ERROR = "paypal_capture_pending";
 export const PAYPAL_AMBIGUOUS_REFUND_ERROR = "ambiguous_refund_manual_review";
 export const PAYPAL_REFUND_FAILED_ERROR = "paypal_refund_failed";
 export const RECONCILED_REFUND_PENDING_ERROR = "reconciled_refund_pending";
+export const RECONCILED_VOID_PENDING_ERROR = "reconciled_void_pending";
 export const RECONCILED_REFUND_FAILED_ERROR = "reconciled_refund_failed";
 export const CHECKOUT_RELEASE_FAILED_ERROR = "checkout_release_failed";
+export const REVERSAL_CLAIM_OPERATION = "reconciliation_reversal_claim";
 export function isPayPalPostCaptureMismatchCode(code: string | null | undefined): boolean {
   return code === PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING
     || code === PAYPAL_POST_CAPTURE_MISMATCH_ERROR
@@ -124,6 +126,26 @@ export type ReversalHistoryDecision<T> =
   | { kind: "empty"; nextAttempt: 1 }
   | { kind: "latest"; row: T; parsed: ParsedReversalKey; attemptNumber: number; nextAttempt: number }
   | { kind: "ambiguous"; reason: string; rows: T[] };
+
+export function escapeSqlLike(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+export function reversalClaimKey(reversalKey: string): string {
+  return `recon_claim_${reversalKey}`;
+}
+
+export function parseReversalClaimKey(
+  prefix: "recon_refund" | "recon_void",
+  parentOperationKey: string,
+  claimOperationKey: string,
+): { claimedKey: string; parsed: ParsedReversalKey } | null {
+  if (!claimOperationKey.startsWith("recon_claim_")) return null;
+  const claimedKey = claimOperationKey.slice("recon_claim_".length);
+  const parsed = parseReversalAttemptKey(prefix, parentOperationKey, claimedKey);
+  if (!parsed) return null;
+  return { claimedKey, parsed };
+}
 
 export function parseReversalAttemptKey(
   prefix: "recon_refund" | "recon_void",
@@ -566,6 +588,22 @@ export async function recordPayPalRefundSettlement(
       nextDueAt: null,
       updatedAt: at,
     }).where(opWhere);
+    if (op.operationKey.startsWith("recon_refund_")) {
+      await tx.update(ops).set({
+        state: refund.status === "failed" ? "refused" : "confirmed",
+        lastErrorCode: refund.status === "failed" ? "reconciled_failed" : null,
+        leaseUntil: null,
+        nextDueAt: null,
+        updatedAt: at,
+      }).where(and(
+        eq(ops.orgId, route.orgId),
+        eq(ops.paymentProvider, "paypal"),
+        eq(ops.providerAccountId, route.accountId),
+        eq(ops.merchantAccountId, route.merchantAccountId),
+        eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+        eq(ops.operationKey, reversalClaimKey(op.operationKey)),
+      ));
+    }
     return;
   }
   if (existingRank >= REFUND_STATUS_RANK.succeeded) return;
@@ -735,6 +773,20 @@ export function createPayPalGateway(
       ...(sessionResult ? { session: sessionResult } : {}),
     };
     await withOrg(route.orgId, () => db.transaction(async tx => {
+      const claimKeyToRetire =
+        ("status" in operationResult && operationResult.status !== "pending" && key.startsWith("recon_refund_"))
+        || ("state" in operationResult && operationResult.state === "voided" && key.startsWith("recon_void_"))
+          ? reversalClaimKey(key)
+          : null;
+      if (claimKeyToRetire) {
+        await tx.select({ key: ops.operationKey }).from(ops).where(and(
+          eq(ops.orgId, route.orgId),
+          eq(ops.paymentProvider, "paypal"),
+          eq(ops.providerAccountId, route.accountId),
+          eq(ops.merchantAccountId, route.merchantAccountId),
+          inArray(ops.operationKey, [key, claimKeyToRetire].sort()),
+        )).orderBy(asc(ops.operationKey)).for("update");
+      }
       if ("status" in operationResult) {
         const attempt = saveOpts?.refundAttempt ?? (await readRefundAttemptInfo(tx, route.orgId, requestDigest)).attempt;
         await tx.insert(snapshots).values({
@@ -772,6 +824,15 @@ export function createPayPalGateway(
               nextDueAt: null,
               updatedAt: finishAt,
             }).where(and(opKey(key), eq(ops.attemptFence, fence)));
+            if (claimKeyToRetire) {
+              await tx.update(ops).set({
+                state: "refused",
+                lastErrorCode: "reconciled_failed",
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: finishAt,
+              }).where(and(opKey(claimKeyToRetire), eq(ops.operation, REVERSAL_CLAIM_OPERATION)));
+            }
             return;
           }
           await tx.update(ops).set({
@@ -782,6 +843,15 @@ export function createPayPalGateway(
             ...(wasTerminal ? {} : { nextDueAt: saveOpts?.keepNextDueAt ? finishAt : null }),
             updatedAt: finishAt,
           }).where(and(opKey(key), eq(ops.attemptFence, fence)));
+          if (claimKeyToRetire) {
+            await tx.update(ops).set({
+              state: "confirmed",
+              lastErrorCode: null,
+              leaseUntil: null,
+              nextDueAt: null,
+              updatedAt: finishAt,
+            }).where(and(opKey(claimKeyToRetire), eq(ops.operation, REVERSAL_CLAIM_OPERATION)));
+          }
           return;
         }
         if (existingStatus !== null && existingStatus !== "pending") return;
@@ -854,6 +924,15 @@ export function createPayPalGateway(
         nextDueAt,
         updatedAt: finishAt,
       }).where(and(opKey(key), eq(ops.attemptFence, fence)));
+      if (claimKeyToRetire) {
+        await tx.update(ops).set({
+          state: "confirmed",
+          lastErrorCode: null,
+          leaseUntil: null,
+          nextDueAt: null,
+          updatedAt: finishAt,
+        }).where(and(opKey(claimKeyToRetire), eq(ops.operation, REVERSAL_CLAIM_OPERATION)));
+      }
     }));
   }
 
@@ -981,6 +1060,7 @@ export function createPayPalGateway(
       }
       if (existing.operation === "confirm" && existing.state === "unknown" &&
           (existing.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR
+            || existing.lastErrorCode === RECONCILED_VOID_PENDING_ERROR
             || existing.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR
             || existing.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR
             || existing.lastErrorCode === PAYPAL_AMBIGUOUS_REFUND_ERROR)) {
@@ -1704,7 +1784,7 @@ export function createPayPalGateway(
         }
         return ok(null);
       }
-      if (op.operation === "reconciliation_reversal_claim") {
+      if (op.operation === REVERSAL_CLAIM_OPERATION) {
         return ok(null);
       }
       if (op.operation === "confirm" && op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
@@ -1720,13 +1800,17 @@ export function createPayPalGateway(
         return ok(null);
       }
       if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
+        const refundBase = `recon_refund_${op.operationKey}`;
         const childOps = await withOrg(route.orgId, () => db.select().from(ops).where(and(
           eq(ops.orgId, route.orgId),
           eq(ops.paymentProvider, "paypal"),
           eq(ops.providerAccountId, route.accountId),
           eq(ops.merchantAccountId, route.merchantAccountId),
           eq(ops.operation, "refund"),
-          like(ops.operationKey, `recon_refund_${op.operationKey}%`),
+          or(
+            eq(ops.operationKey, refundBase),
+            sql`${ops.operationKey} LIKE ${escapeSqlLike(refundBase) + "\\_%"} ESCAPE '\\'`,
+          ),
         )).orderBy(desc(ops.createdAt)));
         const history = analyzeReversalHistory("recon_refund", op.operationKey, childOps);
         const at = new Date(now());
@@ -1839,23 +1923,37 @@ export function createPayPalGateway(
               or(...matchPredicates),
             )).limit(1)
             : [];
-          // Global lock order: orders -> provider_operations -> (customers -> carts ->) checkouts.
+          // Global lock order: orders -> provider_operations sorted by operationKey -> (customers -> carts ->) checkouts.
           const [placedOrder] = chk
             ? await tx.select().from(orderRows)
               .where(and(eq(orderRows.orgId, route.orgId), eq(orderRows.checkoutId, chk.id))).for("update")
             : [];
-          const opKeysToLock = refundOp ? [op.operationKey, refundOp.operationKey].sort() : [op.operationKey];
+          const claimKey = refundOp ? reversalClaimKey(refundOp.operationKey) : null;
+          const opKeysToLock = [
+            op.operationKey,
+            ...(refundOp ? [refundOp.operationKey] : []),
+            ...(claimKey ? [claimKey] : []),
+          ].sort();
           await tx.select({ key: ops.operationKey }).from(ops).where(and(
             eq(ops.orgId, route.orgId),
             eq(ops.paymentProvider, "paypal"),
             eq(ops.providerAccountId, route.accountId),
             eq(ops.merchantAccountId, route.merchantAccountId),
             inArray(ops.operationKey, opKeysToLock),
-          )).orderBy(ops.operationKey).for("update");
+          )).orderBy(asc(ops.operationKey)).for("update");
           if (refundOp && resolvedRefund) {
             await recordPayPalRefundSettlement(tx, route, refundOp, resolvedRefund, at);
           }
           if (outcome === "succeeded") {
+            if (claimKey) {
+              await tx.update(ops).set({
+                state: "confirmed",
+                lastErrorCode: null,
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(and(opKey(claimKey), eq(ops.operation, REVERSAL_CLAIM_OPERATION)));
+            }
             let releaseFailed = false;
             if (chk) {
               const releaseSessionId = sessionId ?? chk.providerSessionId;
@@ -1917,6 +2015,24 @@ export function createPayPalGateway(
               remoteId: op.remoteId,
               refundId: refundOp?.remoteId ?? null,
             });
+            if (refundOp && !resolvedRefund && refundOp.state !== "refused") {
+              await tx.update(ops).set({
+                state: "refused",
+                lastErrorCode: "reconciled_failed",
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(opKey(refundOp.operationKey));
+            }
+            if (claimKey) {
+              await tx.update(ops).set({
+                state: "refused",
+                lastErrorCode: "reconciled_failed",
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(and(opKey(claimKey), eq(ops.operation, REVERSAL_CLAIM_OPERATION)));
+            }
             await tx.update(ops).set({
               state: "unknown",
               attemptFence: op.attemptFence + 1,
@@ -1940,6 +2056,238 @@ export function createPayPalGateway(
         } catch (err) {
           if (err !== ORDER_PLACED_RETRY) throw err;
           await runCompletionTx();
+        }
+        return ok(null);
+      }
+      if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_VOID_PENDING_ERROR) {
+        const voidBase = `recon_void_${op.operationKey}`;
+        const claimBase = `recon_claim_${voidBase}`;
+        const [childOps, claimOps] = await withOrg(route.orgId, () => Promise.all([
+          db.select().from(ops).where(and(
+            eq(ops.orgId, route.orgId),
+            eq(ops.paymentProvider, "paypal"),
+            eq(ops.providerAccountId, route.accountId),
+            eq(ops.merchantAccountId, route.merchantAccountId),
+            eq(ops.operation, "void"),
+            or(
+              eq(ops.operationKey, voidBase),
+              sql`${ops.operationKey} LIKE ${escapeSqlLike(voidBase) + "\\_%"} ESCAPE '\\'`,
+            ),
+          )).orderBy(desc(ops.createdAt)),
+          db.select().from(ops).where(and(
+            eq(ops.orgId, route.orgId),
+            eq(ops.paymentProvider, "paypal"),
+            eq(ops.providerAccountId, route.accountId),
+            eq(ops.merchantAccountId, route.merchantAccountId),
+            eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+            or(
+              eq(ops.operationKey, claimBase),
+              sql`${ops.operationKey} LIKE ${escapeSqlLike(claimBase) + "\\_%"} ESCAPE '\\'`,
+            ),
+          )),
+        ]));
+        const matchedClaimKeys = claimOps
+          .filter((row) => parseReversalClaimKey("recon_void", op.operationKey, row.operationKey) !== null)
+          .map((row) => row.operationKey);
+        const history = analyzeReversalHistory("recon_void", op.operationKey, childOps);
+        const at = new Date(now());
+        if (history.kind === "ambiguous") {
+          logger.warn("paypal.reconciled_void_ambiguous", {
+            orgId: route.orgId,
+            provider: "paypal",
+            operationKey: op.operationKey,
+            reason: history.reason,
+            childKeys: history.rows.map((r) => r.operationKey),
+          });
+          await withOrg(route.orgId, () => db.update(ops).set({
+            state: "unknown",
+            attemptFence: op.attemptFence + 1,
+            lastErrorCode: PAYPAL_AMBIGUOUS_REFUND_ERROR,
+            leaseUntil: null,
+            nextDueAt: null,
+            updatedAt: at,
+          }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown"))));
+          return ok(null);
+        }
+        const voidOp = history.kind === "latest" ? history.row : undefined;
+        let outcome: "pending" | "voided" | "failed" = "pending";
+        if (voidOp) {
+          if (voidOp.state === "confirmed") {
+            outcome = "voided";
+          } else if (voidOp.state === "refused" && !voidOp.remoteId) {
+            outcome = "failed";
+          } else {
+            const foundChild = await gateway.findOperation(voidOp.operationKey, o);
+            if (foundChild.ok && foundChild.value && "state" in foundChild.value && foundChild.value.state === "voided") {
+              outcome = "voided";
+            }
+          }
+        }
+        if (outcome === "pending" && op.remoteId) {
+          const live = await gateway.retrievePayment(op.remoteId, o);
+          if (live.ok && live.value.state === "voided") {
+            outcome = "voided";
+          }
+        }
+        const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
+        const runVoidCompletionTx = () => withOrg(route.orgId, () => db.transaction(async tx => {
+          const sessionId = typeof req?.sessionId === "string" ? req.sessionId : null;
+          const keyCheckoutId = op.operationKey.startsWith("paypal_confirm_")
+            ? op.operationKey.slice("paypal_confirm_".length)
+            : "";
+          const reqCheckoutId = typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null;
+          const matchPredicates = [
+            ...(UUID_RE.test(keyCheckoutId) ? [eq(checkouts.id, keyCheckoutId)] : []),
+            ...(reqCheckoutId ? [eq(checkouts.id, reqCheckoutId)] : []),
+            ...(sessionId ? [eq(checkouts.providerSessionId, sessionId)] : []),
+            ...(op.remoteId ? [eq(checkouts.providerPaymentId, op.remoteId)] : []),
+          ];
+          const [chk] = outcome === "voided" && matchPredicates.length > 0
+            ? await tx.select({
+              id: checkouts.id,
+              providerSessionId: checkouts.providerSessionId,
+              providerPaymentId: checkouts.providerPaymentId,
+            }).from(checkouts).where(and(
+              eq(checkouts.orgId, route.orgId),
+              eq(checkouts.paymentProvider, "paypal"),
+              eq(checkouts.providerAccountId, route.accountId),
+              eq(checkouts.merchantAccountId, route.merchantAccountId),
+              or(...matchPredicates),
+            )).limit(1)
+            : [];
+          // Global lock order: orders -> provider_operations sorted by operationKey -> (customers -> carts ->) checkouts.
+          const [placedOrder] = chk
+            ? await tx.select().from(orderRows)
+              .where(and(eq(orderRows.orgId, route.orgId), eq(orderRows.checkoutId, chk.id))).for("update")
+            : [];
+          const claimKeysToLock = [
+            ...new Set([
+              ...matchedClaimKeys,
+              ...(voidOp ? [reversalClaimKey(voidOp.operationKey)] : []),
+            ]),
+          ];
+          const opKeysToLock = [
+            op.operationKey,
+            ...(voidOp ? [voidOp.operationKey] : []),
+            ...claimKeysToLock,
+          ].sort();
+          await tx.select({ key: ops.operationKey }).from(ops).where(and(
+            eq(ops.orgId, route.orgId),
+            eq(ops.paymentProvider, "paypal"),
+            eq(ops.providerAccountId, route.accountId),
+            eq(ops.merchantAccountId, route.merchantAccountId),
+            inArray(ops.operationKey, opKeysToLock),
+          )).orderBy(asc(ops.operationKey)).for("update");
+          if (outcome === "voided") {
+            if (claimKeysToLock.length > 0) {
+              await tx.update(ops).set({
+                state: "confirmed",
+                lastErrorCode: null,
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(and(
+                eq(ops.orgId, route.orgId),
+                eq(ops.paymentProvider, "paypal"),
+                eq(ops.providerAccountId, route.accountId),
+                eq(ops.merchantAccountId, route.merchantAccountId),
+                eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                inArray(ops.operationKey, claimKeysToLock),
+              ));
+            }
+            let releaseFailed = false;
+            if (chk) {
+              const releaseSessionId = sessionId ?? chk.providerSessionId;
+              const releaseExpect = !chk.providerPaymentId
+                ? {
+                  stripeSessionId: releaseSessionId,
+                  route: {
+                    paymentProvider: "paypal" as const,
+                    providerAccountId: route.accountId,
+                    merchantAccountId: route.merchantAccountId,
+                  },
+                  paypalRefused: true,
+                }
+                : undefined;
+              const released = await releaseCheckout(tx, route.orgId, chk.id, releaseExpect, undefined, op.remoteId ?? undefined);
+              if (!released) {
+                const [currentChk] = await tx.select({ status: checkouts.status }).from(checkouts)
+                  .where(and(eq(checkouts.orgId, route.orgId), eq(checkouts.id, chk.id))).limit(1);
+                if (currentChk?.status === "open") {
+                  releaseFailed = true;
+                  logger.warn("paypal.checkout_release_failed", {
+                    orgId: route.orgId,
+                    provider: "paypal",
+                    operationKey: op.operationKey,
+                    checkoutId: chk.id,
+                    remoteId: op.remoteId,
+                  });
+                } else if (currentChk?.status === "completed") {
+                  if (!placedOrder) throw ORDER_PLACED_RETRY;
+                  const prefix = "PayPal payment reversed after order placement";
+                  await editFlag(tx, placedOrder, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), at);
+                }
+              }
+            }
+            if (releaseFailed) {
+              await tx.update(ops).set({
+                state: "unknown",
+                attemptFence: op.attemptFence + 1,
+                lastErrorCode: CHECKOUT_RELEASE_FAILED_ERROR,
+                leaseUntil: null,
+                nextDueAt: new Date(at.getTime() + 5 * 60_000),
+                updatedAt: at,
+              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+            } else {
+              await tx.update(ops).set({
+                state: "refused",
+                attemptFence: op.attemptFence + 1,
+                lastErrorCode: "reconciled_voided",
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+            }
+          } else if (outcome === "failed") {
+            if (claimKeysToLock.length > 0) {
+              await tx.update(ops).set({
+                state: "refused",
+                lastErrorCode: "reconciled_failed",
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(and(
+                eq(ops.orgId, route.orgId),
+                eq(ops.paymentProvider, "paypal"),
+                eq(ops.providerAccountId, route.accountId),
+                eq(ops.merchantAccountId, route.merchantAccountId),
+                eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                inArray(ops.operationKey, claimKeysToLock),
+              ));
+            }
+            await tx.update(ops).set({
+              state: "unknown",
+              attemptFence: op.attemptFence + 1,
+              lastErrorCode: RECONCILED_REFUND_FAILED_ERROR,
+              leaseUntil: null,
+              nextDueAt: null,
+              updatedAt: at,
+            }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+          } else {
+            await tx.update(ops).set({
+              attemptFence: op.attemptFence + 1,
+              lastErrorCode: RECONCILED_VOID_PENDING_ERROR,
+              leaseUntil: null,
+              nextDueAt: new Date(at.getTime() + 5 * 60_000),
+              updatedAt: at,
+            }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+          }
+        }));
+        try {
+          await runVoidCompletionTx();
+        } catch (err) {
+          if (err !== ORDER_PLACED_RETRY) throw err;
+          await runVoidCompletionTx();
         }
         return ok(null);
       }

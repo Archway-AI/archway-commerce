@@ -342,6 +342,16 @@ export class FakeStripe implements StripePort {
       }
       this.taxReversals.push((r = { transaction, amountMinor, reference, key, ...(lines ? { lines } : {}), id: `taxrev_${this.taxReversals.length + 1}` }));
     }
+    if (r.lines) {
+      let taxMinor = 0;
+      for (const l of r.lines) taxMinor += l.taxMinor;
+      return {
+        id: r.id,
+        lines: r.lines.map((l) => ({ ...l })),
+        taxMinor,
+        providerBreakdownVerified: true,
+      };
+    }
     return { id: r.id };
   }
   /** Every tax correction asked for (a returned refund's reversal put back). A key seen before returns the first. */

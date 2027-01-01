@@ -1,4 +1,4 @@
-import { and, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, eq, inArray, lte, ne, sql } from "drizzle-orm";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { providerOperations as ops } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
@@ -8,6 +8,7 @@ import type { verifyDelivery } from "./gateway-webhook.ts";
 import type { PaymentGatewayPort } from "./port.ts";
 import { checkAuthorizeNetDecision } from "./authorizenet-settlement.ts";
 import { settleNmiDispute } from "./nmi-settlement.ts";
+import { REVERSAL_CLAIM_OPERATION } from "./paypal-adapter.ts";
 
 export type GatewayDelivery = Extract<ReturnType<typeof verifyDelivery>, { ok: true }>["events"][number] & { live: boolean };
 const options = { timeoutMs: 5000, retries: 1 } as const;
@@ -45,8 +46,12 @@ const delays = GATEWAY_SEARCH_BACKOFF_MINUTES.slice(1);
 export async function pollGatewayOperations(db: Db, gateway: PaymentGatewayPort, now: Date, stopped: () => boolean) {
   const { route } = gateway;
   if (route.paymentProvider !== "nmi" && route.paymentProvider !== "authorizenet") return;
-  const due = await db.select().from(ops).where(and(onRoute(route), lte(ops.nextDueAt, now),
-    inArray(ops.state, ["sent", "unknown", "confirmed"]))).orderBy(ops.nextDueAt).limit(25);
+  const due = await db.select().from(ops).where(and(
+    onRoute(route),
+    ne(ops.operation, REVERSAL_CLAIM_OPERATION),
+    lte(ops.nextDueAt, now),
+    inArray(ops.state, ["sent", "unknown", "confirmed"]),
+  )).orderBy(ops.nextDueAt).limit(25);
   for (const op of due) {
     if (stopped()) return;
     const where = and(onRoute(route), eq(ops.operationKey, op.operationKey), eq(ops.attemptFence, op.attemptFence));

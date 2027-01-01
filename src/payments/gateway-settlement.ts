@@ -19,6 +19,7 @@ import {
   paypalResponseSnapshotId,
   RECONCILED_REFUND_FAILED_ERROR,
   RECONCILED_REFUND_PENDING_ERROR,
+  RECONCILED_VOID_PENDING_ERROR,
   serializePayPalOperation,
 } from "./paypal-adapter.ts";
 import type { Payment, Refund, Route } from "./port.ts";
@@ -147,6 +148,7 @@ export async function applyGatewayCheckout(tx: Tx, route: Route, payment: Paymen
       o.state !== "confirmed" && (
         isPayPalPostCaptureMismatchCode(o.lastErrorCode)
         || o.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR
+        || o.lastErrorCode === RECONCILED_VOID_PENDING_ERROR
         || o.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR
       ),
     );

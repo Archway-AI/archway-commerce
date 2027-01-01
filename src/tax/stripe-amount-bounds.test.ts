@@ -534,6 +534,216 @@ if (process.env.DATABASE_URL) {
         assert.equal(verifiedOrder.attentionReason, null);
         const goodAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, verifiedOrder), { orgId });
         assert.deepEqual(goodAssessment, { verified: true, status: "verified", reason: "provider_per_line_reversals" });
+
+        // Case 3 (H5-3): Minimal unverified stub ({ id } only, no breakdown) MUST persist providerBreakdownVerified: false and NEVER clear TAX_SPLIT_FLAG.
+        const { order: orderStub, ordB: ordBStub } = await makeMixedOrder("STUB", "prov-stub@example.com");
+        w.stripe.failReverseTax = true;
+        try {
+          await w.ok("POST", `/orders/${orderStub.id}/refunds`, {
+            refundLineItems: [{ lineItemId: ordBStub.id, quantity: 1 }],
+            reason: "Exempt item refund with minimal unverified stub",
+          }, 201);
+        } finally {
+          w.stripe.failReverseTax = false;
+        }
+        let stubSeq = 0;
+        const minimalStubStripe = withReverseTax(async () => ({ id: `taxrev_minimal_stub_${++stubSeq}` }));
+        await withOrg(orgId, () => reverseRefundTax(w.db, minimalStubStripe, orgId, orderStub.id));
+        const stubRefunds = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderStub.id)));
+        const stubLegs = stubRefunds.flatMap((r) => (r.taxReversalLegs ?? []) as Array<{ providerBreakdownVerified?: boolean; reversalId?: string }>);
+        assert.ok(stubLegs.length > 0 && stubLegs.every((l) => l.reversalId && l.providerBreakdownVerified === false));
+        const [stubOrder] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, orderStub.id)));
+        assert.ok(stubOrder.attentionReason?.includes("Tax split not verified at Stripe"), "minimal stub must NEVER clear TAX_SPLIT_FLAG");
+        const stubAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, stubOrder), { orgId });
+        assert.equal(stubAssessment.verified, false);
+
+        // Case 4 (H5-1): Durable replay from cm__tax_operations.receipt_snapshot restores providerBreakdownVerified, lines, and needsReconciliation without re-calling Stripe.
+        const { taxAccounts, taxOperations } = await import("../db/schema.ts");
+        const { TAX_SPLIT_FLAG } = await import("../money/tax-split.ts");
+        const taxAccountId = randomUUIDv7();
+        await w.db.insert(taxAccounts).values({
+          orgId,
+          id: taxAccountId,
+          taxProvider: "stripe_tax",
+          accountRef: "acct_durable_replay_test",
+          live: false,
+          active: true,
+        });
+
+        // 4a. Matching durable replay: commit receipt_snapshot, reset refund leg state as if crashed pre-write, replay with throwing Stripe -> clears TAX_SPLIT_FLAG cleanly!
+        const { order: orderReplayOk, ordB: ordBReplayOk } = await makeMixedOrder("RPOK", "prov-rpok@example.com");
+        await w.db.update(orders).set({ taxProvider: "stripe_tax", taxAccountId }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderReplayOk.id)));
+        w.stripe.failReverseTax = true;
+        try {
+          await w.ok("POST", `/orders/${orderReplayOk.id}/refunds`, {
+            refundLineItems: [{ lineItemId: ordBReplayOk.id, quantity: 1 }],
+            reason: "Durable replay match test",
+          }, 201);
+        } finally {
+          w.stripe.failReverseTax = false;
+        }
+        let replaySeq = 0;
+        const replayAgreeStripe = withReverseTax(async (_tx, _amt, _ref, _key, _opts, lines) => ({
+          id: `taxrev_replay_ok_${++replaySeq}`,
+          lines: (lines ?? []).map((l) => ({ ...l })),
+          taxMinor: (lines ?? []).reduce((s, l) => s + l.taxMinor, 0),
+          providerBreakdownVerified: true,
+        }));
+        await withOrg(orgId, () => reverseRefundTax(w.db, replayAgreeStripe, orgId, orderReplayOk.id));
+        const opsAfterFirst = await w.db.select().from(taxOperations).where(and(eq(taxOperations.orgId, orgId), eq(taxOperations.taxAccountId, taxAccountId)));
+        assert.ok(opsAfterFirst.some((op) => op.state === "confirmed" && (op.receiptSnapshot as Record<string, unknown>)?.providerBreakdownVerified === true));
+        // Simulate crash between taxOperation commit and refund leg persistence.
+        const replayRefunds = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderReplayOk.id)));
+        for (const r of replayRefunds) {
+          const strippedLegs = (r.taxReversalLegs ?? []).map(({ sourceEditId, transaction, amountMinor, paymentIntent }) => ({
+            sourceEditId,
+            transaction,
+            amountMinor,
+            ...(paymentIntent !== undefined ? { paymentIntent } : {}),
+          }));
+          await w.db.update(refunds).set({ taxReversalId: null, taxReversalLegs: strippedLegs })
+            .where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
+        }
+        await w.db.update(orders).set({ attentionReason: TAX_SPLIT_FLAG }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderReplayOk.id)));
+        const throwingStripe = withReverseTax(async () => {
+          throw new Error("Stripe must NOT be called during durable taxOperation replay");
+        });
+        await withOrg(orgId, () => reverseRefundTax(w.db, throwingStripe, orgId, orderReplayOk.id));
+        const [replayedOrderOk] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, orderReplayOk.id)));
+        assert.equal(replayedOrderOk.attentionReason, null, "durable replay must restore providerBreakdownVerified & lines from receipt_snapshot and clear TAX_SPLIT_FLAG");
+        const replayedRefundsOk = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderReplayOk.id)));
+        assert.ok(replayedRefundsOk.every((r) => (r.taxReversalLegs as Array<{ providerBreakdownVerified?: boolean; lines?: unknown[] }>)?.every((l) => l.providerBreakdownVerified === true && Boolean(l.lines?.length))));
+
+        // 4b. Discrepancy durable replay: receipt_snapshot has needsReconciliation=true -> replay persists leg.reversalId, leg.needsReconciliation, leg.lines & flags order without calling Stripe!
+        const { order: orderReplayBad, ordB: ordBReplayBad } = await makeMixedOrder("RPBD", "prov-rpbd@example.com");
+        await w.db.update(orders).set({ taxProvider: "stripe_tax", taxAccountId }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderReplayBad.id)));
+        w.stripe.failReverseTax = true;
+        try {
+          await w.ok("POST", `/orders/${orderReplayBad.id}/refunds`, {
+            refundLineItems: [{ lineItemId: ordBReplayBad.id, quantity: 1 }],
+            reason: "Durable replay mismatch test",
+          }, 201);
+        } finally {
+          w.stripe.failReverseTax = false;
+        }
+        const replayDisagreeStripe = withReverseTax(async (_tx, _amt, _ref, _key, _opts, lines) => ({
+          id: "taxrev_replay_bad_1",
+          lines: (lines ?? []).map((l) => ({ reference: l.reference, amountMinor: l.amountMinor - 150, taxMinor: l.taxMinor + 150 })),
+          taxMinor: (lines ?? []).reduce((s, l) => s + l.taxMinor, 0) + 150,
+          providerBreakdownVerified: true,
+        }));
+        await assert.rejects(
+          () => withOrg(orgId, () => reverseRefundTax(w.db, replayDisagreeStripe, orgId, orderReplayBad.id)),
+          TaxReconciliationError,
+        );
+        const replayBadRefunds = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderReplayBad.id)));
+        for (const r of replayBadRefunds) {
+          const strippedLegs = (r.taxReversalLegs ?? []).map(({ sourceEditId, transaction, amountMinor, paymentIntent }) => ({
+            sourceEditId,
+            transaction,
+            amountMinor,
+            ...(paymentIntent !== undefined ? { paymentIntent } : {}),
+          }));
+          await w.db.update(refunds).set({ taxReversalId: null, taxReversalLegs: strippedLegs })
+            .where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
+        }
+        await w.db.update(orders).set({ attentionReason: null }).where(and(eq(orders.orgId, orgId), eq(orders.id, orderReplayBad.id)));
+        await assert.rejects(
+          () => withOrg(orgId, () => reverseRefundTax(w.db, throwingStripe, orgId, orderReplayBad.id)),
+          TaxReconciliationError,
+        );
+        const replayedBadAfter = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderReplayBad.id)));
+        const replayedBadLeg = (replayedBadAfter.flatMap((r) => r.taxReversalLegs ?? []) as Array<{ reversalId?: string; needsReconciliation?: boolean; providerBreakdownVerified?: boolean; lines?: Array<{ taxMinor: number }> }>)
+          .find((l) => l.reversalId === "taxrev_replay_bad_1");
+        assert.ok(replayedBadLeg, "durable mismatch replay must restore reversalId from receipt_snapshot");
+        assert.equal(replayedBadLeg.needsReconciliation, true);
+        assert.equal(replayedBadLeg.providerBreakdownVerified, true);
+        assert.ok(replayedBadLeg.lines?.some((l) => l.taxMinor === 150));
+        const [replayedOrderBad] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, orderReplayBad.id)));
+        assert.match(replayedOrderBad.attentionReason ?? "", /reconciliation required/);
+
+        // Case 5 (H5-2): Multi-leg flat/shipping reversals compare summed provider tax across legs instead of false-mismatching leg 0 against total refund.taxMinor.
+        const multiOkOrder = await w.place([{ variant: w.shop.A, quantity: 1 }], { tax: 300 });
+        const multiOkRefundId = randomUUIDv7();
+        await w.db.insert(refunds).values({
+          orgId,
+          id: multiOkRefundId,
+          orderId: multiOkOrder.id,
+          amountMinor: 3300n,
+          shippingMinor: 0n,
+          taxMinor: 300n,
+          status: "succeeded",
+          taxReversalId: null,
+          taxReversalLegs: [
+            { sourceEditId: null, transaction: "tax_sale_multi_ok_0", amountMinor: "1100" },
+            { sourceEditId: null, transaction: "tax_sale_multi_ok_1", amountMinor: "2200" },
+          ],
+        });
+        const multiOkStripe = withReverseTax(async (tx) => {
+          if (tx === "tax_sale_multi_ok_0") {
+            return {
+              id: "taxrev_multi_ok_0",
+              lines: [{ reference: "a", amountMinor: 1000, taxMinor: 100 }],
+              taxMinor: 100,
+              providerBreakdownVerified: true,
+            };
+          }
+          return {
+            id: "taxrev_multi_ok_1",
+            lines: [{ reference: "b", amountMinor: 2000, taxMinor: 200 }],
+            taxMinor: 200,
+            providerBreakdownVerified: true,
+          };
+        });
+        await withOrg(orgId, () => reverseRefundTax(w.db, multiOkStripe, orgId, multiOkOrder.id));
+        const [multiOkRefundAfter] = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.id, multiOkRefundId)));
+        assert.equal(multiOkRefundAfter.taxReversalId, "taxrev_multi_ok_1");
+        assert.equal(multiOkRefundAfter.taxReversalLegs?.every((l) => l.reversalId && !l.needsReconciliation), true);
+        const [multiOkOrderAfter] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, multiOkOrder.id)));
+        assert.equal(multiOkOrderAfter.attentionReason, null);
+
+        // Multi-leg flat/shipping mismatch: leg 0 (100) + leg 1 (250) = 350 !== 300 -> flags reconciliation required & throws!
+        const multiBadOrder = await w.place([{ variant: w.shop.A, quantity: 1 }], { tax: 300 });
+        const multiBadRefundId = randomUUIDv7();
+        await w.db.insert(refunds).values({
+          orgId,
+          id: multiBadRefundId,
+          orderId: multiBadOrder.id,
+          amountMinor: 3300n,
+          shippingMinor: 0n,
+          taxMinor: 300n,
+          status: "succeeded",
+          taxReversalId: null,
+          taxReversalLegs: [
+            { sourceEditId: null, transaction: "tax_sale_multi_bad_0", amountMinor: "1100" },
+            { sourceEditId: null, transaction: "tax_sale_multi_bad_1", amountMinor: "2200" },
+          ],
+        });
+        const multiBadStripe = withReverseTax(async (tx) => {
+          if (tx === "tax_sale_multi_bad_0") {
+            return {
+              id: "taxrev_multi_bad_0",
+              lines: [{ reference: "a", amountMinor: 1000, taxMinor: 100 }],
+              taxMinor: 100,
+              providerBreakdownVerified: true,
+            };
+          }
+          return {
+            id: "taxrev_multi_bad_1",
+            lines: [{ reference: "b", amountMinor: 1950, taxMinor: 250 }],
+            taxMinor: 250,
+            providerBreakdownVerified: true,
+          };
+        });
+        await assert.rejects(
+          () => withOrg(orgId, () => reverseRefundTax(w.db, multiBadStripe, orgId, multiBadOrder.id)),
+          TaxReconciliationError,
+        );
+        const [multiBadRefundAfter] = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.id, multiBadRefundId)));
+        assert.equal(multiBadRefundAfter.taxReversalId, null);
+        assert.equal(multiBadRefundAfter.taxReversalLegs?.every((l) => l.reversalId && l.needsReconciliation === true), true);
+        const [multiBadOrderAfter] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, multiBadOrder.id)));
+        assert.match(multiBadOrderAfter.attentionReason ?? "", /returned 350 tax \(expected 300\)/);
       } finally {
         await settleBackgroundEmails();
         await w.done();

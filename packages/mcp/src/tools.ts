@@ -155,6 +155,13 @@ const FINANCIAL_SETTLED_STATUSES = new Set([
 ]);
 const CAPTURE_SETTLED_FINANCIAL_STATUSES = new Set(["paid", "partially_paid", "captured", "settled"]);
 const VOID_SETTLED_FINANCIAL_STATUSES = new Set(["voided", "refunded"]);
+const RECONCILIATION_RESOLVED_STATES = new Set(["confirmed", "refused"]);
+const MONEY_MOVING_APPROVAL_ACTIONS = new Set([
+  "cm.payment.refund",
+  "cm.payment.reconciliation_resolve",
+  "cm.orders.capture",
+  "cm.orders.void",
+]);
 const SETTLED_STATUSES = new Set([
   ...FINANCIAL_SETTLED_STATUSES, "executed", "applied", "active", "draft", "archived", "open", "closed",
   "cancelled", "canceled", "partially_refunded", "fulfilled", "unfulfilled", "approved", "declined",
@@ -203,6 +210,8 @@ const isReconciliationResolveAction = (action: string): boolean => action === "c
 const isCaptureAction = (action: string): boolean => action === "cm.orders.capture";
 const isVoidAction = (action: string): boolean => action === "cm.orders.void";
 const isOrderCancelAction = (action: string): boolean => action === "cm.order.cancel";
+const isMoneyMovingApprovalAction = (action: string): boolean =>
+  MONEY_MOVING_APPROVAL_ACTIONS.has(action) || isRefundAction(action);
 
 type ScanContext = "root" | "wrapper" | "financial" | "async" | "order" | "other";
 
@@ -306,7 +315,15 @@ function scanPayload(root: Record<string, unknown>, action: string): PayloadScan
 
     if (ctx === "root" || ctx === "wrapper" || ctx === "financial" || ctx === "async") {
       inspectStatusValue(obj.status, `${prefix}status`, ctx, false);
-      inspectStatusValue(obj.state, `${prefix}state`, ctx, false);
+      const isResolvedReconRefused = reconAction
+        && lowerString(obj.state) === "refused"
+        && obj.ok === true
+        && obj.resolved === true
+        && lowerString(obj.resolutionStatus) === "resolved"
+        && obj.nextDueAt === null;
+      if (!isResolvedReconRefused) {
+        inspectStatusValue(obj.state, `${prefix}state`, ctx, false);
+      }
     } else if (ctx === "order") {
       const orderStatus = lowerString(obj.status);
       if (orderStatus && FAILED_STATUSES.has(orderStatus)) noteRefused(`${prefix}status=${orderStatus}`);
@@ -426,23 +443,30 @@ function checkRefundPositiveProof(body: Record<string, unknown>): string | null 
     return null;
   }
 
-  if (body.ok === true) return null;
   const topId = entityIdOf(body, ["refundId", "providerRefundId"]);
   const topStatus = lowerString(body.status);
   if (topId && topStatus && FINANCIAL_SETTLED_STATUSES.has(topStatus)) return null;
-  return "missing settled refund entity or explicit ok=true";
+  return "missing settled refund entity";
 }
 
 function checkReconciliationResolvePositiveProof(body: Record<string, unknown>): string | null {
   const target = wrapperObjectsOf(body).find((c) => "resolutionStatus" in c || "resolved" in c || "operationId" in c) ?? body;
   if (target.ok !== true) return "reconciliation response missing ok=true";
   if (!nonEmptyString(target.operationId)) return "reconciliation response missing operationId";
+  if (!nonEmptyString(target.resolution)) return "reconciliation response missing resolution";
+  const state = lowerString(target.state);
+  if (!state || !RECONCILIATION_RESOLVED_STATES.has(state)) {
+    return `reconciliation state=${state ?? "missing"}`;
+  }
   if (target.resolved !== true) return "reconciliation response resolved is not true";
   if (lowerString(target.resolutionStatus) !== "resolved") {
     return `reconciliation resolutionStatus=${lowerString(target.resolutionStatus) ?? "missing"}`;
   }
-  if (target.nextDueAt !== null && target.nextDueAt !== undefined) {
-    return "reconciliation response still has nextDueAt scheduled";
+  if (!("providerStatus" in target) || (target.providerStatus !== null && typeof target.providerStatus !== "string")) {
+    return "reconciliation response missing providerStatus";
+  }
+  if (!("nextDueAt" in target) || target.nextDueAt !== null) {
+    return "reconciliation response nextDueAt must be null";
   }
   return null;
 }
@@ -493,7 +517,6 @@ function checkCaptureOrVoidPositiveProof(body: Record<string, unknown>, kind: "c
     return null;
   }
 
-  if (body.ok === true) return null;
   return `missing settled ${kind} entity or order financialStatus`;
 }
 
@@ -508,7 +531,6 @@ function checkOrderCancelPositiveProof(body: Record<string, unknown>): string | 
     if (nonEmptyString(c.order.cancelledAt)) return null;
     return `order.status=${orderStatus ?? "missing"}`;
   }
-  if (body.ok === true) return null;
   const topStatus = lowerString(body.status);
   if (topStatus && CANCELLED_STATUSES.has(topStatus)) return null;
   return "missing cancelled order confirmation";
@@ -726,6 +748,125 @@ function shopifyProfileTool(preview: () => Promise<EngineAnswer>): Tool {
   };
 }
 
+function classifyOutcomeSummary(
+  action: string,
+  summary: Record<string, unknown>,
+): { outcome: "applied" | "pending" | "refused" | "uncertain"; next?: string } {
+  const httpStatus = typeof summary.httpStatus === "number" ? summary.httpStatus : null;
+  const status = lowerString(summary.status);
+  const state = lowerString(summary.state);
+  const effectiveStatus = status ?? state;
+  const resolutionStatus = lowerString(summary.resolutionStatus);
+  const resolved = typeof summary.resolved === "boolean" ? summary.resolved : null;
+  const hasNextDueAt = summary.nextDueAt !== null && summary.nextDueAt !== undefined;
+  const reconAction = isReconciliationResolveAction(action);
+  const cancelAction = isCancelAction(action);
+  const declineAction = isDeclineAction(action);
+
+  if (httpStatus !== null) {
+    if (httpStatus >= 500 || httpStatus === 408) {
+      return {
+        outcome: "uncertain",
+        next: `The approval is marked executed, but the recorded HTTP status is ${httpStatus}. Inspect the underlying order or payment operation before assuming completion.`,
+      };
+    }
+    if (httpStatus >= 400) {
+      return { outcome: "refused" };
+    }
+  }
+
+  if (resolutionStatus && FAILED_STATUSES.has(resolutionStatus)) {
+    return { outcome: "refused" };
+  }
+
+  const isResolvedReconRefused = reconAction
+    && effectiveStatus === "refused"
+    && resolved === true
+    && (resolutionStatus === null || resolutionStatus === "resolved")
+    && !hasNextDueAt;
+
+  if (effectiveStatus) {
+    if (FAILED_STATUSES.has(effectiveStatus) && !isResolvedReconRefused) {
+      return { outcome: "refused" };
+    }
+    if (DECLINED_STATUSES.has(effectiveStatus) && !declineAction) {
+      return { outcome: "refused" };
+    }
+    if (CANCELLED_STATUSES.has(effectiveStatus) && !cancelAction) {
+      return { outcome: "refused" };
+    }
+  }
+
+  if (
+    httpStatus === 202
+    || resolved === false
+    || hasNextDueAt
+    || (resolutionStatus !== null && resolutionStatus !== "resolved")
+    || (effectiveStatus !== null && PENDING_STATUSES.has(effectiveStatus))
+  ) {
+    return {
+      outcome: "pending",
+      next: "The approved action ran, but settlement or downstream processing is still pending. Inspect the resource or reconciliation queue before assuming completion.",
+    };
+  }
+
+  if (effectiveStatus === "unknown") {
+    return {
+      outcome: "uncertain",
+      next: "The approval is marked executed, but the execution summary reports an unknown status. Inspect the underlying order or payment operation.",
+    };
+  }
+
+  if (reconAction) {
+    const validResolvedState = effectiveStatus === null || RECONCILIATION_RESOLVED_STATES.has(effectiveStatus);
+    if (resolved === true && resolutionStatus === "resolved" && !hasNextDueAt && validResolvedState) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm resolved reconciliation completion. Inspect the underlying payment operation.`,
+    };
+  }
+
+  if (isRefundAction(action)) {
+    if (effectiveStatus && FINANCIAL_SETTLED_STATUSES.has(effectiveStatus)) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a settled refund. Inspect the underlying order and refund.`,
+    };
+  }
+
+  if (isCaptureAction(action)) {
+    if (effectiveStatus && (FINANCIAL_SETTLED_STATUSES.has(effectiveStatus) || CAPTURE_SETTLED_FINANCIAL_STATUSES.has(effectiveStatus))) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a settled capture. Inspect the underlying order.`,
+    };
+  }
+
+  if (isVoidAction(action)) {
+    if (effectiveStatus && (FINANCIAL_SETTLED_STATUSES.has(effectiveStatus) || VOID_SETTLED_FINANCIAL_STATUSES.has(effectiveStatus))) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a settled void. Inspect the underlying order.`,
+    };
+  }
+
+  if (effectiveStatus && !SETTLED_STATUSES.has(effectiveStatus)) {
+    return {
+      outcome: "uncertain",
+      next: `The approval is marked executed, but the execution summary status (${effectiveStatus}) is unverified.`,
+    };
+  }
+  return { outcome: "applied" };
+}
+
 function classifyExecutedApprovalOutcome(
   action: string,
   outcome: unknown,
@@ -748,10 +889,17 @@ function classifyExecutedApprovalOutcome(
     if (scan.uncertain && !uncertainReason) uncertainReason = scan.uncertain;
   }
 
-  if (pendingReason) {
+  const outcomeObj = isPlainObject(outcome) ? outcome : null;
+  const summaryObj = outcomeObj && isPlainObject(outcomeObj.summary) ? outcomeObj.summary : null;
+  const summaryClassification = summaryObj ? classifyOutcomeSummary(action, summaryObj) : null;
+  if (summaryClassification?.outcome === "refused") {
+    return { outcome: "refused" };
+  }
+
+  if (pendingReason || summaryClassification?.outcome === "pending") {
     return {
       outcome: "pending",
-      next: "The approved action ran, but settlement or downstream processing is still pending. Inspect the resource or reconciliation queue before assuming completion.",
+      next: summaryClassification?.next ?? "The approved action ran, but settlement or downstream processing is still pending. Inspect the resource or reconciliation queue before assuming completion.",
     };
   }
 
@@ -771,9 +919,10 @@ function classifyExecutedApprovalOutcome(
   };
 
   const hasDetailedTopResult = isPlainObject(topResult);
-  const outcomeObj = isPlainObject(outcome) ? outcome : null;
   const hasDetailedOutcome = outcomeObj !== null && (
-    "detail" in outcomeObj || "body" in outcomeObj || Object.keys(outcomeObj).some((k) => k !== "ok")
+    "detail" in outcomeObj
+    || "body" in outcomeObj
+    || Object.keys(outcomeObj).some((k) => k !== "ok" && k !== "summary")
   );
 
   if (hasDetailedTopResult || hasDetailedOutcome) {
@@ -791,7 +940,21 @@ function classifyExecutedApprovalOutcome(
         next: "The approval is marked executed, but the execution result lacked a verified success payload.",
       };
     }
+    if (summaryClassification?.outcome === "uncertain") {
+      return summaryClassification;
+    }
     return { outcome: "applied" };
+  }
+
+  if (summaryClassification !== null) {
+    return summaryClassification;
+  }
+
+  if (isMoneyMovingApprovalAction(action)) {
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the engine returned no execution summary or detail. Inspect the underlying order or payment operation before assuming completion.`,
+    };
   }
 
   if (outcomeObj?.ok === true) return { outcome: "applied" };

@@ -34,14 +34,17 @@ import { pollBraintreeTransactions } from "./braintree-poller.ts";
 import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
 import { FakeBraintree } from "./fake-braintree.ts";
 import { FakePayPal } from "./fake-paypal.ts";
+import { pollGatewayOperations } from "./gateway-replay.ts";
 import {
   createPayPalGateway,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
   paypalOperationDigest,
+  paypalRefundAttemptCustomId,
   paypalRequestSnapshotId,
   RECONCILED_REFUND_FAILED_ERROR,
   RECONCILED_REFUND_PENDING_ERROR,
+  RECONCILED_VOID_PENDING_ERROR,
 } from "./paypal-adapter.ts";
 import { PayPalClient } from "./paypal-client.ts";
 import type { PaymentGatewayPort } from "./port.ts";
@@ -3241,4 +3244,723 @@ test("PG18: P1-2 bind_candidate, confirm, and refund_or_void return honest autho
   assert.equal(btBindFailed.json?.resolved, false);
   assert.equal(btBindFailed.json?.providerStatus, "failed");
   assert.equal(btBindFailed.json?.nextDueAt, null);
+});
+
+test("PG18: H1, M1, L3 & L4 timed-out reversal attempt 1 failing unlocks _a2 without 409 wedge, sibling prefixes op_1/op_10 never collide, claim rows never wake pollers, void timeout uses distinct code, and orphan claim parses real attempt", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_h1_m1_l3_l4");
+  const addr = { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", firstName: "Sam", lastName: "Buyer" };
+
+  async function seedPayPalConfirmedWithKey(email: string, customConfirmKey?: string) {
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], email, addr);
+    const html = await (await f.checkoutApp.request(`/checkouts/cn/${cart.token}?key=${cart.key}`)).text();
+    const sessId = /data-session-id="([^"]+)"/.exec(html)![1];
+    const [chk] = await f.adminDb.select().from(checkouts)
+      .where(and(eq(checkouts.orgId, f.shopA.orgId), eq(checkouts.providerSessionId, sessId)));
+    assert.ok(chk);
+    f.fakePayPal.approve(sessId);
+    const defaultKey = `paypal_confirm_${chk.id}`;
+    const confirmKey = customConfirmKey ?? defaultKey;
+    const paid = await f.makePayPalGateway().confirm({ key: confirmKey, sessionId: sessId, token: sessId }, call);
+    assert.ok(paid.ok && paid.value.paymentId);
+    const opId = encodeOperationId({
+      kind: "op",
+      provider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: confirmKey,
+    });
+    return { chk, sessId, confirmKey, opId, captureId: paid.value.paymentId };
+  }
+
+  // H1(a): Attempt 1 times out -> claim becomes unknown -> attempt 1 fails at provider -> attempt 2 (_a2) succeeds instead of wedging with 409!
+  const wedgeCase = await seedPayPalConfirmedWithKey("h1-wedge@example.org");
+  const a1Key = reversalOperationKey("recon_refund", wedgeCase.confirmKey, 1);
+  const a2Key = reversalOperationKey("recon_refund", wedgeCase.confirmKey, 2);
+  const a1ClaimKey = reversalClaimKey(a1Key);
+  const a2ClaimKey = reversalClaimKey(a2Key);
+  const realPp = f.makePayPalGateway();
+
+  let a1FailedAtProvider = false;
+  let issuedKeys: string[] = [];
+  f.registerGatewayOverride(f.ppMerchant.id, {
+    ...realPp,
+    async refund(
+      p: Parameters<PaymentGatewayPort["refund"]>[0],
+      o: Parameters<PaymentGatewayPort["refund"]>[1],
+    ) {
+      issuedKeys.push(p.key);
+      if (p.key === a1Key) {
+        // Persist child attempt row in unknown state, then time out!
+        await f.adminDb.insert(providerOperations).values({
+          orgId: f.shopA.orgId,
+          paymentProvider: "paypal",
+          providerAccountId: f.ppRoute.accountId,
+          merchantAccountId: f.ppRoute.merchantAccountId,
+          operationKey: a1Key,
+          operation: "refund",
+          requestDigest: paypalOperationDigest(f.ppRoute, "refund", a1Key, {
+            paymentId: p.paymentId,
+            amount: { currency: p.amount.currency, minor: String(p.amount.minor) },
+          }),
+          state: "unknown",
+          remoteId: null,
+          nextDueAt: new Date(f.now()),
+          createdAt: new Date(f.now()),
+          updatedAt: new Date(f.now()),
+        }).onConflictDoNothing();
+        return { ok: false as const, error: { kind: "retryable" as const, code: "timeout" as const, outcome: "unknown" as const } };
+      }
+      return realPp.refund(p, o);
+    },
+    async findOperation(key: string, o: Parameters<PaymentGatewayPort["findOperation"]>[1]) {
+      if (key === a1Key && a1FailedAtProvider) {
+        return {
+          ok: true as const,
+          value: {
+            id: "PP_A1_FAILED",
+            paymentId: wedgeCase.captureId,
+            amount: { currency: "CAD", minor: wedgeCase.chk.totalMinor! },
+            status: "failed" as const,
+          },
+        };
+      }
+      return realPp.findOperation(key, o);
+    },
+  } as unknown as PaymentGatewayPort);
+
+  const a1TimeoutRes = await f.requestRecon(f.shopA.orgId, `/${wedgeCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Attempt 1 timeout" }),
+  });
+  assert.equal(a1TimeoutRes.status, 502, a1TimeoutRes.text);
+  const [a1ClaimUnknown] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, a1ClaimKey)));
+  assert.equal(a1ClaimUnknown.state, "unknown");
+  assert.equal(a1ClaimUnknown.operation, REVERSAL_CLAIM_OPERATION);
+  assert.ok(a1ClaimUnknown.nextDueAt !== null);
+
+  // M1: Claim row with nextDueAt <= now MUST NEVER wake pollPayPalOperations (claim stays untouched with lastErrorCode === null).
+  let claimPolledByPayPal = false;
+  await pollPayPalOperations(f.appDb, {
+    ...realPp,
+    async findOperation(key: string, o: Parameters<PaymentGatewayPort["findOperation"]>[1]) {
+      if (key === a1ClaimKey) claimPolledByPayPal = true;
+      return realPp.findOperation(key, o);
+    },
+  } as unknown as PaymentGatewayPort, new Date(Date.now() + 60_000));
+  assert.equal(claimPolledByPayPal, false, "M1: pollPayPalOperations must NEVER poll REVERSAL_CLAIM_OPERATION rows");
+  const [a1ClaimAfterPoll] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, a1ClaimKey)));
+  assert.equal(a1ClaimAfterPoll.lastErrorCode, null, "M1: pollPayPalOperations must NEVER rewrite claim lastErrorCode");
+
+  // M1 (gateway-replay): Claim row on NMI/Authorize.Net route MUST NEVER wake pollGatewayOperations.
+  const [nmiAccount] = await f.adminDb.insert(paymentAccounts).values({
+    orgId: f.shopA.orgId,
+    id: randomUUIDv7(),
+    paymentProvider: "nmi",
+    merchantRef: "nmi_m1_acct",
+    authMode: "byok",
+    live: false,
+    accepting: true,
+    chargesEnabled: true,
+  }).returning();
+  const nmiMerchant = await withOrg(f.shopA.orgId, () => registerMerchantAccount(f.adminDb, f.shopA.orgId, {
+    providerAccountId: nmiAccount.id,
+    externalRef: "nmi_m1_merch",
+    currency: "CAD",
+    isDefault: false,
+  }));
+  const nmiClaimKey = reversalClaimKey("recon_refund_nmi_op_1");
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "nmi",
+    providerAccountId: nmiAccount.id,
+    merchantAccountId: nmiMerchant.id,
+    operationKey: nmiClaimKey,
+    operation: REVERSAL_CLAIM_OPERATION,
+    requestDigest: digest(["nmi", "claim", nmiClaimKey]),
+    state: "unknown",
+    nextDueAt: new Date(f.now() - 10_000),
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  let nmiClaimPolled = false;
+  await pollGatewayOperations(f.appDb, {
+    route: { orgId: f.shopA.orgId, paymentProvider: "nmi", accountId: nmiAccount.id, merchantAccountId: nmiMerchant.id, live: false },
+    async findOperation(key: string) {
+      if (key === nmiClaimKey) nmiClaimPolled = true;
+      return { ok: true as const, value: null };
+    },
+  } as unknown as PaymentGatewayPort, new Date(Date.now() + 60_000), () => false);
+  assert.equal(nmiClaimPolled, false, "M1: pollGatewayOperations must NEVER poll REVERSAL_CLAIM_OPERATION rows");
+
+  // Now attempt 1 fails at provider -> retry refund_or_void MUST retire attempt 1 & its claim atomically and succeed with _a2!
+  a1FailedAtProvider = true;
+  const a2OkRes = await f.requestRecon(f.shopA.orgId, `/${wedgeCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Attempt 2 after attempt 1 timeout failed" }),
+  });
+  f.registerGatewayOverride(f.ppMerchant.id, null);
+  assert.equal(a2OkRes.status, 200, a2OkRes.text);
+  assert.equal(a2OkRes.json?.state, "refused");
+  assert.equal(a2OkRes.json?.resolutionStatus, "resolved");
+  assert.equal(a2OkRes.json?.resolved, true);
+  assert.deepEqual(issuedKeys, [a1Key, a2Key]);
+
+  const [a1ChildAfter] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, a1Key)));
+  const [a1ClaimAfter] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, a1ClaimKey)));
+  const [a2ClaimAfter] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, a2ClaimKey)));
+  assert.equal(a1ChildAfter.state, "refused");
+  assert.equal(a1ChildAfter.nextDueAt, null);
+  assert.equal(a1ClaimAfter.state, "refused", "H1: attempt 1 claim MUST be atomically marked refused when retiring priorFailedKey");
+  assert.equal(a1ClaimAfter.nextDueAt, null);
+  assert.equal(a2ClaimAfter.state, "confirmed");
+  assert.equal(a2ClaimAfter.nextDueAt, null);
+
+  // H1(b): Sibling op key prefix (op_1 vs op_10 and op_1_other) NEVER collides on recon_claim_*!
+  const siblingCase = await seedPayPalConfirmedWithKey("h1-sibling@example.org", "op_1");
+  const futureLease = new Date(Date.now() + 300_000);
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: reversalClaimKey(reversalOperationKey("recon_refund", "op_10", 1)),
+      operation: REVERSAL_CLAIM_OPERATION,
+      requestDigest: digest(["sibling", "op_10"]),
+      state: "sent",
+      leaseUntil: futureLease,
+      nextDueAt: new Date(f.now()),
+      createdAt: new Date(f.now()),
+      updatedAt: new Date(f.now()),
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: reversalClaimKey(reversalOperationKey("recon_refund", "op_1_other", 1)),
+      operation: REVERSAL_CLAIM_OPERATION,
+      requestDigest: digest(["sibling", "op_1_other"]),
+      state: "sent",
+      leaseUntil: futureLease,
+      nextDueAt: new Date(f.now()),
+      createdAt: new Date(f.now()),
+      updatedAt: new Date(f.now()),
+    },
+  ]);
+  const siblingRes = await f.requestRecon(f.shopA.orgId, `/${siblingCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "op_1 must never collide with op_10 or op_1_other claims" }),
+  });
+  assert.equal(siblingRes.status, 200, siblingRes.text);
+  assert.equal(siblingRes.json?.resolved, true);
+
+  // L3: Void reversal timeout sets RECONCILED_VOID_PENDING_ERROR (not RECONCILED_REFUND_PENDING_ERROR) and poller settles recon_void_* + retires claim!
+  const voidCase = await seedPayPalConfirmedWithKey("l3-void@example.org");
+  const voidKey = reversalOperationKey("recon_void", voidCase.confirmKey, 1);
+  const voidClaimKey = reversalClaimKey(voidKey);
+  let voidedAtProvider = false;
+  f.registerGatewayOverride(f.ppMerchant.id, {
+    ...realPp,
+    async retrievePayment(id: string) {
+      return {
+        ok: true as const,
+        value: {
+          state: voidedAtProvider ? ("voided" as const) : ("authorized" as const),
+          amount: { currency: "CAD", minor: voidCase.chk.totalMinor! },
+          sessionId: voidCase.sessId,
+          paymentId: id,
+          chargeId: null,
+          checkoutId: voidCase.chk.id,
+        },
+      };
+    },
+    async void() {
+      return { ok: false as const, error: { kind: "retryable" as const, code: "timeout" as const, outcome: "unknown" as const } };
+    },
+  } as unknown as PaymentGatewayPort);
+  const voidTimeoutRes = await f.requestRecon(f.shopA.orgId, `/${voidCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Void timeout L3 test" }),
+  });
+  f.registerGatewayOverride(f.ppMerchant.id, null);
+  assert.equal(voidTimeoutRes.status, 502, voidTimeoutRes.text);
+  const [voidParentPending] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, voidCase.confirmKey)));
+  assert.equal(voidParentPending.lastErrorCode, RECONCILED_VOID_PENDING_ERROR, "L3: void timeout must use RECONCILED_VOID_PENDING_ERROR");
+  assert.notEqual(voidParentPending.lastErrorCode, RECONCILED_REFUND_PENDING_ERROR);
+  // Once PayPal shows authorization voided, poller settles parent & retires recon_claim_recon_void_*!
+  voidedAtProvider = true;
+  const ppForVoidPoll = f.makePayPalGateway();
+  await f.adminDb.update(providerOperations).set({ nextDueAt: new Date(f.now() - 10_000) })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, voidCase.confirmKey)));
+  const voidCapture = f.fakePayPal.captures.get(voidCase.captureId);
+  if (voidCapture) voidCapture.status = "VOIDED";
+  await pollPayPalOperations(f.appDb, ppForVoidPoll, new Date(Date.now() + 60_000));
+  const [voidParentDone] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, voidCase.confirmKey)));
+  const [voidClaimDone] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, voidClaimKey)));
+  assert.equal(voidParentDone.state, "refused");
+  assert.equal(voidParentDone.lastErrorCode, "reconciled_voided");
+  assert.equal(voidClaimDone.state, "confirmed");
+  assert.equal(voidClaimDone.nextDueAt, null);
+
+  // L4: Orphan claim for _a2 resolves with parsed attempt number 2 (not hardcoded 1)!
+  const orphanCase = await seedPayPalConfirmedWithKey("l4-orphan@example.org");
+  const orphanA1 = reversalOperationKey("recon_refund", orphanCase.confirmKey, 1);
+  const orphanA2 = reversalOperationKey("recon_refund", orphanCase.confirmKey, 2);
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: orphanA1,
+      operation: "refund",
+      requestDigest: digest(["l4", orphanA1]),
+      state: "refused",
+      lastErrorCode: "reconciled_failed",
+      createdAt: new Date(f.now() - 20_000),
+      updatedAt: new Date(f.now() - 20_000),
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: reversalClaimKey(orphanA2),
+      operation: REVERSAL_CLAIM_OPERATION,
+      requestDigest: digest(["l4", "claim", orphanA2]),
+      state: "unknown",
+      remoteId: orphanCase.captureId,
+      nextDueAt: new Date(f.now()),
+      createdAt: new Date(f.now() - 10_000),
+      updatedAt: new Date(f.now() - 10_000),
+    },
+  ]);
+  f.registerGatewayOverride(f.ppMerchant.id, {
+    ...realPp,
+    async findOperation(key: string) {
+      if (key === orphanA2) {
+        return {
+          ok: true as const,
+          value: {
+            id: "PP_ORPHAN_A2_OK",
+            paymentId: orphanCase.captureId,
+            amount: { currency: "CAD", minor: orphanCase.chk.totalMinor! },
+            status: "succeeded" as const,
+          },
+        };
+      }
+      return { ok: true as const, value: null };
+    },
+  } as unknown as PaymentGatewayPort);
+  const orphanIdemKey = randomUUID();
+  const orphanRes = await f.requestRecon(f.shopA.orgId, `/${orphanCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: orphanIdemKey,
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Resolve orphan _a2 claim" }),
+  });
+  f.registerGatewayOverride(f.ppMerchant.id, null);
+  assert.equal(orphanRes.status, 200, orphanRes.text);
+  assert.equal(orphanRes.json?.providerReferenceId, "PP_ORPHAN_A2_OK");
+  const allAuditSnaps = await f.adminDb.select().from(paymentSnapshots).where(eq(paymentSnapshots.orgId, f.shopA.orgId));
+  const orphanAudit = allAuditSnaps.find((s) => (s.money as Record<string, unknown>)?.providerReferenceId === "PP_ORPHAN_A2_OK");
+  assert.equal((orphanAudit?.money as Record<string, unknown>)?.reversalAttempt, 2, "L4: orphan _a2 claim MUST record parsed attempt number 2");
+});
+
+test("PG18: H4 & M3 reject cross-refund mark_failed reuse (two $20 refunds on $100 capture) and require ownership + DB uniqueness on unbound confirm", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_h4_m3");
+
+  // H4 (PayPal): One $100 capture, two $20 partial refunds: Refund 1 failed as RF_FAIL, Refund 2 timed out (remoteId = null).
+  // Calling mark_failed on Refund 2 with RF_FAIL MUST be rejected (409)!
+  const ppOrder = await f.placePayPalOrder(10_000n);
+  const ppRef1Key = randomUUID();
+  const ppRef2Key = randomUUID();
+  f.fakePayPal.nextRefundStatus = "FAILED";
+  const ppRef1Res = await f.makePayPalGateway().refund({
+    key: ppRef1Key,
+    paymentId: ppOrder.captureId,
+    amount: { currency: "CAD", minor: 2_000n },
+  }, call);
+  assert.ok(ppRef1Res.ok && ppRef1Res.value.status === "failed");
+  const rfFailId = ppRef1Res.value.id;
+
+  await f.adminDb.insert(refunds).values([
+    {
+      orgId: f.shopA.orgId,
+      id: ppRef1Key,
+      orderId: ppOrder.orderId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      providerPaymentId: ppOrder.paymentId,
+      providerRefundId: rfFailId,
+      status: "failed",
+      amountMinor: 2_000n,
+      createdAt: new Date(f.now() - 5_000),
+    },
+    {
+      orgId: f.shopA.orgId,
+      id: ppRef2Key,
+      orderId: ppOrder.orderId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      providerPaymentId: ppOrder.paymentId,
+      providerRefundId: null,
+      status: "pending",
+      amountMinor: 2_000n,
+      createdAt: new Date(f.now()),
+    },
+  ]);
+
+  const ppRef2Digest = paypalOperationDigest(f.ppRoute, "refund", ppRef2Key, {
+    paymentId: ppOrder.captureId,
+    amount: { currency: "CAD", minor: "2000" },
+  });
+  await f.adminDb.insert(paymentSnapshots).values({
+    orgId: f.shopA.orgId,
+    id: paypalRequestSnapshotId(ppRef2Digest),
+    money: {
+      operation: "refund",
+      paymentId: ppOrder.captureId,
+      amount: { currency: "CAD", minor: "2000" },
+      customId: paypalRefundAttemptCustomId(ppRef2Key, 1),
+    },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: new Date(f.now()),
+  });
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppRef2Key,
+    operation: "refund",
+    requestDigest: ppRef2Digest,
+    state: "unknown",
+    remoteId: null,
+    nextDueAt: new Date(f.now() + 60_000),
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  const ppRef2OpId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppRef2Key,
+  });
+
+  // Attempt to reuse Refund 1's RF_FAIL to mark Refund 2 failed -> MUST be 409!
+  const crossFailRes = await f.requestRecon(f.shopA.orgId, `/${ppRef2OpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "mark_failed",
+      providerReferenceId: rfFailId,
+      reason: "Operator mistyped Refund 1 RF_FAIL onto Refund 2",
+    }),
+  });
+  assert.equal(crossFailRes.status, 409, crossFailRes.text);
+  const [ppRef2RowAfter] = await f.adminDb.select().from(refunds).where(eq(refunds.id, ppRef2Key));
+  const [ppRef2OpAfter] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, ppRef2Key));
+  assert.equal(ppRef2RowAfter.status, "pending", "H4: Refund 2 MUST remain pending");
+  assert.equal(ppRef2RowAfter.providerRefundId, null);
+  assert.equal(ppRef2OpAfter.state, "unknown");
+  assert.equal(ppRef2OpAfter.remoteId, null);
+
+  // Even if Refund 1's DB rows hadn't stored RF_FAIL yet, RF_FAIL carries Refund 1's custom_id -> STILL rejected (409)!
+  await f.adminDb.update(providerOperations).set({ remoteId: null })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, ppRef1Key)));
+  await f.adminDb.update(refunds).set({ providerRefundId: null })
+    .where(and(eq(refunds.orgId, f.shopA.orgId), eq(refunds.id, ppRef1Key)));
+  const crossTagRes = await f.requestRecon(f.shopA.orgId, `/${ppRef2OpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "mark_failed",
+      providerReferenceId: rfFailId,
+      reason: "RF_FAIL tagged with Refund 1 custom_id must still be rejected on Refund 2",
+    }),
+  });
+  assert.equal(crossTagRes.status, 409, crossTagRes.text);
+
+  // Restore Refund 1 binding and create Refund 2's own correlated failed PayPal refund -> mark_failed succeeds AND persists remoteId & providerRefundId!
+  await f.adminDb.update(providerOperations).set({ remoteId: rfFailId })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, ppRef1Key)));
+  await f.adminDb.update(refunds).set({ providerRefundId: rfFailId })
+    .where(and(eq(refunds.orgId, f.shopA.orgId), eq(refunds.id, ppRef1Key)));
+  const tokRes = await f.fakePayPal.fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+    method: "POST",
+    headers: { authorization: "Basic " + Buffer.from("platform:test-only").toString("base64"), "content-type": "application/x-www-form-urlencoded" },
+    body: "grant_type=client_credentials",
+  });
+  const ppToken = (await tokRes.json() as { access_token: string }).access_token;
+  const ppAssertion = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url") + "."
+    + Buffer.from(JSON.stringify({ iss: "platform", payer_id: "PP_RECON_SELLER" })).toString("base64url") + ".";
+  f.fakePayPal.nextRefundStatus = "FAILED";
+  const ownFailRes = await f.fakePayPal.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${ppOrder.captureId}/refund`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ppToken}`,
+      "paypal-auth-assertion": ppAssertion,
+      "paypal-request-id": "pp-h4-own-fail-" + randomUUID(),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ amount: { currency_code: "CAD", value: "20.00" }, custom_id: paypalRefundAttemptCustomId(ppRef2Key, 1) }),
+  });
+  assert.equal(ownFailRes.status, 201);
+  const ownFailId = (await ownFailRes.json() as { id: string }).id;
+  const ownMarkFail = await f.requestRecon(f.shopA.orgId, `/${ppRef2OpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "mark_failed",
+      providerReferenceId: ownFailId,
+      reason: "Refund 2 own correlated failure",
+    }),
+  });
+  assert.equal(ownMarkFail.status, 200, ownMarkFail.text);
+  const [ppRef2BoundRow] = await f.adminDb.select().from(refunds).where(eq(refunds.id, ppRef2Key));
+  const [ppRef2BoundOp] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, ppRef2Key));
+  assert.equal(ppRef2BoundRow.status, "failed");
+  assert.equal(ppRef2BoundRow.providerRefundId, ownFailId, "H4: mark_failed must persist providerRefundId when bound");
+  assert.equal(ppRef2BoundOp.state, "refused");
+  assert.equal(ppRef2BoundOp.remoteId, ownFailId, "H4: mark_failed must persist remoteId when bound");
+
+  // M3 (PayPal refund confirm): Refund 3 succeeded as RF_OK, Refund 4 timed out (remoteId = null) -> confirm Refund 4 with RF_OK MUST be rejected (409)!
+  const ppRef3Key = randomUUID();
+  const ppRef4Key = randomUUID();
+  f.fakePayPal.nextRefundStatus = "COMPLETED";
+  const ppRef3Ok = await f.makePayPalGateway().refund({
+    key: ppRef3Key,
+    paymentId: ppOrder.captureId,
+    amount: { currency: "CAD", minor: 2_000n },
+  }, call);
+  assert.ok(ppRef3Ok.ok && ppRef3Ok.value.status === "succeeded");
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: ppRef4Key,
+    orderId: ppOrder.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrder.paymentId,
+    providerRefundId: null,
+    status: "pending",
+    amountMinor: 2_000n,
+    createdAt: new Date(f.now()),
+  });
+  const ppRef4Digest = paypalOperationDigest(f.ppRoute, "refund", ppRef4Key, {
+    paymentId: ppOrder.captureId,
+    amount: { currency: "CAD", minor: "2000" },
+  });
+  await f.adminDb.insert(paymentSnapshots).values({
+    orgId: f.shopA.orgId,
+    id: paypalRequestSnapshotId(ppRef4Digest),
+    money: {
+      operation: "refund",
+      paymentId: ppOrder.captureId,
+      amount: { currency: "CAD", minor: "2000" },
+      customId: paypalRefundAttemptCustomId(ppRef4Key, 1),
+    },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: new Date(f.now()),
+  });
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppRef4Key,
+    operation: "refund",
+    requestDigest: ppRef4Digest,
+    state: "unknown",
+    remoteId: null,
+    nextDueAt: new Date(f.now() + 60_000),
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  const ppRef4OpId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppRef4Key,
+  });
+  const crossConfirmPp = await f.requestRecon(f.shopA.orgId, `/${ppRef4OpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: ppRef3Ok.value.id,
+      reason: "Cross-refund confirm attempt on PayPal",
+    }),
+  });
+  assert.equal(crossConfirmPp.status, 409, crossConfirmPp.text);
+
+  // M3 (generic confirm): Unbound Stripe confirm op MUST reject cross-checkout payment reference (409)!
+  const chkA = randomUUID();
+  const chkB = randomUUID();
+  const cartA = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }]);
+  await f.adminDb.insert(checkouts).values({
+    orgId: f.shopA.orgId,
+    id: chkA,
+    cartId: cartA.id,
+    cartVersion: 1,
+    status: "open",
+    currency: "CAD",
+    subtotalMinor: 2500n,
+    totalMinor: 2500n,
+    lines: [],
+    paymentProvider: "stripe",
+    providerAccountId: f.stripeAccount.id,
+    merchantAccountId: f.stripeMerchant.id,
+    providerSessionId: "cs_m3_a",
+    expiresAt: new Date(f.now() + 3600_000),
+    createdAt: new Date(f.now()),
+  });
+  const m3ConfirmKey = `stripe_m3_conf_${chkA}`;
+  const m3Digest = digest(["stripe", "confirm", m3ConfirmKey]);
+  await f.adminDb.insert(paymentSnapshots).values({
+    orgId: f.shopA.orgId,
+    id: m3Digest.slice(0, 32),
+    money: { checkoutId: chkA, sessionId: "cs_m3_a", minor: "2500", currency: "CAD" },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: new Date(f.now()),
+  });
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "stripe",
+    providerAccountId: f.stripeAccount.id,
+    merchantAccountId: f.stripeMerchant.id,
+    operationKey: m3ConfirmKey,
+    operation: "confirm",
+    requestDigest: m3Digest,
+    state: "unknown",
+    remoteId: null,
+    nextDueAt: new Date(f.now()),
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  const m3OpId = encodeOperationId({
+    kind: "op",
+    provider: "stripe",
+    providerAccountId: f.stripeAccount.id,
+    merchantAccountId: f.stripeMerchant.id,
+    operationKey: m3ConfirmKey,
+  });
+  f.registerGatewayOverride(f.stripeMerchant.id, {
+    route: { orgId: f.shopA.orgId, paymentProvider: "stripe", accountId: f.stripeAccount.id, merchantAccountId: f.stripeMerchant.id, live: false },
+    async findOperation() { return { ok: true as const, value: null }; },
+    async retrievePayment(id: string) {
+      return {
+        ok: true as const,
+        value: {
+          checkoutId: chkB,
+          sessionId: "cs_m3_b",
+          paymentId: id,
+          chargeId: id,
+          amount: { currency: "CAD", minor: 2500n },
+          state: "paid" as const,
+        },
+      };
+    },
+  } as unknown as PaymentGatewayPort);
+  const crossGenericConfirm = await f.requestRecon(f.shopA.orgId, `/${m3OpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "confirm",
+      providerReferenceId: "pi_other_checkout_b",
+      reason: "Operator supplied Checkout B payment onto Checkout A",
+    }),
+  });
+  f.registerGatewayOverride(f.stripeMerchant.id, null);
+  assert.equal(crossGenericConfirm.status, 409, crossGenericConfirm.text);
+  const [m3OpAfter] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, m3ConfirmKey));
+  assert.equal(m3OpAfter.state, "unknown");
+  assert.equal(m3OpAfter.remoteId, null);
+
+  // H3: GET /approvals/:id exposes strictly allowlisted outcome.summary on executed reconciliation resolve!
+  const govReqId = ownMarkFail.headers.get("x-governance-request");
+  assert.ok(govReqId, "reconciliation resolve must return x-governance-request header");
+  const approvalRes = await f.app.request(`/admin/v1/orgs/${f.shopA.orgId}/approvals/${govReqId}`, {
+    headers: { authorization: `Bearer ${f.ownerAKey}` },
+  });
+  assert.equal(approvalRes.status, 200);
+  const approvalBody = await approvalRes.json() as { approval: { outcome: Record<string, unknown> } };
+  assert.deepEqual(approvalBody.approval.outcome, {
+    ok: true,
+    summary: {
+      httpStatus: 200,
+      status: "refused",
+      resolutionStatus: "resolved",
+      resolved: true,
+      nextDueAt: null,
+    },
+  });
+
+  // M4: GET /orders/:id exposes giftTransactionId (UUID or null) on refund rows!
+  const giftTxId = randomUUIDv7();
+  await f.adminDb.insert(paymentTransactions).values({
+    orgId: f.shopA.orgId,
+    id: giftTxId,
+    orderId: ppOrder.orderId,
+    provider: "store_credit",
+    stripeObjectId: `sc_ref_${giftTxId}`,
+    providerEventId: `sc_evt_${giftTxId}`,
+    kind: "refund",
+    status: "succeeded",
+    amountMinor: 500n,
+    currency: "CAD",
+    createdAt: new Date(f.now()),
+  });
+  const giftRefundId = randomUUIDv7();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: giftRefundId,
+    orderId: ppOrder.orderId,
+    giftTransactionId: giftTxId,
+    status: "succeeded",
+    amountMinor: 500n,
+    createdAt: new Date(f.now()),
+  });
+  const orderDetailRes = await f.app.request(`/admin/v1/orgs/${f.shopA.orgId}/orders/${ppOrder.orderId}`, {
+    headers: { authorization: `Bearer ${f.ownerAKey}` },
+  });
+  assert.equal(orderDetailRes.status, 200);
+  const orderDetailBody = await orderDetailRes.json() as { refunds: Array<{ id: string; giftTransactionId: string | null }> };
+  const giftRefundView = orderDetailBody.refunds.find((r) => r.id === giftRefundId);
+  const ppRefundView = orderDetailBody.refunds.find((r) => r.id === ppRef2Key);
+  assert.equal(giftRefundView?.giftTransactionId, giftTxId);
+  assert.equal(ppRefundView?.giftTransactionId, null);
 });

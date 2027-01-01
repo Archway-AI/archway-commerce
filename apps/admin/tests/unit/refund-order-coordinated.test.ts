@@ -943,4 +943,114 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     await settle();
     expect(governed.feedback).toEqual({ kind: "ok", message: "The previous pending refund has settled." });
   });
+
+  it("persists all refundIds in sharedStore and keeps the pending hold across reload when Leg 1 succeeded and Leg 2 is still pending", async () => {
+    let tree = renderPartial();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial();
+
+    (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)", "unfulfilled").onChange as (e: unknown) => void)({ target: { value: "1" } });
+    tree = renderPartial();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial();
+
+    (one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund button").onClick as () => void)();
+    tree = renderPartial();
+    const dialog = one(tree, (el) => el.type === ConfirmDialog, "confirm dialog");
+
+    governed.singleHandler = async () => ({
+      ok: true,
+      status: 201,
+      pending: null,
+      error: null,
+      requestId: "req-2pi-reload",
+      data: {
+        refund: {
+          id: "re_leg1",
+          status: "pending",
+          refundIds: ["re_leg1", "re_leg2"],
+          legs: [
+            { refundId: "re_leg1", provider: "stripe", status: "succeeded", amountMinor: "1500" },
+            { refundId: "re_leg2", provider: "stripe", status: "pending", amountMinor: "1000" },
+          ],
+        },
+        refundIds: ["re_leg1", "re_leg2"],
+        legs: [
+          { refundId: "re_leg1", provider: "stripe", status: "succeeded", amountMinor: "1500" },
+          { refundId: "re_leg2", provider: "stripe", status: "pending", amountMinor: "1000" },
+        ],
+      },
+    });
+
+    await (dialog.onConfirm as () => Promise<void>)();
+    await settle();
+
+    expect(sharedStore.get("ui-refund-ord-1")).toMatchObject({
+      locked: true,
+      deadEnd: "provider_pending",
+      refundId: "re_leg1",
+      refundIds: ["re_leg1", "re_leg2"],
+    });
+
+    // Simulate a FULL browser reload where Leg 1 (re_leg1) succeeded and Leg 2 (re_leg2) is still pending.
+    hooks.reset();
+    governed.feedback = null;
+    const halfSettled = [
+      { id: "rf_1", stripeRefundId: "re_leg1", status: "succeeded" },
+      { id: "rf_2", stripeRefundId: "re_leg2", status: "pending" },
+    ];
+    tree = renderPartial(halfSettled);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(halfSettled);
+    hooks.runEffects();
+    await settle();
+
+    expect(sharedStore.get("ui-refund-ord-1")).toMatchObject({
+      locked: true,
+      deadEnd: "provider_pending",
+      refundId: "re_leg1",
+      refundIds: ["re_leg1", "re_leg2"],
+    });
+    expect(governed.feedback).not.toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+    const pendingBox = elements(tree).find((el) => el.props["data-testid"] === "refund-pending-provider");
+    expect(pendingBox).toBeDefined();
+    expect(text(pendingBox)).toContain("re_leg1");
+    expect(text(pendingBox)).toContain("re_leg2");
+    expect(one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund btn still locked").disabled).toBe(true);
+
+    // Reload when Leg 2 has not appeared on the order yet (only Leg 1 succeeded) must ALSO keep the hold.
+    hooks.reset();
+    governed.feedback = null;
+    const missingLeg2 = [{ id: "rf_1", stripeRefundId: "re_leg1", status: "succeeded" }];
+    tree = renderPartial(missingLeg2);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(missingLeg2);
+    hooks.runEffects();
+    await settle();
+
+    expect(sharedStore.get("ui-refund-ord-1")).toMatchObject({
+      locked: true,
+      deadEnd: "provider_pending",
+      refundIds: ["re_leg1", "re_leg2"],
+    });
+    expect(governed.feedback).not.toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+
+    // Once BOTH legs settle, reload clears the hold and shows the settled message.
+    hooks.reset();
+    governed.feedback = null;
+    const bothSettled = [
+      { id: "rf_1", stripeRefundId: "re_leg1", status: "succeeded" },
+      { id: "rf_2", stripeRefundId: "re_leg2", status: "succeeded" },
+    ];
+    tree = renderPartial(bothSettled);
+    hooks.runEffects();
+    await settle();
+
+    expect(sharedStore.get("ui-refund-ord-1")).toBeNull();
+    expect(governed.feedback).toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+  });
 });

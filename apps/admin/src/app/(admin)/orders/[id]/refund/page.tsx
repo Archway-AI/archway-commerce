@@ -46,6 +46,7 @@ export default async function RefundPage({ params }: { params: Promise<{ id: str
         id: r.id,
         stripeRefundId: r.stripeRefundId,
         providerRefundId: r.providerRefundId ?? null,
+        giftTransactionId: r.giftTransactionId ?? null,
         status: r.status,
         amountMinor: r.amountMinor,
         created: r.created,

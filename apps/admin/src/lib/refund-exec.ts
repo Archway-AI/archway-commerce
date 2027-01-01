@@ -39,6 +39,7 @@ export type OrderRefundRef = {
   id: string;
   stripeRefundId?: string | null;
   providerRefundId?: string | null;
+  giftTransactionId?: string | null;
   status: string;
   amountMinor?: string;
   created?: string;
@@ -932,7 +933,8 @@ function refundProviderOf(
   const matchedTx = refundTransactions.find(
     (tx) =>
       tx.kind === "refund" &&
-      (tx.stripeObjectId === refund.id ||
+      ((Boolean(refund.giftTransactionId) && tx.id === refund.giftTransactionId) ||
+        tx.stripeObjectId === refund.id ||
         (refund.stripeRefundId && tx.stripeObjectId === refund.stripeRefundId) ||
         (refund.providerRefundId && tx.stripeObjectId === refund.providerRefundId)),
   );
@@ -967,10 +969,12 @@ export function findOrderRefundsForApprovalRequest(
 ): OrderRefundRef[] {
   if (orderRefunds.length === 0) return [];
   const candidateIds = new Set<string>([requestId, ...uniqueNonEmptyStrings(knownRefundIds)]);
+  const candidateGiftTxIds = new Set<string>();
 
   for (const tx of orderRefundTransactions) {
-    if (tx.kind === "refund" && tx.providerEventId === requestId && tx.stripeObjectId) {
-      candidateIds.add(tx.stripeObjectId);
+    if (tx.kind === "refund" && tx.providerEventId === requestId) {
+      if (tx.id) candidateGiftTxIds.add(tx.id);
+      if (tx.stripeObjectId) candidateIds.add(tx.stripeObjectId);
     }
   }
 
@@ -983,6 +987,10 @@ export function findOrderRefundsForApprovalRequest(
 
   const matched: OrderRefundRef[] = [];
   for (const row of orderRefunds) {
+    if (row.giftTransactionId && candidateGiftTxIds.has(row.giftTransactionId)) {
+      matched.push(row);
+      continue;
+    }
     for (const id of candidateIds) {
       if (matchesOrderRefundId(row, id)) {
         matched.push(row);
@@ -1149,6 +1157,26 @@ export function reconcileIntentWithServerState(
 
     if (receipt.status === "pending_provider") {
       const ids = receiptRefundIds(receipt);
+      if (ids.length === 0 && receipt.requestId && receipt.approvalStatus === "executed") {
+        const approval = orderApprovals.find((a) => a.id === receipt.requestId) ?? {
+          id: receipt.requestId,
+          action: "cm.payment.refund",
+          status: "executed" as const,
+          reason: receipt.error ?? "",
+          params: {},
+        };
+        const next = reconcileApprovalReceipt(receipt, approval, orderRefunds, refundTxs);
+        if (
+          next.status !== receipt.status ||
+          next.providerStatus !== receipt.providerStatus ||
+          next.refundId !== receipt.refundId ||
+          JSON.stringify(next.refundIds ?? []) !== JSON.stringify(receipt.refundIds ?? [])
+        ) {
+          changed = true;
+          return next;
+        }
+        return receipt;
+      }
       const effectiveIds = ids.length > 0 ? ids : receipt.requestId ? [receipt.requestId] : [];
       if (effectiveIds.length === 0 || orderRefunds.length === 0) return receipt;
 
@@ -1619,6 +1647,40 @@ export async function executeCoordinatedRefund(args: {
 
     if (current.status === "pending_provider") {
       const idsToCheck = receiptRefundIds(current);
+      if (idsToCheck.length === 0 && current.requestId && current.approvalStatus === "executed" && args.checkApprovalStatus) {
+        const checked = await args.checkApprovalStatus(current.requestId).catch(() => null);
+        if (checked?.approval) {
+          const reconciled = reconcileApprovalReceipt(
+            current,
+            checked.approval,
+            checked.refunds ?? [],
+            checked.refundTransactions ?? [],
+          );
+          receipts[i] = reconciled;
+          if (reconciled.status === "succeeded") {
+            emitProgressBeforeNextLeg(i);
+            continue;
+          }
+          if (reconciled.status === "pending_provider") {
+            return {
+              status: "pending_provider",
+              baseKey: args.baseKey,
+              receipts,
+            };
+          }
+          const anyPriorSucceeded = receipts.slice(0, i).some((r) => r.status === "succeeded");
+          return {
+            status: anyPriorSucceeded ? "partial_failure" : "stopped_at_first_leg",
+            baseKey: args.baseKey,
+            receipts,
+          };
+        }
+        return {
+          status: "pending_provider",
+          baseKey: args.baseKey,
+          receipts,
+        };
+      }
       const effectiveIds = idsToCheck.length > 0 ? idsToCheck : current.requestId ? [current.requestId] : [];
       let checked: "settled" | "pending_provider" | "pending" | "failed" | null = null;
       let latestOrderRefunds: readonly OrderRefundRef[] | undefined;

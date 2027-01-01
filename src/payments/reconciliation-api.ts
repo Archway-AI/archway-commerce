@@ -1,5 +1,5 @@
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { assertKnownKeys, object, UserError, uuid, WriteError } from "../admin/input.ts";
@@ -43,24 +43,31 @@ import { applyGatewayCheckout, reconcileManualCheckout } from "./gateway-settlem
 import {
   analyzeReversalHistory,
   CHECKOUT_RELEASE_FAILED_ERROR,
+  escapeSqlLike,
   isPayPalGateway,
+  parseReversalAttemptKey,
+  parseReversalClaimKey,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_CAPTURE_PENDING_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING,
+  PAYPAL_REFUND_FAILED_ERROR,
   paypalAmbiguousCandidatesSnapshotId,
   paypalExternalRefundSnapshotId,
   paypalPostCaptureObservationSnapshotId,
   paypalRequestSnapshotId,
   RECONCILED_REFUND_FAILED_ERROR,
   RECONCILED_REFUND_PENDING_ERROR,
+  RECONCILED_VOID_PENDING_ERROR,
+  REVERSAL_CLAIM_OPERATION,
   recordPayPalRefundSettlement,
   resolveAmbiguousPayPalRefund,
+  reversalClaimKey,
   serializePayPalOperation,
 } from "./paypal-adapter.ts";
 import type { Amount, Payment, PaymentGatewayPort, PaymentProviderId, Refund, RefundCandidate, Route } from "./port.ts";
 
-export { CHECKOUT_RELEASE_FAILED_ERROR };
+export { CHECKOUT_RELEASE_FAILED_ERROR, RECONCILED_VOID_PENDING_ERROR, REVERSAL_CLAIM_OPERATION, reversalClaimKey };
 
 export type ReconciliationState = "reconciling" | "needs_manual_resolution" | "unknown";
 export type ReconciliationResolution = "confirm" | "refund_or_void" | "bind_candidate" | "mark_failed";
@@ -89,7 +96,6 @@ export type ReconciliationResolveResponse = {
   checkoutReleased?: boolean;
 };
 
-export const REVERSAL_CLAIM_OPERATION = "reconciliation_reversal_claim";
 export const CONFIRMED_CHECKOUT_UNSETTLED_REASON = "confirmed_checkout_unsettled";
 
 export type ReconciliationItem = {
@@ -170,6 +176,7 @@ const RECONCILING_ERROR_CODE_LIST = [
   PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING,
   PAYPAL_CAPTURE_PENDING_ERROR,
   RECONCILED_REFUND_PENDING_ERROR,
+  RECONCILED_VOID_PENDING_ERROR,
 ] as const;
 
 const MANUAL_ERROR_CODES = new Set<string>(MANUAL_ERROR_CODE_LIST);
@@ -258,10 +265,6 @@ export function reversalOperationKey(
   attempt: number,
 ): string {
   return attempt <= 1 ? `${prefix}_${parentOperationKey}` : `${prefix}_${parentOperationKey}_a${attempt}`;
-}
-
-export function reversalClaimKey(reversalKey: string): string {
-  return `recon_claim_${reversalKey}`;
 }
 
 function buildResolveResponse(input: {
@@ -475,6 +478,24 @@ function buildQueueCte(orgId: string, nowIso: string, filters?: Pick<Reconciliat
               AND (
                 o.operation_key = 'recon_refund_' || p.operation_key
                 OR left(o.operation_key, length('recon_refund_' || p.operation_key) + 1) = 'recon_refund_' || p.operation_key || '_'
+              )
+          )
+        )
+        AND NOT (
+          o.operation = 'void'
+          AND o.operation_key LIKE 'recon_void_%'
+          AND EXISTS (
+            SELECT 1
+            FROM base.cm__provider_operations p
+            WHERE p.org_id = o.org_id
+              AND p.payment_provider = o.payment_provider
+              AND p.provider_account_id = o.provider_account_id
+              AND p.merchant_account_id = o.merchant_account_id
+              AND p.operation = 'confirm'
+              AND p.last_error_code = ${RECONCILED_VOID_PENDING_ERROR}
+              AND (
+                o.operation_key = 'recon_void_' || p.operation_key
+                OR left(o.operation_key, length('recon_void_' || p.operation_key) + 1) = 'recon_void_' || p.operation_key || '_'
               )
           )
         )
@@ -1365,6 +1386,8 @@ async function planReversalRefundAttempt(
   gateway: PaymentGatewayPort,
   now: Date,
 ): Promise<PlannedReversalRefund> {
+  const refundBase = `recon_refund_${parentOp.operationKey}`;
+  const claimBase = `recon_claim_${refundBase}`;
   const [childRows, claimRows] = await Promise.all([
     db.select().from(ops).where(and(
       eq(ops.orgId, route.orgId),
@@ -1372,7 +1395,10 @@ async function planReversalRefundAttempt(
       eq(ops.providerAccountId, route.accountId),
       eq(ops.merchantAccountId, route.merchantAccountId),
       eq(ops.operation, "refund"),
-      like(ops.operationKey, `recon_refund_${parentOp.operationKey}%`),
+      or(
+        eq(ops.operationKey, refundBase),
+        sql`${ops.operationKey} LIKE ${escapeSqlLike(refundBase) + "\\_%"} ESCAPE '\\'`,
+      ),
     )).orderBy(desc(ops.createdAt)),
     db.select().from(ops).where(and(
       eq(ops.orgId, route.orgId),
@@ -1380,14 +1406,22 @@ async function planReversalRefundAttempt(
       eq(ops.providerAccountId, route.accountId),
       eq(ops.merchantAccountId, route.merchantAccountId),
       eq(ops.operation, REVERSAL_CLAIM_OPERATION),
-      like(ops.operationKey, `recon_claim_recon_refund_${parentOp.operationKey}%`),
+      or(
+        eq(ops.operationKey, claimBase),
+        sql`${ops.operationKey} LIKE ${escapeSqlLike(claimBase) + "\\_%"} ESCAPE '\\'`,
+      ),
     )).orderBy(desc(ops.createdAt)),
   ]);
 
-  const childKeySet = new Set(childRows.map((row) => row.operationKey));
+  const matchedChildRows = childRows.filter(
+    (row) => parseReversalAttemptKey("recon_refund", parentOp.operationKey, row.operationKey) !== null,
+  );
+  const childKeySet = new Set(matchedChildRows.map((row) => row.operationKey));
   for (const claim of claimRows) {
     if (claim.state === "refused" || claim.state === "confirmed") continue;
-    const claimedKey = claim.operationKey.slice("recon_claim_".length);
+    const parsedClaim = parseReversalClaimKey("recon_refund", parentOp.operationKey, claim.operationKey);
+    if (!parsedClaim) continue;
+    const { claimedKey, parsed } = parsedClaim;
     if (childKeySet.has(claimedKey)) continue;
     if (claim.state === "sent" && claim.leaseUntil && claim.leaseUntil > now) {
       throw new WriteError(409, "A reversal refund attempt is already in progress");
@@ -1412,9 +1446,10 @@ async function planReversalRefundAttempt(
         }, { orgId: route.orgId });
         continue;
       }
+      const attemptNumber = parsed.kind === "legacy" ? Math.max(2, matchedChildRows.length + 1) : parsed.attempt;
       return {
         kind: "resolved",
-        attempt: 1,
+        attempt: attemptNumber,
         key: claimedKey,
         refund: { id: foundClaim.value.id, status: foundClaim.value.status },
       };
@@ -1425,7 +1460,7 @@ async function planReversalRefundAttempt(
     throw new WriteError(409, "Previous reversal refund claim outcome is still unknown; original attempt identity preserved");
   }
 
-  const history = analyzeReversalHistory("recon_refund", parentOp.operationKey, childRows);
+  const history = analyzeReversalHistory("recon_refund", parentOp.operationKey, matchedChildRows);
   if (history.kind === "ambiguous") {
     await quarantineAmbiguousReversalParent(
       db,
@@ -1476,6 +1511,8 @@ async function planReversalVoidAttempt(
   gateway: PaymentGatewayPort,
   now: Date,
 ): Promise<{ kind: "issue"; attempt: number; key: string } | { kind: "resolved"; attempt: number; key: string; paymentId: string }> {
+  const voidBase = `recon_void_${parentOp.operationKey}`;
+  const claimBase = `recon_claim_${voidBase}`;
   const [childRows, claimRows] = await Promise.all([
     db.select().from(ops).where(and(
       eq(ops.orgId, route.orgId),
@@ -1483,7 +1520,10 @@ async function planReversalVoidAttempt(
       eq(ops.providerAccountId, route.accountId),
       eq(ops.merchantAccountId, route.merchantAccountId),
       eq(ops.operation, "void"),
-      like(ops.operationKey, `recon_void_${parentOp.operationKey}%`),
+      or(
+        eq(ops.operationKey, voidBase),
+        sql`${ops.operationKey} LIKE ${escapeSqlLike(voidBase) + "\\_%"} ESCAPE '\\'`,
+      ),
     )).orderBy(desc(ops.createdAt)),
     db.select().from(ops).where(and(
       eq(ops.orgId, route.orgId),
@@ -1491,21 +1531,30 @@ async function planReversalVoidAttempt(
       eq(ops.providerAccountId, route.accountId),
       eq(ops.merchantAccountId, route.merchantAccountId),
       eq(ops.operation, REVERSAL_CLAIM_OPERATION),
-      like(ops.operationKey, `recon_claim_recon_void_${parentOp.operationKey}%`),
+      or(
+        eq(ops.operationKey, claimBase),
+        sql`${ops.operationKey} LIKE ${escapeSqlLike(claimBase) + "\\_%"} ESCAPE '\\'`,
+      ),
     )).orderBy(desc(ops.createdAt)),
   ]);
 
-  const childKeySet = new Set(childRows.map((row) => row.operationKey));
+  const matchedChildRows = childRows.filter(
+    (row) => parseReversalAttemptKey("recon_void", parentOp.operationKey, row.operationKey) !== null,
+  );
+  const childKeySet = new Set(matchedChildRows.map((row) => row.operationKey));
   for (const claim of claimRows) {
     if (claim.state === "refused" || claim.state === "confirmed") continue;
-    const claimedKey = claim.operationKey.slice("recon_claim_".length);
+    const parsedClaim = parseReversalClaimKey("recon_void", parentOp.operationKey, claim.operationKey);
+    if (!parsedClaim) continue;
+    const { claimedKey, parsed } = parsedClaim;
     if (childKeySet.has(claimedKey)) continue;
     if (claim.state === "sent" && claim.leaseUntil && claim.leaseUntil > now) {
       throw new WriteError(409, "A reversal void attempt is already in progress");
     }
     const foundClaim = await gateway.findOperation(claimedKey, callOpts);
     if (foundClaim.ok && foundClaim.value && "state" in foundClaim.value && foundClaim.value.state === "voided" && foundClaim.value.paymentId) {
-      return { kind: "resolved", attempt: 1, key: claimedKey, paymentId: foundClaim.value.paymentId };
+      const attemptNumber = parsed.kind === "legacy" ? Math.max(2, matchedChildRows.length + 1) : parsed.attempt;
+      return { kind: "resolved", attempt: attemptNumber, key: claimedKey, paymentId: foundClaim.value.paymentId };
     }
     if (!foundClaim.ok && foundClaim.error.kind === "retryable") {
       throw new WriteError(502, "Could not inspect in-flight reversal void claim");
@@ -1513,7 +1562,7 @@ async function planReversalVoidAttempt(
     throw new WriteError(409, "Previous reversal void claim outcome is still unknown; original attempt identity preserved");
   }
 
-  const history = analyzeReversalHistory("recon_void", parentOp.operationKey, childRows);
+  const history = analyzeReversalHistory("recon_void", parentOp.operationKey, matchedChildRows);
   if (history.kind === "ambiguous") {
     await quarantineAmbiguousReversalParent(
       db,
@@ -1550,6 +1599,145 @@ async function planReversalVoidAttempt(
   throw new WriteError(409, "Active reversal void attempt outcome is still unknown; wait for reconciliation before retrying");
 }
 
+async function assertRefundRefUnclaimedInTx(
+  tx: Tx,
+  orgId: string,
+  route: Route,
+  opKey: string,
+  refId: string,
+): Promise<void> {
+  const [claimedOp, claimedRefund, claimedTx] = await Promise.all([
+    tx.select({ key: ops.operationKey }).from(ops).where(and(
+      eq(ops.orgId, orgId),
+      eq(ops.paymentProvider, route.paymentProvider),
+      eq(ops.providerAccountId, route.accountId),
+      eq(ops.merchantAccountId, route.merchantAccountId),
+      ne(ops.operationKey, opKey),
+      eq(ops.remoteId, refId),
+    )).limit(1),
+    tx.select({ id: refunds.id }).from(refunds).where(and(
+      eq(refunds.orgId, orgId),
+      eq(refunds.paymentProvider, route.paymentProvider),
+      eq(refunds.providerAccountId, route.accountId),
+      eq(refunds.merchantAccountId, route.merchantAccountId),
+      ...(UUID_RE.test(opKey) ? [ne(refunds.id, opKey)] : []),
+      eq(refunds.providerRefundId, refId),
+    )).limit(1),
+    tx.select({ id: paymentTransactions.id }).from(paymentTransactions).where(and(
+      eq(paymentTransactions.orgId, orgId),
+      eq(paymentTransactions.provider, route.paymentProvider),
+      eq(paymentTransactions.providerAccountId, route.accountId),
+      eq(paymentTransactions.merchantAccountId, route.merchantAccountId),
+      eq(paymentTransactions.providerObjectId, refId),
+      or(isNull(paymentTransactions.providerEventId), ne(paymentTransactions.providerEventId, opKey)),
+    )).limit(1),
+  ]);
+  if (claimedOp.length > 0 || claimedRefund.length > 0 || claimedTx.length > 0) {
+    throw new WriteError(409, "Provider refund reference is already claimed by another operation, refund, or transaction");
+  }
+}
+
+async function verifyUnboundRefundReferenceOwnership(params: {
+  db: Db;
+  orgId: string;
+  route: Route;
+  op: typeof ops.$inferSelect;
+  gateway: PaymentGatewayPort;
+  providerReferenceId: string;
+  captureId: string;
+  parentId: string;
+  expectedAmount: Amount;
+  expectedStatus: "failed" | "succeeded";
+}): Promise<Refund> {
+  const { db, orgId, route, op, gateway, providerReferenceId, captureId, parentId, expectedAmount, expectedStatus } = params;
+  const [existingOp, existingRefund, existingTx] = await Promise.all([
+    db.select({ key: ops.operationKey }).from(ops).where(and(
+      eq(ops.orgId, orgId),
+      eq(ops.paymentProvider, route.paymentProvider),
+      eq(ops.providerAccountId, route.accountId),
+      eq(ops.merchantAccountId, route.merchantAccountId),
+      ne(ops.operationKey, op.operationKey),
+      eq(ops.remoteId, providerReferenceId),
+    )).limit(1),
+    db.select({ id: refunds.id }).from(refunds).where(and(
+      eq(refunds.orgId, orgId),
+      eq(refunds.paymentProvider, route.paymentProvider),
+      eq(refunds.providerAccountId, route.accountId),
+      eq(refunds.merchantAccountId, route.merchantAccountId),
+      ...(UUID_RE.test(op.operationKey) ? [ne(refunds.id, op.operationKey)] : []),
+      eq(refunds.providerRefundId, providerReferenceId),
+    )).limit(1),
+    db.select({ id: paymentTransactions.id }).from(paymentTransactions).where(and(
+      eq(paymentTransactions.orgId, orgId),
+      eq(paymentTransactions.provider, route.paymentProvider),
+      eq(paymentTransactions.providerAccountId, route.accountId),
+      eq(paymentTransactions.merchantAccountId, route.merchantAccountId),
+      eq(paymentTransactions.providerObjectId, providerReferenceId),
+      or(isNull(paymentTransactions.providerEventId), ne(paymentTransactions.providerEventId, op.operationKey)),
+    )).limit(1),
+  ]);
+  if (existingOp.length > 0 || existingRefund.length > 0 || existingTx.length > 0) {
+    throw new WriteError(409, "Provider refund reference is already claimed by another operation, refund, or transaction");
+  }
+
+  const found = await gateway.findOperation(op.operationKey, callOpts);
+  if (found.ok && found.value && "status" in found.value) {
+    if (found.value.id !== providerReferenceId) {
+      throw new WriteError(409, `${route.paymentProvider} refund reference does not match correlated refund for this operation`);
+    }
+    if (found.value.amount.currency !== expectedAmount.currency || found.value.amount.minor !== expectedAmount.minor) {
+      throw new WriteError(409, `${route.paymentProvider} refund amount does not match operation`);
+    }
+    if (found.value.status !== expectedStatus) {
+      throw new WriteError(
+        409,
+        `${route.paymentProvider} refund is ${found.value.status}, cannot ${expectedStatus === "succeeded" ? "confirm" : "mark failed"}`,
+      );
+    }
+    return found.value;
+  }
+  if (!found.ok && found.error.kind === "retryable") {
+    throw new WriteError(502, `Could not verify ${route.paymentProvider} refund ownership`);
+  }
+  if (!found.ok && found.error.kind === "provider" && found.error.reason === "ambiguous_refund") {
+    const candSnapId = route.paymentProvider === "paypal"
+      ? paypalAmbiguousCandidatesSnapshotId(op.requestDigest)
+      : route.paymentProvider === "braintree"
+        ? braintreeAmbiguousCandidatesSnapshotId(op.requestDigest)
+        : null;
+    const [candSnap] = candSnapId
+      ? await db.select({ money: snapshots.money }).from(snapshots)
+        .where(and(eq(snapshots.orgId, orgId), eq(snapshots.id, candSnapId))).limit(1)
+      : [];
+    const candidates = extractCandidates(candSnap?.money as Record<string, unknown> | undefined);
+    const matchedCandidate = candidates.find(
+      (c) => c.id === providerReferenceId
+        && c.amountMinor === String(expectedAmount.minor)
+        && c.currency === expectedAmount.currency,
+    );
+    if (!matchedCandidate) {
+      throw new WriteError(409, `${route.paymentProvider} refund reference is not a verified candidate for this operation`);
+    }
+    const verified = await verifyLiveRefund(gateway, route, {
+      refId: providerReferenceId,
+      captureId,
+      providerPaymentId: parentId,
+      amount: expectedAmount,
+    });
+    if (!verified || verified.status !== expectedStatus) {
+      throw new WriteError(
+        409,
+        `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot ${expectedStatus === "succeeded" ? "confirm" : "mark failed"}`,
+      );
+    }
+    return verified;
+  }
+  throw new WriteError(
+    409,
+    `${route.paymentProvider} refund reference could not be correlated with this unbound operation`,
+  );
+}
+
 async function revalidateLockedOp(
   tx: Tx,
   orgId: string,
@@ -1561,12 +1749,23 @@ async function revalidateLockedOp(
     allowConfirmedUnsettled?: boolean;
     allowPendingReversal?: boolean;
     expectedRemoteId?: string;
+    allowRefusedJustDiscovered?: boolean;
   } = {},
 ) {
   if (!lockedOp) throw new WriteError(404, "Payment reconciliation operation not found");
-  if (lockedOp.state === "refused") throw new WriteError(409, "Operation is already refused");
-  if (lockedOp.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR && !opts.allowPendingReversal) {
-    throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
+  if (lockedOp.state === "refused") {
+    const justDiscoveredFailedRefund = Boolean(
+      opts.allowRefusedJustDiscovered
+      && lockedOp.operation === "refund"
+      && lockedOp.lastErrorCode === PAYPAL_REFUND_FAILED_ERROR
+      && opts.expectedRemoteId
+      && lockedOp.remoteId === opts.expectedRemoteId,
+    );
+    if (!justDiscoveredFailedRefund) throw new WriteError(409, "Operation is already refused");
+  }
+  if ((lockedOp.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR || lockedOp.lastErrorCode === RECONCILED_VOID_PENDING_ERROR)
+      && !opts.allowPendingReversal) {
+    throw new WriteError(409, "Reversal is already pending; wait for settlement before resolving");
   }
   if (opts.expectedRemoteId && lockedOp.remoteId && lockedOp.remoteId !== opts.expectedRemoteId) {
     throw new WriteError(409, "Operation is already bound to a different provider reference");
@@ -1591,6 +1790,7 @@ async function lockAndRevalidateOp(
     allowConfirmedUnsettled?: boolean;
     allowPendingReversal?: boolean;
     expectedRemoteId?: string;
+    allowRefusedJustDiscovered?: boolean;
   } = {},
 ) {
   const [lockedOp] = await tx.select().from(ops).where(opWhere).for("update");
@@ -1693,6 +1893,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             throw new WriteError(409, "Pending refund is already bound to a different provider reference");
           }
           if (!lockedRefund.providerRefundId) {
+            await assertRefundRefUnclaimedInTx(tx, orgId, route, lockedRefund.id, refId);
             await tx.update(refunds).set({ providerRefundId: refId })
               .where(and(eq(refunds.orgId, orgId), eq(refunds.id, lockedRefund.id), isNull(refunds.providerRefundId)));
           }
@@ -1863,8 +2064,8 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       }
 
       if (resolution === "confirm") {
-        if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
-          throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
+        if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR || op.lastErrorCode === RECONCILED_VOID_PENDING_ERROR) {
+          throw new WriteError(409, "Reversal is already pending; wait for settlement before resolving");
         }
         if (op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
           throw new WriteError(409, "Payment was already reversed; retry checkout release instead of confirming");
@@ -2080,12 +2281,58 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           if (!refId || !captureId || !amt.amountMinor || !amt.currency) {
             throw new WriteError(409, "Refund identity missing; use bind_candidate with a valid providerReferenceId");
           }
-          const live = await gateway.retrieveRefund(refId, captureId, { currency: amt.currency, minor: BigInt(amt.amountMinor) }, callOpts);
-          if (!live.ok || !live.value) throw new WriteError(live.ok ? 409 : live.error.kind === "retryable" ? 502 : 409, "Could not verify PayPal refund");
-          const refund = live.value;
-          if (refund.status !== "succeeded") throw new WriteError(409, `PayPal refund status is ${refund.status}`);
+          const expectedAmount: Amount = { currency: amt.currency, minor: BigInt(amt.amountMinor) };
+          if (UUID_RE.test(op.operationKey)) {
+            const [linkedLocal] = await db.select({ refund: refunds, order: orders })
+              .from(refunds)
+              .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+              .where(and(
+                eq(refunds.orgId, orgId),
+                eq(refunds.paymentProvider, "paypal"),
+                eq(refunds.providerAccountId, route.accountId),
+                eq(refunds.merchantAccountId, route.merchantAccountId),
+                eq(refunds.id, op.operationKey),
+              ))
+              .limit(1);
+            if (linkedLocal) {
+              if (linkedLocal.refund.providerRefundId && linkedLocal.refund.providerRefundId !== refId) {
+                throw new WriteError(409, "PayPal refund is already bound to a different provider reference");
+              }
+              if (linkedLocal.refund.amountMinor !== expectedAmount.minor || linkedLocal.order.currency !== expectedAmount.currency) {
+                throw new WriteError(409, "PayPal refund amount does not match local refund record");
+              }
+              if (linkedLocal.order.providerChargeId && linkedLocal.order.providerChargeId !== captureId && linkedLocal.order.providerPaymentId !== captureId) {
+                throw new WriteError(409, "PayPal refund capture does not match order capture");
+              }
+            }
+          }
+          let refund: Refund;
+          if (!op.remoteId && providerReferenceId) {
+            refund = await verifyUnboundRefundReferenceOwnership({
+              db,
+              orgId,
+              route,
+              op,
+              gateway,
+              providerReferenceId,
+              captureId,
+              parentId: captureId,
+              expectedAmount,
+              expectedStatus: "succeeded",
+            });
+          } else {
+            const live = await gateway.retrieveRefund(refId, captureId, expectedAmount, callOpts);
+            if (!live.ok || !live.value) throw new WriteError(live.ok ? 409 : live.error.kind === "retryable" ? 502 : 409, "Could not verify PayPal refund");
+            refund = live.value;
+            if (refund.status !== "succeeded") throw new WriteError(409, `PayPal refund status is ${refund.status}`);
+          }
           let body!: ReconciliationResolveResponse;
           await withTx(db, async (tx) => {
+            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([
+              route.orgId,
+              route.merchantAccountId,
+              "paypal:capture:" + captureId,
+            ])},0))`);
             // Global lock order: orders -> refunds -> provider_operations.
             const [order] = await tx.select().from(orders).where(and(
               eq(orders.orgId, orgId),
@@ -2105,6 +2352,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               )).orderBy(refunds.id).for("update");
             }
             await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, { expectedRemoteId: refund.id });
+            await assertRefundRefUnclaimedInTx(tx, orgId, route, op.operationKey, refund.id);
             await recordPayPalRefundSettlement(tx, route, op, refund, resolvedAt);
             if (order?.providerPaymentId) {
               if (UUID_RE.test(op.operationKey)) {
@@ -2260,33 +2508,191 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
 
         const refId = verifiedPayment.paymentId;
+        // M3: Require positive ownership agreement (checkoutId/sessionId/amount/currency) before binding an unbound op or operator-supplied reference.
+        if (!op.remoteId || providerReferenceId) {
+          if (op.operation === "confirm") {
+            const confirmTargetCtx = await loadReversalTargetContext(db, orgId, route, op, req, obs, initialUnsettledCheckout);
+            verifyReversalPaymentOwnership({
+              route,
+              gatewayRoute: gateway.route,
+              paymentRef: refId,
+              live: verifiedPayment,
+              target: confirmTargetCtx,
+            });
+          } else {
+            if (
+              gateway.route.orgId !== route.orgId ||
+              gateway.route.paymentProvider !== route.paymentProvider ||
+              gateway.route.accountId !== route.accountId ||
+              gateway.route.merchantAccountId !== route.merchantAccountId
+            ) {
+              throw new WriteError(409, "Gateway route does not match target operation");
+            }
+            const reqCheckoutId = typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null;
+            const reqSessionId = typeof req?.sessionId === "string" && req.sessionId.trim() ? req.sessionId.trim() : null;
+            const reqParentPaymentId = typeof req?.paymentId === "string" && req.paymentId.trim() ? req.paymentId.trim() : null;
+            const reqAmtRaw = extractAmountAndCurrency(req, obs);
+            const reqAmount: Amount | null = reqAmtRaw.amountMinor && reqAmtRaw.currency && /^\d+$/.test(reqAmtRaw.amountMinor)
+              ? { currency: reqAmtRaw.currency, minor: BigInt(reqAmtRaw.amountMinor) }
+              : null;
+            if (!reqCheckoutId && !reqSessionId && !reqParentPaymentId) {
+              throw new WriteError(409, "Operation lacks verified ownership context; cannot bind provider reference");
+            }
+            if (reqParentPaymentId && verifiedPayment.paymentId !== reqParentPaymentId && verifiedPayment.chargeId !== reqParentPaymentId) {
+              throw new WriteError(409, "Provider payment does not match parent payment reference on operation");
+            }
+            const liveCheckoutId = typeof verifiedPayment.checkoutId === "string" && UUID_RE.test(verifiedPayment.checkoutId)
+              ? verifiedPayment.checkoutId
+              : null;
+            const liveSessionId = typeof verifiedPayment.sessionId === "string" && verifiedPayment.sessionId.trim()
+              ? verifiedPayment.sessionId.trim()
+              : null;
+            if (reqCheckoutId && (!liveCheckoutId || liveCheckoutId !== reqCheckoutId)) {
+              throw new WriteError(409, "Provider payment checkout identity does not match operation");
+            }
+            if (reqSessionId && (!liveSessionId || liveSessionId !== reqSessionId)) {
+              throw new WriteError(409, "Provider payment session identity does not match operation");
+            }
+            if (reqAmount && (verifiedPayment.amount.currency !== reqAmount.currency || verifiedPayment.amount.minor !== reqAmount.minor)) {
+              throw new WriteError(409, "Provider payment amount or currency does not match operation");
+            }
+          }
+        }
+
         let body!: ReconciliationResolveResponse;
         await withTx(db, async (tx) => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([
+            orgId,
+            route.paymentProvider,
+            route.accountId,
+            route.merchantAccountId,
+            "recon_payment_bind:" + refId,
+          ])},0))`);
           const targetCheckoutId = UUID_RE.test(verifiedPayment.checkoutId)
             ? verifiedPayment.checkoutId
             : (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : initialUnsettledCheckout?.id ?? null);
           const targetSessionId = verifiedPayment.sessionId
             ?? (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : initialUnsettledCheckout?.providerSessionId ?? null);
 
-          // Global lock order: orders -> provider_operations -> checkouts.
+          // Global lock order: orders -> refunds -> provider_operations sorted by operationKey -> checkouts.
           const orderMatchers = [
             ...(targetCheckoutId ? [eq(orders.checkoutId, targetCheckoutId)] : []),
             eq(orders.providerPaymentId, refId),
             ...(verifiedPayment.chargeId ? [eq(orders.providerChargeId, verifiedPayment.chargeId)] : []),
             ...(targetSessionId ? [eq(orders.providerSessionId, targetSessionId)] : []),
           ];
-          await tx.select({ id: orders.id }).from(orders).where(and(
+          const lockedOrders = await tx.select({
+            id: orders.id,
+            checkoutId: orders.checkoutId,
+            providerSessionId: orders.providerSessionId,
+            providerPaymentId: orders.providerPaymentId,
+            providerChargeId: orders.providerChargeId,
+          }).from(orders).where(and(
             eq(orders.orgId, orgId),
             eq(orders.paymentProvider, route.paymentProvider),
             eq(orders.providerAccountId, route.accountId),
             eq(orders.merchantAccountId, route.merchantAccountId),
             or(...orderMatchers),
-          )).orderBy(orders.id).for("update");
+          )).orderBy(asc(orders.id)).for("update");
 
-          const lockedOp = await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
-            allowConfirmedUnsettled: op.operation === "confirm",
-            expectedRemoteId: refId,
+          const ownedOrderIds = new Set(
+            lockedOrders
+              .filter((ord) =>
+                (targetCheckoutId && ord.checkoutId === targetCheckoutId)
+                || (targetSessionId && ord.providerSessionId === targetSessionId))
+              .map((ord) => ord.id),
+          );
+          for (const ord of lockedOrders) {
+            const claimsRef = ord.providerPaymentId === refId || ord.providerChargeId === refId;
+            if (claimsRef && !ownedOrderIds.has(ord.id)) {
+              throw new WriteError(409, "Provider payment reference is already owned by another order");
+            }
+          }
+
+          const refTxs = await tx.select({
+            id: paymentTransactions.id,
+            orderId: paymentTransactions.orderId,
+          }).from(paymentTransactions).where(and(
+            eq(paymentTransactions.orgId, orgId),
+            eq(paymentTransactions.provider, route.paymentProvider),
+            eq(paymentTransactions.providerAccountId, route.accountId),
+            eq(paymentTransactions.merchantAccountId, route.merchantAccountId),
+            or(
+              eq(paymentTransactions.providerPaymentId, refId),
+              eq(paymentTransactions.providerChargeId, refId),
+              eq(paymentTransactions.providerObjectId, refId),
+            ),
+          ));
+          for (const existingTx of refTxs) {
+            if (!ownedOrderIds.has(existingTx.orderId) || (op.operation === "confirm" && !op.remoteId)) {
+              throw new WriteError(409, "Provider payment reference is already claimed by another payment transaction");
+            }
+          }
+
+          const [conflictingRefund] = await tx.select({
+            id: refunds.id,
+            orderId: refunds.orderId,
+            providerRefundId: refunds.providerRefundId,
+          }).from(refunds).where(and(
+            eq(refunds.orgId, orgId),
+            eq(refunds.paymentProvider, route.paymentProvider),
+            eq(refunds.providerAccountId, route.accountId),
+            eq(refunds.merchantAccountId, route.merchantAccountId),
+            op.operation === "confirm" && !op.remoteId
+              ? or(eq(refunds.providerRefundId, refId), eq(refunds.providerPaymentId, refId))
+              : eq(refunds.providerRefundId, refId),
+          )).limit(1);
+          if (conflictingRefund && (conflictingRefund.providerRefundId === refId || !ownedOrderIds.has(conflictingRefund.orderId))) {
+            throw new WriteError(409, "Provider payment reference conflicts with an existing refund record");
+          }
+
+          const scopedOpsWhere = and(
+            eq(ops.orgId, orgId),
+            eq(ops.paymentProvider, route.paymentProvider),
+            eq(ops.providerAccountId, route.accountId),
+            eq(ops.merchantAccountId, route.merchantAccountId),
+          );
+          const lockedOps = await tx.select().from(ops).where(and(
+            scopedOpsWhere,
+            or(
+              eq(ops.operationKey, op.operationKey),
+              eq(ops.remoteId, refId),
+            ),
+          )).orderBy(asc(ops.operationKey)).for("update");
+          const lockedOp = await revalidateLockedOp(
+            tx,
+            orgId,
+            route,
+            lockedOps.find((row) => row.operationKey === op.operationKey),
+            req,
+            obs,
+            {
+              allowConfirmedUnsettled: op.operation === "confirm",
+              expectedRemoteId: refId,
+            },
+          );
+          const foreignOp = lockedOps.find((row) => {
+            if (row.operationKey === op.operationKey || row.remoteId !== refId) return false;
+            if (op.operation === "confirm") {
+              return ["confirm", "authorize", "capture", "chargeMit", "refund", "refund_poll"].includes(row.operation);
+            }
+            return row.operation === op.operation || row.operation === "refund" || row.operation === "refund_poll";
           });
+          if (foreignOp) {
+            throw new WriteError(409, "Provider payment reference is already claimed by another operation");
+          }
+
+          const foreignCheckouts = await tx.select({ id: checkouts.id }).from(checkouts).where(and(
+            eq(checkouts.orgId, orgId),
+            eq(checkouts.paymentProvider, route.paymentProvider),
+            eq(checkouts.providerAccountId, route.accountId),
+            eq(checkouts.merchantAccountId, route.merchantAccountId),
+            eq(checkouts.providerPaymentId, refId),
+          )).orderBy(asc(checkouts.id)).for("update");
+          if (foreignCheckouts.some((chk) => !targetCheckoutId || chk.id !== targetCheckoutId)) {
+            throw new WriteError(409, "Provider payment reference is already owned by another checkout");
+          }
+
           await tx.update(ops).set({
             state: "confirmed",
             remoteId: refId,
@@ -2549,16 +2955,34 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               eq(ops.providerAccountId, route.accountId),
               eq(ops.merchantAccountId, route.merchantAccountId),
             );
+            const planPrefix = plan ? (plan.kind === "refund" ? "recon_refund" as const : "recon_void" as const) : null;
+            const planBase = planPrefix ? `${planPrefix}_${op.operationKey}` : null;
+            const claimBase = planBase ? `recon_claim_${planBase}` : null;
+            const priorFailedClaimKey = plan?.priorFailedKey ? reversalClaimKey(plan.priorFailedKey) : null;
             const lockedOps = await tx.select().from(ops).where(and(
               scopedOpsWhere,
               or(
                 eq(ops.operationKey, op.operationKey),
                 and(eq(ops.remoteId, paymentRef), inArray(ops.operation, ["confirm", "authorize", "capture", "chargeMit"])),
-                ...(plan
+                ...(plan && planBase && claimBase
                   ? [
-                    and(eq(ops.operation, plan.kind), like(ops.operationKey, `recon_${plan.kind}_${op.operationKey}%`)),
-                    and(eq(ops.operation, REVERSAL_CLAIM_OPERATION), like(ops.operationKey, `recon_claim_recon_${plan.kind}_${op.operationKey}%`)),
+                    and(
+                      eq(ops.operation, plan.kind),
+                      or(
+                        eq(ops.operationKey, planBase),
+                        sql`${ops.operationKey} LIKE ${escapeSqlLike(planBase) + "\\_%"} ESCAPE '\\'`,
+                      ),
+                    ),
+                    and(
+                      eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                      or(
+                        eq(ops.operationKey, claimBase),
+                        sql`${ops.operationKey} LIKE ${escapeSqlLike(claimBase) + "\\_%"} ESCAPE '\\'`,
+                      ),
+                    ),
                     eq(ops.operationKey, claimKey!),
+                    ...(plan.priorFailedKey ? [eq(ops.operationKey, plan.priorFailedKey)] : []),
+                    ...(priorFailedClaimKey ? [eq(ops.operationKey, priorFailedClaimKey)] : []),
                   ]
                   : []),
               ),
@@ -2583,19 +3007,22 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               throw new WriteError(409, "Provider payment reference is already owned by another operation");
             }
 
-            if (plan) {
+            if (plan && planPrefix) {
               const lockedChildren = lockedOps.filter(
                 (row) => row.operation === plan.kind
-                  && row.operationKey.startsWith(`recon_${plan.kind}_${op.operationKey}`),
+                  && parseReversalAttemptKey(planPrefix, op.operationKey, row.operationKey) !== null,
               );
               const lockedHistory = analyzeReversalHistory(
-                plan.kind === "refund" ? "recon_refund" : "recon_void",
+                planPrefix,
                 op.operationKey,
                 lockedChildren,
               );
               if (lockedHistory.kind === "ambiguous") {
                 throw new WriteError(409, "Ambiguous reversal history requires manual resolution before issuing another reversal");
               }
+              const refusedChildKeys = new Set(
+                lockedChildren.filter((row) => row.state === "refused").map((row) => row.operationKey),
+              );
               if (lockedHistory.kind === "latest" && lockedHistory.row.state !== "refused") {
                 if (plan.priorFailedKey && lockedHistory.row.operationKey === plan.priorFailedKey) {
                   await tx.update(ops).set({
@@ -2605,6 +3032,20 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                     nextDueAt: null,
                     updatedAt: resolvedAt,
                   }).where(and(scopedOpsWhere, eq(ops.operationKey, plan.priorFailedKey)));
+                  if (priorFailedClaimKey) {
+                    await tx.update(ops).set({
+                      state: "refused",
+                      lastErrorCode: "reconciled_failed",
+                      leaseUntil: null,
+                      nextDueAt: null,
+                      updatedAt: resolvedAt,
+                    }).where(and(
+                      scopedOpsWhere,
+                      eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                      eq(ops.operationKey, priorFailedClaimKey),
+                    ));
+                  }
+                  refusedChildKeys.add(plan.priorFailedKey);
                 } else {
                   throw new WriteError(409, "A reversal attempt is already active for this operation");
                 }
@@ -2613,14 +3054,37 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                 throw new WriteError(409, "Concurrent reversal attempt changed attempt sequence; retry reconciliation");
               }
 
-              const conflictingClaim = lockedOps.find(
-                (row) => row.operation === REVERSAL_CLAIM_OPERATION
-                  && row.state !== "refused"
-                  && row.state !== "confirmed"
-                  && (row.operationKey !== claimKey || (row.state === "sent" && row.leaseUntil && row.leaseUntil > resolvedAt)),
-              );
+              const staleClaimKeysToRetire: string[] = [];
+              let conflictingClaim: typeof ops.$inferSelect | undefined;
+              for (const row of lockedOps) {
+                if (row.operation !== REVERSAL_CLAIM_OPERATION) continue;
+                const parsedClaim = parseReversalClaimKey(planPrefix, op.operationKey, row.operationKey);
+                if (!parsedClaim) continue;
+                if (row.state === "refused" || row.state === "confirmed") continue;
+                if (refusedChildKeys.has(parsedClaim.claimedKey) || parsedClaim.claimedKey === plan.priorFailedKey) {
+                  staleClaimKeysToRetire.push(row.operationKey);
+                  continue;
+                }
+                if (row.operationKey !== claimKey || (row.state === "sent" && row.leaseUntil && row.leaseUntil > resolvedAt)) {
+                  conflictingClaim = row;
+                  break;
+                }
+              }
               if (conflictingClaim) {
                 throw new WriteError(409, "A reversal attempt is already in progress for this operation");
+              }
+              if (staleClaimKeysToRetire.length > 0) {
+                await tx.update(ops).set({
+                  state: "refused",
+                  lastErrorCode: "reconciled_failed",
+                  leaseUntil: null,
+                  nextDueAt: null,
+                  updatedAt: resolvedAt,
+                }).where(and(
+                  scopedOpsWhere,
+                  eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                  inArray(ops.operationKey, staleClaimKeysToRetire),
+                ));
               }
             }
 
@@ -2726,7 +3190,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               await tx.update(ops).set({
                 state: "unknown",
                 remoteId: validatedParent.remoteId ?? paymentRef,
-                lastErrorCode: RECONCILED_REFUND_PENDING_ERROR,
+                lastErrorCode: plan.kind === "void" ? RECONCILED_VOID_PENDING_ERROR : RECONCILED_REFUND_PENDING_ERROR,
                 leaseUntil: claimLeaseUntil,
                 nextDueAt: new Date(resolvedAt.getTime() + 5 * 60_000),
                 updatedAt: resolvedAt,
@@ -2738,6 +3202,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
 
         const finalizeFailedClaim = async (opts: {
           outcomeUnknown: boolean;
+          reversalKind: "refund" | "void";
           failedRefundId?: string;
           attempt?: number;
           key?: string;
@@ -2777,7 +3242,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               }).where(and(scopedOpsWhere, eq(ops.operationKey, activeClaimKey!)));
               await tx.update(ops).set({
                 state: "unknown",
-                lastErrorCode: RECONCILED_REFUND_PENDING_ERROR,
+                lastErrorCode: opts.reversalKind === "void" ? RECONCILED_VOID_PENDING_ERROR : RECONCILED_REFUND_PENDING_ERROR,
                 leaseUntil: null,
                 nextDueAt: resolvedAt,
                 updatedAt: resolvedAt,
@@ -2841,7 +3306,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                 : voided.error.kind === "provider"
                   ? voided.error.unknown
                   : false;
-              await finalizeFailedClaim({ outcomeUnknown });
+              await finalizeFailedClaim({ outcomeUnknown, reversalKind: "void" });
               throw new WriteError(voided.error.kind === "retryable" ? 502 : 409, "Provider void failed");
             }
             reversalRef = voided.value.paymentId ?? paymentRef;
@@ -2880,12 +3345,13 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                 : refunded.error.kind === "provider"
                   ? refunded.error.unknown
                   : false;
-              await finalizeFailedClaim({ outcomeUnknown });
+              await finalizeFailedClaim({ outcomeUnknown, reversalKind: "refund" });
               throw new WriteError(refunded.error.kind === "retryable" ? 502 : 409, "Provider refund failed");
             }
             if (refunded.value.status === "failed") {
               await finalizeFailedClaim({
                 outcomeUnknown: false,
+                reversalKind: "refund",
                 failedRefundId: refunded.value.id,
                 attempt: refundPlan.attempt,
                 key: refundPlan.key,
@@ -3121,8 +3587,8 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         return { status: 200, body: responseBody };
       }
 
-      if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
-        throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
+      if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR || op.lastErrorCode === RECONCILED_VOID_PENDING_ERROR) {
+        throw new WriteError(409, "Reversal is already pending; wait for settlement before resolving");
       }
       if (op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
         throw new WriteError(409, "Checkout release is pending retry; use refund_or_void to retry release");
@@ -3141,11 +3607,13 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       }
       let verifiedProviderStatus: string;
       let verifiedRefId: string | null = providerReferenceId ?? op.remoteId ?? null;
+      let refundAdvisoryScope: string | null = null;
+      let discoveredFailedViaFindOp = false;
 
       if (op.operation === "refund" || op.operation === "refund_poll") {
         const refIdForCheck = providerReferenceId ?? op.remoteId;
-        if ((route.paymentProvider === "paypal" || route.paymentProvider === "braintree") && refIdForCheck) {
-          const [linkedRow] = await db.select({ refund: refunds, order: orders })
+        const [linkedRow] = UUID_RE.test(op.operationKey)
+          ? await db.select({ refund: refunds, order: orders })
             .from(refunds)
             .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
             .where(and(
@@ -3153,34 +3621,73 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               eq(refunds.paymentProvider, route.paymentProvider),
               eq(refunds.providerAccountId, route.accountId),
               eq(refunds.merchantAccountId, route.merchantAccountId),
-              or(
-                eq(refunds.providerRefundId, refIdForCheck),
-                ...(UUID_RE.test(op.operationKey) ? [eq(refunds.id, op.operationKey)] : []),
-              ),
+              eq(refunds.id, op.operationKey),
             ))
-            .limit(1);
-          const extracted = extractAmountAndCurrency(req, obs);
-          const parentId = (typeof req?.parentId === "string" && req.parentId ? req.parentId : null)
-            ?? (typeof req?.paymentId === "string" && req.paymentId ? req.paymentId : null)
-            ?? linkedRow?.refund.providerPaymentId
-            ?? null;
-          const captureId = linkedRow?.order.providerChargeId ?? parentId;
-          const amtMinor = extracted.amountMinor ?? (linkedRow ? String(linkedRow.refund.amountMinor) : null);
-          const amtCurrency = extracted.currency ?? linkedRow?.order.currency ?? null;
+            .limit(1)
+          : op.remoteId
+            ? await db.select({ refund: refunds, order: orders })
+              .from(refunds)
+              .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+              .where(and(
+                eq(refunds.orgId, orgId),
+                eq(refunds.paymentProvider, route.paymentProvider),
+                eq(refunds.providerAccountId, route.accountId),
+                eq(refunds.merchantAccountId, route.merchantAccountId),
+                eq(refunds.providerRefundId, op.remoteId),
+              ))
+              .limit(1)
+            : [];
+        if (linkedRow?.refund.providerRefundId && providerReferenceId && linkedRow.refund.providerRefundId !== providerReferenceId) {
+          throw new WriteError(409, `${route.paymentProvider} refund is already bound to a different provider reference`);
+        }
+        const extracted = extractAmountAndCurrency(req, obs);
+        const parentId = (typeof req?.parentId === "string" && req.parentId ? req.parentId : null)
+          ?? (typeof req?.paymentId === "string" && req.paymentId ? req.paymentId : null)
+          ?? linkedRow?.refund.providerPaymentId
+          ?? null;
+        const captureId = linkedRow?.order.providerChargeId ?? parentId;
+        refundAdvisoryScope = captureId ?? parentId;
+        const amtMinor = extracted.amountMinor ?? (linkedRow ? String(linkedRow.refund.amountMinor) : null);
+        const amtCurrency = extracted.currency ?? linkedRow?.order.currency ?? null;
+
+        if ((route.paymentProvider === "paypal" || route.paymentProvider === "braintree") && refIdForCheck) {
           if (!parentId || !captureId || !amtMinor || !amtCurrency) {
             throw new WriteError(409, `Cannot verify ${route.paymentProvider} refund failure without parent payment and amount`);
           }
-          const verified = await verifyLiveRefund(gateway, route, {
-            refId: refIdForCheck,
-            captureId,
-            providerPaymentId: parentId,
-            amount: { currency: amtCurrency, minor: BigInt(amtMinor) },
-          });
-          if (!verified || verified.status !== "failed") {
-            throw new WriteError(409, `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot mark failed`);
+          const expectedAmount: Amount = { currency: amtCurrency, minor: BigInt(amtMinor) };
+          if (linkedRow && (linkedRow.refund.amountMinor !== expectedAmount.minor || linkedRow.order.currency !== expectedAmount.currency)) {
+            throw new WriteError(409, `${route.paymentProvider} refund amount does not match local refund record`);
           }
-          verifiedProviderStatus = verified.status;
-          verifiedRefId = verified.id;
+          if (!op.remoteId && providerReferenceId) {
+            // H4: Reject operator-supplied providerReferenceId on unbound refund ops unless correlated/eligible AND unclaimed.
+            const verified = await verifyUnboundRefundReferenceOwnership({
+              db,
+              orgId,
+              route,
+              op,
+              gateway,
+              providerReferenceId,
+              captureId,
+              parentId,
+              expectedAmount,
+              expectedStatus: "failed",
+            });
+            discoveredFailedViaFindOp = true;
+            verifiedProviderStatus = verified.status;
+            verifiedRefId = verified.id;
+          } else {
+            const verified = await verifyLiveRefund(gateway, route, {
+              refId: refIdForCheck,
+              captureId,
+              providerPaymentId: parentId,
+              amount: expectedAmount,
+            });
+            if (!verified || verified.status !== "failed") {
+              throw new WriteError(409, `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot mark failed`);
+            }
+            verifiedProviderStatus = verified.status;
+            verifiedRefId = verified.id;
+          }
         } else {
           const found = await gateway.findOperation(op.operationKey, callOpts);
           if (!found.ok) {
@@ -3201,6 +3708,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           if (refIdForCheck && found.value.id !== refIdForCheck) {
             throw new WriteError(409, `${route.paymentProvider} refund reference does not match observed provider refund`);
           }
+          discoveredFailedViaFindOp = true;
           verifiedProviderStatus = found.value.status;
           verifiedRefId = found.value.id;
         }
@@ -3272,7 +3780,16 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         resolvedAt,
       });
       await withTx(db, async (tx) => {
-        // Global lock order: orders -> refunds -> provider_operations.
+        if ((op.operation === "refund" || op.operation === "refund_poll") && (refundAdvisoryScope || refId)) {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([
+            orgId,
+            route.paymentProvider,
+            route.accountId,
+            route.merchantAccountId,
+            "recon_refund_bind:" + (refundAdvisoryScope ?? refId!),
+          ])},0))`);
+        }
+        // Global lock order: orders -> refunds -> provider_operations sorted by operationKey.
         let lockedOrd: typeof orders.$inferSelect | undefined;
         let lockedPendingRefund: typeof refunds.$inferSelect | undefined;
         if (op.operation === "refund" && UUID_RE.test(op.operationKey)) {
@@ -3291,7 +3808,37 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             )).for("update");
           }
         }
-        await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs);
+        if (lockedPendingRefund?.providerRefundId && refId && lockedPendingRefund.providerRefundId !== refId) {
+          throw new WriteError(409, "Pending refund is already bound to a different provider reference");
+        }
+        const scopedOpsWhere = and(
+          eq(ops.orgId, orgId),
+          eq(ops.paymentProvider, route.paymentProvider),
+          eq(ops.providerAccountId, route.accountId),
+          eq(ops.merchantAccountId, route.merchantAccountId),
+        );
+        const claimKeyToRetire = op.operation === "refund" && op.operationKey.startsWith("recon_refund_")
+          ? reversalClaimKey(op.operationKey)
+          : null;
+        const lockedOps = await tx.select().from(ops).where(and(
+          scopedOpsWhere,
+          inArray(ops.operationKey, [op.operationKey, ...(claimKeyToRetire ? [claimKeyToRetire] : [])].sort()),
+        )).orderBy(asc(ops.operationKey)).for("update");
+        const lockedOp = await revalidateLockedOp(
+          tx,
+          orgId,
+          route,
+          lockedOps.find((row) => row.operationKey === op.operationKey),
+          req,
+          obs,
+          {
+            expectedRemoteId: refId ?? undefined,
+            allowRefusedJustDiscovered: discoveredFailedViaFindOp,
+          },
+        );
+        if ((op.operation === "refund" || op.operation === "refund_poll") && refId) {
+          await assertRefundRefUnclaimedInTx(tx, orgId, route, op.operationKey, refId);
+        }
         await recordAuditSnapshot(tx, auditCurrency, route.paymentProvider, refId, {
           operationKey: op.operationKey,
           verifiedProviderStatus,
@@ -3300,14 +3847,25 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         });
         await tx.update(ops).set({
           state: "refused",
+          ...(refId && !lockedOp.remoteId ? { remoteId: refId } : {}),
           lastErrorCode: "reconciled_failed",
           leaseUntil: null,
           nextDueAt: null,
           updatedAt: resolvedAt,
         }).where(opWhere);
+        if (claimKeyToRetire) {
+          await tx.update(ops).set({
+            state: "refused",
+            lastErrorCode: "reconciled_failed",
+            leaseUntil: null,
+            nextDueAt: null,
+            updatedAt: resolvedAt,
+          }).where(and(scopedOpsWhere, eq(ops.operation, REVERSAL_CLAIM_OPERATION), eq(ops.operationKey, claimKeyToRetire)));
+        }
         if (lockedPendingRefund) {
           const [failedRefund] = await tx.update(refunds).set({
             status: "failed",
+            ...(refId && !lockedPendingRefund.providerRefundId ? { providerRefundId: refId } : {}),
             version: sql`${refunds.version} + 1`,
           }).where(and(
             eq(refunds.orgId, orgId),

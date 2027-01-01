@@ -76,6 +76,17 @@ async function runBinAsync(binPath: string, args: string[], cwd: string) {
   );
 }
 
+function findInstalledPackageJson(pkgName: string, fromDir: string): string {
+  let current = fromDir;
+  while (true) {
+    const candidate = join(current, "node_modules", ...pkgName.split("/"), "package.json");
+    if (existsSync(candidate)) return realpathSync(candidate);
+    const parent = dirname(current);
+    if (parent === current) throw new Error(`runtime dependency ${pkgName} not found from ${fromDir}`);
+    current = parent;
+  }
+}
+
 function installTarballInNodeModules(tgzPath: string, projectDir: string, deps: readonly string[] = []) {
   const nodeModules = join(projectDir, "node_modules");
   const installedRoot = join(nodeModules, "@archway", "commerce-cli");
@@ -99,11 +110,10 @@ function installTarballInNodeModules(tgzPath: string, projectDir: string, deps: 
   symlinkSync(relative(binDir, binTarget), binLink);
 
   for (const dep of deps) {
-    const srcDep = join(pkgDir, "node_modules", ...dep.split("/"));
-    assert.ok(existsSync(srcDep), `workspace runtime dependency missing at ${srcDep}`);
+    const srcDep = dirname(findInstalledPackageJson(dep, pkgDir));
     const dstDep = join(nodeModules, ...dep.split("/"));
     mkdirSync(dirname(dstDep), { recursive: true });
-    symlinkSync(realpathSync(srcDep), dstDep);
+    symlinkSync(srcDep, dstDep);
   }
   return { installedRoot, binLink, binTarget, manifest };
 }
@@ -449,17 +459,6 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
   assert.ok(existsSync(join(planDir, "theme-migration-plan.json")));
   assert.ok(existsSync(join(planDir, "THEME_MIGRATION.md")));
 });
-
-function findInstalledPackageJson(pkgName: string, fromDir: string): string {
-  let current = fromDir;
-  while (true) {
-    const candidate = join(current, "node_modules", ...pkgName.split("/"), "package.json");
-    if (existsSync(candidate)) return realpathSync(candidate);
-    const parent = dirname(current);
-    if (parent === current) throw new Error(`runtime dependency ${pkgName} not found from ${fromDir}`);
-    current = parent;
-  }
-}
 
 type PackedDep = {
   name: string;

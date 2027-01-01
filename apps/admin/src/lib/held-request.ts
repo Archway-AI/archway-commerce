@@ -26,6 +26,7 @@ export type Held = {
   requestId?: string;
   deadEnd?: DeadEnd;
   refundId?: string;
+  refundIds?: string[];
 };
 
 const DEAD_ENDS: readonly string[] = ["refused", "base", "forgotten", "provider_pending"];
@@ -42,11 +43,15 @@ export function parseHeld(raw: string | null): Held | null {
   try {
     const h = JSON.parse(raw) as Partial<Held> | null;
     if (!h || typeof h.key !== "string" || !h.key || typeof h.fingerprint !== "string" || typeof h.locked !== "boolean" || typeof h.startedAt !== "number") return null;
+    const refundIds = Array.isArray(h.refundIds)
+      ? [...new Set(h.refundIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()))]
+      : [];
     return {
       key: h.key, fingerprint: h.fingerprint, locked: h.locked, startedAt: h.startedAt,
       ...(typeof h.requestId === "string" && h.requestId ? { requestId: h.requestId } : {}),
       ...(typeof h.deadEnd === "string" && DEAD_ENDS.includes(h.deadEnd) ? { deadEnd: h.deadEnd as DeadEnd } : {}),
       ...(typeof h.refundId === "string" && h.refundId ? { refundId: h.refundId } : {}),
+      ...(refundIds.length > 0 ? { refundIds } : {}),
     };
   } catch {
     return null;

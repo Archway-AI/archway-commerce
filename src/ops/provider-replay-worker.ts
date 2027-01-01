@@ -9,15 +9,17 @@ import {
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
   PAYPAL_REFUND_FAILED_ERROR,
   RECONCILED_REFUND_FAILED_ERROR,
+  REVERSAL_CLAIM_OPERATION,
   paypalExternalRefundSnapshotId,
   paypalOperationDigest,
   paypalRequestSnapshotId,
   recordPayPalRefundSettlement,
+  reversalClaimKey,
   serializePayPalOperation,
   type PayPalGateway,
 } from "../payments/paypal-adapter.ts";
 import { paymentsFor } from "../shop/payments.ts";
-import { and, eq, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { CheckoutDeps } from "../checkout/config.ts";
 import { releaseCheckout } from "../checkout/release.ts";
 import { withTx, type Db } from "../db/client.ts";
@@ -53,7 +55,7 @@ const PAYPAL_TERMINAL_ERRORS = [
 ];
 
 function paypalDueOperationsSql() {
-  return sql`(o.payment_provider = 'paypal' and (
+  return sql`(o.payment_provider = 'paypal' and o.operation <> ${REVERSAL_CLAIM_OPERATION} and (
     (
       (o.next_due_at is null or o.next_due_at <= now())
       and (o.last_error_code is null or o.last_error_code <> all(${sql.param(PAYPAL_TERMINAL_ERRORS)}::text[]))
@@ -125,7 +127,7 @@ function replayHandlers(deps: Payments, experimental: boolean, env?: NodeJS.Proc
 // under a transaction lock, then release the connection before any Stripe I/O. A crashed run expires.
 // Use the database timestamp (including microseconds) as the token so a late release cannot clear a successor.
 async function claim(db: Db, orgId: string, providers: PaymentProviderId[], experimental: boolean) {
-  const gatewayDue = experimental ? sql`(o.payment_provider in ('nmi', 'authorizenet') and o.next_due_at <= now()) or ` : sql``;
+  const gatewayDue = experimental ? sql`(o.payment_provider in ('nmi', 'authorizenet') and o.operation <> ${REVERSAL_CLAIM_OPERATION} and o.next_due_at <= now()) or ` : sql``;
   const { rows } = await db.execute<{ token: string | null }>(sql`
     with waiting as materialized (
       select 1 from base.cm__provider_events
@@ -271,7 +273,7 @@ export async function drainProviderEvents(db: Db, deps: Payments, orgId: string,
         }
       }
       if (!stopped()) {
-        const gatewayDue = experimental ? sql`(o.payment_provider in ('nmi', 'authorizenet') and o.next_due_at <= now()) or ` : sql``;
+        const gatewayDue = experimental ? sql`(o.payment_provider in ('nmi', 'authorizenet') and o.operation <> ${REVERSAL_CLAIM_OPERATION} and o.next_due_at <= now()) or ` : sql``;
         const due = await db.execute(sql`select 1 from (
           select 1 from base.cm__provider_operations o
           where o.org_id = ${orgId} and (
@@ -626,6 +628,7 @@ export async function pollPayPalOperations(db: Db, gateway: PaymentGatewayPort, 
     );
     const due = await db.select().from(ops).where(and(
       onPayPalRoute,
+      ne(ops.operation, REVERSAL_CLAIM_OPERATION),
       or(
         and(
           or(isNull(ops.nextDueAt), lte(ops.nextDueAt, now)),
@@ -730,6 +733,13 @@ export async function pollPayPalOperations(db: Db, gateway: PaymentGatewayPort, 
                   if (settled === "late_credit") return;
                 }
                 if (result.status === "failed") {
+                  const claimKey = op.operationKey.startsWith("recon_refund_") ? reversalClaimKey(op.operationKey) : null;
+                  if (claimKey) {
+                    await tx.select({ key: ops.operationKey }).from(ops).where(and(
+                      onPayPalRoute,
+                      inArray(ops.operationKey, [op.operationKey, claimKey].sort()),
+                    )).orderBy(asc(ops.operationKey)).for("update");
+                  }
                   await tx.update(ops).set({
                     state: "refused",
                     remoteId: result.id,
@@ -738,6 +748,15 @@ export async function pollPayPalOperations(db: Db, gateway: PaymentGatewayPort, 
                     nextDueAt: null,
                     updatedAt: now,
                   }).where(where);
+                  if (claimKey) {
+                    await tx.update(ops).set({
+                      state: "refused",
+                      lastErrorCode: "reconciled_failed",
+                      leaseUntil: null,
+                      nextDueAt: null,
+                      updatedAt: now,
+                    }).where(and(onPayPalRoute, eq(ops.operation, REVERSAL_CLAIM_OPERATION), eq(ops.operationKey, claimKey)));
+                  }
                   return;
                 }
               }
@@ -786,8 +805,28 @@ export async function pollPayPalOperations(db: Db, gateway: PaymentGatewayPort, 
                 await reconcileManualCheckout(tx, route, result, now);
               }
             }
+            const settledClaimKey =
+              (op.operation === "refund" && op.operationKey.startsWith("recon_refund_") && "status" in result && result.status === "succeeded")
+              || (op.operation === "void" && op.operationKey.startsWith("recon_void_") && "state" in result && result.state === "voided")
+                ? reversalClaimKey(op.operationKey)
+                : null;
+            if (settledClaimKey) {
+              await tx.select({ key: ops.operationKey }).from(ops).where(and(
+                onPayPalRoute,
+                inArray(ops.operationKey, [op.operationKey, settledClaimKey].sort()),
+              )).orderBy(asc(ops.operationKey)).for("update");
+            }
             await tx.update(ops).set({ nextDueAt: null, lastErrorCode: null, updatedAt: now })
               .where(and(where, or(isNull(ops.lastErrorCode), ne(ops.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR))));
+            if (settledClaimKey) {
+              await tx.update(ops).set({
+                state: "confirmed",
+                lastErrorCode: null,
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: now,
+              }).where(and(onPayPalRoute, eq(ops.operation, REVERSAL_CLAIM_OPERATION), eq(ops.operationKey, settledClaimKey)));
+            }
           }, { orgId: route.orgId });
           continue;
         }
@@ -1024,6 +1063,12 @@ async function sweepUnscheduledPayPalPendingRefunds(
         }
 
         if (existingRefundOp) {
+          if (existingRefundOp.operationKey.startsWith("recon_refund_") && refund.status !== "pending") {
+            await tx.select({ key: ops.operationKey }).from(ops).where(and(
+              onPayPalRoute,
+              inArray(ops.operationKey, [existingRefundOp.operationKey, reversalClaimKey(existingRefundOp.operationKey)].sort()),
+            )).orderBy(asc(ops.operationKey)).for("update");
+          }
           await recordPayPalRefundSettlement(tx, route, existingRefundOp, refund, now);
           if (refund.status === "pending") {
             const alreadyTerminal = await hasTerminalPayPalRefundSnapshot(tx, route.orgId, existingRefundOp.requestDigest);

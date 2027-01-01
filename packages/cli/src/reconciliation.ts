@@ -293,6 +293,11 @@ export function parseReconciliationResolveResponse(
       `the engine answered HTTP ${httpStatus} with contradictory reconciliation state (resolved=false with resolutionStatus=resolved).${suffix}`,
     );
   }
+  if (body.resolved === true && body.nextDueAt !== null) {
+    throw new Error(
+      `the engine answered HTTP ${httpStatus} with contradictory reconciliation state (resolved=true with nextDueAt=${String(body.nextDueAt)}).${suffix}`,
+    );
+  }
   return body as ReconciliationWireResolveResponse;
 }
 
@@ -464,11 +469,7 @@ export function formatReconciliationResolution(
   const ref = parsed.providerReferenceId ?? fallback.providerReferenceId;
   const isFullyResolved =
     parsed.resolved === true && parsed.resolutionStatus === "resolved" && parsed.nextDueAt === null;
-  const heading = isFullyResolved
-    ? RESOLUTION_STATUS_HEADINGS.resolved(id)
-    : parsed.resolutionStatus === "resolved"
-      ? `Reconciling payment operation ${id}: follow-up still scheduled`
-      : RESOLUTION_STATUS_HEADINGS[parsed.resolutionStatus](id);
+  const heading = RESOLUTION_STATUS_HEADINGS[parsed.resolutionStatus](id);
 
   const actorLabel = isFullyResolved ? "Resolved" : "Updated";
   const lines = [

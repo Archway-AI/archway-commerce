@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -700,30 +700,6 @@ describe("archway payments reconciliation", () => {
       assert.match(out.stdout, new RegExp(`Next due at: ${c.nextDueAt ?? "none"}`), c.resolutionStatus);
       assert.doesNotMatch(out.stdout, /^Resolved payment operation/m, c.resolutionStatus);
     }
-
-    // Even when resolved=true and resolutionStatus="resolved", a non-null nextDueAt must never claim "Resolved payment operation".
-    payload = {
-      status: 200,
-      body: {
-        ok: true,
-        operationId: "op_pp_79",
-        resolution: "confirm",
-        state: "confirmed",
-        resolutionStatus: "resolved",
-        resolved: true,
-        providerStatus: "COMPLETED",
-        nextDueAt: "2026-04-01T10:45:00.000Z",
-      },
-    };
-    const stillScheduled = await runAsync([
-      "payments", "reconciliation", "resolve",
-      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
-      "--operation-id", "op_pp_79", "--resolution", "confirm",
-      "--reason", "Check follow-up", "--idempotency-key", "recon-next-due",
-    ]);
-    assert.equal(stillScheduled.status, 0, stillScheduled.stderr);
-    assert.doesNotMatch(stillScheduled.stdout, /^Resolved payment operation/m);
-    assert.match(stillScheduled.stdout, /Next due at: 2026-04-01T10:45:00\.000Z/);
   });
 
   test("resolve fails closed (exit 1) on HTTP 200 {}, {ok: false}, or missing/contradictory contract fields", async (t) => {
@@ -762,6 +738,16 @@ describe("archway payments reconciliation", () => {
         resolved: false,
         providerStatus: "COMPLETED",
         nextDueAt: null,
+      }],
+      ["contradictory resolved=true with non-null nextDueAt", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:45:00.000Z",
       }],
     ];
 
@@ -822,5 +808,40 @@ describe("mcpConfig repo-checkout vs standalone binary modes", () => {
       () => mcpConfig({ ...baseOpts, client: "cursor", mode: "repo" }),
       /Repo-checkout mode requires a repoRoot/,
     );
+  });
+
+  test("archway mcp config auto-detects repo mode from cwd and honors --mode binary, --mode repo, and --help", async (t) => {
+    const help = await runAsync(["mcp", "config", "--help"]);
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /--mode auto\|repo\|binary/);
+
+    const repoRoot = fileURLToPath(new URL("../../../", import.meta.url)).replace(/\/$/, "");
+    const autoInRepo = await runAsync(["mcp", "config", "--client", "cursor"], {}, join(repoRoot, "packages", "cli"));
+    assert.equal(autoInRepo.status, 0, autoInRepo.stderr);
+    const parsedAuto = JSON.parse(autoInRepo.stdout) as { mcpServers: Record<string, { command: string; args: string[] }> };
+    assert.equal(parsedAuto.mcpServers["archway-commerce"].command, process.execPath);
+    assert.deepEqual(parsedAuto.mcpServers["archway-commerce"].args, [join(repoRoot, "packages", "mcp", "src", "cli.ts"), "--toolsets", "core"]);
+
+    // Verify cwd auto-detection resolves a checkout rooted at process.cwd(), not only import.meta.url.
+    const fakeRepo = realpathSync(tempDir(t));
+    mkdirSync(join(fakeRepo, "packages", "mcp", "src"), { recursive: true });
+    writeFileSync(join(fakeRepo, "packages", "mcp", "src", "cli.ts"), "");
+    const nested = join(fakeRepo, "sub", "dir");
+    mkdirSync(nested, { recursive: true });
+    const autoFromCwd = await runAsync(["mcp", "config", "--client", "cursor"], {}, nested);
+    assert.equal(autoFromCwd.status, 0, autoFromCwd.stderr);
+    const parsedCwd = JSON.parse(autoFromCwd.stdout) as { mcpServers: Record<string, { command: string; args: string[] }> };
+    assert.equal(parsedCwd.mcpServers["archway-commerce"].command, process.execPath);
+    assert.deepEqual(parsedCwd.mcpServers["archway-commerce"].args, [join(fakeRepo, "packages", "mcp", "src", "cli.ts"), "--toolsets", "core"]);
+
+    const binaryOverride = await runAsync(["mcp", "config", "--client", "cursor", "--mode", "binary"], {}, join(repoRoot, "packages", "cli"));
+    assert.equal(binaryOverride.status, 0, binaryOverride.stderr);
+    const parsedBinary = JSON.parse(binaryOverride.stdout) as { mcpServers: Record<string, { command: string; args: string[] }> };
+    assert.equal(parsedBinary.mcpServers["archway-commerce"].command, "archway-commerce-mcp");
+    assert.deepEqual(parsedBinary.mcpServers["archway-commerce"].args, ["--toolsets", "core"]);
+
+    const badMode = await runAsync(["mcp", "config", "--mode", "invalid"]);
+    assert.equal(badMode.status, 1);
+    assert.match(badMode.stderr, /--mode must be auto, repo, binary/);
   });
 });

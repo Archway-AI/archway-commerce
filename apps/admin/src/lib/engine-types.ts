@@ -153,6 +153,7 @@ export type OrderDetailResponse = {
     reason: string | null;
     stripeRefundId: string | null;
     providerRefundId?: string | null;
+    giftTransactionId?: string | null;
     status: string;
     created: string;
     refundLineItems?: {
