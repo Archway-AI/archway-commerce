@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -129,8 +129,10 @@ describe("engine / image version", () => {
   });
 
   test("the repository version is the default and release versions order prereleases below releases", async (t) => {
-    const check = await versionCheck(options(t, current(), { localVersion: undefined }));
-    assert.match(check.detail, /checkout \d+\.\d+\.\d+/);
+    const repoVersion = (JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+    const check = await versionCheck(options(t, current(repoVersion), { localVersion: undefined }));
+    assert.equal(check.status, "ok");
+    assert.match(check.detail, new RegExp(`checkout ${repoVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     assert.ok(compareVersions("0.1.0-beta.4", "0.1.0-beta.8") < 0);
     assert.ok(compareVersions("0.1.0-beta.10", "0.1.0-beta.8") > 0);
     assert.ok(compareVersions("0.1.0", "0.1.0-beta.8") > 0);

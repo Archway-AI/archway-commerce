@@ -16,7 +16,7 @@ services:
 
   # Only this job uses the database owner to migrate and provision the runtime login.
   db-init:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.8}}"
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.9}}"
     restart: "no"
     command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
     depends_on:
@@ -30,7 +30,7 @@ services:
       disable: true
 
   app:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.8}}"
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.9}}"
     restart: unless-stopped
     depends_on:
       db:
@@ -55,7 +55,7 @@ services:
       ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "${ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS:-0}"
 
   admin:
-    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.8}}"
+    image: "ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.9}}"
     restart: unless-stopped
     depends_on:
       app:
@@ -72,7 +72,7 @@ services:
       TRUST_PROXY_HOPS: "1"
 
   cron:
-    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.8}}"
+    image: "ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.9}}"
     command: ["node", "scripts/docker-cron.ts"]
     restart: on-failure
     depends_on:
