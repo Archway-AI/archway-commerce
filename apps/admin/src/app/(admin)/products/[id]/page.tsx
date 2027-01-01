@@ -6,10 +6,9 @@ import { CardSkeleton } from "../../../../components/card-skeleton.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ProductDetail, SellingPlanGroupView } from "../../../../lib/engine-types.ts";
-import { neighbours } from "../../../../lib/format.ts";
 import { canWrite } from "../../../../lib/staff-roles.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
-import { loadProducts } from "../../../../lib/reads.ts";
+import { loadProductEditorMeta } from "../../../../lib/reads.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
 import type { ProductChannelsResponse } from "../../../../lib/channels.ts";
 import { ProductInvCards } from "./product-inv-cards.tsx";
@@ -26,10 +25,10 @@ const asStatus = (s: string | undefined): "active" | "draft" | "archived" | "unl
 export default async function EditProductPage({ params }: { params: Promise<{ id: string }> }) {
   const session = await requireServerSession();
   const { id } = await params;
-  const [taxRes, detailRes, list, colRes, locRes, channelsRes, planGroupsRes, timeZone] = await Promise.all([
+  const [taxRes, detailRes, editorMeta, colRes, locRes, channelsRes, planGroupsRes, timeZone] = await Promise.all([
     engineOrgFetch<{ categories: TaxonomyCategory[] }>(session, "/taxonomy/categories?limit=50&includePath=true"),
     engineOrgFetch<ProductDetail>(session, `/products/${encodeURIComponent(id)}`),
-    loadProducts(session, {}),
+    loadProductEditorMeta(session, id),
     engineOrgFetch<{ collections: CollectionChoice[] }>(session, "/collections?first=100"),
     engineOrgFetch<{ locations: (LocationChoice & { active?: boolean; isDefault?: boolean })[] }>(session, "/locations"),
     engineOrgFetch<ProductChannelsResponse>(session, `/products/${encodeURIComponent(id)}/channels`),
@@ -51,8 +50,6 @@ export default async function EditProductPage({ params }: { params: Promise<{ id
     .map((l) => ({ id: l.id, name: l.name }));
   const categories = taxRes.ok ? taxRes.data.categories : [];
   const allCollections = colRes.ok ? colRes.data.collections : [];
-  const vendorSuggestions = [...new Set(list.items.map((p) => p.vendor).filter((v): v is string => Boolean(v)))];
-  const typeSuggestions = [...new Set(list.items.map((p) => p.productType).filter((v): v is string => Boolean(v)))];
 
   const detail = detailRes.data;
   const initial: InitialProductValues = {
@@ -70,12 +67,11 @@ export default async function EditProductPage({ params }: { params: Promise<{ id
     seoDescription: detail.seoDescription ?? "",
     version: detail.version,
     collections: detail.collections,
-    imageUrl: detail.imageUrl ?? list.items.find((p) => p.id === id)?.imageUrl ?? undefined,
+    imageUrl: detail.imageUrl ?? editorMeta.imageUrl ?? undefined,
     media: detail.media,
     options: detail.options,
   };
 
-  const near = neighbours(list.items, (p) => p.id === id);
   const href = (p: { id: string }) => `/products/${encodeURIComponent(p.id)}`;
 
   return (
@@ -85,14 +81,14 @@ export default async function EditProductPage({ params }: { params: Promise<{ id
         categories={categories}
         categoryEditable={canWrite(session.principal.role, session.principal.scopes, "write_products")}
         allCollections={allCollections}
-        vendorSuggestions={vendorSuggestions}
-        typeSuggestions={typeSuggestions}
+        vendorSuggestions={editorMeta.vendors}
+        typeSuggestions={editorMeta.productTypes}
         currency={session.principal.currency}
         initial={initial}
         initialVariants={detail.variants ?? []}
         locations={locations}
-        prevHref={near.prev ? href(near.prev) : undefined}
-        nextHref={near.next ? href(near.next) : undefined}
+        prevHref={editorMeta.prev ? href(editorMeta.prev) : undefined}
+        nextHref={editorMeta.next ? href(editorMeta.next) : undefined}
       />
       <div className="mx-auto mt-4 w-full max-w-[1000px] space-y-4">
         {channelsRes.ok ? (

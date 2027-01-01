@@ -153,12 +153,14 @@ export function engineOrgRequest(session: SessionData, path: string, init: Engin
 }
 
 /** Whether the engine still accepts this session: `ended` after its sign-out, `unknown` when the engine did not answer as expected. */
-export async function sessionState(session: SessionData): Promise<"live" | "ended" | "unknown"> {
+export async function sessionState(session: SessionData): Promise<{ state: "live" | "ended" | "unknown"; timezone?: string }> {
   try {
     const res = await engineOrgRequest(session, "/session");
-    return res.status === 204 ? "live" : res.status === 401 ? "ended" : "unknown";
+    if (res.status !== 204) return { state: res.status === 401 ? "ended" : "unknown" };
+    const timezone = res.headers.get("X-Archway-Shop-Timezone")?.trim();
+    return timezone ? { state: "live", timezone } : { state: "live" };
   } catch {
-    return "unknown";
+    return { state: "unknown" };
   }
 }
 

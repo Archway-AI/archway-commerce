@@ -8,7 +8,7 @@ import AnalyticsPage from "../../src/app/(admin)/analytics/page.tsx";
 const read = vi.hoisted(() => vi.fn());
 vi.mock("../../src/lib/engine.ts", () => ({ engineOrgFetch: read }));
 vi.mock("../../src/lib/principal.ts", () => ({
-  requireServerSession: async () => ({ principal: { role: "owner", currency: "USD" } }),
+  requireServerSession: async () => ({ principal: { role: "owner", currency: "USD", timezone: "America/Chicago" } }),
 }));
 vi.mock("next/navigation", () => ({
   usePathname: () => "/",
@@ -32,10 +32,9 @@ for (const [name, page] of [["Product", ProductPage], ["Customer", CustomerPage]
 }
 
 it("requests analytics for the selected dates in the shop timezone", async () => {
-  read.mockImplementation(async (_, path) => path === "/shop"
-    ? { ok: true, data: { ianaTimezone: "America/Chicago" } }
-    : { ok: false, status: 503, error: "unavailable" });
+  read.mockClear().mockResolvedValue({ ok: false, status: 503, error: "unavailable" });
   await AnalyticsPage({ searchParams: Promise.resolve({ preset: "custom", from: "2026-03-08", to: "2026-03-10" }) });
+  expect(read.mock.calls.some(([, url]) => url === "/shop")).toBe(false);
   const path = read.mock.calls.find(([, url]) => url.startsWith("/reports/overview?"))?.[1];
   expect(Object.fromEntries(new URL(path, "https://shop.example").searchParams)).toMatchObject({
     timezone: "America/Chicago", from: "2026-03-08", to: "2026-03-10",

@@ -42,9 +42,10 @@ export const getLocalSession = cache(async (): Promise<SessionData | null> => {
 export const getServerSession = cache(async (): Promise<SessionData | null> => {
   const session = await getLocalSession();
   if (!session) return null;
-  const state = await sessionState(session);
+  const { state, timezone } = await sessionState(session);
   if (state === "unknown") throw new SessionCheckUnavailable();
-  return state === "live" ? session : null;
+  if (state !== "live") return null;
+  return timezone ? { ...session, principal: { ...session.principal, timezone } } : session;
 });
 
 /** Server-only guard for authenticated admin pages; auto-starts Console OIDC when enabled, else redirects to /sign-in. */

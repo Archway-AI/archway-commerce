@@ -14,8 +14,8 @@ import { Button } from "./ui/button.tsx";
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./ui/dropdown-menu.tsx";
 import { Input } from "./ui/input.tsx";
-import { SimpleSelect } from "./ui/select.tsx";
-import { SimpleTooltip } from "./ui/tooltip.tsx";
+import { NativeSelect } from "./ui/native-select.tsx";
+import { SimpleTooltip, TooltipProvider } from "./ui/tooltip.tsx";
 import { activeView, filterQuery, nextServerSort, parseServerSort, tabHrefWithSort, type SavedView } from "../lib/index-query.ts";
 import {
   buildStorePagePath,
@@ -184,7 +184,7 @@ export function IndexTable(props: IndexTableProps) {
   /** The bulk result banner takes focus when a bulk action ends: the toolbar that held the focused button is gone by then. */
   const feedbackRef = useRef<HTMLDivElement>(null);
   /** The filter being added takes focus once the Add filter menu has closed: the menu holds focus while it is open. */
-  const filterFieldRef = useRef<HTMLInputElement>(null);
+  const filterFieldRef = useRef<HTMLInputElement | HTMLSelectElement | null>(null);
   /** Set when a filter is picked from Add filter: only then does the menu not give focus back to its button (Escape still does). */
   const filterPicked = useRef(false);
   useEffect(() => {
@@ -758,79 +758,81 @@ export function IndexTable(props: IndexTableProps) {
           <input name="q" type="search" aria-label="Search" defaultValue={params.q ?? ""} placeholder={props.searchPlaceholder ?? "Search and filter"}
             className={`w-full rounded-[var(--radius-sm)] border border-transparent bg-transparent py-1 pl-7 pr-2 ${gate} placeholder:text-dim hover:border-line focus:border-line-strong focus:bg-bg`} />
         </form>}
-        {filters.length > 0 && (
-          <DropdownMenu>
-            <SimpleTooltip label="Add filter">
-              <DropdownMenuTrigger asChild>
-                <button type="button" aria-label="Add filter" className={iconBtn}>
-                  <ListFilter className="size-4" aria-hidden />
-                </button>
-              </DropdownMenuTrigger>
-            </SimpleTooltip>
-            {/* A picked filter's field takes focus once it opens; Escape or click-away returns focus to this button. */}
-            <DropdownMenuContent
-              align="end"
-              onCloseAutoFocus={(e) => {
-                if (!filterPicked.current) return;
-                filterPicked.current = false;
-                e.preventDefault();
-              }}
-            >
-              {filters.map((f) => (
-                <DropdownMenuItem
-                  key={f.key}
-                  onSelect={() => {
-                    filterPicked.current = true;
-                    setAdding(f.key);
-                    setDraft(params[f.key] ?? "");
-                  }}
-                >
-                  {f.label}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
-        <DropdownMenu>
-          <SimpleTooltip label="Choose columns">
-            <DropdownMenuTrigger asChild>
-              <button type="button" aria-label="Choose columns" className={iconBtn}>
-                <Columns3 className="size-4" aria-hidden />
-              </button>
-            </DropdownMenuTrigger>
-          </SimpleTooltip>
-          <DropdownMenuContent align="end" className="min-w-48">
-            {columns.map((c) => (
-              <DropdownMenuCheckboxItem
-                key={c.key}
-                aria-label={c.label}
-                checked={!hidden.has(c.key)}
-                onCheckedChange={() => toggleColumn(c.key)}
-                onSelect={(e) => e.preventDefault()}
+        <TooltipProvider>
+          {filters.length > 0 && (
+            <DropdownMenu>
+              <SimpleTooltip label="Add filter">
+                <DropdownMenuTrigger asChild>
+                  <button type="button" aria-label="Add filter" className={iconBtn}>
+                    <ListFilter className="size-4" aria-hidden />
+                  </button>
+                </DropdownMenuTrigger>
+              </SimpleTooltip>
+              {/* A picked filter's field takes focus once it opens; Escape or click-away returns focus to this button. */}
+              <DropdownMenuContent
+                align="end"
+                onCloseAutoFocus={(e) => {
+                  if (!filterPicked.current) return;
+                  filterPicked.current = false;
+                  e.preventDefault();
+                }}
               >
-                {c.label}
-              </DropdownMenuCheckboxItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-        {sortableCols.length > 0 && (
+                {filters.map((f) => (
+                  <DropdownMenuItem
+                    key={f.key}
+                    onSelect={() => {
+                      filterPicked.current = true;
+                      setAdding(f.key);
+                      setDraft(params[f.key] ?? "");
+                    }}
+                  >
+                    {f.label}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           <DropdownMenu>
-            <SimpleTooltip label="Sort">
+            <SimpleTooltip label="Choose columns">
               <DropdownMenuTrigger asChild>
-                <button type="button" aria-label="Sort" className={iconBtn}>
-                  <ArrowDownUp className="size-4" aria-hidden />
+                <button type="button" aria-label="Choose columns" className={iconBtn}>
+                  <Columns3 className="size-4" aria-hidden />
                 </button>
               </DropdownMenuTrigger>
             </SimpleTooltip>
-            <DropdownMenuContent align="end">
-              {sortableCols.map((c) => (
-                <DropdownMenuItem key={c.key} onSelect={() => toggleSort(c.key)}>
-                  {c.label}{effectiveSort?.key === c.key ? (effectiveSort.dir === 1 ? " (A to Z)" : " (Z to A)") : ""}
-                </DropdownMenuItem>
+            <DropdownMenuContent align="end" className="min-w-48">
+              {columns.map((c) => (
+                <DropdownMenuCheckboxItem
+                  key={c.key}
+                  aria-label={c.label}
+                  checked={!hidden.has(c.key)}
+                  onCheckedChange={() => toggleColumn(c.key)}
+                  onSelect={(e) => e.preventDefault()}
+                >
+                  {c.label}
+                </DropdownMenuCheckboxItem>
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-        )}
+          {sortableCols.length > 0 && (
+            <DropdownMenu>
+              <SimpleTooltip label="Sort">
+                <DropdownMenuTrigger asChild>
+                  <button type="button" aria-label="Sort" className={iconBtn}>
+                    <ArrowDownUp className="size-4" aria-hidden />
+                  </button>
+                </DropdownMenuTrigger>
+              </SimpleTooltip>
+              <DropdownMenuContent align="end">
+                {sortableCols.map((c) => (
+                  <DropdownMenuItem key={c.key} onSelect={() => toggleSort(c.key)}>
+                    {c.label}{effectiveSort?.key === c.key ? (effectiveSort.dir === 1 ? " (A to Z)" : " (Z to A)") : ""}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </TooltipProvider>
       </div>
       {viewError && <p role="alert" className="border-b border-line px-3 py-1.5 text-xs text-danger">{viewError}</p>}
 
@@ -867,19 +869,20 @@ export function IndexTable(props: IndexTableProps) {
               <span className="flex items-center gap-1.5 rounded-[var(--radius-md)] border border-line-strong bg-bg px-2 py-1">
                 <span className="text-xs text-muted">{f.label}</span>
                 {f.type === "select" ? (
-                  <div className="w-40">
-                    <SimpleSelect
-                      ariaLabel={f.label}
-                      value={draft}
-                      onValueChange={setDraft}
-                      options={[{ value: "", label: "Any" }, ...(f.options ?? [])]}
-                      className="h-7 text-xs"
-                    />
-                  </div>
+                  <NativeSelect
+                    aria-label={f.label}
+                    ref={(field) => { filterFieldRef.current = field; }}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    className="h-7 w-40 border border-line bg-surface px-2 text-xs"
+                  >
+                    <option value="">Any</option>
+                    {f.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </NativeSelect>
                 ) : (
                   <Input
                     aria-label={f.label}
-                    ref={filterFieldRef}
+                    ref={(field) => { filterFieldRef.current = field; }}
                     type={f.type === "date" ? "date" : "text"}
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}

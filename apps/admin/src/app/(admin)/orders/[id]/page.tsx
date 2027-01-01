@@ -8,6 +8,7 @@ import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
 import { RecordVersionProvider } from "../../../../components/record-version.tsx";
 import { BUTTON_QUIET, Page } from "../../../../components/page.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../../components/badges.tsx";
+import type { SessionData } from "../../../../lib/session.ts";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { FinanceDisputeListResponse, MailingAddress, OrderDetailResponse, PaymentSchedulesResponse, PostPurchaseOfferView, SubscriptionContractView } from "../../../../lib/engine-types.ts";
 import { awaitsEvidence, canViewFinance, disputeHref, disputeStatus, disputeTypeLabel, evidenceDueText, formatMoneyV2 } from "../../../../lib/finance.ts";
@@ -39,6 +40,21 @@ import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPane
 export const metadata: Metadata = { title: "Order detail" };
 export const dynamic = "force-dynamic";
 
+// Start ID- and status-dependent reads as soon as the order resolves, independently of the other panels.
+async function loadOrderDetails(session: SessionData, id: string) {
+  const res = await engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`);
+  if (!res.ok) return res;
+  const { order } = res.data;
+  const [metafieldsRes, schedulesRes] = await Promise.all([
+    engineOrgFetch<{ metafields: OrderMetafieldView[] }>(session, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`),
+    // Only an order placed with a deposit has instalments: one part-paid, or one still waiting for its first charge.
+    order.financialStatus === "partially_paid" || order.financialStatus === "pending"
+      ? engineOrgFetch<PaymentSchedulesResponse>(session, `/orders/${encodeURIComponent(order.id)}/payment-schedules`)
+      : Promise.resolve(null),
+  ]);
+  return { ...res, metafieldsRes, schedulesRes };
+}
+
 export default async function OrderDetailPage({
   params,
 }: {
@@ -47,14 +63,16 @@ export default async function OrderDetailPage({
   const session = await requireServerSession();
   const { id } = await params;
 
-  const [orderRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes] = await Promise.all([
-    engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`),
+  const [orderRes, commentsRes, locationsRes, timeZone, disputesRead, editSessionsRes, offersRes, contractsByRef] = await Promise.all([
+    loadOrderDetails(session, id),
     engineOrgFetch<{ comments: { id: string; author: { name: string }; message: string; createdAt: string }[] }>(session, `/orders/${encodeURIComponent(id)}/comments?first=100`),
     engineOrgFetch<{ locations: (LocationLike & { fulfillsOnlineOrders?: boolean })[] }>(session, "/locations"),
     getShopTimezone(session),
     // Show order chargebacks only to staff with finance access.
-    canViewFinance(session.principal) ? financeRead<FinanceDisputeListResponse>(session, "disputes", { limit: "100" }) : Promise.resolve(null),
+    canViewFinance(session.principal) ? financeRead<FinanceDisputeListResponse>(session, "disputes", { orderRef: id, limit: "50" }) : Promise.resolve(null),
     engineOrgFetch<{ calculatedOrders?: { id: string }[] }>(session, `/orders/${encodeURIComponent(id)}/edit-sessions`),
+    engineOrgFetch<{ postPurchaseOffers: PostPurchaseOfferView[] }>(session, `/orders/${encodeURIComponent(id)}/post-purchase-offers`),
+    engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderRef=${encodeURIComponent(id)}&limit=20`),
   ]);
 
   if (!orderRes.ok && orderRes.status === 404) {
@@ -72,15 +90,14 @@ export default async function OrderDetailPage({
   }
 
   const { order, lines, shippingLines = [], discounts, paymentTransactions, refunds, customer, edits = [], fence = { unitRefunds: null, edits: null }, risk = null, returns: orderReturns = [], fulfillments = [], fulfillmentOrders = [] } = orderRes.data;
-  const [contractsRes, metafieldsRes, schedulesRes, offersRes] = await Promise.all([
-    engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderId=${encodeURIComponent(order.id)}&limit=50`),
-    engineOrgFetch<{ metafields: OrderMetafieldView[] }>(session, `/metafields?ownerType=ORDER&ownerId=${encodeURIComponent(order.id)}`),
-    // Only an order placed with a deposit has instalments: one part-paid, or one still waiting for its first charge.
-    order.financialStatus === "partially_paid" || order.financialStatus === "pending"
-      ? engineOrgFetch<PaymentSchedulesResponse>(session, `/orders/${encodeURIComponent(order.id)}/payment-schedules`)
-      : Promise.resolve(null),
-    engineOrgFetch<{ postPurchaseOffers: PostPurchaseOfferView[] }>(session, `/orders/${encodeURIComponent(order.id)}/post-purchase-offers`),
-  ]);
+  // Older engines can silently ignore originOrderRef and return a page of unrelated contracts.
+  const needsOrderId = contractsByRef.ok
+    ? contractsByRef.data.contracts.some((contract) => contract.originOrderId !== order.id)
+    : contractsByRef.status === 400;
+  const contractsRes = needsOrderId
+    ? await engineOrgFetch<{ contracts: SubscriptionContractView[] }>(session, `/subscription-contracts?originOrderId=${encodeURIComponent(order.id)}&limit=50`)
+    : contractsByRef;
+  const { metafieldsRes, schedulesRes } = orderRes;
   const postPurchaseOffers = offersRes.ok ? offersRes.data.postPurchaseOffers : [];
   const paymentSchedules = schedulesRes?.ok ? schedulesRes.data : null;
   // A part-paid order always says what is left; one still pending only when the engine holds instalments for it.

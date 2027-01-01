@@ -148,11 +148,9 @@ test.describe("Archway Commerce Admin E2E", () => {
     await table.getByRole("searchbox", { name: "Search" }).press("Enter");
     await expect(page).toHaveURL(/q=BULK/);
     await expect(table.getByText("SAVE10")).toHaveCount(0);
-    // "Add filter" is a menu and a select filter is the kit's Select (0e382f6d): both render their options in a portal outside the table.
     await table.getByLabel("Add filter").click();
     await page.getByRole("menu").getByRole("menuitem", { name: "Method" }).click();
-    await table.getByRole("combobox", { name: "Method" }).click();
-    await page.getByRole("option", { name: "Code", exact: true }).click();
+    await table.getByRole("combobox", { name: "Method" }).selectOption({ label: "Code" });
     await table.getByRole("button", { name: "Apply" }).click();
     await expect(page).toHaveURL(/method=code/);
     await expect(table.getByRole("button", { name: "Remove filter Method" })).toBeVisible();

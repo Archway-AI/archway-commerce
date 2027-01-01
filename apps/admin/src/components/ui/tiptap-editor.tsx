@@ -9,7 +9,7 @@ import { Button } from "./button.tsx";
 import { Input, Textarea } from "./input.tsx";
 import { Popover, PopoverContent, PopoverTrigger } from "./popover.tsx";
 import { SimpleSelect } from "./select.tsx";
-import { SimpleTooltip } from "./tooltip.tsx";
+import { SimpleTooltip, TooltipProvider } from "./tooltip.tsx";
 import { EDITOR_FRAME, type RichTextEditorProps } from "./rich-text-frame.ts";
 
 const BLOCK_OPTIONS = [
@@ -105,169 +105,171 @@ export default function TiptapEditor({
 
   return (
     <div className={EDITOR_FRAME}>
-      <div
-        role="toolbar"
-        aria-label="Formatting"
-        className="flex flex-wrap items-center gap-1 border-b border-line bg-surface px-2 py-1"
-      >
-        <div className="w-32">
-          <SimpleSelect
-            ariaLabel="Text format"
-            value={currentBlock}
-            onValueChange={applyBlock}
-            options={BLOCK_OPTIONS}
-            disabled={sourceMode || !editor}
-            className="h-7 border-transparent bg-transparent px-2 text-xs hover:bg-hover"
-          />
-        </div>
-        <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
-        <SimpleTooltip label="Bold">
-          <button
-            type="button"
-            aria-label="Bold"
-            aria-pressed={editor?.isActive("bold") ?? false}
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().toggleBold().run()}
-            className={tbBtn(editor?.isActive("bold") ?? false)}
-          >
-            <Bold className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-        <SimpleTooltip label="Italic">
-          <button
-            type="button"
-            aria-label="Italic"
-            aria-pressed={editor?.isActive("italic") ?? false}
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().toggleItalic().run()}
-            className={tbBtn(editor?.isActive("italic") ?? false)}
-          >
-            <Italic className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-        <SimpleTooltip label="Underline">
-          <button
-            type="button"
-            aria-label="Underline"
-            aria-pressed={editor?.isActive("underline") ?? false}
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().toggleUnderline().run()}
-            className={tbBtn(editor?.isActive("underline") ?? false)}
-          >
-            <UnderlineIcon className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-        <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
-        <SimpleTooltip label="Bullet list">
-          <button
-            type="button"
-            aria-label="Bullet list"
-            aria-pressed={editor?.isActive("bulletList") ?? false}
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().toggleBulletList().run()}
-            className={tbBtn(editor?.isActive("bulletList") ?? false)}
-          >
-            <List className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-        <SimpleTooltip label="Numbered list">
-          <button
-            type="button"
-            aria-label="Numbered list"
-            aria-pressed={editor?.isActive("orderedList") ?? false}
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().toggleOrderedList().run()}
-            className={tbBtn(editor?.isActive("orderedList") ?? false)}
-          >
-            <ListOrdered className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-        <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
-        <Popover
-          open={linkOpen}
-          onOpenChange={(next) => {
-            setLinkOpen(next);
-            if (next && editor) {
-              setLinkUrl(String(editor.getAttributes("link").href ?? ""));
-            }
-          }}
+      <TooltipProvider>
+        <div
+          role="toolbar"
+          aria-label="Formatting"
+          className="flex flex-wrap items-center gap-1 border-b border-line bg-surface px-2 py-1"
         >
-          <PopoverTrigger asChild>
+          <div className="w-32">
+            <SimpleSelect
+              ariaLabel="Text format"
+              value={currentBlock}
+              onValueChange={applyBlock}
+              options={BLOCK_OPTIONS}
+              disabled={sourceMode || !editor}
+              className="h-7 border-transparent bg-transparent px-2 text-xs hover:bg-hover"
+            />
+          </div>
+          <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
+          <SimpleTooltip label="Bold">
             <button
               type="button"
-              aria-label="Insert link"
-              aria-pressed={editor?.isActive("link") ?? false}
+              aria-label="Bold"
+              aria-pressed={editor?.isActive("bold") ?? false}
               disabled={sourceMode || !editor}
-              className={tbBtn(editor?.isActive("link") ?? false)}
+              onClick={() => editor?.chain().focus().toggleBold().run()}
+              className={tbBtn(editor?.isActive("bold") ?? false)}
             >
-              <Link2 className="size-3.5" aria-hidden />
+              <Bold className="size-3.5" aria-hidden />
             </button>
-          </PopoverTrigger>
-          <PopoverContent className="w-72 space-y-2 p-2.5" align="start">
-            <label className="block text-xs font-medium text-fg">
-              Link URL
-              <Input
-                value={linkUrl}
-                onChange={(e) => setLinkUrl(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    applyLink();
-                  }
-                }}
-                placeholder="https://example.com"
-                className="mt-1"
-              />
-            </label>
-            <div className="flex justify-end gap-1.5">
-              {editor?.isActive("link") && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    editor.chain().focus().unsetLink().run();
-                    setLinkOpen(false);
-                  }}
-                >
-                  Remove
-                </Button>
-              )}
-              <Button type="button" size="sm" onClick={applyLink}>
-                Apply
-              </Button>
-            </div>
-          </PopoverContent>
-        </Popover>
-        <SimpleTooltip label="Clear formatting">
-          <button
-            type="button"
-            aria-label="Clear formatting"
-            disabled={sourceMode || !editor}
-            onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}
-            className={tbBtn(false)}
-          >
-            <RemoveFormatting className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-        <span className="ml-auto" />
-        <SimpleTooltip label={sourceMode ? "Show rich editor" : "Show HTML"}>
-          <button
-            type="button"
-            aria-label={sourceMode ? "Show rich editor" : "Show HTML"}
-            aria-pressed={sourceMode}
-            onClick={() => {
-              if (sourceMode && editor) {
-                editor.commands.setContent(value || "", { emitUpdate: false });
+          </SimpleTooltip>
+          <SimpleTooltip label="Italic">
+            <button
+              type="button"
+              aria-label="Italic"
+              aria-pressed={editor?.isActive("italic") ?? false}
+              disabled={sourceMode || !editor}
+              onClick={() => editor?.chain().focus().toggleItalic().run()}
+              className={tbBtn(editor?.isActive("italic") ?? false)}
+            >
+              <Italic className="size-3.5" aria-hidden />
+            </button>
+          </SimpleTooltip>
+          <SimpleTooltip label="Underline">
+            <button
+              type="button"
+              aria-label="Underline"
+              aria-pressed={editor?.isActive("underline") ?? false}
+              disabled={sourceMode || !editor}
+              onClick={() => editor?.chain().focus().toggleUnderline().run()}
+              className={tbBtn(editor?.isActive("underline") ?? false)}
+            >
+              <UnderlineIcon className="size-3.5" aria-hidden />
+            </button>
+          </SimpleTooltip>
+          <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
+          <SimpleTooltip label="Bullet list">
+            <button
+              type="button"
+              aria-label="Bullet list"
+              aria-pressed={editor?.isActive("bulletList") ?? false}
+              disabled={sourceMode || !editor}
+              onClick={() => editor?.chain().focus().toggleBulletList().run()}
+              className={tbBtn(editor?.isActive("bulletList") ?? false)}
+            >
+              <List className="size-3.5" aria-hidden />
+            </button>
+          </SimpleTooltip>
+          <SimpleTooltip label="Numbered list">
+            <button
+              type="button"
+              aria-label="Numbered list"
+              aria-pressed={editor?.isActive("orderedList") ?? false}
+              disabled={sourceMode || !editor}
+              onClick={() => editor?.chain().focus().toggleOrderedList().run()}
+              className={tbBtn(editor?.isActive("orderedList") ?? false)}
+            >
+              <ListOrdered className="size-3.5" aria-hidden />
+            </button>
+          </SimpleTooltip>
+          <span className="mx-0.5 h-4 w-px bg-line" aria-hidden />
+          <Popover
+            open={linkOpen}
+            onOpenChange={(next) => {
+              setLinkOpen(next);
+              if (next && editor) {
+                setLinkUrl(String(editor.getAttributes("link").href ?? ""));
               }
-              setSourceMode((s) => !s);
             }}
-            className={tbBtn(sourceMode)}
           >
-            <Code2 className="size-3.5" aria-hidden />
-          </button>
-        </SimpleTooltip>
-      </div>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label="Insert link"
+                aria-pressed={editor?.isActive("link") ?? false}
+                disabled={sourceMode || !editor}
+                className={tbBtn(editor?.isActive("link") ?? false)}
+              >
+                <Link2 className="size-3.5" aria-hidden />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent className="w-72 space-y-2 p-2.5" align="start">
+              <label className="block text-xs font-medium text-fg">
+                Link URL
+                <Input
+                  value={linkUrl}
+                  onChange={(e) => setLinkUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      applyLink();
+                    }
+                  }}
+                  placeholder="https://example.com"
+                  className="mt-1"
+                />
+              </label>
+              <div className="flex justify-end gap-1.5">
+                {editor?.isActive("link") && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      editor.chain().focus().unsetLink().run();
+                      setLinkOpen(false);
+                    }}
+                  >
+                    Remove
+                  </Button>
+                )}
+                <Button type="button" size="sm" onClick={applyLink}>
+                  Apply
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+          <SimpleTooltip label="Clear formatting">
+            <button
+              type="button"
+              aria-label="Clear formatting"
+              disabled={sourceMode || !editor}
+              onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}
+              className={tbBtn(false)}
+            >
+              <RemoveFormatting className="size-3.5" aria-hidden />
+            </button>
+          </SimpleTooltip>
+          <span className="ml-auto" />
+          <SimpleTooltip label={sourceMode ? "Show rich editor" : "Show HTML"}>
+            <button
+              type="button"
+              aria-label={sourceMode ? "Show rich editor" : "Show HTML"}
+              aria-pressed={sourceMode}
+              onClick={() => {
+                if (sourceMode && editor) {
+                  editor.commands.setContent(value || "", { emitUpdate: false });
+                }
+                setSourceMode((s) => !s);
+              }}
+              className={tbBtn(sourceMode)}
+            >
+              <Code2 className="size-3.5" aria-hidden />
+            </button>
+          </SimpleTooltip>
+        </div>
+      </TooltipProvider>
       {sourceMode ? (
         <>
           <Textarea
