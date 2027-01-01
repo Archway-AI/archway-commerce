@@ -18,10 +18,10 @@ import { formatDateTime, formatInt } from "../../../../../lib/format.ts";
 import {
   KIND_LABELS,
   PROVIDER_LABELS,
-  RESOLUTION_OPTIONS,
   RESOLUTION_STATUS_META,
   SETTLEMENT_STAGE_META,
   STATE_META,
+  allowedResolutionsFor,
   applyPendingResolutionToItem,
   buildResolutionPayload,
   decrementReconciliationCounts,
@@ -39,6 +39,7 @@ import {
   providerLabel,
   recomputeReconciliationCounts,
   reconcileRefreshedQueue,
+  resolutionOptionsFor,
   resolveReconciliationOperation,
   settlementStageOf,
   transitionReconciliationCounts,
@@ -102,10 +103,21 @@ export function ReconciliationQueue({
     [items, filters],
   );
 
+  const activeResolutionOptions = useMemo(
+    () => (activeItem ? resolutionOptionsFor(activeItem) : []),
+    [activeItem],
+  );
+
+  const effectiveResolution = useMemo<ReconciliationResolution>(() => {
+    if (!activeItem) return resolution;
+    const allowed = allowedResolutionsFor(activeItem);
+    return allowed.includes(resolution) ? resolution : defaultResolutionFor(activeItem);
+  }, [activeItem, resolution]);
+
   const previewDraft = useMemo(() => {
     if (!activeItem) return null;
-    return buildResolutionPayload(activeItem, { resolution, providerReferenceId, reason });
-  }, [activeItem, resolution, providerReferenceId, reason]);
+    return buildResolutionPayload(activeItem, { resolution: effectiveResolution, providerReferenceId, reason });
+  }, [activeItem, effectiveResolution, providerReferenceId, reason]);
 
   const awaitingOrderCount = useMemo(() => {
     if (typeof counts.unsettledConfirmed === "number") return counts.unsettledConfirmed;
@@ -117,11 +129,11 @@ export function ReconciliationQueue({
     items.some(isUnsettledConfirmedItem);
 
   const settledReceipts = useMemo(
-    () => receipts.filter(isResolutionFullyResolved),
+    () => receipts.filter((receipt) => isResolutionFullyResolved(receipt)),
     [receipts],
   );
   const pendingReceipts = useMemo(
-    () => receipts.filter(isResolutionStillPending),
+    () => receipts.filter((receipt) => isResolutionStillPending(receipt)),
     [receipts],
   );
 
@@ -217,7 +229,7 @@ export function ReconciliationQueue({
   async function handleSubmitResolution(e: FormEvent) {
     e.preventDefault();
     if (!activeItem || submitting) return;
-    const built = buildResolutionPayload(activeItem, { resolution, providerReferenceId, reason });
+    const built = buildResolutionPayload(activeItem, { resolution: effectiveResolution, providerReferenceId, reason });
     if (!built.ok) {
       setDialogError(built.error);
       return;
@@ -230,6 +242,7 @@ export function ReconciliationQueue({
         activeItem.operationId,
         built.body,
         built.idempotencyKey,
+        activeItem.kind,
       );
 
       if (result.kind === "pending") {
@@ -242,7 +255,7 @@ export function ReconciliationQueue({
       }
 
       queueEpochRef.current += 1;
-      if (isResolutionFullyResolved(result.data)) {
+      if (isResolutionFullyResolved(result.data, activeItem.kind)) {
         const nextItems = itemsRef.current.filter((it) => it.operationId !== activeItem.operationId);
         itemsRef.current = nextItems;
         setItems(nextItems);
@@ -691,13 +704,13 @@ export function ReconciliationQueue({
 
                 <fieldset className="space-y-2">
                   <legend className="text-xs font-medium text-fg">Resolution action</legend>
-                  {RESOLUTION_OPTIONS.map((opt) => (
+                  {activeResolutionOptions.map((opt) => (
                     <label key={opt.value} className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-sm)] border border-line p-2.5 hover:bg-hover">
                       <input
                         type="radio"
                         name="resolution"
                         value={opt.value}
-                        checked={resolution === opt.value}
+                        checked={effectiveResolution === opt.value}
                         onChange={() => {
                           setResolution(opt.value);
                           setDialogError(null);
@@ -715,7 +728,7 @@ export function ReconciliationQueue({
                   ))}
                 </fieldset>
 
-                {resolution === "bind_candidate" && activeItem.candidates.length > 0 && (
+                {effectiveResolution === "bind_candidate" && activeItem.candidates.length > 0 && (
                   <fieldset className="space-y-2" data-testid="reconciliation-candidates">
                     <legend className="text-xs font-medium text-fg">Select matching provider candidate</legend>
                     {activeItem.candidates.map((candidate) => (
@@ -762,10 +775,10 @@ export function ReconciliationQueue({
                   </fieldset>
                 )}
 
-                {(resolution !== "bind_candidate" || activeItem.candidates.length === 0) && (
+                {(effectiveResolution !== "bind_candidate" || activeItem.candidates.length === 0) && (
                   <div>
                     <label htmlFor="recon-provider-ref" className="mb-1 block text-xs font-medium text-fg">
-                      {resolution === "bind_candidate" ? "Provider reference ID (required)" : "Provider reference ID (optional)"}
+                      {effectiveResolution === "bind_candidate" ? "Provider reference ID (required)" : "Provider reference ID (optional)"}
                     </label>
                     <input
                       id="recon-provider-ref"
@@ -775,7 +788,11 @@ export function ReconciliationQueue({
                         setProviderReferenceId(e.target.value);
                         setDialogError(null);
                       }}
-                      placeholder="e.g. bt_tx_1234 or PAYPAL-CAP-987"
+                      placeholder={
+                        effectiveResolution === "bind_candidate"
+                          ? "e.g. bt_ref_1234 or PAYPAL-REF-987"
+                          : "e.g. bt_tx_1234 or PAYPAL-CAP-987"
+                      }
                       className={`${INPUT} font-mono text-xs`}
                     />
                   </div>
