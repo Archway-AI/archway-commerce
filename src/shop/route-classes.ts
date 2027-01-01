@@ -80,6 +80,8 @@ export const ROUTE_CLASSES: readonly (readonly [RegExp, RouteClass])[] = [
   [/^GET \/content\/preview\/:orgId$/, { capability: "an unexpired preview token names one document in the shop in the URL" }],
   [/^GET \/checkout\/:token$/, { capability: "the cart's token and key name the cart, which names the shop" }],
   [/^GET \/checkouts\/cn\/:token$/, { capability: "the cart's token and key name the cart, which names the shop" }],
+  [/^POST \/checkout\/:token\/complete$/, { capability: "the cart token and secret key select the shop before confirming a zero-due order" }],
+  [/^POST \/checkouts\/cn\/:token\/complete$/, { capability: "the cart token and secret key select the shop before confirming a zero-due order" }],
   [/^GET \/checkouts\/cn\/:token\/3ds$/, { shopless: "the challenge host verifies the signed 3DS2 document context without a shop lookup" }],
   [/^POST \/checkouts\/cn\/:token\/3ds-start$/, { capability: "the cart token and key select the shop and the open Braintree session binds the 3DS2 challenge" }],
   [/^POST \/checkouts\/cn\/:token$/, { shopless: "the marketing box: the handler finds the open checkout by the cart's token and the Stripe session id and touches nothing else" }],

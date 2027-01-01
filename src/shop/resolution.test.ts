@@ -100,11 +100,25 @@ describe("selecting a shop before opening its settings", () => {
     const path = `/checkout/${cart.token}?key=${cart.key}`;
     assert.deepEqual(await select("engine.test", path), { kind: "shop", orgId: b.orgId });
     assert.deepEqual(await select("engine.test", `/checkout?token=${cart.token}&key=${cart.key}`), { kind: "shop", orgId: b.orgId });
+    for (const completePath of [`/checkouts/cn/${cart.token}/complete`, `/checkout/${cart.token}/complete`]) {
+      assert.deepEqual(await requestShop(t.db, new Request(`https://engine.test${completePath}?key=${cart.key}`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "confirm_token=test",
+      })), { kind: "shop", orgId: b.orgId }, `${completePath} with query key`);
+      assert.deepEqual(await requestShop(t.db, new Request(`https://engine.test${completePath}`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ key: cart.key, confirm_token: "test" }).toString(),
+      })), { kind: "shop", orgId: b.orgId }, `${completePath} with form key`);
+      assert.deepEqual(await requestShop(t.db, new Request(`https://a.shop.test${completePath}?key=${cart.key}`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "confirm_token=test",
+      })), { kind: "refused", status: 404 }, `${completePath} refused on another shop's domain`);
+    }
     assert.deepEqual(await select("a.shop.test", path), { kind: "refused", status: 404 });
     assert.deepEqual(await select("engine.test", "/webhooks/stripe"), { kind: "shop", orgId: a.orgId });
     assert.deepEqual(await select("engine.test", "/webhooks/stripe/shop-b"), { kind: "shop", orgId: b.orgId });
     await t.pool.query("update base.cm__shops set disabled_at=now() where org_id=$1", [b.orgId]);
     assert.deepEqual(await select("engine.test", path), { kind: "refused", status: 404 });
+    assert.deepEqual(await requestShop(t.db, new Request(`https://engine.test/checkouts/cn/${cart.token}/complete?key=${cart.key}`, {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "confirm_token=test",
+    })), { kind: "refused", status: 404 }, "disabled shop refuses zero-due complete");
     assert.deepEqual(await select("engine.test", "/webhooks/stripe/shop-b"), { kind: "refused", status: 404 });
   });
 });

@@ -14,6 +14,10 @@ Stripe, Stripe Tax, PayPal Complete Payments and Braintree ship without the expe
 
 The [12 checkout currencies](../src/money/currencies.ts) are CAD, USD, EUR, GBP, AUD, MXN, BRL, CHF, PLN, SEK, NOK and DKK. Individual accounts and payment methods can narrow this list.
 
+Merchant Admin displays this matrix and the 12 supported currencies under **Settings > Payments**:
+
+[![Merchant Admin Provider capabilities matrix](assets/admin-payments-capabilities.png)](assets/admin-payments-capabilities.png)
+
 Check the [checkout rules](../src/checkout/start.ts) before testing. PayPal and Braintree require `taxProvider = "none"` and a street, city and country for shippable carts. The [Braintree SDK](../src/payments/braintree-sdk.ts) reports `threeDSecureLinkageProven: false`. Do not treat a client nonce as proof of authentication.
 
 Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd, NoFraud and Zonos require `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. These previews have contract or fake-server tests and need vendor traces. Shipping and fulfillment previews include EasyPost, ShipEngine, ShipStation V1 and ShipBob. Shippo is unavailable.

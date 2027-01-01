@@ -16,8 +16,8 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 | Merchant Admin orders | Merchant Admin products |
 | --- | --- |
 | [![Merchant Admin order detail](docs/assets/admin-orders.png)](docs/assets/admin-orders.png) | [![Merchant Admin products catalog](docs/assets/admin-products.png)](docs/assets/admin-products.png) |
-| **Built-in GraphQL Playground (`2026-10`)** | **Hosted checkout receipt** |
-| [![Built-in GraphQL Playground with Schema Explorer](docs/assets/graphql-playground.png)](docs/assets/graphql-playground.png) | [![Hosted checkout confirmation receipt](docs/assets/checkout-receipt.png)](docs/assets/checkout-receipt.png) |
+| **Built-in GraphQL Playground (`2026-10`)** | **Hosted checkout review ($0 gift-card confirm)** |
+| [![Built-in GraphQL Playground with Schema Explorer](docs/assets/graphql-playground.png)](docs/assets/graphql-playground.png) | [![Hosted checkout zero-due final review screen](docs/assets/checkout-review.png)](docs/assets/checkout-review.png) |
 
 [![Archway Commerce starter themes](docs/assets/storefront-themes.png)](https://www.archwayai.com/themes)
 
@@ -73,6 +73,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 | Metric | Measured result | Conditions |
 | --- | --- | --- |
 | `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `37.5 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR app and admin pull with warm local `postgres:18`, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint. See the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
+| Live full-loop tour (`node examples/tour.ts --strict`) | Median `0.38 s` (`0.34` to `0.51 s`, `n=5`; `0.72 s` first run) | 12-core Apple Silicon, Node.js `v26.14.0`, host engine with PostgreSQL 18 forced tenant RLS; discovery, `/ready`, catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `GET` zero-due review, `POST` confirm, `/orders/thanks`, and Admin GraphQL `PAID` check (0 of 5 errors). |
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`) |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop with lazy Admin GraphQL schema and lazy Wasm compilation |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7 with identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`) |

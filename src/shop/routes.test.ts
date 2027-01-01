@@ -83,8 +83,10 @@ describe("every route finds its shop in one place", () => {
     return [...seen.values()];
   };
 
-  test("tips and printable receipts require buyer capabilities", () => {
+  test("tips, zero-due checkout confirmations, and printable receipts require buyer capabilities", () => {
     assert.ok("capability" in classOf("POST", "/checkouts/cn/:token/tip")!);
+    assert.ok("capability" in classOf("POST", "/checkouts/cn/:token/complete")!);
+    assert.ok("capability" in classOf("POST", "/checkout/:token/complete")!);
     assert.ok("capability" in classOf("GET", "/orders/status/:orgId/:legacyId{[0-9]{1,18}}/receipt")!);
   });
 
