@@ -240,6 +240,10 @@ describe("Drizzle models match the migrated catalog", () => {
       if (file === "0857_payment_routing_rules.sql") {
         await runMigrationFile(fresh, readFileSync(new URL("0944_rls_org_helper_and_table_comments.sql", MIGRATIONS), "utf8"));
       }
+      // 0855 and 0870 recreate their functions with SET search_path = pg_catalog; 0945 pins pg_temp last.
+      if (file === "0855_fraud_provider_accounts_and_evaluations.sql" || file === "0870_archway_shipping_managed.sql") {
+        await runMigrationFile(fresh, readFileSync(new URL("0945_harden_shipping_definer_search_path_and_temp.sql", MIGRATIONS), "utf8"));
+      }
       if (file === "0736_billing_attempt_decline.sql") {
         const legacy = await fresh.query(`select conname from pg_constraint
           where conrelid = 'base.cm__subscription_billing_attempts'::regclass
@@ -474,6 +478,25 @@ describe("Drizzle models match the migrated catalog", () => {
         and coalesce(btrim(obj_description(c.oid, 'pg_class')), '') = ''
       order by c.relname`);
     assert.deepEqual(rows.map((r) => r.relname), [], "missing COMMENT ON TABLE on base.cm__* table(s)");
+  });
+
+  test("every SECURITY DEFINER function pins pg_temp last in search_path and PUBLIC lacks database TEMPORARY", async () => {
+    const { rows: unpinned } = await fresh.query<{ name: string; proconfig: string[] | null }>(`
+      select p.oid::regprocedure::text as name, p.proconfig
+      from pg_catalog.pg_proc p
+      join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+      where n.nspname = 'base'
+        and p.prosecdef
+        and not exists (
+          select 1 from unnest(coalesce(p.proconfig, '{}')) as cfg
+          where cfg ~ '^search_path=.*,\\s*pg_temp$'
+        )
+      order by name`);
+    assert.deepEqual(unpinned, [], "SECURITY DEFINER functions must end search_path with pg_temp");
+
+    const { rows: [tempCheck] } = await fresh.query<{ public_temp: boolean }>(`
+      select has_database_privilege('public', current_database(), 'TEMP') as public_temp`);
+    assert.equal(tempCheck.public_temp, false, "PUBLIC must not hold TEMPORARY on the migrated database");
   });
 
   test("db/schema.sql matches fresh migrated and RLS-activated PostgreSQL 18 with zero drift", async () => {
