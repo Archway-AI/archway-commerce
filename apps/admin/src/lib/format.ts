@@ -72,6 +72,13 @@ const REFUND_TWO_DECIMAL_CURRENCIES = new Set(`
   PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD USN UYU
   UZS VED VES WST XAD XCD XCG YER ZAR ZMW ZWG`.trim().split(/\s+/));
 
+/** Only currencies with a known Commerce display scale. No fallback to the shop currency. */
+export function supportedCurrencyCode(value: unknown): string | null {
+  if (typeof value !== "string" || !/^[a-z]{3}$/i.test(value)) return null;
+  const code = value.toUpperCase();
+  return ZERO_DECIMAL_CURRENCIES.has(code) || REFUND_TWO_DECIMAL_CURRENCIES.has(code) ? code : null;
+}
+
 /** Refunds use numeric minor units. Older approvals can have the same amount as a digit string. */
 export function formatApprovalAmount(item: Pick<ApprovalItem, "action" | "params">): string | null {
   const { amountMinor, currency } = item.params ?? {};

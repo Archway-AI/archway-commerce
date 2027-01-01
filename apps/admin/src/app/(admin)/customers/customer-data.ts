@@ -1,3 +1,4 @@
+import { formatInt, supportedCurrencyCode, ZERO_DECIMAL_CURRENCIES } from "../../../lib/format.ts";
 import type { CustomerSummary, OrderSummary } from "../../../lib/engine-types.ts";
 
 /** What GET /customers/:id returns today (the engine's field names), beside the modelled ones in engine-types. */
@@ -67,4 +68,34 @@ export function totalsByEmail(orders: readonly OrderSummary[]): Map<string, Cust
     out.set(key, { count: cur.count + 1, spentMinor: cur.spentMinor + BigInt(o.totals.totalMinor) });
   }
   return out;
+}
+
+/** List stats are signed shop-currency minor units. A missing value is distinct from zero. */
+export function customerMinor(value: unknown): bigint | null {
+  return typeof value === "string" && /^-?\d+$/.test(value) ? BigInt(value) : null;
+}
+
+export function customerAmount(minor: bigint | null, currency: unknown): string {
+  const code = supportedCurrencyCode(currency);
+  if (minor === null) return "Amount unavailable";
+  if (!code) return "Currency unavailable";
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return `${code} ${formatInt(minor)}`;
+  const absolute = minor < 0n ? -minor : minor;
+  const fraction = String(absolute % 100n).padStart(2, "0");
+  return `${code} ${minor < 0n ? "-" : ""}${formatInt(absolute / 100n)}.${fraction}`;
+}
+
+/** The detail page shows order totals, not the list's net captured spend. */
+export function shownOrderTotal(orders: readonly OrderSummary[]): string {
+  if (!orders.length) return "—";
+  const currencies = new Set(orders.map(order => supportedCurrencyCode(order.currency)));
+  if (currencies.has(null)) return "Currency unavailable";
+  if (currencies.size !== 1) return "Mixed currencies";
+  let total = 0n;
+  for (const order of orders) {
+    const amount = customerMinor(order.totals?.totalMinor);
+    if (amount === null) return "Amount unavailable";
+    total += amount;
+  }
+  return customerAmount(total, orders[0]?.currency);
 }

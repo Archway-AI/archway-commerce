@@ -8,12 +8,12 @@ import { Card } from "../../../../components/ui.tsx";
 import type { CustomerRecord } from "../../../../lib/customer-form-helpers.ts";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { OrderListResponse, SubscriptionContractView } from "../../../../lib/engine-types.ts";
-import { formatMoney, neighbours } from "../../../../lib/format.ts";
+import { neighbours } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { clockTime, customerFor, dayHeading, relativeDate, safeTimeZone } from "../../../../lib/relative.ts";
 import { loadCustomers } from "../../../../lib/reads.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
-import { fullName, locationOf, type EngineCustomer, type PrivacyRequestRecord } from "../customer-data.ts";
+import { customerAmount, customerMinor, fullName, locationOf, shownOrderTotal, type EngineCustomer, type PrivacyRequestRecord } from "../customer-data.ts";
 import { AccountCard } from "./account-card.tsx";
 import { AddressBook } from "./address-book.tsx";
 import { ConsentTaxCard } from "./consent-tax-card.tsx";
@@ -83,10 +83,14 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
   const email = known?.email ?? "";
   const name = known && !known.redacted ? fullName(known) : "Customer";
   // Use the parallel customer_id lookup when populated; fall back to email only for guest-placed orders or an older engine.
-  let rawOrders = ordersByCustomerRes.ok ? ordersByCustomerRes.data.orders : [];
+  let orderPage = ordersByCustomerRes.ok ? ordersByCustomerRes.data : null;
+  let rawOrders = orderPage?.orders ?? [];
+  let matchedByEmail = false;
   if (rawOrders.length === 0 && email && (!ordersByCustomerRes.ok || (known?.ordersCount ?? 1) > 0)) {
     const emailOrdersRes = await engineOrgFetch<OrderListResponse>(session, `/orders?email=${encodeURIComponent(email)}&limit=50`);
+    orderPage = emailOrdersRes.ok ? emailOrdersRes.data : null;
     if (emailOrdersRes.ok) {
+      matchedByEmail = true;
       rawOrders = emailOrdersRes.data.orders.filter((o) => o.email.toLowerCase() === email.toLowerCase());
     }
   }
@@ -94,8 +98,9 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
     .filter((o) => o.status !== "cancelled")
     .sort((a, b) => b.created.localeCompare(a.created));
   const contracts = contractsRes.ok ? contractsRes.data.contracts : [];
-  const currency = orders[0]?.currency ?? known?.currency ?? session.principal.currency;
-  const spent = orders.length > 0 ? orders.reduce((n, o) => n + BigInt(o.totals.totalMinor), 0n) : BigInt(known?.totalSpentMinor ?? "0");
+  const truncated = orderPage?.pageInfo?.hasNextPage || Boolean(orderPage?.pageInfo?.nextCursor);
+  const total = orderPage ? shownOrderTotal(orders) : "Unavailable";
+  const emptyOrders = orderPage ? "No non-cancelled orders in these results." : "Order history is unavailable.";
   const since = known?.createdAt ?? known?.created;
   const address = customer?.defaultAddress ?? customer?.addresses?.find((a) => a.isDefault) ?? customer?.addresses?.[0] ?? null;
   const location = locationOf(address);
@@ -106,7 +111,7 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
 
   // Fallback timeline when the full customer record is unavailable (e.g. redacted).
   const timeline = [
-    ...orders.map((o) => ({ at: o.created, text: <>Order <Link href={`/orders/${o.number}`} prefetch={false} className="font-medium underline">#{o.number}</Link> was placed for {formatMoney(o.totals.totalMinor, o.currency)}.</> })),
+    ...orders.map((o) => ({ at: o.created, text: <>Order <Link href={`/orders/${o.number}`} prefetch={false} className="font-medium underline">#{o.number}</Link> was placed. {customerAmount(customerMinor(o.totals?.totalMinor), o.currency)}</> })),
     ...(since ? [{ at: since, text: <>{name} became a customer.</> }] : []),
   ].sort((a, b) => b.at.localeCompare(a.at));
   const days: { heading: string; items: typeof timeline }[] = [];
@@ -130,14 +135,21 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
         main={
           <>
             <Card>
-              <dl className="grid grid-cols-3 gap-4 text-[13px]">
-                <div><dt className="text-xs text-muted">Amount spent</dt><dd className="text-sm font-semibold tabular-nums">{formatMoney(spent.toString(), currency)}</dd></div>
-                <div><dt className="text-xs text-muted">Orders</dt><dd className="text-sm font-semibold tabular-nums">{orders.length || known?.ordersCount || 0}</dd></div>
+              <dl className="grid gap-4 text-[13px] sm:grid-cols-3">
+                <div><dt className="text-xs text-muted">Total of orders shown</dt><dd className="wrap-anywhere text-sm font-semibold tabular-nums">{total}</dd></div>
+                <div><dt className="text-xs text-muted">Orders shown</dt><dd className="text-sm font-semibold tabular-nums">{orderPage ? orders.length : "Unavailable"}</dd></div>
                 <div><dt className="text-xs text-muted">Customer since</dt><dd className="text-sm font-semibold">{since ? relativeDate(since, now, timeZone) : "No data"}</dd></div>
               </dl>
+              {orderPage && (
+                <p className="mt-2 text-xs text-muted">
+                  These are order totals before refunds. Cancelled orders are excluded.
+                  {matchedByEmail && " Only exact email matches are shown."}
+                  {truncated && " More orders may exist beyond this page."}
+                </p>
+              )}
             </Card>
 
-            <Card title="Last order placed">
+            <Card title="Latest order shown">
               {last ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                   <div className="space-y-0.5">
@@ -148,10 +160,10 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
                     </p>
                     <p className="text-xs text-muted">{relativeDate(last.created, now, timeZone)} · {last.itemCount ?? last.lineCount} {(last.itemCount ?? last.lineCount) === 1 ? "item" : "items"}</p>
                   </div>
-                  <span className="font-medium tabular-nums">{formatMoney(last.totals.totalMinor, last.currency)}</span>
+                  <span className="wrap-anywhere font-medium tabular-nums">{customerAmount(customerMinor(last.totals?.totalMinor), last.currency)}</span>
                 </div>
               ) : (
-                <p className="text-[13px] text-muted">This customer hasn&rsquo;t placed an order yet.</p>
+                <p className="text-[13px] text-muted">{emptyOrders}</p>
               )}
             </Card>
 
@@ -193,7 +205,7 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
                 <section aria-label="Timeline">
                   <h2 className="mb-2 text-sm font-semibold text-fg">Timeline</h2>
                   {days.length === 0 ? (
-                    <p className="text-[13px] text-muted">Nothing has happened yet.</p>
+                    <p className="text-[13px] text-muted">{orderPage ? "No timeline entries to show." : "Order history is unavailable."}</p>
                   ) : (
                     <div className="space-y-3">
                       {days.map((g) => (

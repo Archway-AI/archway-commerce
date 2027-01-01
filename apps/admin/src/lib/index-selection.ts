@@ -74,3 +74,35 @@ export function mergeStoreSelected(
   }
   return { items: out, capped };
 }
+
+type SelectionPage = { ok: boolean; data: Record<string, unknown> | null; error: string | null };
+
+/** The GET may finish after Clear or a page change. Ignore it before requesting any further page. */
+export async function readStoreSelection(
+  config: SelectAllConfig,
+  initial: StoreSelectedItem[],
+  signal: AbortSignal,
+  read: (path: string) => Promise<SelectionPage>,
+): Promise<{ items: StoreSelectedItem[]; capped: boolean } | { error: string } | null> {
+  const max = config.max ?? DEFAULT_STORE_SELECTION_MAX;
+  const failed = "Could not load matching items across pages.";
+  let items = initial;
+  let cursor: string | null = null;
+  try {
+    for (let page = 0; page < 10; page += 1) {
+      if (signal.aborted) return null;
+      const response = await read(buildStorePagePath(config, cursor, Math.min(100, max)));
+      if (signal.aborted) return null;
+      if (!response.ok || !response.data) return { error: response.error ?? failed };
+      const extracted = extractStorePageItems(response.data, config);
+      const merged = mergeStoreSelected(items, extracted.items, max);
+      items = merged.items;
+      cursor = extracted.nextCursor;
+      if (merged.capped || (cursor && items.length >= max)) return { items, capped: true };
+      if (!cursor) return { items, capped: false };
+    }
+    return { items, capped: true };
+  } catch {
+    return signal.aborted ? null : { error: failed };
+  }
+}

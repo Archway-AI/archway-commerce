@@ -236,7 +236,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
             method: "POST",
             path: "/orders/{id}/capture",
             body: {},
-            confirm: "Capture authorized payment for {n} order(s)?",
+            confirm: "Capture authorized payment for {n} order(s)? Check each order and its approvals first. Repeating a request could charge a customer twice.",
           },
           {
             label: "Archive orders",
