@@ -87,3 +87,66 @@ it("shows the body read-only with a note, and saves the subject without a body",
   for (const body of sent) expect(body).not.toHaveProperty("body");
   expect(sent[0]).toMatchObject({ subject: "Thanks", expectedVersion: 2 });
 });
+
+function historyEditor(subject: string | null) {
+  const initialDetail: NotificationDetailResponse = {
+    ...detail,
+    notification: { ...view, copyFields: ["heading"] },
+    versions: [{
+      id: "older", version: 1, action: "update", enabled: false, subject, body: "Old custom body",
+      changedBy: null, createdAt: "2026-01-07T12:00:00Z",
+    }],
+  };
+  return () => {
+    hooks.render();
+    const tree = NotificationEditor({ initialDetail, initialPreview: null });
+    const field = (id: string) => find(tree, (el) => el.props.id === id)!.props;
+    const prompt = find(tree, (el) => el.type === ConfirmDialog && "open" in el.props && el.props.open === true);
+    return {
+      subject: field("notification-subject"),
+      heading: field("notification-copy-heading"),
+      body: field("notification-body"),
+      load: find(tree, (el) => el.type === "button" && el.props.children === "Load into editor")!.props.onClick!,
+      prompt: prompt?.props as Parameters<typeof ConfirmDialog>[0] | undefined,
+      hasNotice: (text: string) => Boolean(find(tree, (el) => el.type === "p" && el.props.children === text)),
+    };
+  };
+}
+
+it("keeps a copy-only edit when the history prompt is dismissed and loads only after confirmation", () => {
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  const editor = historyEditor("Earlier subject");
+  editor().heading.onChange!({ target: { value: "Unsaved heading" } });
+  editor().load();
+  const pending = editor();
+  expect(pending.prompt?.description).toContain("version 1 of Order confirmation");
+  expect(pending.subject).toHaveProperty("value", view.subject);
+  pending.prompt!.onOpenChange(false);
+  const cancelled = editor();
+  expect(cancelled.prompt).toBeUndefined();
+  expect(cancelled.heading).toHaveProperty("value", "Unsaved heading");
+  expect(cancelled.hasNotice("Unsaved changes")).toBe(true);
+  expect(cancelled.subject).toHaveProperty("value", view.subject);
+  cancelled.load();
+  editor().prompt!.onConfirm();
+  const loaded = editor();
+  expect(loaded.prompt).toBeUndefined();
+  expect(loaded.subject).toHaveProperty("value", "Earlier subject");
+  expect(loaded.heading).toHaveProperty("value", "");
+  expect(loaded.body).toHaveProperty("value", view.body);
+  expect(loaded.hasNotice("Loaded past version into the editor. Save to apply it.")).toBe(true);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it("loads clean history directly and does not suggest Save when permitted values already match", () => {
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  const editor = historyEditor(null);
+  editor().load();
+  const loaded = editor();
+  expect(loaded.prompt).toBeUndefined();
+  expect(loaded.hasNotice("The editor matches the saved template.")).toBe(true);
+  expect(loaded.hasNotice("Unsaved changes")).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+});
