@@ -7,6 +7,68 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.13] - 2027-01-01
+
+### Fixed
+
+- Consolidated manual capture and void reconciliation (`order_capture`,
+  `capture`, `order_void`, `void`) behind `RECONCILIATION_OPERATION_SPECS` in
+  `src/payments/reconciliation-contract.ts` and `src/payments/reconciliation-api.ts`
+  so captures confirm only on provider `paid` (never `authorized`), voids
+  confirm only on provider `voided` (never `authorized` or `paid`), `mark_failed`
+  rejects `voided` on voids and `paid` on captures, attempt fences and live
+  leases are revalidated under `orders -> provider_operations` lock order,
+  paid-void `mark_failed` reconciles the captured payment locally before
+  retiring void operations, PayPal capture IDs and Adyen async modification
+  guards apply across all four manual operation kinds, and Stripe BYOK routes
+  resolve cleanly. (#61)
+- Required operation-specific correlation attribution (`custom_id` for PayPal
+  and distinct child `orderId` for Braintree) for unbound `external_refund`
+  reconciliation on both `confirm` and `mark_failed`, and rejected explicit
+  cross-refund correlation tags on `bind_candidate`. (#61)
+- Preserved confirmed operations with pending `next_due_at` (including Braintree
+  `submitted_for_settlement` and `settling` after order creation) across
+  reconciliation queue items, totals, and pagination, escalated Braintree
+  `settlement_declined` on booked orders atomically inside `orders FOR UPDATE`
+  in `src/payments/braintree-poller.ts`, and kept `nextDueAt` null on confirmed
+  NMI and Authorize.Net capture rows. (#61)
+- Exposed non-PII `refundPlans` on `GET /orders/:id` (excluding terminal failed,
+  rejected, expired, or closed governance requests), added order-scoped
+  `/approvals` filtering across UUID, order number, `#number`, legacy ID, and
+  short/long Shopify GIDs before the 200-row limit, removed the 16-leg cap in
+  Merchant Admin approval recovery, stopped injecting envelope `requestId` onto
+  explicit leg lists, gated settlement on missing expected rows and
+  `outcome.summary.refundLegCount`, and eliminated pagination/refresh queue
+  races and stale receipt metadata overlays. (#61)
+- Expanded `outcomeSummaryOf` in `src/governance/http.ts` to project real
+  `orderBrief` capture/void, multi-leg refund, `collect_balance`, error, and
+  reconciliation proof, preserved strictly sanitized `outcome.summary` through
+  `redactOutcome` in `src/governance/pii.ts` for non-PII agent reads, replaced
+  the shared MCP financial status bag with per-action classifiers, and aligned
+  Server, Merchant Admin, `@archway/commerce-cli`, and `@archway-ai/mcp` onto
+  one canonical reconciliation wire contract rejecting contradictory payloads.
+  (#61)
+- Added `src/tax/stripe-amount-bounds.test.ts` to `scripts/verify/suites/money.ts`,
+  aligned `conformance/COVERAGE.md`, `scripts/verify/suites/contract.ts`, and
+  `docs/verification-evidence.md` with `--strict-oracle` /
+  `--require-complete-corpus` and separated parity reporting, emitted published
+  OCI index digests alongside verified unwrapped `linux/amd64` and `linux/arm64`
+  platform child digests in `.github/workflows/docker-publish.yml`, and added
+  atomic multi-cadence health snapshots with `--check-health` to
+  `scripts/docker-cron.ts` and `deploy/production/docker-compose.production.yml`.
+  (#61)
+- Replaced shell-invalid `<cmk_...>` redirection placeholders in
+  `docs/architecture.md` and `examples/tour.ts` with interactive prompts and
+  quoted strings. (#62)
+
+### Changed
+
+- Updated `@types/node` to `26.6.12` (#51) and `nodemailer` to `11.4.1` (#49).
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/docker-compose.production.yml`,
+  and `deploy/production/README.md` to pin `0.1.0-beta.13`.
+
 ## [0.1.0-beta.12] - 2027-01-01
 
 ### Fixed
