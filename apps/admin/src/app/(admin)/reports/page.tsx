@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { BarChart3, Download, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, Page } from "../../../components/page.tsx";
 import { EmptyState, StatusBadge } from "../../../components/ui.tsx";
 import {
@@ -59,6 +59,7 @@ export default async function ReportsLibraryPage({
     return true;
   });
 
+  const count = catalogRes.ok ? `${allReports.length} built-in ${allReports.length === 1 ? "report" : "reports"} · ` : "";
   const dateQuery = buildReportQueryString({ from, to });
   const rangeParams = new URLSearchParams();
   if (preset) rangeParams.set("preset", preset);
@@ -76,28 +77,24 @@ export default async function ReportsLibraryPage({
   return (
     <Page
       title="Reports"
-      subtitle={`${allReports.length} reports · Date window ${formatCalendarDate(from)} – ${formatCalendarDate(to)}`}
-      primary={
-        <Link href={`/analytics?preset=${encodeURIComponent(preset)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`} prefetch={false} className={BUTTON_PRIMARY}>
-          <BarChart3 className="size-4" aria-hidden="true" />
-          Analytics overview
-        </Link>
-      }
+      fullWidth
+      breadcrumb={[{ label: "Analytics", href: `/analytics?${rangeParams}` }]}
+      subtitle={`${count}${formatCalendarDate(from)} – ${formatCalendarDate(to)} for reports that use dates`}
+      primary={<Link href="/reports/custom/new" prefetch={false} className={BUTTON_PRIMARY}>New custom report</Link>}
       secondary={[
-        <Link key="new" href="/reports/custom/new" prefetch={false} className={BUTTON_SECONDARY}>New custom report</Link>,
         <Link key="briefing" href="/reports/briefing" prefetch={false} className={BUTTON_SECONDARY}>Traffic and orders</Link>,
       ]}
     >
     <div className="space-y-5">
       {!catalogRes.ok && (
         <div role="alert" className="banner banner-err">
-          Could not load reports: {catalogRes.error}
+          Could not load reports. {catalogRes.error}
         </div>
       )}
 
       {/* The toolbar combines view tabs, search and the date range. */}
-      <section className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
-        <div className="flex flex-col gap-3 border-b border-line p-3 lg:flex-row lg:items-center lg:justify-between">
+      <section aria-label="Built-in reports" className="min-w-0">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Report categories">
             {CATEGORIES.map((cat) => {
               const active = cat === activeCategory;
@@ -108,7 +105,7 @@ export default async function ReportsLibraryPage({
                   prefetch={false}
                   role="tab"
                   aria-selected={active}
-                  className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`inline-flex min-h-10 items-center rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] leading-[18px] transition-colors sm:min-h-8 ${
                     active ? "bg-surface-strong text-fg" : "text-muted hover:bg-hover hover:text-fg"
                   }`}
                 >
@@ -118,17 +115,17 @@ export default async function ReportsLibraryPage({
             })}
           </div>
 
-          <form method="get" className="flex flex-wrap items-center gap-2">
+          <form method="get" className="flex min-w-0 flex-wrap items-center gap-2">
             {activeCategory !== "All" && <input type="hidden" name="category" value={activeCategory} />}
-            <div className="relative min-w-[200px] flex-1 sm:flex-initial">
+            <div className="relative min-w-0 basis-full sm:w-60 sm:basis-auto">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-dim" aria-hidden="true" />
               <input
                 type="search"
                 name="q"
                 defaultValue={q}
                 aria-label="Search reports"
-                placeholder="Search reports…"
-                className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-xs text-fg placeholder:text-dim"
+                placeholder="Search reports"
+                className="min-h-10 w-full rounded-[var(--radius-sm)] border border-line-strong bg-surface py-1.5 pl-8 pr-3 text-[13px] text-fg placeholder:text-dim sm:min-h-8"
               />
             </div>
             {preset === "custom" && (
@@ -141,7 +138,7 @@ export default async function ReportsLibraryPage({
               name="preset"
               defaultValue={preset}
               aria-label="Date window"
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1.5 text-xs text-fg"
+              className="rounded-[var(--radius-sm)] border border-line-strong min-h-10 bg-surface px-2.5 py-1.5 text-[13px] text-fg sm:min-h-8"
             >
               {DATE_PRESETS.filter((p) => p.key !== "custom" || preset === "custom").map((p) => (
                 <option key={p.key} value={p.key}>
@@ -151,14 +148,16 @@ export default async function ReportsLibraryPage({
             </NativeSelect>
             <button
               type="submit"
-              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
+              className="rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 min-h-10 py-1 text-[13px] font-medium text-fg hover:bg-hover sm:min-h-8"
             >
               Apply
             </button>
           </form>
         </div>
 
-        {filtered.length === 0 ? (
+        {!catalogRes.ok ? null : allReports.length === 0 ? (
+          <EmptyState title="No built-in reports available" description="There are no built-in reports for this store." />
+        ) : filtered.length === 0 ? (
           <div className="p-6">
             <EmptyState
               title="No matching reports"
@@ -175,12 +174,12 @@ export default async function ReportsLibraryPage({
             />
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-sm">
+          <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-line bg-surface">
+            <table aria-label="Built-in reports" className="w-full border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+                <tr className="border-b border-line text-xs text-muted [&_th]:font-normal">
                   <th className="px-4 py-2.5">Name</th>
-                  <th className="px-4 py-2.5">Category</th>
+                  <th className="hidden px-4 py-2.5 sm:table-cell">Category</th>
                   <th className="hidden px-4 py-2.5 md:table-cell">Summary</th>
                   <th className="px-4 py-2.5 text-right">Export</th>
                 </tr>
@@ -192,24 +191,23 @@ export default async function ReportsLibraryPage({
                   const csvHref = `/api/admin${report.csvEndpoint}${qs}`;
                   return (
                     <tr key={report.slug} className="hover:bg-hover">
-                      <td className="px-4 py-2.5">
+                      <th scope="row" id={`report-${report.slug}`} className="px-4 py-2.5 wrap-anywhere">
                         <Link href={openHref} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">
                           {report.name}
                         </Link>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2.5">
-                        <StatusBadge label={report.category} tone="neutral" />
-                      </td>
-                      <td className="hidden max-w-md px-4 py-2.5 text-xs text-muted md:table-cell">
+                        <span className="block text-[13px] font-normal leading-[18px] text-muted sm:hidden">{report.category}</span>
+                      </th>
+                      <td className="hidden whitespace-nowrap px-4 py-2.5 sm:table-cell">{report.category}</td>
+                      <td className="hidden max-w-md px-4 py-2.5 text-[13px] leading-[18px] text-muted md:table-cell">
                         {report.description}
                       </td>
                       <td className="whitespace-nowrap px-4 py-2.5 text-right">
                         <a
                           href={csvHref}
                           download
-                          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+                          aria-describedby={`report-${report.slug}`}
+                          className="inline-flex min-h-10 items-center text-[13px] font-medium text-fg underline underline-offset-4 sm:min-h-6"
                         >
-                          <Download className="size-3.5 text-muted" aria-hidden="true" />
                           Export CSV
                         </a>
                       </td>
@@ -225,17 +223,18 @@ export default async function ReportsLibraryPage({
       <section id="custom-reports" className="mt-5 overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
         <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
           <h2 className="text-sm font-semibold text-fg">Custom reports</h2>
-          <Link href="/reports/custom/new" prefetch={false} className="text-xs font-medium text-muted hover:text-fg">New custom report</Link>
         </div>
-        {customReports.length === 0 ? (
-          <p className="px-4 py-4 text-xs text-muted">No saved custom reports. Build one from sales, orders, products or inventory.</p>
+        {!customRes.ok ? (
+          <p role="alert" className="banner banner-err m-4">Could not load saved custom reports. Reload this page to try again.</p>
+        ) : customReports.length === 0 ? (
+          <p className="px-4 py-4 text-[13px] leading-[18px] text-muted">No saved custom reports. Build one from sales, orders, products or inventory.</p>
         ) : (
           <ul className="divide-y divide-line">
             {customReports.map((r) => (
               <li key={r.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
                 <div className="min-w-0">
-                  <Link href={`/reports/custom/${r.id}`} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">{r.name}</Link>
-                  {r.description && <p className="truncate text-xs text-muted">{r.description}</p>}
+                  <Link href={`/reports/custom/${r.id}`} prefetch={false} className="wrap-anywhere font-medium text-fg underline-offset-4 hover:underline">{r.name}</Link>
+                  {r.description && <p className="wrap-anywhere text-[13px] leading-[18px] text-muted">{r.description}</p>}
                 </div>
                 <StatusBadge label={r.dataset} tone="neutral" />
               </li>

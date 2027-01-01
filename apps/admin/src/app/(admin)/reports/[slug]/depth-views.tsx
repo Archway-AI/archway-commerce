@@ -88,30 +88,33 @@ export function ConversionFunnelView({ data }: { data: ConversionFunnelReportRes
 }
 
 export function ProfitByProductView({ data, fmtMoney }: { data: ProfitByProductReportResponse; fmtMoney: (v: number | null | undefined) => string }) {
+  const hasCost = data.rows.some(row => row.cost_recorded);
+  const partial = hasCost && data.totals.uncosted_products > 0;
+  const costScope = partial ? "Products with complete costs only" : undefined;
   return (
     <div className="space-y-5">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Net sales" value={fmtMoney(data.totals.net_sales)} />
-        <StatCard label="Cost of goods sold" value={fmtMoney(data.totals.cogs)} />
-        <StatCard label="Gross profit" value={fmtMoney(data.totals.gross_profit)} />
-        <StatCard label="Gross margin" value={formatBps(data.totals.gross_margin_bps)} />
+        <StatCard label="Cost of goods sold" value={hasCost ? fmtMoney(data.totals.cogs) : "—"} hint={costScope} />
+        <StatCard label="Gross profit" value={hasCost ? fmtMoney(data.totals.gross_profit) : "—"} hint={costScope} />
+        <StatCard label="Gross margin" value={hasCost ? formatBps(data.totals.gross_margin_bps) : "—"} hint={costScope} />
       </div>
       {data.totals.uncosted_products > 0 && (
         <div role="status" className="banner banner-warn">
           <p className="font-medium text-fg">
-            {data.totals.uncosted_products} product{data.totals.uncosted_products === 1 ? "" : "s"} with {fmtMoney(data.totals.uncosted_net_sales)} of net sales have a
-            variant with no cost, so they show no profit and are left out of the profit and margin above. Enter the variant cost to include them.
+            {data.totals.uncosted_products} {data.totals.uncosted_products === 1 ? "product has" : "products have"} missing costs.
+            {" "}Profit and margin exclude {fmtMoney(data.totals.uncosted_net_sales)} in net sales. Enter the missing variant costs to include these sales.
           </p>
         </div>
       )}
       <TableCard empty={data.rows.length === 0}>
-        <table className="w-full border-collapse text-left text-sm tabular-nums">
+        <table aria-label="Profit by product" className="w-full border-collapse text-left text-sm tabular-nums">
           <thead>
-            <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
+            <tr className="border-b border-line text-xs text-muted [&_th]:font-normal">
               <th className={TH}>Product</th>
               <th className={`${TH} text-right`}>Units sold</th>
               <th className={`${TH} text-right`}>Net sales</th>
-              <th className={`${TH} text-right`}>COGS</th>
+              <th className={`${TH} text-right`}>Cost</th>
               <th className={`${TH} text-right`}>Gross profit</th>
               <th className={`${TH} text-right`}>Margin</th>
             </tr>
@@ -119,7 +122,12 @@ export function ProfitByProductView({ data, fmtMoney }: { data: ProfitByProductR
           <tbody className="divide-y divide-line">
             {data.rows.map((r) => (
               <tr key={r.product_id ?? r.product_title} className="hover:bg-hover">
-                <td className={`${TH} font-medium text-fg`}>{r.product_title}</td>
+                <th scope="row" className={`${TH} text-left font-medium text-fg`}>
+                  {r.product_title}
+                  {!r.cost_recorded && <span className="block text-[13px] font-normal leading-[18px] text-muted">
+                    {r.units_costed > 0 ? "Some variant costs missing" : "No cost recorded"}
+                  </span>}
+                </th>
                 <td className={`${TH} text-right`}>{int(r.units_sold)}</td>
                 <td className={`${TH} text-right`}>{fmtMoney(r.net_sales)}</td>
                 {r.cost_recorded ? (
@@ -129,7 +137,11 @@ export function ProfitByProductView({ data, fmtMoney }: { data: ProfitByProductR
                     <td className={`${TH} text-right`}>{formatBps(r.gross_margin_bps)}</td>
                   </>
                 ) : (
-                  <td className={`${TH} text-right text-muted`} colSpan={3}>No cost recorded</td>
+                  <>
+                    <td className={`${TH} text-right text-muted`}>—</td>
+                    <td className={`${TH} text-right text-muted`}>—</td>
+                    <td className={`${TH} text-right text-muted`}>—</td>
+                  </>
                 )}
               </tr>
             ))}

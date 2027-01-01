@@ -324,7 +324,7 @@ export default async function MarketingPage({
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg">
                   <Radio className="size-3.5 text-muted" aria-hidden />
-                  Customer events &amp; pixels
+                  Events and pixels
                 </span>
                 <PlainBadge
                   label={`${activePixelCount} active`}
@@ -373,7 +373,7 @@ export default async function MarketingPage({
         <div className="mt-2 flex flex-wrap gap-2">
           <Link href="/discounts" prefetch={false} className={actionLink}>Discounts</Link>
           <Link href="/reports/sales-by-channel" prefetch={false} className={actionLink}>Sales by channel</Link>
-          <Link href="/settings/customer-events" prefetch={false} className={actionLink}>Customer events</Link>
+          <Link href="/settings/customer-events" prefetch={false} className={actionLink}>Events and pixels</Link>
         </div>
       </div>
     </Page>
