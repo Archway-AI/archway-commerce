@@ -3926,9 +3926,14 @@ test("PG18: H4 & M3 reject cross-refund mark_failed reuse (two $20 refunds on $1
     ok: true,
     summary: {
       httpStatus: 200,
+      resourceKind: "reconciliation",
+      hasResourceId: true,
       status: "refused",
+      resolution: "mark_failed",
+      state: "refused",
       resolutionStatus: "resolved",
       resolved: true,
+      providerStatus: "failed",
       nextDueAt: null,
     },
   });
