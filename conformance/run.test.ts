@@ -43,6 +43,8 @@ test("parseRunnerFlags parses --manifest, --require-complete-corpus, and CONFORM
   assert.equal(b.requireOracle, true);
 
   assert.throws(() => parseRunnerFlags(["--manifest"], {}), /--manifest needs a file path/);
+  assert.throws(() => parseRunnerFlags(["--manifest="], {}), /--manifest needs a file path/);
+  assert.throws(() => parseRunnerFlags(["--manifest=   "], {}), /--manifest needs a file path/);
 });
 
 test("buildConformanceManifest produces deterministic counts and sorted fixture lists", () => {

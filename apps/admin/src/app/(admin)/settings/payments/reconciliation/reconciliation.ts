@@ -49,11 +49,8 @@ export type ReconciliationItem = {
   candidates: ReconciliationCandidate[];
   createdAt: string;
   updatedAt: string;
-  /** Optional explicit settlement classification when supplied by the engine. */
   settlementStatus?: SettlementStage | "awaiting_local_order" | "settled" | (string & {}) | null;
-  /** Optional explicit flag indicating the provider confirmed funds movement. */
   providerConfirmed?: boolean | null;
-  /** Optional explicit flag indicating the local order committed. */
   locallySettled?: boolean | null;
 };
 
@@ -94,6 +91,7 @@ export type ResolveReconciliationResponse = {
   providerReferenceId: string | null;
   resolvedBy: string;
   resolvedAt: string;
+  checkoutReleased?: boolean;
 };
 
 export type ReconciliationFilters = {
@@ -171,9 +169,9 @@ export const SETTLEMENT_STAGE_META: Record<
 
 /**
  * Classifies a queue item into one of three merchant-facing settlement stages:
- *   1. `locally_settled` — the operation/order is settled locally.
- *   2. `provider_confirmed_awaiting_order` — the provider confirmed funds, awaiting local order settlement.
- *   3. `unresolved_provider` — provider outcome is still unknown, reconciling, or needs manual resolution.
+ * `locally_settled` (the operation or order settled locally),
+ * `provider_confirmed_awaiting_order` (the provider confirmed funds, awaiting local order settlement),
+ * or `unresolved_provider` (the provider outcome is still unknown, reconciling, or needs manual resolution).
  */
 export function settlementStageOf(item: ReconciliationItem): SettlementStage {
   if (
@@ -187,6 +185,7 @@ export function settlementStageOf(item: ReconciliationItem): SettlementStage {
 
   if (
     item.state === "unsettled_confirmed" ||
+    item.reason === "confirmed_checkout_unsettled" ||
     item.settlementStatus === "provider_confirmed_awaiting_order" ||
     item.settlementStatus === "awaiting_local_order" ||
     (item.providerConfirmed === true && !item.orderId) ||
@@ -199,6 +198,38 @@ export function settlementStageOf(item: ReconciliationItem): SettlementStage {
   }
 
   return "unresolved_provider";
+}
+
+export function isUnsettledConfirmedItem(item: ReconciliationItem): boolean {
+  return (
+    item.reason === "confirmed_checkout_unsettled" ||
+    settlementStageOf(item) === "provider_confirmed_awaiting_order"
+  );
+}
+
+export function isResolutionStillPending(res: ResolveReconciliationResponse): boolean {
+  return res.state === "reconciling" || res.state === "needs_manual_resolution" || res.checkoutReleased === false;
+}
+
+export function applyPendingResolutionToItem(
+  item: ReconciliationItem,
+  res: ResolveReconciliationResponse,
+): ReconciliationItem {
+  const nextState: ReconciliationState =
+    res.state === "needs_manual_resolution" ? "needs_manual_resolution" : "reconciling";
+  const nextReason =
+    res.checkoutReleased === false
+      ? "checkout_release_failed"
+      : res.resolution === "refund_or_void"
+        ? "reconciled_refund_pending"
+        : item.reason;
+  return {
+    ...item,
+    state: nextState,
+    reason: nextReason,
+    providerOperationId: res.providerReferenceId ?? item.providerOperationId,
+    updatedAt: res.resolvedAt || item.updatedAt,
+  };
 }
 
 export function workerHealthTone(status?: string | null): BadgeTone {
@@ -255,7 +286,7 @@ export function filterReconciliationItems(
     if (filters.provider !== "all" && item.provider !== filters.provider) return false;
     if (filters.state !== "all") {
       if (filters.state === "unsettled_confirmed") {
-        if (item.state !== "unsettled_confirmed" && settlementStageOf(item) !== "provider_confirmed_awaiting_order") {
+        if (!isUnsettledConfirmedItem(item)) {
           return false;
         }
       } else if (item.state !== filters.state) {
@@ -287,7 +318,7 @@ export function recomputeReconciliationCounts(items: readonly ReconciliationItem
     if (item.state === "reconciling") reconciling += 1;
     else if (item.state === "needs_manual_resolution") needsManualResolution += 1;
     else if (item.state === "unknown") unknown += 1;
-    else if (item.state === "unsettled_confirmed") unsettledConfirmed += 1;
+    if (isUnsettledConfirmedItem(item)) unsettledConfirmed += 1;
   }
   return {
     total: items.length,
@@ -300,8 +331,11 @@ export function recomputeReconciliationCounts(items: readonly ReconciliationItem
 
 export function decrementReconciliationCounts(
   counts: ReconciliationCounts,
-  removedState: ReconciliationState,
+  removed: ReconciliationItem | ReconciliationState,
 ): ReconciliationCounts {
+  const removedState = typeof removed === "string" ? removed : removed.state;
+  const wasUnsettledConfirmed =
+    typeof removed === "string" ? removed === "unsettled_confirmed" : isUnsettledConfirmedItem(removed);
   const next: ReconciliationCounts = {
     total: Math.max(0, counts.total - 1),
     reconciling: removedState === "reconciling" ? Math.max(0, counts.reconciling - 1) : counts.reconciling,
@@ -312,15 +346,40 @@ export function decrementReconciliationCounts(
     unknown: removedState === "unknown" ? Math.max(0, counts.unknown - 1) : counts.unknown,
     ...(counts.unsettledConfirmed !== undefined
       ? {
-          unsettledConfirmed:
-            removedState === "unsettled_confirmed"
-              ? Math.max(0, counts.unsettledConfirmed - 1)
-              : counts.unsettledConfirmed,
+          unsettledConfirmed: wasUnsettledConfirmed
+            ? Math.max(0, counts.unsettledConfirmed - 1)
+            : counts.unsettledConfirmed,
         }
       : {}),
   };
   return next;
 }
+
+export function transitionReconciliationCounts(
+  counts: ReconciliationCounts,
+  before: ReconciliationItem,
+  after: ReconciliationItem,
+): ReconciliationCounts {
+  const delta = (state: ReconciliationState) =>
+    (after.state === state ? 1 : 0) - (before.state === state ? 1 : 0);
+  const unsettledDelta =
+    (isUnsettledConfirmedItem(after) ? 1 : 0) - (isUnsettledConfirmedItem(before) ? 1 : 0);
+  return {
+    total: counts.total,
+    reconciling: Math.max(0, counts.reconciling + delta("reconciling")),
+    needsManualResolution: Math.max(0, counts.needsManualResolution + delta("needs_manual_resolution")),
+    unknown: Math.max(0, counts.unknown + delta("unknown")),
+    ...(counts.unsettledConfirmed !== undefined
+      ? { unsettledConfirmed: Math.max(0, counts.unsettledConfirmed + unsettledDelta) }
+      : {}),
+  };
+}
+
+const BACKEND_RECONCILIATION_STATES = new Set<string>([
+  "reconciling",
+  "needs_manual_resolution",
+  "unknown",
+]);
 
 export function mergeReconciliationPages(
   existing: readonly ReconciliationItem[],
@@ -352,7 +411,7 @@ export async function fetchReconciliationPage(args: {
   const params = new URLSearchParams();
   params.set("cursor", args.cursor);
   if (args.provider && args.provider !== "all") params.set("provider", args.provider);
-  if (args.state && args.state !== "all") params.set("state", args.state);
+  if (args.state && BACKEND_RECONCILIATION_STATES.has(args.state)) params.set("state", args.state);
 
   let res: Response;
   try {

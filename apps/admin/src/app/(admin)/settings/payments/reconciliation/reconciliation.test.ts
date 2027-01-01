@@ -266,12 +266,16 @@ describe("payment reconciliation helpers", () => {
   });
 
   it("recomputes queue counts accurately after removing resolved items", () => {
-    expect(recomputeReconciliationCounts(ALL_ITEMS)).toEqual(ALL_COUNTS);
+    expect(recomputeReconciliationCounts(ALL_ITEMS)).toEqual({
+      ...ALL_COUNTS,
+      unsettledConfirmed: 1,
+    });
     expect(recomputeReconciliationCounts([PAYPAL_MISMATCH, STRIPE_PENDING])).toEqual({
       total: 2,
       reconciling: 1,
       needsManualResolution: 1,
       unknown: 0,
+      unsettledConfirmed: 1,
     });
   });
 

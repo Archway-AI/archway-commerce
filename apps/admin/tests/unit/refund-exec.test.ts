@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Answer } from "../../src/lib/action-outcome.ts";
+import { redactHeldBodies, setHeldScope } from "../../src/lib/held-request.ts";
 import {
+  COORDINATED_REFUND_INTENT_TTL_MS,
   classifyRefundAnswer,
   clearCoordinatedRefundIntent,
   collectReplacementCards,
@@ -8,6 +10,7 @@ import {
   createInFlightCoordinatedIntent,
   executeCoordinatedRefund,
   loadCoordinatedRefundIntent,
+  lookupOrderRefundStatus,
   parseCoordinatedRefundIntent,
   reconcileIntentWithOrderRefunds,
   saveCoordinatedRefundIntent,
@@ -140,6 +143,23 @@ describe("classifyRefundAnswer", () => {
     });
 
     expect(classifyRefundAnswer(okAnswer(null))).toMatchObject({ kind: "uncertain", why: "malformed" });
+    expect(classifyRefundAnswer(okAnswer({}))).toMatchObject({ kind: "uncertain", why: "malformed" });
+    expect(classifyRefundAnswer(okAnswer({ ok: true }))).toMatchObject({ kind: "uncertain", why: "malformed" });
+    expect(classifyRefundAnswer(okAnswer({ refund: { id: "r1" } }))).toMatchObject({
+      kind: "pending_provider",
+      refundId: "r1",
+      providerStatus: "unknown",
+    });
+    expect(classifyRefundAnswer(okAnswer({ refund: { id: "r1", status: "in_review" } }))).toMatchObject({
+      kind: "pending_provider",
+      refundId: "r1",
+      providerStatus: "in_review",
+    });
+    expect(classifyRefundAnswer(okAnswer({ id: "r2", status: "in_review" }))).toMatchObject({
+      kind: "pending_provider",
+      refundId: "r2",
+      providerStatus: "in_review",
+    });
     expect(classifyRefundAnswer(null)).toMatchObject({ kind: "uncertain", why: "lost" });
     expect(
       classifyRefundAnswer({
@@ -314,6 +334,41 @@ describe("executeCoordinatedRefund settlement gating (P0-2)", () => {
     ]);
   });
 
+  it("never falls through to re-POST Step 1 or run Step 2 when checkRefundStatus returns null, pending, or throws", async () => {
+    const requests = buildTwoLegRequests("refund-no-repost");
+    const first = await executeCoordinatedRefund({
+      baseKey: "refund-no-repost",
+      legs: requests,
+      call: async () => okAnswer({
+        refund: { id: "PP-REFUND-404", status: "pending", amountMinor: 2500, currency: "USD" },
+      }),
+    });
+    expect(first.status).toBe("pending_provider");
+
+    for (const probe of [
+      async () => null,
+      async () => "pending" as const,
+      async () => { throw new Error("network down"); },
+    ]) {
+      const postedKeys: string[] = [];
+      const res = await executeCoordinatedRefund({
+        baseKey: "refund-no-repost",
+        legs: requests,
+        priorReceipts: first.receipts,
+        checkRefundStatus: probe,
+        call: async (_body, key) => {
+          postedKeys.push(key);
+          return okAnswer({ refund: { id: "should-not-run", status: "succeeded" } });
+        },
+      });
+      expect(postedKeys).toEqual([]);
+      expect(res.status).toBe("pending_provider");
+      expect(res.receipts[0]?.status).toBe("pending_provider");
+      expect(res.receipts[0]?.refundId).toBe("PP-REFUND-404");
+      expect(res.receipts[1]?.status).toBe("pending");
+    }
+  });
+
   it("collects replacement gift card receipts from BOTH legs without dropping Leg 2", async () => {
     const requests = buildTwoLegRequests("refund-both-cards");
     const outcome = await executeCoordinatedRefund({
@@ -349,6 +404,7 @@ describe("coordinated refund intent sessionStorage persistence and reload recove
   let storage: ReturnType<typeof fakeStorage>;
 
   beforeEach(() => {
+    setHeldScope("");
     storage = fakeStorage();
     vi.stubGlobal("sessionStorage", storage);
   });
@@ -356,6 +412,7 @@ describe("coordinated refund intent sessionStorage persistence and reload recove
   afterEach(() => {
     clearCoordinatedRefundIntent("ord-1");
     clearCoordinatedRefundIntent("ord-2");
+    setHeldScope("");
     vi.unstubAllGlobals();
   });
 
@@ -434,11 +491,129 @@ describe("coordinated refund intent sessionStorage persistence and reload recove
     expect(settledLeg1.outcome.receipts[0]?.status).toBe("succeeded");
     expect(settledLeg1.outcome.receipts[1]?.status).toBe("pending");
 
+    const settledByProviderRefundId = reconcileIntentWithOrderRefunds(intent, [
+      { id: "rf_local_2", stripeRefundId: null, providerRefundId: "bt_ref_555", status: "succeeded" },
+    ]);
+    expect(settledByProviderRefundId.outcome.status).toBe("partial_failure");
+    expect(settledByProviderRefundId.outcome.receipts[0]?.status).toBe("succeeded");
+    expect(
+      lookupOrderRefundStatus(
+        [{ id: "rf_local_2", stripeRefundId: null, providerRefundId: "bt_ref_555", status: "succeeded" }],
+        "bt_ref_555",
+      ),
+    ).toBe("settled");
+
     const failedLeg1 = reconcileIntentWithOrderRefunds(intent, [
       { id: "bt_ref_555", status: "failed" },
     ]);
     expect(failedLeg1.outcome.status).toBe("stopped_at_first_leg");
     expect(failedLeg1.outcome.receipts[0]?.status).toBe("failed");
+  });
+
+  it("scopes keys by <org>:<principal>, strips spendable giftCardCode from sessionStorage, and purges intents on redactHeldBodies()", () => {
+    setHeldScope("org-1:ann");
+    expect(coordinatedRefundIntentStorageKey("ord-1")).toBe("archway:refund-intent:org-1:ann:ord-1");
+    expect(coordinatedRefundIntentStorageKey("ord-1", "org-2:bob")).toBe("archway:refund-intent:org-2:bob:ord-1");
+
+    const requests = buildTwoLegRequests("refund-1");
+    const intent = createInFlightCoordinatedIntent({
+      orderId: "ord-1",
+      baseKey: "refund-1",
+      fingerprint: "fp-secret",
+      requests,
+      priorReceipts: [
+        {
+          legId: "return",
+          label: "Step 1: Return fulfilled items",
+          idempotencyKey: "refund-1:return",
+          status: "succeeded",
+          providerStatus: "succeeded",
+          refundId: "rf_ret_1",
+          requestId: "req-1",
+          amountMinor: 2500,
+          error: null,
+          replacementCard: {
+            code: {
+              field: "giftCardCode",
+              label: "Replacement gift card code ($25.00)",
+              value: "SECRET-SPENDABLE-9999",
+              warning: "Copy this code now. It will not be shown again.",
+            },
+            cardId: "gc-secret-1",
+            last4: "9999",
+            amountMinor: "2500",
+          },
+        },
+      ],
+    });
+    saveCoordinatedRefundIntent(intent);
+
+    const rawStored = [...storage.items.values()].join("\n");
+    expect(rawStored).not.toContain("SECRET-SPENDABLE-9999");
+    expect(rawStored).toContain("gc-secret-1");
+    expect(rawStored).toContain("9999");
+    expect(rawStored).toContain("2500");
+
+    const loadedAnn = loadCoordinatedRefundIntent("ord-1");
+    expect(loadedAnn?.outcome.receipts[0]?.replacementCard).toEqual({
+      cardId: "gc-secret-1",
+      last4: "9999",
+      amountMinor: "2500",
+    });
+
+    // Different principal or org in the same tab cannot read Ann's intent.
+    setHeldScope("org-1:ben");
+    expect(loadCoordinatedRefundIntent("ord-1")).toBeNull();
+    setHeldScope("org-2:ann");
+    expect(loadCoordinatedRefundIntent("ord-1")).toBeNull();
+
+    // Sign-out/sign-in redaction purges all archway:refund-intent:* keys.
+    setHeldScope("org-1:ann");
+    redactHeldBodies();
+    expect(storage.items.size).toBe(0);
+    expect(loadCoordinatedRefundIntent("ord-1")).toBeNull();
+  });
+
+  it("rejects mismatched request/receipt alignment, length mismatches, and expired savedAt TTL in parseCoordinatedRefundIntent", () => {
+    const requests = buildTwoLegRequests("refund-2");
+    const valid = createInFlightCoordinatedIntent({
+      orderId: "ord-1",
+      baseKey: "refund-2",
+      fingerprint: "fp-valid",
+      requests,
+    });
+    expect(parseCoordinatedRefundIntent(JSON.stringify(valid), "ord-1")).not.toBeNull();
+
+    // Expired beyond 24h TTL
+    const expired = { ...valid, savedAt: Date.now() - COORDINATED_REFUND_INTENT_TTL_MS - 1_000 };
+    expect(parseCoordinatedRefundIntent(JSON.stringify(expired), "ord-1")).toBeNull();
+
+    // requests.length !== receipts.length
+    const mismatchedLength = {
+      ...valid,
+      outcome: { ...valid.outcome, receipts: valid.outcome.receipts.slice(0, 1) },
+    };
+    expect(parseCoordinatedRefundIntent(JSON.stringify(mismatchedLength), "ord-1")).toBeNull();
+
+    // Receipt legId order does not align with request legId
+    const swappedReceipts = {
+      ...valid,
+      outcome: { ...valid.outcome, receipts: [valid.outcome.receipts[1]!, valid.outcome.receipts[0]!] },
+    };
+    expect(parseCoordinatedRefundIntent(JSON.stringify(swappedReceipts), "ord-1")).toBeNull();
+
+    // Receipt idempotencyKey does not align with request idempotencyKey
+    const wrongKey = {
+      ...valid,
+      outcome: {
+        ...valid.outcome,
+        receipts: [
+          { ...valid.outcome.receipts[0]!, idempotencyKey: "ui-refund-ord-1-tampered:return" },
+          valid.outcome.receipts[1]!,
+        ],
+      },
+    };
+    expect(parseCoordinatedRefundIntent(JSON.stringify(wrongKey), "ord-1")).toBeNull();
   });
 
   it("handles corrupt storage JSON and unavailable/quota-exceeded storage safely", () => {
@@ -460,7 +635,8 @@ describe("coordinated refund intent sessionStorage persistence and reload recove
     });
     expect(() => saveCoordinatedRefundIntent(intent)).not.toThrow();
     expect(loadCoordinatedRefundIntent("ord-2")?.baseKey).toBe("ui-refund-ord-2-mem");
-    expect(() => clearCoordinatedRefundIntent("ord-2")).not.toThrow();
+    redactHeldBodies();
     expect(loadCoordinatedRefundIntent("ord-2")).toBeNull();
+    expect(() => clearCoordinatedRefundIntent("ord-2")).not.toThrow();
   });
 });

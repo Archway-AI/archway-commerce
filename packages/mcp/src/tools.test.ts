@@ -62,6 +62,12 @@ describe("MCP write application-response validation", () => {
       ["empty userErrors without payload", { userErrors: [] }],
       ["unknown status", { status: "mystery_state" }],
       ["nested refund with unknown status", { refund: { id: "rf_1", status: "unmapped_state" } }],
+      ["nested refund with null status", { refund: { id: "rf_1", status: null }, order: { id: "ord_1" } }],
+      ["nested refund missing status", { refund: { id: "rf_1", amountMinor: 100 }, order: { id: "ord_1" } }],
+      ["nested payment missing status", { payment: { id: "pay_1" } }],
+      ["nested transaction with null status", { transaction: { id: "tx_1", status: null } }],
+      ["nested payment with unknown state", { payment: { id: "pay_1", status: "succeeded", state: "unknown" } }],
+      ["nested transaction with unknown state", { transaction: { id: "tx_1", state: "unknown" } }],
     ] as const) {
       const tool = toolWith((async () => Response.json(payload, { status: 200 })) as typeof fetch, "cm_payment_refund");
       const key = `refund-unverified-${label.replaceAll(" ", "-")}`;
@@ -81,6 +87,8 @@ describe("MCP write application-response validation", () => {
       ["error string", { error: "provider declined" }],
       ["errors array", { errors: [{ message: "invalid state" }] }],
       ["userErrors array", { userErrors: [{ field: ["amountMinor"], message: "exceeds balance" }] }],
+      ["nested data mutation userErrors", { data: { orderCancel: { userErrors: [{ message: "order already fulfilled" }] } } }],
+      ["nested result mutation userErrors", { result: { refundCreate: { refund: null, userErrors: [{ field: ["amountMinor"], message: "exceeds balance" }] } } }],
       ["status: failed", { status: "failed" }],
       ["status: refused", { status: "refused" }],
       ["status: rejected", { status: "rejected" }],
@@ -96,6 +104,36 @@ describe("MCP write application-response validation", () => {
       assert.equal(body.idempotencyKey, key, label);
       assert.equal(body.status, 200, label);
     }
+  });
+
+  test("HTTP 409 in_progress, executed_by_base, and idempotency_conflict return uncertain preserving idempotencyKey", async () => {
+    const reqId = "00000000-0000-4000-8000-000000000077";
+    const cases: [string, Record<string, unknown>][] = [
+      ["error=in_progress", { error: "in_progress", requestId: reqId, message: "this request is being run by another call" }],
+      ["error=executed_by_base", { error: "executed_by_base", requestId: reqId, message: "handed to Base" }],
+      ["code=idempotency_conflict", { error: "that idempotency key was already used", code: "idempotency_conflict" }],
+      ["error=idempotency_conflict", { error: "idempotency_conflict", message: "key already used" }],
+    ];
+    for (const [label, payload] of cases) {
+      const tool = toolWith((async () =>
+        Response.json(payload, { status: 409, headers: { "x-governance-request": reqId } })) as typeof fetch, "cm_payment_refund");
+      const key = `refund-409-${label.replaceAll(/[^a-z0-9]+/gi, "-")}`;
+      const res = await tool.run({ ...REFUND, idempotencyKey: key });
+      assert.equal(res.isError, true, label);
+      const body = parse(res);
+      assert.equal(body.outcome, "uncertain", label);
+      assert.equal(body.status, 409, label);
+      assert.equal(body.idempotencyKey, key, label);
+      assert.equal((body.receipt as { requestId: string }).requestId, reqId, label);
+      assert.match(String(body.next), /same idempotencyKey/, label);
+    }
+
+    const regularConflict = toolWith((async () =>
+      Response.json({ error: "Version conflict", code: "CONFLICT" }, { status: 409 })) as typeof fetch, "cm_product_update");
+    const regularRes = await regularConflict.run({ ...PRODUCT_UPDATE, idempotencyKey: "prod-409-version" });
+    assert.equal(regularRes.isError, true);
+    assert.equal(parse(regularRes).outcome, "refused");
+    assert.equal(parse(regularRes).status, 409);
   });
 
   test("HTTP 202 and pending/processing/approval payloads return pending or approval outcomes with idempotencyKey preserved", async () => {

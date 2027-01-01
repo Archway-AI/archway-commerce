@@ -8,6 +8,7 @@ import { newCart, seedShop, testApp } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
 import {
+  agentPaymentAttempts,
   carts,
   checkouts,
   inventoryLevels,
@@ -1967,4 +1968,125 @@ test("PG18: P1-2 complete SQL counts over >200 ops, cursor pagination, workerHea
   assert.equal(confirmLate.status, 200, confirmLate.text);
   assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, failedRefundId)))[0].status, "succeeded");
   assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, btOrder.orderId)))[0].refundedMinor, 600n);
+});
+
+test("PG18: PayPal refund_or_void releases P0-4 crash-window checkouts (version > 1, providerPaymentId = null) and checkout_release_failed NEVER places an order via pollPayPalOperations", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_pp_release_p04");
+  const addr = { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", firstName: "Sam", lastName: "Buyer" };
+
+  async function seedCrashWindowPayPalCheckout(email: string) {
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], email, addr);
+    const html = await (await f.checkoutApp.request(`/checkouts/cn/${cart.token}?key=${cart.key}`)).text();
+    const sessId = /data-session-id="([^"]+)"/.exec(html)![1];
+    const [chk] = await f.adminDb.select().from(checkouts).where(and(eq(checkouts.orgId, f.shopA.orgId), eq(checkouts.providerSessionId, sessId)));
+    assert.ok(chk);
+    // Simulate claimCheckoutRevision having bumped version to 2 before gateway.confirm, then crash before applyGatewayCheckout bound providerPaymentId.
+    await f.adminDb.update(checkouts).set({ version: 2, providerPaymentId: null }).where(eq(checkouts.id, chk.id));
+    f.fakePayPal.approve(sessId);
+    const confirmKey = `paypal_confirm_${chk.id}`;
+    const confirmed = await f.makePayPalGateway().confirm({ key: confirmKey, sessionId: sessId, token: sessId }, call);
+    assert.ok(confirmed.ok && confirmed.value.paymentId);
+    const [chkCrash] = await f.adminDb.select().from(checkouts).where(eq(checkouts.id, chk.id));
+    assert.equal(chkCrash.status, "open");
+    assert.equal(chkCrash.version, 2);
+    assert.equal(chkCrash.providerPaymentId, null);
+    const opId = encodeOperationId({
+      kind: "op",
+      provider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      operationKey: confirmKey,
+    });
+    return { chk: chkCrash, sessId, confirmKey, opId, captureId: confirmed.value.paymentId };
+  }
+
+  // Case A: P0-4 crash window (version > 1, providerPaymentId IS NULL) releases cleanly via refund_or_void.
+  const cleanCase = await seedCrashWindowPayPalCheckout("pp-p04-clean@example.org");
+  const cleanRev = await f.requestRecon(f.shopA.orgId, `/${cleanCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Reverse crashed PayPal capture before order placement" }),
+  });
+  assert.equal(cleanRev.status, 200, cleanRev.text);
+  assert.equal(cleanRev.json?.state, "refused");
+  const [cleanChkAfter] = await f.adminDb.select().from(checkouts).where(eq(checkouts.id, cleanCase.chk.id));
+  assert.equal(cleanChkAfter.status, "expired", "PayPal checkout in P0-4 crash window (version > 1, providerPaymentId = null) MUST release cleanly");
+  const [cleanResAfter] = await f.adminDb.select().from(inventoryReservations).where(eq(inventoryReservations.checkoutId, cleanCase.chk.id));
+  assert.equal(cleanResAfter.status, "released");
+  await pollPayPalOperations(f.appDb, f.makePayPalGateway(), new Date(Date.now() + 60_000));
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, cleanCase.chk.id))).length, 0);
+
+  // Case B: When releaseCheckout fails (blocked by a live agentPaymentAttempts row), POST returns state=reconciling & checkoutReleased=false,
+  // GET /reconciliation agrees on state=reconciling, findOperation returns ok(null), and pollPayPalOperations NEVER places an order on the refunded payment!
+  const blockedCase = await seedCrashWindowPayPalCheckout("pp-p04-blocked@example.org");
+  await f.adminDb.insert(agentPaymentAttempts).values({
+    orgId: f.shopA.orgId,
+    id: randomUUID(),
+    checkoutId: blockedCase.chk.id,
+    providerKey: `block-release-${blockedCase.chk.id}`,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    status: "pending",
+    amountMinor: blockedCase.chk.totalMinor!,
+    currency: "CAD",
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+
+  const blockedRev = await f.requestRecon(f.shopA.orgId, `/${blockedCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Reverse PayPal capture with blocked release" }),
+  });
+  assert.equal(blockedRev.status, 200, blockedRev.text);
+  assert.equal(blockedRev.json?.state, "reconciling");
+  assert.equal(blockedRev.json?.checkoutReleased, false);
+
+  const [blockedOp] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, blockedCase.confirmKey));
+  assert.equal(blockedOp.state, "unknown");
+  assert.equal(blockedOp.lastErrorCode, CHECKOUT_RELEASE_FAILED_ERROR);
+  assert.ok(blockedOp.nextDueAt !== null);
+
+  // GET /payments/reconciliation classification matches POST response state ("reconciling" while nextDueAt !== null).
+  const queueWhileBlocked = (await f.requestRecon(f.shopA.orgId, "?provider=paypal", { method: "GET", token: f.ownerAKey })).json as unknown as ReconciliationListResponse;
+  const blockedItem = queueWhileBlocked.items.find(i => i.operationId === blockedCase.opId);
+  assert.equal(blockedItem?.state, "reconciling");
+  assert.equal(blockedItem?.reason, CHECKOUT_RELEASE_FAILED_ERROR);
+
+  // Confirming an already-reversed checkout_release_failed op is refused with 409.
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${blockedCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Must never confirm refunded payment" }),
+  })).status, 409);
+
+  // findOperation MUST return ok(null) immediately (never re-querying getOrder and mapping REFUNDED -> "paid").
+  const foundBlocked = await f.makePayPalGateway().findOperation(blockedCase.confirmKey, call);
+  assert.deepEqual(foundBlocked, { ok: true, value: null });
+
+  // Running pollPayPalOperations while still blocked MUST NOT place an order and keeps checkout_release_failed scheduled.
+  await pollPayPalOperations(f.appDb, f.makePayPalGateway(), new Date(Date.now() + 60_000));
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, blockedCase.chk.id))).length, 0, "pollPayPalOperations MUST NEVER place a paid order on a refunded checkout_release_failed payment");
+  const [stillBlockedOp] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, blockedCase.confirmKey));
+  assert.equal(stillBlockedOp.state, "unknown");
+  assert.equal(stillBlockedOp.lastErrorCode, CHECKOUT_RELEASE_FAILED_ERROR);
+  assert.ok(stillBlockedOp.nextDueAt !== null);
+
+  // Unblock releaseCheckout -> next pollPayPalOperations retries release only, expires checkout, releases stock, marks refused/reconciled_refunded, and STILL creates 0 orders!
+  await f.adminDb.update(agentPaymentAttempts).set({ status: "declined" })
+    .where(and(eq(agentPaymentAttempts.orgId, f.shopA.orgId), eq(agentPaymentAttempts.checkoutId, blockedCase.chk.id)));
+  await pollPayPalOperations(f.appDb, f.makePayPalGateway(), new Date(stillBlockedOp.nextDueAt!.getTime() + 1_000));
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, blockedCase.chk.id))).length, 0);
+  const [releasedChk] = await f.adminDb.select().from(checkouts).where(eq(checkouts.id, blockedCase.chk.id));
+  assert.equal(releasedChk.status, "expired");
+  const [releasedRes] = await f.adminDb.select().from(inventoryReservations).where(eq(inventoryReservations.checkoutId, blockedCase.chk.id));
+  assert.equal(releasedRes.status, "released");
+  const [doneOp] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, blockedCase.confirmKey));
+  assert.equal(doneOp.state, "refused");
+  assert.equal(doneOp.lastErrorCode, "reconciled_refunded");
+  assert.equal(doneOp.nextDueAt, null);
 });

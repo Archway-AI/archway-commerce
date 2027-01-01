@@ -347,6 +347,28 @@ jobs:
               exit 1
             fi
           done
+          resolve_platform_manifest_digest() {
+            local arch="$1"
+            local candidate="$2"
+            local raw
+            raw=$(docker buildx imagetools inspect --raw "${repo}@${candidate}")
+            printf '%s' "$raw" | jq -er --arg arch "$arch" --arg fallback "$candidate" '
+              if (.manifests? | type) == "array" then
+                [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | .digest]
+                | if length == 1 then .[0] else empty end
+              else
+                $fallback
+              end
+            '
+          }
+          expected_amd64=$(resolve_platform_manifest_digest amd64 "$amd64_digest")
+          expected_arm64=$(resolve_platform_manifest_digest arm64 "$arm64_digest")
+          for digest in "$expected_amd64" "$expected_arm64"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected expected platform manifest digest: $digest" >&2
+              exit 1
+            fi
+          done
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
@@ -356,14 +378,14 @@ jobs:
             "${repo}@${arm64_digest}"
           for tag in "${tag_list[@]}"; do
             raw_manifest=$(docker buildx imagetools inspect --raw "$tag")
-            published_amd64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else empty end')
-            published_arm64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] | if length == 1 then .[0] else empty end')
-            if [[ "$published_amd64" != "$amd64_digest" ]]; then
-              echo "Published manifest ${tag} linux/amd64 digest (${published_amd64}) does not match verified candidate (${amd64_digest})" >&2
+            published_amd64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | .digest] | if length == 1 then .[0] else empty end')
+            published_arm64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64" and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | .digest] | if length == 1 then .[0] else empty end')
+            if [[ "$published_amd64" != "$expected_amd64" ]]; then
+              echo "Published manifest ${tag} linux/amd64 digest (${published_amd64}) does not match verified candidate (${expected_amd64})" >&2
               exit 1
             fi
-            if [[ "$published_arm64" != "$arm64_digest" ]]; then
-              echo "Published manifest ${tag} linux/arm64 digest (${published_arm64}) does not match verified candidate (${arm64_digest})" >&2
+            if [[ "$published_arm64" != "$expected_arm64" ]]; then
+              echo "Published manifest ${tag} linux/arm64 digest (${published_arm64}) does not match verified candidate (${expected_arm64})" >&2
               exit 1
             fi
           done

@@ -41,6 +41,7 @@ import { isBraintreeGateway } from "./braintree-poller.ts";
 import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
 import { applyGatewayCheckout, reconcileManualCheckout } from "./gateway-settlement.ts";
 import {
+  CHECKOUT_RELEASE_FAILED_ERROR,
   isPayPalGateway,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_CAPTURE_PENDING_ERROR,
@@ -50,8 +51,6 @@ import {
   paypalExternalRefundSnapshotId,
   paypalPostCaptureObservationSnapshotId,
   paypalRequestSnapshotId,
-  paypalResponseSnapshotId,
-  paypalSettlementSnapshotId,
   RECONCILED_REFUND_FAILED_ERROR,
   RECONCILED_REFUND_PENDING_ERROR,
   recordPayPalRefundSettlement,
@@ -60,10 +59,11 @@ import {
 } from "./paypal-adapter.ts";
 import type { Amount, Payment, PaymentGatewayPort, PaymentProviderId, Refund, RefundCandidate, Route } from "./port.ts";
 
+export { CHECKOUT_RELEASE_FAILED_ERROR };
+
 export type ReconciliationState = "reconciling" | "needs_manual_resolution" | "unknown";
 export type ReconciliationResolution = "confirm" | "refund_or_void" | "bind_candidate" | "mark_failed";
 
-export const CHECKOUT_RELEASE_FAILED_ERROR = "checkout_release_failed";
 export const CONFIRMED_CHECKOUT_UNSETTLED_REASON = "confirmed_checkout_unsettled";
 
 export type ReconciliationItem = {
@@ -134,7 +134,6 @@ const MANUAL_ERROR_CODE_LIST = [
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
   RECONCILED_REFUND_FAILED_ERROR,
   LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
-  CHECKOUT_RELEASE_FAILED_ERROR,
   "provider:conflict:shipping_address_mismatch",
   "manual_review",
   "conflict",
@@ -235,7 +234,7 @@ export function reversalOperationKey(
   return attempt <= 1 ? `${prefix}_${parentOperationKey}` : `${prefix}_${parentOperationKey}_a${attempt}`;
 }
 
-export function parseReversalAttempt(
+function parseReversalAttempt(
   prefix: "recon_refund" | "recon_void",
   parentOperationKey: string,
   operationKey: string,
@@ -245,7 +244,7 @@ export function parseReversalAttempt(
   if (!operationKey.startsWith(`${base}_`)) return null;
   const suffix = operationKey.slice(base.length + 1);
   const match = /^a([1-9]\d*)$/.exec(suffix);
-  return match ? Number(match[1]) : 1;
+  return match ? Number(match[1]) : null;
 }
 
 function classifyOp(
@@ -259,6 +258,12 @@ function classifyOp(
     };
   }
   const code = op.lastErrorCode;
+  if (code === CHECKOUT_RELEASE_FAILED_ERROR) {
+    return {
+      state: op.nextDueAt === null ? "needs_manual_resolution" : "reconciling",
+      reason: code,
+    };
+  }
   if (code && MANUAL_ERROR_CODES.has(code)) {
     return { state: "needs_manual_resolution", reason: code };
   }
@@ -434,6 +439,7 @@ function buildQueueCte(orgId: string, nowIso: string, filters?: Pick<Reconciliat
         o.unsettled_checkout_id,
         CASE
           WHEN o.is_unsettled_confirmed THEN CASE WHEN o.next_due_at IS NULL THEN 'needs_manual_resolution' ELSE 'reconciling' END
+          WHEN o.last_error_code = ${CHECKOUT_RELEASE_FAILED_ERROR} THEN CASE WHEN o.next_due_at IS NULL THEN 'needs_manual_resolution' ELSE 'reconciling' END
           WHEN o.last_error_code IN (${manualCodes}) THEN 'needs_manual_resolution'
           WHEN o.last_error_code IN (${reconcilingCodes}) THEN 'reconciling'
           WHEN o.op_state = 'confirmed' AND o.operation IN ('refund', 'refund_poll') AND o.next_due_at IS NOT NULL THEN 'reconciling'
@@ -1070,12 +1076,6 @@ async function verifyLiveRefund(
   throw new WriteError(409, `Live provider verification is required to resolve ${route.paymentProvider} external refunds`);
 }
 
-function readPayPalSnapshotRefundStatus(raw: Record<string, unknown> | undefined): Refund["status"] | null {
-  const value = raw?.value as Record<string, unknown> | undefined;
-  const status = value?.status;
-  return status === "succeeded" || status === "pending" || status === "failed" ? status : null;
-}
-
 type PlannedReversalRefund =
   | { kind: "issue"; attempt: number; key: string }
   | { kind: "resolved"; attempt: number; key: string; refund: { id: string; status: "succeeded" | "pending" } };
@@ -1110,27 +1110,6 @@ async function planReversalRefundAttempt(
 
   if (child.state === "refused") {
     return { kind: "issue", attempt: nextAttempt, key: nextKey };
-  }
-
-  if (child.state === "confirmed" && route.paymentProvider === "paypal") {
-    const snapIds = [
-      paypalSettlementSnapshotId(child.requestDigest, "failed"),
-      paypalSettlementSnapshotId(child.requestDigest, "succeeded"),
-      paypalResponseSnapshotId(child.requestDigest),
-    ];
-    const snapRows = await db.select({ id: snapshots.id, money: snapshots.money }).from(snapshots)
-      .where(and(eq(snapshots.orgId, route.orgId), inArray(snapshots.id, snapIds)));
-    const byId = new Map(snapRows.map((s) => [normUuid(s.id), s.money as Record<string, unknown>]));
-    const failedSnap = readPayPalSnapshotRefundStatus(byId.get(paypalSettlementSnapshotId(child.requestDigest, "failed")));
-    const succeededSnap = readPayPalSnapshotRefundStatus(byId.get(paypalSettlementSnapshotId(child.requestDigest, "succeeded")));
-    const responseSnap = readPayPalSnapshotRefundStatus(byId.get(paypalResponseSnapshotId(child.requestDigest)));
-    const settledStatus = failedSnap ?? succeededSnap ?? responseSnap;
-    if (settledStatus === "failed") {
-      return { kind: "issue", attempt: nextAttempt, key: nextKey };
-    }
-    if (settledStatus === "succeeded" && child.remoteId) {
-      return { kind: "resolved", attempt, key: child.operationKey, refund: { id: child.remoteId, status: "succeeded" } };
-    }
   }
 
   const found = await gateway.findOperation(child.operationKey, callOpts);
@@ -1434,6 +1413,9 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
           throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
         }
+        if (op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
+          throw new WriteError(409, "Payment was already reversed; retry checkout release instead of confirming");
+        }
 
         if (op.operation === "refund" && op.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR) {
           const refId = providerReferenceId ?? op.remoteId;
@@ -1564,6 +1546,21 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             resolvedAt: resolvedAt.toISOString(),
           };
           await withTx(db, async (tx) => {
+            const targetCheckoutId = UUID_RE.test(payment.checkoutId) ? payment.checkoutId : initialUnsettledCheckout?.id ?? null;
+            // Global lock order: orders -> provider_operations -> checkouts.
+            const orderMatchers = [
+              ...(targetCheckoutId ? [eq(orders.checkoutId, targetCheckoutId)] : []),
+              eq(orders.providerPaymentId, payment.paymentId!),
+              ...(payment.chargeId ? [eq(orders.providerChargeId, payment.chargeId)] : []),
+              eq(orders.providerSessionId, sessionId),
+            ];
+            await tx.select({ id: orders.id }).from(orders).where(and(
+              eq(orders.orgId, orgId),
+              eq(orders.paymentProvider, "paypal"),
+              eq(orders.providerAccountId, route.accountId),
+              eq(orders.merchantAccountId, route.merchantAccountId),
+              or(...orderMatchers),
+            )).orderBy(orders.id).for("update");
             const lockedOp = await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
               allowConfirmedUnsettled: true,
               expectedRemoteId: payment.paymentId!,
@@ -1576,7 +1573,6 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               nextDueAt: resolvedAt,
               updatedAt: resolvedAt,
             }).where(opWhere);
-            const targetCheckoutId = UUID_RE.test(payment.checkoutId) ? payment.checkoutId : initialUnsettledCheckout?.id ?? null;
             if (targetCheckoutId) {
               const [existingChk] = await tx.select({ id: checkouts.id }).from(checkouts).where(and(
                 eq(checkouts.orgId, orgId),
@@ -1635,6 +1631,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             resolvedAt: resolvedAt.toISOString(),
           };
           await withTx(db, async (tx) => {
+            // Global lock order: orders -> refunds -> provider_operations.
             const [order] = await tx.select().from(orders).where(and(
               eq(orders.orgId, orgId),
               eq(orders.paymentProvider, "paypal"),
@@ -1642,6 +1639,16 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               eq(orders.merchantAccountId, route.merchantAccountId),
               or(eq(orders.providerChargeId, captureId), eq(orders.providerPaymentId, captureId)),
             )).for("update");
+            if (order?.providerPaymentId) {
+              await tx.select({ id: refunds.id }).from(refunds).where(and(
+                eq(refunds.orgId, orgId),
+                eq(refunds.orderId, order.id),
+                eq(refunds.providerPaymentId, order.providerPaymentId),
+                UUID_RE.test(op.operationKey)
+                  ? or(eq(refunds.id, op.operationKey), eq(refunds.providerRefundId, refund.id))
+                  : eq(refunds.providerRefundId, refund.id),
+              )).orderBy(refunds.id).for("update");
+            }
             await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, { expectedRemoteId: refund.id });
             await recordAuditSnapshot(tx, refund.amount.currency, route.paymentProvider, refund.id, {
               operationKey: op.operationKey,
@@ -1766,6 +1773,27 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           resolvedAt: resolvedAt.toISOString(),
         };
         await withTx(db, async (tx) => {
+          const targetCheckoutId = UUID_RE.test(verifiedPayment.checkoutId)
+            ? verifiedPayment.checkoutId
+            : (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : initialUnsettledCheckout?.id ?? null);
+          const targetSessionId = verifiedPayment.sessionId
+            ?? (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : initialUnsettledCheckout?.providerSessionId ?? null);
+
+          // Global lock order: orders -> provider_operations -> checkouts.
+          const orderMatchers = [
+            ...(targetCheckoutId ? [eq(orders.checkoutId, targetCheckoutId)] : []),
+            eq(orders.providerPaymentId, refId),
+            ...(verifiedPayment.chargeId ? [eq(orders.providerChargeId, verifiedPayment.chargeId)] : []),
+            ...(targetSessionId ? [eq(orders.providerSessionId, targetSessionId)] : []),
+          ];
+          await tx.select({ id: orders.id }).from(orders).where(and(
+            eq(orders.orgId, orgId),
+            eq(orders.paymentProvider, route.paymentProvider),
+            eq(orders.providerAccountId, route.accountId),
+            eq(orders.merchantAccountId, route.merchantAccountId),
+            or(...orderMatchers),
+          )).orderBy(orders.id).for("update");
+
           const lockedOp = await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
             allowConfirmedUnsettled: op.operation === "confirm",
             expectedRemoteId: refId,
@@ -1778,12 +1806,6 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             nextDueAt: resolvedAt,
             updatedAt: resolvedAt,
           }).where(opWhere);
-
-          const targetCheckoutId = UUID_RE.test(verifiedPayment.checkoutId)
-            ? verifiedPayment.checkoutId
-            : (typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : initialUnsettledCheckout?.id ?? null);
-          const targetSessionId = verifiedPayment.sessionId
-            ?? (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : initialUnsettledCheckout?.providerSessionId ?? null);
 
           if (op.operation === "confirm") {
             if (targetCheckoutId && targetSessionId && ["braintree", "nmi", "authorizenet"].includes(route.paymentProvider)) {
@@ -1989,6 +2011,16 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           return { status: 200, body };
         }
 
+        const baseResponseBody = {
+          ok: true as const,
+          operationId,
+          provider: route.paymentProvider,
+          resolution,
+          state: "refused",
+          providerReferenceId: reversalRef,
+          resolvedBy,
+          resolvedAt: resolvedAt.toISOString(),
+        };
         let responseBody: {
           ok: true;
           operationId: string;
@@ -1999,17 +2031,15 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           resolvedBy: string;
           resolvedAt: string;
           checkoutReleased?: boolean;
-        } = {
-          ok: true as const,
-          operationId,
-          provider: route.paymentProvider,
-          resolution,
-          state: "refused",
-          providerReferenceId: reversalRef,
-          resolvedBy,
-          resolvedAt: resolvedAt.toISOString(),
-        };
-        await withTx(db, async (tx) => {
+        } = baseResponseBody;
+        const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
+        const runReversalTx = () => withTx(db, async (tx) => {
+          responseBody = baseResponseBody;
+          // Global lock order: orders -> provider_operations -> (customers -> carts ->) checkouts.
+          const [placedOrder] = checkoutId
+            ? await tx.select().from(orders)
+              .where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, checkoutId))).for("update")
+            : [];
           await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs, {
             allowConfirmedUnsettled: true,
             allowPendingReversal: true,
@@ -2026,7 +2056,29 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           let checkoutReleased = true;
           let orderAlreadyPlaced = false;
           if (checkoutId) {
-            const released = await releaseCheckout(tx, orgId, checkoutId, undefined, undefined, paymentRef);
+            const [chkRow] = route.paymentProvider === "paypal"
+              ? await tx.select({
+                providerSessionId: checkouts.providerSessionId,
+                providerPaymentId: checkouts.providerPaymentId,
+              }).from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId))).limit(1)
+              : [];
+            const releaseSessionId = (typeof live.value.sessionId === "string" && live.value.sessionId ? live.value.sessionId : null)
+              ?? (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : null)
+              ?? initialUnsettledCheckout?.providerSessionId
+              ?? chkRow?.providerSessionId
+              ?? null;
+            const releaseExpect = route.paymentProvider === "paypal" && !chkRow?.providerPaymentId
+              ? {
+                stripeSessionId: releaseSessionId,
+                route: {
+                  paymentProvider: route.paymentProvider,
+                  providerAccountId: route.accountId,
+                  merchantAccountId: route.merchantAccountId,
+                },
+                paypalRefused: true,
+              }
+              : undefined;
+            const released = await releaseCheckout(tx, orgId, checkoutId, releaseExpect, undefined, paymentRef);
             if (!released) {
               const [chk] = await tx.select({ status: checkouts.status }).from(checkouts)
                 .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId))).limit(1);
@@ -2047,18 +2099,15 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                   updatedAt: resolvedAt,
                 }).where(opWhere);
                 responseBody = {
-                  ...responseBody,
+                  ...baseResponseBody,
                   state: "reconciling",
                   checkoutReleased: false,
                 };
               } else if (chk?.status === "completed") {
+                if (!placedOrder) throw ORDER_PLACED_RETRY;
                 orderAlreadyPlaced = true;
-                const [ord] = await tx.select().from(orders)
-                  .where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, checkoutId))).for("update");
-                if (ord) {
-                  const prefix = `${route.paymentProvider} payment reversed after order placement`;
-                  await editFlag(tx, ord, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), resolvedAt);
-                }
+                const prefix = `${route.paymentProvider} payment reversed after order placement`;
+                await editFlag(tx, placedOrder, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), resolvedAt);
               }
             }
           }
@@ -2073,11 +2122,20 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           });
           await storeExecutionResult(tx, orgId, requestId, { status: 200, body: responseBody });
         }, { orgId });
+        try {
+          await runReversalTx();
+        } catch (err) {
+          if (err !== ORDER_PLACED_RETRY) throw err;
+          await runReversalTx();
+        }
         return { status: 200, body: responseBody };
       }
 
       if (op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
         throw new WriteError(409, "Reversal refund is already pending; wait for settlement before resolving");
+      }
+      if (op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
+        throw new WriteError(409, "Checkout release is pending retry; use refund_or_void to retry release");
       }
       if (["confirm", "capture", "authorize"].includes(op.operation) && op.remoteId) {
         const gateway = await resolveGateway(db, deps, route);
@@ -2165,6 +2223,25 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         resolvedAt: resolvedAt.toISOString(),
       };
       await withTx(db, async (tx) => {
+        // Global lock order: orders -> refunds -> provider_operations.
+        let lockedOrd: typeof orders.$inferSelect | undefined;
+        let lockedPendingRefund: typeof refunds.$inferSelect | undefined;
+        if (op.operation === "refund" && UUID_RE.test(op.operationKey)) {
+          const [pendingRefund] = await tx.select({ orderId: refunds.orderId }).from(refunds).where(and(
+            eq(refunds.orgId, orgId),
+            eq(refunds.id, op.operationKey),
+            eq(refunds.status, "pending"),
+          )).limit(1);
+          if (pendingRefund) {
+            [lockedOrd] = await tx.select().from(orders)
+              .where(and(eq(orders.orgId, orgId), eq(orders.id, pendingRefund.orderId))).for("update");
+            [lockedPendingRefund] = await tx.select().from(refunds).where(and(
+              eq(refunds.orgId, orgId),
+              eq(refunds.id, op.operationKey),
+              eq(refunds.status, "pending"),
+            )).for("update");
+          }
+        }
         await lockAndRevalidateOp(tx, orgId, route, opWhere, req, obs);
         await recordAuditSnapshot(tx, auditCurrency, route.paymentProvider, refId, {
           operationKey: op.operationKey,
@@ -2176,32 +2253,23 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           nextDueAt: null,
           updatedAt: resolvedAt,
         }).where(opWhere);
-        if (op.operation === "refund" && UUID_RE.test(op.operationKey)) {
-          const [pendingRefund] = await tx.select({ orderId: refunds.orderId }).from(refunds).where(and(
+        if (lockedPendingRefund) {
+          const [failedRefund] = await tx.update(refunds).set({
+            status: "failed",
+            version: sql`${refunds.version} + 1`,
+          }).where(and(
             eq(refunds.orgId, orgId),
-            eq(refunds.id, op.operationKey),
+            eq(refunds.id, lockedPendingRefund.id),
             eq(refunds.status, "pending"),
-          )).limit(1);
-          if (pendingRefund) {
-            const [ord] = await tx.select().from(orders)
-              .where(and(eq(orders.orgId, orgId), eq(orders.id, pendingRefund.orderId))).for("update");
-            const [failedRefund] = await tx.update(refunds).set({
-              status: "failed",
-              version: sql`${refunds.version} + 1`,
-            }).where(and(
-              eq(refunds.orgId, orgId),
-              eq(refunds.id, op.operationKey),
-              eq(refunds.status, "pending"),
-            )).returning();
-            if (failedRefund && ord) {
-              const [hadCancel] = await tx.select({ id: refundLines.orderLineId }).from(refundLines).where(and(
-                eq(refundLines.orgId, orgId),
-                eq(refundLines.orderId, failedRefund.orderId),
-                eq(refundLines.restockType, "CANCEL"),
-                eq(refundLines.refundId, failedRefund.id),
-              )).limit(1);
-              if (hadCancel) await refreshFulfillmentState(tx, ord, resolvedAt);
-            }
+          )).returning();
+          if (failedRefund && lockedOrd) {
+            const [hadCancel] = await tx.select({ id: refundLines.orderLineId }).from(refundLines).where(and(
+              eq(refundLines.orgId, orgId),
+              eq(refundLines.orderId, failedRefund.orderId),
+              eq(refundLines.restockType, "CANCEL"),
+              eq(refundLines.refundId, failedRefund.id),
+            )).limit(1);
+            if (hadCancel) await refreshFulfillmentState(tx, lockedOrd, resolvedAt);
           }
         }
         await storeExecutionResult(tx, orgId, requestId, { status: 200, body });

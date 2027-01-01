@@ -25,11 +25,11 @@ function gitCommit(repo: string, ref: string): string | null {
 
 /**
  * Resolves the default migration comparison base without hardcoding a stale branch name.
- * Resolution order: latest reachable `v*` tag not pointing at HEAD -> `origin/main` -> `main`.
+ * Resolution order: latest reachable `v[0-9]*` tag not pointing at HEAD, then `origin/main`, then `main`.
  */
 export function tryResolveDefaultBase(repo: string): BaseResolution {
   const head = gitCommit(repo, "HEAD");
-  const tagList = gitOutput(repo, ["-c", "versionsort.suffix=-", "tag", "--merged", "HEAD", "--sort=-v:refname", "v*"]);
+  const tagList = gitOutput(repo, ["-c", "versionsort.suffix=-", "tag", "--merged", "HEAD", "--sort=-v:refname", "v[0-9]*"]);
   if (tagList) {
     for (const tag of tagList.split("\n").map((line) => line.trim()).filter(Boolean)) {
       const tagCommit = gitCommit(repo, `refs/tags/${tag}`);

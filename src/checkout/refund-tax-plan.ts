@@ -58,7 +58,7 @@ export const hasCommittedSaleTransaction = (original: string | null | undefined)
   Boolean(original && original !== NOT_RECORDED);
 
 /** True when a tax calculation exists locally but its sale transaction has not committed at the provider yet. */
-export const isSaleTransactionPending = (original: string | null | undefined, calculation: string | null | undefined): boolean =>
+const isSaleTransactionPending = (original: string | null | undefined, calculation: string | null | undefined): boolean =>
   !hasCommittedSaleTransaction(original) && Boolean(calculation);
 
 async function flagEstimatedTaxSplit(tx: Tx, orgId: string, order: typeof orders.$inferSelect): Promise<void> {

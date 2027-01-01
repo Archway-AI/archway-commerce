@@ -9,7 +9,7 @@ import { ShownOnce } from "../../../../../components/shown-once.tsx";
 import { Card, StatusBadge, type BadgeTone } from "../../../../../components/ui.tsx";
 import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
 import { formatMoney, inputToMinor, minorToInput } from "../../../../../lib/format.ts";
-import type { Held } from "../../../../../lib/held-request.ts";
+import { sharedStore, type Held } from "../../../../../lib/held-request.ts";
 import { extractReplacementGiftCard, replacementGiftCardId } from "../../../../../lib/shown-once.ts";
 import {
   classifyRefundAnswer,
@@ -18,10 +18,12 @@ import {
   createInFlightCoordinatedIntent,
   executeCoordinatedRefund,
   loadCoordinatedRefundIntent,
+  lookupOrderRefundStatus,
   reconcileIntentWithOrderRefunds,
   saveCoordinatedRefundIntent,
   type CoordinatedRefundOutcome,
   type LegReplacementCardReceipt,
+  type OrderRefundRef,
   type PersistedCoordinatedRefundIntent,
   type RefundLegReceipt,
 } from "../../../../../lib/refund-exec.ts";
@@ -48,7 +50,7 @@ import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
 import { FramePage } from "../../../../../components/frame-page.tsx";
 
 type Suggested = { suggestedRefund: SuggestedRefundQuote };
-type OrderRefundSummary = { id: string; stripeRefundId?: string | null; status: string };
+type OrderRefundSummary = OrderRefundRef;
 type Tender = { gateway: string; input: string; maxMinor: number };
 type Delivery = { cards: LegReplacementCardReceipt[]; done: boolean };
 type PendingSingleRefund = {
@@ -56,6 +58,10 @@ type PendingSingleRefund = {
   providerStatus: string;
   message: string;
 };
+
+function refundKeyPrefix(orderId: string): string {
+  return `ui-refund-${orderId}`;
+}
 
 const field = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
 const button = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-sm font-medium text-fg hover:bg-hover disabled:opacity-50";
@@ -240,12 +246,18 @@ export function RefundOrder({
   const [coordinatedRun, setCoordinatedRun] = useState<PersistedCoordinatedRefundIntent | null>(null);
   const [pendingSingleRefund, setPendingSingleRefund] = useState<PendingSingleRefund | null>(null);
   const quoteNonceRef = useRef(0);
+  const quoteHadErrorRef = useRef(false);
   const hydratedOrderRef = useRef<string | null>(null);
-  const keyPrefix = `ui-refund-${orderId}`;
-  const tooLarge = (held: Held) => {
+  const keyPrefix = refundKeyPrefix(orderId);
+  const singleOutcomeShown = (held: Held) => {
+    if (held.deadEnd === "provider_pending") return true;
+    if (held.refundId) {
+      const liveStatus = lookupOrderRefundStatus(existingRefunds, held.refundId);
+      if (liveStatus === "settled" || liveStatus === "failed") return true;
+    }
     try { return ((JSON.parse(held.fingerprint) as { transactions?: { amountMinor: number }[] }).transactions ?? []).reduce((s, t) => s + t.amountMinor, 0) > refundableMinor; } catch { return false; }
   };
-  const { feedback, setFeedback, startOver, busy, run, refuse, unsettled } = useGovernedAction([{ keyPrefix, subject: "the refund", outcomeShown: tooLarge }]);
+  const { feedback, setFeedback, startOver, busy, run, refuse, unsettled } = useGovernedAction([{ keyPrefix, subject: "the refund", outcomeShown: singleOutcomeShown }]);
   const money = useCallback((minor: string | number) => formatMoney(minor, currency), [currency]);
 
   useEffect(() => {
@@ -254,6 +266,32 @@ export function RefundOrder({
     queueMicrotask(() => {
       if (!live || hydratedOrderRef.current === orderId) return;
       hydratedOrderRef.current = orderId;
+      const heldKey = refundKeyPrefix(orderId);
+      const held = sharedStore.get(heldKey);
+      if (held?.locked && (held.deadEnd === "provider_pending" || held.refundId)) {
+        const liveStatus = held.refundId ? lookupOrderRefundStatus(existingRefunds, held.refundId) : null;
+        if (liveStatus === "settled") {
+          sharedStore.set(heldKey, null);
+          setPendingSingleRefund(null);
+          setFeedback({ kind: "ok", message: "The previous pending refund has settled." });
+        } else if (liveStatus === "failed") {
+          sharedStore.set(heldKey, null);
+          setPendingSingleRefund(null);
+          setFeedback({
+            kind: "error",
+            message: "The payment provider reported that the previous pending refund failed. You can start a new refund.",
+          });
+        } else if (held.deadEnd === "provider_pending") {
+          setPendingSingleRefund({
+            refundId: held.refundId ?? null,
+            providerStatus: "pending",
+            message: held.refundId
+              ? `Refund ${held.refundId} was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.`
+              : "A previous refund was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.",
+          });
+        }
+      }
+
       const restored = loadCoordinatedRefundIntent(orderId);
       if (!restored) return;
       const reconciled = reconcileIntentWithOrderRefunds(restored, existingRefunds);
@@ -273,8 +311,28 @@ export function RefundOrder({
       setCoordinatedRun(reconciled);
     });
     return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orderId]);
+  }, [orderId, existingRefunds, setFeedback]);
+
+  useEffect(() => {
+    if (!pendingSingleRefund?.refundId) return;
+    const liveStatus = lookupOrderRefundStatus(existingRefunds, pendingSingleRefund.refundId);
+    if (liveStatus !== "settled" && liveStatus !== "failed") return;
+    let live = true;
+    queueMicrotask(() => {
+      if (!live) return;
+      sharedStore.set(keyPrefix, null);
+      setPendingSingleRefund(null);
+      if (liveStatus === "settled") {
+        setFeedback({ kind: "ok", message: "The previous pending refund has settled." });
+      } else {
+        setFeedback({
+          kind: "error",
+          message: "The payment provider reported that the previous pending refund failed. You can start a new refund.",
+        });
+      }
+    });
+    return () => { live = false; };
+  }, [existingRefunds, keyPrefix, pendingSingleRefund, setFeedback]);
 
   const picks = cards.flatMap((c) => {
     const locked = restockLock(c.status, cancelled, c.lines) !== null;
@@ -327,12 +385,16 @@ export function RefundOrder({
       );
       setQuote(nextState);
       if (nextState.status === "error") {
+        quoteHadErrorRef.current = true;
         setFeedback({ kind: "error", message: nextState.message });
         return;
       }
       const quotes = results.map((res) => res.data!.suggestedRefund);
       const combined = combineSuggestedRefunds(quotes);
-      setFeedback(null);
+      if (quoteHadErrorRef.current) {
+        quoteHadErrorRef.current = false;
+        setFeedback(null);
+      }
       setLegQuotes(quotes);
       setSuggested(combined);
       if (!refundShipping && !shippingInput) setShippingInput(minorToInput(combined.shipping.maximumRefundableMinor, currency));
@@ -354,7 +416,7 @@ export function RefundOrder({
   const over = tenders.some((t, i) => (amounts[i]?.amountMinor ?? 0) > t.maxMinor);
   const short = quoteFresh && suggested !== null && Number(suggested.amountMinor) > 0 && totalMinor < Number(suggested.amountMinor);
   const itemCount = picked.reduce((s, p) => s + p.quantity, 0);
-  const canRefund = !coordinatedLocked && canConfirmRefund({
+  const canRefund = !coordinatedLocked && !pendingSingleRefund && canConfirmRefund({
     busy: isBusy,
     totalMinor,
     over,
@@ -368,16 +430,7 @@ export function RefundOrder({
     try {
       const res = await callAdminApi<{ refunds?: OrderRefundSummary[] }>(`/orders/${orderId}`, { method: "GET" });
       if (!res.ok || !res.data || !Array.isArray(res.data.refunds)) return null;
-      const match = res.data.refunds.find(
-        (r) => r.id === refundId || (r.stripeRefundId && r.stripeRefundId === refundId),
-      );
-      if (!match) return null;
-      const normalized = match.status.trim().toLowerCase();
-      if (normalized === "succeeded" || normalized === "settled" || normalized === "completed") return "settled";
-      if (normalized === "failed" || normalized === "cancelled" || normalized === "canceled" || normalized === "refused") {
-        return "failed";
-      }
-      return "pending_provider";
+      return lookupOrderRefundStatus(res.data.refunds, refundId);
     } catch {
       return null;
     }
@@ -427,7 +480,7 @@ export function RefundOrder({
         baseKey,
         legs: requests,
         ...(priorReceipts ? { priorReceipts } : {}),
-        ...(existingRun ? { checkRefundStatus: checkLiveRefundStatus } : {}),
+        checkRefundStatus: checkLiveRefundStatus,
         onProgress: (progressOutcome) => {
           const snapshot: PersistedCoordinatedRefundIntent = {
             version: 1,
@@ -511,6 +564,14 @@ export function RefundOrder({
     const classified = classifyRefundAnswer(result.answer);
     const settled = result.outcome.kind === "done" && classified.kind === "settled";
     if (classified.kind === "pending_provider") {
+      const held = sharedStore.get(keyPrefix);
+      if (held) {
+        sharedStore.set(keyPrefix, {
+          ...held,
+          deadEnd: "provider_pending",
+          ...(classified.refundId ? { refundId: classified.refundId } : {}),
+        });
+      }
       setPendingSingleRefund({
         refundId: classified.refundId,
         providerStatus: classified.providerStatus,
@@ -577,11 +638,19 @@ export function RefundOrder({
   );
   const storedCards = coordinatedRun ? collectReplacementCards(coordinatedRun.outcome.receipts) : [];
   const displayedFeedback = feedback ?? (coordinatedRun ? feedbackForCoordinatedOutcome(coordinatedRun.outcome) : null);
+  const handleStartOver = startOver || pendingSingleRefund
+    ? () => {
+        sharedStore.set(keyPrefix, null);
+        startOver?.();
+        setPendingSingleRefund(null);
+        setFeedback(null);
+      }
+    : null;
 
   return (
     <div>
       <FramePage title="Refund" back={{ label: `Order #${orderNumber}`, href: `/orders/${orderId}` }} />
-      <GovernedFeedback feedback={displayedFeedback} onStartOver={startOver} />
+      <GovernedFeedback feedback={displayedFeedback} onStartOver={handleStartOver} />
       {pendingSingleRefund && (
         <section
           aria-label="Pending provider refund"
@@ -594,6 +663,15 @@ export function RefundOrder({
               <StatusBadge label="Pending at provider" tone="warning" />
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="start-over-pending-refund"
+                disabled={isBusy}
+                className={button}
+                onClick={() => handleStartOver?.()}
+              >
+                Start over / new refund
+              </button>
               <Link href="/settings/payments/reconciliation" className={button}>
                 Payment reconciliation
               </Link>

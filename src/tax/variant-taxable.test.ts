@@ -7,6 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { writeCart } from "../cart/cart.ts";
 import { agentHarness, UCP_ADDRESS } from "../checkout/agent-harness.ts";
 import { startCheckout, type SnapshotLine } from "../checkout/start.ts";
+import { recordSaleTax } from "../checkout/tax-sale.ts";
 import { beginCheckout, deliver, fakeDeps, sessionObject, stripeEvent, testApp } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
@@ -299,6 +300,59 @@ describe("variant taxable flag across Stripe Tax checkout, edits, drafts, and re
     assert.deepEqual(reconciled, { verified: true, status: "verified", reason: "provider_per_line_reversals" });
     const [cleared] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
     assert.equal(cleared.attentionReason, null);
+  });
+
+  test("recordSaleTax automatically clears TAX_SPLIT_FLAG via settleRefundTax once verified per-line reversals commit", async () => {
+    await setProductCode("txcd_99999999");
+    const { orgId } = w.shop;
+    const rawCode = "GIFT-AUTO-CLR1-0001";
+    await withTx(w.db, (tx) => issueGiftCard(tx, orgId, {
+      initialMinor: 1000, currency: "CAD", codeSha256: codeHash("GIFTAUTOCLR10001"), lastCharacters: "0001", expiresAt: null, note: null,
+    }, "test", randomUUIDv7()));
+
+    const made = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [
+          { merchandiseId: taxableVariant.gid, quantity: 1 },
+          { merchandiseId: exemptVariant.gid, quantity: 1 },
+        ],
+        giftCardCodes: [rawCode],
+        buyerIdentity: { email: "auto-clear@example.com", deliveryAddressPreferences: [{ deliveryAddress: ADDRESS }] },
+      },
+    });
+    assert.deepEqual(made.userErrors, []);
+    const started = await withOrg(orgId, () => startCheckout(w.db, { ...fakeDeps(w.stripe), stripe: w.stripe }, made.cart!.credentials.token, made.cart!.credentials.key));
+    assert.equal(started.kind, "page");
+    const [ck] = await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, started.checkout.checkoutId)));
+
+    // Fail initial recordTax so sale is pending when the partial refund executes.
+    w.stripe.failRecordTax = true;
+    try {
+      const completed = stripeEvent("checkout.session.completed", sessionObject({
+        checkoutId: ck.id, orgId, sessionId: ck.stripeSessionId!,
+        amountTotal: Number(ck.totalMinor! - ck.giftCardMinor), paymentIntent: `pi_auto_clr_${randomUUID().slice(0, 8)}`, email: "auto-clear@example.com",
+      }));
+      await deliver(w.app, orgId, completed);
+    } finally {
+      w.stripe.failRecordTax = false;
+    }
+
+    const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, ck.id)));
+    const dbLines = await w.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+    const ordB = dbLines.find((l) => l.variantId === exemptVariant.id)!;
+
+    await w.ok("POST", `/orders/${order.id}/refunds`, {
+      refundLineItems: [{ lineItemId: ordB.id, quantity: 1 }],
+      reason: "Partial exempt refund while sale transaction is pending",
+    }, 201);
+    const [flagged] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+    assert.ok(flagged.attentionReason?.split("; ").includes(TAX_SPLIT_FLAG), `expected TAX_SPLIT_FLAG, got ${flagged.attentionReason}`);
+
+    // Now recordSaleTax commits the sale AND triggers reverseRefundTax -> settleRefundTax, which MUST automatically clear TAX_SPLIT_FLAG!
+    await withOrg(orgId, () => recordSaleTax(w.db, w.stripe, orgId, ck.id));
+    const [afterAutoReconcile] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+    assert.equal(afterAutoReconcile.attentionReason, null, "settleRefundTax must clear TAX_SPLIT_FLAG automatically once verified per-line reversal commits");
   });
 
   test("quoteTender with store-credit tender also sends txcd_00000000 for the non-taxable sibling", async () => {

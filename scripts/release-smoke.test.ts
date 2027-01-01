@@ -30,6 +30,13 @@ type Mode = {
   cartGiftCardAmount?: string;
   cartGiftCardCurrency?: string;
   cartDueAmount?: string;
+  omitCartTotalAmount?: boolean;
+  omitPaymentTransactions?: boolean;
+  emptyPaymentTransactions?: boolean;
+  gcTxStatus?: string | null;
+  omitGcTxStatus?: boolean;
+  omitGcTxCurrency?: boolean;
+  omitGcTxAmount?: boolean;
   giftCardDebitMinor?: string;
   giftCardDebitCurrency?: string;
   refundAmount?: string;
@@ -97,16 +104,23 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       if (mode.adminOrders === "unrelated") {
         return json(res, 200, { order: { id: "ord-999", legacyId: "999", name: "#999" }, paymentTransactions: [] });
       }
+      if (mode.omitPaymentTransactions) {
+        return json(res, 200, { order: { id: "ord-101", legacyId: "101", name: "#101" } });
+      }
+      if (mode.emptyPaymentTransactions) {
+        return json(res, 200, { order: { id: "ord-101", legacyId: "101", name: "#101" }, paymentTransactions: [] });
+      }
+      const gcTx: Record<string, unknown> = {
+        provider: "gift_card",
+        giftCardId: "4200000000001",
+        kind: "sale",
+      };
+      if (!mode.omitGcTxStatus) gcTx.status = mode.gcTxStatus === undefined ? "succeeded" : mode.gcTxStatus;
+      if (!mode.omitGcTxAmount) gcTx.amountMinor = mode.giftCardDebitMinor ?? String(Math.round(orderTotal * 100));
+      if (!mode.omitGcTxCurrency) gcTx.currency = mode.giftCardDebitCurrency ?? orderCurrency;
       return json(res, 200, {
         order: { id: "ord-101", legacyId: "101", name: "#101" },
-        paymentTransactions: [{
-          provider: "gift_card",
-          giftCardId: "4200000000001",
-          kind: "sale",
-          status: "succeeded",
-          amountMinor: mode.giftCardDebitMinor ?? String(Math.round(orderTotal * 100)),
-          currency: mode.giftCardDebitCurrency ?? orderCurrency,
-        }],
+        paymentTransactions: [gcTx],
       });
     }
 
@@ -120,7 +134,7 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
         id: "gid://shopify/Cart/1",
         checkoutUrl: `${url}/checkouts/cn/abc`,
         totalQuantity: cartOpen ? 1 : 0,
-        cost: { totalAmount: { amount: mode.cartDueAmount ?? "0.00", currencyCode: catalogCurrency } },
+        cost: mode.omitCartTotalAmount ? null : { totalAmount: { amount: mode.cartDueAmount ?? "0.00", currencyCode: catalogCurrency } },
         discountCodes: [{ code: "WELCOME10", applicable: true }],
         appliedGiftCards: [{
           lastCharacters: "2026",
@@ -384,6 +398,30 @@ describe("failures", () => {
 
     const nullAfterRefund = await smoke({ postRefundFinancialStatus: null }, { withRefund: true });
     assertFailsAt(nullAfterRefund.result, "refund", /displayFinancialStatus=null after full refund, expected REFUNDED/);
+  });
+
+  test("optional-guard loopholes fail closed: missing cart.cost.totalAmount, omitted paymentTransactions, or missing gcTx fields", async () => {
+    const missingTotalAmount = await smoke({ omitCartTotalAmount: true });
+    assertFailsAt(missingTotalAmount.result, "cart-gift-card", /lacks cost\.totalAmount/);
+    assert.ok(!missingTotalAmount.mock.hits.includes("POST /checkouts/cn/abc/confirm"));
+
+    const omittedTxs = await smoke({ omitPaymentTransactions: true });
+    assertFailsAt(omittedTxs.result, "admin-order", /omitted paymentTransactions/);
+
+    const emptyTxs = await smoke({ emptyPaymentTransactions: true });
+    assertFailsAt(emptyTxs.result, "admin-order", /no gift_card sale transaction/);
+
+    const missingStatus = await smoke({ omitGcTxStatus: true });
+    assertFailsAt(missingStatus.result, "admin-order", /gift_card transaction status=undefined, expected succeeded/);
+
+    const pendingStatus = await smoke({ gcTxStatus: "pending" });
+    assertFailsAt(pendingStatus.result, "admin-order", /gift_card transaction status="pending", expected succeeded/);
+
+    const missingCurrency = await smoke({ omitGcTxCurrency: true });
+    assertFailsAt(missingCurrency.result, "admin-order", /gift_card transaction lacks currency/);
+
+    const missingAmount = await smoke({ omitGcTxAmount: true });
+    assertFailsAt(missingAmount.result, "admin-order", /gift_card transaction lacks amountMinor/);
   });
 
   test("GET checkoutUrl 503", async () => {

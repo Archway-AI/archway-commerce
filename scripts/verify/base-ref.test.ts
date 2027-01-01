@@ -45,11 +45,13 @@ function addCommit(dir: string, content: string): void {
   git(dir, ["commit", "-m", content]);
 }
 
-test("resolveDefaultBase picks the latest reachable v* tag excluding HEAD when HEAD is tagged", () => {
+test("resolveDefaultBase picks the latest reachable v[0-9]* tag excluding HEAD and ignores non-version v* tags", () => {
   const repo = makeTempRepo("dev");
   git(repo, ["tag", "v0.1.0-beta.8"]);
   addCommit(repo, "v2");
   git(repo, ["tag", "v0.1.0-beta.9"]);
+  git(repo, ["tag", "vnext"]);
+  git(repo, ["tag", "verify-baseline"]);
   addCommit(repo, "v3");
   git(repo, ["tag", "v0.1.0-beta.10"]);
 

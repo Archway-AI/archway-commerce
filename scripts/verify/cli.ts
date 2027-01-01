@@ -185,7 +185,7 @@ async function printPlan(opts: Options, runid: string, env: Env) {
     console.log(`   needs: ${suite.needs.length ? suite.needs.map((n) => NEED_TEXT[n]).join("; ") : "nothing"}; estimate ${suite.estimate}`);
     console.log(problems.length ? `   a real run here would SKIP this suite: ${problems.join("; ")}` : "   a real run here can run this suite");
     const steps = selected(await suite.plan(contextFor(suite, runid, "<out>", opts, env, new Set())), opts.only);
-    steps.forEach((s, i) => console.log(`   ${String(i + 1).padStart(2)}. ${s.kind === "service" ? "[service] " : ""}${s.name}${s.skip ? `  (skipped: ${s.skip})` : ""}\n       ${commandLine(s)}`));
+    steps.forEach((s, i) => console.log(`   ${String(i + 1).padStart(2)}. ${s.kind === "service" ? "[service] " : ""}${s.name}${s.skip ? `  (skipped: ${s.skip})` : ""}${s.fail ? `  (would fail: ${s.fail})` : ""}\n       ${commandLine(s)}`));
   }
 }
 

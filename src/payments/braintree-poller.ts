@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, like, lte, notInArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, like, lte, ne, notInArray, or } from "drizzle-orm";
 import { releaseCheckout } from "../checkout/release.ts";
 import type { Db } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
@@ -10,9 +10,8 @@ import type { PaymentGatewayPort } from "./port.ts";
 import type { CommerceBraintree } from "./braintree-adapter.ts";
 import { BRAINTREE_AMBIGUOUS_REFUND_ERROR, operationStore, scoped } from "./braintree-operations.ts";
 import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
-import { RECONCILED_REFUND_FAILED_ERROR, RECONCILED_REFUND_PENDING_ERROR } from "./paypal-adapter.ts";
+import { CHECKOUT_RELEASE_FAILED_ERROR, RECONCILED_REFUND_FAILED_ERROR, RECONCILED_REFUND_PENDING_ERROR } from "./paypal-adapter.ts";
 
-const CHECKOUT_RELEASE_FAILED_ERROR = "checkout_release_failed";
 const options = { timeoutMs: 10_000, retries: 1 } as const;
 const interval = 5 * 60_000;
 const escalation = 15 * 60_000;
@@ -24,7 +23,7 @@ function parseReversalRefundAttempt(parentOperationKey: string, operationKey: st
   if (!operationKey.startsWith(`${base}_`)) return null;
   const suffix = operationKey.slice(base.length + 1);
   const match = /^a([1-9]\d*)$/.exec(suffix);
-  return match ? Number(match[1]) : 1;
+  return match ? Number(match[1]) : null;
 }
 
 async function finishReconciledBraintreeReversal(
@@ -35,7 +34,13 @@ async function finishReconciledBraintreeReversal(
   now: Date,
   nextDueAt: Date,
 ) {
-  await db.transaction(async (tx) => {
+  const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
+  const runTx = () => db.transaction(async (tx) => {
+    // Global lock order: orders -> provider_operations -> (customers -> carts ->) checkouts.
+    const [placedOrder] = op.facts.checkoutId
+      ? await tx.select().from(orders)
+        .where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, op.facts.checkoutId))).for("update")
+      : [];
     await tx.update(ops).set({
       state: "refused",
       lastErrorCode: "reconciled_refunded",
@@ -63,14 +68,17 @@ async function finishReconciledBraintreeReversal(
         updatedAt: now,
       }).where(where);
     } else if (chk?.status === "completed") {
-      const [ord] = await tx.select().from(orders)
-        .where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, op.facts.checkoutId))).for("update");
-      if (ord) {
-        const prefix = "Braintree payment reversed after order placement";
-        await editFlag(tx, ord, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), now);
-      }
+      if (!placedOrder) throw ORDER_PLACED_RETRY;
+      const prefix = "Braintree payment reversed after order placement";
+      await editFlag(tx, placedOrder, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), now);
     }
   });
+  try {
+    await runTx();
+  } catch (err) {
+    if (err !== ORDER_PLACED_RETRY) throw err;
+    await runTx();
+  }
 }
 
 export function isBraintreeGateway(g: PaymentGatewayPort): g is CommerceBraintree {
@@ -237,14 +245,9 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
           if (!found.ok) {
             if (found.error.kind === "provider" && found.error.reason === "ambiguous_refund") {
               await db.transaction(async (tx) => {
-                await tx.update(ops).set({
-                  state: "unknown",
-                  lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
-                  nextDueAt: null,
-                  updatedAt: now,
-                }).where(where);
-                if (op.facts.parentId) {
-                  const [order] = await tx
+                // Global lock order: orders -> provider_operations.
+                const [order] = op.facts.parentId
+                  ? await tx
                     .select()
                     .from(orders)
                     .where(
@@ -256,11 +259,17 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
                         eq(orders.providerPaymentId, op.facts.parentId),
                       ),
                     )
-                    .for("update");
-                  if (order) {
-                    const prefix = `Braintree refund ${op.operationKey} requires manual review`;
-                    await editFlag(tx, order, (current) => withSegment(current, prefix, `${prefix} (ambiguous candidate refunds).`), now);
-                  }
+                    .for("update")
+                  : [];
+                await tx.update(ops).set({
+                  state: "unknown",
+                  lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+                  nextDueAt: null,
+                  updatedAt: now,
+                }).where(where);
+                if (order) {
+                  const prefix = `Braintree refund ${op.operationKey} requires manual review`;
+                  await editFlag(tx, order, (current) => withSegment(current, prefix, `${prefix} (ambiguous candidate refunds).`), now);
                 }
               });
             }
@@ -330,7 +339,7 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
                   ),
                 );
             }
-            await settleDirectRefund(
+            const settled = await settleDirectRefund(
               tx,
               {
                 kind: "refund",
@@ -344,10 +353,12 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
               },
               now,
             );
-            await tx
-              .update(ops)
-              .set({ updatedAt: now, nextDueAt: null, lastErrorCode: refund.status === "failed" ? "declined" : null })
-              .where(where);
+            if (settled !== "late_credit") {
+              await tx
+                .update(ops)
+                .set({ updatedAt: now, nextDueAt: null, lastErrorCode: refund.status === "failed" ? "declined" : null })
+                .where(and(where, or(isNull(ops.lastErrorCode), ne(ops.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR))));
+            }
           });
           continue;
         }

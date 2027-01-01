@@ -528,7 +528,7 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
     })),
     refunds: refundRows.map((r) => ({
       id: r.id, amountMinor: str(r.amountMinor), shippingMinor: str(r.shippingMinor), taxMinor: str(r.taxMinor), reason: r.reason,
-      stripeRefundId: r.stripeRefundId, status: r.status, created: iso(r.createdAt),
+      stripeRefundId: r.stripeRefundId, providerRefundId: r.providerRefundId ?? null, status: r.status, created: iso(r.createdAt),
       refundLineItems: (refundLinesByRefund.get(r.id) ?? []).map((rl) => ({
         lineItemId: rl.orderLineId,
         quantity: rl.quantity,

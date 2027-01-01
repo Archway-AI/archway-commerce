@@ -41,11 +41,14 @@ export function parseRunnerFlags(argv: readonly string[], env: NodeJS.ProcessEnv
   let manifest: string | undefined;
   const at = argv.indexOf("--manifest");
   if (at >= 0) {
-    manifest = argv[at + 1];
+    manifest = argv[at + 1]?.trim();
     if (!manifest || manifest.startsWith("--")) throw new Error("--manifest needs a file path");
   }
   const inline = argv.find((a) => a.startsWith("--manifest="));
-  if (inline) manifest = inline.slice("--manifest=".length);
+  if (inline !== undefined) {
+    manifest = inline.slice("--manifest=".length).trim();
+    if (!manifest) throw new Error("--manifest needs a file path");
+  }
   const envComplete = env.CONFORMANCE_REQUIRE_COMPLETE?.trim().toLowerCase();
   const requireCompleteCorpus = argv.includes("--require-complete-corpus") || envComplete === "1" || envComplete === "true";
   return {

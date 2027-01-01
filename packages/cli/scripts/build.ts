@@ -74,7 +74,7 @@ function packageNameOf(specifier: string): string {
   return specifier.split("/")[0]!;
 }
 
-export async function buildCli(): Promise<void> {
+async function buildCli(): Promise<void> {
   assert.ok(existsSync(adminSchemaSource), `Admin GraphQL schema not found at ${adminSchemaSource}`);
   rmSync(distDir, { recursive: true, force: true });
   mkdirSync(schemasDir, { recursive: true });

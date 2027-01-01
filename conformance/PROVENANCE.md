@@ -1,6 +1,6 @@
 # Provenance of conformance/
 
-Written by `node scripts/conformance-provenance.ts` from git history and file contents (offline). 118 files. Each file takes the first group, in the order below, that matches it; the script fails on a file no group matches.
+Written by `node scripts/conformance-provenance.ts` from git history and file contents (offline). 119 files. Each file takes the first group, in the order below, that matches it; the script fails on a file no group matches.
 
 A commit alone is not evidence here. Each group names the script that writes it, the `source` the files carry, or the content that shows where they came from. "Reproduced" means the generator, rerun in a temp folder, writes the identical bytes.
 
@@ -8,7 +8,7 @@ A commit alone is not evidence here. Each group names the script that writes it,
 
 | Origin | Files |
 | --- | ---: |
-| ours: code or doc | 43 |
+| ours: code or doc | 44 |
 | ours: hand-written | 44 |
 | third-party: MIT | 1 |
 | ours: script | 30 |
@@ -25,7 +25,7 @@ A commit alone is not evidence here. Each group names the script that writes it,
 - Depends on it: none
 - Public export: keep
 
-### G2 runners, libs, docs (42 files): ours: code or doc
+### G2 runners, libs, docs (43 files): ours: code or doc
 
 - Evidence: Source code, SQL and docs of this repository. Some embed third-party query text: `conformance/events/documents.ts` has Hydrogen's `HydrogenCartFragment` (MIT); `conformance/customer-account/build-fixtures.py` embeds query documents copied from vercel/shop and Shopify/hydrogen (see G7).
 - Depends on it: the runners are the dependents of the fixture groups
@@ -214,6 +214,7 @@ Commit is the one that added the file (short hash, date). Markers are what the c
 | `reference/cases/webhook-envelope-hmac.json` | G6b | 78f31249 2026-12-31 |  |
 | `reference/run.test.ts` | G2 | 78f31249 2026-12-31 |  |
 | `reference/run.ts` | G2 | 78f31249 2026-12-31 |  |
+| `run.test.ts` | G2 | ccc641e3 2027-01-01 |  |
 | `run.ts` | G2 | 9829e9b4 2026-12-05 | mock.shop text |
 | `storefront-queries.json` | G3b | f28433ab 2026-12-20 | path 2026-07 |
 | `subscriptions.ts` | G2 | b14999a7 2026-12-06 | mock.shop text |

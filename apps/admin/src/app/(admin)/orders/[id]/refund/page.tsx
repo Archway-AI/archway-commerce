@@ -26,7 +26,12 @@ export default async function RefundPage({ params }: { params: Promise<{ id: str
     <RefundOrder
       orderId={order.id} orderNumber={order.number} currency={order.currency} email={order.email} refundableMinor={refundableMinor}
       locations={locations} itemsFenced={itemsFenced} cancelled={order.status === "cancelled"}
-      existingRefunds={(refunds ?? []).map((r) => ({ id: r.id, stripeRefundId: r.stripeRefundId, status: r.status }))}
+      existingRefunds={(refunds ?? []).map((r) => ({
+        id: r.id,
+        stripeRefundId: r.stripeRefundId,
+        providerRefundId: r.providerRefundId ?? null,
+        status: r.status,
+      }))}
       lines={(itemsFenced ? [] : lines).map((l) => ({
         id: l.id, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity,
         fulfilledQuantity: l.fulfilledQuantity ?? 0, refundedQuantity: l.refundedQuantity ?? 0,

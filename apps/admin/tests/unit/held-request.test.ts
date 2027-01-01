@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { lockedBody, memoryStore, parseHeld, redactHeldBodies, sameFingerprint, setHeldScope, sharedStore, type Held } from "../../src/lib/held-request.ts";
+import { getHeldScope, lockedBody, memoryStore, parseHeld, redactHeldBodies, REFUND_INTENT_STORAGE_PREFIX, sameFingerprint, setHeldScope, sharedStore, type Held } from "../../src/lib/held-request.ts";
 
 const held = (over: Partial<Held> = {}): Held => ({ key: "ui-refund-o1-abc", fingerprint: '{"amountMinor":137}', locked: true, startedAt: 1_800_000_000_000, ...over });
 
@@ -13,9 +13,11 @@ function fakeStorage() {
 }
 
 describe("a hold is {key, fingerprint, locked, startedAt}, read back exactly or not at all", () => {
-  test("a stored hold reads back", () => {
+  test("a stored hold reads back including provider_pending deadEnd and refundId", () => {
     const h = held({ requestId: "req-1", deadEnd: "refused" });
     expect(parseHeld(JSON.stringify(h))).toEqual(h);
+    const pending = held({ requestId: "req-2", deadEnd: "provider_pending", refundId: "pp_ref_77" });
+    expect(parseHeld(JSON.stringify(pending))).toEqual(pending);
   });
   test.each([
     ["nothing", null], ["empty", ""], ["not JSON", "{"], ["a string", '"x"'], ["no key", '{"fingerprint":"","locked":true,"startedAt":1}'],
@@ -170,5 +172,19 @@ describe("a sign-out takes the readable body out of every hold and keeps the key
     expect(() => redactHeldBodies()).not.toThrow();
     expect(sharedStore.get("ui-refund-o1")?.key).toBe("ui-refund-o1-abc");
     expect(JSON.stringify(sharedStore.get("ui-refund-o1"))).not.toContain("stolen");
+  });
+
+  test("redactHeldBodies purges all archway:refund-intent:* keys from sessionStorage on sign-out/sign-in", () => {
+    expect(getHeldScope()).toBe("org-1:ann");
+    storage.setItem(`${REFUND_INTENT_STORAGE_PREFIX}org-1:ann:ord-1`, '{"version":1}');
+    storage.setItem(`${REFUND_INTENT_STORAGE_PREFIX}ord-2`, '{"version":1}');
+    storage.setItem("unrelated.key", "keep-me");
+    sharedStore.set("ui-refund-o1", held({ fingerprint: body }));
+
+    redactHeldBodies();
+
+    expect(storage.items.has(`${REFUND_INTENT_STORAGE_PREFIX}org-1:ann:ord-1`)).toBe(false);
+    expect(storage.items.has(`${REFUND_INTENT_STORAGE_PREFIX}ord-2`)).toBe(false);
+    expect(storage.getItem("unrelated.key")).toBe("keep-me");
   });
 });

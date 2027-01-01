@@ -396,23 +396,22 @@ async function verifyRestoredTenantIsolation(restoreUrl: string, restoreDbName: 
 export async function runPopulatedUpgradeAndRestore(sourceUrl: string, restoreUrl: string, restoreDbName: string): Promise<void> {
   const missingTools = pgBackupToolsProblem();
   if (missingTools) throw new Error(missingTools);
+  const sourceDbName = decodeURIComponent(new URL(sourceUrl).pathname.replace(/^\/+/, ""));
+  const checkedSource = checkTarget(sourceUrl, sourceDbName);
+  if (!checkedSource.ok) throw new Error(`Refusing upgrade source target ${sourceDbName}: ${checkedSource.reason}`);
   const checked = checkTarget(restoreUrl, restoreDbName);
   if (!checked.ok) throw new Error(`Refusing restore target ${restoreDbName}: ${checked.reason}`);
 
+  await createEmptyDatabase(sourceUrl, sourceDbName);
   const source = new pg.Client({ connectionString: sourceUrl });
   await source.connect();
   const dumpDir = mkdtempSync(join(tmpdir(), "archway-pg-restore-"));
   const dumpFile = join(dumpDir, "populated.dump");
   try {
     const migrations = loadCommerceMigrations();
-    const hasLedger = (await source.query<{ t: string | null }>("SELECT to_regclass('base.cm__schema_migrations') AS t")).rows[0]?.t !== null;
-    if (!hasLedger) {
-      await migrate(source, migrations.filter((m) => m.name !== UPGRADE_MIGRATION));
-    } else {
-      // Rewind 0946 on the already-migrated ledger DB so the real hosted migrator upgrades live pre-0946 rows.
-      await source.query("DROP INDEX IF EXISTS base.cm__refunds_paypal_pending_ix");
-      await source.query("DELETE FROM base.cm__schema_migrations WHERE name = $1", [UPGRADE_MIGRATION]);
-    }
+    const preUpgradeMigrations = migrations.filter((m) => m.name.includes("/") || m.name < UPGRADE_MIGRATION);
+    assert.ok(preUpgradeMigrations.some((m) => !m.name.includes("/")), `expected core migrations before ${UPGRADE_MIGRATION}`);
+    await migrate(source, preUpgradeMigrations);
     await runActivation(sourceUrl, "tenant_rls.sql");
 
     const seeded = await seedPopulatedTenants(source);
@@ -420,6 +419,7 @@ export async function runPopulatedUpgradeAndRestore(sourceUrl: string, restoreUr
     assert.ok(firstUpgrade.applied.includes(UPGRADE_MIGRATION), `expected ${UPGRADE_MIGRATION} to apply during populated upgrade`);
     const secondUpgrade = await migrate(source, migrations);
     assert.deepEqual(secondUpgrade.applied, [], "second migrate pass on populated database must be a no-op");
+    await runActivation(sourceUrl, "tenant_rls.sql");
 
     const scheduled = await source.query<{ next_due_at: Date | null }>(
       "SELECT next_due_at FROM base.cm__provider_operations WHERE org_id = $1 AND operation_key = $2",
@@ -473,6 +473,7 @@ export const db: Suite = {
   needs: ["database"],
   async plan(ctx) {
     const ledger = ctx.db("ledger");
+    const upgrade = ctx.db("upgrade");
     const restore = ctx.db("restore");
     const migrator = (name: string, expect?: RegExp) => ({
       kind: "run" as const, name, command: ["node", "scripts/db-migrate-remote.ts", "--expect-db", ledger.name, "--expect-host", new URL(ledger.url).hostname],
@@ -483,8 +484,8 @@ export const db: Suite = {
       kind: "run",
       name: "populated upgrade, pg_dump/pg_restore, tenant RLS and invariants",
       command: ["node", "scripts/verify/suites/db.ts", "--run-upgrade-restore", "--restore-db", restore.name],
-      env: { DATABASE_URL: ledger.url },
-      timeoutMs: 120_000,
+      env: { DATABASE_URL: upgrade.url },
+      timeoutMs: 10 * 60_000,
       ...(backupMissing
         ? { skip: backupMissing, required: ctx.env.ARCHWAY_RELEASE_QUALIFICATION === "1" }
         : { required: true, expect: /upgrade\+restore ok:/ }),

@@ -142,6 +142,7 @@ function unreachable(e: unknown, idempotencyKey?: string): ToolResult {
 
 const FAILED_STATUSES = new Set(["failed", "error", "refused", "rejected", "denied", "expired"]);
 const FINANCIAL_FAILED_STATUSES = new Set([...FAILED_STATUSES, "declined", "canceled", "cancelled"]);
+const UNCERTAIN_CONFLICT_CODES = new Set(["in_progress", "executed_by_base", "idempotency_conflict"]);
 const PENDING_STATUSES = new Set([
   "pending", "processing", "queued", "reconciling", "accepted", "in_progress", "submitted", "requires_action", "requires_capture",
 ]);
@@ -180,6 +181,29 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+function hasNestedUserErrors(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNestedUserErrors(item, depth + 1));
+  }
+  const obj = value as Record<string, unknown>;
+  if (Array.isArray(obj.userErrors) && obj.userErrors.length > 0) return true;
+  if (Array.isArray(obj.errors) && obj.errors.length > 0) return true;
+  for (const child of Object.values(obj)) {
+    if (child !== null && typeof child === "object" && hasNestedUserErrors(child, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function conflictCodeOf(body: Record<string, unknown>): string | null {
+  for (const candidate of [lowerString(body.code), lowerString(body.error)]) {
+    if (candidate && UNCERTAIN_CONFLICT_CODES.has(candidate)) return candidate;
+  }
+  return null;
+}
+
 function hasExplicitError(body: Record<string, unknown>, action: string): boolean {
   if (body.ok === false || body.success === false) return true;
   if (body.error !== undefined && body.error !== null && body.error !== false && (typeof body.error !== "string" || body.error.trim().length > 0)) {
@@ -187,6 +211,7 @@ function hasExplicitError(body: Record<string, unknown>, action: string): boolea
   }
   if (Array.isArray(body.errors) && body.errors.length > 0) return true;
   if (Array.isArray(body.userErrors) && body.userErrors.length > 0) return true;
+  if (hasNestedUserErrors(body.data) || hasNestedUserErrors(body.result)) return true;
   const topStatus = lowerString(body.status);
   const topState = lowerString(body.state);
   if (topStatus && (FAILED_STATUSES.has(topStatus) || (topStatus === "declined" && !action.endsWith(".decline")))) return true;
@@ -227,8 +252,13 @@ function hasUnsettledFinancialStatus(body: Record<string, unknown>): string | nu
   for (const key of NESTED_FINANCIAL_KEYS) {
     const nested = body[key];
     if (!isPlainObject(nested)) continue;
+    const nestedState = lowerString(nested.state);
+    if (nestedState === "unknown") return `${key}.state=unknown`;
+    if (nestedState && !FINANCIAL_SETTLED_STATUSES.has(nestedState)) return `${key}.state=${nestedState}`;
+    if (nested.status === null) return `${key}.status=null`;
     const nestedStatus = lowerString(nested.status);
-    if (nestedStatus && !FINANCIAL_SETTLED_STATUSES.has(nestedStatus)) return `${key}.status=${nestedStatus}`;
+    if (!nestedStatus) return `${key}.status=missing`;
+    if (!FINANCIAL_SETTLED_STATUSES.has(nestedStatus)) return `${key}.status=${nestedStatus}`;
   }
   return null;
 }
@@ -269,6 +299,18 @@ export function classifyWriteAnswer(
       message: `the engine answered HTTP ${a.status}; the write may have executed before failing.`,
       error: isPlainObject(a.body) ? a.body : undefined,
     });
+  }
+
+  if (a.status === 409 && isPlainObject(a.body)) {
+    const conflictCode = conflictCodeOf(a.body);
+    if (conflictCode) {
+      return uncertainWrite(engine, action, idempotencyKey, {
+        status: a.status,
+        governanceRequest: a.governanceRequest ?? nonEmptyString(a.body.requestId),
+        message: `the engine answered HTTP 409 (${conflictCode}); keep the same idempotencyKey and inspect status before retrying.`,
+        error: a.body,
+      });
+    }
   }
 
   if (a.status < 200 || a.status >= 300) {

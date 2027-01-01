@@ -371,14 +371,16 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
         fail(`gift card ${options.giftCardCode} balance currency ${balanceCurrency} does not match cart currency ${expectedCurrency}`);
       }
     }
-    if (cart.cost?.totalAmount) {
-      const dueCurrency = cart.cost.totalAmount.currencyCode.trim().toUpperCase();
-      if (dueCurrency !== expectedCurrency) {
-        fail(`cart totalAmount currency ${dueCurrency} does not match cart currency ${expectedCurrency}`);
-      }
-      if (toMicros(cart.cost.totalAmount.amount) !== 0n) {
-        fail(`cart still has ${cart.cost.totalAmount.amount} ${dueCurrency} due after applying gift card ${options.giftCardCode}`);
-      }
+    const totalAmount = cart.cost?.totalAmount;
+    if (!totalAmount || typeof totalAmount.amount !== "string" || typeof totalAmount.currencyCode !== "string") {
+      fail(`cart lacks cost.totalAmount after applying gift card ${options.giftCardCode}`);
+    }
+    const dueCurrency = totalAmount.currencyCode.trim().toUpperCase();
+    if (dueCurrency !== expectedCurrency) {
+      fail(`cart totalAmount currency ${dueCurrency} does not match cart currency ${expectedCurrency}`);
+    }
+    if (toMicros(totalAmount.amount) !== 0n) {
+      fail(`cart still has ${totalAmount.amount} ${dueCurrency} due after applying gift card ${options.giftCardCode}`);
     }
     return { lastCharacters: card.lastCharacters, amountUsed: card.amountUsed };
   };
@@ -501,8 +503,12 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (restOrder.name !== wanted) fail(`REST order lookup returned ${describe(restOrder.name)}, expected ${wanted}`);
     const refId = restOrder.legacyId ?? restOrder.id ?? fail(`REST order ${wanted} has neither legacyId nor id`);
     const orderGid = refId.startsWith("gid://") ? refId : `gid://shopify/Order/${refId}`;
-    const gcTx = restBody.paymentTransactions?.find((tx) => tx.provider === "gift_card" && (tx.kind === undefined || tx.kind === "sale"));
-    if (gcTx?.giftCardId) flow.giftCardId = gcTx.giftCardId;
+    if (!Array.isArray(restBody.paymentTransactions)) {
+      fail(`REST order lookup for ${wanted} omitted paymentTransactions`);
+    }
+    const gcTx = restBody.paymentTransactions.find((tx) => tx.provider === "gift_card" && tx.kind === "sale");
+    if (!gcTx) fail(`order ${wanted} has no gift_card sale transaction`);
+    if (gcTx.giftCardId) flow.giftCardId = gcTx.giftCardId;
 
     const data = await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id: orderGid });
     const found = data.order ?? fail(`Admin GraphQL order(id: ${orderGid}) returned null for ${wanted}`);
@@ -524,20 +530,21 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (toMicros(applied.amount) !== orderTotalMicros) {
       fail(`gift card applied amount ${applied.amount} ${appliedCurrency} does not equal order total ${total.amount} ${orderCurrency}`);
     }
-    if (restBody.paymentTransactions !== undefined) {
-      if (!gcTx) fail(`order ${wanted} has no gift_card sale transaction`);
-      if (gcTx.status !== undefined && gcTx.status !== "succeeded") {
-        fail(`order ${wanted} gift_card transaction status=${describe(gcTx.status)}, expected succeeded`);
-      }
-      if (gcTx.currency !== undefined && gcTx.currency.trim().toUpperCase() !== orderCurrency) {
-        fail(`order ${wanted} gift_card transaction currency ${gcTx.currency} does not match order currency ${orderCurrency}`);
-      }
-      if (gcTx.amountMinor !== undefined) {
-        const txMicros = minorToMicros(String(gcTx.amountMinor), orderCurrency);
-        if (txMicros !== orderTotalMicros) {
-          fail(`order ${wanted} gift_card debit ${gcTx.amountMinor} minor does not equal order total ${total.amount} ${orderCurrency}`);
-        }
-      }
+    if (gcTx.status !== "succeeded") {
+      fail(`order ${wanted} gift_card transaction status=${describe(gcTx.status)}, expected succeeded`);
+    }
+    if (typeof gcTx.currency !== "string" || !gcTx.currency.trim()) {
+      fail(`order ${wanted} gift_card transaction lacks currency`);
+    }
+    if (gcTx.currency.trim().toUpperCase() !== orderCurrency) {
+      fail(`order ${wanted} gift_card transaction currency ${gcTx.currency} does not match order currency ${orderCurrency}`);
+    }
+    if (gcTx.amountMinor === undefined || gcTx.amountMinor === null || String(gcTx.amountMinor).trim() === "") {
+      fail(`order ${wanted} gift_card transaction lacks amountMinor`);
+    }
+    const txMicros = minorToMicros(String(gcTx.amountMinor), orderCurrency);
+    if (txMicros !== orderTotalMicros) {
+      fail(`order ${wanted} gift_card debit ${gcTx.amountMinor} minor does not equal order total ${total.amount} ${orderCurrency}`);
     }
     flow.orderTotal = total;
     return `${wanted} found by id ${found.id}, PAID (${total.amount} ${total.currencyCode})`;

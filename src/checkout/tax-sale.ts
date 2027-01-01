@@ -20,6 +20,7 @@ import { addressOf, type TaxQuoteInput } from "../tax/quote.ts";
 import type { SnapshotLine } from "./start.ts";
 import { minorAsNumber, multiplyMinor, shareMinorRounded, sumMinor, subtractMinor } from "../money/money.ts";
 import { mergeByReference, rebuildForInclusiveQuote } from "../money/tax-inclusive.ts";
+import { TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 import { nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
 
 /** Stateless engines need the original taxable lines again after a restart.
@@ -291,6 +292,8 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
         if (!refusedByStripe(error)) throw error;
         leg.needsReconciliation = true;
         await withTx(db, async tx => {
+          await tx.select({ id: orders.id }).from(orders)
+            .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).for("update");
           await tx.update(refunds).set({ taxReversalLegs: sql`jsonb_set(${refunds.taxReversalLegs}, array[${String(index)}::text, 'needsReconciliation'], 'true'::jsonb)` })
             .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
           await flagRefundTax(tx, orgId, orderId, `Stripe refused the tax reversal of refund ${refund.id}; reconciliation required`);
@@ -308,7 +311,7 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
         : [];
       await tx.update(refunds).set({ ...taxColumns(sale), taxReversalId: last, taxReversalLegs: legs, version: sql`${refunds.version} + 1` })
         .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
-      if (lockedOrder?.attentionReason?.includes("tax split not verified at Stripe")) {
+      if (lockedOrder?.attentionReason?.includes(TAX_SPLIT_FLAG)) {
         await reconcileTaxSplitFlag(tx, lockedOrder);
       }
     });

@@ -7,6 +7,7 @@ import type { Db, Queryable, Tx } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
 import { checkouts, orders as orderRows, paymentSnapshots as snapshots, providerOperations as ops, refunds as refundRows } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
+import { editFlag, withSegment } from "../orders/attention.ts";
 import { digest } from "./braintree-operations.ts";
 import { evidenceFields, type EvidenceWrite } from "./evidence.ts";
 import {
@@ -68,6 +69,7 @@ export const PAYPAL_AMBIGUOUS_REFUND_ERROR = "ambiguous_refund_manual_review";
 export const PAYPAL_REFUND_FAILED_ERROR = "paypal_refund_failed";
 export const RECONCILED_REFUND_PENDING_ERROR = "reconciled_refund_pending";
 export const RECONCILED_REFUND_FAILED_ERROR = "reconciled_refund_failed";
+export const CHECKOUT_RELEASE_FAILED_ERROR = "checkout_release_failed";
 export function isPayPalPostCaptureMismatchCode(code: string | null | undefined): boolean {
   return code === PAYPAL_POST_CAPTURE_MISMATCH_RECONCILING
     || code === PAYPAL_POST_CAPTURE_MISMATCH_ERROR
@@ -107,12 +109,20 @@ export const paypalRequestSnapshotId = (requestDigest: string) => requestDigest.
 export const paypalResponseSnapshotId = (requestDigest: string) => digest(["paypal:response", requestDigest]).slice(0, 32);
 export const paypalSettlementSnapshotId = (requestDigest: string, status: "succeeded" | "failed") =>
   digest(["paypal:settlement", requestDigest, status]).slice(0, 32);
-export const paypalRefundAttemptStartSnapshotId = (requestDigest: string, attempt: number) =>
+const paypalRefundAttemptStartSnapshotId = (requestDigest: string, attempt: number) =>
   digest(["paypal:refund:attempt_start", requestDigest, attempt]).slice(0, 32);
-export const paypalRefundAttemptResponseSnapshotId = (requestDigest: string, attempt: number) =>
+const paypalRefundAttemptResponseSnapshotId = (requestDigest: string, attempt: number) =>
   attempt <= 1 ? paypalResponseSnapshotId(requestDigest) : digest(["paypal:response", requestDigest, attempt]).slice(0, 32);
-export const paypalRefundAttemptSettlementSnapshotId = (requestDigest: string, attempt: number, status: "succeeded" | "failed") =>
+const paypalRefundAttemptSettlementSnapshotId = (requestDigest: string, attempt: number, status: "succeeded" | "failed") =>
   attempt <= 1 ? paypalSettlementSnapshotId(requestDigest, status) : digest(["paypal:settlement", requestDigest, attempt, status]).slice(0, 32);
+function parseReversalRefundAttempt(parentOperationKey: string, operationKey: string): number | null {
+  const base = `recon_refund_${parentOperationKey}`;
+  if (operationKey === base) return 1;
+  if (!operationKey.startsWith(`${base}_`)) return null;
+  const suffix = operationKey.slice(base.length + 1);
+  const match = /^a([1-9]\d*)$/.exec(suffix);
+  return match ? Number(match[1]) : null;
+}
 export function paypalRefundAttemptWireKey(operationKey: string, attempt: number): string {
   if (attempt <= 1) return operationKey;
   const suffix = `_a${attempt}`;
@@ -856,7 +866,9 @@ export function createPayPalGateway(
         return { kind: "post_capture_reconciling" as const };
       }
       if (existing.operation === "confirm" && existing.state === "unknown" &&
-          (existing.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR || existing.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR)) {
+          (existing.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR
+            || existing.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR
+            || existing.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR)) {
         return { kind: "conflict" as const };
       }
       if (existing.operation === "confirm" && existing.state === "unknown" && existing.remoteId && existing.lastErrorCode === PAYPAL_CAPTURE_PENDING_ERROR) {
@@ -949,6 +961,15 @@ export function createPayPalGateway(
     const code = response.lastErrorCode ?? `${error.kind}:${error.code}${reason}`;
     const finishedAt = new Date(now());
     await withOrg(route.orgId, () => db.transaction(async tx => {
+      // Global lock order: provider_operations -> checkouts.
+      await tx.update(ops).set({
+        state,
+        ...(response.remoteId ? { remoteId: response.remoteId } : {}),
+        lastErrorCode: code,
+        leaseUntil: null,
+        nextDueAt: unknown ? finishedAt : null,
+        updatedAt: finishedAt,
+      }).where(and(opKey(key), eq(ops.attemptFence, decision.fence), eq(ops.state, "sent")));
       if (response.observation) {
         await recordPostCaptureObservation(
           tx,
@@ -963,14 +984,6 @@ export function createPayPalGateway(
           },
         );
       }
-      await tx.update(ops).set({
-        state,
-        ...(response.remoteId ? { remoteId: response.remoteId } : {}),
-        lastErrorCode: code,
-        leaseUntil: null,
-        nextDueAt: unknown ? finishedAt : null,
-        updatedAt: finishedAt,
-      }).where(and(opKey(key), eq(ops.attemptFence, decision.fence), eq(ops.state, "sent")));
     }));
     return { ok: false, error };
   }
@@ -1229,6 +1242,24 @@ export function createPayPalGateway(
       let conflict = false;
       await withOrg(route.orgId, () => db.transaction(async tx => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([route.orgId, route.merchantAccountId, "paypal:capture:" + captureId])},0))`);
+        // Global lock order: orders -> refunds -> provider_operations.
+        const [order] = await tx.select().from(orderRows).where(and(
+          eq(orderRows.orgId, route.orgId),
+          eq(orderRows.paymentProvider, "paypal"),
+          eq(orderRows.providerAccountId, route.accountId),
+          eq(orderRows.merchantAccountId, route.merchantAccountId),
+          or(eq(orderRows.providerChargeId, captureId), eq(orderRows.providerPaymentId, captureId)),
+        )).for("update");
+        if (order?.providerPaymentId) {
+          await tx.select({ id: refundRows.id }).from(refundRows).where(and(
+            eq(refundRows.orgId, route.orgId),
+            eq(refundRows.orderId, order.id),
+            eq(refundRows.providerPaymentId, order.providerPaymentId),
+            UUID_RE.test(operationKey)
+              ? or(eq(refundRows.id, operationKey), eq(refundRows.providerRefundId, refund.id))
+              : eq(refundRows.providerRefundId, refund.id),
+          )).orderBy(refundRows.id).for("update");
+        }
         const [lockedOp] = await tx.select().from(ops).where(opKey(operationKey)).for("update");
         if (!lockedOp || lockedOp.operation !== "refund" || lockedOp.state === "refused" || (lockedOp.remoteId && lockedOp.remoteId !== refund.id)) {
           conflict = true;
@@ -1277,13 +1308,6 @@ export function createPayPalGateway(
           createdAt: resolvedAt,
         }).onConflictDoNothing();
         await recordPayPalRefundSettlement(tx, route, lockedOp, refund, resolvedAt);
-        const [order] = await tx.select().from(orderRows).where(and(
-          eq(orderRows.orgId, route.orgId),
-          eq(orderRows.paymentProvider, "paypal"),
-          eq(orderRows.providerAccountId, route.accountId),
-          eq(orderRows.merchantAccountId, route.merchantAccountId),
-          or(eq(orderRows.providerChargeId, captureId), eq(orderRows.providerPaymentId, captureId)),
-        )).for("update");
         if (order?.providerPaymentId) {
           if (UUID_RE.test(operationKey)) {
             await tx.update(refundRows).set({ providerRefundId: refund.id }).where(and(
@@ -1565,6 +1589,9 @@ export function createPayPalGateway(
         }
         return ok(null);
       }
+      if (op.operation === "confirm" && op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
+        return ok(null);
+      }
       if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR) {
         await withOrg(route.orgId, () => db.update(ops).set({
           attemptFence: op.attemptFence + 1,
@@ -1575,14 +1602,18 @@ export function createPayPalGateway(
         return ok(null);
       }
       if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
-        const [refundOp] = await withOrg(route.orgId, () => db.select().from(ops).where(and(
+        const childOps = await withOrg(route.orgId, () => db.select().from(ops).where(and(
           eq(ops.orgId, route.orgId),
           eq(ops.paymentProvider, "paypal"),
           eq(ops.providerAccountId, route.accountId),
           eq(ops.merchantAccountId, route.merchantAccountId),
           eq(ops.operation, "refund"),
           like(ops.operationKey, `recon_refund_${op.operationKey}%`),
-        )).orderBy(desc(ops.updatedAt), desc(ops.createdAt)).limit(1));
+        )).orderBy(desc(ops.createdAt)));
+        const refundOp = childOps
+          .map((c) => ({ row: c, attempt: parseReversalRefundAttempt(op.operationKey, c.operationKey) }))
+          .filter((entry): entry is { row: typeof childOps[number]; attempt: number } => entry.attempt !== null)
+          .sort((a, b) => b.attempt - a.attempt || b.row.createdAt.getTime() - a.row.createdAt.getTime())[0]?.row;
         const refundReq = refundOp
           ? (await withOrg(route.orgId, () => db.select({ money: snapshots.money }).from(snapshots).where(and(
             eq(snapshots.orgId, route.orgId),
@@ -1610,33 +1641,102 @@ export function createPayPalGateway(
             });
           }
         }
-        await withOrg(route.orgId, () => db.transaction(async tx => {
-          if (refundOp && resolvedRefund) {
-            await recordPayPalRefundSettlement(tx, route, refundOp, resolvedRefund, at);
-          }
-          if (outcome === "succeeded") {
-            const sessionId = typeof req?.sessionId === "string" ? req.sessionId : null;
-            const [chk] = await tx.select({ id: checkouts.id }).from(checkouts).where(and(
+        const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
+        const runCompletionTx = () => withOrg(route.orgId, () => db.transaction(async tx => {
+          const sessionId = typeof req?.sessionId === "string" ? req.sessionId : null;
+          const keyCheckoutId = op.operationKey.startsWith("paypal_confirm_")
+            ? op.operationKey.slice("paypal_confirm_".length)
+            : "";
+          const reqCheckoutId = typeof req?.checkoutId === "string" && UUID_RE.test(req.checkoutId) ? req.checkoutId : null;
+          const matchPredicates = [
+            ...(UUID_RE.test(keyCheckoutId) ? [eq(checkouts.id, keyCheckoutId)] : []),
+            ...(reqCheckoutId ? [eq(checkouts.id, reqCheckoutId)] : []),
+            ...(sessionId ? [eq(checkouts.providerSessionId, sessionId)] : []),
+            ...(op.remoteId ? [eq(checkouts.providerPaymentId, op.remoteId)] : []),
+          ];
+          const [chk] = outcome === "succeeded" && matchPredicates.length > 0
+            ? await tx.select({
+              id: checkouts.id,
+              providerSessionId: checkouts.providerSessionId,
+              providerPaymentId: checkouts.providerPaymentId,
+            }).from(checkouts).where(and(
               eq(checkouts.orgId, route.orgId),
               eq(checkouts.paymentProvider, "paypal"),
               eq(checkouts.providerAccountId, route.accountId),
               eq(checkouts.merchantAccountId, route.merchantAccountId),
-              or(
-                ...(sessionId ? [eq(checkouts.providerSessionId, sessionId)] : []),
-                ...(op.remoteId ? [eq(checkouts.providerPaymentId, op.remoteId)] : []),
-              ),
-            )).limit(1);
+              or(...matchPredicates),
+            )).limit(1)
+            : [];
+          // Global lock order: orders -> provider_operations -> (customers -> carts ->) checkouts.
+          const [placedOrder] = chk
+            ? await tx.select().from(orderRows)
+              .where(and(eq(orderRows.orgId, route.orgId), eq(orderRows.checkoutId, chk.id))).for("update")
+            : [];
+          const opKeysToLock = refundOp ? [op.operationKey, refundOp.operationKey].sort() : [op.operationKey];
+          await tx.select({ key: ops.operationKey }).from(ops).where(and(
+            eq(ops.orgId, route.orgId),
+            eq(ops.paymentProvider, "paypal"),
+            eq(ops.providerAccountId, route.accountId),
+            eq(ops.merchantAccountId, route.merchantAccountId),
+            inArray(ops.operationKey, opKeysToLock),
+          )).orderBy(ops.operationKey).for("update");
+          if (refundOp && resolvedRefund) {
+            await recordPayPalRefundSettlement(tx, route, refundOp, resolvedRefund, at);
+          }
+          if (outcome === "succeeded") {
+            let releaseFailed = false;
             if (chk) {
-              await releaseCheckout(tx, route.orgId, chk.id, undefined, undefined, op.remoteId ?? undefined);
+              const releaseSessionId = sessionId ?? chk.providerSessionId;
+              const releaseExpect = !chk.providerPaymentId
+                ? {
+                  stripeSessionId: releaseSessionId,
+                  route: {
+                    paymentProvider: "paypal" as const,
+                    providerAccountId: route.accountId,
+                    merchantAccountId: route.merchantAccountId,
+                  },
+                  paypalRefused: true,
+                }
+                : undefined;
+              const released = await releaseCheckout(tx, route.orgId, chk.id, releaseExpect, undefined, op.remoteId ?? undefined);
+              if (!released) {
+                const [currentChk] = await tx.select({ status: checkouts.status }).from(checkouts)
+                  .where(and(eq(checkouts.orgId, route.orgId), eq(checkouts.id, chk.id))).limit(1);
+                if (currentChk?.status === "open") {
+                  releaseFailed = true;
+                  logger.warn("paypal.checkout_release_failed", {
+                    orgId: route.orgId,
+                    provider: "paypal",
+                    operationKey: op.operationKey,
+                    checkoutId: chk.id,
+                    remoteId: op.remoteId,
+                  });
+                } else if (currentChk?.status === "completed") {
+                  if (!placedOrder) throw ORDER_PLACED_RETRY;
+                  const prefix = "PayPal payment reversed after order placement";
+                  await editFlag(tx, placedOrder, (current) => withSegment(current, prefix, `${prefix}. Review manually.`), at);
+                }
+              }
             }
-            await tx.update(ops).set({
-              state: "refused",
-              attemptFence: op.attemptFence + 1,
-              lastErrorCode: "reconciled_refunded",
-              leaseUntil: null,
-              nextDueAt: null,
-              updatedAt: at,
-            }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+            if (releaseFailed) {
+              await tx.update(ops).set({
+                state: "unknown",
+                attemptFence: op.attemptFence + 1,
+                lastErrorCode: CHECKOUT_RELEASE_FAILED_ERROR,
+                leaseUntil: null,
+                nextDueAt: new Date(at.getTime() + 5 * 60_000),
+                updatedAt: at,
+              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+            } else {
+              await tx.update(ops).set({
+                state: "refused",
+                attemptFence: op.attemptFence + 1,
+                lastErrorCode: "reconciled_refunded",
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: at,
+              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
+            }
           } else if (outcome === "failed") {
             logger.warn("paypal.reconciled_refund_failed", {
               orgId: route.orgId,
@@ -1663,6 +1763,12 @@ export function createPayPalGateway(
             }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown")));
           }
         }));
+        try {
+          await runCompletionTx();
+        } catch (err) {
+          if (err !== ORDER_PLACED_RETRY) throw err;
+          await runCompletionTx();
+        }
         return ok(null);
       }
       if (op.operation === "confirm" && typeof req?.sessionId === "string") {
@@ -1682,6 +1788,15 @@ export function createPayPalGateway(
             const observedAt = new Date(now());
             const checkoutId = current.checkoutId || orderRes.value.purchase_units[0]?.custom_id || "";
             await withOrg(route.orgId, () => db.transaction(async tx => {
+              // Global lock order: provider_operations -> checkouts.
+              await tx.update(ops).set({
+                state: "unknown",
+                ...(capturedId ? { remoteId: capturedId } : {}),
+                lastErrorCode: PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
+                leaseUntil: null,
+                nextDueAt: null,
+                updatedAt: observedAt,
+              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), inArray(ops.state, ["sent", "unknown"])));
               await recordPostCaptureObservation(
                 tx,
                 op.requestDigest,
@@ -1700,14 +1815,6 @@ export function createPayPalGateway(
                 observedAt,
                 { remoteId: capturedId, checkoutId: checkoutId || undefined, sessionId },
               );
-              await tx.update(ops).set({
-                state: "unknown",
-                ...(capturedId ? { remoteId: capturedId } : {}),
-                lastErrorCode: PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
-                leaseUntil: null,
-                nextDueAt: null,
-                updatedAt: observedAt,
-              }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), inArray(ops.state, ["sent", "unknown"])));
             }));
             return fail("conflict", true, "shipping_address_mismatch_after_capture");
           }

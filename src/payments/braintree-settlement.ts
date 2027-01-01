@@ -48,7 +48,10 @@ export async function applyBraintreeSettlement(
 ): Promise<void> {
   const { route } = event;
   if (route.paymentProvider !== "braintree") throw new Error("Braintree route mismatch");
-  if (event.kind === "refund") return settleDirectRefund(tx, event, now);
+  if (event.kind === "refund") {
+    await settleDirectRefund(tx, event, now);
+    return;
+  }
   const { payment } = event;
   const { paymentId, state, amount } = payment;
   if (!paymentId || paymentId !== event.providerPaymentId || payment.chargeId !== paymentId || (state !== "paid" && state !== "declined")) throw new Error("Invalid Braintree settlement");
@@ -74,7 +77,7 @@ export async function applyBraintreeSettlement(
   await editFlag(tx, order, current => withSegment(current, prefix, prefix + " (settlement_declined)"), now);
 }
 
-export async function settleDirectRefund(tx: Tx, event: NormalizedPaymentEvent & { kind: "refund" }, now: Date) {
+export async function settleDirectRefund(tx: Tx, event: NormalizedPaymentEvent & { kind: "refund" }, now: Date): Promise<"late_credit" | void> {
   const { route, refund, eventId } = event;
   const { orgId, accountId: providerAccountId, merchantAccountId } = route;
   const { id, paymentId, amount, status } = refund;
@@ -198,7 +201,7 @@ export async function settleDirectRefund(tx: Tx, event: NormalizedPaymentEvent &
       amountMinor: String(amount.minor),
       currency: amount.currency,
     });
-    return;
+    return "late_credit";
   }
   const refundedMinor = status === "succeeded" ? sumMinor([order.refundedMinor, amount.minor])
     : prior?.status === "succeeded" ? subtractMinor(order.refundedMinor, amount.minor) : order.refundedMinor;

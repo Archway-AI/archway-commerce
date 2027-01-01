@@ -499,19 +499,24 @@ async function main(): Promise<void> {
     : `${DEMO_GIFT_CARD_CODE} has no remaining balance`;
   log(`3. Cart          ${cart.totalQuantity} item, ${discountSummary}, ${cardSummary}`);
 
-  const amountDue = Number(cart.cost.totalAmount.amount);
-  const cardDepleted = !appliedCard || Number(appliedCard.amountUsed.amount) <= 0;
+  const amountDueMicros = toMicros(cart.cost.totalAmount.amount);
+  const cardDepleted = !appliedCard || toMicros(appliedCard.amountUsed.amount) <= 0n;
   const recoveryHint =
     `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts --refund. `
     + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the demo volume: docker compose down -v && ./scripts/quickstart.sh`;
-  if (cardDepleted && amountDue > 0) {
+  if (cardDepleted && amountDueMicros !== 0n) {
     throw new Error(
       `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. ${recoveryHint}`,
     );
   }
-  if (amountDue > 0) {
+  if (amountDueMicros !== 0n) {
     throw new Error(
       `Checkout cannot complete with $0 due: ${formatMoney(cart.cost.totalAmount)} remains due after applying ${DEMO_DISCOUNT_CODE} and ${DEMO_GIFT_CARD_CODE}. ${recoveryHint}`,
+    );
+  }
+  if (strict && cardDepleted) {
+    throw new Error(
+      `Strict mode requires ${DEMO_GIFT_CARD_CODE} to apply a positive amount (applied ${appliedCard ? formatMoney(appliedCard.amountUsed) : "none"}). ${recoveryHint}`,
     );
   }
 

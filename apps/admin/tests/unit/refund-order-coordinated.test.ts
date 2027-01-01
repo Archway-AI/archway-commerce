@@ -81,28 +81,48 @@ vi.mock("../../src/components/governed-notice.tsx", async (original) => ({
   },
 }));
 vi.mock("../../src/components/use-governed-action.ts", async () => {
-  const { classify } = await import("../../src/lib/action-outcome.ts");
+  const { classify, keyAfter } = await import("../../src/lib/action-outcome.ts");
+  const { sharedStore } = await import("../../src/lib/held-request.ts");
   return {
-    useGovernedAction: () => ({
-      feedback: governed.feedback,
-      setFeedback: (next: unknown) => { governed.feedback = next; },
-      startOver: null,
-      busy: false,
-      run: async (spec: { call: (key: string) => Promise<unknown> }) => {
-        const answer = (governed.singleHandler
-          ? await governed.singleHandler("ui-refund-ord-1-single")
-          : await spec.call("ui-refund-ord-1-single")) as Parameters<typeof classify>[0];
-        return { outcome: classify(answer), answer };
-      },
-      refuse: vi.fn(),
-      unsettled: false,
-    }),
+    useGovernedAction: (watch: readonly { keyPrefix: string; outcomeShown?: (held: unknown) => boolean }[] = []) => {
+      const heldEntry = watch.map((w) => ({ w, held: sharedStore.get(w.keyPrefix) })).find((e) => e.held?.locked) ?? null;
+      const stuck = heldEntry && (heldEntry.held!.deadEnd || heldEntry.w.outcomeShown?.(heldEntry.held)) ? heldEntry : null;
+      return {
+        feedback: governed.feedback,
+        setFeedback: (next: unknown) => { governed.feedback = next; },
+        startOver: stuck ? () => { sharedStore.set(stuck.w.keyPrefix, null); governed.feedback = null; } : null,
+        busy: false,
+        run: async (spec: { keyPrefix: string; fingerprint?: string; call: (key: string) => Promise<unknown> }) => {
+          const key = `${spec.keyPrefix}-single`;
+          const answer = (governed.singleHandler
+            ? await governed.singleHandler(key)
+            : await spec.call(key)) as Parameters<typeof classify>[0];
+          const outcome = classify(answer);
+          sharedStore.set(
+            spec.keyPrefix,
+            keyAfter(outcome) === "keep"
+              ? {
+                  key,
+                  fingerprint: spec.fingerprint ?? "",
+                  locked: outcome.kind === "unknown",
+                  startedAt: Date.now(),
+                  ...(answer?.requestId ? { requestId: answer.requestId } : {}),
+                }
+              : null,
+          );
+          return { outcome, answer };
+        },
+        refuse: vi.fn(),
+        unsettled: heldEntry !== null,
+      };
+    },
   };
 });
 
 import { ConfirmDialog } from "../../src/components/ui/dialog.tsx";
 import { StatusBadge } from "../../src/components/ui.tsx";
 import { RefundOrder } from "../../src/app/(admin)/orders/[id]/refund/refund-order.tsx";
+import { setHeldScope, sharedStore } from "../../src/lib/held-request.ts";
 import {
   clearCoordinatedRefundIntent,
   coordinatedRefundIntentStorageKey,
@@ -161,19 +181,25 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     governed.feedback = null;
     governed.singleHandler = null;
     defaultHandler = api.handler;
+    setHeldScope("");
     storage = fakeStorage();
     vi.stubGlobal("sessionStorage", storage);
     clearCoordinatedRefundIntent("ord-1");
+    sharedStore.set("ui-refund-ord-1", null);
   });
 
   afterEach(() => {
     api.handler = defaultHandler;
     clearCoordinatedRefundIntent("ord-1");
+    sharedStore.set("ui-refund-ord-1", null);
+    setHeldScope("");
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  const renderPartial = (existingRefunds: { id: string; stripeRefundId?: string | null; status: string }[] = []) => {
+  const renderPartial = (
+    existingRefunds: { id: string; stripeRefundId?: string | null; providerRefundId?: string | null; status: string }[] = [],
+  ) => {
     hooks.begin();
     return RefundOrder({
       orderId: "ord-1",
@@ -242,7 +268,7 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     await (dialog.onConfirm as () => Promise<void>)();
     await settle();
 
-    // Only 1 refund call made — Leg 2 MUST NOT execute while Leg 1 is pending at provider!
+    // Only 1 refund call made; Leg 2 must not execute while Leg 1 is pending at provider.
     expect(api.calls).toHaveLength(1);
     const returnKey = api.calls[0]!.idempotencyKey!;
     expect(returnKey.endsWith(":return")).toBe(true);
@@ -268,11 +294,11 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     hooks.reset();
     api.calls.length = 0;
 
-    // Reload while provider has settled bt_pending_1 on the server:
-    tree = renderPartial([{ id: "rf_db_1", stripeRefundId: "bt_pending_1", status: "succeeded" }]);
+    // Reload while provider has settled bt_pending_1 on the server (matched via providerRefundId with null stripeRefundId):
+    tree = renderPartial([{ id: "rf_db_1", stripeRefundId: null, providerRefundId: "bt_pending_1", status: "succeeded" }]);
     hooks.runEffects();
     await settle();
-    tree = renderPartial([{ id: "rf_db_1", stripeRefundId: "bt_pending_1", status: "succeeded" }]);
+    tree = renderPartial([{ id: "rf_db_1", stripeRefundId: null, providerRefundId: "bt_pending_1", status: "succeeded" }]);
 
     const reloadedReturnRow = elements(tree).find((el) => el.props["data-testid"] === "refund-leg-receipt-return");
     expect(elements(reloadedReturnRow).filter((el) => el.type === StatusBadge).map((el) => el.props.label)).toEqual(["Settled"]);
@@ -393,6 +419,94 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     expect(elements(dialogTree).some((el) => el.props["data-testid"] === "refund-replacement-card-cancel")).toBe(true);
     expect(elements(dialogTree).some((el) => el.props.codeTestId === "replacement-gift-card-code-return" && el.props.value === "RET1-AAAA-BBBB-1111")).toBe(true);
     expect(elements(dialogTree).some((el) => el.props.codeTestId === "replacement-gift-card-code-cancel" && el.props.value === "CAN2-CCCC-DDDD-2222")).toBe(true);
+    // Spendable replacement gift card codes must never be written to sessionStorage.
+    const serializedStorage = [...storage.items.values()].join("\n");
+    expect(serializedStorage).not.toContain("RET1-AAAA-BBBB-1111");
+    expect(serializedStorage).not.toContain("CAN2-CCCC-DDDD-2222");
+  });
+
+  it("matches providerRefundId on live Check provider status & continue, and never re-POSTs Step 1 when status lookup returns null", async () => {
+    const dialog = await selectBothLegsAndOpenConfirm();
+
+    api.calls.length = 0;
+    api.handler = (path, init) => {
+      if (path === "/orders/ord-1/refunds") {
+        return {
+          ok: true,
+          status: 201,
+          pending: null,
+          error: null,
+          requestId: "req-pp-pending",
+          data: {
+            refund: { id: "PP-CAP-REF-88", status: "pending", amountMinor: 2500, currency: "USD" },
+            allocation: [{ tender: "replacement_gift_card", giftCardId: "gc-pp-1", lastCharacters: "8888", amountMinor: "2500" }],
+            giftCardCode: "PPGC-SECRET-8888",
+          },
+        };
+      }
+      return defaultHandler(path, init);
+    };
+
+    await (dialog.onConfirm as () => Promise<void>)();
+    await settle();
+    expect(api.calls).toHaveLength(1);
+    const returnKey = api.calls[0]!.idempotencyKey!;
+    const baseKey = returnKey.slice(0, -":return".length);
+    // Spendable gift card code is stripped from sessionStorage even while paused at pending_provider.
+    expect([...storage.items.values()].join("\n")).not.toContain("PPGC-SECRET-8888");
+    expect([...storage.items.values()].join("\n")).toContain("gc-pp-1");
+
+    // When GET /orders/ord-1 fails (checkLiveRefundStatus returns null), clicking Check status MUST NOT re-POST Step 1.
+    api.calls.length = 0;
+    api.handler = (path, init) => {
+      if (path === "/orders/ord-1" && init?.method === "GET") {
+        return { ok: false, status: 503, pending: null, error: "Temporary outage", requestId: null, data: null };
+      }
+      return defaultHandler(path, init);
+    };
+
+    let tree = renderPartial();
+    const checkBtn = one(tree, (el) => el.props["data-testid"] === "check-pending-refund", "check pending refund");
+    await (checkBtn.onClick as () => Promise<void>)();
+    await settle();
+    expect(api.calls.map((c) => [c.method, c.path])).toEqual([["GET", "/orders/ord-1"]]);
+
+    // Once GET /orders/ord-1 returns the PayPal refund matched via providerRefundId as succeeded, Step 2 runs with preserved key.
+    api.calls.length = 0;
+    api.handler = (path, init) => {
+      if (path === "/orders/ord-1" && init?.method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          pending: null,
+          error: null,
+          requestId: null,
+          data: {
+            refunds: [{ id: "rf_local_pp", stripeRefundId: null, providerRefundId: "PP-CAP-REF-88", status: "succeeded" }],
+          },
+        };
+      }
+      if (path === "/orders/ord-1/refunds") {
+        return {
+          ok: true,
+          status: 201,
+          pending: null,
+          error: null,
+          requestId: "req-can-ok",
+          data: { refund: { id: "PP-CAN-99", status: "succeeded", amountMinor: 5000, currency: "USD" } },
+        };
+      }
+      return defaultHandler(path, init);
+    };
+
+    tree = renderPartial();
+    const checkBtn2 = one(tree, (el) => el.props["data-testid"] === "check-pending-refund", "check pending refund 2");
+    await (checkBtn2.onClick as () => Promise<void>)();
+    await settle();
+    expect(api.calls.map((c) => [c.method, c.path, c.idempotencyKey])).toEqual([
+      ["GET", "/orders/ord-1", undefined],
+      ["POST", "/orders/ord-1/refunds", `${baseKey}:cancel`],
+    ]);
   });
 
   it("reloads mid-flight after an ambiguous 503 response and reuses the exact same <baseKey>:return and <baseKey>:cancel keys", async () => {
@@ -455,7 +569,7 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     expect(nav.push).toHaveBeenCalledWith("/orders/ord-1");
   });
 
-  it("does not navigate away on single-leg HTTP 201 + refund.status='pending' and displays 'Pending at provider' with refund ID", async () => {
+  it("does not navigate away on single-leg HTTP 201 + refund.status='pending', offers Start over unlock, and auto-clears after settlement on reload", async () => {
     let tree = renderPartial();
     hooks.runEffects();
     await settle();
@@ -484,10 +598,81 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     await settle();
 
     expect(nav.push).not.toHaveBeenCalled();
+    expect(sharedStore.get("ui-refund-ord-1")).toMatchObject({
+      locked: true,
+      deadEnd: "provider_pending",
+      refundId: "bt_single_pending_9",
+    });
+
     tree = renderPartial();
     const pendingBox = elements(tree).find((el) => el.props["data-testid"] === "refund-pending-provider");
     expect(pendingBox).toBeDefined();
     expect(text(pendingBox)).toContain("bt_single_pending_9");
     expect(elements(pendingBox).filter((el) => el.type === StatusBadge).map((el) => el.props.label)).toEqual(["Pending at provider"]);
+    // Refund CTA is locked while pending, and merchant has explicit Start over controls (no permanent tab lockout).
+    expect(one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund btn while pending").disabled).toBe(true);
+    const startOverBtn = one(tree, (el) => el.props["data-testid"] === "start-over-pending-refund", "start over pending refund button");
+
+    // Clicking Start over / new refund clears the hold and immediately re-enables the Refund CTA.
+    (startOverBtn.onClick as () => void)();
+    tree = renderPartial();
+    expect(sharedStore.get("ui-refund-ord-1")).toBeNull();
+    expect(elements(tree).some((el) => el.props["data-testid"] === "refund-pending-provider")).toBe(false);
+    expect(one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund btn after start over").disabled).toBe(false);
+
+    // Reload while still pending restores the pending card and Start over unlock; reload after settlement via providerRefundId auto-clears.
+    sharedStore.set("ui-refund-ord-1", {
+      key: "ui-refund-ord-1-single",
+      fingerprint: '{"transactions":[{"amountMinor":2500}]}',
+      locked: true,
+      startedAt: Date.now(),
+      deadEnd: "provider_pending",
+      refundId: "bt_single_pending_9",
+    });
+    hooks.reset();
+    tree = renderPartial([{ id: "rf_local_9", stripeRefundId: null, providerRefundId: "bt_single_pending_9", status: "pending" }]);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial([{ id: "rf_local_9", stripeRefundId: null, providerRefundId: "bt_single_pending_9", status: "pending" }]);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "start-over-pending-refund")).toBe(true);
+
+    hooks.reset();
+    tree = renderPartial([{ id: "rf_local_9", stripeRefundId: null, providerRefundId: "bt_single_pending_9", status: "succeeded" }]);
+    hooks.runEffects();
+    await settle();
+    expect(sharedStore.get("ui-refund-ord-1")).toBeNull();
+    expect(governed.feedback).toEqual({ kind: "ok", message: "The previous pending refund has settled." });
+  });
+
+  it("fails closed on single-leg HTTP 201 empty body '{}' without navigating away", async () => {
+    let tree = renderPartial();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial();
+
+    (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)", "unfulfilled").onChange as (e: unknown) => void)({ target: { value: "1" } });
+    tree = renderPartial();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial();
+
+    (one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund button").onClick as () => void)();
+    tree = renderPartial();
+    const dialog = one(tree, (el) => el.type === ConfirmDialog, "confirm dialog");
+
+    governed.singleHandler = async () => ({
+      ok: true,
+      status: 201,
+      pending: null,
+      error: null,
+      requestId: "req-empty",
+      data: {},
+    });
+
+    await (dialog.onConfirm as () => Promise<void>)();
+    await settle();
+
+    expect(nav.push).not.toHaveBeenCalled();
+    expect(governed.feedback).toMatchObject({ kind: "unknown" });
   });
 });

@@ -2,8 +2,13 @@ import { randomUUID } from "node:crypto";
 
 export const RESOLUTIONS = ["confirm", "refund_or_void", "bind_candidate", "mark_failed"] as const;
 export type Resolution = (typeof RESOLUTIONS)[number];
+export const RECONCILIATION_PROVIDERS = ["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"] as const;
+export type ReconciliationProvider = (typeof RECONCILIATION_PROVIDERS)[number];
+export const RECONCILIATION_STATES = ["reconciling", "needs_manual_resolution", "unknown"] as const;
+export type ReconciliationState = (typeof RECONCILIATION_STATES)[number];
 
 const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,200}$/;
+const MAX_LIST_LIMIT = 200;
 
 export type ReconciliationCandidate = {
   id?: string;
@@ -52,11 +57,19 @@ export type ReconciliationListCounts = {
   reconciling: number;
   needsManualResolution: number;
   unknown: number;
+  unsettledConfirmed?: number;
+};
+
+export type ReconciliationWorkerHealth = {
+  oldestUnresolvedAt?: string | null;
+  backlogCount?: number;
 };
 
 export type ReconciliationListResponse = {
   items?: ReconciliationOperation[];
   counts?: ReconciliationListCounts;
+  nextCursor?: string | null;
+  workerHealth?: ReconciliationWorkerHealth;
   operations?: ReconciliationOperation[];
   [key: string]: unknown;
 };
@@ -69,10 +82,16 @@ export type ReconciliationResolveResponse = {
   resolution?: string;
   state?: string;
   status?: string;
+  checkoutReleased?: boolean;
   providerReferenceId?: string | null;
   resolvedBy?: string | null;
   resolvedAt?: string | null;
   requestId?: string | null;
+  approvalId?: string | null;
+  level?: number | null;
+  reason?: string | null;
+  approvals?: string | null;
+  message?: string | null;
   auditId?: string | null;
   [key: string]: unknown;
 };
@@ -81,6 +100,10 @@ export type ListReconciliationOptions = {
   apiUrl: string;
   orgId: string;
   token: string;
+  provider?: string;
+  state?: string;
+  limit?: string | number;
+  cursor?: string;
   fetch: typeof fetch;
 };
 
@@ -127,7 +150,36 @@ function errorDetail(body: unknown): string {
 }
 
 export async function listReconciliation(o: ListReconciliationOptions): Promise<ReconciliationListResponse> {
-  const url = `${o.apiUrl}/admin/v1/orgs/${o.orgId}/payments/reconciliation`;
+  const params = new URLSearchParams();
+  if (o.provider !== undefined) {
+    const provider = o.provider.trim();
+    if (!(RECONCILIATION_PROVIDERS as readonly string[]).includes(provider)) {
+      throw new Error(`--provider must be one of ${RECONCILIATION_PROVIDERS.join(", ")}`);
+    }
+    params.set("provider", provider);
+  }
+  if (o.state !== undefined) {
+    const state = o.state.trim();
+    if (!(RECONCILIATION_STATES as readonly string[]).includes(state)) {
+      throw new Error(`--state must be one of ${RECONCILIATION_STATES.join(", ")}`);
+    }
+    params.set("state", state);
+  }
+  if (o.limit !== undefined) {
+    const rawLimit = String(o.limit).trim();
+    const parsed = Number(rawLimit);
+    if (!/^\d+$/.test(rawLimit) || !Number.isInteger(parsed) || parsed < 1 || parsed > MAX_LIST_LIMIT) {
+      throw new Error(`--limit must be an integer between 1 and ${MAX_LIST_LIMIT}`);
+    }
+    params.set("limit", String(parsed));
+  }
+  if (o.cursor !== undefined) {
+    const cursor = o.cursor.trim();
+    if (!cursor) throw new Error("--cursor must not be empty");
+    params.set("cursor", cursor);
+  }
+  const query = params.toString();
+  const url = `${o.apiUrl}/admin/v1/orgs/${o.orgId}/payments/reconciliation${query ? `?${query}` : ""}`;
   let res: Response;
   try {
     res = await o.fetch(url, {
@@ -148,7 +200,7 @@ export async function listReconciliation(o: ListReconciliationOptions): Promise<
 
 export async function resolveReconciliation(
   o: ResolveReconciliationOptions,
-): Promise<{ idempotencyKey: string; response: ReconciliationResolveResponse }> {
+): Promise<{ idempotencyKey: string; httpStatus: number; response: ReconciliationResolveResponse }> {
   const operationId = o.operationId.trim();
   if (!operationId) throw new Error("--operation-id is required");
   if (!(RESOLUTIONS as readonly string[]).includes(o.resolution)) {
@@ -197,7 +249,7 @@ export async function resolveReconciliation(
   if (!isPlainObject(body)) {
     throw new Error(`the engine answered ${res.status} with non-JSON body. ${retryHint}`);
   }
-  return { idempotencyKey, response: body as ReconciliationResolveResponse };
+  return { idempotencyKey, httpStatus: res.status, response: body as ReconciliationResolveResponse };
 }
 
 function formatAmount(amountMinor: number | string | null | undefined, currency: string | null | undefined): string | null {
@@ -210,8 +262,26 @@ function formatAmount(amountMinor: number | string | null | undefined, currency:
 
 export function formatReconciliationList(payload: ReconciliationListResponse): string {
   const operations = payload.items ?? payload.operations ?? [];
-  if (!operations.length) return "No unresolved payment reconciliation operations.";
-  const lines: string[] = [`Unresolved payment operations (${operations.length}):`];
+  const lines: string[] = [
+    operations.length
+      ? `Unresolved payment operations (${operations.length}):`
+      : "No unresolved payment reconciliation operations.",
+  ];
+  if (payload.counts && payload.counts.unsettledConfirmed !== undefined) {
+    const c = payload.counts;
+    lines.push(
+      `Counts: total=${c.total} reconciling=${c.reconciling} needs_manual_resolution=${c.needsManualResolution} unknown=${c.unknown} unsettled_confirmed=${c.unsettledConfirmed}`,
+    );
+  }
+  if (payload.workerHealth) {
+    const parts = [
+      payload.workerHealth.backlogCount !== undefined ? `backlogCount=${payload.workerHealth.backlogCount}` : null,
+      payload.workerHealth.oldestUnresolvedAt !== undefined
+        ? `oldestUnresolvedAt=${payload.workerHealth.oldestUnresolvedAt ?? "none"}`
+        : null,
+    ].filter(Boolean);
+    if (parts.length) lines.push(`Worker health: ${parts.join(" ")}`);
+  }
   for (const op of operations) {
     const id = op.operationId ?? op.id ?? op.operationKey ?? "(unknown)";
     const provider = op.provider ?? op.paymentProvider ?? "unknown";
@@ -251,11 +321,14 @@ export function formatReconciliationList(payload: ReconciliationListResponse): s
       }
     }
   }
+  if (typeof payload.nextCursor === "string" && payload.nextCursor.trim()) {
+    lines.push(`Next cursor: ${payload.nextCursor.trim()}`);
+  }
   return lines.join("\n");
 }
 
 export function formatReconciliationResolution(
-  result: { idempotencyKey: string; response: ReconciliationResolveResponse },
+  result: { idempotencyKey: string; httpStatus?: number; response: ReconciliationResolveResponse },
   fallback: { operationId: string; resolution: string; providerReferenceId?: string },
 ): string {
   const r = result.response;
@@ -263,6 +336,40 @@ export function formatReconciliationResolution(
   const resolution = r.resolution ?? fallback.resolution;
   const state = r.state ?? r.status;
   const ref = r.providerReferenceId ?? fallback.providerReferenceId;
+
+  if (result.httpStatus === 202 || r.status === "pending_approval") {
+    const approvalId = r.approvalId ?? r.requestId;
+    return [
+      `Approval required for payment operation ${id}`,
+      ...(approvalId ? [`Approval ID: ${approvalId}`] : []),
+      `Resolution: ${resolution}`,
+      ...(r.status ? [`Status: ${r.status}`] : []),
+      ...(r.level !== undefined && r.level !== null ? [`Level: ${r.level}`] : []),
+      ...(r.reason ? [`Reason: ${r.reason}`] : []),
+      ...(r.message ? [`Message: ${r.message}`] : []),
+      ...(r.approvals ? [`Approvals: ${r.approvals}`] : []),
+      `Idempotency key: ${result.idempotencyKey}`,
+    ].join("\n");
+  }
+
+  if (r.state === "reconciling" || r.checkoutReleased === false) {
+    const heading = r.checkoutReleased === false
+      ? `Reconciling payment operation ${id}: checkout release pending`
+      : `Reconciling payment operation ${id}: settlement still in progress`;
+    return [
+      heading,
+      `Resolution: ${resolution}`,
+      ...(state ? [`State: ${state}`] : []),
+      ...(r.checkoutReleased === false ? ["Checkout release: pending (manual or worker release still required)"] : []),
+      ...(ref ? [`Provider reference: ${ref}`] : []),
+      ...(r.resolvedBy ? [`Updated by: ${r.resolvedBy}`] : []),
+      ...(r.resolvedAt ? [`Updated at: ${r.resolvedAt}`] : []),
+      `Idempotency key: ${result.idempotencyKey}`,
+      ...(r.auditId ? [`Audit ID: ${r.auditId}`] : []),
+      ...(r.requestId ? [`Request ID: ${r.requestId}`] : []),
+    ].join("\n");
+  }
+
   const lines = [
     `Resolved payment operation ${id}`,
     `Resolution: ${resolution}`,

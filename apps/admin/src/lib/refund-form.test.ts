@@ -487,7 +487,7 @@ describe("atomic mixed Return + Cancel coordinated execution plan", () => {
       call: async (body, key) => {
         sent.push({ key, body });
         if (key.endsWith(":return")) {
-          return { ok: true, status: 201, data: { refund: { id: "ref-ret-1" } }, pending: null, error: null, requestId: "req-1" };
+          return { ok: true, status: 201, data: { refund: { id: "ref-ret-1", status: "succeeded" } }, pending: null, error: null, requestId: "req-1" };
         }
         return { ok: false, status: 409, data: { error: "Cancel inventory conflict" }, pending: null, error: "Cancel inventory conflict", requestId: "req-2" };
       },
@@ -506,7 +506,7 @@ describe("atomic mixed Return + Cancel coordinated execution plan", () => {
       priorReceipts: partial.receipts,
       call: async (body, key) => {
         sent.push({ key, body });
-        return { ok: true, status: 201, data: { refund: { id: "ref-can-2" } }, pending: null, error: null, requestId: "req-3" };
+        return { ok: true, status: 201, data: { refund: { id: "ref-can-2", status: "succeeded" } }, pending: null, error: null, requestId: "req-3" };
       },
     });
     expect(sent.map((s) => s.key)).toEqual(["ui-refund-ord-1-fixed:cancel"]);

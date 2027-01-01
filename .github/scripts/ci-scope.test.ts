@@ -1816,10 +1816,61 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.deepEqual(normalizeNeeds(publishJobs.publish.needs), ["build", "verify-candidate"]);
     assert.equal(publishJobs.publish.outputs?.image_tag, "${{ steps.meta.outputs.version }}");
     const mergeStep = getStep(publishJobs.publish, "Create and push multi-arch manifest list");
-    assert.match(String(mergeStep.run), /docker buildx imagetools create/);
-    assert.match(String(mergeStep.run), /\/tmp\/digests\/amd64/);
-    assert.match(String(mergeStep.run), /\/tmp\/digests\/arm64/);
-    assert.match(String(mergeStep.run), /docker buildx imagetools inspect --raw/);
+    const mergeRun = String(mergeStep.run);
+    assert.match(mergeRun, /docker buildx imagetools create/);
+    assert.match(mergeRun, /\/tmp\/digests\/amd64/);
+    assert.match(mergeRun, /\/tmp\/digests\/arm64/);
+    assert.match(mergeRun, /docker buildx imagetools inspect --raw "\$\{repo\}@\$\{candidate\}"/);
+    assert.match(mergeRun, /expected_amd64=\$\(resolve_platform_manifest_digest amd64 "\$amd64_digest"\)/);
+    assert.match(mergeRun, /expected_arm64=\$\(resolve_platform_manifest_digest arm64 "\$arm64_digest"\)/);
+    assert.match(mergeRun, /\[\[ "\$published_amd64" != "\$expected_amd64" \]\]/);
+    assert.match(mergeRun, /\[\[ "\$published_arm64" != "\$expected_arm64" \]\]/);
+    const unwrapJqMatch = /jq -er --arg arch "\$arch" --arg fallback "\$candidate" '([\s\S]+?)'/.exec(mergeRun);
+    assert.ok(unwrapJqMatch, "expected candidate manifest unwrap jq expression in publish step");
+    const runUnwrapJq = (arch: string, fallback: string, manifestJson: unknown) =>
+      spawnSync("jq", ["-er", "--arg", "arch", arch, "--arg", "fallback", fallback, unwrapJqMatch[1]], {
+        input: JSON.stringify(manifestJson),
+        encoding: "utf8",
+      });
+    const innerAmd64 = `sha256:${"a".repeat(64)}`;
+    const outerAmd64 = `sha256:${"b".repeat(64)}`;
+    const attestationDigest = `sha256:${"c".repeat(64)}`;
+    const unwrappedIndex = runUnwrapJq("amd64", outerAmd64, {
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: innerAmd64,
+          platform: { os: "linux", architecture: "amd64" },
+        },
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: attestationDigest,
+          platform: { os: "unknown", architecture: "unknown" },
+          annotations: { "vnd.docker.reference.type": "attestation-manifest" },
+        },
+      ],
+    });
+    assert.equal(unwrappedIndex.status, 0, unwrappedIndex.stderr);
+    assert.equal(unwrappedIndex.stdout.trim(), innerAmd64);
+    const directManifest = runUnwrapJq("amd64", outerAmd64, {
+      mediaType: "application/vnd.oci.image.manifest.v1+json",
+      config: { digest: innerAmd64 },
+      layers: [],
+    });
+    assert.equal(directManifest.status, 0, directManifest.stderr);
+    assert.equal(directManifest.stdout.trim(), outerAmd64);
+    const missingArch = runUnwrapJq("arm64", outerAmd64, {
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: [
+        {
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: innerAmd64,
+          platform: { os: "linux", architecture: "amd64" },
+        },
+      ],
+    });
+    assert.notEqual(missingArch.status, 0, "index missing target arch must fail closed");
 
     const verify = publishJobs["verify-prebuilt"];
     assert.ok(verify, "verify-prebuilt job must exist");

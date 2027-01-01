@@ -511,4 +511,150 @@ describe("archway payments reconciliation", () => {
     assert.match(retryable.stderr, /Retry with --idempotency-key retry-key-7/);
     assert.ok(!retryable.stderr.includes(OWNER_KEY));
   });
+
+  test("list forwards --provider, --state, --limit, --cursor and renders unsettledConfirmed, workerHealth, and nextCursor", async (t) => {
+    const seenUrls: string[] = [];
+    const url = await serve(t, (req, _body, res) => {
+      seenUrls.push(req.url ?? "");
+      json(res, 200, {
+        items: [
+          {
+            operationId: "op_pp_9",
+            provider: "paypal",
+            kind: "refund",
+            state: "reconciling",
+            reason: "pending_refund_settlement",
+            providerOperationId: "PP-REF-9",
+            amountMinor: "1200",
+            currency: "USD",
+            candidates: [],
+          },
+        ],
+        counts: {
+          total: 5,
+          reconciling: 3,
+          needsManualResolution: 1,
+          unknown: 1,
+          unsettledConfirmed: 2,
+        },
+        workerHealth: {
+          backlogCount: 5,
+          oldestUnresolvedAt: "2026-04-01T08:00:00.000Z",
+        },
+        nextCursor: "eyJyIjoxLCJ1IjoiMjAyNi0wNC0wMVQwODowMDowMC4wMDBaIiwicyI6Im9wX3BwXzkifQ",
+      });
+    });
+
+    const out = await runAsync([
+      "payments", "reconciliation", "list",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--provider", "paypal", "--state", "reconciling", "--limit", "25", "--cursor", "cur_prev_1",
+    ]);
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(
+      seenUrls[0],
+      `/admin/v1/orgs/${ORG}/payments/reconciliation?provider=paypal&state=reconciling&limit=25&cursor=cur_prev_1`,
+    );
+    assert.match(out.stdout, /Counts: total=5 reconciling=3 needs_manual_resolution=1 unknown=1 unsettled_confirmed=2/);
+    assert.match(out.stdout, /Worker health: backlogCount=5 oldestUnresolvedAt=2026-04-01T08:00:00\.000Z/);
+    assert.match(out.stdout, /Next cursor: eyJyIjoxLCJ1IjoiMjAyNi0wNC0wMVQwODowMDowMC4wMDBaIiwicyI6Im9wX3BwXzkifQ/);
+
+    const badProvider = await runAsync([
+      "payments", "reconciliation", "list",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--provider", "bogus",
+    ]);
+    assert.equal(badProvider.status, 1);
+    assert.match(badProvider.stderr, /--provider must be one of/);
+
+    const badState = await runAsync([
+      "payments", "reconciliation", "list",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--state", "resolved",
+    ]);
+    assert.equal(badState.status, 1);
+    assert.match(badState.stderr, /--state must be one of/);
+
+    const badLimit = await runAsync([
+      "payments", "reconciliation", "list",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--limit", "201",
+    ]);
+    assert.equal(badLimit.status, 1);
+    assert.match(badLimit.stderr, /--limit must be an integer between 1 and 200/);
+  });
+
+  test("resolve distinguishes HTTP 202 pending_approval, state=reconciling, and checkoutReleased=false from settled resolutions", async (t) => {
+    let mode: "approval" | "reconciling" | "checkout_release" = "approval";
+    const url = await serve(t, (_req, _body, res) => {
+      if (mode === "approval") {
+        return json(res, 202, {
+          status: "pending_approval",
+          requestId: "apr_req_777",
+          level: 2,
+          reason: "requires second owner",
+          approvals: `/admin/v1/orgs/${ORG}/approvals/apr_req_777`,
+        });
+      }
+      if (mode === "reconciling") {
+        return json(res, 200, {
+          ok: true,
+          operationId: "op_pp_77",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "reconciling",
+          providerReferenceId: "PP-REF-77",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+        });
+      }
+      return json(res, 200, {
+        ok: true,
+        operationId: "op_pp_78",
+        provider: "paypal",
+        resolution: "refund_or_void",
+        state: "reconciling",
+        checkoutReleased: false,
+        providerReferenceId: "PP-REF-78",
+        resolvedBy: "person:owner-1",
+        resolvedAt: "2026-04-01T10:06:00.000Z",
+      });
+    });
+
+    mode = "approval";
+    const approvalOut = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_pp_77", "--resolution", "refund_or_void",
+      "--reason", "Reverse mismatch", "--idempotency-key", "recon-apr-1",
+    ]);
+    assert.equal(approvalOut.status, 0, approvalOut.stderr);
+    assert.match(approvalOut.stdout, /Approval required for payment operation op_pp_77/);
+    assert.match(approvalOut.stdout, /Approval ID: apr_req_777/);
+    assert.doesNotMatch(approvalOut.stdout, /^Resolved payment operation/m);
+
+    mode = "reconciling";
+    const reconcilingOut = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_pp_77", "--resolution", "refund_or_void",
+      "--reason", "Reverse mismatch", "--idempotency-key", "recon-pend-1",
+    ]);
+    assert.equal(reconcilingOut.status, 0, reconcilingOut.stderr);
+    assert.match(reconcilingOut.stdout, /Reconciling payment operation op_pp_77/);
+    assert.match(reconcilingOut.stdout, /State: reconciling/);
+    assert.doesNotMatch(reconcilingOut.stdout, /^Resolved payment operation/m);
+
+    mode = "checkout_release";
+    const releasePendingOut = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_pp_78", "--resolution", "refund_or_void",
+      "--reason", "Reverse mismatch", "--idempotency-key", "recon-rel-1",
+    ]);
+    assert.equal(releasePendingOut.status, 0, releasePendingOut.stderr);
+    assert.match(releasePendingOut.stdout, /Reconciling payment operation op_pp_78: checkout release pending/);
+    assert.match(releasePendingOut.stdout, /Checkout release: pending/);
+    assert.doesNotMatch(releasePendingOut.stdout, /^Resolved payment operation/m);
+  });
 });

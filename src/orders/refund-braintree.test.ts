@@ -132,7 +132,7 @@ async function braintreeOrderFixture(t: test.TestContext, name: string) {
 }
 
 test("governed refunds on Braintree orders: full sync refund, partial refunds, idempotent retry and settlement", async (t) => {
-  const { db, orgId, fake, placeOrder, postRefund, deliverCreditSettlement } = await braintreeOrderFixture(t, "refund_bt");
+  const { db, app, orgId, ownerKey, fake, placeOrder, postRefund, deliverCreditSettlement } = await braintreeOrderFixture(t, "refund_bt");
 
   // 1. Full refund on an unsettled (submitted_for_settlement) Braintree sale -> voided synchronously to "succeeded".
   const { order: unsettledOrder, tx: unsettledTx } = await placeOrder(false);
@@ -200,6 +200,15 @@ test("governed refunds on Braintree orders: full sync refund, partial refunds, i
   const refundRows = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, settledOrder.id)));
   assert.equal(refundRows.length, 2);
   assert.deepEqual(new Set(refundRows.map(r => r.providerRefundId)), new Set([first.json.refund.id, second.json.refund.id]));
+
+  // GET /admin/v1/orgs/:orgId/orders/:id exposes providerRefundId on every refund row.
+  const orderDetailRes = await app.request(`/admin/v1/orgs/${orgId}/orders/${settledOrder.id}`, {
+    headers: { authorization: `Bearer ${ownerKey}` },
+  });
+  assert.equal(orderDetailRes.status, 200);
+  const orderDetail = await orderDetailRes.json() as { refunds: { id: string; providerRefundId: string | null }[] };
+  assert.equal(orderDetail.refunds.length, 2);
+  assert.deepEqual(new Set(orderDetail.refunds.map(r => r.providerRefundId)), new Set([first.json.refund.id, second.json.refund.id]));
 
   // Settle credit 1 via Braintree webhook -> partially_refunded; settle credit 2 -> refunded.
   await deliverCreditSettlement(first.json.refund.id);
@@ -954,4 +963,24 @@ test("P1-2 PG18: late settled Braintree credit after failed refund persists manu
   assert.equal(extItem.reason, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR);
   assert.equal(extItem.orderId, extOrder.id);
   assert.equal(extItem.amountMinor, "500");
+
+  // 3. Polled late credit (cm__refunds already marked failed while provider_operations is still due for polling)
+  //    MUST preserve lastErrorCode = late_credit_after_failed_refund and NOT clobber it back to null!
+  const { order: pollLateOrder } = await placeOrder(true);
+  const pollLateRes = await postRefund(pollLateOrder.id, { amountMinor: 600, reason: "Polled late credit" });
+  assert.equal(pollLateRes.status, 201, JSON.stringify(pollLateRes.json));
+  const pollCreditId = pollLateRes.json.refund.id;
+  await db.update(refunds).set({ status: "failed" })
+    .where(and(eq(refunds.orgId, orgId), eq(refunds.providerRefundId, pollCreditId)));
+  const [pollLateOpBefore] = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.remoteId, pollCreditId)));
+  assert.ok(pollLateOpBefore);
+  fake.settle(pollCreditId);
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
+  const [pollLateOpAfter] = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, pollLateOpBefore.operationKey)));
+  assert.equal(pollLateOpAfter.state, "unknown");
+  assert.equal(pollLateOpAfter.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, "Braintree poller must preserve late_credit_after_failed_refund");
+  assert.equal(pollLateOpAfter.nextDueAt, null);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, pollLateOrder.id)))[0].refundedMinor, 0n);
 });

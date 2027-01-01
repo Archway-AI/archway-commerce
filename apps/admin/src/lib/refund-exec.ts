@@ -8,6 +8,7 @@ import {
   type OpenTry,
   type UnknownWhy,
 } from "./action-outcome.ts";
+import { getHeldScope, onHeldRedact, REFUND_INTENT_STORAGE_PREFIX } from "./held-request.ts";
 import type { CoordinatedRefundLegRequest, RefundBody } from "./refund-form.ts";
 import { extractReplacementGiftCard, replacementGiftCardId, type OnceValue } from "./shown-once.ts";
 
@@ -19,7 +20,19 @@ export type RefundLegStatus =
   | "failed"
   | "unknown";
 
-export type ReplacementCardData = { code?: OnceValue; cardId?: string };
+export type ReplacementCardData = {
+  code?: OnceValue;
+  cardId?: string;
+  last4?: string;
+  amountMinor?: string;
+};
+
+export type OrderRefundRef = {
+  id: string;
+  stripeRefundId?: string | null;
+  providerRefundId?: string | null;
+  status: string;
+};
 
 export type LegReplacementCardReceipt = {
   legId: "return" | "cancel" | "single";
@@ -65,16 +78,6 @@ export type PersistedCoordinatedRefundIntent = {
 
 const SETTLED_STATUSES = new Set(["succeeded", "settled", "completed"]);
 const FAILED_STATUSES = new Set(["failed", "canceled", "cancelled", "refused", "declined", "rejected", "voided", "error"]);
-const PENDING_PROVIDER_STATUSES = new Set([
-  "pending",
-  "processing",
-  "submitted_for_settlement",
-  "settling",
-  "queued",
-  "requires_action",
-  "unknown",
-  "accepted",
-]);
 const VALID_LEG_STATUSES = new Set<RefundLegStatus>([
   "pending",
   "succeeded",
@@ -90,6 +93,8 @@ const VALID_OUTCOME_STATUSES = new Set<CoordinatedRefundOutcome["status"]>([
   "pending_provider",
 ]);
 
+export const COORDINATED_REFUND_INTENT_TTL_MS = 24 * 60 * 60 * 1000;
+
 function extractRefundId(data: unknown): string | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const record = data as { id?: unknown; refund?: { id?: unknown } | null };
@@ -98,21 +103,80 @@ function extractRefundId(data: unknown): string | null {
   return null;
 }
 
+function extractReplacementAllocationMeta(data: unknown): {
+  cardId?: string;
+  last4?: string;
+  amountMinor?: string;
+} {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+  const allocation = (data as { allocation?: unknown }).allocation;
+  if (!Array.isArray(allocation)) return {};
+  const replacement = allocation.find(
+    (item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === "object" && (item as { tender?: unknown }).tender === "replacement_gift_card"),
+  );
+  if (!replacement) return {};
+  const cardId =
+    typeof replacement.giftCardId === "string" && replacement.giftCardId.trim()
+      ? replacement.giftCardId.trim()
+      : undefined;
+  const last4 =
+    typeof replacement.lastCharacters === "string" && replacement.lastCharacters.trim()
+      ? replacement.lastCharacters.trim()
+      : undefined;
+  const rawAmt = replacement.amountMinor;
+  const amountMinor =
+    typeof rawAmt === "string" && rawAmt.trim()
+      ? rawAmt.trim()
+      : typeof rawAmt === "number" && Number.isFinite(rawAmt)
+        ? String(rawAmt)
+        : undefined;
+  return {
+    ...(cardId ? { cardId } : {}),
+    ...(last4 ? { last4 } : {}),
+    ...(amountMinor ? { amountMinor } : {}),
+  };
+}
+
 function extractCardReceipt(data: unknown): ReplacementCardData | null {
   const code = extractReplacementGiftCard(data);
-  if (code) return { code };
-  const cardId = replacementGiftCardId(data);
-  if (cardId) return { cardId };
-  return null;
+  const meta = extractReplacementAllocationMeta(data);
+  const cardId = meta.cardId ?? replacementGiftCardId(data) ?? undefined;
+  if (!code && !cardId && !meta.last4 && !meta.amountMinor) return null;
+  return {
+    ...(code ? { code } : {}),
+    ...(cardId ? { cardId } : {}),
+    ...(meta.last4 ? { last4: meta.last4 } : {}),
+    ...(meta.amountMinor ? { amountMinor: meta.amountMinor } : {}),
+  };
 }
 
 function mergeCardReceipt(
   existing: ReplacementCardData | null,
   incoming: ReplacementCardData | null,
 ): ReplacementCardData | null {
-  if (incoming?.code) return incoming;
-  if (existing?.code) return existing;
-  return incoming ?? existing ?? null;
+  if (!existing && !incoming) return null;
+  const code = incoming?.code ?? existing?.code;
+  const cardId = incoming?.cardId ?? existing?.cardId;
+  const last4 = incoming?.last4 ?? existing?.last4;
+  const amountMinor = incoming?.amountMinor ?? existing?.amountMinor;
+  if (!code && !cardId && !last4 && !amountMinor) return null;
+  return {
+    ...(code ? { code } : {}),
+    ...(cardId ? { cardId } : {}),
+    ...(last4 ? { last4 } : {}),
+    ...(amountMinor ? { amountMinor } : {}),
+  };
+}
+
+function redactReplacementCardForStorage(card: ReplacementCardData | null): ReplacementCardData | null {
+  if (!card) return null;
+  const safe: ReplacementCardData = {
+    ...(card.cardId ? { cardId: card.cardId } : {}),
+    ...(card.last4 ? { last4: card.last4 } : {}),
+    ...(card.amountMinor ? { amountMinor: card.amountMinor } : {}),
+  };
+  return Object.keys(safe).length > 0 ? safe : null;
 }
 
 function providerPendingMessage(providerStatus: string, refundId: string | null): string {
@@ -195,14 +259,12 @@ export function classifyRefundAnswer(
         const msg = typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : undefined;
         return { kind: "failed", refundId, providerStatus: normalized, message: refundFailureMessage(normalized, msg) };
       }
-      if (PENDING_PROVIDER_STATUSES.has(normalized)) {
-        return {
-          kind: "pending_provider",
-          refundId,
-          providerStatus: normalized,
-          message: providerPendingMessage(normalized, refundId),
-        };
-      }
+      return {
+        kind: "pending_provider",
+        refundId,
+        providerStatus: normalized,
+        message: providerPendingMessage(normalized, refundId),
+      };
     }
 
     if (answer.status === 202) {
@@ -214,7 +276,12 @@ export function classifyRefundAnswer(
       };
     }
 
-    return { kind: "settled", refundId, providerStatus: null };
+    return {
+      kind: "uncertain",
+      why: "malformed",
+      refundId,
+      detail: "The engine returned a refund response without a refund record or settlement status.",
+    };
   }
 
   const outcome = classify(answer, open);
@@ -250,7 +317,12 @@ export function classifyRefundAnswer(
       ...(outcome.detail ? { detail: outcome.detail } : {}),
     };
   }
-  return { kind: "settled", refundId, providerStatus: null };
+  return {
+    kind: "uncertain",
+    why: "malformed",
+    refundId,
+    detail: "The engine returned an unreadable refund response.",
+  };
 }
 
 /** Collects every replacement gift card receipt across all legs without dropping any leg. */
@@ -266,11 +338,14 @@ export function collectReplacementCards(receipts: readonly RefundLegReceipt[]): 
   return out;
 }
 
-export function coordinatedRefundIntentStorageKey(orderId: string): string {
-  return `archway:refund-intent:${orderId}`;
+export function coordinatedRefundIntentStorageKey(orderId: string, scope = getHeldScope()): string {
+  return `${REFUND_INTENT_STORAGE_PREFIX}${scope ? `${scope}:` : ""}${orderId}`;
 }
 
 const intentMirror = new Map<string, string>();
+onHeldRedact(() => {
+  intentMirror.clear();
+});
 
 function browserSessionStorage(): Storage | null {
   try {
@@ -280,24 +355,19 @@ function browserSessionStorage(): Storage | null {
   }
 }
 
-function isValidOnceValue(value: unknown): value is OnceValue {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v.field === "giftCardCode" &&
-    typeof v.label === "string" &&
-    typeof v.value === "string" &&
-    v.value.length > 0 &&
-    typeof v.warning === "string"
-  );
-}
-
 function parseReplacementCard(raw: unknown): ReplacementCardData | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
-  if (isValidOnceValue(rec.code)) return { code: rec.code };
-  if (typeof rec.cardId === "string" && rec.cardId.length > 0) return { cardId: rec.cardId };
-  return null;
+  const cardId = typeof rec.cardId === "string" && rec.cardId.trim() ? rec.cardId.trim() : undefined;
+  const last4 = typeof rec.last4 === "string" && rec.last4.trim() ? rec.last4.trim() : undefined;
+  const amountMinor =
+    typeof rec.amountMinor === "string" && rec.amountMinor.trim() ? rec.amountMinor.trim() : undefined;
+  if (!cardId && !last4 && !amountMinor) return null;
+  return {
+    ...(cardId ? { cardId } : {}),
+    ...(last4 ? { last4 } : {}),
+    ...(amountMinor ? { amountMinor } : {}),
+  };
 }
 
 function parseLegReceipt(raw: unknown): RefundLegReceipt | null {
@@ -342,6 +412,7 @@ function parseLegRequest(raw: unknown): CoordinatedRefundLegRequest | null {
 export function parseCoordinatedRefundIntent(
   raw: string | null,
   expectedOrderId?: string,
+  now = Date.now(),
 ): PersistedCoordinatedRefundIntent | null {
   if (!raw) return null;
   try {
@@ -352,7 +423,8 @@ export function parseCoordinatedRefundIntent(
     if (expectedOrderId && parsed.orderId !== expectedOrderId) return null;
     if (typeof parsed.baseKey !== "string" || !parsed.baseKey) return null;
     if (typeof parsed.fingerprint !== "string") return null;
-    if (typeof parsed.savedAt !== "number" || !Number.isFinite(parsed.savedAt)) return null;
+    if (typeof parsed.savedAt !== "number" || !Number.isFinite(parsed.savedAt) || parsed.savedAt <= 0) return null;
+    if (now - parsed.savedAt > COORDINATED_REFUND_INTENT_TTL_MS) return null;
     if (!Array.isArray(parsed.requests) || parsed.requests.length === 0) return null;
     const requests = parsed.requests.map(parseLegRequest);
     if (requests.some((r) => r === null)) return null;
@@ -363,20 +435,33 @@ export function parseCoordinatedRefundIntent(
       return null;
     }
     if (typeof rawOutcome.baseKey !== "string" || rawOutcome.baseKey !== parsed.baseKey) return null;
-    if (!Array.isArray(rawOutcome.receipts) || rawOutcome.receipts.length === 0) return null;
+    if (!Array.isArray(rawOutcome.receipts) || rawOutcome.receipts.length !== requests.length) return null;
     const receipts = rawOutcome.receipts.map(parseLegReceipt);
     if (receipts.some((r) => r === null)) return null;
+
+    const typedRequests = requests as CoordinatedRefundLegRequest[];
+    const typedReceipts = receipts as RefundLegReceipt[];
+    const seenLegIds = new Set<string>();
+    const seenKeys = new Set<string>();
+    for (let i = 0; i < typedRequests.length; i += 1) {
+      const req = typedRequests[i]!;
+      const rec = typedReceipts[i]!;
+      if (rec.legId !== req.legId || rec.idempotencyKey !== req.idempotencyKey) return null;
+      if (seenLegIds.has(req.legId) || seenKeys.has(req.idempotencyKey)) return null;
+      seenLegIds.add(req.legId);
+      seenKeys.add(req.idempotencyKey);
+    }
 
     return {
       version: 1,
       orderId: parsed.orderId,
       baseKey: parsed.baseKey,
       fingerprint: parsed.fingerprint,
-      requests: requests as CoordinatedRefundLegRequest[],
+      requests: typedRequests,
       outcome: {
         status: rawOutcome.status as CoordinatedRefundOutcome["status"],
         baseKey: rawOutcome.baseKey,
-        receipts: receipts as RefundLegReceipt[],
+        receipts: typedReceipts,
       },
       savedAt: parsed.savedAt,
     };
@@ -385,9 +470,22 @@ export function parseCoordinatedRefundIntent(
   }
 }
 
-export function saveCoordinatedRefundIntent(intent: PersistedCoordinatedRefundIntent): void {
-  const key = coordinatedRefundIntentStorageKey(intent.orderId);
-  const serialized = JSON.stringify(intent);
+function stripSecretsForStorage(intent: PersistedCoordinatedRefundIntent): PersistedCoordinatedRefundIntent {
+  return {
+    ...intent,
+    outcome: {
+      ...intent.outcome,
+      receipts: intent.outcome.receipts.map((receipt) => ({
+        ...receipt,
+        replacementCard: redactReplacementCardForStorage(receipt.replacementCard),
+      })),
+    },
+  };
+}
+
+export function saveCoordinatedRefundIntent(intent: PersistedCoordinatedRefundIntent, scope?: string): void {
+  const key = coordinatedRefundIntentStorageKey(intent.orderId, scope);
+  const serialized = JSON.stringify(stripSecretsForStorage(intent));
   const storage = browserSessionStorage();
   if (storage) {
     try {
@@ -401,22 +499,32 @@ export function saveCoordinatedRefundIntent(intent: PersistedCoordinatedRefundIn
   intentMirror.set(key, serialized);
 }
 
-export function loadCoordinatedRefundIntent(orderId: string): PersistedCoordinatedRefundIntent | null {
-  const key = coordinatedRefundIntentStorageKey(orderId);
+export function loadCoordinatedRefundIntent(orderId: string, scope?: string): PersistedCoordinatedRefundIntent | null {
+  const key = coordinatedRefundIntentStorageKey(orderId, scope);
   const storage = browserSessionStorage();
   if (storage) {
     try {
       const stored = storage.getItem(key);
-      if (stored !== null) return parseCoordinatedRefundIntent(stored, orderId);
+      if (stored !== null) {
+        const parsed = parseCoordinatedRefundIntent(stored, orderId);
+        if (!parsed) {
+          try { storage.removeItem(key); } catch { /* ignore blocked removal */ }
+        }
+        return parsed;
+      }
     } catch {
       /* fall through to in-memory fallback when storage is blocked */
     }
   }
-  return parseCoordinatedRefundIntent(intentMirror.get(key) ?? null, orderId);
+  const fromMirror = intentMirror.get(key) ?? null;
+  if (fromMirror === null) return null;
+  const parsed = parseCoordinatedRefundIntent(fromMirror, orderId);
+  if (!parsed) intentMirror.delete(key);
+  return parsed;
 }
 
-export function clearCoordinatedRefundIntent(orderId: string): void {
-  const key = coordinatedRefundIntentStorageKey(orderId);
+export function clearCoordinatedRefundIntent(orderId: string, scope?: string): void {
+  const key = coordinatedRefundIntentStorageKey(orderId, scope);
   intentMirror.delete(key);
   const storage = browserSessionStorage();
   if (storage) {
@@ -426,6 +534,29 @@ export function clearCoordinatedRefundIntent(orderId: string): void {
       /* ignore blocked storage */
     }
   }
+}
+
+export function matchesOrderRefundId(
+  refund: Pick<OrderRefundRef, "id" | "stripeRefundId" | "providerRefundId">,
+  refundId: string,
+): boolean {
+  return (
+    refund.id === refundId ||
+    (Boolean(refund.stripeRefundId) && refund.stripeRefundId === refundId) ||
+    (Boolean(refund.providerRefundId) && refund.providerRefundId === refundId)
+  );
+}
+
+export function lookupOrderRefundStatus(
+  orderRefunds: readonly OrderRefundRef[],
+  refundId: string,
+): "settled" | "pending_provider" | "failed" | null {
+  const match = orderRefunds.find((r) => matchesOrderRefundId(r, refundId));
+  if (!match) return null;
+  const normalized = match.status.trim().toLowerCase();
+  if (SETTLED_STATUSES.has(normalized)) return "settled";
+  if (FAILED_STATUSES.has(normalized)) return "failed";
+  return "pending_provider";
 }
 
 function summarizeReceiptsStatus(receipts: readonly RefundLegReceipt[]): CoordinatedRefundOutcome["status"] {
@@ -441,15 +572,13 @@ function summarizeReceiptsStatus(receipts: readonly RefundLegReceipt[]): Coordin
  */
 export function reconcileIntentWithOrderRefunds(
   intent: PersistedCoordinatedRefundIntent,
-  orderRefunds: readonly { id: string; stripeRefundId?: string | null; status: string }[],
+  orderRefunds: readonly OrderRefundRef[],
 ): PersistedCoordinatedRefundIntent {
   if (orderRefunds.length === 0) return intent;
   let changed = false;
   const receipts = intent.outcome.receipts.map((receipt) => {
     if (receipt.status !== "pending_provider" || !receipt.refundId) return receipt;
-    const match = orderRefunds.find(
-      (r) => r.id === receipt.refundId || (r.stripeRefundId && r.stripeRefundId === receipt.refundId),
-    );
+    const match = orderRefunds.find((r) => matchesOrderRefundId(r, receipt.refundId!));
     if (!match) return receipt;
     const normalized = match.status.trim().toLowerCase();
     if (SETTLED_STATUSES.has(normalized)) {
@@ -551,7 +680,7 @@ export async function executeCoordinatedRefund(args: {
   legs: readonly CoordinatedRefundLegRequest[];
   priorReceipts?: readonly RefundLegReceipt[];
   call: (body: RefundBody, idempotencyKey: string) => Promise<Answer>;
-  checkRefundStatus?: (refundId: string) => Promise<"settled" | "pending_provider" | "failed" | null>;
+  checkRefundStatus?: (refundId: string) => Promise<"settled" | "pending_provider" | "pending" | "failed" | null>;
   onProgress?: (outcome: CoordinatedRefundOutcome) => void;
 }): Promise<CoordinatedRefundOutcome> {
   const receipts: RefundLegReceipt[] = args.legs.map((leg) => {
@@ -582,8 +711,10 @@ export async function executeCoordinatedRefund(args: {
       (r) => r.legId === leg.legId && r.idempotencyKey === leg.idempotencyKey,
     );
 
-    if (current.status === "pending_provider" && current.refundId && args.checkRefundStatus) {
-      const checked = await args.checkRefundStatus(current.refundId).catch(() => null);
+    if (current.status === "pending_provider") {
+      const checked = current.refundId && args.checkRefundStatus
+        ? await args.checkRefundStatus(current.refundId).catch(() => null)
+        : null;
       if (checked === "settled") {
         receipts[i] = {
           ...current,
@@ -605,13 +736,6 @@ export async function executeCoordinatedRefund(args: {
         }
         continue;
       }
-      if (checked === "pending_provider") {
-        return {
-          status: "pending_provider",
-          baseKey: args.baseKey,
-          receipts,
-        };
-      }
       if (checked === "failed") {
         receipts[i] = {
           ...current,
@@ -626,6 +750,11 @@ export async function executeCoordinatedRefund(args: {
           receipts,
         };
       }
+      return {
+        status: "pending_provider",
+        baseKey: args.baseKey,
+        receipts,
+      };
     }
 
     let answer: Answer | null = null;

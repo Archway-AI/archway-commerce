@@ -217,13 +217,13 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
     api.handler = (path, init) => {
       if (path === "/orders/ord-1/refunds") {
         if (init?.idempotencyKey?.endsWith(":return")) {
-          return { ok: true, status: 201, pending: null, error: null, requestId: "req-ret", data: { refund: { id: "ref-ret-1" } } };
+          return { ok: true, status: 201, pending: null, error: null, requestId: "req-ret", data: { refund: { id: "ref-ret-1", status: "succeeded" } } };
         }
         cancelAttempts += 1;
         if (cancelAttempts === 1) {
           return { ok: false, status: 409, pending: null, error: "Inventory reservation mismatch", requestId: "req-can-fail", data: { error: "Inventory reservation mismatch" } };
         }
-        return { ok: true, status: 201, pending: null, error: null, requestId: "req-can-ok", data: { refund: { id: "ref-can-2" } } };
+        return { ok: true, status: 201, pending: null, error: null, requestId: "req-can-ok", data: { refund: { id: "ref-can-2", status: "succeeded" } } };
       }
       return defaultHandler(path, init);
     };

@@ -44,16 +44,22 @@ describe("an answer is done, refused or unknown, and nothing else", () => {
     expect(o).toEqual({ kind: "pending", pending: { requestId: "r1", reason: "Needs an owner" } });
   });
 
-  test("HTTP 201 refund payloads classify by refund.status and never treat pending or failed as done", () => {
+  test("HTTP 201 refund payloads require explicit settled status and fail closed on missing, null, or unrecognized status", () => {
     expect(classify(answer(201, { refund: { id: "rf_ok", status: "succeeded" } }))).toEqual({ kind: "done" });
-    expect(classify(answer(201, { refund: { id: "rf_legacy" } }))).toEqual({ kind: "done" });
+    expect(classify(answer(201, { refund: { id: "rf_settled", status: "settled" } }))).toEqual({ kind: "done" });
+    expect(classify(answer(201, { refund: { id: "rf_completed", status: "completed" } }))).toEqual({ kind: "done" });
 
-    for (const status of ["pending", "processing", "submitted_for_settlement", "unknown", null]) {
+    // Omitted refund.status must fail closed as provider_pending, never done.
+    const omitted = classify(answer(201, { refund: { id: "rf_missing_status" } }));
+    expect(omitted).toEqual({ kind: "unknown", why: "provider_pending", detail: "unknown" });
+    expect(keyAfter(omitted)).toBe("keep");
+
+    for (const status of ["pending", "processing", "submitted_for_settlement", "in_review", "unknown", "", null]) {
       const outcome = classify(answer(201, { refund: { id: "rf_wait", status } }));
       expect(outcome, String(status)).toEqual({
         kind: "unknown",
         why: "provider_pending",
-        detail: status ?? "unknown",
+        detail: status && status.trim() ? status : "unknown",
       });
       expect(keyAfter(outcome), String(status)).toBe("keep");
     }

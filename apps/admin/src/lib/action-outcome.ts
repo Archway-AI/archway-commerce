@@ -114,7 +114,7 @@ export function inspectRefundPayload(data: unknown): RefundPayloadInspection {
   if (typeof record.status === "string" && record.status.trim()) {
     return classifyRefundStatusValue(record.status, refundId, record, refundRecord);
   }
-  return { kind: "settled", refundId, providerStatus: null };
+  return { kind: "pending_provider", refundId, providerStatus: "unknown" };
 }
 
 /** One full stop at the end, never two: engine messages arrive with and without one. */

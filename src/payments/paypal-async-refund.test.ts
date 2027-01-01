@@ -9,6 +9,7 @@ import { newCart, seedShop, testApp } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
 import {
+  agentPaymentAttempts,
   checkouts,
   inventoryLevels,
   inventoryReservations,
@@ -32,6 +33,7 @@ import { registerPayPalWebhooks } from "../webhooks/paypal.ts";
 import { registerMerchantAccount } from "./accounts.ts";
 import { FakePayPal, fakePayPalSignature } from "./fake-paypal.ts";
 import {
+  CHECKOUT_RELEASE_FAILED_ERROR,
   createPayPalGateway,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_CAPTURE_PENDING_ERROR,
@@ -50,6 +52,7 @@ import {
   RECONCILED_REFUND_PENDING_ERROR,
   resolveAmbiguousPayPalRefund,
 } from "./paypal-adapter.ts";
+import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR } from "./braintree-settlement.ts";
 import { PayPalClient } from "./paypal-client.ts";
 import { extractPayPalParentCaptureId, normalizePayPalEvent, verifyPayPalRefundParentCapture } from "./paypal-webhooks.ts";
 import { encodeOperationId } from "./reconciliation-api.ts";
@@ -1915,4 +1918,139 @@ test("PG18: P1-1 failed PayPal refunds record refused with clean retry attempt p
   assert.equal(reversalDone.nextDueAt, null);
   const [chkReleased] = await f.adminDb.select().from(checkouts).where(eq(checkouts.id, uncertainCase.chk.id));
   assert.equal(chkReleased.status, "expired");
+});
+
+test("PG18: PayPal poller preserves late_credit_after_failed_refund, async reversal sorts child attempts numerically, and parks checkout_release_failed without leaking holds", async (t) => {
+  const f = await paypalRefundFixture(t, "pp_audit_late_and_async_release");
+
+  // 1. Polled late credit after failed refund MUST preserve lastErrorCode = late_credit_after_failed_refund.
+  const order1 = await f.placeOrder(2500n);
+  f.fake.nextRefundStatus = "PENDING";
+  const pendingRes = await f.postRefund(order1.orderId, { amountMinor: 1000, reason: "Late credit poll test" });
+  assert.equal(pendingRes.status, 201);
+  const refund1Id = pendingRes.json.refund.id;
+  const [op1] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.remoteId, refund1Id)));
+  // Simulate refund row marked failed earlier while provider_operations is still due for polling and PayPal later settles COMPLETED.
+  await f.adminDb.update(refunds).set({ status: "failed" })
+    .where(and(eq(refunds.orgId, f.orgId), eq(refunds.providerRefundId, refund1Id)));
+  f.fake.setRefundStatus(refund1Id, "COMPLETED");
+  await f.adminDb.update(providerOperations).set({ nextDueAt: new Date(f.now() - 1_000) })
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, op1.operationKey)));
+
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now() + 1_000));
+  const [op1AfterLate] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, op1.operationKey)));
+  assert.equal(op1AfterLate.state, "unknown");
+  assert.equal(op1AfterLate.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, "poller must NOT clobber late_credit_after_failed_refund back to null");
+  assert.equal(op1AfterLate.nextDueAt, null);
+  const [ord1AfterLate] = await f.adminDb.select().from(orders).where(eq(orders.id, order1.orderId));
+  assert.equal(ord1AfterLate.refundedMinor, 0n);
+  assert.match(ord1AfterLate.attentionReason ?? "", /late_credit_after_failed_refund/);
+
+  // Subsequent poll leaves the parked late-credit finding untouched.
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now() + 10 * 60_000));
+  const [op1AfterSecondPoll] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, op1.operationKey)));
+  assert.equal(op1AfterSecondPoll.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR);
+  assert.equal(op1AfterSecondPoll.nextDueAt, null);
+
+  // 2. Async reversal completion sorts child attempts numerically (ignoring newer updatedAt on attempt 1 or bogus suffix)
+  //    and checks releaseCheckout return value: parks checkout_release_failed while open+blocked, then releases cleanly once unblocked.
+  const checkoutApp = testApp(f.adminDb, f.deps);
+  const addr = { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", firstName: "Sam", lastName: "Buyer" };
+  const cart = await newCart(f.shop, [{ variant: f.shop.B, quantity: 1 }], [], "pp-async-rel@example.org", addr);
+  const html = await (await checkoutApp.request(`/checkouts/cn/${cart.token}?key=${cart.key}`)).text();
+  const sessId = /data-session-id="([^"]+)"/.exec(html)![1];
+  const [chk] = await f.adminDb.select().from(checkouts).where(and(eq(checkouts.orgId, f.orgId), eq(checkouts.providerSessionId, sessId)));
+  await f.adminDb.update(checkouts).set({ version: 2, providerPaymentId: null }).where(eq(checkouts.id, chk.id));
+  f.fake.approve(sessId);
+  const confirmKey = `paypal_confirm_${chk.id}`;
+  const confirmed = await f.freshGateway().confirm({ key: confirmKey, sessionId: sessId, token: sessId }, call);
+  assert.ok(confirmed.ok && confirmed.value.paymentId);
+  const opId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.route.accountId,
+    merchantAccountId: f.route.merchantAccountId,
+    operationKey: confirmKey,
+  });
+
+  // Attempt 1 fails synchronously; Attempt 2 starts PENDING.
+  f.fake.nextRefundStatus = "FAILED";
+  const fail1 = await f.app.request(`/admin/v1/orgs/${f.orgId}/payments/reconciliation/${opId}/resolve`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${f.ownerKey}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Attempt 1 fails" }),
+  });
+  assert.equal(fail1.status, 409);
+
+  f.fake.nextRefundStatus = "PENDING";
+  const pend2 = await f.app.request(`/admin/v1/orgs/${f.orgId}/payments/reconciliation/${opId}/resolve`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${f.ownerKey}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+    body: JSON.stringify({ resolution: "refund_or_void", reason: "Attempt 2 pending" }),
+  });
+  assert.equal(pend2.status, 200);
+  const pend2Body = await pend2.json() as { providerReferenceId: string; state: string };
+  assert.equal(pend2Body.state, "reconciling");
+
+  // Bump attempt 1's updatedAt AFTER attempt 2 AND insert a non-attempt sibling `recon_refund_<key>_bogus` with even newer updatedAt!
+  const futureA = new Date(f.now() + 30_000);
+  const futureB = new Date(f.now() + 60_000);
+  await f.adminDb.update(providerOperations).set({ updatedAt: futureA })
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, `recon_refund_${confirmKey}`)));
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.route.accountId,
+    merchantAccountId: f.route.merchantAccountId,
+    operationKey: `recon_refund_${confirmKey}_bogus`,
+    operation: "refund",
+    requestDigest: paypalOperationDigest(f.route, "refund", `recon_refund_${confirmKey}_bogus`, {}),
+    state: "unknown",
+    createdAt: futureB,
+    updatedAt: futureB,
+  });
+
+  // Block releaseCheckout with a live agentPaymentAttempts row, then complete attempt 2 at PayPal.
+  await f.adminDb.insert(agentPaymentAttempts).values({
+    orgId: f.orgId,
+    id: randomUUID(),
+    checkoutId: chk.id,
+    providerKey: `block-async-${chk.id}`,
+    paymentProvider: "paypal",
+    providerAccountId: f.route.accountId,
+    merchantAccountId: f.route.merchantAccountId,
+    status: "pending",
+    amountMinor: chk.totalMinor!,
+    currency: "CAD",
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  f.fake.setRefundStatus(pend2Body.providerReferenceId, "COMPLETED");
+  f.advanceClock(6 * 60_000);
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now()));
+
+  // Must have selected attempt 2 (NOT attempt 1 / bogus), detected releaseCheckout() === false, and parked under checkout_release_failed!
+  const [confirmBlocked] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, confirmKey)));
+  assert.equal(confirmBlocked.state, "unknown");
+  assert.equal(confirmBlocked.lastErrorCode, CHECKOUT_RELEASE_FAILED_ERROR);
+  assert.ok(confirmBlocked.nextDueAt !== null);
+  assert.equal((await f.adminDb.select().from(checkouts).where(eq(checkouts.id, chk.id)))[0].status, "open");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, chk.id))).length, 0);
+
+  // Unblock agent attempt -> next poll releases checkout and marks refused/reconciled_refunded with 0 orders created!
+  await f.adminDb.update(agentPaymentAttempts).set({ status: "declined" })
+    .where(and(eq(agentPaymentAttempts.orgId, f.orgId), eq(agentPaymentAttempts.checkoutId, chk.id)));
+  f.advanceClock(6 * 60_000);
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now()));
+  const [confirmDone] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, confirmKey)));
+  assert.equal(confirmDone.state, "refused");
+  assert.equal(confirmDone.lastErrorCode, "reconciled_refunded");
+  assert.equal(confirmDone.nextDueAt, null);
+  assert.equal((await f.adminDb.select().from(checkouts).where(eq(checkouts.id, chk.id)))[0].status, "expired");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, chk.id))).length, 0);
 });
