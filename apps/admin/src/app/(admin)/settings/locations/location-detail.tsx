@@ -99,7 +99,9 @@ export function LocationActions({ location, targets = [], targetsUnavailable = f
   const [open, setOpen] = useState(false);
   // A location that holds stock moves it to the one chosen here (the engine's locationDeactivate refuses a location that holds stock when no destination is sent).
   const hasStock = onHand > 0;
-  const [destination, setDestination] = useState(targets[0]?.id ?? "");
+  const [chosen, setChosen] = useState(targets[0]?.id ?? "");
+  // Send only a destination that is in the list on screen. A refresh can keep this component mounted while its list fails or changes.
+  const destination = (targets.find((t) => t.id === chosen) ?? targets[0])?.id ?? "";
   const { run, busy, notice } = useSettingsWrite(retry);
   const finished = notice?.kind === "ok" || notice?.kind === "pending";
   return (
@@ -129,7 +131,7 @@ export function LocationActions({ location, targets = [], targetsUnavailable = f
             {!finished && <p className="text-sm">Deactivate {name}? This location will stop fulfilling orders.</p>}
             {!finished && hasStock && (targets.length > 0 ? (
               <Field id="deactivate-destination" label={`Move its ${onHand.toLocaleString("en-US")} units on hand to`}>
-                <SelectInput id="deactivate-destination" value={destination} onChange={setDestination} options={targets.map((t) => ({ value: t.id, label: t.name }))} />
+                <SelectInput id="deactivate-destination" value={destination} onChange={setChosen} options={targets.map((t) => ({ value: t.id, label: t.name }))} />
               </Field>
             ) : (
               <p className="text-sm text-danger">
