@@ -7,6 +7,50 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.11] - 2027-01-01
+
+### Fixed
+
+- Hardened PayPal Complete Payments parent-capture validation via
+  `links[rel="up"]` when `supplementary_data` is omitted, crash-safe deferred
+  clearing of `next_due_at` until local settlement completes, failed reversal
+  retries and state-machine transitions, and 12-character UUIDv7 suffix tagging.
+  (#57)
+- Hardened the Payment Reconciliation Queue and Braintree settlement paths with
+  live-verified confirmation checks, non-refund settlement recovery, corrected
+  Braintree release ordering, late-credit-after-failed-refund protection, exact
+  queue counts beyond 200 rows, explicit opt-in legacy adoption, and a single
+  acyclic database lock order across payment, refund, and reconciliation
+  transactions. (#57)
+- Fixed Stripe Tax non-trial subscription targeted discount allocation,
+  verified tax-sale reversal preconditions, and honest reporting for unknown-tax
+  historical orders. (#57)
+- Fixed Merchant Admin coordinated multi-leg refunds so HTTP 201 `pending` and
+  `failed` legs never display as completed, keyed execution state by order
+  without leaking plaintext gift-card codes in `sessionStorage`, supported
+  multiple replacement receipts, and aligned the Reconciliation Queue UI with
+  the engine wire contract. (#57)
+- Compiled `@archway-ai/cli` to standalone `dist/*.js` for npm packaging and
+  fixed `packages/cli/src/coverage.ts` imports; tightened MCP outcome
+  classification on null/nested `userErrors` and HTTP 409 `in_progress`;
+  hardened `scripts/release-smoke.ts` against gift-card currency/amount and
+  post-refund status false positives while accounting for checkout-added
+  shipping and tax; fixed `pnpm verify` default migration base resolution
+  without stale `origin/m1/v1` refs; updated the generated Shopify compatibility
+  matrix (`430` implemented, `105` conditional, `49` refused across `584`
+  entries); and removed the extra PaymentIntent from the Stripe example. (#57)
+
+### Changed
+
+- Upgraded `.github/workflows/docker-publish.yml` to verify unwrapped
+  per-platform candidate manifest digests on promotion and run anonymous
+  `verify-prebuilt` pulls on both `linux/amd64` and `linux/arm64`, with a
+  consolidated `publish-summary` digest gate. (#57)
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/docker-compose.production.yml`,
+  and `deploy/production/README.md` to pin `0.1.0-beta.11`.
+
 ## [0.1.0-beta.10] - 2027-01-01
 
 ### Fixed
@@ -387,7 +431,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.10...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...HEAD
+[0.1.0-beta.11]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.10...v0.1.0-beta.11
 [0.1.0-beta.10]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.9...v0.1.0-beta.10
 [0.1.0-beta.9]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...v0.1.0-beta.9
 [0.1.0-beta.8]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...v0.1.0-beta.8
