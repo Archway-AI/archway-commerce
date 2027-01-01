@@ -10,12 +10,13 @@ import { startCheckout, type SnapshotLine } from "../checkout/start.ts";
 import { beginCheckout, deliver, fakeDeps, sessionObject, stripeEvent, testApp } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { carts, checkouts, customerAccountClients, discountCodes, inventoryLevels, orderLines, orders, products, shops, variants } from "../db/schema.ts";
+import { carts, checkouts, customerAccountClients, discountCodes, inventoryLevels, orderLines, orders, products, refunds, shops, variants } from "../db/schema.ts";
 import { issueTokens } from "../customer/store.ts";
 import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
 import { TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 import { editOrder } from "../orders/edit.ts";
+import { assessOrderTaxSplit, reconcileTaxSplitFlag } from "../orders/tax-split-flag.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { parseRange, taxLiability } from "../reports/reports.ts";
 import { anrokTaxProvider } from "./anrok-adapter.ts";
@@ -186,8 +187,118 @@ describe("variant taxable flag across Stripe Tax checkout, edits, drafts, and re
     const revA = w.stripe.taxReversals.slice(reversalsBeforeA);
     assert.equal(revA.length, 1);
     assert.deepEqual(revA[0].lines, [{ reference: ordA.taxReference, amountMinor: 7200, taxMinor: 720 }]);
+
+    const persistedRefunds = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order.id)));
+    assert.ok(persistedRefunds.every((r) => Boolean(r.taxReversalId) && Boolean(r.taxReversalLegs?.every((leg) => leg.reversalId && leg.lines?.length))));
+
+    const verified = await withTx(w.db, async (tx) => {
+      const [locked] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).for("update");
+      return reconcileTaxSplitFlag(tx, locked);
+    }, { orgId });
+    assert.deepEqual(verified, { verified: true, status: "verified", reason: "provider_per_line_reversals" });
     const [afterRecordedRefunds] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
-    assert.equal(afterRecordedRefunds.attentionReason, null, "explicit provider per-line tax reversals keep the split verified");
+    assert.equal(afterRecordedRefunds.attentionReason, null, "committed provider per-line tax reversals verify the split and clear the flag");
+  });
+
+  test("pending sale calculation and uncommitted, flat, or mismatched reversals stay estimated until matching per-line reversals commit", async () => {
+    await setProductCode("txcd_99999999");
+    const { orgId } = w.shop;
+    const rawCode = "GIFT-PEND-REV1-0001";
+    await withTx(w.db, (tx) => issueGiftCard(tx, orgId, {
+      initialMinor: 1000, currency: "CAD", codeSha256: codeHash("GIFTPENDREV10001"), lastCharacters: "0001", expiresAt: null, note: null,
+    }, "test", randomUUIDv7()));
+
+    const made = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [
+          { merchandiseId: taxableVariant.gid, quantity: 1 },
+          { merchandiseId: exemptVariant.gid, quantity: 1 },
+        ],
+        giftCardCodes: [rawCode],
+        buyerIdentity: { email: "pending-sale@example.com", deliveryAddressPreferences: [{ deliveryAddress: ADDRESS }] },
+      },
+    });
+    assert.deepEqual(made.userErrors, []);
+    const started = await withOrg(orgId, () => startCheckout(w.db, { ...fakeDeps(w.stripe), stripe: w.stripe }, made.cart!.credentials.token, made.cart!.credentials.key));
+    assert.equal(started.kind, "page");
+    const [ck] = await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, started.checkout.checkoutId)));
+    assert.ok(ck.taxCalculationId, "local tax calculation reference exists");
+
+    w.stripe.failRecordTax = true;
+    try {
+      const completed = stripeEvent("checkout.session.completed", sessionObject({
+        checkoutId: ck.id, orgId, sessionId: ck.stripeSessionId!,
+        amountTotal: Number(ck.totalMinor! - ck.giftCardMinor), paymentIntent: `pi_pend_sale_${randomUUID().slice(0, 8)}`, email: "pending-sale@example.com",
+      }));
+      await deliver(w.app, orgId, completed);
+    } finally {
+      w.stripe.failRecordTax = false;
+    }
+    const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, ck.id)));
+    const [ckPending] = await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, ck.id)));
+    assert.equal(ckPending.taxTransactionId, null, "sale transaction is still pending");
+    const dbLines = await w.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+    assert.ok(dbLines.every((l) => Boolean(l.taxReference)), "local tax references exist on every line");
+    const ordB = dbLines.find((l) => l.variantId === exemptVariant.id)!;
+
+    await w.ok("POST", `/orders/${order.id}/refunds`, {
+      refundLineItems: [{ lineItemId: ordB.id, quantity: 1 }],
+      reason: "Refund exempt item while sale is pending",
+    }, 201);
+    const [flaggedPending] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+    assert.ok(flaggedPending.attentionReason?.split("; ").includes(TAX_SPLIT_FLAG), String(flaggedPending.attentionReason));
+    const pendingAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, flaggedPending), { orgId });
+    assert.deepEqual(pendingAssessment, { verified: false, status: "estimated", reason: "mixed_taxable_and_exempt" });
+
+    await w.db.update(checkouts).set({ taxTransactionId: "tax_sale_manual_commit" }).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, ck.id)));
+    const noRevAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, flaggedPending), { orgId });
+    assert.equal(noRevAssessment.verified, false);
+    assert.equal(noRevAssessment.status, "estimated");
+
+    const refRows = await w.db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order.id)));
+    for (const r of refRows) {
+      await w.db.update(refunds).set({
+        taxReversalId: `tax_rev_flat_${r.id}`,
+        taxReversalLegs: [{ sourceEditId: null, transaction: "tax_sale_manual_commit", reversalId: `tax_rev_flat_${r.id}`, amountMinor: r.amountMinor.toString() }],
+      }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
+    }
+    const flatAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, flaggedPending), { orgId });
+    assert.equal(flatAssessment.verified, false);
+
+    for (const r of refRows) {
+      await w.db.update(refunds).set({
+        taxReversalLegs: [{
+          sourceEditId: null,
+          transaction: "tax_sale_manual_commit",
+          reversalId: `tax_rev_bad_${r.id}`,
+          amountMinor: r.amountMinor.toString(),
+          lines: [{ reference: ordB.taxReference!, amountMinor: Number(r.amountMinor) - 50, taxMinor: 50 }],
+        }],
+      }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
+    }
+    const mismatchAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, flaggedPending), { orgId });
+    assert.equal(mismatchAssessment.verified, false);
+
+    for (const r of refRows) {
+      await w.db.update(refunds).set({
+        taxReversalId: `tax_rev_exact_${r.id}`,
+        taxReversalLegs: [{
+          sourceEditId: null,
+          transaction: "tax_sale_manual_commit",
+          reversalId: `tax_rev_exact_${r.id}`,
+          amountMinor: r.amountMinor.toString(),
+          lines: [{ reference: ordB.taxReference!, amountMinor: Number(r.amountMinor), taxMinor: 0 }],
+        }],
+      }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
+    }
+    const reconciled = await withTx(w.db, async (tx) => {
+      const [locked] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).for("update");
+      return reconcileTaxSplitFlag(tx, locked);
+    }, { orgId });
+    assert.deepEqual(reconciled, { verified: true, status: "verified", reason: "provider_per_line_reversals" });
+    const [cleared] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+    assert.equal(cleared.attentionReason, null);
   });
 
   test("quoteTender with store-credit tender also sends txcd_00000000 for the non-taxable sibling", async () => {

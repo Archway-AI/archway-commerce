@@ -43,6 +43,43 @@ describe("an answer is done, refused or unknown, and nothing else", () => {
     const o = classify(answer(202, { status: "pending_approval" }, { pending: { requestId: "r1", reason: "Needs an owner" } }));
     expect(o).toEqual({ kind: "pending", pending: { requestId: "r1", reason: "Needs an owner" } });
   });
+
+  test("HTTP 201 refund payloads classify by refund.status and never treat pending or failed as done", () => {
+    expect(classify(answer(201, { refund: { id: "rf_ok", status: "succeeded" } }))).toEqual({ kind: "done" });
+    expect(classify(answer(201, { refund: { id: "rf_legacy" } }))).toEqual({ kind: "done" });
+
+    for (const status of ["pending", "processing", "submitted_for_settlement", "unknown", null]) {
+      const outcome = classify(answer(201, { refund: { id: "rf_wait", status } }));
+      expect(outcome, String(status)).toEqual({
+        kind: "unknown",
+        why: "provider_pending",
+        detail: status ?? "unknown",
+      });
+      expect(keyAfter(outcome), String(status)).toBe("keep");
+    }
+
+    for (const status of ["failed", "cancelled", "canceled", "refused", "declined"]) {
+      const outcome = classify(answer(201, { refund: { id: "rf_bad", status } }));
+      expect(outcome.kind, status).toBe("refused");
+      expect(keyAfter(outcome), status).toBe("replace");
+    }
+
+    expect(classify(answer(202, { status: "pending_approval", approvalId: "apr-9", reason: "Over limit" }))).toEqual({
+      kind: "pending",
+      pending: { requestId: "apr-9", reason: "Over limit" },
+    });
+
+    // Non-refund responses with a top-level status field stay done.
+    expect(classify(answer(201, { id: "ord_1", status: "pending" }))).toEqual({ kind: "done" });
+  });
+
+  test("provider_pending unknownText explains the refund is pending at the provider and not settled", () => {
+    const text = unknownText("the refund", "provider_pending", "submitted_for_settlement");
+    expect(text).toContain("submitted for settlement");
+    expect(text).toContain("has not settled yet");
+    expect(text).toContain("Payment reconciliation");
+    expect(text).not.toMatch(/failed|did not go through|\.\./i);
+  });
 });
 
 describe("while an earlier try is unknown, only the engine's answer about that request settles it (LOOPFIX4)", () => {

@@ -1492,6 +1492,12 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       from refund_groups f
       join base.cm__orders o on o.org_id = ${orgId} and o.id = f.order_id
       left join lateral (
+        select count(*)::int as line_count
+        from base.cm__order_lines l
+        where l.org_id = o.org_id and l.order_id = o.id
+          and l.added_by_edit_id is null and l.added_by_return_id is null
+      ) olo on true
+      left join lateral (
         select
           count(*)::int as line_count,
           coalesce(sum(rl.tax_minor), 0)::bigint as line_tax_sum,
@@ -1584,7 +1590,7 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
     report: "tax_liability", ...r, money: "minor_units",
     basisSource,
     unclassifiedSalesMinor,
-    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include recorded taxed lines and shipping, net of taxable refunds and signed order edits. Historical orders without persisted line-level tax are tracked separately in unclassifiedSalesMinor rather than inferred from current catalog settings. Refunded tax includes signed order edit adjustments.",
+    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include recorded taxed lines and shipping, net of taxable refunds and signed order edits. Historical orders without persisted line-level tax (including line-less historical orders) are tracked separately in unclassifiedSalesMinor rather than inferred from current catalog settings. Refunded tax includes signed order edit adjustments.",
     rows,
     totals,
   };

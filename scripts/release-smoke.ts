@@ -37,6 +37,7 @@ type Cart = {
   id: string;
   checkoutUrl: string;
   totalQuantity: number;
+  cost?: { totalAmount: Money } | null;
   discountCodes?: { code: string; applicable: boolean }[] | null;
   appliedGiftCards?: { lastCharacters: string; amountUsed: Money; balance?: Money | null }[] | null;
 };
@@ -107,11 +108,27 @@ export function extractOrderName(html: string): string | null {
 }
 
 const SCALE = 1_000_000n;
+const ZERO_DECIMAL = new Set(["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF"]);
+const THREE_DECIMAL = new Set(["BHD", "JOD", "KWD", "OMR", "TND"]);
+
+function currencyDecimals(currencyCode: string): number {
+  const code = currencyCode.trim().toUpperCase();
+  if (ZERO_DECIMAL.has(code)) return 0;
+  if (THREE_DECIMAL.has(code)) return 3;
+  return 2;
+}
 
 function toMicros(amount: string): bigint {
   const m = /^(\d+)(?:\.(\d{1,6}))?$/.exec(amount.trim());
   if (!m) throw new Error(`not a money amount: ${JSON.stringify(amount)}`);
   return BigInt(m[1]!) * SCALE + BigInt((m[2] ?? "").padEnd(6, "0"));
+}
+
+function minorToMicros(minor: string, currencyCode: string): bigint {
+  const trimmed = minor.trim();
+  if (!/^\d+$/.test(trimmed)) throw new Error(`not a minor-unit amount: ${JSON.stringify(minor)}`);
+  const decimals = currencyDecimals(currencyCode);
+  return BigInt(trimmed) * (10n ** BigInt(6 - decimals));
 }
 
 function fail(message: string): never {
@@ -123,6 +140,7 @@ function describe(value: unknown): string {
 }
 
 const CART_FIELDS = `id checkoutUrl totalQuantity
+  cost { totalAmount { amount currencyCode } }
   discountCodes { code applicable }
   appliedGiftCards { lastCharacters amountUsed { amount currencyCode } balance { amount currencyCode } }`;
 
@@ -161,8 +179,10 @@ type Flow = {
   orgId?: string;
   cartId?: string;
   country?: string;
+  catalogCurrency?: string;
   variantId?: string;
   giftCardLastChars?: string;
+  giftCardApplied?: Money;
   giftCardId?: string;
   checkoutUrl?: string;
   form?: ConfirmationForm;
@@ -295,13 +315,21 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     }>(CATALOG_QUERY);
     const country = data.shop.paymentSettings?.countryCode?.trim().toUpperCase();
     if (!country) fail("shop has no paymentSettings.countryCode");
-    const candidates = data.products.nodes.flatMap((p) => p.variants.nodes.map((v) => ({ ...v, product: p.title, price: Number(v.price.amount) })))
+    const candidates = data.products.nodes.flatMap((p) => p.variants.nodes.map((v) => ({
+      ...v,
+      product: p.title,
+      price: Number(v.price.amount),
+      currencyCode: v.price.currencyCode,
+    })))
       .filter((v) => v.availableForSale && Number.isFinite(v.price) && v.price > 0 && v.price <= MAX_VARIANT_PRICE)
       .sort((a, b) => a.price - b.price);
     const pick = candidates[0] ?? fail(`no available variant priced between 0 and ${MAX_VARIANT_PRICE}; seed the demo shop`);
+    const catalogCurrency = pick.currencyCode.trim().toUpperCase();
+    if (!catalogCurrency) fail("picked variant has no price currencyCode");
     flow.country = country;
+    flow.catalogCurrency = catalogCurrency;
     flow.variantId = pick.id;
-    return `${data.products.nodes.length} products, picked "${pick.product}" at ${pick.price} (${country})`;
+    return `${data.products.nodes.length} products, picked "${pick.product}" at ${pick.price} ${catalogCurrency} (${country})`;
   });
 
   step("cart-create", false, async () => {
@@ -326,21 +354,53 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     return `${options.discountCode} applied`;
   });
 
-  step("cart-gift-card", false, async () => {
-    const cart = await mutate("cartGiftCardCodesUpdate", `mutation SmokeGift($cartId: ID!, $codes: [String!]!) { cartGiftCardCodesUpdate(cartId: $cartId, giftCardCodes: $codes) { cart { ${CART_FIELDS} } userErrors { field message } } }`,
-      { cartId: flow.cartId, codes: [options.giftCardCode] });
+  const validateAppliedGiftCard = (cart: Cart, expectedCurrency: string): { lastCharacters: string; amountUsed: Money } => {
     const tail = options.giftCardCode.toUpperCase();
     const card = cart.appliedGiftCards?.find((g) => g.lastCharacters.length > 0 && tail.endsWith(g.lastCharacters.toUpperCase()));
     if (!card) fail(`gift card ${options.giftCardCode} not applied`);
-    if (!(Number(card.amountUsed.amount) > 0)) fail(`gift card ${options.giftCardCode} applied ${card.amountUsed.amount}, expected more than 0`);
+    const usedCurrency = card.amountUsed.currencyCode.trim().toUpperCase();
+    if (usedCurrency !== expectedCurrency) {
+      fail(`gift card ${options.giftCardCode} applied currency ${usedCurrency} does not match cart currency ${expectedCurrency}`);
+    }
+    if (toMicros(card.amountUsed.amount) <= 0n) {
+      fail(`gift card ${options.giftCardCode} applied ${card.amountUsed.amount} ${usedCurrency}, expected more than 0`);
+    }
+    if (card.balance) {
+      const balanceCurrency = card.balance.currencyCode.trim().toUpperCase();
+      if (balanceCurrency !== expectedCurrency) {
+        fail(`gift card ${options.giftCardCode} balance currency ${balanceCurrency} does not match cart currency ${expectedCurrency}`);
+      }
+    }
+    if (cart.cost?.totalAmount) {
+      const dueCurrency = cart.cost.totalAmount.currencyCode.trim().toUpperCase();
+      if (dueCurrency !== expectedCurrency) {
+        fail(`cart totalAmount currency ${dueCurrency} does not match cart currency ${expectedCurrency}`);
+      }
+      if (toMicros(cart.cost.totalAmount.amount) !== 0n) {
+        fail(`cart still has ${cart.cost.totalAmount.amount} ${dueCurrency} due after applying gift card ${options.giftCardCode}`);
+      }
+    }
+    return { lastCharacters: card.lastCharacters, amountUsed: card.amountUsed };
+  };
+
+  step("cart-gift-card", false, async () => {
+    const expectedCurrency = flow.catalogCurrency ?? fail("no catalog currency");
+    const cart = await mutate("cartGiftCardCodesUpdate", `mutation SmokeGift($cartId: ID!, $codes: [String!]!) { cartGiftCardCodesUpdate(cartId: $cartId, giftCardCodes: $codes) { cart { ${CART_FIELDS} } userErrors { field message } } }`,
+      { cartId: flow.cartId, codes: [options.giftCardCode] });
+    const card = validateAppliedGiftCard(cart, expectedCurrency);
     flow.giftCardLastChars = card.lastCharacters;
+    flow.giftCardApplied = card.amountUsed;
     return `gift card ...${card.lastCharacters} applied ${card.amountUsed.amount} ${card.amountUsed.currencyCode}`;
   });
 
   step("cart-buyer", false, async () => {
     const country = flow.country ?? fail("no country");
+    const expectedCurrency = flow.catalogCurrency ?? fail("no catalog currency");
     const cart = await mutate("cartBuyerIdentityUpdate", `mutation SmokeBuyer($cartId: ID!, $buyerIdentity: CartBuyerIdentityInput!) { cartBuyerIdentityUpdate(cartId: $cartId, buyerIdentity: $buyerIdentity) { cart { ${CART_FIELDS} } userErrors { field message } } }`,
       { cartId: flow.cartId, buyerIdentity: { email: BUYER_EMAIL, countryCode: country, deliveryAddressPreferences: [{ deliveryAddress: addressFor(country) }] } });
+    const card = validateAppliedGiftCard(cart, expectedCurrency);
+    flow.giftCardLastChars = card.lastCharacters;
+    flow.giftCardApplied = card.amountUsed;
     let url: URL;
     try { url = new URL(cart.checkoutUrl); } catch { fail(`checkoutUrl is not a URL: ${describe(cart.checkoutUrl)}`); }
     if (url.protocol !== "http:" && url.protocol !== "https:") fail(`checkoutUrl protocol ${url.protocol}`);
@@ -428,13 +488,20 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (restRes.status !== 200) fail(`GET /admin/v1/orgs/${orgId}/orders/${orderNumber} answered HTTP ${restRes.status}`);
     const restBody = await getJson(restRes, `GET order ${orderNumber}`) as {
       order?: { id?: string; legacyId?: string; name?: string };
-      paymentTransactions?: { provider?: string; giftCardId?: string | null }[];
+      paymentTransactions?: {
+        provider?: string;
+        giftCardId?: string | null;
+        kind?: string;
+        status?: string;
+        amountMinor?: string | number;
+        currency?: string;
+      }[];
     };
     const restOrder = restBody.order ?? fail(`REST order lookup for ${wanted} returned no order`);
     if (restOrder.name !== wanted) fail(`REST order lookup returned ${describe(restOrder.name)}, expected ${wanted}`);
     const refId = restOrder.legacyId ?? restOrder.id ?? fail(`REST order ${wanted} has neither legacyId nor id`);
     const orderGid = refId.startsWith("gid://") ? refId : `gid://shopify/Order/${refId}`;
-    const gcTx = restBody.paymentTransactions?.find((tx) => tx.provider === "gift_card" && typeof tx.giftCardId === "string" && tx.giftCardId.length > 0);
+    const gcTx = restBody.paymentTransactions?.find((tx) => tx.provider === "gift_card" && (tx.kind === undefined || tx.kind === "sale"));
     if (gcTx?.giftCardId) flow.giftCardId = gcTx.giftCardId;
 
     const data = await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id: orderGid });
@@ -446,7 +513,32 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     flow.financialStatus = status;
     if (status !== "PAID") fail(`order ${wanted} displayFinancialStatus=${status}, expected PAID`);
     const total = found.totalPriceSet?.shopMoney ?? fail(`order ${wanted} lacks totalPriceSet.shopMoney`);
-    if (toMicros(total.amount) <= 0n) fail(`order ${wanted} totalPriceSet is ${total.amount}`);
+    const orderCurrency = total.currencyCode.trim().toUpperCase();
+    const orderTotalMicros = toMicros(total.amount);
+    if (orderTotalMicros <= 0n) fail(`order ${wanted} totalPriceSet is ${total.amount}`);
+    const applied = flow.giftCardApplied ?? fail("no storefront gift card application recorded");
+    const appliedCurrency = applied.currencyCode.trim().toUpperCase();
+    if (appliedCurrency !== orderCurrency) {
+      fail(`gift card applied currency ${appliedCurrency} does not match order currency ${orderCurrency}`);
+    }
+    if (toMicros(applied.amount) !== orderTotalMicros) {
+      fail(`gift card applied amount ${applied.amount} ${appliedCurrency} does not equal order total ${total.amount} ${orderCurrency}`);
+    }
+    if (restBody.paymentTransactions !== undefined) {
+      if (!gcTx) fail(`order ${wanted} has no gift_card sale transaction`);
+      if (gcTx.status !== undefined && gcTx.status !== "succeeded") {
+        fail(`order ${wanted} gift_card transaction status=${describe(gcTx.status)}, expected succeeded`);
+      }
+      if (gcTx.currency !== undefined && gcTx.currency.trim().toUpperCase() !== orderCurrency) {
+        fail(`order ${wanted} gift_card transaction currency ${gcTx.currency} does not match order currency ${orderCurrency}`);
+      }
+      if (gcTx.amountMinor !== undefined) {
+        const txMicros = minorToMicros(String(gcTx.amountMinor), orderCurrency);
+        if (txMicros !== orderTotalMicros) {
+          fail(`order ${wanted} gift_card debit ${gcTx.amountMinor} minor does not equal order total ${total.amount} ${orderCurrency}`);
+        }
+      }
+    }
     flow.orderTotal = total;
     return `${wanted} found by id ${found.id}, PAID (${total.amount} ${total.currencyCode})`;
   });
@@ -497,6 +589,10 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       }
 
       const after = (await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id })).order ?? fail("order not readable after refund");
+      if (after.displayFinancialStatus !== "REFUNDED") {
+        fail(`order ${flow.orderName ?? id} displayFinancialStatus=${describe(after.displayFinancialStatus)} after full refund, expected REFUNDED`);
+      }
+      flow.financialStatus = after.displayFinancialStatus;
       const afterCurrency = after.totalRefundedSet.shopMoney.currencyCode.trim().toUpperCase();
       if (afterCurrency !== orderCurrency) fail(`order totalRefundedSet currency ${afterCurrency} does not match order currency ${orderCurrency}`);
       const delta = toMicros(after.totalRefundedSet.shopMoney.amount) - toMicros(before.totalRefundedSet.shopMoney.amount);
@@ -510,7 +606,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       if (cardDelta !== expectedTotalMicros) {
         fail(`gift card balance moved by ${Number(cardDelta) / 1e6} ${afterCardCurrency}, expected restoration of ${Number(expectedTotalMicros) / 1e6} ${orderCurrency}`);
       }
-      return `refunded ${refundMoney.amount} ${refundCurrency}, order delta ${Number(delta) / 1e6}, gift card ...${giftCardAfter.lastCharacters} restored by ${Number(cardDelta) / 1e6} ${afterCardCurrency}`;
+      return `refunded ${refundMoney.amount} ${refundCurrency}, order delta ${Number(delta) / 1e6}, status REFUNDED, gift card ...${giftCardAfter.lastCharacters} restored by ${Number(cardDelta) / 1e6} ${afterCardCurrency}`;
     });
   }
 

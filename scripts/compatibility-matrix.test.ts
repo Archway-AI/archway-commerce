@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CATEGORIES, buildCompatibilityMatrix } from "./generate-compatibility-matrix.ts";
+import { graphql } from "graphql";
+import { adminGraphqlSchema } from "../src/admin-graphql/schema.ts";
+import { CATEGORIES, buildCompatibilityMatrix, probeAdminEnumArgumentRefusals } from "./generate-compatibility-matrix.ts";
 import type { Matrix } from "./generate-compatibility-matrix.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,6 +89,92 @@ describe("compatibility matrix", () => {
     const cartCreate = fieldOf("Storefront", "cartCreate");
     assert.equal(cartCreate?.category, "conditionally_supported");
     assert.match(cartCreate?.detail ?? "", /sourceName/);
+
+    const productVariants = fieldOf("Admin GraphQL", "productVariants");
+    assert.equal(productVariants?.category, "conditionally_supported");
+    assert.match(productVariants?.detail ?? "", /CREATED_AT/);
+
+    const translatableResources = fieldOf("Admin GraphQL", "translatableResources");
+    assert.equal(translatableResources?.category, "conditionally_supported");
+    assert.match(translatableResources?.detail ?? "", /BLOG/);
+
+    for (const root of [
+      "productVariantsCount",
+      "metafieldDefinitions",
+      "savedSearchCreate",
+      "customerSegmentMembers",
+      "subscriptionBillingCycleBulkCharge",
+      "inventoryShipmentMarkInTransit",
+      "fulfillmentCreate",
+      "tagsAdd",
+      "tagsRemove",
+      "discountCodeFreeShippingCreate",
+    ]) {
+      assert.equal(fieldOf("Admin GraphQL", root)?.category, "conditionally_supported", root);
+    }
+  });
+
+  it("matches runtime Admin GraphQL enum argument refusals for productVariants(sortKey: CREATED_AT) and translatableResources(resourceType: BLOG)", async () => {
+    const findings = await probeAdminEnumArgumentRefusals();
+    const byRoot = new Map(findings.map((f) => [f.root, f]));
+
+    const pvFinding = byRoot.get("productVariants");
+    assert.ok(pvFinding, "enum probe must detect productVariants sortKey refusals");
+    assert.equal(pvFinding.arg, "sortKey");
+    assert.ok(pvFinding.refusedValues.includes("CREATED_AT"), `expected CREATED_AT in ${pvFinding.refusedValues.join(", ")}`);
+
+    const trFinding = byRoot.get("translatableResources");
+    assert.ok(trFinding, "enum probe must detect translatableResources resourceType refusals");
+    assert.equal(trFinding.arg, "resourceType");
+    assert.ok(trFinding.refusedValues.includes("BLOG"), `expected BLOG in ${trFinding.refusedValues.join(", ")}`);
+
+    for (const finding of findings) {
+      const entry = matrix.fields.find((f) => f.surface === "Admin GraphQL" && f.name === finding.root);
+      assert.equal(entry?.category, "conditionally_supported", `runtime-refused root ${finding.root} must be conditionally_supported`);
+    }
+
+    const schema = await adminGraphqlSchema();
+    const sentinelDb: unknown = new Proxy(function () {}, {
+      get(_target, prop) {
+        if (prop === "then") return (_resolve: unknown, reject: (err: unknown) => void) => reject(new Error("SENTINEL_DB"));
+        return sentinelDb;
+      },
+      apply() {
+        return sentinelDb;
+      },
+    });
+    const ctx = () => ({
+      db: sentinelDb,
+      orgId: "00000000-0000-4000-8000-000000000001",
+      credential: {
+        sharedToken: false,
+        scopes: [],
+        actor: { id: "test", kind: "person", display: "Test", role: "owner", orgId: "00000000-0000-4000-8000-000000000001" },
+      },
+      canReadPii: true,
+      memo: new Map(),
+      governanceEvents: [],
+      runtime: {},
+      hono: { req: { header: () => undefined } },
+    });
+
+    const variantsRes = await graphql({
+      schema,
+      source: "query { productVariants(first: 1, sortKey: CREATED_AT) { nodes { id } } }",
+      contextValue: ctx(),
+    });
+    assert.equal(variantsRes.errors?.length, 1);
+    assert.equal(variantsRes.errors?.[0]?.extensions?.code, "BAD_USER_INPUT");
+    assert.match(variantsRes.errors?.[0]?.message ?? "", /Unsupported variant sort key: CREATED_AT/);
+
+    const translationsRes = await graphql({
+      schema,
+      source: "query { translatableResources(first: 1, resourceType: BLOG) { nodes { resourceId } } }",
+      contextValue: ctx(),
+    });
+    assert.equal(translationsRes.errors?.length, 1);
+    assert.equal(translationsRes.errors?.[0]?.extensions?.code, "BAD_USER_INPUT");
+    assert.match(translationsRes.errors?.[0]?.message ?? "", /Translations for BLOG are unavailable/);
   });
 
   it("lists the API version aliases", () => {

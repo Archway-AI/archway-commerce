@@ -28,6 +28,8 @@ export default async function PaymentReconciliationPage() {
         <ReconciliationQueue
           initialItems={res.data.items}
           initialCounts={res.data.counts}
+          initialWorkerHealth={res.data.workerHealth ?? null}
+          initialNextCursor={res.data.nextCursor ?? null}
           timeZone={timeZone}
         />
       ) : (

@@ -321,38 +321,71 @@ jobs:
         run: |
           set -euo pipefail
           repo="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}"
+          tag_list=()
           tags=()
           while IFS= read -r tag; do
-            [[ -n "$tag" ]] && tags+=(-t "$tag")
+            if [[ -n "$tag" ]]; then
+              tag_list+=("$tag")
+              tags+=(-t "$tag")
+            fi
           done <<< "$DOCKER_METADATA_TAGS"
           if [[ "${#tags[@]}" -eq 0 ]]; then
             echo "Expected at least one image tag from docker/metadata-action" >&2
             exit 1
           fi
-          sources=()
           for digest_file in /tmp/digests/amd64 /tmp/digests/arm64; do
             if [[ ! -s "$digest_file" ]]; then
               echo "Missing expected digest file: $digest_file" >&2
               exit 1
             fi
-            digest=$(tr -d '[:space:]' < "$digest_file")
-            sources+=("${repo}@${digest}")
+          done
+          amd64_digest=$(tr -d '[:space:]' < /tmp/digests/amd64)
+          arm64_digest=$(tr -d '[:space:]' < /tmp/digests/arm64)
+          for digest in "$amd64_digest" "$arm64_digest"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected verified candidate digest: $digest" >&2
+              exit 1
+            fi
           done
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
             --annotation "index:org.opencontainers.image.version=${DOCKER_METADATA_VERSION}" \
             "${tags[@]}" \
-            "${sources[@]}"
+            "${repo}@${amd64_digest}" \
+            "${repo}@${arm64_digest}"
+          for tag in "${tag_list[@]}"; do
+            raw_manifest=$(docker buildx imagetools inspect --raw "$tag")
+            published_amd64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else empty end')
+            published_arm64=$(printf '%s' "$raw_manifest" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] | if length == 1 then .[0] else empty end')
+            if [[ "$published_amd64" != "$amd64_digest" ]]; then
+              echo "Published manifest ${tag} linux/amd64 digest (${published_amd64}) does not match verified candidate (${amd64_digest})" >&2
+              exit 1
+            fi
+            if [[ "$published_arm64" != "$arm64_digest" ]]; then
+              echo "Published manifest ${tag} linux/arm64 digest (${published_arm64}) does not match verified candidate (${arm64_digest})" >&2
+              exit 1
+            fi
+          done
           docker buildx imagetools inspect "${repo}:${DOCKER_METADATA_VERSION}"
 
   verify-prebuilt:
     needs: publish
     if: ${{ github.repository_owner == 'Archway-AI' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
         with:
@@ -362,27 +395,16 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - uses: actions/download-artifact@v8
-        with:
-          path: /tmp/digests/engine
-          pattern: digest-engine-*
-          merge-multiple: true
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: /tmp/digests/admin
-          pattern: digest-admin-*
-          merge-multiple: true
-
       - name: Generate credentials for this run
         env:
           PUBLISHED_IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           if [[ ! "$PUBLISHED_IMAGE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
             echo "Expected a valid published image tag from publish.outputs.image_tag, got '$PUBLISHED_IMAGE_TAG'" >&2
             exit 1
           fi
-          echo "Verifying published prebuilt images for tag: $PUBLISHED_IMAGE_TAG"
+          echo "Verifying published prebuilt images for tag: $PUBLISHED_IMAGE_TAG ($PLATFORM)"
           (
             umask 077
             : > .env
@@ -405,6 +427,8 @@ jobs:
           )
 
       - name: Pull published prebuilt images anonymously
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           docker logout ghcr.io
@@ -414,6 +438,8 @@ jobs:
           grep -Fxq "ghcr.io/archway-ai/archway-commerce:$COMMERCE_IMAGE_TAG" <<< "$images"
           grep -Fxq "ghcr.io/archway-ai/archway-commerce-admin:$COMMERCE_IMAGE_TAG" <<< "$images"
           docker compose -f docker-compose.prebuilt.yml pull
+          test "$(docker image inspect --format '{{.Architecture}}' "ghcr.io/archway-ai/archway-commerce:$COMMERCE_IMAGE_TAG")" = "$ARCH"
+          test "$(docker image inspect --format '{{.Architecture}}' "ghcr.io/archway-ai/archway-commerce-admin:$COMMERCE_IMAGE_TAG")" = "$ARCH"
 
       - name: Bootstrap database and seed the quickstart shop
         run: |
@@ -462,7 +488,39 @@ jobs:
           printf '%s\n' "$doctor_json"
           printf '%s' "$doctor_json" | jq -e '.ok == true and all(.checks[]; .status != "warn" and .status != "fail")' > /dev/null
 
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose -f docker-compose.prebuilt.yml ps -a
+          docker compose -f docker-compose.prebuilt.yml logs --no-color --tail 200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans
+
+  publish-summary:
+    needs: [publish, verify-prebuilt]
+    if: ${{ github.repository_owner == 'Archway-AI' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests/engine
+          pattern: digest-engine-*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests/admin
+          pattern: digest-admin-*
+          merge-multiple: true
+
       - name: Publish multi-arch digest summary
+        env:
+          COMMERCE_IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
         run: |
           set -euo pipefail
           engine_amd64=$(tr -d '[:space:]' < /tmp/digests/engine/amd64)
@@ -480,20 +538,11 @@ jobs:
             echo ""
             echo "- Tag: \`${COMMERCE_IMAGE_TAG}\`"
             echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Anonymous GHCR pull: verified (\`docker logout ghcr.io\` + \`docker compose -f docker-compose.prebuilt.yml pull\`)"
+            echo "- Manifest child digests: verified via \`docker buildx imagetools inspect --raw\` against candidate digests"
+            echo "- Anonymous GHCR pull: verified on \`linux/amd64\` (\`ubuntu-latest\`) and \`linux/arm64\` (\`ubuntu-24.04-arm\`) after \`docker logout ghcr.io\`"
             echo ""
             echo "| Image | linux/amd64 | linux/arm64 |"
             echo "| --- | --- | --- |"
             echo "| \`ghcr.io/archway-ai/archway-commerce\` | \`${engine_amd64}\` | \`${engine_arm64}\` |"
             echo "| \`ghcr.io/archway-ai/archway-commerce-admin\` | \`${admin_amd64}\` | \`${admin_arm64}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Container logs
-        if: failure()
-        run: |
-          docker compose -f docker-compose.prebuilt.yml ps -a
-          docker compose -f docker-compose.prebuilt.yml logs --no-color --tail 200
-
-      - name: Stop the stack
-        if: always()
-        run: docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans

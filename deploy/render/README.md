@@ -155,8 +155,8 @@ Both options drive the full route list in [vercel.json](../../vercel.json), incl
 
 | Route | Purpose |
 | --- | --- |
-| `POST /internal/cron/replay-stripe-events` | Replays failed Stripe webhooks and polls pending PayPal and Braintree settlement and refund operations (`provider-replay-worker.ts`). |
-| `POST /internal/cron/sweep-checkouts` | Releases expired checkout inventory holds and reconciles open Stripe sessions. |
+| `POST /internal/cron/replay-stripe-events` | Replays failed Stripe webhooks, polls pending PayPal settlement and refund operations (`provider-replay-worker.ts`), and runs scheduled fraud and landed-cost sweeps. |
+| `POST /internal/cron/sweep-checkouts` | Releases expired checkout inventory holds, reconciles open Stripe sessions, and runs the scheduled Braintree transaction poller (`pollBraintreeTransactions` in `src/ops/cron.ts`), MIT cycles, and gateway batch sync. |
 | `POST /internal/cron/sweep-tax` | Retries pending tax commits and reversals. |
 | `POST /internal/cron/reconcile-stripe` | Reconciles Stripe sessions, charges, and refunds against local order records. |
 | `POST /internal/webhooks/deliver` | Fans out and delivers signed Shopify-compatible subscriber webhooks. |
@@ -167,6 +167,8 @@ After the first scheduler deploy, verify bearer authentication and response code
 
 ```sh
 curl -fsS -X POST "${COMMERCE_API_URL}/internal/cron/replay-stripe-events" \
+  -H "Authorization: Bearer ${CRON_SECRET}"
+curl -fsS -X POST "${COMMERCE_API_URL}/internal/cron/sweep-checkouts" \
   -H "Authorization: Bearer ${CRON_SECRET}"
 curl -fsS -X POST "${COMMERCE_API_URL}/internal/webhooks/deliver" \
   -H "Authorization: Bearer ${CRON_SECRET}"

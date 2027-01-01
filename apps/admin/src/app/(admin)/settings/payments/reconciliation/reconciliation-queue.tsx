@@ -19,15 +19,21 @@ import {
   KIND_LABELS,
   PROVIDER_LABELS,
   RESOLUTION_OPTIONS,
+  SETTLEMENT_STAGE_META,
   STATE_META,
   buildResolutionPayload,
+  decrementReconciliationCounts,
   defaultResolutionFor,
+  fetchReconciliationPage,
   filterReconciliationItems,
   formatReconciliationAmount,
   kindLabel,
+  mergeReconciliationPages,
   providerLabel,
   recomputeReconciliationCounts,
   resolveReconciliationOperation,
+  settlementStageOf,
+  workerHealthTone,
   type ReconciliationCounts,
   type ReconciliationFilters,
   type ReconciliationItem,
@@ -35,6 +41,7 @@ import {
   type ReconciliationProvider,
   type ReconciliationResolution,
   type ReconciliationState,
+  type ReconciliationWorkerHealth,
   type ResolveReconciliationResponse,
 } from "./reconciliation.ts";
 
@@ -43,15 +50,23 @@ const INPUT = "w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg
 export function ReconciliationQueue({
   initialItems,
   initialCounts,
+  initialWorkerHealth = null,
+  initialNextCursor = null,
   timeZone,
 }: {
   initialItems: ReconciliationItem[];
   initialCounts: ReconciliationCounts;
+  initialWorkerHealth?: ReconciliationWorkerHealth | null;
+  initialNextCursor?: string | null;
   timeZone?: string;
 }) {
   const router = useRouter();
   const [items, setItems] = useState<ReconciliationItem[]>(initialItems);
   const [counts, setCounts] = useState<ReconciliationCounts>(initialCounts);
+  const [workerHealth, setWorkerHealth] = useState<ReconciliationWorkerHealth | null>(initialWorkerHealth);
+  const [nextCursor, setNextCursor] = useState<string | null>(initialNextCursor);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [filters, setFilters] = useState<ReconciliationFilters>({
     provider: "all",
     state: "all",
@@ -77,6 +92,15 @@ export function ReconciliationQueue({
     return buildResolutionPayload(activeItem, { resolution, providerReferenceId, reason });
   }, [activeItem, resolution, providerReferenceId, reason]);
 
+  const awaitingOrderCount = useMemo(() => {
+    if (typeof counts.unsettledConfirmed === "number") return counts.unsettledConfirmed;
+    return items.filter((it) => settlementStageOf(it) === "provider_confirmed_awaiting_order").length;
+  }, [counts.unsettledConfirmed, items]);
+
+  const showAwaitingOrderStat =
+    typeof counts.unsettledConfirmed === "number" ||
+    items.some((it) => it.state === "unsettled_confirmed");
+
   function openResolveDialog(item: ReconciliationItem) {
     const initialRes = defaultResolutionFor(item);
     setActiveItem(item);
@@ -94,6 +118,27 @@ export function ReconciliationQueue({
     if (submitting) return;
     setActiveItem(null);
     setDialogError(null);
+  }
+
+  async function handleLoadMore() {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const result = await fetchReconciliationPage({ cursor: nextCursor });
+      if (!result.ok) {
+        setLoadMoreError(result.error);
+        return;
+      }
+      setItems((prev) => mergeReconciliationPages(prev, result.data.items));
+      setCounts(result.data.counts);
+      setNextCursor(result.data.nextCursor ?? null);
+      if (result.data.workerHealth !== undefined) {
+        setWorkerHealth(result.data.workerHealth);
+      }
+    } finally {
+      setLoadingMore(false);
+    }
   }
 
   async function handleSubmitResolution(e: FormEvent) {
@@ -125,7 +170,11 @@ export function ReconciliationQueue({
 
       const nextItems = items.filter((it) => it.operationId !== activeItem.operationId);
       setItems(nextItems);
-      setCounts(recomputeReconciliationCounts(nextItems));
+      setCounts(
+        nextCursor
+          ? decrementReconciliationCounts(counts, activeItem.state)
+          : recomputeReconciliationCounts(nextItems),
+      );
       setReceipts((prev) => [result.data, ...prev]);
       setActiveItem(null);
       router.refresh();
@@ -136,12 +185,63 @@ export function ReconciliationQueue({
 
   return (
     <div className="space-y-5">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4" data-testid="reconciliation-counts">
+      <div
+        className={`grid gap-3 sm:grid-cols-2 ${showAwaitingOrderStat ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}
+        data-testid="reconciliation-counts"
+      >
         <StatCard label="Total open" value={formatInt(counts.total)} />
         <StatCard label="Needs manual resolution" value={formatInt(counts.needsManualResolution)} />
         <StatCard label="Reconciling" value={formatInt(counts.reconciling)} />
         <StatCard label="Outcome unknown" value={formatInt(counts.unknown)} />
+        {showAwaitingOrderStat && (
+          <StatCard
+            label="Provider confirmed · awaiting order"
+            value={formatInt(awaitingOrderCount)}
+            hint="Paid at provider, local order pending"
+          />
+        )}
       </div>
+
+      {workerHealth && (
+        <section
+          aria-label="Reconciliation worker health"
+          data-testid="reconciliation-worker-health"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-line bg-surface px-4 py-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-fg">Reconciliation worker</span>
+            {workerHealth.status && (
+              <StatusBadge label={workerHealth.status} tone={workerHealthTone(workerHealth.status)} />
+            )}
+          </div>
+          <dl className="flex flex-wrap items-center gap-x-5 gap-y-1 text-muted">
+            <div className="flex items-center gap-1.5">
+              <dt>Backlog:</dt>
+              <dd data-testid="reconciliation-worker-backlog" className="font-semibold tabular-nums text-fg">
+                {typeof workerHealth.backlogCount === "number" ? formatInt(workerHealth.backlogCount) : "-"}
+              </dd>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <dt>Oldest unresolved:</dt>
+              <dd data-testid="reconciliation-worker-oldest" className="font-medium text-fg">
+                {workerHealth.oldestUnresolvedAt
+                  ? formatDateTime(workerHealth.oldestUnresolvedAt, timeZone)
+                  : workerHealth.oldestUnresolvedAt === null
+                    ? "None"
+                    : "-"}
+              </dd>
+            </div>
+            {workerHealth.lastSuccessAt !== undefined && (
+              <div className="flex items-center gap-1.5">
+                <dt>Last sweep:</dt>
+                <dd data-testid="reconciliation-worker-last-sweep" className="font-medium text-fg">
+                  {workerHealth.lastSuccessAt ? formatDateTime(workerHealth.lastSuccessAt, timeZone) : "-"}
+                </dd>
+              </div>
+            )}
+          </dl>
+        </section>
+      )}
 
       {receipts.length > 0 && (
         <section
@@ -195,8 +295,10 @@ export function ReconciliationQueue({
             >
               <option value="all">All states</option>
               <option value="needs_manual_resolution">Needs manual resolution</option>
+              <option value="unsettled_confirmed">Provider confirmed · awaiting order</option>
               <option value="unknown">Outcome unknown</option>
               <option value="reconciling">Reconciling</option>
+              <option value="settled">Locally settled</option>
             </NativeSelect>
           </div>
           <div>
@@ -243,7 +345,7 @@ export function ReconciliationQueue({
               <thead>
                 <tr className="border-b border-line bg-surface-strong text-xs font-medium text-muted">
                   <th className="px-4 py-2.5">Operation</th>
-                  <th className="px-4 py-2.5">Order / Checkout</th>
+                  <th className="px-4 py-2.5">Order / Settlement</th>
                   <th className="px-4 py-2.5 text-right">Amount</th>
                   <th className="px-4 py-2.5">State</th>
                   <th className="min-w-56 px-4 py-2.5">Reason &amp; candidates</th>
@@ -254,6 +356,10 @@ export function ReconciliationQueue({
               <tbody className="divide-y divide-line">
                 {filteredItems.map((item) => {
                   const stateInfo = STATE_META[item.state] ?? { label: item.state, tone: "neutral" as const };
+                  const stage = settlementStageOf(item);
+                  const stageInfo = SETTLEMENT_STAGE_META[stage];
+                  const showExtraConfirmedBadge =
+                    stage === "provider_confirmed_awaiting_order" && item.state !== "unsettled_confirmed";
                   return (
                     <tr key={item.operationId} data-testid={`reconciliation-row-${item.operationId}`} className="align-top hover:bg-hover">
                       <td className="px-4 py-3">
@@ -268,21 +374,32 @@ export function ReconciliationQueue({
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-xs">
                         {item.orderId ? (
-                          <Link href={`/orders/${item.orderId}`} className="font-medium text-fg underline underline-offset-4">
-                            {item.orderNumber !== null ? `Order #${item.orderNumber}` : item.orderId}
-                          </Link>
+                          <div className="space-y-1">
+                            <Link href={`/orders/${item.orderId}`} className="block font-medium text-fg underline underline-offset-4">
+                              {item.orderNumber !== null ? `Order #${item.orderNumber}` : item.orderId}
+                            </Link>
+                            <StatusBadge label="Locally settled order" tone="success" />
+                          </div>
+                        ) : stage === "provider_confirmed_awaiting_order" ? (
+                          <span className="font-medium text-warning">Awaiting local order</span>
                         ) : (
                           <span className="text-muted">No order</span>
                         )}
                         {item.checkoutId && (
-                          <p className="mt-0.5 font-mono text-xs text-muted">{item.checkoutId}</p>
+                          <p className="mt-1 font-mono text-xs text-muted">{item.checkoutId}</p>
                         )}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3 text-right font-medium tabular-nums text-fg">
                         {formatReconciliationAmount(item.amountMinor, item.currency)}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-3">
-                        <StatusBadge label={stateInfo.label} tone={stateInfo.tone} />
+                      <td className="whitespace-nowrap px-4 py-3" data-testid={`reconciliation-stage-${item.operationId}`}>
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge label={stateInfo.label} tone={stateInfo.tone} />
+                          {showExtraConfirmedBadge && (
+                            <StatusBadge label={stageInfo.label} tone={stageInfo.tone} />
+                          )}
+                          <span className="text-xs text-muted">{stageInfo.shortLabel}</span>
+                        </div>
                       </td>
                       <td className="px-4 py-3 text-xs">
                         <p className="text-fg">{item.reason}</p>
@@ -317,6 +434,32 @@ export function ReconciliationQueue({
               </tbody>
             </table>
           </div>
+          {nextCursor && (
+            <div
+              data-testid="reconciliation-pagination"
+              className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3 text-xs"
+            >
+              <span className="text-muted tabular-nums">
+                Showing {formatInt(items.length)} of {formatInt(Math.max(counts.total, items.length))} operations
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {loadMoreError && (
+                  <span role="alert" data-testid="reconciliation-load-more-error" className="text-danger">
+                    {loadMoreError}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  data-testid="reconciliation-load-more"
+                  disabled={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                  className={BUTTON_SECONDARY}
+                >
+                  {loadingMore ? "Loading…" : "Load more"}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -342,6 +485,7 @@ export function ReconciliationQueue({
                     />
                   </div>
                   <p className="text-fg">{activeItem.reason}</p>
+                  <p className="text-muted">{SETTLEMENT_STAGE_META[settlementStageOf(activeItem)].description}</p>
                   {activeItem.providerOperationId && (
                     <p className="text-muted">Provider reference: <code className="font-mono text-fg">{activeItem.providerOperationId}</code></p>
                   )}

@@ -1,7 +1,52 @@
 // Step builders the suites share. Each returns an existing repository command; none of them reimplements a check.
+import { execFileSync } from "node:child_process";
 import { existsSync, globSync } from "node:fs";
 import { join } from "node:path";
 import type { Context, RunStep } from "../run.ts";
+
+export type BaseResolution = { ok: true; ref: string } | { ok: false; reason: string };
+
+const MISSING_BASE_REASON =
+  "Cannot resolve a default migration comparison base: no previous reachable v* tag, origin/main, or main ref was found. "
+  + "Pass --base <ref> (or --base-ref <ref>, or set VERIFY_BASE), or fetch tags/main (git fetch --tags origin main).";
+
+function gitOutput(repo: string, args: string[]): string | null {
+  try {
+    return execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function gitCommit(repo: string, ref: string): string | null {
+  const sha = gitOutput(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  return sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+}
+
+/**
+ * Resolves the default migration comparison base without hardcoding a stale branch name.
+ * Resolution order: latest reachable `v*` tag not pointing at HEAD -> `origin/main` -> `main`.
+ */
+export function tryResolveDefaultBase(repo: string): BaseResolution {
+  const head = gitCommit(repo, "HEAD");
+  const tagList = gitOutput(repo, ["-c", "versionsort.suffix=-", "tag", "--merged", "HEAD", "--sort=-v:refname", "v*"]);
+  if (tagList) {
+    for (const tag of tagList.split("\n").map((line) => line.trim()).filter(Boolean)) {
+      const tagCommit = gitCommit(repo, `refs/tags/${tag}`);
+      if (tagCommit && tagCommit !== head) return { ok: true, ref: tag };
+    }
+  }
+  if (gitCommit(repo, "refs/remotes/origin/main")) return { ok: true, ref: "origin/main" };
+  if (gitCommit(repo, "refs/heads/main")) return { ok: true, ref: "main" };
+  return { ok: false, reason: MISSING_BASE_REASON };
+}
+
+/** Resolves the default migration comparison base or throws an actionable error when no ref exists. */
+export function resolveDefaultBase(repo: string): string {
+  const resolved = tryResolveDefaultBase(repo);
+  if (!resolved.ok) throw new Error(resolved.reason);
+  return resolved.ref;
+}
 
 /** Creates the suite's database (or one of its parts) and loads every migration and tenant RLS: scripts/db-reset.sh, given the checked name. */
 export function resetDatabase(ctx: Context, part?: string): RunStep {
@@ -14,8 +59,24 @@ export function repoTests(ctx: Context, name: string, patterns: string[], part?:
   return { kind: "run", name, command: ["node", "scripts/test.ts", ...patterns], env: { DATABASE_URL: ctx.db(part).url }, timeoutMs: 90 * 60_000 };
 }
 
-export const migrationOrder = (ctx: Context): RunStep =>
-  ({ kind: "run", name: `migration order against ${ctx.options.baseRef}`, command: ["node", "scripts/check-migration-order.ts", ctx.options.baseRef] });
+export const migrationOrder = (ctx: Context): RunStep => {
+  const explicit = ctx.options.baseRef.trim();
+  if (explicit) {
+    return { kind: "run", name: `migration order against ${explicit}`, command: ["node", "scripts/check-migration-order.ts", explicit] };
+  }
+  const resolved = tryResolveDefaultBase(ctx.repo);
+  if (!resolved.ok) {
+    return {
+      kind: "run",
+      name: "migration order",
+      command: ["node", "scripts/check-migration-order.ts", "<missing-base>"],
+      required: true,
+      gate: true,
+      fail: resolved.reason,
+    };
+  }
+  return { kind: "run", name: `migration order against ${resolved.ref}`, command: ["node", "scripts/check-migration-order.ts", resolved.ref] };
+};
 
 export const moneyArithmetic: RunStep = { kind: "run", name: "check-money-arithmetic", command: ["node", "scripts/check-money-arithmetic.ts"] };
 
