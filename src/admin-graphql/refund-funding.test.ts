@@ -46,10 +46,10 @@ async function readBack(orderId: string, expected: Refund) {
 async function refund(input: object, key: string = randomUUID()) {
   const response = await world.app.request("/admin/api/2026-10/graphql.json", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": key },
-    body: JSON.stringify({ query: `mutation($input: RefundInput!) {
-      refundCreate(input:$input) { refund { ${fields} } userErrors { field message } }
-    }`, variables: { input } }),
+    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    body: JSON.stringify({ query: `mutation($input: RefundInput!, $key: String!) {
+      refundCreate(input: $input) @idempotent(key: $key) { refund { ${fields} } userErrors { field message } }
+    }`, variables: { input, key } }),
   });
   const body = await response.json() as {
     errors?: unknown[];

@@ -3,10 +3,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { outsideGit, REPO, scratchBase } from "./paths.ts";
+import { defaultFixtureRoot, outsideGit, REPO, scratchBase } from "./paths.ts";
 
 const scratch = mkdtempSync(join(scratchBase(), "oracle-paths-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -101,6 +101,15 @@ test("when git cannot answer, a path outside every repository is refused too (fa
   const r = checkWith(join(scratch, "plain", "out"), { PATH: "/nonexistent" });
   assert.equal(r.ok, false);
   assert.match(r.reason ?? "", /git could not/);
+});
+
+describe("defaultFixtureRoot uses ARCHWAY_ORACLE_DIR or a portable home-directory fallback", () => {
+  test("prefers ARCHWAY_ORACLE_DIR and never hardcodes a personal Projects directory", () => {
+    const fakeHome = join(scratch, "home-with-projects");
+    mkdirSync(join(fakeHome, "Projects"), { recursive: true });
+    assert.equal(defaultFixtureRoot(fakeHome, {}), join(fakeHome, "private-oracle"));
+    assert.equal(defaultFixtureRoot(fakeHome, { ARCHWAY_ORACLE_DIR: join(scratch, "custom-oracle") }), resolve(scratch, "custom-oracle"));
+  });
 });
 
 describe("round 4 P3: on a case-insensitive disk (macOS) a case variant of the repository path is the repository", () => {

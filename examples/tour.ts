@@ -1,6 +1,10 @@
 // End-to-end zero-key tour: probes Discovery and /ready, builds a Storefront cart with WELCOME10 and DEMO-GIFT-CARD-2026,
 // completes a $0 hosted checkout, and optionally verifies the order via Admin GraphQL when ARCHWAY_OWNER_KEY is set.
-// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts)
+// Pass --strict (or TOUR_STRICT=1) in release gates to fail closed if /ready is not HTTP 200 ok, $0 checkout is skipped
+// or returns no order number, or Admin GraphQL does not return that exact order.
+// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts [--strict])
+
+import { parseArgs } from "node:util";
 
 const DEFAULT_API_VERSION = "2026-10";
 const DEMO_DISCOUNT_CODE = "WELCOME10";
@@ -257,6 +261,15 @@ const ADMIN_ORDERS_QUERY = `query TourRecentOrders {
 }`;
 
 async function main(): Promise<void> {
+  const { values: cli } = parseArgs({
+    args: process.argv.slice(2),
+    options: { strict: { type: "boolean", default: false } },
+    strict: true,
+    allowPositionals: false,
+  });
+  const strictEnv = process.env.TOUR_STRICT?.trim().toLowerCase();
+  const strict = cli.strict || strictEnv === "1" || strictEnv === "true";
+
   const apiUrl = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
   const adminUrl = (process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
   const storefrontToken = process.env.ARCHWAY_STOREFRONT_TOKEN ?? "prototype-not-a-secret";
@@ -331,13 +344,13 @@ async function main(): Promise<void> {
   }
 
   const readyRes = await fetch(`${apiUrl}/ready`, { headers: { accept: "application/json" } });
-  if (readyRes.ok) {
+  if (readyRes.status === 200) {
     const ready = (await readyRes.json().catch(() => null)) as { ok?: boolean } | null;
-    if (ready && ready.ok === false) {
-      throw new Error("Engine readiness check returned ok=false. Check: docker compose logs app db");
+    if (strict ? ready?.ok !== true : ready?.ok === false) {
+      throw new Error("Engine readiness check did not return ok=true. Check: docker compose logs app db");
     }
     log("   Readiness     ok (PostgreSQL 18 + forced tenant RLS)");
-  } else if (readyRes.status === 404) {
+  } else if (readyRes.status === 404 && !strict) {
     log("   Readiness     skipped (older image tag without /ready)");
   } else {
     throw new Error(`GET /ready answered HTTP ${readyRes.status}. Check: docker compose logs app db`);
@@ -500,6 +513,9 @@ async function main(): Promise<void> {
   log(`   Thank-you URL ${thanksUrl}`);
 
   if (!ownerKey) {
+    if (strict) {
+      throw new Error("Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) to verify the placed order via Admin GraphQL");
+    }
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
     log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
     return;

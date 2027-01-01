@@ -321,9 +321,10 @@ describe("a renewal's shipping", () => {
             shipping: { fullRefund: true }, transactions: [{ amount: named.stated, kind: "REFUND" }] });
           if (res.status !== 201) refusal = await res.text();
         } else {
+          const key = randomUUIDv7();
           const res = await w.app.request(`/admin/api/${API_VERSION}/graphql.json`, { method: "POST",
-            headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": randomUUIDv7() },
-            body: JSON.stringify({ query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message } } }", variables: { input: {
+            headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": key },
+            body: JSON.stringify({ query: "mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message } } }", variables: { key, input: {
               orderId: adminGid("Order", order.legacyId), refundLineItems: [{ lineItemId: `gid://shopify/LineItem/${teeLine.id}`, quantity: 1 }], shipping: { fullRefund: true },
               transactions: [{ orderId: adminGid("Order", order.legacyId), amount: named.stated, kind: "REFUND", gateway: "stripe" }] } } }) });
           const json = await res.json() as { data?: { refundCreate?: { userErrors: unknown[] } }; errors?: unknown };

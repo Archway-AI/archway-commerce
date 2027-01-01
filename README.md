@@ -72,7 +72,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 
 | Metric | Measured result | Conditions |
 | --- | --- | --- |
-| Cold `./scripts/quickstart.sh --prebuilt` | `37.5 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR pull, warm `postgres:18`, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint |
+| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `37.5 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR app and admin pull with warm local `postgres:18`, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint. See the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`) |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop with lazy Admin GraphQL schema and lazy Wasm compilation |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7 with identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`) |
@@ -82,7 +82,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Run from the repository root:
 
 ```sh
-# Boot from prebuilt GHCR images without a local build (37.5 s on Apple Silicon)
+# Boot from prebuilt GHCR images without a local build (37.5 s on Apple Silicon with warm postgres:18; see docs/architecture.md#startup-timing-breakdown)
 ./scripts/quickstart.sh --prebuilt
 
 # Or build locally and boot the stack
@@ -184,7 +184,9 @@ See [all examples](examples/README.md) for setup and offline tests.
 
 ## Release status
 
-Public beta. Orders still use the established order, transaction, refund and edit tables. The append-only money ledger awaits cutover. See the [roadmap](ROADMAP.md).
+- **Public beta (`v0.1.0-beta.x`, `db/0945`).** Apache-2.0 engine and Merchant Admin running on PostgreSQL 18 with forced tenant row-level security (`ARCHWAY_REQUIRE_TENANT_RLS=1`).
+- **Phase 1 payment and tax adapters.** Stripe, Stripe Tax, PayPal Complete Payments, and Braintree are enabled by default with reproducible contract, PostgreSQL 18, and simulated HTTP provider-matrix verification. Other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) remain gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`, and shipping BYOK adapters remain preview. See [adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
+- **Order money ledger.** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover. Live orders still read and write the established order, transaction, refund, and edit tables. See [ROADMAP.md](ROADMAP.md).
 
 ## Architecture
 
@@ -252,6 +254,7 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the manifest 
 
 ## Documentation
 
+- [Shopify compatibility matrix](docs/shopify-compatibility.md)
 - [How Archway compares to Shopify, Medusa, Vendure, Saleor, and WooCommerce](docs/comparison.md)
 - [Architecture and measured benchmarks](docs/architecture.md)
 - [Public roadmap](ROADMAP.md)

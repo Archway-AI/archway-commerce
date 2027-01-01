@@ -1504,7 +1504,8 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     // governance compares the parameters.
     let prior: Awaited<ReturnType<typeof priorByKey>>;
     try {
-      if (ctx.hono.req.header("idempotency-key")) prior = await priorByKey(ctx.db, ctx.orgId, idempotencyKeyOf(ctx.hono));
+      const key = requestKey(ctx);
+      if (key !== undefined) prior = await priorByKey(ctx.db, ctx.orgId, key);
     } catch (error) {
       const mapped = mapWriteError(error, ["input"]);
       if (mapped) return { order: null, refund: null, userErrors: mapped };
@@ -1585,6 +1586,9 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       ...(transactions.length ? { transactions } : {}),
       ...(input.notify == null ? {} : { notify: input.notify }),
       ...(shippingMinor !== null ? { shippingMinor: minorAsNumber(shippingMinor) } : {}),
+      // Preserve the original shipping choice even when two requests resolve to the same amount.
+      // A receipt written before this field existed must still reproduce its original parameters.
+      ...(!prior || prior.params.graphqlDigest !== undefined ? { graphqlDigest: paramsDigest(input) } : {}),
       // Where the request came by: the executor refuses a refund that would make a replacement gift card here, because this answer has no place for its code (refuseReplacementCard).
       surface: "graphql",
     };
