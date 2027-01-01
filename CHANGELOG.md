@@ -7,33 +7,59 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.1.0-beta.7] - 2026-12-31
+## [0.1.0-beta.7] - 2027-01-01
 
 ### Added
 
-- Added zero-key `$0` hosted checkout completion for 100% gift-card or store-credit
-  carts, a local-only setup hint on unconfigured checkout `503` responses, and the
-  zero-dependency 5-second `examples/tour.ts` (`pnpm demo:tour`) end-to-end tour. (#33)
+- Added explicit review-before-place confirmation for zero-balance, 100% gift-card,
+  and 100% store-credit checkouts (`POST /checkout/:token/complete` and
+  `POST /checkouts/cn/:token/complete`) with HMAC-bound cart, price, shipping,
+  address, tax, and tender confirmation tokens, plus a local-only setup hint on
+  unconfigured checkout `503` responses. (#33, #46)
+- Added a machine-generated `docs/compatibility-matrix.md` backed by a CI drift gate
+  (`scripts/generate-compatibility-matrix.ts --check`), a public rights-cleared
+  conformance reference suite (`conformance/reference/run.ts`), a 21-scenario
+  provider verification runner (`scripts/verify/provider-matrix-harness.ts`), an
+  executable Stripe sandbox runner (`scripts/verify/stripe-sandbox-harness.ts`),
+  and `docs/verification-evidence.md`. (#44, #46)
+- Added a strict `scripts/release-smoke.ts` verifier (including repeatable
+  `--with-refund` balance restoration), strict financial verification in
+  `examples/tour.ts`, and a post-publish `verify-prebuilt` job in
+  `.github/workflows/docker-publish.yml` that pulls published GHCR release images
+  and runs `runtime-proof.ts`, `tour.ts --strict`, `release-smoke.ts`, and
+  `archway doctor --demo`. (#33, #46)
+- Added a Phase 1 Provider Capabilities matrix in `README.md`,
+  `docs/payments-release-runbook.md`, and Merchant Admin (`/settings/payments`), plus
+  separate cancellable and returnable quantity controls in Merchant Admin partial
+  fulfillment refunds and tender-aware order risk explanations. (#46)
 - Added live-captured retina product screenshots (`docs/assets/admin-orders.png`,
-  `admin-products.png`, `graphql-playground.png`, `checkout-receipt.png`),
-  `docs/comparison.md`, `docs/architecture.md`, `ROADMAP.md`, and validated self-hosted
-  deployment templates (`deploy/vps/` Caddy auto-HTTPS Compose and `deploy/render/`
-  Render Blueprint). (#33)
+  `admin-products.png`, `admin-payments-capabilities.png`, `checkout-review.png`,
+  `checkout-receipt.png`, `graphql-playground.png`), `docs/comparison.md`,
+  `docs/architecture.md`, `ROADMAP.md`, and validated self-hosted deployment
+  templates (`deploy/vps/` Caddy auto-HTTPS Compose and `deploy/render/` Render
+  Blueprint). (#33, #46)
 - Added engine discovery (`GET /`), database readiness (`GET /ready`), and the built-in
   GraphQL Playground (`GET /playground` with Schema Explorer and copy-as-curl). (#27, #30)
 - Added `./scripts/quickstart.sh --mcp` (minting a 30-day agent key and printing Claude
-  Code, Cursor, and Claude Desktop MCP configs), `archway doctor` (`pnpm doctor`),
-  `archway app inspect`, `archway mcp config`, and `@archway-ai/mcp --toolsets core`
-  (trimming about 360 tools below 45). (#27, #30)
+  Code, Cursor, and Claude Desktop MCP configs), `archway doctor` (`pnpm doctor`)
+  with engine and image version verification, `archway app inspect`, `archway mcp config`,
+  standalone CLI package dependencies, and `@archway-ai/mcp --toolsets core` with
+  deterministic operation keys across tool retries. (#27, #30, #46)
 - Added runnable Node 26 starters in `examples/` for Storefront GraphQL, Admin GraphQL,
-  unmodified `@shopify/admin-api-client`, a signed webhook receiver, MCP client configs,
-  and the loyalty module. (#27, #30)
+  unmodified `@shopify/admin-api-client`, a signed webhook receiver, an app webhook
+  retry loop (`shopify-app-webhook-loop`), a storefront-to-refund lifecycle
+  (`storefront-to-refund`), a Shopify import rehearsal (`shopify-import-rehearsal`),
+  MCP client configs, and the loyalty module. (#27, #30, #46)
 - Embedded a starter themes preview image (`docs/assets/storefront-themes.png`)
   and measured Apple Silicon quickstart timing for `./scripts/quickstart.sh --prebuilt`
   in `README.md`. (#29)
 
 ### Changed
 
+- Required `@idempotent(key: $key)` on Admin GraphQL `refundCreate` mutations and
+  updated smoke tests and examples to pass matching idempotency keys. (#19, #46)
+- Updated prebuilt GHCR Compose, VPS Caddy, Render Blueprint, and production template
+  image tags to `0.1.0-beta.7`. (#36)
 - Switched Engine and Admin Dockerfiles to multi-stage `node:26-alpine` runtime images
   (`347 MB` / `81.7 MB` pull Engine; `308 MB` / `74.7 MB` pull Admin) and closed the
   88-module `bulk-operations -> admin-graphql/schema.ts` startup leak plus eager Wasm
@@ -45,11 +71,27 @@ and [Semantic Versioning](https://semver.org/).
   Admin pages, lazy-loaded heavy Admin dialogs, and accelerated warm repo guardrails
   below `400 ms`. (#30, #32)
 - Updated `README.md` and `docs/apps.md` to scaffold `archway.app.v1` apps directly
-  with `npx @archwayai/app-cli` from npm instead of cloning and building from source.
-  (#28)
+  with `npx @archwayai/app-cli` from npm instead of cloning and building from source,
+  and updated Rust Wasm and JS dependencies (`engine.wasm`, `host.wasm`,
+  `@babel/parser`, `eslint`, `lucide-react`, `actions/upload-artifact`). (#28, #34, #35, #39, #40, #41)
 
 ### Fixed
 
+- Propagated per-variant `taxable` flags through checkout snapshots, hosted and
+  embedded Stripe Checkout, explicit Stripe Tax calculations, gift-card and
+  store-credit tenders, agent checkout, order edits, and refund tax reversals, and
+  derived tax liability report taxable sales from persisted line-level tax treatment
+  and signed refund or edit adjustments. (#46)
+- Fixed PayPal asynchronous refund settlement tracking by separating immutable
+  provider snapshots from evolving settlement state, handling
+  `PAYMENT.REFUND.PENDING`, `FAILED`, `DENIED`, and `CANCELLED` webhooks, polling
+  pending settlements to terminal state, and enforcing PayPal shipping address
+  agreement (`SET_PROVIDED_ADDRESS` and `NO_SHIPPING`). (#46)
+- Fixed Braintree lost settled-refund recovery with deterministic correlation,
+  parent/child reconciliation, and audited manual resolution without ambiguous
+  amount-only matching. (#46)
+- Hardened shipping `SECURITY DEFINER` function `search_path` and `pg_temp` isolation
+  in `db/0945_harden_shipping_definer_search_path_and_temp.sql`. (#44)
 - Eliminated store-credit PostgreSQL lock-order deadlocks (`40P01`) and
   `provider_events -> customers` lock inversions across Stripe `receiveEvent()`,
   100% store-credit `placeFreeOrderInTx()`, `previewCheckout`, `releaseCheckout()`,
@@ -60,6 +102,12 @@ and [Semantic Versioning](https://semver.org/).
   REST `DELETE /webhooks/:id` representability and idempotent replay, Stripe
   reconciliation store-credit tender accounting, Thank-You committed store-credit
   display, and `./scripts/quickstart.sh --prebuilt` handling of `404 /ready`. (#25, #27, #30, #32)
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.6` apply
+  `db/0945_harden_shipping_definer_search_path_and_temp.sql` before deploying the new
+  application build.
 
 ## [0.1.0-beta.6] - 2026-12-31
 
