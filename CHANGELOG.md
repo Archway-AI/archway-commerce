@@ -7,6 +7,18 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.8] - 2027-01-01
+
+### Changed
+
+- Switched `.github/workflows/docker-publish.yml` to build `linux/amd64` on
+  `ubuntu-latest` and `linux/arm64` natively on `ubuntu-24.04-arm`, merging both
+  digests with `docker buildx imagetools create` before running `verify-prebuilt`.
+  Supersedes the `v0.1.0-beta.7` tag, whose QEMU arm64 build failed under Node 26.15.1
+  before pushing GHCR images.
+- Updated prebuilt GHCR Compose, VPS Caddy, Render Blueprint, and production template
+  image tags to `0.1.0-beta.8`.
+
 ## [0.1.0-beta.7] - 2027-01-01
 
 ### Added
@@ -284,7 +296,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...HEAD
+[0.1.0-beta.8]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.7]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...v0.1.0-beta.7
 [0.1.0-beta.6]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.4...v0.1.0-beta.5
