@@ -7,6 +7,8 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.7] - 2026-12-31
+
 ### Added
 
 - Added zero-key `$0` hosted checkout completion for 100% gift-card or store-credit
@@ -234,7 +236,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...HEAD
+[0.1.0-beta.7]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...v0.1.0-beta.7
 [0.1.0-beta.6]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.3...v0.1.0-beta.4
