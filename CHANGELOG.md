@@ -7,6 +7,15 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated `scripts/generate-compatibility-matrix.ts` to probe `savedSearchId`
+  expansion through the assembled Admin GraphQL schema wrapper
+  (`src/admin-graphql/schema.ts`, `src/admin-graphql/saved-searches.ts`),
+  removed false `savedSearchId` rejections on supported query roots, and
+  regenerated `docs/compatibility-matrix.md` (`437` implemented, `98`
+  conditional, `49` refused across `584` entries).
+
 ## [0.1.0-beta.11] - 2027-01-01
 
 ### Fixed
@@ -14,8 +23,8 @@ and [Semantic Versioning](https://semver.org/).
 - Hardened PayPal Complete Payments parent-capture validation via
   `links[rel="up"]` when `supplementary_data` is omitted, crash-safe deferred
   clearing of `next_due_at` until local settlement completes, failed reversal
-  retries and state-machine transitions, and 12-character UUIDv7 suffix tagging.
-  (#57)
+  retries and state-machine transitions, and numbered reversal attempt keys
+  (`_a2`, `_a3`, and higher) for PayPal and Braintree reversal retries. (#57)
 - Hardened the Payment Reconciliation Queue and Braintree settlement paths with
   live-verified confirmation checks, non-refund settlement recovery, corrected
   Braintree release ordering, late-credit-after-failed-refund protection, exact
@@ -30,7 +39,7 @@ and [Semantic Versioning](https://semver.org/).
   without leaking plaintext gift-card codes in `sessionStorage`, supported
   multiple replacement receipts, and aligned the Reconciliation Queue UI with
   the engine wire contract. (#57)
-- Compiled `@archway-ai/cli` to standalone `dist/*.js` for npm packaging and
+- Compiled `@archway/commerce-cli` to standalone `dist/*.js` for npm packaging and
   fixed `packages/cli/src/coverage.ts` imports; tightened MCP outcome
   classification on null/nested `userErrors` and HTTP 409 `in_progress`;
   hardened `scripts/release-smoke.ts` against gift-card currency/amount and
