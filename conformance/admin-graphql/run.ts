@@ -346,7 +346,7 @@ try {
 
   await check("mutation refundCreate (L2 exec + L1 pending)", async () => {
     const pending = await staffClient.request(`mutation($input: RefundInput!) {
-      refundCreate(input: $input) { refund { id } userErrors { field message code } }
+      refundCreate(input: $input) @idempotent(key: "${randomUUID()}") { refund { id } userErrors { field message code } }
     }`, {
       variables: {
         input: {
@@ -360,7 +360,7 @@ try {
     assert.equal(pending.data.refundCreate.userErrors[0].code, "PENDING_APPROVAL");
 
     const ok = await staffClient.request(`mutation($input: RefundInput!) {
-      refundCreate(input: $input) {
+      refundCreate(input: $input) @idempotent(key: "${randomUUID()}") {
         refund { id totalRefundedSet { shopMoney { amount } } }
         order { id displayFinancialStatus }
         userErrors { field message code }

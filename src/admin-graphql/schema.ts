@@ -142,6 +142,7 @@ function invalidKey(message: string): never {
 }
 
 const requiresKey = new Set([
+  "refundCreate",
   "inventoryActivate", "inventoryAdjustQuantities", "inventoryMoveQuantities", "inventorySetQuantities", "locationActivate", "locationDeactivate",
   "inventoryTransferCreate", "inventoryTransferCreateAsReadyToShip", "inventoryTransferDuplicate", "inventoryTransferSetItems", "inventoryShipmentCreate", "inventoryShipmentReceive",
   "inventoryShipmentCreateInTransit", "inventoryShipmentAddItems",

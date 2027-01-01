@@ -40,8 +40,8 @@ async function gqlRefund(gid: string, lineId: string, quantity: number, amount?:
   const input = { orderId: gid, refundLineItems: [{ lineItemId: `gid://shopify/LineItem/${lineId}`, quantity }], ...extra,
     ...(amount ? { transactions: [{ amount, gateway: "stripe", kind: "REFUND", orderId: gid }] } : {}) };
   const r = await w.app.request("/admin/api/2026-10/graphql.json", { method: "POST",
-    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": crypto.randomUUID() },
-    body: JSON.stringify({ query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message } } }", variables: { input } }) });
+    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    body: JSON.stringify({ query: "mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message } } }", variables: { input, key: crypto.randomUUID() } }) });
   return ((await r.json()) as { data: { refundCreate: { userErrors: unknown[] } } }).data.refundCreate.userErrors;
 }
 const refunded = async (id: string) => Number((await w.t.pool.query("select refunded_minor from base.cm__orders where id=$1", [id])).rows[0].refunded_minor);
