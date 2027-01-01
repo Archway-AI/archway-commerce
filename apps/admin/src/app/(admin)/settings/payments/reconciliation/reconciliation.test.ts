@@ -8,7 +8,9 @@ import {
   defaultResolutionFor,
   filterReconciliationItems,
   formatReconciliationAmount,
+  isResolutionFullyResolved,
   kindLabel,
+  parseResolveReconciliationResponse,
   providerLabel,
   recomputeReconciliationCounts,
   reconciliationIdempotencyKey,
@@ -299,6 +301,64 @@ describe("payment reconciliation helpers", () => {
     }
   });
 
+  it("fails closed when POST /resolve returns HTTP 200 with {}, {ok:false}, or missing shared wire contract fields", async () => {
+    const malformedBodies: unknown[] = [
+      {},
+      { ok: false },
+      { ok: false, error: "Ownership check failed." },
+      { ok: true, operationId: "op-bt-1", resolution: "bind_candidate", state: "confirmed" },
+      {
+        ok: true,
+        operationId: "op-bt-1",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        resolutionStatus: "unknown_status",
+        resolved: true,
+        providerStatus: null,
+        nextDueAt: null,
+      },
+      {
+        ok: true,
+        operationId: "op-different",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
+      },
+    ];
+
+    for (const payload of malformedBodies) {
+      expect(parseResolveReconciliationResponse(payload, "op-bt-1")).toBeNull();
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+      try {
+        const res = await resolveReconciliationOperation(
+          "op-bt-1",
+          { resolution: "bind_candidate", providerReferenceId: "bt_ref_001", reason: "Verified" },
+          "recon-op-bt-1-bind_candidate-abc",
+        );
+        expect(res.kind, JSON.stringify(payload)).toBe("error");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // Even if resolved=true, non-null nextDueAt or non-"resolved" resolutionStatus must NOT count as fully resolved.
+    const stillScheduled = parseResolveReconciliationResponse({
+      ok: true,
+      operationId: "op-bt-1",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "settled",
+      nextDueAt: "2026-12-20T16:00:00.000Z",
+    });
+    expect(stillScheduled).not.toBeNull();
+    expect(isResolutionFullyResolved(stillScheduled!)).toBe(false);
+  });
+
   it("allows owner and staff reconciliation proxy routes and blocks agent keys", () => {
     expect(proxyPathProblem(["payments", "reconciliation"], "GET", "owner")).toBeNull();
     expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "owner")).toBeNull();
@@ -422,6 +482,10 @@ describe("ReconciliationQueue component", () => {
         provider: "braintree",
         resolution: "bind_candidate",
         state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
         providerReferenceId: "bt_ref_002",
         resolvedBy: "owner@example.com",
         resolvedAt: "2026-12-20T15:00:00.000Z",
@@ -502,6 +566,39 @@ describe("ReconciliationQueue component", () => {
     const errBanner = one(tree, (el) => el.props["data-testid"] === "reconciliation-dialog-error", "dialog error");
     expect(errBanner.children).toBe("Candidate bt_ref_001 is already bound to another refund.");
     expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(true);
+  });
+
+  it("fails closed in the UI and keeps the row visible when HTTP 200 returns {} or {ok: false}", async () => {
+    for (const payload of [{}, { ok: false }]) {
+      hooks.reset();
+      hooks.active = true;
+      vi.stubGlobal("fetch", async () => Response.json(payload, { status: 200 }));
+
+      const render = () => {
+        hooks.begin();
+        return ReconciliationQueue({
+          initialItems: [BRAINTREE_AMBIGUOUS],
+          initialCounts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 },
+          timeZone: "UTC",
+        });
+      };
+
+      let tree = render();
+      (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-1", "open").onClick as () => void)();
+      tree = render();
+      const radios = elements(tree).filter((el) => el.type === "input" && el.props.name === "candidate");
+      (radios[0]!.props.onChange as () => void)();
+      tree = render();
+      (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Binding candidate 1" } });
+      tree = render();
+      await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+      tree = render();
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-dialog-error")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-resolved-receipts")).toBe(false);
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders PaymentReconciliationPage server route using Page frame with zero h1 and blocks agents", async () => {

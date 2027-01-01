@@ -2,6 +2,7 @@ import { createElement, isValidElement, type ReactElement, type ReactNode } from
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  RESOLUTION_STATUS_META,
   decrementReconciliationCounts,
   fetchReconciliationPage,
   filterReconciliationItems,
@@ -9,6 +10,7 @@ import {
   recomputeReconciliationCounts,
   settlementStageOf,
   type ReconciliationItem,
+  type ReconciliationResolutionStatus,
   type ReconciliationWorkerHealth,
 } from "../../src/app/(admin)/settings/payments/reconciliation/reconciliation.ts";
 
@@ -401,7 +403,7 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-load-more")).toBe(true);
   });
 
-  it("keeps item in queue and shows warning banner when POST /resolve returns state='reconciling' or checkoutReleased=false", async () => {
+  it("keeps item in queue, shows warning banner, and refreshes from GET /payments/reconciliation when POST /resolve returns checkout_release_pending", async () => {
     const backendUnsettled: ReconciliationItem = {
       operationId: "op-pp-release-fail",
       provider: "paypal",
@@ -419,19 +421,42 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
       updatedAt: "2026-12-20T10:01:00.000Z",
     };
 
-    vi.stubGlobal("fetch", async () =>
-      Response.json({
-        ok: true,
-        operationId: "op-pp-release-fail",
-        provider: "paypal",
-        resolution: "refund_or_void",
-        state: "reconciling",
-        checkoutReleased: false,
-        providerReferenceId: "PP-REV-99",
-        resolvedBy: "owner@example.com",
-        resolvedAt: "2026-12-20T16:00:00.000Z",
-      }),
-    );
+    const requests: { method: string; url: string }[] = [];
+    vi.stubGlobal("fetch", async (url: URL | string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      requests.push({ method, url: String(url) });
+      if (method === "POST") {
+        return Response.json({
+          ok: true,
+          operationId: "op-pp-release-fail",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: "reconciling",
+          resolutionStatus: "checkout_release_pending",
+          resolved: false,
+          providerStatus: "succeeded",
+          nextDueAt: "2026-12-20T16:15:00.000Z",
+          checkoutReleased: false,
+          providerReferenceId: "PP-REV-99",
+          resolvedBy: "owner@example.com",
+          resolvedAt: "2026-12-20T16:00:00.000Z",
+        });
+      }
+      return Response.json({
+        items: [
+          {
+            ...backendUnsettled,
+            state: "reconciling",
+            reason: "checkout_release_pending",
+            providerOperationId: "PP-REV-99",
+            updatedAt: "2026-12-20T16:00:00.000Z",
+          },
+          UNRESOLVED_OP,
+        ],
+        counts: { total: 5, reconciling: 1, needsManualResolution: 0, unknown: 4, unsettledConfirmed: 0 },
+        nextCursor: "cur_more",
+      });
+    });
 
     hooks.active = true;
     const render = () => {
@@ -452,12 +477,18 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
 
     tree = render();
+    // Authoritative server refresh GET /api/admin/payments/reconciliation was called after non-final resolution!
+    expect(requests).toEqual([
+      { method: "POST", url: "/api/admin/payments/reconciliation/op-pp-release-fail/resolve" },
+      { method: "GET", url: "/api/admin/payments/reconciliation" },
+    ]);
     // Item MUST stay in the queue updated to reconciling, NOT removed!
     expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-pp-release-fail")).toBe(true);
-    // Must show warning banner, NOT green settled banner!
+    // Must show warning banner with providerStatus + nextDueAt, NOT green settled banner!
     expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-pending-receipts")).toBe(true);
     expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-resolved-receipts")).toBe(false);
-    // Total count remains 5, reconciling increments to 1, needsManualResolution decrements to 0, unsettledConfirmed decrements to 0.
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-receipt-provider-status-op-pp-release-fail")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-receipt-next-due-op-pp-release-fail")).toBe(true);
     const countsBox = elements(tree).find((el) => el.props["data-testid"] === "reconciliation-counts");
     const statValues = elements(countsBox)
       .filter((el) => typeof el.props.label === "string" && typeof el.props.value === "string")
@@ -470,4 +501,85 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
       ["Provider confirmed · awaiting order", "0"],
     ]);
   });
+
+  it.each<[Exclude<ReconciliationResolutionStatus, "resolved">, "confirmed" | "reconciling" | "needs_manual_resolution", string, string]>([
+    ["ownership_bound_pending", "confirmed", "pending", "2026-12-20T17:00:00.000Z"],
+    ["provider_pending", "reconciling", "submitted_for_settlement", "2026-12-20T17:05:00.000Z"],
+    ["provider_failed", "needs_manual_resolution", "failed", "2026-12-20T17:10:00.000Z"],
+    ["local_settlement_pending", "confirmed", "completed", "2026-12-20T17:15:00.000Z"],
+    ["checkout_release_pending", "reconciling", "succeeded", "2026-12-20T17:20:00.000Z"],
+  ])(
+    "keeps row visible, renders truthful badge/providerStatus/nextDueAt, and refreshes queue for %s",
+    async (resolutionStatus, state, providerStatus, nextDueAt) => {
+      hooks.reset();
+      hooks.active = true;
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (url: URL | string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        calls.push(`${method} ${String(url)}`);
+        if (method === "POST") {
+          return Response.json({
+            ok: true,
+            operationId: UNRESOLVED_OP.operationId,
+            provider: UNRESOLVED_OP.provider,
+            resolution: "confirm",
+            state,
+            resolutionStatus,
+            resolved: false,
+            providerStatus,
+            nextDueAt,
+            resolvedBy: "owner@example.com",
+            resolvedAt: "2026-12-20T16:30:00.000Z",
+          });
+        }
+        return Response.json({
+          items: [
+            {
+              ...UNRESOLVED_OP,
+              state: resolutionStatus === "provider_failed" ? "needs_manual_resolution" : "reconciling",
+              reason: resolutionStatus,
+            },
+          ],
+          counts: {
+            total: 1,
+            reconciling: resolutionStatus === "provider_failed" ? 0 : 1,
+            needsManualResolution: resolutionStatus === "provider_failed" ? 1 : 0,
+            unknown: 0,
+          },
+          nextCursor: null,
+        });
+      });
+
+      const render = () => {
+        hooks.begin();
+        return ReconciliationQueue({
+          initialItems: [UNRESOLVED_OP],
+          initialCounts: { total: 1, reconciling: 0, needsManualResolution: 0, unknown: 1 },
+          timeZone: "UTC",
+        });
+      };
+
+      let tree = render();
+      (one(tree, (el) => el.props["data-testid"] === `resolve-open-${UNRESOLVED_OP.operationId}`, "open").onClick as () => void)();
+      tree = render();
+      (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Checked provider console" } });
+      tree = render();
+      await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+      tree = render();
+      expect(calls).toEqual([
+        `POST /api/admin/payments/reconciliation/${UNRESOLVED_OP.operationId}/resolve`,
+        "GET /api/admin/payments/reconciliation",
+      ]);
+      // Row remains visible and is NEVER reported as Resolved.
+      expect(elements(tree).some((el) => el.props["data-testid"] === `reconciliation-row-${UNRESOLVED_OP.operationId}`)).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-pending-receipts")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-resolved-receipts")).toBe(false);
+      // Explicit status badge label, providerStatus, and nextDueAt are rendered.
+      const expectedBadge = RESOLUTION_STATUS_META[resolutionStatus].label;
+      expect(elements(tree).some((el) => el.props.label === expectedBadge)).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === `reconciliation-receipt-provider-status-${UNRESOLVED_OP.operationId}`)).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === `reconciliation-receipt-next-due-${UNRESOLVED_OP.operationId}`)).toBe(true);
+    },
+  );
 });
