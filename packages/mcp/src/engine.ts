@@ -6,6 +6,8 @@ export type EngineCall = { method: string; path: string; query?: Record<string, 
 
 export class EngineUnreachable extends Error {}
 
+const RETRY_SAME_KEY = "The write may or may not have arrived: retry with the same idempotencyKey so the engine answers with the first result instead of acting twice.";
+
 export type Engine = {
   readonly orgPath: string;
   call(c: EngineCall): Promise<EngineAnswer>;
@@ -26,12 +28,13 @@ export function engineClient(config: Config, fetchImpl: typeof fetch = fetch): E
       const headers: Record<string, string> = { authorization: `Bearer ${config.agentKey}`, accept: "application/json" };
       Object.assign(headers, extra);
       if (body !== undefined) headers["content-type"] = "application/json";
-      if (idempotencyKey) headers["idempotency-key"] = idempotencyKey;
+      if (idempotencyKey !== undefined) headers["idempotency-key"] = idempotencyKey;
       let res: Response;
       try {
         res = await fetchImpl(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(config.timeoutMs), redirect: "error" });
       } catch (error) {
-        throw new EngineUnreachable(scrub(`the engine at ${config.apiUrl} did not answer: ${(error as Error).message}`));
+        const message = `the engine at ${config.apiUrl} did not answer: ${(error as Error).message}`;
+        throw new EngineUnreachable(scrub(idempotencyKey === undefined ? message : `${message}. ${RETRY_SAME_KEY}`));
       }
       const text = await res.text();
       let parsed: unknown = text;

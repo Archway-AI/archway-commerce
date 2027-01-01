@@ -158,7 +158,7 @@ In Inspector, choose the **Streamable HTTP** transport and the URL `http://127.0
 
 ## Tools and resources
 
-- **Writes.** The server generates one tool per governed action (`cm_price_set` for `cm.price.set`) using the manifest's summary and JSON Schema. Input is validated locally before any request leaves the process. Pass `idempotencyKey` to make retries safe.
+- **Writes.** The server generates one tool per governed action (`cm_price_set` for `cm.price.set`) using the manifest's summary and JSON Schema. Input is validated locally before any request leaves the process. Every write tool requires `idempotencyKey`; see [Retry-safe writes](#retry-safe-writes).
 - **Reads.** Each read tool's input schema is the manifest's `query` schema for that route, so the documented filters (for example `status`, `fulfillment_status`, `tag` and `email` on `commerce_orders_list`, or `from`, `to`, `interval` and `format` on the reports) are accepted and anything else is refused locally. Paged reads return `pageInfo.nextCursor`, and each tool's description names the argument that takes it back (`after` on most lists, `cursor` on orders). Built-in reads include `commerce_products_list`, `commerce_products_get`, `commerce_inventory_list`, `commerce_customers_list`, `commerce_orders_list`, `commerce_orders_get`, `commerce_discounts_list`, `commerce_shipping_list`, `commerce_tax_get`, `commerce_menus_list`, `commerce_redirects_list`, `commerce_metaobjects_list`, `commerce_metrics_get`, `commerce_low_stock_list`, `commerce_content_list`, `commerce_webhooks_list`, `commerce_policies_list`, `commerce_events_catalogue`, `commerce_approvals_list`, and `commerce_approval_status`.
 - **Resources.** `archway://events/catalogue`, `archway://events/{topic}`, `archway://shop/policies`, `archway://shop/policies/{kind}`, and `archway://governance/actions`.
 
@@ -170,6 +170,18 @@ Every write returns the engine receipt ID and one of four statuses.
 - `pending_approval`. A person must approve the request before anything changes. Poll `commerce_approval_status` with the returned ID until it reaches `executed`, `rejected`, `failed`, or `expired`.
 - `refused`. The engine rejected the call, and `error` returns its response body unchanged.
 - `invalid_input`. Local schema validation failed, so no request reached the engine.
+- `engine_unreachable`. The engine did not answer in `ARCHWAY_TIMEOUT_MS`, or the connection failed. On a write, the answer repeats `idempotencyKey` and says to retry with it.
+
+## Retry-safe writes
+
+Every write tool is a governed action that moves money or changes shop state: refunds, captures and payments, cancellations, order edits, fulfillments, gift cards, store credit, discounts, products, prices and inventory. Each one requires a caller-supplied `idempotencyKey`, a string of 1 to 200 printable ASCII characters without spaces (the engine's `Idempotency-Key` rule; the `module-event:` prefix is reserved). A call that omits the key, or passes an empty or blank one, is refused as `invalid_input` with `sent: false` before any HTTP request. Read tools take no key.
+
+- Make one key per intent, before the first attempt, for example `refund-order-1042-damaged`. Keep it with the task, not the attempt.
+- The server forwards the key verbatim as the `idempotency-key` header and never generates or changes one.
+- A timeout is ambiguous: the engine may have recorded the action or proposal before the answer was lost. Retry the same call with the same `idempotencyKey`. The engine answers with the first result, the same receipt or pending approval, instead of acting twice.
+- A new key is a new intent. Use one only when you mean a second, separate action.
+
+Existing callers that already pass `idempotencyKey` are unchanged. Callers that relied on omitting it must now pass one.
 
 Agent keys obey the shop's governance boundaries.
 

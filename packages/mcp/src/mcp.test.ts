@@ -18,6 +18,8 @@ import { prepare } from "./server.ts";
 import { engineWorld } from "./test-support.ts";
 import type { EngineWorld } from "./test-support.ts";
 
+const key = () => `mcp-test-${crypto.randomUUID()}`;
+
 type Json = Record<string, any>;
 const result = (r: any): Json => JSON.parse(r.content[0].text);
 
@@ -186,7 +188,7 @@ describe("operator MCP server", () => {
   test("an approval an agent lists over MCP carries no refund reason a person typed, until an owner grants the scope; a person reads it at once", async () => {
     await w.setRules({ "cm.payment.refund": { level: 3 } });
     const order = await w.paidOrder();
-    const asked = result(await client.callTool({ name: "cm_payment_refund", arguments: { idOrNumber: String(order.number), amountMinor: 100, reason: refundNote } }));
+    const asked = result(await client.callTool({ name: "cm_payment_refund", arguments: { idempotencyKey: key(), idOrNumber: String(order.number), amountMinor: 100, reason: refundNote } }));
     assert.equal(asked.outcome, "pending_approval", JSON.stringify(asked));
     const listed = await approvalsSeen();
     assert.ok(listed.includes(asked.approval.id), "the agent sees the request");
@@ -200,7 +202,7 @@ describe("operator MCP server", () => {
   test("the approval status over MCP carries the fields a person reads, for an agent without the scope: expiresAt and decidedAt keep their keys", async () => {
     await w.setRules({ "cm.payment.refund": { level: 3 } });
     const order = await w.paidOrder();
-    const asked = result(await client.callTool({ name: "cm_payment_refund", arguments: { idOrNumber: String(order.number), amountMinor: 100, reason: "r" } }));
+    const asked = result(await client.callTool({ name: "cm_payment_refund", arguments: { idempotencyKey: key(), idOrNumber: String(order.number), amountMinor: 100, reason: "r" } }));
     const status = result(await client.callTool({ name: "commerce_approval_status", arguments: { id: asked.approval.id } }));
     assert.deepEqual(Object.keys(status.approval).sort(), ["approver", "decidedAt", "decisionNote", "expiresAt", "level", "reason"]);
     assert.equal(typeof status.approval.expiresAt, "string", JSON.stringify(status.approval));
@@ -292,7 +294,7 @@ describe("operator MCP server", () => {
 
   test("a level-2 write runs and answers with its receipt", async () => {
     const p = await w.product();
-    const r = result(await client.callTool({ name: "cm_product_update", arguments: { id: p.productId, expectedVersion: p.productVersion, body: { title: "Big Mug" } } }));
+    const r = result(await client.callTool({ name: "cm_product_update", arguments: { idempotencyKey: key(), id: p.productId, expectedVersion: p.productVersion, body: { title: "Big Mug" } } }));
     assert.equal(r.outcome, "applied");
     assert.match(r.receipt.requestId, /^[0-9a-f-]{36}$/);
     const read = result(await client.callTool({ name: "commerce_products_get", arguments: { productId: p.productId } }));
@@ -301,7 +303,7 @@ describe("operator MCP server", () => {
 
   test("a price change by an agent lands pending; a person's approval applies it; the poll then says applied", async () => {
     const p = await w.product();
-    const pend = result(await client.callTool({ name: "cm_price_set", arguments: { id: p.variantId, expectedVersion: p.variantVersion, body: { priceMinor: 2000 } } }));
+    const pend = result(await client.callTool({ name: "cm_price_set", arguments: { idempotencyKey: key(), id: p.variantId, expectedVersion: p.variantVersion, body: { priceMinor: 2000 } } }));
     assert.equal(pend.outcome, "pending_approval");
     assert.equal(pend.approval.level, 1);
     assert.match(pend.approval.who_can_approve, /owner or staff/);
@@ -319,7 +321,7 @@ describe("operator MCP server", () => {
   test("a refund is pending for an agent even when policy would let it run, and money does not move", async () => {
     await w.setRules({ "cm.payment.refund": { level: 3 } });
     const order = await w.paidOrder();
-    const r = result(await client.callTool({ name: "cm_payment_refund", arguments: { idOrNumber: String(order.number), amountMinor: 100, reason: "late" } }));
+    const r = result(await client.callTool({ name: "cm_payment_refund", arguments: { idempotencyKey: key(), idOrNumber: String(order.number), amountMinor: 100, reason: "late" } }));
     assert.equal(r.outcome, "pending_approval", JSON.stringify(r));
     assert.equal(w.stripe.refundCalls.length, 0);
     const [row] = (await w.asPerson("owner", "GET", "/approvals?status=pending")).json.approvals.filter((a: Json) => a.id === r.approval.id);
@@ -333,16 +335,16 @@ describe("operator MCP server", () => {
   });
 
   test("the engine's refusals reach the agent unchanged", async () => {
-    const missing = await client.callTool({ name: "cm_product_update", arguments: { id: "00000000-0000-4000-8000-0000000000aa", expectedVersion: 1, body: { title: "x" } } });
+    const missing = await client.callTool({ name: "cm_product_update", arguments: { idempotencyKey: key(), id: "00000000-0000-4000-8000-0000000000aa", expectedVersion: 1, body: { title: "x" } } });
     assert.equal(missing.isError, true);
     const body = result(missing);
     assert.equal(body.outcome, "refused");
     assert.equal(body.status, 404);
     assert.equal(body.error.error, "Product not found");
     const p = await w.product();
-    const stale = result(await client.callTool({ name: "cm_product_update", arguments: { id: p.productId, expectedVersion: 999, body: { title: "x" } } }));
+    const stale = result(await client.callTool({ name: "cm_product_update", arguments: { idempotencyKey: key(), id: p.productId, expectedVersion: 999, body: { title: "x" } } }));
     assert.equal(stale.status, 409);
-    const bad = result(await client.callTool({ name: "cm_webhook_subscribe", arguments: { body: { topic: "NOT_A_TOPIC", webhookSubscription: { callbackUrl: "https://example.com/h" } } } }));
+    const bad = result(await client.callTool({ name: "cm_webhook_subscribe", arguments: { idempotencyKey: key(), body: { topic: "NOT_A_TOPIC", webhookSubscription: { callbackUrl: "https://example.com/h" } } } }));
     assert.equal(bad.outcome, "refused");
     assert.ok(Array.isArray(bad.error.userErrors), "userErrors as the engine sent them");
     assert.ok(bad.error.userErrors[0].field && bad.error.userErrors[0].message);
@@ -350,11 +352,11 @@ describe("operator MCP server", () => {
 
   test("input is checked against the schema before anything is sent", async () => {
     const before = (await w.asPerson("owner", "GET", "/approvals?status=all")).json.approvals.length;
-    const r = result(await client.callTool({ name: "cm_product_update", arguments: { id: "not-a-uuid", expectedVersion: "one", body: {} } }));
+    const r = result(await client.callTool({ name: "cm_product_update", arguments: { idempotencyKey: key(), id: "not-a-uuid", expectedVersion: "one", body: {} } }));
     assert.equal(r.outcome, "invalid_input");
     assert.equal(r.sent, false);
     assert.ok(r.problems.length >= 2);
-    const extra = result(await client.callTool({ name: "cm_product_update", arguments: { id: "00000000-0000-4000-8000-0000000000aa", expectedVersion: 1, body: {}, sudo: true } }));
+    const extra = result(await client.callTool({ name: "cm_product_update", arguments: { idempotencyKey: key(), id: "00000000-0000-4000-8000-0000000000aa", expectedVersion: 1, body: {}, sudo: true } }));
     assert.equal(extra.outcome, "invalid_input");
     assert.equal((await w.asPerson("owner", "GET", "/approvals?status=all")).json.approvals.length, before);
   });
@@ -370,12 +372,12 @@ describe("operator MCP server", () => {
     assert.deepEqual(writeRequest(filters, { defaults: true, expectedDigest: digest }), { method: "POST", path: "/filters/defaults", body: { expectedDigest: digest } });
 
     // Level 2: the agent's filter write runs, and the engine refuses it over a list that is not the one it read.
-    const stale = result(await client.callTool({ name: "cm_filter_configure", arguments: { body: { filters: [{ key: "vendor" }] }, expectedDigest: digest } }));
+    const stale = result(await client.callTool({ name: "cm_filter_configure", arguments: { idempotencyKey: key(), body: { filters: [{ key: "vendor" }] }, expectedDigest: digest } }));
     assert.equal(stale.outcome, "refused", JSON.stringify(stale));
     assert.equal(stale.status, 409);
     assert.match(JSON.stringify(stale.error), /Version conflict/);
     // Level 1: the agent's details write waits for a person, and the version it read is part of what the person is shown.
-    const held = result(await client.callTool({ name: "cm_shop_details_update", arguments: { body: { staffNotificationAddresses: ["mcp@x.example"] }, expectedVersion: 1, expectedDigest: digest } }));
+    const held = result(await client.callTool({ name: "cm_shop_details_update", arguments: { idempotencyKey: key(), body: { staffNotificationAddresses: ["mcp@x.example"] }, expectedVersion: 1, expectedDigest: digest } }));
     assert.equal(held.outcome, "pending_approval", JSON.stringify(held));
     const [row] = (await w.asPerson("owner", "GET", "/approvals?status=pending")).json.approvals.filter((a: Json) => a.id === held.approval.id);
     assert.equal(row.params.expectedVersion, 1);
@@ -435,7 +437,7 @@ describe("operator MCP server", () => {
       const expectedVersion = before.result.version;
       const body = kind === "theme" ? { colorScheme: "dark", inputTransparent: true, expectedVersion }
         : { blocks: [{ id: "note", type: "callout_banner", title: "Shipping", body: "Two days", tone: "info", slot: "before_pay_button", order: 1, enabled: true }], expectedVersion };
-      const receipt = result(await client.callTool({ name: `cm_checkout_${kind}_set`, arguments: { body } }));
+      const receipt = result(await client.callTool({ name: `cm_checkout_${kind}_set`, arguments: { idempotencyKey: key(), body } }));
       assert.equal(receipt.outcome, "pending_approval");
       assert.deepEqual((await read()).result, before.result);
     }

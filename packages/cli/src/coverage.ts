@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { assertValidSchema, buildClientSchema, buildSchema, getLocation, getNamedType, isCompositeType, Kind, validate, visit } from "graphql";
-import type { FragmentDefinitionNode, GraphQLCompositeType, GraphQLSchema, IntrospectionQuery, OperationDefinitionNode, SelectionSetNode } from "graphql";
+import type { FragmentDefinitionNode, GraphQLCompositeType, GraphQLSchema, IntrospectionQuery, OperationDefinitionNode, SelectionSetNode, ValueNode } from "graphql";
 import { scopeDef } from "../../../src/apps/scopes.ts";
 import { EVENT_CATALOGUE, topicFrom } from "../../../src/events/catalogue.ts";
 import { parseFilter } from "../../../src/events/shopify/filter.ts";
@@ -29,7 +29,48 @@ export function loadAdminSchema(path?: string): { schema?: GraphQLSchema; source
 }
 
 type Fragments = Map<string, FragmentDefinitionNode>;
-type OperationCoverage = { name: string; source: string; unsupportedFields: string[]; supported: boolean; detail: string };
+export type RuntimeStatus = "Schema compatible" | "Explicitly refused at runtime" | "Conditionally supported";
+type OperationCoverage = { name: string; source: string; unsupportedFields: string[]; supported: boolean; detail: string; runtime: { status: RuntimeStatus; detail: string } };
+
+export const COMPATIBILITY_DOC = "docs/shopify-compatibility.md";
+
+/** Inputs the engine validates in SDL but refuses or gates when it runs the operation (src/admin-graphql/return-process.ts). */
+const RUNTIME_RULES: Record<string, { argument: string; refused: string[]; conditional: Record<string, string> }> = {
+  returnProcess: {
+    argument: "input",
+    refused: ["exchangeLineItems", "refundDuties", "refundShipping", "tipLineId"],
+    conditional: { financialTransfer: "financialTransfer.issueRefund needs write_orders and is refused when governance runs in base mode" },
+  },
+};
+
+const setsValue = (value: ValueNode) => value.kind !== Kind.NULL && !(value.kind === Kind.LIST && value.values.length === 0);
+
+function runtimeStatus(operation: OperationDefinitionNode): OperationCoverage["runtime"] {
+  const refused: string[] = [];
+  const conditional: string[] = [];
+  for (const node of operation.operation === "mutation" ? operation.selectionSet.selections : []) {
+    if (node.kind !== Kind.FIELD) continue;
+    const rule = RUNTIME_RULES[node.name.value];
+    if (!rule) continue;
+    const root = node.name.value;
+    const value = node.arguments?.find((a) => a.name.value === rule.argument)?.value;
+    if (value?.kind !== Kind.OBJECT) {
+      conditional.push(`${root} is refused at runtime when ${rule.argument} sets ${rule.refused.join(", ")}; ${Object.values(rule.conditional).join("; ")}`);
+      continue;
+    }
+    for (const field of value.fields) {
+      const path = `${root}(${rule.argument}.${field.name.value})`;
+      if (rule.refused.includes(field.name.value) && (field.value.kind === Kind.VARIABLE || setsValue(field.value))) {
+        (field.value.kind === Kind.VARIABLE ? conditional : refused).push(`${path} is refused at runtime${field.value.kind === Kind.VARIABLE ? " unless the variable is null or empty" : ""}`);
+      } else if (rule.conditional[field.name.value] && setsValue(field.value)) {
+        conditional.push(rule.conditional[field.name.value]);
+      }
+    }
+  }
+  if (refused.length) return { status: "Explicitly refused at runtime", detail: [...refused, ...conditional].join("; ") };
+  if (conditional.length) return { status: "Conditionally supported", detail: conditional.join("; ") };
+  return { status: "Schema compatible", detail: "" };
+}
 
 function operationFragments(operation: OperationDefinitionNode, resolve: (name: string) => FragmentDefinitionNode | undefined): Fragments {
   const fragments: Fragments = new Map();
@@ -122,7 +163,7 @@ function operationsOf(app: AppScan, schema?: GraphQLSchema): OperationCoverage[]
       if (doc.dynamic || [...closure.values()].some((fragment) => interpolated.has(fragment))) detail.push("Contains TypeScript interpolation");
       operations.push({
         name: operation.name?.value ?? `(anonymous ${operation.operation})`, source: doc.path,
-        unsupportedFields: missing, supported: detail.length === 0, detail: detail.join(". "),
+        unsupportedFields: missing, supported: detail.length === 0, detail: detail.join(". "), runtime: runtimeStatus(operation),
       });
     }
   }
@@ -209,7 +250,7 @@ export function coverageTable(app: AppScan, admin: ReturnType<typeof loadAdminSc
   for (const scope of new Set(app.optionalScopes)) scopeRow("Optional scope", scope);
   const operations = operationsOf(app, admin.schema);
   for (const operation of operations) {
-    row("Admin GraphQL", operation.name, operation.supported ? "Supported" : "Unsupported", [operation.source, operation.detail].filter(Boolean).join(". "));
+    row("Admin GraphQL", operation.name, operation.supported ? operation.runtime.status : "Unsupported", [operation.source, operation.detail, operation.runtime.detail].filter(Boolean).join(". "));
   }
   for (const call of app.restAdminCalls ?? []) {
     row(
@@ -242,6 +283,9 @@ export function coverageTable(app: AppScan, admin: ReturnType<typeof loadAdminSc
       ? "Shopify CLI extension format is not deployed directly. Map function extensions to Archway Wasm Functions via an archway.app.v1 manifest."
       : "Shopify CLI extension format is not deployed directly. Map supported capabilities to an archway.app.v1 manifest (webhooks, app blocks, storefront slots) or Archway Wasm Functions.";
     row("App extension", label, "Unsupported", detail);
+  }
+  if (operations.length) {
+    out.push("", `Admin GraphQL "Schema compatible" means the operation validates against the Admin GraphQL SDL. That is a schema check, not a runtime test: the engine can still refuse an input it parses. Runtime behavior is documented in ${COMPATIBILITY_DOC}.`);
   }
   out.push("", "Unsupported fields by operation");
   for (const operation of operations) out.push(`- ${operation.name}: ${operation.unsupportedFields.join(", ") || "none"}`);
