@@ -456,6 +456,16 @@ const paypalRefundCustomId = (operationKey: string) =>
   `rf_${digest(["paypal:refund", operationKey]).slice(0, 32)}`;
 export const paypalRefundAttemptCustomId = (operationKey: string, attempt: number) =>
   paypalRefundCustomId(paypalRefundAttemptWireKey(operationKey, attempt));
+export function expectedPayPalRefundAttemptCustomId(
+  operationKey: string,
+  attempt: number,
+  req?: Record<string, unknown>,
+): string {
+  if (attempt > 1) return paypalRefundAttemptCustomId(operationKey, attempt);
+  return typeof req?.customId === "string" && req.customId.trim()
+    ? req.customId.trim()
+    : paypalRefundAttemptCustomId(operationKey, 1);
+}
 export function isPayPalRefundCorrelationTagForKey(tag: string, operationKey: string): boolean {
   const normalized = tag.trim();
   if (!normalized || !operationKey.trim()) return false;
@@ -517,6 +527,35 @@ async function readRefundAttemptInfo(
     }
   }
   return { attempt: current, priorFailedRefundIds };
+}
+
+export async function verifyPayPalRefundCandidateForCurrentAttempt(
+  q: Queryable,
+  orgId: string,
+  op: Pick<typeof ops.$inferSelect, "operationKey" | "requestDigest">,
+  req: Record<string, unknown> | undefined,
+  candidate: { id: string; correlationTag: string | null },
+): Promise<{ ok: true; attempt: number } | { ok: false; message: string }> {
+  const attemptInfo = await readRefundAttemptInfo(q, orgId, op.requestDigest);
+  if (attemptInfo.priorFailedRefundIds.includes(candidate.id)) {
+    return {
+      ok: false,
+      message: `PayPal refund ${candidate.id} belongs to a prior failed attempt and cannot bind attempt ${attemptInfo.attempt}`,
+    };
+  }
+  const normalizedTag = typeof candidate.correlationTag === "string" && candidate.correlationTag.trim()
+    ? candidate.correlationTag.trim()
+    : null;
+  if (normalizedTag !== null) {
+    const expectedCustomId = expectedPayPalRefundAttemptCustomId(op.operationKey, attemptInfo.attempt, req);
+    if (normalizedTag !== expectedCustomId) {
+      return {
+        ok: false,
+        message: `PayPal refund correlation tag does not match current attempt ${attemptInfo.attempt} for ${op.operationKey}`,
+      };
+    }
+  }
+  return { ok: true, attempt: attemptInfo.attempt };
 }
 
 async function readLatestPayPalSnapshot(
@@ -1435,10 +1474,12 @@ export function createPayPalGateway(
         if (!op) return null;
         const [reqSnap] = await db.select({ money: snapshots.money }).from(snapshots)
           .where(and(eq(snapshots.orgId, route.orgId), eq(snapshots.id, requestSnapshotId(op.requestDigest))));
-        return { op, req: reqSnap?.money as Record<string, unknown> | undefined };
+        const attemptInfo = await readRefundAttemptInfo(db, route.orgId, op.requestDigest);
+        return { op, req: reqSnap?.money as Record<string, unknown> | undefined, attemptInfo };
       });
       if (!loaded || loaded.op.operation !== "refund" || loaded.op.state === "refused") return fail("invalid");
       if (loaded.op.remoteId && loaded.op.remoteId !== refundId) return fail("conflict");
+      if (loaded.attemptInfo.priorFailedRefundIds.includes(refundId)) return fail("conflict");
       const captureId = typeof loaded.req?.paymentId === "string" ? loaded.req.paymentId : null;
       const expectedAmount = parseReqAmount(loaded.req?.amount);
       if (!captureId || !expectedAmount) return fail("conflict");
@@ -1446,14 +1487,9 @@ export function createPayPalGateway(
       if (!fetched.ok) return fetched;
       if (!fetched.value) return fail("conflict");
       const refund = fetched.value;
-      const explicitCustomId = typeof loaded.req?.customId === "string" && loaded.req.customId.trim()
-        ? loaded.req.customId.trim()
-        : null;
-      if (
-        refund.correlationTag !== null
-        && refund.correlationTag !== explicitCustomId
-        && !isPayPalRefundCorrelationTagForKey(refund.correlationTag, operationKey)
-      ) {
+      if (loaded.attemptInfo.priorFailedRefundIds.includes(refund.id)) return fail("conflict");
+      const expectedCustomId = expectedPayPalRefundAttemptCustomId(operationKey, loaded.attemptInfo.attempt, loaded.req);
+      if (refund.correlationTag !== null && refund.correlationTag !== expectedCustomId) {
         return fail("conflict");
       }
       const resolvedAt = new Date(now());
@@ -1480,7 +1516,24 @@ export function createPayPalGateway(
           )).orderBy(refundRows.id).for("update");
         }
         const [lockedOp] = await tx.select().from(ops).where(opKey(operationKey)).for("update");
-        if (!lockedOp || lockedOp.operation !== "refund" || lockedOp.state === "refused" || (lockedOp.remoteId && lockedOp.remoteId !== refund.id)) {
+        if (
+          !lockedOp
+          || lockedOp.operation !== "refund"
+          || lockedOp.state === "refused"
+          || (lockedOp.remoteId && lockedOp.remoteId !== refund.id)
+          || lockedOp.attemptFence !== loaded.op.attemptFence
+          || (lockedOp.state !== "confirmed" && lockedOp.leaseUntil !== null && lockedOp.leaseUntil > resolvedAt)
+        ) {
+          conflict = true;
+          return;
+        }
+        const lockedAttemptInfo = await readRefundAttemptInfo(tx, route.orgId, lockedOp.requestDigest);
+        const lockedExpectedCustomId = expectedPayPalRefundAttemptCustomId(operationKey, lockedAttemptInfo.attempt, loaded.req);
+        if (
+          lockedAttemptInfo.attempt !== loaded.attemptInfo.attempt
+          || lockedAttemptInfo.priorFailedRefundIds.includes(refund.id)
+          || (refund.correlationTag !== null && refund.correlationTag !== lockedExpectedCustomId)
+        ) {
           conflict = true;
           return;
         }
@@ -1507,12 +1560,16 @@ export function createPayPalGateway(
           conflict = true;
           return;
         }
+        const manualSnapshotId = lockedAttemptInfo.attempt <= 1
+          ? paypalManualResolutionSnapshotId(lockedOp.requestDigest)
+          : digest(["paypal:manual_resolution", lockedOp.requestDigest, lockedAttemptInfo.attempt]).slice(0, 32);
         await tx.insert(snapshots).values({
           orgId: route.orgId,
-          id: paypalManualResolutionSnapshotId(lockedOp.requestDigest),
+          id: manualSnapshotId,
           money: {
             kind: "paypal_manual_refund_resolution",
             operationKey,
+            attempt: lockedAttemptInfo.attempt,
             captureId,
             refundId: refund.id,
             actor,
@@ -1710,11 +1767,7 @@ export function createPayPalGateway(
             }));
             return fail("conflict", true, "ambiguous_refund");
           };
-          const expectedCustomId = attemptInfo.attempt > 1
-            ? paypalRefundAttemptCustomId(key, attemptInfo.attempt)
-            : typeof req?.customId === "string" && req.customId.length > 0
-              ? req.customId
-              : paypalRefundAttemptCustomId(key, 1);
+          const expectedCustomId = expectedPayPalRefundAttemptCustomId(key, attemptInfo.attempt, req);
           const correlated = matching.filter(r => r.custom_id === expectedCustomId);
           let matched: PaymentResource | undefined;
           if (correlated.length === 1) {

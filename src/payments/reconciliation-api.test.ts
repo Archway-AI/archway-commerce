@@ -46,6 +46,7 @@ import {
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_CAPTURE_PENDING_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
+  PAYPAL_REFUND_FAILED_ERROR,
   paypalOperationDigest,
   paypalRefundAttemptCustomId,
   paypalRequestSnapshotId,
@@ -6162,4 +6163,410 @@ test("PG18: Wave M R1 H2/H3/M2/M3 and bind_candidate correlation guards", async 
   });
   assert.equal(btAcceptOwnBind.status, 200, btAcceptOwnBind.text);
   assert.equal(btAcceptOwnBind.json?.providerReferenceId, btOwnTagged.id);
+});
+
+test("PG18: P1-11 manual confirmation revalidates target attemptFence, target/paired active leases, and late sibling manual dispatches", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p11_manual_confirm_fences");
+
+  async function seedManualAuthCapture(email: string) {
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], email);
+    const checkoutId = randomUUID();
+    const createdAt = new Date(f.now());
+    const totalMinor = 2500n;
+    const [variantRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+      .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+    const [curLevel] = await f.adminDb.select().from(inventoryLevels).where(and(
+      eq(inventoryLevels.orgId, f.shopA.orgId),
+      eq(inventoryLevels.variantId, f.shopA.B.id),
+      eq(inventoryLevels.locationId, f.shopA.locationId),
+    ));
+    await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, cart.id));
+    await f.adminDb.insert(checkouts).values({
+      orgId: f.shopA.orgId,
+      id: checkoutId,
+      cartId: cart.id,
+      cartVersion: 1,
+      status: "open",
+      captureMethod: "manual",
+      currency: "CAD",
+      subtotalMinor: totalMinor,
+      totalMinor,
+      lines: [{
+        lineId: randomUUID(),
+        variantId: f.shopA.B.id,
+        productId: variantRow.productId,
+        productTitle: "Tee",
+        variantTitle: "Large",
+        sku: null,
+        quantity: 1,
+        unitMinor: String(totalMinor),
+        discountMinor: "0",
+        requiresShipping: true,
+        attributes: [],
+        allocations: [],
+      }],
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt,
+    });
+    await f.adminDb.insert(inventoryReservations).values({
+      orgId: f.shopA.orgId,
+      id: randomUUID(),
+      checkoutId,
+      variantId: f.shopA.B.id,
+      locationId: f.shopA.locationId,
+      quantity: 1,
+      status: "active",
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt,
+    });
+    await f.adminDb.update(inventoryLevels).set({ reserved: curLevel.reserved + 1 }).where(and(
+      eq(inventoryLevels.orgId, f.shopA.orgId),
+      eq(inventoryLevels.variantId, f.shopA.B.id),
+      eq(inventoryLevels.locationId, f.shopA.locationId),
+    ));
+
+    const sess = await f.btGateway.createSession({
+      key: `bt-p11-sess-${checkoutId}`,
+      checkoutId,
+      snapshotId: checkoutId,
+      method: "embedded",
+      capture: "manual",
+      amount: { currency: "CAD", minor: totalMinor },
+      returnUrl: "https://shop.example/return",
+    }, call);
+    assert.ok(sess.ok);
+    const auth = await f.btGateway.confirm({
+      key: `bt-p11-conf-${checkoutId}`,
+      sessionId: sess.value.id,
+      token: f.fakeBraintree.nonce("card"),
+    }, call);
+    assert.ok(auth.ok && auth.value.paymentId && auth.value.state === "authorized");
+    await settleBraintreeCheckout(f.adminDb, f.btRoute, auth.value, createdAt);
+    const [order] = await f.adminDb.select().from(orders).where(eq(orders.checkoutId, checkoutId));
+    assert.ok(order);
+
+    f.fakeBraintree.timeoutNext = true;
+    await assert.rejects(
+      withOrg(f.shopA.orgId, () => captureAuthorizedOrder(f.appDb, f.shopA.orgId, order.id, {
+        requestId: randomUUID(),
+        actor: "owner",
+        checkout: f.deps,
+        now: new Date(f.now()),
+      })),
+      /pending reconciliation/,
+    );
+    const [orderCapOp] = await f.adminDb.select().from(providerOperations).where(and(
+      eq(providerOperations.orgId, f.shopA.orgId),
+      eq(providerOperations.operation, "order_capture"),
+      eq(providerOperations.remoteId, auth.value.paymentId),
+    ));
+    const [provCapOp] = await f.adminDb.select().from(providerOperations).where(and(
+      eq(providerOperations.orgId, f.shopA.orgId),
+      eq(providerOperations.operation, "capture"),
+      eq(providerOperations.operationKey, orderCapOp.requestDigest),
+    ));
+    assert.ok(orderCapOp && provCapOp);
+
+    const submitted = await f.fakeBraintree.transaction.submitForSettlement(auth.value.paymentId, "25.00");
+    assert.equal(submitted.success, true);
+
+    const orderCapOpId = encodeOperationId({
+      kind: "op",
+      provider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      operationKey: orderCapOp.operationKey,
+    });
+    return { order, paymentId: auth.value.paymentId, orderCapOp, provCapOp, orderCapOpId };
+  }
+
+  const c = await seedManualAuthCapture("p11-manual-confirm@example.org");
+  const origRetrieve = f.btGateway.retrievePayment.bind(f.btGateway);
+
+  // (a) Target attemptFence advances between provider observation and locked confirm -> 409, not confirmed!
+  let injected = false;
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, {
+    ...f.btGateway,
+    retrievePayment: async (id: string, opts: Parameters<PaymentGatewayPort["retrievePayment"]>[1]) => {
+      const res = await origRetrieve(id, opts);
+      if (!injected) {
+        injected = true;
+        await f.adminDb.update(providerOperations)
+          .set({ attemptFence: c.orderCapOp.attemptFence + 1 })
+          .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, c.orderCapOp.operationKey)));
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+  const fenceReject = await f.requestRecon(f.shopA.orgId, `/${c.orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Confirm while target attemptFence moved" }),
+  });
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, null);
+  assert.equal(fenceReject.status, 409, fenceReject.text);
+  assert.match(fenceReject.text, /attempt changed/i);
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, c.orderCapOp.operationKey)))[0].state, "unknown");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, c.order.id)))[0].financialStatus, "authorized");
+
+  // (b1) Target op gains a live leaseUntil between provider observation and locked confirm -> 409!
+  injected = false;
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, {
+    ...f.btGateway,
+    retrievePayment: async (id: string, opts: Parameters<PaymentGatewayPort["retrievePayment"]>[1]) => {
+      const res = await origRetrieve(id, opts);
+      if (!injected) {
+        injected = true;
+        await f.adminDb.update(providerOperations)
+          .set({ state: "sent", leaseUntil: new Date(Date.now() + 300_000) })
+          .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, c.orderCapOp.operationKey)));
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+  const targetLeaseReject = await f.requestRecon(f.shopA.orgId, `/${c.orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Confirm while target op gained live lease" }),
+  });
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, null);
+  assert.equal(targetLeaseReject.status, 409, targetLeaseReject.text);
+  assert.match(targetLeaseReject.text, /active lease/i);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, c.order.id)))[0].financialStatus, "authorized");
+  await f.adminDb.update(providerOperations)
+    .set({ state: "unknown", leaseUntil: null })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, c.orderCapOp.operationKey)));
+
+  // (b2) Paired manual capture op gains a live leaseUntil between provider observation and locked confirm -> 409!
+  injected = false;
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, {
+    ...f.btGateway,
+    retrievePayment: async (id: string, opts: Parameters<PaymentGatewayPort["retrievePayment"]>[1]) => {
+      const res = await origRetrieve(id, opts);
+      if (!injected) {
+        injected = true;
+        await f.adminDb.update(providerOperations)
+          .set({ state: "sent", leaseUntil: new Date(Date.now() + 300_000) })
+          .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, c.provCapOp.operationKey)));
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+  const pairedLeaseReject = await f.requestRecon(f.shopA.orgId, `/${c.orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Confirm while paired capture op gained live lease" }),
+  });
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, null);
+  assert.equal(pairedLeaseReject.status, 409, pairedLeaseReject.text);
+  assert.match(pairedLeaseReject.text, /active lease/i);
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, c.orderCapOp.operationKey)))[0].state, "unknown");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, c.order.id)))[0].financialStatus, "authorized");
+  await f.adminDb.update(providerOperations)
+    .set({ state: "unknown", leaseUntil: null })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, c.provCapOp.operationKey)));
+
+  // (c) Late sibling manual dispatch (order:<id>:...) appears between provider observation and locked confirm -> 409!
+  const lateSiblingKey = `order:${c.order.id}:${randomUUID()}:2500`;
+  injected = false;
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, {
+    ...f.btGateway,
+    retrievePayment: async (id: string, opts: Parameters<PaymentGatewayPort["retrievePayment"]>[1]) => {
+      const res = await origRetrieve(id, opts);
+      if (!injected) {
+        injected = true;
+        const at = new Date(f.now());
+        await f.adminDb.insert(providerOperations).values({
+          orgId: f.shopA.orgId,
+          paymentProvider: "braintree",
+          providerAccountId: f.btRoute.accountId,
+          merchantAccountId: f.btRoute.merchantAccountId,
+          operationKey: lateSiblingKey,
+          operation: "order_capture",
+          requestDigest: digest(["late-sibling", lateSiblingKey]),
+          remoteId: c.paymentId,
+          state: "unknown",
+          createdAt: at,
+          updatedAt: at,
+        });
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+  const lateSiblingReject = await f.requestRecon(f.shopA.orgId, `/${c.orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Confirm while late sibling dispatch appeared" }),
+  });
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, null);
+  assert.equal(lateSiblingReject.status, 409, lateSiblingReject.text);
+  assert.match(lateSiblingReject.text, /sibling operation appeared/i);
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, c.orderCapOp.operationKey)))[0].state, "unknown");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, c.order.id)))[0].financialStatus, "authorized");
+
+  // Retire the conflicting sibling attempt, then retry -> succeeds (200) and settles order!
+  await f.adminDb.update(providerOperations)
+    .set({ state: "refused", lastErrorCode: "reconciled_failed" })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, lateSiblingKey)));
+  const cleanConfirm = await f.requestRecon(f.shopA.orgId, `/${c.orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Retry manual capture confirm with stable fences" }),
+  });
+  assert.equal(cleanConfirm.status, 200, cleanConfirm.text);
+  assert.equal(cleanConfirm.json?.resolved, true);
+  assert.equal(cleanConfirm.json?.operation, "order_capture");
+  assert.equal(cleanConfirm.json?.state, "confirmed");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, c.order.id)))[0].financialStatus, "paid");
+});
+
+test("PG18: P1-12 PayPal manual bind_candidate rejects prior failed attempt refund IDs and historical attempt custom_id tags while accepting current attempt tag", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p12_paypal_attempt_bind");
+  const ppOrder = await f.placePayPalOrder(10_000n);
+  const opKey = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: opKey,
+    orderId: ppOrder.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrder.paymentId,
+    status: "pending",
+    amountMinor: 2500n,
+    createdAt: new Date(f.now()),
+  });
+
+  // Attempt 1 fails at PayPal -> records RF-ATTEMPT-1 with attempt-1 custom_id and refused state.
+  f.fakePayPal.nextRefundStatus = "FAILED";
+  const attempt1 = await f.makePayPalGateway().refund({
+    key: opKey,
+    paymentId: ppOrder.captureId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.ok(attempt1.ok && attempt1.value.status === "failed");
+  const attempt1RefundId = attempt1.value.id;
+  const [opAfter1] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, opKey),
+  ));
+  assert.equal(opAfter1.state, "refused");
+  assert.equal(opAfter1.lastErrorCode, PAYPAL_REFUND_FAILED_ERROR);
+  assert.equal(opAfter1.remoteId, attempt1RefundId);
+
+  // Attempt 2 times out after creating a PayPal refund carrying attempt-2 custom_id -> op is unknown with remoteId=null.
+  f.fakePayPal.fault("timeout", /\/refund$/);
+  const attempt2 = await f.makePayPalGateway().refund({
+    key: opKey,
+    paymentId: ppOrder.captureId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.equal(attempt2.ok, false);
+  const [opAfter2] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, opKey),
+  ));
+  assert.equal(opAfter2.state, "unknown");
+  assert.equal(opAfter2.remoteId, null);
+
+  const attempt2CustomId = paypalRefundAttemptCustomId(opKey, 2);
+  const attempt2Refund = [...f.fakePayPal.refunds.values()].find((r) => r.custom_id === attempt2CustomId);
+  assert.ok(attempt2Refund, "attempt 2 refund carrying attempt-2 custom_id must exist in FakePayPal");
+
+  // Even if attempt 1's refund later appears COMPLETED, bind_candidate MUST reject RF-ATTEMPT-1 with 409!
+  f.fakePayPal.setRefundStatus(attempt1RefundId, "COMPLETED");
+  const opId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: opKey,
+  });
+  const rejectAttempt1Res = await f.requestRecon(f.shopA.orgId, `/${opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: attempt1RefundId,
+      reason: "Attempt to bind failed attempt-1 refund to uncertain attempt 2",
+    }),
+  });
+  assert.equal(rejectAttempt1Res.status, 409, rejectAttempt1Res.text);
+  const [opStillUncertain] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, opKey),
+  ));
+  assert.equal(opStillUncertain.state, "unknown");
+  assert.equal(opStillUncertain.remoteId, null);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrder.orderId)))[0].refundedMinor, 0n);
+
+  // A different refund carrying attempt-1's custom_id (even if not in priorFailedRefundIds) MUST ALSO be rejected with 409!
+  const tokRes = await f.fakePayPal.fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+    method: "POST",
+    headers: { authorization: "Basic " + Buffer.from("platform:test-only").toString("base64"), "content-type": "application/x-www-form-urlencoded" },
+    body: "grant_type=client_credentials",
+  });
+  const ppToken = (await tokRes.json() as { access_token: string }).access_token;
+  const ppAssertion = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url") + "."
+    + Buffer.from(JSON.stringify({ iss: "platform", payer_id: "PP_RECON_SELLER" })).toString("base64url") + ".";
+  const staleTagRes = await f.fakePayPal.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${ppOrder.captureId}/refund`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ppToken}`,
+      "paypal-auth-assertion": ppAssertion,
+      "paypal-request-id": "pp-p12-stale-a1-" + randomUUID(),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      amount: { currency_code: "CAD", value: "25.00" },
+      custom_id: paypalRefundAttemptCustomId(opKey, 1),
+    }),
+  });
+  assert.equal(staleTagRes.status, 201);
+  const staleTagRefund = await staleTagRes.json() as { id: string };
+
+  const rejectStaleTagRes = await f.requestRecon(f.shopA.orgId, `/${opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: staleTagRefund.id,
+      reason: "Attempt to bind refund carrying historical attempt-1 custom_id",
+    }),
+  });
+  assert.equal(rejectStaleTagRes.status, 409, rejectStaleTagRes.text);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrder.orderId)))[0].refundedMinor, 0n);
+
+  // Binding attempt 2's own refund (matching current attempt-2 custom_id) succeeds and settles attempt 2!
+  const acceptAttempt2Res = await f.requestRecon(f.shopA.orgId, `/${opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: attempt2Refund.id,
+      reason: "Bind verified current attempt-2 refund",
+    }),
+  });
+  assert.equal(acceptAttempt2Res.status, 200, acceptAttempt2Res.text);
+  assert.equal(acceptAttempt2Res.json?.resolved, true);
+  assert.equal(acceptAttempt2Res.json?.operation, "refund");
+  assert.equal(acceptAttempt2Res.json?.providerReferenceId, attempt2Refund.id);
+  const [opSettled] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, opKey),
+  ));
+  assert.equal(opSettled.state, "confirmed");
+  assert.equal(opSettled.remoteId, attempt2Refund.id);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrder.orderId)))[0].refundedMinor, 2500n);
 });

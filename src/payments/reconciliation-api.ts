@@ -66,10 +66,12 @@ import {
   resolveAmbiguousPayPalRefund,
   reversalClaimKey,
   serializePayPalOperation,
+  verifyPayPalRefundCandidateForCurrentAttempt,
 } from "./paypal-adapter.ts";
 import type { Amount, Payment, PaymentGatewayPort, PaymentProviderId, Refund, RefundCandidate, Route } from "./port.ts";
 import { StripeGatewayAdapter } from "./stripe-adapter.ts";
 import {
+  allowedResolutionsForReconciliationItem,
   assertCoherentResolveResponse,
   getReconciliationOperationSpec,
   hasPositiveManualSettlementEvidence,
@@ -265,6 +267,7 @@ export function reversalOperationKey(
 
 function buildResolveResponse(input: {
   operationId: string;
+  operation: string;
   provider: PaymentProviderId;
   resolution: ReconciliationResolution;
   state: ReconciliationResolveState;
@@ -281,6 +284,7 @@ function buildResolveResponse(input: {
   return assertCoherentResolveResponse({
     ok: true,
     operationId: input.operationId,
+    operation: input.operation,
     provider: input.provider,
     resolution: input.resolution,
     state: input.state,
@@ -1207,9 +1211,17 @@ function extractSnapshotParentPaymentId(req: Record<string, unknown> | undefined
   return null;
 }
 
+type ManualSiblingSnapshot = {
+  operationKey: string;
+  operation: string;
+  state: string;
+  attemptFence: number;
+};
+
 type ManualAuthorizationContext = {
   order: typeof orders.$inferSelect | null;
   pairedOp: typeof ops.$inferSelect | null;
+  siblingOps: ManualSiblingSnapshot[];
   expectedMinor: bigint | null;
   authorizationRef: string | null;
   dispatchRef: string | null;
@@ -1276,6 +1288,21 @@ async function loadManualAuthorizationContext(
     throw new WriteError(409, "Manual authorization payment reference does not match order");
   }
 
+  const siblingOps: ManualSiblingSnapshot[] = order
+    ? await db.select({
+      operationKey: ops.operationKey,
+      operation: ops.operation,
+      state: ops.state,
+      attemptFence: ops.attemptFence,
+    }).from(ops).where(and(
+      eq(ops.orgId, orgId),
+      eq(ops.paymentProvider, route.paymentProvider),
+      eq(ops.providerAccountId, route.accountId),
+      eq(ops.merchantAccountId, route.merchantAccountId),
+      like(ops.operationKey, `order:${order.id}:%`),
+    ))
+    : [];
+
   const reqAmtRaw = extractAmountAndCurrency(req, undefined);
   const reqMinor = reqAmtRaw.amountMinor && /^\d+$/.test(reqAmtRaw.amountMinor) ? BigInt(reqAmtRaw.amountMinor) : null;
   const expectedMinor = family === "manual_capture"
@@ -1284,6 +1311,7 @@ async function loadManualAuthorizationContext(
   return {
     order,
     pairedOp: pairedOp ?? null,
+    siblingOps,
     expectedMinor,
     authorizationRef: authorizationRef ?? order?.providerPaymentId ?? null,
     dispatchRef,
@@ -1783,6 +1811,7 @@ async function verifyUnboundRefundReferenceOwnership(params: {
   orgId: string;
   route: Route;
   op: typeof ops.$inferSelect;
+  req: Record<string, unknown> | undefined;
   gateway: PaymentGatewayPort;
   providerReferenceId: string;
   captureId: string;
@@ -1790,7 +1819,7 @@ async function verifyUnboundRefundReferenceOwnership(params: {
   expectedAmount: Amount;
   expectedStatus: "failed" | "succeeded";
 }): Promise<Refund> {
-  const { db, orgId, route, op, gateway, providerReferenceId, captureId, parentId, expectedAmount, expectedStatus } = params;
+  const { db, orgId, route, op, req, gateway, providerReferenceId, captureId, parentId, expectedAmount, expectedStatus } = params;
   const [existingOp, existingRefund, existingTx] = await Promise.all([
     db.select({ key: ops.operationKey }).from(ops).where(and(
       eq(ops.orgId, orgId),
@@ -1871,12 +1900,103 @@ async function verifyUnboundRefundReferenceOwnership(params: {
         `${route.paymentProvider} refund is ${verified?.status ?? "missing"}, cannot ${expectedStatus === "succeeded" ? "confirm" : "mark failed"}`,
       );
     }
+    if (route.paymentProvider === "paypal") {
+      const eligibility = await verifyPayPalRefundCandidateForCurrentAttempt(db, orgId, op, req, {
+        id: verified.id,
+        correlationTag: verified.correlationTag,
+      });
+      if (!eligibility.ok) {
+        throw new WriteError(409, eligibility.message);
+      }
+    }
     return verified;
   }
   throw new WriteError(
     409,
     `${route.paymentProvider} refund reference could not be correlated with this unbound operation`,
   );
+}
+
+function hasActiveOpLease(row: typeof ops.$inferSelect, now: Date): boolean {
+  return row.state !== "confirmed" && row.state !== "refused" && row.leaseUntil !== null && row.leaseUntil > now;
+}
+
+function revalidateLockedManualAuthorizationOps(params: {
+  op: typeof ops.$inferSelect;
+  manualCtx: ManualAuthorizationContext;
+  lockedOps: readonly (typeof ops.$inferSelect)[];
+  lockedOrderId: string | null;
+  mode: "confirm" | "mark_failed";
+  family: "manual_capture" | "manual_void";
+  resolvedAt: Date;
+  verifiedProviderStatus?: string;
+}): typeof ops.$inferSelect | undefined {
+  const { op, manualCtx, lockedOps, lockedOrderId, mode, family, resolvedAt, verifiedProviderStatus } = params;
+  const initialPaired = manualCtx.pairedOp;
+  const dispatchCandidateKey = (op.operation === "order_capture" || op.operation === "order_void") && op.requestDigest
+    ? op.requestDigest
+    : null;
+  let lockedPaired: typeof ops.$inferSelect | undefined;
+  if (initialPaired) {
+    lockedPaired = lockedOps.find((row) => row.operationKey === initialPaired.operationKey);
+    if (!lockedPaired || lockedPaired.attemptFence !== initialPaired.attemptFence) {
+      throw new WriteError(409, "Paired manual authorization operation attempt changed during reconciliation; retry");
+    }
+    if (hasActiveOpLease(lockedPaired, resolvedAt)) {
+      throw new WriteError(
+        409,
+        `Paired manual authorization operation has an active lease; wait for lease expiry before ${mode === "confirm" ? "confirming" : "marking failed"}`,
+      );
+    }
+    if (mode === "mark_failed" && lockedPaired.state === "confirmed") {
+      throw new WriteError(409, "Paired manual authorization operation is already confirmed");
+    }
+    if (mode === "confirm" && lockedPaired.state === "refused") {
+      throw new WriteError(409, "Paired manual authorization operation is already refused");
+    }
+  } else if (dispatchCandidateKey) {
+    const lateDispatch = lockedOps.find((row) => row.operationKey === dispatchCandidateKey);
+    if (lateDispatch && lateDispatch.state !== "refused") {
+      throw new WriteError(409, "A new manual authorization dispatch appeared during reconciliation; retry");
+    }
+  }
+
+  if (lockedOrderId) {
+    const orderPrefix = `order:${lockedOrderId}:`;
+    const initialSiblings = new Map(manualCtx.siblingOps.map((row) => [row.operationKey, row]));
+    for (const row of lockedOps) {
+      if (row.operationKey === op.operationKey || row.operationKey === initialPaired?.operationKey) continue;
+      if (!row.operationKey.startsWith(orderPrefix)) continue;
+      if (hasActiveOpLease(row, resolvedAt)) {
+        throw new WriteError(409, "Another manual authorization attempt is currently in progress on this order");
+      }
+      const priorSibling = initialSiblings.get(row.operationKey);
+      if (!priorSibling) {
+        throw new WriteError(409, "A new manual authorization sibling operation appeared during reconciliation; retry");
+      }
+      if (row.attemptFence !== priorSibling.attemptFence) {
+        throw new WriteError(409, "Another manual authorization operation attempt changed during reconciliation; retry");
+      }
+      if (
+        mode === "confirm"
+        && (row.operation === "order_capture" || row.operation === "order_void")
+        && row.state === "confirmed"
+        && priorSibling.state !== "confirmed"
+      ) {
+        throw new WriteError(409, "Another manual authorization operation was confirmed on this order during reconciliation");
+      }
+      if (
+        mode === "mark_failed"
+        && family === "manual_capture"
+        && verifiedProviderStatus === "authorized"
+        && row.operation === "order_capture"
+        && row.state === "confirmed"
+      ) {
+        throw new WriteError(409, "Order capture was confirmed on another operation during reconciliation");
+      }
+    }
+  }
+  return lockedPaired;
 }
 
 async function revalidateLockedOp(
@@ -1891,6 +2011,9 @@ async function revalidateLockedOp(
     allowPendingReversal?: boolean;
     expectedRemoteId?: string;
     allowRefusedJustDiscovered?: boolean;
+    expectedAttemptFence?: number;
+    rejectActiveLease?: boolean;
+    now?: Date;
   } = {},
 ) {
   if (!lockedOp) throw new WriteError(404, "Payment reconciliation operation not found");
@@ -1910,6 +2033,12 @@ async function revalidateLockedOp(
   }
   if (opts.expectedRemoteId && lockedOp.remoteId && lockedOp.remoteId !== opts.expectedRemoteId) {
     throw new WriteError(409, "Operation is already bound to a different provider reference");
+  }
+  if (opts.expectedAttemptFence !== undefined && lockedOp.attemptFence !== opts.expectedAttemptFence) {
+    throw new WriteError(409, "Operation attempt changed during reconciliation; retry");
+  }
+  if (opts.rejectActiveLease && hasActiveOpLease(lockedOp, opts.now ?? new Date())) {
+    throw new WriteError(409, "Operation has an active lease; wait for lease expiry before resolving");
   }
   if (lockedOp.state === "confirmed" && lockedOp.nextDueAt === null) {
     const unsettled = opts.allowConfirmedUnsettled
@@ -1932,6 +2061,9 @@ async function lockAndRevalidateOp(
     allowPendingReversal?: boolean;
     expectedRemoteId?: string;
     allowRefusedJustDiscovered?: boolean;
+    expectedAttemptFence?: number;
+    rejectActiveLease?: boolean;
+    now?: Date;
   } = {},
 ) {
   const [lockedOp] = await tx.select().from(ops).where(opWhere).for("update");
@@ -1991,8 +2123,8 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         const captureId = order.providerChargeId ?? refund.providerPaymentId;
         const refId = providerReferenceId ?? refund.providerRefundId;
         const providerPaymentId = refund.providerPaymentId;
-        if (resolution !== "confirm" && resolution !== "mark_failed") {
-          throw new WriteError(409, `${resolution} is not valid for a pending external refund`);
+        if (!allowedResolutionsForReconciliationItem(route.paymentProvider, "external_refund").includes(resolution)) {
+          throw new WriteError(409, `${resolution} is not valid for a ${route.paymentProvider} pending external refund`);
         }
         if (!refId || !providerPaymentId || !captureId) {
           throw new WriteError(409, "Pending refund lacks provider reference identity");
@@ -2023,6 +2155,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
         const body = buildResolveResponse({
           operationId,
+          operation: "external_refund",
           provider: route.paymentProvider,
           resolution,
           state: resolution === "confirm" ? "confirmed" : "refused",
@@ -2098,8 +2231,8 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       if (!baseOpSpec) {
         throw new WriteError(409, `Operation kind ${op.operation} cannot be resolved through payment reconciliation`);
       }
-      if (!baseOpSpec.allowedResolutions.includes(resolution)) {
-        throw new WriteError(409, `${resolution} is not valid for ${op.operation} operations`);
+      if (!allowedResolutionsForReconciliationItem(route.paymentProvider, op.operation).includes(resolution)) {
+        throw new WriteError(409, `${resolution} is not valid for ${route.paymentProvider} ${op.operation} operations`);
       }
       if (op.state === "refused") {
         throw new WriteError(409, "Operation is already refused");
@@ -2158,6 +2291,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             const nextDue = latestOp?.nextDueAt ?? resolvedAt;
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: "reconciling",
@@ -2171,6 +2305,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           } else if (providerStatus === "failed") {
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: "needs_manual_resolution",
@@ -2184,6 +2319,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           } else if (latestOp?.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR) {
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: "needs_manual_resolution",
@@ -2197,6 +2333,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           } else if (latestOp?.nextDueAt) {
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: "reconciling",
@@ -2210,6 +2347,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           } else {
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: "confirmed",
@@ -2277,6 +2415,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           }
           const body = buildResolveResponse({
             operationId,
+            operation: op.operation,
             provider: route.paymentProvider,
             resolution,
             state: "confirmed",
@@ -2428,6 +2567,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             }).where(opWhere);
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: stillUnsettled ? "reconciling" : "confirmed",
@@ -2490,6 +2630,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               orgId,
               route,
               op,
+              req,
               gateway,
               providerReferenceId,
               captureId,
@@ -2557,6 +2698,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             if (latestOp?.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR) {
               body = buildResolveResponse({
                 operationId,
+                operation: op.operation,
                 provider: route.paymentProvider,
                 resolution,
                 state: "needs_manual_resolution",
@@ -2570,6 +2712,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             } else if (latestOp?.nextDueAt) {
               body = buildResolveResponse({
                 operationId,
+                operation: op.operation,
                 provider: route.paymentProvider,
                 resolution,
                 state: "reconciling",
@@ -2583,6 +2726,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             } else {
               body = buildResolveResponse({
                 operationId,
+                operation: op.operation,
                 provider: route.paymentProvider,
                 resolution,
                 state: "confirmed",
@@ -2797,11 +2941,13 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               eq(ops.providerAccountId, route.accountId),
               eq(ops.merchantAccountId, route.merchantAccountId),
             );
+            const dispatchCandidateKey = isOrderOp && op.requestDigest ? op.requestDigest : null;
             const lockedOps = await tx.select().from(ops).where(and(
               scopedOpsWhere,
               or(
                 eq(ops.operationKey, op.operationKey),
                 ...(manualCtx.pairedOp ? [eq(ops.operationKey, manualCtx.pairedOp.operationKey)] : []),
+                ...(dispatchCandidateKey ? [eq(ops.operationKey, dispatchCandidateKey)] : []),
                 like(ops.operationKey, `order:${lockedOrder.id}:%`),
                 eq(ops.remoteId, refId),
               ),
@@ -2822,11 +2968,20 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               obs,
               {
                 expectedRemoteId: expectedOpRemoteId,
+                expectedAttemptFence: op.attemptFence,
+                rejectActiveLease: true,
+                now: resolvedAt,
               },
             );
-            const lockedPairedOp = manualCtx.pairedOp
-              ? lockedOps.find((row) => row.operationKey === manualCtx.pairedOp!.operationKey)
-              : undefined;
+            const lockedPairedOp = revalidateLockedManualAuthorizationOps({
+              op,
+              manualCtx,
+              lockedOps,
+              lockedOrderId: lockedOrder.id,
+              mode: "confirm",
+              family: manualFamily,
+              resolvedAt,
+            });
             const foreignOp = lockedOps.find((row) => {
               if (row.operationKey === op.operationKey || row.operationKey === lockedPairedOp?.operationKey) return false;
               if (row.remoteId !== refId || row.state === "refused") return false;
@@ -2903,6 +3058,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
 
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: "confirmed",
@@ -3244,6 +3400,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             }).where(opWhere);
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: keepPolling ? "reconciling" : "confirmed",
@@ -3272,6 +3429,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             }).where(opWhere);
             body = buildResolveResponse({
               operationId,
+              operation: op.operation,
               provider: route.paymentProvider,
               resolution,
               state: verifiedPayment.settlementPending ? "reconciling" : "confirmed",
@@ -3369,7 +3527,10 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (livePayment.state === "processing") {
           throw new WriteError(409, "Payment capture is still pending; wait for settlement before refunding");
         }
-        if (!["authorized", "paid", "voided", "declined", "expired"].includes(livePayment.state)) {
+        if (livePayment.state === "declined" || livePayment.state === "expired") {
+          throw new WriteError(409, `Payment is already ${livePayment.state}; use mark_failed instead`);
+        }
+        if (!["authorized", "paid", "voided"].includes(livePayment.state)) {
           throw new WriteError(409, `Cannot reverse payment in state ${livePayment.state}`);
         }
 
@@ -3868,7 +4029,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             }
           }
         } else {
-          // Already voided / declined / expired at provider: still verify DB ownership uniqueness before closing.
+          // Already voided at provider: still verify DB ownership uniqueness before closing.
           await claimReversalOwnershipAndPersist(undefined);
           reversalProviderStatus = livePayment.state;
         }
@@ -3878,6 +4039,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (reversalPending) {
           const body = buildResolveResponse({
             operationId,
+            operation: op.operation,
             provider: route.paymentProvider,
             resolution,
             state: "reconciling",
@@ -3945,6 +4107,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
 
         const baseResponseBody = buildResolveResponse({
           operationId,
+          operation: op.operation,
           provider: route.paymentProvider,
           resolution,
           state: "refused",
@@ -4046,6 +4209,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
                 }).where(opWhere);
                 responseBody = buildResolveResponse({
                   operationId,
+                  operation: op.operation,
                   provider: route.paymentProvider,
                   resolution,
                   state: "reconciling",
@@ -4171,6 +4335,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               orgId,
               route,
               op,
+              req,
               gateway,
               providerReferenceId,
               captureId,
@@ -4334,6 +4499,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       let settledOrderAfterPaidVoid: typeof orders.$inferSelect | undefined;
       const body = buildResolveResponse({
         operationId,
+        operation: op.operation,
         provider: route.paymentProvider,
         resolution,
         state: "refused",
@@ -4478,53 +4644,22 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           {
             expectedRemoteId: preserveExistingRemoteId ? (op.remoteId ?? undefined) : (refId ?? undefined),
             allowRefusedJustDiscovered: discoveredFailedViaFindOp,
+            ...(isManualAuthFail
+              ? { expectedAttemptFence: op.attemptFence, rejectActiveLease: true, now: resolvedAt }
+              : {}),
           },
         );
-        const hasActiveLease = (row: typeof ops.$inferSelect) =>
-          row.state === "sent" && row.leaseUntil !== null && row.leaseUntil > resolvedAt;
-        if (isManualAuthFail) {
-          if (lockedOp.attemptFence !== op.attemptFence) {
-            throw new WriteError(409, "Manual authorization operation attempt changed during reconciliation; retry");
-          }
-          if (hasActiveLease(lockedOp)) {
-            throw new WriteError(409, "Manual authorization operation has an active lease; wait for lease expiry before marking failed");
-          }
-          const initialPaired = manualFailCtx?.pairedOp ?? null;
-          if (initialPaired) {
-            const lockedPaired = lockedOps.find((row) => row.operationKey === initialPaired.operationKey);
-            if (!lockedPaired || lockedPaired.attemptFence !== initialPaired.attemptFence) {
-              throw new WriteError(409, "Paired manual authorization operation attempt changed during reconciliation; retry");
-            }
-            if (lockedPaired.state === "confirmed") {
-              throw new WriteError(409, "Paired manual authorization operation is already confirmed");
-            }
-            if (hasActiveLease(lockedPaired)) {
-              throw new WriteError(409, "Paired manual authorization operation has an active lease; wait for lease expiry before marking failed");
-            }
-          } else if (dispatchCandidateKey) {
-            const lateDispatch = lockedOps.find((row) => row.operationKey === dispatchCandidateKey);
-            if (lateDispatch && lateDispatch.state !== "refused") {
-              throw new WriteError(409, "A new manual authorization dispatch appeared during reconciliation; retry");
-            }
-          }
-          if (lockedManualOrder) {
-            const orderPrefix = `order:${lockedManualOrder.id}:`;
-            for (const row of lockedOps) {
-              if (row.operationKey === op.operationKey || row.operationKey === pairedManualOpKeyToRetire) continue;
-              if (row.operationKey.startsWith(orderPrefix) && hasActiveLease(row)) {
-                throw new WriteError(409, "Another manual authorization attempt is currently in progress on this order");
-              }
-              if (
-                baseOpSpec.family === "manual_capture"
-                && verifiedProviderStatus === "authorized"
-                && row.operationKey.startsWith(orderPrefix)
-                && row.operation === "order_capture"
-                && row.state === "confirmed"
-              ) {
-                throw new WriteError(409, "Order capture was confirmed on another operation during reconciliation");
-              }
-            }
-          }
+        if (isManualAuthFail && manualFailCtx) {
+          revalidateLockedManualAuthorizationOps({
+            op,
+            manualCtx: manualFailCtx,
+            lockedOps,
+            lockedOrderId: lockedManualOrder?.id ?? null,
+            mode: "mark_failed",
+            family: baseOpSpec.family as "manual_capture" | "manual_void",
+            resolvedAt,
+            verifiedProviderStatus,
+          });
         }
         if (baseOpSpec.family === "refund" && refId) {
           await assertRefundRefUnclaimedInTx(tx, orgId, route, op.operationKey, refId);
