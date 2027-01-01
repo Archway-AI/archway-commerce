@@ -12,6 +12,8 @@ import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 import { DEMO_STOREFRONT_TOKEN, doctor, formatChecks, parseEnv } from "./doctor.ts";
 import type { DoctorOptions } from "./doctor.ts";
+import { detectMcpRepoRoot, mcpConfig } from "./mcp-config.ts";
+import { formatReconciliationResolution, parseReconciliationResolveResponse } from "./reconciliation.ts";
 
 const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
 const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -456,6 +458,10 @@ describe("archway payments reconciliation", () => {
         provider: "braintree",
         resolution: "bind_candidate",
         state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "settled",
+        nextDueAt: null,
         providerReferenceId: "bt_ref_1",
         resolvedBy: "person:owner-1",
         resolvedAt: "2026-04-01T10:05:00.000Z",
@@ -477,8 +483,12 @@ describe("archway payments reconciliation", () => {
       key: "reconcile-op-bt-1",
       body: JSON.stringify({ resolution: "bind_candidate", reason: "Matched merchant settlement report", providerReferenceId: "bt_ref_1" }),
     });
-    assert.match(resolved.stdout, /Resolved payment operation op_bt_1/);
+    assert.match(resolved.stdout, /^Resolved payment operation op_bt_1/m);
     assert.match(resolved.stdout, /Resolution: bind_candidate/);
+    assert.match(resolved.stdout, /Resolution status: resolved/);
+    assert.match(resolved.stdout, /Resolved: yes/);
+    assert.match(resolved.stdout, /Provider status: settled/);
+    assert.match(resolved.stdout, /Next due at: none/);
     assert.match(resolved.stdout, /Provider reference: bt_ref_1/);
     assert.match(resolved.stdout, /Idempotency key: reconcile-op-bt-1/);
     assert.ok(!resolved.stdout.includes(OWNER_KEY));
@@ -584,44 +594,20 @@ describe("archway payments reconciliation", () => {
     assert.match(badLimit.stderr, /--limit must be an integer between 1 and 200/);
   });
 
-  test("resolve distinguishes HTTP 202 pending_approval, state=reconciling, and checkoutReleased=false from settled resolutions", async (t) => {
-    let mode: "approval" | "reconciling" | "checkout_release" = "approval";
-    const url = await serve(t, (_req, _body, res) => {
-      if (mode === "approval") {
-        return json(res, 202, {
-          status: "pending_approval",
-          requestId: "apr_req_777",
-          level: 2,
-          reason: "requires second owner",
-          approvals: `/admin/v1/orgs/${ORG}/approvals/apr_req_777`,
-        });
-      }
-      if (mode === "reconciling") {
-        return json(res, 200, {
-          ok: true,
-          operationId: "op_pp_77",
-          provider: "paypal",
-          resolution: "refund_or_void",
-          state: "reconciling",
-          providerReferenceId: "PP-REF-77",
-          resolvedBy: "person:owner-1",
-          resolvedAt: "2026-04-01T10:05:00.000Z",
-        });
-      }
-      return json(res, 200, {
-        ok: true,
-        operationId: "op_pp_78",
-        provider: "paypal",
-        resolution: "refund_or_void",
-        state: "reconciling",
-        checkoutReleased: false,
-        providerReferenceId: "PP-REF-78",
-        resolvedBy: "person:owner-1",
-        resolvedAt: "2026-04-01T10:06:00.000Z",
-      });
-    });
+  test("resolve distinguishes HTTP 202 pending_approval and every wire resolutionStatus, showing providerStatus and nextDueAt without false resolved headings", async (t) => {
+    let payload: { status: number; body: Record<string, unknown> } = { status: 202, body: {} };
+    const url = await serve(t, (_req, _body, res) => json(res, payload.status, payload.body));
 
-    mode = "approval";
+    payload = {
+      status: 202,
+      body: {
+        status: "pending_approval",
+        requestId: "apr_req_777",
+        level: 2,
+        reason: "requires second owner",
+        approvals: `/admin/v1/orgs/${ORG}/approvals/apr_req_777`,
+      },
+    };
     const approvalOut = await runAsync([
       "payments", "reconciliation", "resolve",
       "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
@@ -633,28 +619,208 @@ describe("archway payments reconciliation", () => {
     assert.match(approvalOut.stdout, /Approval ID: apr_req_777/);
     assert.doesNotMatch(approvalOut.stdout, /^Resolved payment operation/m);
 
-    mode = "reconciling";
-    const reconcilingOut = await runAsync([
-      "payments", "reconciliation", "resolve",
-      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
-      "--operation-id", "op_pp_77", "--resolution", "refund_or_void",
-      "--reason", "Reverse mismatch", "--idempotency-key", "recon-pend-1",
-    ]);
-    assert.equal(reconcilingOut.status, 0, reconcilingOut.stderr);
-    assert.match(reconcilingOut.stdout, /Reconciling payment operation op_pp_77/);
-    assert.match(reconcilingOut.stdout, /State: reconciling/);
-    assert.doesNotMatch(reconcilingOut.stdout, /^Resolved payment operation/m);
+    const nonResolvedCases: {
+      resolutionStatus:
+        | "ownership_bound_pending"
+        | "provider_pending"
+        | "provider_failed"
+        | "local_settlement_pending"
+        | "checkout_release_pending";
+      state: "confirmed" | "refused" | "reconciling" | "needs_manual_resolution";
+      providerStatus: string | null;
+      nextDueAt: string | null;
+      expectedHeading: RegExp;
+    }[] = [
+      {
+        resolutionStatus: "ownership_bound_pending",
+        state: "reconciling",
+        providerStatus: "PENDING",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+        expectedHeading: /^Ownership bound for payment operation op_pp_77: provider settlement pending$/m,
+      },
+      {
+        resolutionStatus: "provider_pending",
+        state: "reconciling",
+        providerStatus: "SUBMITTED_FOR_SETTLEMENT",
+        nextDueAt: "2026-04-01T10:20:00.000Z",
+        expectedHeading: /^Reconciling payment operation op_pp_77: provider settlement pending$/m,
+      },
+      {
+        resolutionStatus: "provider_failed",
+        state: "needs_manual_resolution",
+        providerStatus: "FAILED",
+        nextDueAt: null,
+        expectedHeading: /^Provider failed for payment operation op_pp_77: manual follow-up required$/m,
+      },
+      {
+        resolutionStatus: "local_settlement_pending",
+        state: "confirmed",
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:25:00.000Z",
+        expectedHeading: /^Reconciling payment operation op_pp_77: local settlement pending$/m,
+      },
+      {
+        resolutionStatus: "checkout_release_pending",
+        state: "reconciling",
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:30:00.000Z",
+        expectedHeading: /^Reconciling payment operation op_pp_77: checkout release pending$/m,
+      },
+    ];
 
-    mode = "checkout_release";
-    const releasePendingOut = await runAsync([
+    for (const c of nonResolvedCases) {
+      payload = {
+        status: 200,
+        body: {
+          ok: true,
+          operationId: "op_pp_77",
+          provider: "paypal",
+          resolution: "refund_or_void",
+          state: c.state,
+          resolutionStatus: c.resolutionStatus,
+          resolved: false,
+          providerStatus: c.providerStatus,
+          nextDueAt: c.nextDueAt,
+          providerReferenceId: "PP-REF-77",
+          resolvedBy: "person:owner-1",
+          resolvedAt: "2026-04-01T10:05:00.000Z",
+        },
+      };
+      const out = await runAsync([
+        "payments", "reconciliation", "resolve",
+        "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+        "--operation-id", "op_pp_77", "--resolution", "refund_or_void",
+        "--reason", "Reverse mismatch", "--idempotency-key", `recon-${c.resolutionStatus}`,
+      ]);
+      assert.equal(out.status, 0, `${c.resolutionStatus}: ${out.stderr}`);
+      assert.match(out.stdout, c.expectedHeading, c.resolutionStatus);
+      assert.match(out.stdout, new RegExp(`Resolution status: ${c.resolutionStatus}`), c.resolutionStatus);
+      assert.match(out.stdout, /Resolved: no/, c.resolutionStatus);
+      assert.match(out.stdout, new RegExp(`Provider status: ${c.providerStatus ?? "none"}`), c.resolutionStatus);
+      assert.match(out.stdout, new RegExp(`Next due at: ${c.nextDueAt ?? "none"}`), c.resolutionStatus);
+      assert.doesNotMatch(out.stdout, /^Resolved payment operation/m, c.resolutionStatus);
+    }
+
+    // Even when resolved=true and resolutionStatus="resolved", a non-null nextDueAt must never claim "Resolved payment operation".
+    payload = {
+      status: 200,
+      body: {
+        ok: true,
+        operationId: "op_pp_79",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: "2026-04-01T10:45:00.000Z",
+      },
+    };
+    const stillScheduled = await runAsync([
       "payments", "reconciliation", "resolve",
       "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
-      "--operation-id", "op_pp_78", "--resolution", "refund_or_void",
-      "--reason", "Reverse mismatch", "--idempotency-key", "recon-rel-1",
+      "--operation-id", "op_pp_79", "--resolution", "confirm",
+      "--reason", "Check follow-up", "--idempotency-key", "recon-next-due",
     ]);
-    assert.equal(releasePendingOut.status, 0, releasePendingOut.stderr);
-    assert.match(releasePendingOut.stdout, /Reconciling payment operation op_pp_78: checkout release pending/);
-    assert.match(releasePendingOut.stdout, /Checkout release: pending/);
-    assert.doesNotMatch(releasePendingOut.stdout, /^Resolved payment operation/m);
+    assert.equal(stillScheduled.status, 0, stillScheduled.stderr);
+    assert.doesNotMatch(stillScheduled.stdout, /^Resolved payment operation/m);
+    assert.match(stillScheduled.stdout, /Next due at: 2026-04-01T10:45:00\.000Z/);
+  });
+
+  test("resolve fails closed (exit 1) on HTTP 200 {}, {ok: false}, or missing/contradictory contract fields", async (t) => {
+    let body: unknown = {};
+    const url = await serve(t, (_req, _body, res) => json(res, 200, body));
+
+    const invalidBodies: [string, unknown][] = [
+      ["empty object {}", {}],
+      ["ok: false", { ok: false }],
+      ["ok: false with error", { ok: false, error: "still pending at provider" }],
+      ["missing resolutionStatus and resolved", { ok: true, operationId: "op_1", resolution: "confirm", state: "confirmed" }],
+      ["missing nextDueAt and providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+      }],
+      ["contradictory resolved=true with provider_pending", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "reconciling",
+        resolutionStatus: "provider_pending",
+        resolved: true,
+        providerStatus: "PENDING",
+        nextDueAt: "2026-04-01T10:15:00.000Z",
+      }],
+      ["contradictory resolved=false with resolutionStatus=resolved", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: false,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+    ];
+
+    for (const [label, candidate] of invalidBodies) {
+      body = candidate;
+      const human = await runAsync([
+        "payments", "reconciliation", "resolve",
+        "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+        "--operation-id", "op_1", "--resolution", "confirm",
+        "--reason", "verify strict contract", "--idempotency-key", "recon-strict-1",
+      ]);
+      assert.equal(human.status, 1, `${label} (human)`);
+      assert.doesNotMatch(human.stdout, /Resolved payment operation/, `${label} (human)`);
+      assert.match(human.stderr, /Retry with --idempotency-key recon-strict-1/, `${label} (human)`);
+      assert.ok(!human.stderr.includes(OWNER_KEY), `${label} (secret scrub)`);
+
+      const asJson = await runAsync([
+        "payments", "reconciliation", "resolve",
+        "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+        "--operation-id", "op_1", "--resolution", "confirm",
+        "--reason", "verify strict contract", "--idempotency-key", "recon-strict-1", "--json",
+      ]);
+      assert.equal(asJson.status, 1, `${label} (--json)`);
+
+      assert.throws(
+        () => parseReconciliationResolveResponse(candidate, 200),
+        Error,
+        `${label} (parseReconciliationResolveResponse)`,
+      );
+      assert.throws(
+        () => formatReconciliationResolution({ idempotencyKey: "k", httpStatus: 200, response: candidate as never }, { operationId: "op_1", resolution: "confirm" }),
+        Error,
+        `${label} (formatReconciliationResolution)`,
+      );
+    }
+  });
+});
+
+describe("mcpConfig repo-checkout vs standalone binary modes", () => {
+  test("supports explicit repo and binary modes, auto-detection via cwd, and prints honest private-package guidance", () => {
+    const repoRoot = fileURLToPath(new URL("../../../", import.meta.url)).replace(/\/$/, "");
+    const baseOpts = { apiUrl: "http://127.0.0.1:4318", orgId: ORG, toolsets: "core", node: "/usr/local/bin/node" };
+
+    assert.equal(detectMcpRepoRoot(join(repoRoot, "packages", "cli", "src")), repoRoot);
+
+    const binaryAll = mcpConfig({ ...baseOpts, client: "all", mode: "binary", repoRoot });
+    assert.match(binaryAll, /@archway-ai\/mcp is currently private and installed from a repo checkout until published to npm/);
+    assert.match(binaryAll, /scripts\/quickstart\.sh --mcp/);
+    assert.match(binaryAll, /node <repo>\/packages\/mcp\/src\/cli\.ts --toolsets core/);
+    assert.match(binaryAll, /"command": "archway-commerce-mcp"/);
+
+    const repoFromCwd = mcpConfig({ ...baseOpts, client: "cursor", mode: "auto", cwd: join(repoRoot, "packages", "cli") });
+    const parsedRepo = JSON.parse(repoFromCwd) as { mcpServers: Record<string, { command: string; args: string[] }> };
+    assert.equal(parsedRepo.mcpServers["archway-commerce"].command, "/usr/local/bin/node");
+    assert.deepEqual(parsedRepo.mcpServers["archway-commerce"].args, [join(repoRoot, "packages", "mcp", "src", "cli.ts"), "--toolsets", "core"]);
+
+    assert.throws(
+      () => mcpConfig({ ...baseOpts, client: "cursor", mode: "repo" }),
+      /Repo-checkout mode requires a repoRoot/,
+    );
   });
 });

@@ -77,4 +77,36 @@ describe("engineClient response and transport handling", () => {
     assert.equal(seenHeaders?.["idempotency-key"], "k-ok");
     assert.equal(seenHeaders?.authorization, `Bearer ${SECRET}`);
   });
+
+  test("preserves HTTP 202 governance headers and non-object JSON literals for downstream outcome classification", async () => {
+    const reqId = "00000000-0000-4000-8000-000000000088";
+    const pendingClient = engineClient(config, (async () =>
+      Response.json(
+        { status: "processing", requestId: reqId },
+        { status: 202, headers: { "x-governance-request": reqId } },
+      )) as typeof fetch);
+    const pendingAnswer = await pendingClient.call({
+      method: "POST",
+      path: "/orders/1042/refunds",
+      body: { amountMinor: 100 },
+      idempotencyKey: "k-202",
+    });
+    assert.deepEqual(pendingAnswer, {
+      status: 202,
+      body: { status: "processing", requestId: reqId },
+      governanceRequest: reqId,
+    });
+
+    for (const [raw, expected] of [["null", null], ["false", false], ["[]", []]] as const) {
+      const literalClient = engineClient(config, (async () =>
+        new Response(raw, { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch);
+      const literalAnswer = await literalClient.call({
+        method: "POST",
+        path: "/orders/1042/refunds",
+        body: {},
+        idempotencyKey: `k-lit-${raw}`,
+      });
+      assert.deepEqual(literalAnswer, { status: 200, body: expected, governanceRequest: null });
+    }
+  });
 });
