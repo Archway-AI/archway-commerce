@@ -81,7 +81,7 @@
     "stripe": "23.2.0"
   },
   "devDependencies": {
-    "@babel/parser": "^7.29.17",
+    "@babel/parser": "^8.1.9",
     "@shopify/admin-api-client": "^2.0.1",
     "@shopify/shopify-api": "^15.1.4",
     "@types/braintree": "3.4.6",

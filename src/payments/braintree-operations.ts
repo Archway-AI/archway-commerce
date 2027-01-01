@@ -1,10 +1,13 @@
 import { recordCheckoutDecline } from "../checkout/payment-attempts.ts";
 import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
-import { checkouts, paymentSnapshots as snapshots, providerOperations as ops } from "../db/schema.ts";
-import type { Purchase, Route } from "./port.ts";
+import { checkouts, orders, paymentSnapshots as snapshots, paymentTransactions, providerOperations as ops, refunds } from "../db/schema.ts";
+import type { Purchase, Refund, Route } from "./port.ts";
 import { rejectProvider } from "./braintree-sdk.ts";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const BRAINTREE_AMBIGUOUS_REFUND_ERROR = "ambiguous_refund_manual_review";
 
 export type Facts = {
   checkoutId: string;
@@ -18,6 +21,7 @@ export type Facts = {
   customerDigest?: string;
   cycleId?: string;
   parentId?: string;
+  refundOrderId?: string;
 };
 
 export const digest = (value: unknown) =>
@@ -32,6 +36,12 @@ export const digest = (value: unknown) =>
       ),
     )
     .digest("hex");
+
+export const braintreeRefundOrderId = (operationKey: string) =>
+  `rf_${digest(["braintree:refund", operationKey]).slice(0, 32)}`;
+
+export const braintreeManualResolutionSnapshotId = (requestDigest: string) =>
+  digest(["braintree:refund:manual_resolution", requestDigest]).slice(0, 32);
 
 export function scoped(route: Route, table: typeof ops | typeof checkouts = ops) {
   return and(
@@ -214,5 +224,183 @@ export function operationStore(db: Db, route: Route) {
       }
     });
   }
-  return { begin, finish, read, byRemote, pending };
+
+  async function claimedRefundIdsIn(q: Db | Tx, key: string, parentId: string): Promise<Set<string>> {
+    const [opRows, txRows, refundRows] = await Promise.all([
+      q.select({ id: ops.remoteId }).from(ops).where(and(
+        scoped(route),
+        eq(ops.operation, "refund"),
+        ne(ops.operationKey, key),
+        isNotNull(ops.remoteId),
+      )),
+      q.select({ id: paymentTransactions.providerObjectId }).from(paymentTransactions).where(and(
+        eq(paymentTransactions.orgId, orgId),
+        eq(paymentTransactions.provider, "braintree"),
+        eq(paymentTransactions.providerAccountId, providerAccountId),
+        eq(paymentTransactions.merchantAccountId, merchantAccountId),
+        eq(paymentTransactions.kind, "refund"),
+        eq(paymentTransactions.providerPaymentId, parentId),
+        ne(paymentTransactions.providerEventId, key),
+        isNotNull(paymentTransactions.providerObjectId),
+      )),
+      q.select({ id: refunds.providerRefundId }).from(refunds).where(and(
+        eq(refunds.orgId, orgId),
+        eq(refunds.paymentProvider, "braintree"),
+        eq(refunds.providerAccountId, providerAccountId),
+        eq(refunds.merchantAccountId, merchantAccountId),
+        eq(refunds.providerPaymentId, parentId),
+        ...(UUID_RE.test(key) ? [ne(refunds.id, key)] : []),
+        isNotNull(refunds.providerRefundId),
+      )),
+    ]);
+    return new Set([
+      ...opRows.map(r => r.id!),
+      ...txRows.map(r => r.id!),
+      ...refundRows.map(r => r.id!),
+    ]);
+  }
+
+  async function claimedRefundIds(key: string, parentId: string) {
+    return claimedRefundIdsIn(db, key, parentId);
+  }
+
+  async function hasOtherUnboundRefunds(key: string, parentId: string): Promise<boolean> {
+    const [otherOps, otherRefunds] = await Promise.all([
+      db.select({ key: ops.operationKey })
+        .from(ops)
+        .innerJoin(snapshots, and(eq(snapshots.orgId, ops.orgId), sql`${snapshots.id} = left(${ops.requestDigest},32)::uuid`))
+        .where(and(
+          scoped(route),
+          eq(ops.operation, "refund"),
+          ne(ops.operationKey, key),
+          inArray(ops.state, ["prepared", "sent", "unknown"]),
+          isNull(ops.remoteId),
+          sql`${snapshots.money}->>'parentId' = ${parentId}`,
+        ))
+        .limit(1),
+      db.select({ id: refunds.id })
+        .from(refunds)
+        .where(and(
+          eq(refunds.orgId, orgId),
+          eq(refunds.paymentProvider, "braintree"),
+          eq(refunds.providerAccountId, providerAccountId),
+          eq(refunds.merchantAccountId, merchantAccountId),
+          eq(refunds.providerPaymentId, parentId),
+          eq(refunds.status, "pending"),
+          isNull(refunds.providerRefundId),
+          ...(UUID_RE.test(key) ? [ne(refunds.id, key)] : []),
+        ))
+        .limit(1),
+    ]);
+    return otherOps.length > 0 || otherRefunds.length > 0;
+  }
+
+  async function claimRefundRemoteId(key: string, parentId: string, remoteId: string, at: Date): Promise<"claimed" | "conflict"> {
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([orgId, merchantAccountId, "payment:" + parentId])},0))`);
+      const [row] = await tx.select().from(ops).where(where(key)).for("update");
+      if (!row || row.operation !== "refund" || row.state === "refused" || (row.remoteId && row.remoteId !== remoteId)) {
+        return "conflict";
+      }
+      const claimed = await claimedRefundIdsIn(tx, key, parentId);
+      if (claimed.has(remoteId)) return "conflict";
+      await tx.update(ops).set({
+        state: "confirmed",
+        remoteId,
+        lastErrorCode: null,
+        nextDueAt: at,
+        updatedAt: at,
+      }).where(and(where(key), inArray(ops.state, ["sent", "unknown", "confirmed"])));
+      return "claimed";
+    });
+  }
+
+  async function markAmbiguousRefund(key: string, at: Date): Promise<void> {
+    await db.update(ops).set({
+      state: "unknown",
+      lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+      nextDueAt: null,
+      updatedAt: at,
+    }).where(and(where(key), inArray(ops.state, ["sent", "unknown"])));
+  }
+
+  async function recordManualRefundResolution(params: {
+    operationKey: string;
+    parentId: string;
+    refund: Refund;
+    actor: string;
+    reason?: string;
+    at: Date;
+    settle?: (tx: Tx) => Promise<void>;
+  }): Promise<void> {
+    const { operationKey, parentId, refund, actor, reason, at, settle } = params;
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([orgId, merchantAccountId, "payment:" + parentId])},0))`);
+      const [row] = await tx.select().from(ops).where(where(operationKey)).for("update");
+      if (!row || row.operation !== "refund" || row.state === "refused") rejectProvider("invalid");
+      if (row.remoteId && row.remoteId !== refund.id) rejectProvider("conflict");
+      const claimed = await claimedRefundIdsIn(tx, operationKey, parentId);
+      if (claimed.has(refund.id)) rejectProvider("conflict");
+      await tx.insert(snapshots).values({
+        orgId,
+        id: braintreeManualResolutionSnapshotId(row.requestDigest),
+        money: {
+          kind: "braintree_manual_refund_resolution",
+          operationKey,
+          parentId,
+          refundTransactionId: refund.id,
+          actor,
+          reason: reason ?? null,
+          resolvedAt: at.toISOString(),
+          status: refund.status,
+          amount: { currency: refund.amount.currency, minor: String(refund.amount.minor) },
+        },
+        currency: refund.amount.currency,
+        lines: [],
+        tax: {},
+        createdAt: at,
+      }).onConflictDoNothing();
+      await tx.update(ops).set({
+        state: "confirmed",
+        remoteId: refund.id,
+        lastErrorCode: refund.status === "failed" ? "declined" : null,
+        nextDueAt: refund.status === "pending" ? at : null,
+        updatedAt: at,
+      }).where(where(operationKey));
+      const [order] = await tx.select({ id: orders.id }).from(orders).where(and(
+        eq(orders.orgId, orgId),
+        eq(orders.paymentProvider, "braintree"),
+        eq(orders.providerAccountId, providerAccountId),
+        eq(orders.merchantAccountId, merchantAccountId),
+        eq(orders.providerPaymentId, parentId),
+      )).for("update");
+      if (order) {
+        if (UUID_RE.test(operationKey)) {
+          await tx.update(refunds).set({ providerRefundId: refund.id }).where(and(
+            eq(refunds.orgId, orgId),
+            eq(refunds.orderId, order.id),
+            eq(refunds.id, operationKey),
+            eq(refunds.providerPaymentId, parentId),
+            isNull(refunds.providerRefundId),
+          ));
+        }
+        if ((refund.status === "succeeded" || refund.status === "failed") && settle) {
+          await settle(tx);
+        }
+      }
+    });
+  }
+
+  return {
+    begin,
+    finish,
+    read,
+    byRemote,
+    pending,
+    claimedRefundIds,
+    hasOtherUnboundRefunds,
+    claimRefundRemoteId,
+    markAmbiguousRefund,
+    recordManualRefundResolution,
+  };
 }

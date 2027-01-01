@@ -32,7 +32,7 @@ import type { DirectAddress, DirectCharge, DirectCompleteOutcome, DirectPaymentC
 import { CheckoutRefused, endOpenCheckout } from "./start.ts";
 import { legacyIds } from "./analytics-data.ts";
 import { quoteStripeTax } from "./tax-quote.ts";
-import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
+import { productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
 import { orderStatusLink } from "../customer/crypto.ts";
 import { readCheckoutSettings } from "../shop/preferences.ts";
 import { logger } from "../ops/log.ts";
@@ -536,7 +536,7 @@ async function quoteOpenTax(deps: AgentCheckoutDeps, snapshot: CartSnapshot, shi
       currency: snapshot.cart.currency,
       address: { country: address.countryCode, state: address.provinceCode, postalCode: address.zip, line1: address.address1, line2: address.address2, city: address.city },
       addressSource: shippingRequired ? "shipping" : "billing",
-      lines: snapshot.entries.map(({ line, variant }, i) => ({ reference: line.id, quantity: line.quantity, amountMinor: snapshot.pricing.lines[i].totalMinor, ...taxCodeOf(codes.get(variant.productId)) })),
+      lines: snapshot.entries.map(({ line, variant }, i) => ({ reference: line.id, quantity: line.quantity, amountMinor: snapshot.pricing.lines[i].totalMinor, ...taxLineFields({ taxable: variant.taxable, taxCode: codes.get(variant.productId) }) })),
       shippingMinor,
     });
     return { taxMinor: quote.taxMinor, problem: null };

@@ -109,14 +109,18 @@ export type OrderDetailResponse = {
     imageUrl?: string | null;
     sku: string | null;
     quantity: number;
-    /** Units shipped and units refunded so far (the engine's order detail). */
+    /** Units shipped, refunded, and eligible for CANCEL/RETURN restock (the engine's order detail). */
     fulfilledQuantity?: number;
     refundedQuantity?: number;
+    refundableQuantity?: number;
+    cancellableQuantity?: number;
+    returnableQuantity?: number;
     unitPriceMinor: string;
     discountMinor: string;
     editDiscountMinor?: string;
     taxMinor: string;
     requiresShipping: boolean;
+    addedByEdit?: string | null;
     addedByReturn?: string | null;
     attributes: { key: string; value: string }[];
   }[];

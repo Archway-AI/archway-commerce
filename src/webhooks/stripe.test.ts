@@ -1538,7 +1538,17 @@ describe("stripe webhooks", () => {
     await t.db.update(shops).set({ flatShippingMinor: 0n }).where(eq(shops.orgId, shop.orgId));
     await t.pool.query("update base.cm__variants set requires_shipping = false where org_id = $1", [shop.orgId]);
     const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], ["FREE"], "free@example.com");
-    assert.equal((await shopRequest(`/checkout/${cart.token}?key=${cart.key}`)).status, 303);
+    const review = await shopRequest(`/checkout/${cart.token}?key=${cart.key}`);
+    assert.equal(review.status, 200);
+    const reviewHtml = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const placed = await withOrg(shop.orgId, () => app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    }));
+    assert.equal(placed.status, 303);
     const [order] = await ordersOf();
     assert.deepEqual([order.totalMinor, order.discountMinor, order.capturedMinor, order.financialStatus, order.attentionReason, order.stripePaymentIntentId], [0n, 1000n, 0n, "paid", null, null]);
     assert.deepEqual(await transactionsOf(order.id), []);

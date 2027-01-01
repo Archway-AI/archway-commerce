@@ -1,7 +1,9 @@
 // Replays the events fixtures (real Shopify Storefront API answers, kept in the private archway-commerce-oracle repository and read through ARCHWAY_ORACLE_DIR) against a running Archway engine
 // and reports, per fixture, whether the engine's answer matches Shopify's in shape, and then every difference, grouped by field.
 //
-// Usage:  node conformance/events/run.ts [--area <area>] [--verbose] [--report <file.json>]
+// Usage:  node conformance/events/run.ts [--area <area>] [--verbose] [--require-oracle] [--report <file.json>] [--json]
+//   With no oracle fixtures the run is SKIPPED (exit 0); --require-oracle makes that exit 1. --report writes the evidence
+//   { commit, timestamp, suite, executed, passed, failed, skipped, status, reason }; the per-fixture detail goes to --detail <file.json>.
 //   CONFORMANCE_URL   the engine (default http://localhost:4328)
 //   STOREFRONT_TOKEN  its Storefront access token (default events-engine-token, set by scripts/shopify-events/seed-engine.ts)
 //   SHOPIFY_EVENTS_GIFT_CARD_CODE  sent where a fixture asks for @gift-card-code (Archway has no gift cards, so any text works)
@@ -11,6 +13,7 @@
 // A fixture whose differences are all allowed is counted as matching `with allowances`. A request the engine rejects is a difference, not a crash.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { conclude, makeEvidence, oracleState, parseFlags } from "../lib/evidence.ts";
 import { listConformanceFixtures } from "../lib/oracle.ts";
 import { compare, place, show } from "./lib/compare.ts";
 import type { Diff } from "./lib/compare.ts";
@@ -21,8 +24,8 @@ const argv = process.argv.slice(2);
 const flag = (name: string) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
 const area = flag("--area");
 const verbose = argv.includes("--verbose");
-const requireOracle = argv.includes("--require-oracle");
-const reportFile = flag("--report");
+const flags = parseFlags(argv);
+const detailFile = flag("--detail");
 const base = process.env.CONFORMANCE_URL ?? "http://localhost:4328";
 const token = process.env.STOREFRONT_TOKEN ?? "events-engine-token";
 const dir = new URL("./fixtures/", import.meta.url);
@@ -36,16 +39,17 @@ async function send(path: string, query: string, variables?: Record<string, unkn
   catch { return { status: res.status, body: { errors: [{ message: `not JSON: ${text.slice(0, 120)}` }] } as any }; }
 }
 
+const oracle = oracleState("conformance/events/fixtures");
+if (flags.requireOracle && oracle.count === 0) {
+  console.error(`ERROR: external oracle fixtures missing: ${oracle.problem}`);
+  process.exit(conclude(makeEvidence("events", { passed: 0, failed: 0 }, oracle.problem), flags, true));
+}
 const fixtures = listConformanceFixtures(fileURLToPath(dir), "conformance/events/fixtures")
   .map(({ file, fullPath }) => ({ file, ...(JSON.parse(readFileSync(fullPath, "utf8")) as Fixture) }));
 if (fixtures.length === 0) {
   const msg = "0 recorded events conformance fixtures present (set ARCHWAY_ORACLE_DIR to run private oracle suite)";
-  if (requireOracle) {
-    console.error(`ERROR: ${msg}`);
-    process.exit(1);
-  }
-  console.log(`SKIP: ${msg}`);
-  process.exit(0);
+  console.log(`SKIPPED: ${msg}`);
+  process.exit(conclude(makeEvidence("events", { passed: 0, failed: 0 }, msg), flags, flags.requireOracle));
 }
 const refs = new Refs((query, variables) => send(fixtures[0]?.path ?? "/api/2026-10/graphql.json", query, variables).then((r) => r.body), process.env.SHOPIFY_EVENTS_GIFT_CARD_CODE ?? "EVENTSGIFT0000000");
 
@@ -111,8 +115,10 @@ console.log(`\n${exact} of ${rows.length} fixtures match exactly, ${matched - ex
 const byArea = new Map<string, { ok: number; total: number }>();
 for (const r of rows) { const a = byArea.get(r.area) ?? { ok: 0, total: 0 }; a.total++; if (!r.diffs.length) a.ok++; byArea.set(r.area, a); }
 console.log([...byArea].map(([a, v]) => `${a} ${v.ok}/${v.total}`).join("  "));
-if (reportFile) {
-  writeFileSync(reportFile, JSON.stringify({ base, matched, total: rows.length, rows: rows.map((r) => ({ file: r.file, area: r.area, op: r.op, status: r.status, differences: r.diffs, allowed: r.allowed })), groups: [...groups.values()].map((g) => ({ ...g, files: [...g.files] })) }, null, 1));
-  console.log(`report written to ${reportFile}`);
+if (detailFile) {
+  writeFileSync(detailFile, JSON.stringify({ base, matched, total: rows.length, rows: rows.map((r) => ({ file: r.file, area: r.area, op: r.op, status: r.status, differences: r.diffs, allowed: r.allowed })), groups: [...groups.values()].map((g) => ({ ...g, files: [...g.files] })) }, null, 1));
+  console.log(`detail written to ${detailFile}`);
 }
-process.exit(matched === rows.length && !stale.length ? 0 : 1);
+const ok = matched === rows.length && !stale.length;
+const code = conclude(makeEvidence("events", { passed: ok ? rows.length : matched, failed: ok ? 0 : rows.length - matched + stale.length }, null), flags);
+process.exit(ok ? code : 1);

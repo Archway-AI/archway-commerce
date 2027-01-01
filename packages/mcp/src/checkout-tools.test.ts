@@ -32,7 +32,8 @@ test("checkout theme and block tools use the versioned shop routes and keep writ
     assert.deepEqual(calls.at(-1), { method: "GET", path, query: {} });
     const expectedVersion = JSON.parse(result.content[0].text).result.version;
     const body = kind === "theme" ? { colorScheme: "dark", expectedVersion } : { blocks: [], expectedVersion };
-    const receipt = await write.run({ body });
+    const receipt = await write.run({ body, idempotencyKey: `checkout-${kind}-dark` });
+    assert.equal(calls.at(-1)?.idempotencyKey, `checkout-${kind}-dark`);
     assert.equal(calls.at(-1)?.method, "PUT");
     assert.equal(calls.at(-1)?.path, path);
     assert.deepEqual(calls.at(-1)?.body, body);

@@ -5,9 +5,12 @@ import type { Result } from "./port.ts";
 const events = {
   "CHECKOUT.ORDER.APPROVED": ["order", "approved"],
   "PAYMENT.CAPTURE.COMPLETED": ["capture", "paid"],
+  "PAYMENT.CAPTURE.PENDING": ["capture", "processing"],
   "PAYMENT.CAPTURE.DENIED": ["capture", "declined"],
   "PAYMENT.CAPTURE.REFUNDED": ["refund", "refunded"],
   "PAYMENT.CAPTURE.REVERSED": ["capture", "reversed"],
+  "PAYMENT.REFUND.PENDING": ["refund", "pending"],
+  "PAYMENT.REFUND.FAILED": ["refund", "failed"],
   "PAYMENT.AUTHORIZATION.CREATED": ["authorization", "authorized"],
   "PAYMENT.AUTHORIZATION.EXPIRED": ["authorization", "expired"],
   "PAYMENT.AUTHORIZATION.VOIDED": ["authorization", "voided"],
@@ -41,13 +44,19 @@ export function normalizePayPalEvent(event: PayPalEvent) {
     kind === "dispute" ? r.dispute_id ?? r.id : r.id;
   if (!event.id || !id) throw new TypeError("Missing PayPal reference");
   const amount = r.amount ?? r.dispute_amount;
+  const parentCaptureId = related?.capture_id ??
+    r.links?.find(link => link.rel === "up")?.href.match(/\/captures\/([^/?#]+)(?:[?#]|$)/)?.[1] ??
+    null;
   return {
     eventId: event.id, occurredAt: event.create_time ?? null, kind, state, id,
     checkoutId: r.custom_id ?? null, amount: amount ? fromMoney(amount) : null,
     orderId: kind === "order" ? id : related?.order_id ?? null,
     authorizationId: kind === "authorization" ? id : related?.authorization_id ?? null,
-    captureId: kind === "capture" ? id : related?.capture_id ?? r.disputed_transactions?.[0]?.seller_transaction_id ??
-      r.links?.find(link => link.rel === "up")?.href.match(/\/payments\/captures\/([\w-]+)$/)?.[1] ?? null,
+    captureId: state === "reversed"
+      ? parentCaptureId ?? id
+      : kind === "capture"
+        ? id
+        : parentCaptureId ?? r.disputed_transactions?.[0]?.seller_transaction_id ?? null,
   };
 }
 

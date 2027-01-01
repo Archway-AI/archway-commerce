@@ -3,6 +3,7 @@ import { currency } from "../money/currencies.ts";
 import { negateMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import type { Failure, Result } from "../payments/port.ts";
 import { noneTaxProvider, type TaxProviderPort } from "./port.ts";
+import { isNonTaxableLine } from "./product-tax-code.ts";
 import type { TaxQuoteInput, TaxLine } from "./quote.ts";
 
 export type Environment = "sandbox" | "production";
@@ -141,11 +142,13 @@ export function restProvider(protocol: Protocol, environment: Environment, optio
     } catch { return mismatch; }
   }
 
+  const skipLine = (l: Pick<TaxLine, "taxable" | "taxCode">) => protocol.id === "anrok" && isNonTaxableLine(l);
+
   function document(key: string, quote?: TaxQuoteInput): Document | undefined {
     if (!quote?.address || quote.exempt) return;
     const date = new Date(quote.taxDate === undefined ? Date.now() : quote.taxDate * 1000);
     if (!Number.isFinite(date.getTime())) return;
-    const lines = quote.lines.filter(l => l.quantity !== 0);
+    const lines = quote.lines.filter(l => l.quantity !== 0 && !skipLine(l));
     if (quote.shippingMinor) lines.push({ reference: "shipping", quantity: 1, amountMinor: quote.shippingMinor });
     return { kind: "quote", key, date: date.toISOString().slice(0, 10), currency: quote.currency,
       address: quote.address, inclusive: quote.inclusive ?? false, lines };
@@ -162,13 +165,19 @@ export function restProvider(protocol: Protocol, environment: Environment, optio
   return {
     id: protocol.id, accountRef: protocol.accountRef, live: environment === "production",
     async calculateTax(p, o) {
-      if (p.exempt || (!p.shippingMinor && p.lines.every(l => !l.quantity))) return noneTaxProvider.calculateTax(p, o);
+      const active = p.lines.filter(l => l.quantity > 0);
+      if (p.exempt || (!p.shippingMinor && !active.length)) return noneTaxProvider.calculateTax(p, o);
+      const skipped = active.filter(skipLine);
+      const zeroTaxes = Object.fromEntries(skipped.map(l => [l.reference, 0n]));
+      if (!p.shippingMinor && skipped.length === active.length) {
+        return { ok: true, value: { calculationId: null, lineTaxes: zeroTaxes, taxMinor: 0n, expiresAt: null } };
+      }
       const doc = document(p.key, p);
       if (!doc) return invalid;
       const result = await transact(doc, o);
       if (!result.ok) return result;
       const { lineTaxes, taxMinor, transactionId } = result.value;
-      return { ok: true, value: { calculationId: transactionId, lineTaxes, taxMinor, expiresAt: null } };
+      return { ok: true, value: { calculationId: transactionId, lineTaxes: { ...zeroTaxes, ...lineTaxes }, taxMinor, expiresAt: null } };
     },
     async commitSaleTax(p, o) {
       const doc = document(p.key, p.quote);
@@ -180,8 +189,17 @@ export function restProvider(protocol: Protocol, environment: Environment, optio
       if (!doc || !p.transactionId || p.currency !== doc.currency) return invalid;
       const refundDate = new Date(p.refundDate === undefined ? Date.now() : p.refundDate * 1000);
       if (!Number.isFinite(refundDate.getTime())) return invalid;
+      const skippedRefs = protocol.id === "anrok" && p.quote
+        ? new Set(p.quote.lines.filter(skipLine).map(l => l.reference))
+        : undefined;
+      const creditLines = skippedRefs
+        ? p.lines.filter(l => !(skippedRefs.has(l.lineId) && l.taxMinor === 0n))
+        : p.lines;
+      if (skippedRefs && !creditLines.length) {
+        return { ok: true, value: { transactionId: p.key, taxMinor: 0n } };
+      }
       return book({ ...doc, kind: "credit", recovering: p.recovering, parent: p.transactionId, refundDate: refundDate.toISOString().slice(0, 10),
-        lines: p.lines.map(l => ({ reference: l.lineId, quantity: 1, amountMinor: negateMinor(l.netMinor), creditTax: negateMinor(l.taxMinor) })) }, o);
+        lines: creditLines.map(l => ({ reference: l.lineId, quantity: 1, amountMinor: negateMinor(l.netMinor), creditTax: negateMinor(l.taxMinor) })) }, o);
     },
     async getTaxStatus(o) {
       for (const check of protocol.status) {

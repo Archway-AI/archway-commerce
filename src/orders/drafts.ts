@@ -31,7 +31,7 @@ import { lockHolders } from "../customer/holders.ts";
 import type { Attribute, DraftLine } from "../db/schema.ts";
 import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { TaxError, addressOf, quoteTax, shopTaxMode } from "../tax/quote.ts";
-import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
+import { nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
 import type { TaxMode, TaxQuoteInput } from "../tax/quote.ts";
 import { createHash } from "node:crypto";
 import type { Queryable } from "../db/client.ts";
@@ -264,7 +264,7 @@ export async function resolveDraftReferences(db: Db, orgId: string, body: Record
 
 async function snapshot(tx: Queryable, orgId: string, currency: string, lines: LineInput[]): Promise<DraftLine[]> {
   const ids = [...new Set(lines.flatMap(line => line.kind === "variant" ? [line.variantId] : []))];
-  const rows = !ids.length ? [] : await tx.select({ id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, requiresShipping: variants.requiresShipping, productTitle: products.title })
+  const rows = !ids.length ? [] : await tx.select({ id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, taxable: variants.taxable, requiresShipping: variants.requiresShipping, productTitle: products.title })
     .from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId))).where(and(eq(variants.orgId, orgId), inArray(variants.id, ids)));
   const byId = new Map(rows.map(row => [row.id, row]));
   const out: DraftLine[] = [];
@@ -276,7 +276,7 @@ async function snapshot(tx: Queryable, orgId: string, currency: string, lines: L
     const v = byId.get(l.variantId);
     if (!v) throw new WriteError(404, `variant ${l.variantId} not found`);
     if (v.currency !== currency) throw new WriteError(409, `"${v.productTitle}" is priced in ${v.currency}, the draft is in ${currency}`);
-    out.push({ variantId: v.id, productId: v.productId, title: v.productTitle, variantTitle: v.title, sku: v.sku, quantity: l.quantity, unitPriceMinor: (l.priceMinor ?? v.priceMinor).toString(), discountMinor: "0", requiresShipping: v.requiresShipping, attributes: l.attributes ?? [] });
+    out.push({ variantId: v.id, productId: v.productId, title: v.productTitle, variantTitle: v.title, sku: v.sku, quantity: l.quantity, unitPriceMinor: (l.priceMinor ?? v.priceMinor).toString(), discountMinor: "0", taxable: v.taxable, requiresShipping: v.requiresShipping, attributes: l.attributes ?? [] });
   }
   return out;
 }
@@ -351,6 +351,8 @@ type DraftBasis = {
   taxExempt: boolean; exempt: boolean; taxesIncluded: boolean;
   /** The lines' product tax codes (db/0883), by product id. */
   taxCodes: Map<string, string>;
+  /** Variant ids whose `taxable` flag is false (fallback for older draft lines without `taxable`). */
+  nonTaxable: Set<string>;
 };
 
 /** `lock`: the customer's row is shared-locked while it is read, as draftCustomer says (a write, under the transaction that saves the draft). */
@@ -379,6 +381,7 @@ async function basisOf(q: Tx | Db, orgId: string, d: DraftRow | null, input: Dra
     billingAddress: input.billingAddress === undefined && retainAddress ? d.billingAddress : input.billingAddress ?? null,
     taxExempt, exempt: taxExempt || customer?.taxExempt === true,
     taxCodes: await productTaxCodes(q, orgId, lines.map((l) => l.productId)),
+    nonTaxable: await nonTaxableVariantIds(q, orgId, lines.filter((l) => l.taxable === undefined).map((l) => l.variantId)),
   };
 }
 
@@ -387,8 +390,13 @@ function taxInputOf(b: DraftBasis, scope: string): TaxQuoteInput {
   const shares = allocateDiscount(b.lines.map((l) => multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity))), b.discountMinor);
   return {
     scope, inclusive: b.taxesIncluded, currency: b.currency, shippingMinor: b.shippingMinor, exempt: b.exempt, address: addressOf(b.shippingAddress) ?? addressOf(b.billingAddress),
-    lines: b.lines.map((l, i) => ({ reference: `line-${i}`, quantity: l.quantity, amountMinor: subtractMinor(multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity)), shares[i]),
-      ...taxCodeOf(l.productId ? b.taxCodes.get(l.productId) : null) })),
+    lines: b.lines.map((l, i) => {
+      const taxable = l.taxable ?? (l.variantId ? !b.nonTaxable.has(l.variantId) : true);
+      return {
+        reference: `line-${i}`, quantity: l.quantity, amountMinor: subtractMinor(multiplyMinor(BigInt(l.unitPriceMinor), BigInt(l.quantity)), shares[i]),
+        ...taxLineFields({ taxable, taxCode: l.productId ? b.taxCodes.get(l.productId) : null }),
+      };
+    }),
   };
 }
 const fingerprintOf = (i: TaxQuoteInput) => createHash("sha256").update(JSON.stringify({ ...i, scope: "" }, (_k, v) => (typeof v === "bigint" ? v.toString() : v))).digest("hex");

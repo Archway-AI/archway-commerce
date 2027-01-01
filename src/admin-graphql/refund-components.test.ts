@@ -55,8 +55,8 @@ for (const currency of ["CAD", "JPY"] as const) {
       const gql = await placeOrder();
       const input = { orderId: `gid://shopify/Order/${gql.o.legacyId}`, refundLineItems: [{ lineItemId: `gid://shopify/LineItem/${gql.lineId}`, quantity: 1 }], shipping: { fullRefund: true } };
       const g = await w.app.request("/admin/api/2026-10/graphql.json", { method: "POST",
-        headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": crypto.randomUUID() },
-        body: JSON.stringify({ query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message code } } }", variables: { input } }) });
+        headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+        body: JSON.stringify({ query: "mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message code } } }", variables: { input, key: crypto.randomUUID() } }) });
       const data = await g.json() as { data: { refundCreate: { refund: { id: string } | null; userErrors: unknown[] } } };
       assert.deepEqual(data.data.refundCreate.userErrors, []);
       const gqlOutcome = await outcome(gql.o.id, gql.o.number);

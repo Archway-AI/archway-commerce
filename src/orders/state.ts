@@ -96,25 +96,101 @@ export async function lineStatesByOrderIds(db: Queryable, orgId: string, orderId
     .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
     .where(and(eq(fulfillmentLines.orgId, orgId), inArray(fulfillmentLines.orderId, uniqueIds), inArray(fulfillments.status, [...ACTIVE_FULFILLMENT])))
     .groupBy(fulfillmentLines.orderLineId);
+  const orderIdList = sql.join(uniqueIds.map((id) => sql`${id}`), sql`, `);
   // A bank reversal releases money, but stock that was already moved stays moved.
-  const applied = sql`exists (select 1 from ${refundPlans} where ${refundPlans.orgId} = ${refundLines.orgId}
-    and ${refundPlans.requestId} = ${refundLines.refundId} and ${refundPlans.restocked})`;
-  const claims = await db.select({
-    orderLineId: refundLines.orderLineId,
-    cancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL'), 0)::int`,
-    confirmedCancelled: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'CANCEL' and ${refunds.status} <> 'pending'), 0)::int`,
-    returned: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'RETURN'), 0)::int`,
-    noRestock: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refundLines.restockType} = 'NO_RESTOCK' and ${refunds.status} <> 'failed'), 0)::int`,
-    refunded: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refunds.status} <> 'failed'), 0)::int`,
-  }).from(refundLines)
-    .innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
-    .where(and(eq(refundLines.orgId, orgId), inArray(refundLines.orderId, uniqueIds),
-      inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
-      sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
-    .groupBy(refundLines.orderLineId);
+  // A split refund whose first Stripe leg failed after a gift/store-credit share or later Stripe leg paid keeps its refunded units (failedSplitRefundLines).
+  const claimsResult = await db.execute<{
+    order_line_id: string;
+    cancelled: number;
+    confirmed_cancelled: number;
+    returned: number;
+    no_restock: number;
+    refunded: number;
+  }>(sql`
+    select
+      order_line_id,
+      coalesce(sum(cancelled), 0)::int as cancelled,
+      coalesce(sum(confirmed_cancelled), 0)::int as confirmed_cancelled,
+      coalesce(sum(returned), 0)::int as returned,
+      coalesce(sum(no_restock), 0)::int as no_restock,
+      coalesce(sum(refunded), 0)::int as refunded
+    from (
+      select
+        rl.order_line_id::text as order_line_id,
+        coalesce(sum(rl.quantity) filter (where rl.restock_type = 'CANCEL'), 0)::int as cancelled,
+        coalesce(sum(rl.quantity) filter (where rl.restock_type = 'CANCEL' and r.status <> 'pending'), 0)::int as confirmed_cancelled,
+        coalesce(sum(rl.quantity) filter (where rl.restock_type = 'RETURN'), 0)::int as returned,
+        coalesce(sum(rl.quantity) filter (where rl.restock_type = 'NO_RESTOCK' and r.status <> 'failed'), 0)::int as no_restock,
+        coalesce(sum(rl.quantity) filter (where r.status <> 'failed'), 0)::int as refunded
+      from ${refundLines} rl
+      inner join ${refunds} r
+        on r.org_id = rl.org_id and r.id = rl.refund_id
+      where rl.org_id = ${orgId}
+        and rl.order_id in (${orderIdList})
+        and rl.restock_type in ('CANCEL', 'RETURN', 'NO_RESTOCK')
+        and (
+          r.status <> 'failed'
+          or (
+            rl.restock_type <> 'NO_RESTOCK'
+            and exists (
+              select 1 from ${refundPlans} rp
+              where rp.org_id = rl.org_id
+                and rp.request_id = rl.refund_id
+                and rp.restocked
+            )
+          )
+        )
+      group by rl.order_line_id
+
+      union all
+
+      select
+        item ->> 'lineItemId' as order_line_id,
+        0::int as cancelled,
+        0::int as confirmed_cancelled,
+        0::int as returned,
+        coalesce(sum((item ->> 'quantity')::int) filter (where item ->> 'restockType' = 'NO_RESTOCK'), 0)::int as no_restock,
+        coalesce(sum((item ->> 'quantity')::int), 0)::int as refunded
+      from ${refundPlans} p
+      cross join lateral jsonb_array_elements(
+        case when jsonb_typeof(p.result -> 'refundLineItems') = 'array' then p.result -> 'refundLineItems' else '[]'::jsonb end
+      ) item
+      where p.org_id = ${orgId}
+        and p.order_id in (${orderIdList})
+        and p.stripe_minor > 0
+        and p.result ? 'refundLineItems'
+        and not exists (
+          select 1 from ${refunds} f
+          where f.org_id = p.org_id
+            and f.id = p.request_id
+            and f.status <> 'failed'
+        )
+        and (
+          p.committed_minor > 0
+          or exists (
+            select 1
+            from ${refunds} f
+            where f.org_id = p.org_id
+              and f.order_id = p.order_id
+              and f.status <> 'failed'
+              and f.gift_transaction_id is null
+              and f.amount_minor > 0
+              and f.id::text in (
+                select a ->> 'refundId'
+                from jsonb_array_elements(
+                  case when jsonb_typeof(p.result -> 'allocation') = 'array' then p.result -> 'allocation' else '[]'::jsonb end
+                ) a
+                where a ->> 'tender' = 'stripe' and a ? 'refundId'
+              )
+          )
+        )
+      group by item ->> 'lineItemId'
+    ) combined
+    group by order_line_id
+  `);
   const disposedRows = await lineInspectionsByOrderIds(db, orgId, uniqueIds);
   const byLine = new Map(done.map((d) => [d.orderLineId, d.quantity]));
-  const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
+  const claimsByLine = new Map(claimsResult.rows.map((c) => [c.order_line_id, c]));
   const disposedByLine = new Map<string, number>();
   const disposedByOrder = new Map<string, Awaited<ReturnType<typeof lineInspections>>>();
   for (const { orderId, ...row } of disposedRows) {
@@ -127,11 +203,11 @@ export async function lineStatesByOrderIds(db: Queryable, orgId: string, orderId
     const ordered = orderedQuantity(line);
     const fulfilled = byLine.get(line.id) ?? 0;
     const claim = claimsByLine.get(line.id);
-    const cancelledByRefund = claim?.cancelled ?? 0;
-    const confirmedCancelled = claim?.confirmedCancelled ?? 0;
-    const returnedByRefund = claim?.returned ?? 0;
-    const noRestockRefunded = claim?.noRestock ?? 0;
-    const refunded = claim?.refunded ?? 0;
+    const cancelledByRefund = Number(claim?.cancelled ?? 0);
+    const confirmedCancelled = Number(claim?.confirmed_cancelled ?? 0);
+    const returnedByRefund = Number(claim?.returned ?? 0);
+    const noRestockRefunded = Number(claim?.no_restock ?? 0);
+    const refunded = Number(claim?.refunded ?? 0);
     const currentQuantity = Math.max(0, ordered - refunded);
     const returnable = Math.max(0, fulfilled - returnedByRefund - (disposedByLine.get(line.id) ?? 0));
     const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);

@@ -5,16 +5,35 @@ import { useRouter } from "next/navigation";
 import { Check, CircleAlert, Info } from "lucide-react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../../components/governed-notice.tsx";
 import { StatusBadge, type BadgeTone } from "../../../../components/ui.tsx";
+import { Badge } from "../../../../components/ui/badge.tsx";
 import type { OrderRisk } from "../../../../lib/engine-types.ts";
 
 const LABEL = { LOW: "Low risk", MEDIUM: "Medium risk", HIGH: "High risk" } as const;
 const TONE: Record<OrderRisk["riskLevel"], BadgeTone> = { LOW: "success", MEDIUM: "warning", HIGH: "danger" };
+
+type RiskAssessmentState = "complete" | "not_applicable" | "pending_provider";
+
+export function riskAssessmentState(risk: OrderRisk): RiskAssessmentState {
+  const chargeFact = risk.facts.find((f) => f.signal === "charge" || f.signal === "charge_not_applicable");
+  if (!chargeFact) return "complete";
+  if (chargeFact.signal === "charge_not_applicable" || /do not apply/i.test(chargeFact.description)) {
+    return "not_applicable";
+  }
+  return "pending_provider";
+}
+
+const STATE_META: Record<RiskAssessmentState, { label: string; variant: "neutral" | "warning" }> = {
+  complete: { label: "Assessment complete", variant: "neutral" },
+  not_applicable: { label: "Card checks not applicable", variant: "neutral" },
+  pending_provider: { label: "Pending provider report", variant: "warning" },
+};
 
 /** The "Order risk" card of the order sidebar: the level, then each fact with the side it speaks for. */
 export function RiskCard({ orderId, risk }: { orderId: string; risk: OrderRisk | null }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const state = risk ? riskAssessmentState(risk) : null;
 
   async function reassess() {
     setBusy(true);
@@ -30,12 +49,12 @@ export function RiskCard({ orderId, risk }: { orderId: string; risk: OrderRisk |
   }
 
   return (
-    <div className="space-y-3 text-sm">
-      {risk ? (
+    <div className="space-y-3 text-sm" data-risk-state={state ?? "unchecked"}>
+      {risk && state ? (
         <>
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <StatusBadge label={LABEL[risk.riskLevel]} tone={TONE[risk.riskLevel]} />
-            <span className="text-xs text-muted">Fraud analysis</span>
+            <Badge variant={STATE_META[state].variant}>{STATE_META[state].label}</Badge>
           </div>
           <ul className="space-y-2">
             {risk.facts.map((f) => (

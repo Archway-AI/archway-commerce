@@ -227,7 +227,8 @@ describe("archway doctor", () => {
     const seen: { url?: string; token?: string }[] = [];
     const url = await serve(t, (req, _body, res) => {
       seen.push({ url: req.url, token: req.headers["x-shopify-storefront-access-token"] as string | undefined });
-      if (req.url === "/health" || req.url === "/ready" || req.url === "/api/health") return json(res, 200, { ok: true });
+      if (req.url === "/health" || req.url === "/ready" || req.url === "/api/health" || req.url === "/.well-known/ucp") return json(res, 200, { ok: true });
+      if (req.url === "/") return json(res, 200, { service: "archway-commerce", apiVersion: "2026-10" });
       if (req.url === "/playground") return res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html>");
       if (req.url === "/api/2026-10/graphql.json") return json(res, 200, { data: { shop: { name: "Archway Demo" } } });
       json(res, 404, {});
@@ -240,16 +241,23 @@ describe("archway doctor", () => {
     assert.match(out.stdout, /^ok +\.env +Docker Compose mode/m);
     assert.match(out.stdout, new RegExp(`ok +engine /ready +http://127\\.0\\.0\\.1:${port}/ready answered 200`));
     assert.match(out.stdout, /ok +storefront graphql +shop "Archway Demo" \(demo token\)/);
-    assert.deepEqual(seen.map((s) => s.url).sort(), ["/api/2026-10/graphql.json", "/api/health", "/health", "/playground", "/ready"]);
+    assert.match(out.stdout, /ok +engine \/ image version +serves \/ready, \/playground, \/\.well-known\/ucp at API 2026-10/);
+    assert.deepEqual(seen.map((s) => s.url).sort(), ["/", "/.well-known/ucp", "/api/2026-10/graphql.json", "/api/health", "/health", "/playground", "/ready"]);
   });
 
   test("the command prints JSON with --json and exits 0 when nothing fails", async (t) => {
-    const url = await serve(t, (req, _body, res) => (req.url === "/health" || req.url === "/api/health" ? json(res, 200, { ok: true }) : json(res, 404, {})));
+    const served = new Set(["/health", "/api/health", "/ready", "/playground", "/.well-known/ucp"]);
+    const url = await serve(t, (req, _body, res) => (served.has(req.url ?? "") ? json(res, 200, { ok: true }) : json(res, 404, {})));
     const out = await runAsync(["doctor", "--api-url", url, "--admin-url", url, "--json"], {}, tempDir(t));
     assert.equal(out.status, 0, out.stderr);
     const report = JSON.parse(out.stdout) as { ok: boolean; checks: { name: string; status: string }[] };
     assert.equal(report.ok, true);
-    assert.deepEqual(report.checks.map((c) => c.status), ["ok", "warn", "ok", "skip", "skip", "ok", "skip"]);
+    assert.deepEqual(report.checks.map((c) => c.status), ["ok", "warn", "ok", "ok", "ok", "ok", "ok", "skip"]);
+    served.delete("/ready");
+    served.delete("/playground");
+    const stale = await runAsync(["doctor", "--api-url", url, "--admin-url", url, "--json"], {}, tempDir(t));
+    assert.equal(stale.status, 1, "an engine without /ready and /playground is an old image");
+    assert.equal((JSON.parse(stale.stdout) as { ok: boolean }).ok, false);
     const bad = await runAsync(["doctor", "--api-url", "ftp://x"]);
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /^archway doctor: --api-url must be an HTTP or HTTPS URL/);

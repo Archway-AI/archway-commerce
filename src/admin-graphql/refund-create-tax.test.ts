@@ -25,8 +25,8 @@ test("refundCreate of an item and all the shipping, with no transactions, pays t
   assert.equal(rest.suggestedRefund.amountMinor, "2804");
   const input = { orderId: `gid://shopify/Order/${o.legacyId}`, refundLineItems: [{ lineItemId: `gid://shopify/LineItem/${line.id}`, quantity: 1 }], shipping: { fullRefund: true } };
   const r = await w.app.request("/admin/api/2026-10/graphql.json", { method: "POST",
-    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN, "idempotency-key": crypto.randomUUID() },
-    body: JSON.stringify({ query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } userErrors { field message code } } }", variables: { input } }) });
+    headers: { "content-type": "application/json", "x-shopify-access-token": ADMIN_TOKEN },
+    body: JSON.stringify({ query: "mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { field message code } } }", variables: { input, key: crypto.randomUUID() } }) });
   const data = await r.json() as { data: { refundCreate: { refund: { id: string } | null; userErrors: unknown[] } } };
   assert.deepEqual(data.data.refundCreate.userErrors, []);
   assert.equal(w.stripe.refundCalls.at(-1)!.params.amount, 2804);

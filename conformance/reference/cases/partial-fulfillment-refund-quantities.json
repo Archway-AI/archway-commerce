@@ -1,0 +1,76 @@
+{
+  "name": "order: partial fulfillment across locations, then a refund by quantity paid back to the funding payment",
+  "source": "Authored by Archway from public documentation shapes: shopify.dev Admin GraphQL FulfillmentOrder (partial fulfillment by line quantity) and refundCreate (refundLineItems quantity, transactions). Quantities and amounts are worked by hand; no recorded Shopify response.",
+  "needs": "none; the per-order line states (ordered, fulfilled, refundable quantity) are read from the database and are covered by src/orders/*.test.ts, which need DATABASE_URL",
+  "steps": [
+    {
+      "op": "reserve",
+      "note": "2 tees, east has 1 free and west has 1: no location holds both, so each gives what it has (two parcels).",
+      "input": { "levels": [{ "locationId": "east", "free": 1 }, { "locationId": "west", "free": 1 }], "quantity": 2 },
+      "expect": { "takes": [{ "locationId": "east", "quantity": 1 }, { "locationId": "west", "quantity": 1 }], "short": 0 }
+    },
+    {
+      "op": "reserve",
+      "note": "Only one unit can be served: 1 is short, so the order ships in part and the other unit waits or is refunded.",
+      "input": { "levels": [{ "locationId": "east", "free": 1 }], "quantity": 2 },
+      "expect": { "takes": [{ "locationId": "east", "quantity": 1 }], "short": 1 }
+    },
+    {
+      "op": "reserve",
+      "note": "A location with all of it free serves it whole, even when an earlier location has some.",
+      "input": { "levels": [{ "locationId": "east", "free": 1 }, { "locationId": "west", "free": 5 }], "quantity": 2 },
+      "expect": { "takes": [{ "locationId": "west", "quantity": 2 }], "short": 0 }
+    },
+    {
+      "op": "share",
+      "note": "The tee line is 4500 after discount for 2 units: refunding 1 unit returns 2250, both units 4500.",
+      "input": { "minor": "4500", "part": "1", "whole": "2" },
+      "expect": { "minor": "2250" }
+    },
+    {
+      "op": "share",
+      "input": { "minor": "4500", "part": "2", "whole": "2" },
+      "expect": { "minor": "4500" }
+    },
+    {
+      "op": "share",
+      "note": "1000 over 3 units: each whole unit is worth 333 (minor units round down, never up).",
+      "input": { "minor": "1000", "part": "2", "whole": "3" },
+      "expect": { "minor": "666" }
+    },
+    {
+      "op": "refund-allocate",
+      "note": "The one checkout payment has 4620 of room and takes the 2250 refund.",
+      "input": {
+        "amountMinor": "2250", "preferredMinor": "2250",
+        "payments": [{ "paymentIntent": "pi_checkout", "own": true, "roomMinor": "4620", "edits": [] }],
+        "credits": [], "prior": []
+      },
+      "expect": { "legs": [{ "index": 0, "amountMinor": "2250" }], "restMinor": "0" }
+    },
+    {
+      "op": "refund-allocate",
+      "note": "More than the payment can take: it gives back its 4620 and the other 4380 is left over, never dropped.",
+      "input": {
+        "amountMinor": "9000", "preferredMinor": "9000",
+        "payments": [{ "paymentIntent": "pi_checkout", "own": true, "roomMinor": "4620", "edits": [] }],
+        "credits": [], "prior": []
+      },
+      "expect": { "legs": [{ "index": 0, "amountMinor": "4620" }], "restMinor": "4380" }
+    },
+    {
+      "op": "refund-allocate",
+      "note": "A credit for an order edit (900 plus 100 tax) goes back to the payment that paid the edit; the rest goes to the checkout payment.",
+      "input": {
+        "amountMinor": "1620", "preferredMinor": "1620",
+        "payments": [
+          { "paymentIntent": "pi_edit", "own": false, "roomMinor": "1000", "edits": [["engraving", "1000"]] },
+          { "paymentIntent": "pi_checkout", "own": true, "roomMinor": "4620", "edits": [] }
+        ],
+        "credits": [{ "id": "c1", "sourceEditId": "engraving", "amountMinor": "900", "taxMinor": "100" }],
+        "prior": []
+      },
+      "expect": { "legs": [{ "index": 0, "amountMinor": "1000" }, { "index": 1, "amountMinor": "620" }], "restMinor": "0" }
+    }
+  ]
+}

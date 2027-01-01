@@ -27,7 +27,12 @@ on:
       - scripts/docker-cron.ts
       - scripts/gov-keys.ts
       - scripts/quickstart.sh
+      - scripts/release-smoke.ts
       - scripts/seed-mockshop.ts
+      - examples/tour.ts
+      - src/http/discovery.ts
+      - packages/cli/src/doctor.ts
+      - packages/cli/src/cli.ts
       - src/db/app-role-grant.ts
       - src/db/org-scope.ts
       - vercel.json
@@ -64,6 +69,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
 
       - name: Generate credentials for this run
         run: |
@@ -130,15 +139,31 @@ jobs:
         timeout-minutes: 2
         run: docker compose exec -T app node scripts/runtime-proof.ts
 
-      - name: Sign in with a new demo owner key
+      - name: Sign in with a new demo owner key and run strict checkout tour
         run: |
           set -o pipefail
-          docker compose run --rm --no-deps -T app node scripts/gov-keys.ts create \
+          owner_key=$(docker compose run --rm --no-deps -T app node scripts/gov-keys.ts create \
             --org "$ARCHWAY_ADMIN_TOKEN_ORG" --kind person --role owner --display "Demo Owner" |
-            awk '$1 == "key" { print $2 }' |
-            jq -Rs '{key: rtrimstr("\n")}' |
+            awk '$1 == "key" { print $2 }')
+          test -n "$owner_key"
+          echo "::add-mask::$owner_key"
+          printf '%s' "$owner_key" |
+            jq -Rs '{key: .}' |
             curl -fsS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3713' \
               --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
+          ARCHWAY_OWNER_KEY="$owner_key" ARCHWAY_API_URL="http://127.0.0.1:4318" ADMIN_BASE_URL="http://127.0.0.1:3713" \
+            node examples/tour.ts --strict
+          node scripts/release-smoke.ts \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713 \
+            --org-id "$ARCHWAY_ADMIN_TOKEN_ORG" \
+            --admin-token "$owner_key" \
+            --with-refund \
+            --json
+          node packages/cli/src/cli.ts doctor \
+            --demo \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713
 
       - name: Check the scheduler
         run: |

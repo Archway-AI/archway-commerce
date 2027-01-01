@@ -1,14 +1,19 @@
 // Order risk: the rules (pure), the Stripe charge reader, and the whole path through the webhook: an assessment is stored, shown in the order, sent
 // as an event, and a HIGH one holds the order when the shop's setting says so.
 import assert from "node:assert/strict";
+import { createHash, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
-import { deliver, stripeEvent } from "../checkout/test-support.ts";
+import { writeCart } from "../cart/cart.ts";
+import { deliver, signedInCustomer, stripeEvent } from "../checkout/test-support.ts";
+import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { orders } from "../db/schema.ts";
+import { carts, orders, paymentTransactions } from "../db/schema.ts";
+import { issueGiftCard } from "../giftcards/store.ts";
+import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
 import { readFileSync } from "node:fs";
-import { assessSignals, chargeSignalsOf, countryOf, LARGE_FIRST_ORDER_MINOR, riskAssessmentBody, storedChargesQuery } from "./risk.ts";
-import type { RiskSignals } from "./risk.ts";
+import { assessOrder, assessSignals, chargeSignalsOf, countryOf, LARGE_FIRST_ORDER_MINOR, riskAssessmentBody, storedChargesQuery } from "./risk.ts";
+import type { PaymentRiskContext, RiskSignals } from "./risk.ts";
 import { orderWorld } from "./test-support.ts";
 import type { Json, OrderWorld } from "./test-support.ts";
 import { mailingAddress } from "./address.ts";
@@ -76,7 +81,33 @@ describe("the risk rules", () => {
     const r = assessSignals(calm({ charge: null }));
     assert.equal(r.level, "LOW");
     assert.deepEqual(names(r, "NEUTRAL"), ["charge"]);
+    assert.match(r.facts.find((f) => f.signal === "charge")!.description, /Stripe has not reported the card payment yet/);
     assert.equal(r.facts.some((f) => f.signal === "radar" || f.signal === "cvc"), false);
+  });
+
+  test("tender-aware paymentContext emits accurate non-card facts instead of waiting-for-Stripe wording", () => {
+    const cases: [PaymentRiskContext, RegExp][] = [
+      [{ kind: "gift_card" }, /gift card.*card risk checks do not apply/i],
+      [{ kind: "store_credit" }, /store credit.*card risk checks do not apply/i],
+      [{ kind: "stored_value" }, /gift card and store credit.*card risk checks do not apply/i],
+      [{ kind: "free" }, /free order.*card risk checks do not apply/i],
+      [{ kind: "manual" }, /paid manually.*card risk checks do not apply/i],
+      [{ kind: "external_provider", provider: "paypal" }, /PayPal.*Stripe Radar card checks do not apply/i],
+      [{ kind: "external_provider", provider: "braintree" }, /Braintree.*Stripe Radar card checks do not apply/i],
+      [{ kind: "external_provider", provider: "adyen" }, /Adyen.*Stripe Radar card checks do not apply/i],
+      [{ kind: "external_provider", provider: "nmi" }, /NMI.*Stripe Radar card checks do not apply/i],
+      [{ kind: "external_provider", provider: "authorizenet" }, /Authorize\.Net.*Stripe Radar card checks do not apply/i],
+      [{ kind: "no_card_charge" }, /No card charge was taken.*card risk checks do not apply/i],
+    ];
+    for (const [paymentContext, expected] of cases) {
+      const r = assessSignals(calm({ charge: null, paymentContext }));
+      assert.equal(r.level, "LOW");
+      const f = r.facts.find((x) => x.signal === "charge_not_applicable");
+      assert.ok(f, `expected charge_not_applicable for ${JSON.stringify(paymentContext)}`);
+      assert.equal(f.sentiment, "NEUTRAL");
+      assert.match(f.description, expected);
+      assert.doesNotMatch(f.description, /Stripe has not reported the card payment yet/i);
+    }
   });
 
   test("the same signals give the same answer", () => {
@@ -244,6 +275,143 @@ describe("assessing orders through the app", () => {
     await assert.rejects(w.t.pool.query("update base.cm__order_risk_assessments set risk_level = 'LOW'"), /append_only/);
     await assert.rejects(w.t.pool.query("delete from base.cm__order_risk_assessments"), /append_only/);
     assert.equal((await risk(order)).history.length, 1);
+  });
+
+  test("non-Stripe-card orders record tender-accurate risk facts (gift card, store credit, stored value, free, PayPal, Braintree)", async () => {
+    const ottawa = { firstName: "Ada", lastName: "Lovelace", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" };
+    const confirmReview = async (token: string, key: string) => {
+      const reviewRes = await w.app.request(`/checkouts/cn/${token}?key=${encodeURIComponent(key)}`);
+      assert.equal(reviewRes.status, 200);
+      const html = await reviewRes.text();
+      const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1];
+      assert.ok(confirmToken, "expected confirm_token on review page");
+      const postRes = await w.app.request(`/checkouts/cn/${token}/complete?key=${encodeURIComponent(key)}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      });
+      assert.equal(postRes.status, 303);
+      const sessionId = new URL(postRes.headers.get("location")!).searchParams.get("session_id")!;
+      const [order] = await w.t.db.select().from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.stripeCheckoutSessionId, sessionId)));
+      assert.ok(order);
+      return order;
+    };
+
+    // 1. Gift card only
+    const gcCode = "RISKGIFTCARD0001";
+    await withTx(w.t.db, (tx) => issueGiftCard(tx, w.shop.orgId, {
+      initialMinor: 5000, currency: "CAD", codeSha256: createHash("sha256").update(gcCode, "utf8").digest("hex"),
+      lastCharacters: "0001", expiresAt: null, note: "risk test",
+    }, "seed", randomUUIDv7()), { orgId: w.shop.orgId });
+    const gcCart = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.B.gid, quantity: 1 }],
+        giftCardCodes: [gcCode],
+        buyerIdentity: { email: "risk-gc@example.com", countryCode: "CA", deliveryAddressPreferences: [{ deliveryAddress: ottawa }] },
+      },
+    });
+    const gcOrder = await confirmReview(gcCart.cart!.credentials.token, gcCart.cart!.credentials.key);
+    const gcRisk = await risk(gcOrder);
+    const gcFact = gcRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
+    assert.ok(gcFact, JSON.stringify(gcRisk.assessment.facts));
+    assert.match(gcFact.description, /gift card/i);
+    assert.doesNotMatch(gcFact.description, /Stripe has not reported/i);
+
+    // 2. Store credit only
+    const { customerId, accessToken } = await signedInCustomer(w, "risk-sc@example.com", "risk-sc");
+    await w.ok("POST", `/customers/${customerId}/store-credit/credit`, { creditAmount: { amount: "50.00", currencyCode: "CAD" } }, 200);
+    const scCart = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.B.gid, quantity: 1 }],
+        buyerIdentity: { email: "risk-sc@example.com", countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: ottawa }] },
+      },
+    });
+    await w.t.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, scCart.cart!.cart.id)));
+    const scOrder = await confirmReview(scCart.cart!.credentials.token, scCart.cart!.credentials.key);
+    const scRisk = await risk(scOrder);
+    const scFact = scRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
+    assert.ok(scFact, JSON.stringify(scRisk.assessment.facts));
+    assert.match(scFact.description, /store credit/i);
+    assert.doesNotMatch(scFact.description, /Stripe has not reported/i);
+
+    // 3. Gift card + store credit combined
+    const comboCode = "RISKCOMBOCARD002";
+    await withTx(w.t.db, (tx) => issueGiftCard(tx, w.shop.orgId, {
+      initialMinor: 600, currency: "CAD", codeSha256: createHash("sha256").update(comboCode, "utf8").digest("hex"),
+      lastCharacters: "0002", expiresAt: null, note: "combo test",
+    }, "seed", randomUUIDv7()), { orgId: w.shop.orgId });
+    const comboCart = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.B.gid, quantity: 1 }],
+        giftCardCodes: [comboCode],
+        buyerIdentity: { email: "risk-sc@example.com", countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: ottawa }] },
+      },
+    });
+    await w.t.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, comboCart.cart!.cart.id)));
+    const comboOrder = await confirmReview(comboCart.cart!.credentials.token, comboCart.cart!.credentials.key);
+    const comboRisk = await risk(comboOrder);
+    const comboFact = comboRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
+    assert.ok(comboFact, JSON.stringify(comboRisk.assessment.facts));
+    assert.match(comboFact.description, /gift card and store credit/i);
+    assert.doesNotMatch(comboFact.description, /Stripe has not reported/i);
+
+    // 4. Free ($0) order
+    await w.t.pool.query("update base.cm__shops set flat_shipping_minor = 0 where org_id = $1", [w.shop.orgId]);
+    const freeCart = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.B.gid, quantity: 1 }],
+        discountCodes: ["FREE"],
+        buyerIdentity: { email: "risk-free@example.com", countryCode: "CA", deliveryAddressPreferences: [{ deliveryAddress: ottawa }] },
+      },
+    });
+    const freeOrder = await confirmReview(freeCart.cart!.credentials.token, freeCart.cart!.credentials.key);
+    const freeRisk = await risk(freeOrder);
+    const freeFact = freeRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
+    assert.ok(freeFact, JSON.stringify(freeRisk.assessment.facts));
+    assert.match(freeFact.description, /free order/i);
+    assert.doesNotMatch(freeFact.description, /Stripe has not reported/i);
+    await w.t.pool.query("update base.cm__shops set flat_shipping_minor = 500 where org_id = $1", [w.shop.orgId]);
+
+    // 5. Genuine Stripe card order still shows waiting-for-Stripe until charge.succeeded arrives
+    const stripeOrder = await w.place([{ variant: w.shop.B, quantity: 1 }], { email: "risk-stripe@example.com" });
+    const stripeRisk = await risk(stripeOrder);
+    const pendingFact = stripeRisk.assessment.facts.find((f: Json) => f.signal === "charge");
+    assert.ok(pendingFact, JSON.stringify(stripeRisk.assessment.facts));
+    assert.match(pendingFact.description, /Stripe has not reported the card payment yet/);
+    assert.ok((await w.t.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, w.shop.orgId), eq(paymentTransactions.orderId, stripeOrder.id)))).length > 0);
+
+    // 6. PayPal & Braintree orders (place before registering provider accounts so unscoped test shop stays valid for earlier w.place calls)
+    const providerTargets = [
+      { provider: "paypal" as const, label: "PayPal", order: await w.place([{ variant: w.shop.B, quantity: 1 }], { email: "risk-paypal@example.com" }) },
+      { provider: "braintree" as const, label: "Braintree", order: await w.place([{ variant: w.shop.B, quantity: 1 }], { email: "risk-braintree@example.com" }) },
+    ];
+    for (const { provider, label, order: placed } of providerTargets) {
+      const route = await withOrg(w.shop.orgId, async () => {
+        const ref = `${provider}_${randomUUIDv7().replaceAll("-", "")}`;
+        const account = await registerPaymentAccount(w.t.db, w.shop.orgId, { paymentProvider: provider, merchantRef: ref, accepting: true, live: false });
+        const merchant = await registerMerchantAccount(w.t.db, w.shop.orgId, { providerAccountId: account.id, externalRef: ref });
+        return { accountId: account.id, merchantAccountId: merchant.id };
+      });
+      await w.t.pool.query("alter table base.cm__orders disable trigger user");
+      try {
+        await w.t.pool.query(
+          "update base.cm__orders set payment_provider = $3, provider_account_id = $4, merchant_account_id = $5, stripe_payment_intent_id = null, stripe_checkout_session_id = null, stripe_amount_total_minor = null where org_id = $1 and id = $2",
+          [w.shop.orgId, placed.id, provider, route.accountId, route.merchantAccountId],
+        );
+      } finally {
+        await w.t.pool.query("alter table base.cm__orders enable trigger user");
+      }
+      await withTx(w.t.db, (tx) => assessOrder(tx, w.shop.orgId, placed.id, new Date()), { orgId: w.shop.orgId });
+      const provRisk = await risk(placed);
+      const provFact = provRisk.assessment.facts.find((f: Json) => f.signal === "charge_not_applicable");
+      assert.ok(provFact, JSON.stringify(provRisk.assessment.facts));
+      assert.match(provFact.description, new RegExp(`${label}.*Stripe Radar card checks do not apply`));
+      assert.doesNotMatch(provFact.description, /Stripe has not reported/i);
+    }
   });
 });
 

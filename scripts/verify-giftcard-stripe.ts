@@ -19,17 +19,14 @@ import { createDb, withTx } from "../src/db/client.ts";
 import { codeHash, issueGiftCard } from "../src/giftcards/store.ts";
 import { shopSettings } from "../src/shop/settings.ts";
 import { withShopPayments } from "./lib/stripe-env.ts";
-
-const { values: { org } } = parseArgs({ options: { org: { type: "string" } } });
-if (!org || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(org)) throw new Error("Pass --org <test-shop-uuid>");
-const url = process.env.DATABASE_URL;
-if (!url || !["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname)) throw new Error("Set DATABASE_URL to a local fixture database");
+import { tagStripePort, validationMetadata } from "./verify/stripe-tag.ts";
 
 type Check = { name: string; ok: boolean; detail: unknown };
-const checks: Check[] = [];
-const check = (name: string, ok: boolean, detail: unknown) => { checks.push({ name, ok, detail }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}  ${JSON.stringify(detail)}`); };
 
-async function verify(orgId: string, port: StripePort, settlementCurrency: string | undefined) {
+export async function verifyGiftCards(orgId: string, stripePort: StripePort, settlementCurrency: string | undefined, log: (line: string) => void = console.log): Promise<Check[]> {
+  const checks: Check[] = [];
+  const check = (name: string, ok: boolean, detail: unknown) => { checks.push({ name, ok, detail }); log(`${ok ? "PASS" : "FAIL"}  ${name}  ${JSON.stringify(detail)}`); };
+  const port = tagStripePort(stripePort, process.env.ARCHWAY_VALIDATION);
   const t = await testDatabase("giftcard_stripe");
   const made = { sessions: [] as string[], coupons: [] as string[] };
   try {
@@ -81,10 +78,10 @@ async function verify(orgId: string, port: StripePort, settlementCurrency: strin
     }
     // The control: without the guard Stripe refuses the same amounts (a coupon of 14.75 over 15.00 leaves 0.25).
     {
-      const coupon = await port.createCoupon({ amount_off: 1475, currency: "cad", duration: "once", max_redemptions: 1, name: "verify control" }, randomUUIDv7(), STRIPE_CLIENT_CALL);
+      const coupon = await port.createCoupon({ amount_off: 1475, currency: "cad", duration: "once", max_redemptions: 1, name: "verify control", metadata: { ...validationMetadata(process.env.ARCHWAY_VALIDATION) } }, randomUUIDv7(), STRIPE_CLIENT_CALL);
       made.coupons.push(coupon.id);
       try {
-        const control = await port.createSession({ mode: "payment", success_url: "https://verify.example.test/ok", line_items: [{ quantity: 1, price_data: { currency: "cad", unit_amount: 1500, product_data: { name: "Control" } } }], discounts: [{ coupon: coupon.id }] }, randomUUIDv7(), STRIPE_CLIENT_CALL);
+        const control = await port.createSession({ mode: "payment", success_url: "https://verify.example.test/ok", line_items: [{ quantity: 1, price_data: { currency: "cad", unit_amount: 1500, product_data: { name: "Control" } } }], discounts: [{ coupon: coupon.id }], metadata: { ...validationMetadata(process.env.ARCHWAY_VALIDATION) } }, randomUUIDv7(), STRIPE_CLIENT_CALL);
         made.sessions.push(control.id);
         check("(c) control: Stripe takes a session that leaves CAD 0.25", false, { accepted: true });
       } catch (error) {
@@ -97,18 +94,28 @@ async function verify(orgId: string, port: StripePort, settlementCurrency: strin
     for (const id of made.coupons) await port.deleteCoupon(id, STRIPE_CLIENT_CALL).catch(() => {});
     await t.drop();
   }
+  return checks;
 }
 
-const { db, pool } = createDb(url);
-try {
-  await withShopPayments(db, org, async payments => {
-    const { secretKey, settlementCurrency } = shopSettings(org).stripe;
-    if (!payments.stripe || !/^[sr]k_test_/.test(secretKey ?? "")) throw new Error("Verification requires a test-mode account on the selected shop");
-    await verify(org, payments.stripe, settlementCurrency);
-  });
-} finally {
-  await pool.end();
+async function main() {
+  const { values: { org } } = parseArgs({ options: { org: { type: "string" } } });
+  if (!org || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(org)) throw new Error("Pass --org <test-shop-uuid>");
+  const url = process.env.DATABASE_URL;
+  if (!url || !["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname)) throw new Error("Set DATABASE_URL to a local fixture database");
+  const { db, pool } = createDb(url);
+  let checks: Check[] = [];
+  try {
+    await withShopPayments(db, org, async payments => {
+      const { secretKey, settlementCurrency } = shopSettings(org).stripe;
+      if (!payments.stripe || !/^[sr]k_test_/.test(secretKey ?? "")) throw new Error("Verification requires a test-mode account on the selected shop");
+      checks = await verifyGiftCards(org, payments.stripe, settlementCurrency);
+    });
+  } finally {
+    await pool.end();
+  }
+  const failed = checks.filter((c) => !c.ok);
+  console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
+  process.exit(failed.length ? 1 : 0);
 }
-const failed = checks.filter((c) => !c.ok);
-console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
-process.exit(failed.length ? 1 : 0);
+
+if (import.meta.main) await main();
