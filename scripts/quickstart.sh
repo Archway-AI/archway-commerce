@@ -394,9 +394,10 @@ ARCHWAY_OWNER_KEY for the Admin examples. It is printed once and stored
 only as a SHA-256 hash.
 
 Next steps:
-  1. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor
-  2. node examples/storefront-graphql/cart-checkout.ts
-  3. ${mcp_step}
+  1. node examples/tour.ts                     # 5-second zero-key end-to-end order tour (no pnpm install)
+  2. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=${DEMO_STOREFRONT_TOKEN} pnpm doctor
+  3. node examples/storefront-graphql/cart-checkout.ts
+  4. ${mcp_step}
 
 EOF
 

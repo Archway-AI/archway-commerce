@@ -8,9 +8,12 @@ import { createCatalogPort } from "../catalog/port.ts";
 import { fractionDigits } from "../format.ts";
 import { createApp } from "../server.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
-import { carts, checkouts, discountCodes, inventoryLevels, inventoryReservations, locations, products, shopPolicies, shops, variants } from "../db/schema.ts";
+import { carts, checkouts, discountCodes, giftCards, inventoryLevels, inventoryReservations, locations, orders, paymentTransactions, products, shopPolicies, shops, variants } from "../db/schema.ts";
+import { issueGiftCard } from "../giftcards/store.ts";
 import { checkoutDepsFromEnv } from "./config.ts";
+import { checkInvariants } from "./invariants.ts";
 import { ensureOrder, type SessionLike } from "./orders.ts";
+import { notConfiguredMessage } from "./routes.ts";
 import { releaseCheckout } from "./release.ts";
 import { IN_FLIGHT_SECONDS, startCheckout } from "./start.ts";
 import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
@@ -189,6 +192,125 @@ describe("checkout", () => {
       const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }]);
       assert.equal((await bare.request(`/checkout/${cart.token}?key=${cart.key}`)).status, 503);
       assert.equal(stripe.sessions.size, 0);
+    });
+
+    test("not_configured shows local setup hint only when ARCHWAY_ENV=local and NODE_ENV!==production", async () => {
+      assert.equal(
+        notConfiguredMessage({ NODE_ENV: "production", ARCHWAY_ENV: "local" }),
+        "Checkout is not configured on this server.",
+      );
+      assert.equal(
+        notConfiguredMessage({ NODE_ENV: "production" }),
+        "Checkout is not configured on this server.",
+      );
+      assert.equal(
+        notConfiguredMessage({}),
+        "Checkout is not configured on this server.",
+      );
+      const localHint = notConfiguredMessage({ ARCHWAY_ENV: "local" });
+      assert.match(localHint, /Settings -> Payments/);
+      assert.match(localHint, /DEMO-GIFT-CARD-2026/);
+      assert.doesNotMatch(localHint, /&(?:amp|lt|gt|quot|#)/);
+
+      const bare = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined }));
+      const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }]);
+      const prevEnv = process.env.ARCHWAY_ENV;
+      const prevNodeEnv = process.env.NODE_ENV;
+      try {
+        process.env.ARCHWAY_ENV = "local";
+        delete process.env.NODE_ENV;
+        const localRes = await bare.request(`/checkout/${cart.token}?key=${cart.key}`);
+        assert.equal(localRes.status, 503);
+        const localHtml = await localRes.text();
+        assert.match(localHtml, /Settings -&gt; Payments/);
+        assert.match(localHtml, /DEMO-GIFT-CARD-2026/);
+
+        process.env.NODE_ENV = "production";
+        const prodRes = await bare.request(`/checkout/${cart.token}?key=${cart.key}`);
+        assert.equal(prodRes.status, 503);
+        const prodHtml = await prodRes.text();
+        assert.match(prodHtml, /Checkout is not configured on this server\./);
+        assert.doesNotMatch(prodHtml, /DEMO-GIFT-CARD-2026/);
+        assert.doesNotMatch(prodHtml, /Merchant Admin/);
+      } finally {
+        if (prevEnv === undefined) delete process.env.ARCHWAY_ENV;
+        else process.env.ARCHWAY_ENV = prevEnv;
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+      }
+    });
+
+    test("without a payment provider, a $0 gift-card cart completes end-to-end while unpaid carts stay 503", async () => {
+      const bare = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined }));
+      const cardCode = "DEMO-GIFT-CARD-2026";
+      const issued = await withTx(t.db, async (tx) => issueGiftCard(tx, shop.orgId, {
+        initialMinor: 10000, currency: "CAD",
+        codeSha256: createHash("sha256").update("DEMOGIFTCARD2026", "utf8").digest("hex"),
+        lastCharacters: "2026", expiresAt: null, note: "demo",
+      }, "seed", randomUUIDv7()), { orgId: shop.orgId });
+
+      // Unpaid cart without gift card stays 503 and leaves zero checkouts or reservations.
+      const unpaid = await newCart(shop, [{ variant: shop.A, quantity: 1 }]);
+      assert.equal((await bare.request(`/checkouts/cn/${unpaid.token}?key=${unpaid.key}`)).status, 503);
+      assert.deepEqual(await checkoutsOf(unpaid.id), []);
+      assert.equal((await levelOf(t.db, shop.orgId, shop.A.id)).reserved, 0);
+
+      // Gift-card cart missing email returns 409 asking for buyer details and leaves zero holds.
+      const missingEmail = await writeCart(shop.ctx, {
+        kind: "create",
+        input: { lines: [{ merchandiseId: shop.A.gid, quantity: 1 }], discountCodes: ["SAVE10"], giftCardCodes: [cardCode] },
+      });
+      assert.ok(missingEmail.cart);
+      const refusedRes = await bare.request(`/checkouts/cn/${missingEmail.cart.credentials.token}?key=${missingEmail.cart.credentials.key}`);
+      assert.equal(refusedRes.status, 409);
+      assert.match(await refusedRes.text(), /Add your email to the cart/i);
+      assert.equal((await levelOf(t.db, shop.orgId, shop.A.id)).reserved, 0);
+
+      // Full zero-key $0 gift-card checkout: 20.00 - 2.00 (SAVE10) + 5.00 shipping = 23.00 covered 100% by card.
+      const zeroDue = await writeCart(shop.ctx, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: shop.A.gid, quantity: 1 }],
+          discountCodes: ["SAVE10"],
+          giftCardCodes: [cardCode],
+          buyerIdentity: {
+            email: "demo@example.com",
+            countryCode: "CA",
+            deliveryAddressPreferences: [{
+              deliveryAddress: { firstName: "Demo", lastName: "Shopper", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" },
+            }],
+          },
+        },
+      });
+      assert.ok(zeroDue.cart, JSON.stringify(zeroDue.userErrors));
+      const res = await bare.request(`/checkouts/cn/${zeroDue.cart.credentials.token}?key=${zeroDue.cart.credentials.key}`);
+      assert.equal(res.status, 303);
+      const location = res.headers.get("location")!;
+      assert.match(location, /\/orders\/thanks\?session_id=free_/);
+      const thanksUrl = new URL(location);
+      const thanksRes = await bare.request(thanksUrl.pathname + thanksUrl.search);
+      assert.equal(thanksRes.status, 200);
+      const thanksHtml = await thanksRes.text();
+      assert.match(thanksHtml, /<strong id="order-number">#\d+<\/strong>/);
+      assert.match(thanksHtml, /Gift card ending in 2026/);
+
+      const statusRes = await bare.request(`/orders/status${thanksUrl.search}`);
+      assert.equal(statusRes.status, 200);
+      const statusBody = (await statusRes.json()) as { state: string; orderNumber: number };
+      assert.equal(statusBody.state, "ready");
+      assert.equal(typeof statusBody.orderNumber, "number");
+
+      const [order] = await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
+      assert.ok(order);
+      assert.equal(order.financialStatus, "paid");
+      assert.equal(order.totalMinor, 2300n);
+      assert.equal(order.capturedMinor, 2300n);
+      assert.equal(order.holdReason, null);
+      const [cardRow] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
+      assert.equal(cardRow.balanceMinor, 7700n);
+      const txns = await t.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, shop.orgId), eq(paymentTransactions.orderId, order.id)));
+      assert.deepEqual(txns.map((row) => [row.provider, row.kind, row.amountMinor]), [["gift_card", "sale", 2300n]]);
+      assert.deepEqual(await checkInvariants(t.pool), []);
     });
   });
 

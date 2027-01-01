@@ -52,7 +52,7 @@ import { paymentAnswer } from "./status-reconcile.ts";
 import type { PaymentAnswer, ReconcileOutcome, StatusReconciler } from "./status-reconcile.ts";
 import type { PendingKind } from "./thanks-page.ts";
 import { checkoutProviderModes, isCheckoutPaymentConfigured } from "./payment-readiness.ts";
-import { CheckoutRefused, PAID_CART_MESSAGE, prepareCheckout, finishStripe } from "./start.ts";
+import { CheckoutNotConfigured, CheckoutRefused, PAID_CART_MESSAGE, completeZeroDueCheckout, prepareCheckout, finishStripe } from "./start.ts";
 import { isCheckoutHandle, resumeAdyen, startAdyen } from "./adyen.ts";
 import { placeFreeOrder } from "./free.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
@@ -85,7 +85,7 @@ export type SessionOutcome =
  * `adyenHandle`: the page's URL is Adyen's return address (src/checkout/adyen.ts adyenReturnUrl), which carries the checkout's handle and never
  * the cart's key: the same open Adyen checkout is shown again, proved by the token and that handle.
  */
-export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean }): Promise<SessionOutcome> {
+export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean; allowZeroDueWithoutProvider?: boolean }): Promise<SessionOutcome> {
   const { stripe } = deps;
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const hostedCard = deps.hostedCard;
@@ -98,7 +98,19 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
       if (provider === "braintree") return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
       throw new CheckoutRefused("payments_unavailable", "Payment is unavailable. Please try again later.");
     }
-    if (!isCheckoutPaymentConfigured(deps, adyen)) return { kind: "not_configured" };
+    if (!isCheckoutPaymentConfigured(deps, adyen)) {
+      if (!input.allowZeroDueWithoutProvider) return { kind: "not_configured" };
+      const prepared = await prepareCheckout(db, deps, input.token, input.key, {
+        shipmentRates: parseShipmentRates(input.shippingRates),
+        pickOnPage: deps.checkoutUi !== "hosted",
+        zeroDueOnly: true,
+      });
+      if (prepared.kind === "created" && prepared.checkout.mode === "payment") {
+        const paid = await completeZeroDueCheckout(db, deps, prepared.checkout);
+        return input.express ? { ...paid, checkout: prepared.checkout } : paid;
+      }
+      return { kind: "not_configured" };
+    }
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
@@ -130,6 +142,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     if (!cart || !input.browserCompleted?.(cart)) return { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE, ...(cart && { orgId: cart.orgId }) };
     return { kind: "paid", sessionId: result.sessionId };
   } catch (error) {
+    if (error instanceof CheckoutNotConfigured) return { kind: "not_configured" };
     if (!(error instanceof CheckoutRefused)) throw error;
     const cart = input.key ? await cartOfLink(db, deps, input.token, input.key) : undefined;
     // The link of a paid cart goes to its order's thank-you page in the browser that paid, as a link of the same cart did while it was being paid.
@@ -678,6 +691,7 @@ export async function completeDirectSession(db: Db, deps: CheckoutDeps, input: D
       agentProfileUrl: input.agentProfileUrl ?? null,
     }, now);
   } catch (error) {
+    if (error instanceof CheckoutNotConfigured) return { kind: "not_configured" };
     if (!(error instanceof CheckoutRefused)) throw error;
     return { kind: "refused", reason: error.reason, message: error.message };
   }

@@ -33,6 +33,7 @@
     "db:schema:dump": "node scripts/db-schema-snapshot.ts --write",
     "db:schema:check": "node scripts/db-schema-snapshot.ts --check",
     "seed": "node scripts/seed-mockshop.ts",
+    "demo:tour": "node examples/tour.ts",
     "dev": "node --watch src/server.ts",
     "dev:admin": "pnpm --filter @archway-ai/commerce-admin dev",
     "admin:test": "pnpm --filter @archway-ai/commerce-admin test",

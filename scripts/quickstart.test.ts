@@ -190,9 +190,10 @@ test("quickstart.sh probes /health and /ready and prints the day-1 banner", () =
     /Merchant Admin: +http:\/\/127\.0\.0\.1:3713\/sign-in$/m,
     new RegExp(`Demo owner key: +${OWNER_KEY}$`, "m"),
     /ARCHWAY_OWNER_KEY/,
-    /1\. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret pnpm doctor$/m,
-    /2\. node examples\/storefront-graphql\/cart-checkout\.ts$/m,
-    /3\. \.\/scripts\/quickstart\.sh --mcp /m,
+    /1\. node examples\/tour\.ts +.*5-second zero-key end-to-end order tour/m,
+    /2\. pnpm install --frozen-lockfile && ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret pnpm doctor$/m,
+    /3\. node examples\/storefront-graphql\/cart-checkout\.ts$/m,
+    /4\. \.\/scripts\/quickstart\.sh --mcp /m,
   ]) assert.match(run.stdout, line);
   assert.doesNotMatch(run.stdout, /claude mcp add/);
   assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
@@ -214,7 +215,7 @@ test("quickstart.sh --mcp mints an agent key for the demo owner and prints Claud
   assert.ok(run.stdout.includes(`--env ARCHWAY_AGENT_KEY=${AGENT_KEY} \\\n`));
   assert.ok(run.stdout.includes(`-- node ${cli} --toolsets core\n`));
   assert.ok(run.stdout.includes(`node ${cli} --check --toolsets core`));
-  assert.match(run.stdout, /3\. Paste the MCP config below/);
+  assert.match(run.stdout, /4\. Paste the MCP config below/);
 
   const start = run.stdout.indexOf("{\n  \"mcpServers\"");
   const end = run.stdout.indexOf("\n}\n", start);
@@ -290,7 +291,8 @@ test("quickstart.sh --prebuilt keeps --prebuilt in the MCP next step", () => {
   const run = runQuickstartWithStubs(["--prebuilt"], FILLED_ENV);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.match(run.calls, /^docker compose -f docker-compose\.prebuilt\.yml pull$/m);
-  assert.match(run.stdout, /3\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
+  assert.match(run.stdout, /1\. node examples\/tour\.ts /m);
+  assert.match(run.stdout, /4\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
   assert.match(run.stdout, /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m);
   assert.match(run.stdout, /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml down/);
 });
