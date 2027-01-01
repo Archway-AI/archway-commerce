@@ -22,9 +22,16 @@ type Mode = {
   confirmToken?: "present" | "missing" | "empty";
   adminOrders?: "match" | "unrelated" | "none";
   financialStatus?: string | null;
+  postRefundFinancialStatus?: string | null;
   orgId?: string;
+  catalogCurrency?: string;
   orderTotal?: string;
   orderCurrency?: string;
+  cartGiftCardAmount?: string;
+  cartGiftCardCurrency?: string;
+  cartDueAmount?: string;
+  giftCardDebitMinor?: string;
+  giftCardDebitCurrency?: string;
   refundAmount?: string;
   refundCurrency?: string;
   refundDelta?: string;
@@ -92,28 +99,39 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       }
       return json(res, 200, {
         order: { id: "ord-101", legacyId: "101", name: "#101" },
-        paymentTransactions: [{ provider: "gift_card", giftCardId: "4200000000001" }],
+        paymentTransactions: [{
+          provider: "gift_card",
+          giftCardId: "4200000000001",
+          kind: "sale",
+          status: "succeeded",
+          amountMinor: mode.giftCardDebitMinor ?? String(Math.round(orderTotal * 100)),
+          currency: mode.giftCardDebitCurrency ?? orderCurrency,
+        }],
       });
     }
 
     if (path === "/api/2026-10/graphql.json") {
       const { query } = JSON.parse(await body(req)) as { query: string };
       if (query.includes("cartLinesAdd")) cartOpen = true;
+      const catalogCurrency = mode.catalogCurrency ?? orderCurrency;
+      const cartGiftCardAmount = mode.cartGiftCardAmount ?? orderTotal.toFixed(2);
+      const cartGiftCardCurrency = mode.cartGiftCardCurrency ?? catalogCurrency;
       const cart = {
         id: "gid://shopify/Cart/1",
         checkoutUrl: `${url}/checkouts/cn/abc`,
         totalQuantity: cartOpen ? 1 : 0,
+        cost: { totalAmount: { amount: mode.cartDueAmount ?? "0.00", currencyCode: catalogCurrency } },
         discountCodes: [{ code: "WELCOME10", applicable: true }],
         appliedGiftCards: [{
           lastCharacters: "2026",
-          amountUsed: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency },
-          balance: { amount: giftCardBalance.toFixed(2), currencyCode: orderCurrency },
+          amountUsed: { amount: cartGiftCardAmount, currencyCode: cartGiftCardCurrency },
+          balance: { amount: giftCardBalance.toFixed(2), currencyCode: catalogCurrency },
         }],
       };
       if (query.includes("SmokeCatalog")) {
         return json(res, 200, { data: {
           shop: { paymentSettings: { countryCode: "CA" } },
-          products: { nodes: [{ title: "Tee", variants: { nodes: [{ id: "gid://shopify/ProductVariant/1", availableForSale: true, price: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency } }] } }] },
+          products: { nodes: [{ title: "Tee", variants: { nodes: [{ id: "gid://shopify/ProductVariant/1", availableForSale: true, price: { amount: orderTotal.toFixed(2), currencyCode: catalogCurrency } }] } }] },
         } });
       }
       const field = /(cart[A-Za-z]+)\(/.exec(query)?.[1] ?? "cartCreate";
@@ -201,12 +219,15 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       }
       if (query.includes("SmokeOrder")) {
         const shown = refunded + Number(mode.refundDelta ?? 0) * (refunded > 0 ? 1 : 0);
+        const currentStatus = refunded > 0
+          ? (mode.postRefundFinancialStatus === undefined ? "REFUNDED" : mode.postRefundFinancialStatus)
+          : status;
         return json(res, 200, {
           data: {
             order: {
               id: String(variables?.id ?? "gid://shopify/Order/101"),
               name: "#101",
-              displayFinancialStatus: status,
+              displayFinancialStatus: currentStatus,
               totalPriceSet: { shopMoney: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency } },
               totalShippingPriceSet: { shopMoney: { amount: "0.00", currencyCode: orderCurrency } },
               totalRefundedSet: { shopMoney: { amount: shown.toFixed(2), currencyCode: orderCurrency } },
@@ -267,10 +288,11 @@ describe("happy path", () => {
     assert.ok(mock.hits.includes(`GET /admin/v1/orgs/${ORG}/orders/101`));
   });
 
-  test("with refund and org id verifies exact refund total, currency, and gift card balance restoration", async () => {
+  test("with refund and org id verifies exact refund total, currency, REFUNDED status, and gift card balance restoration", async () => {
     const { result, mock } = await smoke({}, { withRefund: true, orgId: ORG });
     assert.deepEqual(result.checks.filter((c) => !c.ok), []);
-    assert.match(byName(result, "refund")!.detail, /refunded 20\.00 CAD, order delta 20, gift card \.\.\.2026 restored by 20 CAD/);
+    assert.equal(result.financialStatus, "REFUNDED");
+    assert.match(byName(result, "refund")!.detail, /refunded 20\.00 CAD, order delta 20, status REFUNDED, gift card \.\.\.2026 restored by 20 CAD/);
     assert.equal(mock.refundKeys.length, 1);
     assert.ok(mock.refundKeys[0].trim().length > 0);
     assert.ok(byName(result, "admin-org"));
@@ -318,6 +340,50 @@ describe("failures", () => {
   test("gift card balance restoration mismatch fails hard", async () => {
     const { result } = await smoke({ orderTotal: "9.00", orderCurrency: "CAD", giftCardRestoreDelta: "4.00" }, { withRefund: true });
     assertFailsAt(result, "refund", /gift card balance moved by 4 CAD, expected restoration of 9 CAD/);
+  });
+
+  test("v3 audit false-positive #1: US$0.01 applied to C$20 order fails hard on currency, amount, and debit agreement", async () => {
+    const wrongCurrency = await smoke({
+      orderTotal: "20.00",
+      orderCurrency: "CAD",
+      cartGiftCardAmount: "0.01",
+      cartGiftCardCurrency: "USD",
+    });
+    assertFailsAt(wrongCurrency.result, "cart-gift-card", /applied currency USD does not match cart currency CAD/);
+    assert.ok(!wrongCurrency.mock.hits.includes("POST /checkouts/cn/abc/confirm"));
+
+    const wrongAmountSameCurrency = await smoke({
+      orderTotal: "20.00",
+      orderCurrency: "CAD",
+      cartGiftCardAmount: "0.01",
+      cartGiftCardCurrency: "CAD",
+    });
+    assertFailsAt(wrongAmountSameCurrency.result, "admin-order", /gift card applied amount 0\.01 CAD does not equal order total 20\.00 CAD/);
+
+    const wrongOrderCurrency = await smoke({
+      orderTotal: "20.00",
+      catalogCurrency: "USD",
+      orderCurrency: "CAD",
+      cartGiftCardAmount: "20.00",
+      cartGiftCardCurrency: "USD",
+    });
+    assertFailsAt(wrongOrderCurrency.result, "admin-order", /gift card applied currency USD does not match order currency CAD/);
+
+    const wrongDebitTx = await smoke({
+      orderTotal: "20.00",
+      orderCurrency: "CAD",
+      giftCardDebitMinor: "1",
+      giftCardDebitCurrency: "CAD",
+    });
+    assertFailsAt(wrongDebitTx.result, "admin-order", /gift_card debit 1 minor does not equal order total 20\.00 CAD/);
+  });
+
+  test("v3 audit false-positive #2: fully refunded order staying PAID (or null) fails hard", async () => {
+    const staysPaid = await smoke({ postRefundFinancialStatus: "PAID" }, { withRefund: true });
+    assertFailsAt(staysPaid.result, "refund", /displayFinancialStatus="PAID" after full refund, expected REFUNDED/);
+
+    const nullAfterRefund = await smoke({ postRefundFinancialStatus: null }, { withRefund: true });
+    assertFailsAt(nullAfterRefund.result, "refund", /displayFinancialStatus=null after full refund, expected REFUNDED/);
   });
 
   test("GET checkoutUrl 503", async () => {

@@ -16,12 +16,16 @@ const SHOPS = [
 
 export const contract: Suite = {
   name: "contract",
-  summary: "reference conformance, conformance (fail-closed with --require-oracle under --strict-oracle, ARCHWAY_RELEASE_QUALIFICATION=1, or when ARCHWAY_ORACLE_DIR is set), conformance:discovery, conformance:subscriptions (shops A and B), conformance:customer-account, conformance:ucp and conformance:acp (shops A and B) on scripts/dev-customer-server.ts, conformance:events on its own database, conformance:admin-graphql, then check-invariants",
+  summary: "reference conformance, conformance (emitting storefront-conformance-manifest-*.json; fail-closed with --require-oracle and --require-complete-corpus under --strict-oracle, ARCHWAY_RELEASE_QUALIFICATION=1, or CONFORMANCE_REQUIRE_COMPLETE=1), conformance:discovery, conformance:subscriptions (shops A and B), conformance:customer-account, conformance:ucp and conformance:acp (shops A and B) on scripts/dev-customer-server.ts, conformance:events on its own database, conformance:admin-graphql, then check-invariants",
   estimate: "about 5-10 min",
   needs: ["database", "network"],
   async plan(ctx) {
-    const strictOracle = ctx.options.strictOracle === true || ctx.env.ARCHWAY_RELEASE_QUALIFICATION === "1" || Boolean(ctx.env.ARCHWAY_ORACLE_DIR?.trim());
+    const requireCompleteCorpus = ctx.options.strictOracle === true
+      || ctx.env.ARCHWAY_RELEASE_QUALIFICATION === "1"
+      || ctx.env.CONFORMANCE_REQUIRE_COMPLETE === "1";
+    const strictOracle = requireCompleteCorpus || Boolean(ctx.env.ARCHWAY_ORACLE_DIR?.trim());
     const oracleFlags = strictOracle ? ["--require-oracle"] : [];
+    const storefrontCorpusFlags = requireCompleteCorpus ? ["--require-complete-corpus"] : [];
     const main = ctx.db();
     const events = ctx.db("events");
     const [api, dev, eventsPort] = [await ctx.port(), await ctx.port(), await ctx.port()];
@@ -38,7 +42,16 @@ export const contract: Suite = {
       {
         kind: "run" as const,
         name: `storefront conformance, ${label}`,
-        command: ["node", "conformance/run.ts", ...oracleFlags, "--report", join(ctx.out, `storefront-conformance-${slug}.json`)],
+        command: [
+          "node",
+          "conformance/run.ts",
+          ...oracleFlags,
+          ...storefrontCorpusFlags,
+          "--report",
+          join(ctx.out, `storefront-conformance-${slug}.json`),
+          "--manifest",
+          join(ctx.out, `storefront-conformance-manifest-${slug}.json`),
+        ],
         env: { CONFORMANCE_URL: apiUrl, STOREFRONT_TOKEN: token },
         ...(strictOracle ? { expect: /^PASS: storefront\b/m } : {}),
       },

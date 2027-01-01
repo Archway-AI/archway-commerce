@@ -172,14 +172,39 @@ async function stripeRequest<T>(
   return body;
 }
 
+type StripeSessionPayload = {
+  id: string;
+  livemode: boolean;
+  mode: string;
+  status: string;
+  amount_total: number | null;
+  currency: string | null;
+  url?: string | null;
+  payment_intent?: string | { id?: string } | null;
+  metadata?: Record<string, string>;
+};
+
+async function resolveOwnerOrgId(api: string, owner: string, hint?: string): Promise<string> {
+  if (hint) return hint;
+  const meRes = await fetch(new URL("/admin/v1/me", api), {
+    headers: { Authorization: `Bearer ${owner}` },
+    redirect: "error",
+  });
+  if (!meRes.ok) throw new Error(`GET /admin/v1/me failed with HTTP ${meRes.status}`);
+  const me = await meRes.json().catch(() => ({})) as { orgId?: string };
+  assert(me.orgId, "Could not resolve orgId from /admin/v1/me");
+  return me.orgId;
+}
+
 async function completeStripeTestCheckout(
   api: string,
   owner: string,
   checkoutUrl: string,
   email: string,
   expectedCurrency: string,
+  paymentTimeoutMs: number,
   options: Required<Pick<RunOptions, "stripeApiBase">> & Pick<RunOptions, "stripeSecretKey" | "stripeWebhookSecret" | "orgId">,
-): Promise<{ sessionId: string; paymentIntentId: string }> {
+): Promise<{ sessionId: string; paymentIntentId: string | null; mode: "synthetic-webhook" | "browser"; orgId?: string }> {
   const stripeKey = validateStripeTestKey(options.stripeSecretKey);
   const visit = await fetch(new URL(checkoutUrl), { redirect: "manual", headers: { accept: "text/html" } });
   const html = await visit.text();
@@ -189,22 +214,33 @@ async function completeStripeTestCheckout(
     ?? (visit.status === 200 ? /(cs_test_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*?)_secret_/.exec(html)?.[1] : null);
   assert(sessionId, `Expected a Stripe test-mode Checkout Session ID from ${checkoutUrl} (HTTP ${visit.status})`);
 
-  const session = await stripeRequest<{
-    id: string;
-    livemode: boolean;
-    mode: string;
-    status: string;
-    amount_total: number | null;
-    currency: string | null;
-    url?: string | null;
-    metadata?: Record<string, string>;
-  }>(options.stripeApiBase, stripeKey, "GET", `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
+  const session = await stripeRequest<StripeSessionPayload>(
+    options.stripeApiBase,
+    stripeKey,
+    "GET",
+    `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+  );
   assert.equal(session.livemode, false, "Refusing live Stripe checkout session");
   assert.equal(session.mode, "payment", "Expected payment mode Checkout Session");
   assert.equal(session.status, "open", `Expected open Stripe Checkout Session, got ${session.status}`);
   assert(typeof session.amount_total === "number" && session.amount_total > 0, "Stripe Checkout Session must have a positive amount_total");
   assert.equal(session.currency?.toUpperCase(), expectedCurrency.toUpperCase(), "Stripe Checkout Session currency mismatch");
 
+  if (!options.stripeWebhookSecret) {
+    console.log(
+      `Browser Stripe sandbox mode (no STRIPE_WEBHOOK_SECRET): complete Checkout Session ${session.id} at ${session.url ?? checkoutUrl}. Polling up to ${Math.round(paymentTimeoutMs / 1000)}s for order settlement with zero synthetic charges.`,
+    );
+    return {
+      sessionId: session.id,
+      paymentIntentId: null,
+      mode: "browser",
+      orgId: session.metadata?.org_id ?? options.orgId,
+    };
+  }
+
+  console.log(
+    `Synthetic Stripe webhook mode (STRIPE_WEBHOOK_SECRET set): confirming test PaymentIntent and delivering signed checkout.session.completed for session ${session.id}.`,
+  );
   const intentParams = new URLSearchParams({
     amount: String(session.amount_total),
     currency: session.currency!,
@@ -229,58 +265,80 @@ async function completeStripeTestCheckout(
   assert.equal(intent.livemode, false, "Refusing live Stripe PaymentIntent");
   assert.equal(intent.status, "succeeded", `Expected succeeded test PaymentIntent, got ${intent.status}`);
 
-  if (options.stripeWebhookSecret) {
-    let orgId = session.metadata?.org_id ?? options.orgId;
-    if (!orgId) {
-      const meRes = await fetch(new URL("/admin/v1/me", api), {
-        headers: { Authorization: `Bearer ${owner}` },
-        redirect: "error",
-      });
-      const me = await meRes.json().catch(() => ({})) as { orgId?: string };
-      orgId = me.orgId;
-    }
-    assert(orgId, "Could not resolve orgId for Stripe webhook delivery");
-    const eventPayload = JSON.stringify({
-      id: `evt_example_${randomUUID().replace(/-/g, "")}`,
-      object: "event",
-      api_version: "2024-06-20",
-      livemode: false,
-      type: "checkout.session.completed",
-      data: {
-        object: {
-          id: session.id,
-          object: "checkout.session",
-          livemode: false,
-          mode: "payment",
-          status: "complete",
-          payment_status: "paid",
-          amount_total: session.amount_total,
-          currency: session.currency,
-          payment_intent: intent.id,
-          customer_details: { email },
-          metadata: session.metadata ?? {},
-        },
+  const orgId = await resolveOwnerOrgId(api, owner, session.metadata?.org_id ?? options.orgId);
+  const eventPayload = JSON.stringify({
+    id: `evt_example_${randomUUID().replace(/-/g, "")}`,
+    object: "event",
+    api_version: "2024-06-20",
+    livemode: false,
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: session.id,
+        object: "checkout.session",
+        livemode: false,
+        mode: "payment",
+        status: "complete",
+        payment_status: "paid",
+        amount_total: session.amount_total,
+        currency: session.currency,
+        payment_intent: intent.id,
+        customer_details: { email },
+        metadata: session.metadata ?? {},
       },
-    });
-    const webhookRes = await fetch(new URL(`/webhooks/stripe/${encodeURIComponent(orgId)}`, api), {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        "Stripe-Signature": signStripeWebhook(eventPayload, options.stripeWebhookSecret),
-      },
-      body: eventPayload,
-    });
-    if (!webhookRes.ok) {
-      throw new Error(`Stripe webhook delivery to /webhooks/stripe/${orgId} failed with HTTP ${webhookRes.status}`);
-    }
-  } else {
-    console.log(
-      `Stripe test session ${session.id} and PaymentIntent ${intent.id} confirmed. Complete checkout at ${session.url ?? checkoutUrl} or set STRIPE_WEBHOOK_SECRET to settle automatically.`,
-    );
+    },
+  });
+  const webhookRes = await fetch(new URL(`/webhooks/stripe/${encodeURIComponent(orgId)}`, api), {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "Content-Type": "application/json",
+      "Stripe-Signature": signStripeWebhook(eventPayload, options.stripeWebhookSecret),
+    },
+    body: eventPayload,
+  });
+  if (!webhookRes.ok) {
+    throw new Error(`Stripe webhook delivery to /webhooks/stripe/${orgId} failed with HTTP ${webhookRes.status}`);
   }
 
-  return { sessionId: session.id, paymentIntentId: intent.id };
+  return { sessionId: session.id, paymentIntentId: intent.id, mode: "synthetic-webhook", orgId };
+}
+
+async function verifyBrowserSessionPaymentLink(
+  api: string,
+  owner: string,
+  stripeApiBase: string,
+  stripeKey: string,
+  sessionId: string,
+  orderName: string,
+  orgIdHint?: string,
+): Promise<string> {
+  const completed = await stripeRequest<StripeSessionPayload>(
+    stripeApiBase,
+    stripeKey,
+    "GET",
+    `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+  );
+  assert.equal(completed.livemode, false, "Refusing live Stripe checkout session");
+  assert.equal(completed.status, "complete", `Expected completed Stripe Checkout Session ${sessionId}, got ${completed.status}`);
+  const sessionPi = typeof completed.payment_intent === "string" ? completed.payment_intent : completed.payment_intent?.id;
+  assert(sessionPi, `Completed Stripe Checkout Session ${sessionId} did not return a payment_intent ID`);
+
+  const orgId = await resolveOwnerOrgId(api, owner, orgIdHint ?? completed.metadata?.org_id);
+  const orderNumber = orderName.replace(/^#/, "");
+  const restRes = await fetch(new URL(`/admin/v1/orgs/${encodeURIComponent(orgId)}/orders/${encodeURIComponent(orderNumber)}`, api), {
+    headers: { Authorization: `Bearer ${owner}`, Accept: "application/json" },
+    redirect: "error",
+  });
+  if (!restRes.ok) throw new Error(`GET /admin/v1/orgs/${orgId}/orders/${orderNumber} failed with HTTP ${restRes.status}`);
+  const detail = await restRes.json() as {
+    paymentTransactions?: { provider?: string; stripeObjectId?: string | null; providerPaymentId?: string | null }[];
+  };
+  const matchedTx = detail.paymentTransactions?.find(
+    (tx) => tx.provider === "stripe" && (tx.stripeObjectId === sessionPi || tx.providerPaymentId === sessionPi),
+  );
+  assert(matchedTx, `Order ${orderName} paymentTransactions do not reference completed session PaymentIntent ${sessionPi}`);
+  return sessionPi;
 }
 
 function normalizeOptions(tokenOrOptions?: string | RunOptions): RunOptions {
@@ -360,7 +418,9 @@ export async function run(api: string, owner: string, tokenOrOptions?: string | 
   assert(cart, "Missing cart");
   assert(cart.discountCodes.some(d => d.code === "WELCOME10" && d.applicable), "WELCOME10 did not apply");
 
+  const paymentTimeoutMs = options.paymentTimeoutMs ?? 30_000;
   let expectedOrderName: string | null = null;
+  let stripeCheckout: Awaited<ReturnType<typeof completeStripeTestCheckout>> | null = null;
   if (paymentMode === "gift-card") {
     assert(
       cart.appliedGiftCards.some(g => g.lastCharacters === "2026" && parseMinor(g.amountUsed) > 0n),
@@ -370,7 +430,7 @@ export async function run(api: string, owner: string, tokenOrOptions?: string | 
     expectedOrderName = await confirmZeroBalance(cart.checkoutUrl);
   } else {
     assert(parseMinor(cart.cost.totalAmount) > 0n, "Expected a positive balance due for --stripe-test");
-    await completeStripeTestCheckout(api, owner, cart.checkoutUrl, email, cart.cost.totalAmount.currencyCode, {
+    stripeCheckout = await completeStripeTestCheckout(api, owner, cart.checkoutUrl, email, cart.cost.totalAmount.currencyCode, paymentTimeoutMs, {
       stripeApiBase,
       stripeSecretKey: options.stripeSecretKey,
       stripeWebhookSecret: options.stripeWebhookSecret,
@@ -379,7 +439,7 @@ export async function run(api: string, owner: string, tokenOrOptions?: string | 
   }
 
   const orderQuery = expectedOrderName ? `name:"${expectedOrderName}" email:"${email}"` : `email:"${email}"`;
-  const deadline = Date.now() + (options.paymentTimeoutMs ?? 5_000);
+  const deadline = Date.now() + paymentTimeoutMs;
   const pollIntervalMs = options.pollIntervalMs ?? 200;
   let order: Order | undefined;
 
@@ -404,6 +464,17 @@ export async function run(api: string, owner: string, tokenOrOptions?: string | 
   }
 
   assert(order, `No matching order for ${expectedOrderName ?? email}`);
+  if (stripeCheckout?.mode === "browser") {
+    await verifyBrowserSessionPaymentLink(
+      api,
+      owner,
+      stripeApiBase,
+      validateStripeTestKey(options.stripeSecretKey),
+      stripeCheckout.sessionId,
+      order.name,
+      stripeCheckout.orgId,
+    );
+  }
   const originalTotal = order.totalPriceSet.shopMoney;
   const originalTotalMinor = parseMinor(originalTotal);
   assert.equal(order.displayFinancialStatus, "PAID");
@@ -564,11 +635,17 @@ if (import.meta.main) {
   });
   const owner = process.env.ARCHWAY_OWNER_KEY ?? process.env.ARCHWAY_ADMIN_KEY;
   if (!owner?.startsWith("cmk_")) throw new Error("Set ARCHWAY_OWNER_KEY to the demo owner key");
+  const rawTimeout = process.env.STRIPE_PAYMENT_TIMEOUT_MS?.trim();
+  const parsedTimeout = rawTimeout ? Number.parseInt(rawTimeout, 10) : undefined;
+  if (rawTimeout && (!Number.isInteger(parsedTimeout) || parsedTimeout! <= 0)) {
+    throw new Error("STRIPE_PAYMENT_TIMEOUT_MS must be a positive integer number of milliseconds");
+  }
   await run(process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318", owner, {
     storefrontToken: process.env.ARCHWAY_STOREFRONT_TOKEN,
     paymentMode: values["stripe-test"] ? "stripe-test" : "gift-card",
     stripeSecretKey: process.env.STRIPE_SECRET_KEY,
     stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
     orgId: process.env.ARCHWAY_ORG_ID,
+    paymentTimeoutMs: parsedTimeout,
   });
 }

@@ -10,6 +10,7 @@ import { stripeTestKeyProblem } from "../safety.ts";
 import { SCENARIOS } from "../stripe-sandbox-harness.ts";
 import { FAMILIES, specFiles } from "../ui-family.ts";
 import { RELEASE, SUITES } from "./index.ts";
+import { pgBackupToolsProblem, resolvePgBackupBinary } from "./db.ts";
 import { RELEASE_SAFETY_TESTS } from "./money.ts";
 import { runnableItems, stripeSandbox } from "./stripe-sandbox.ts";
 
@@ -72,6 +73,7 @@ test("money runs the provider matrix simulation, writes its evidence, and includ
     "src/checkout/checkout.test.ts",
     "src/checkout/store-credit.test.ts",
     "src/payments/paypal-async-refund.test.ts",
+    "src/payments/reconciliation-api.test.ts",
     "src/tax/variant-taxable.test.ts",
     "src/reports/tax-liability.test.ts",
     "scripts/verify/stripe-sandbox-harness.test.ts",
@@ -95,6 +97,10 @@ test("contract runs public reference conformance and enforces --require-oracle u
     const normalSteps = await contract.plan(normalCtx);
     const refStep = normalSteps.find((s) => s.command.includes("conformance/reference/run.ts"));
     assert.ok(refStep, "contract must include conformance/reference/run.ts");
+    for (const s of normalSteps.filter((st) => st.command.includes("conformance/run.ts"))) {
+      assert.ok(s.command.includes("--manifest"), `${s.name} must emit a deterministic conformance manifest`);
+      assert.equal(s.command.includes("--require-complete-corpus"), false, `${s.name} should not require complete corpus by default`);
+    }
     for (const s of normalSteps.filter((st) => st.command.includes("conformance/run.ts") || st.command.includes("conformance/events/run.ts"))) {
       assert.equal(s.command.includes("--require-oracle"), false, `${s.name} should not require oracle by default`);
     }
@@ -103,7 +109,8 @@ test("contract runs public reference conformance and enforces --require-oracle u
   for (const strictCtx of [
     ctx("contract", { env: { ARCHWAY_ORACLE_DIR: "/tmp/oracle" } }),
     ctx("contract", { env: { ARCHWAY_RELEASE_QUALIFICATION: "1" } }),
-    ctx("contract", { options: { baseRef: "origin/m1/v1", chromium: "/usr/bin/chromium", strictOracle: true } }),
+    ctx("contract", { env: { CONFORMANCE_REQUIRE_COMPLETE: "1" } }),
+    ctx("contract", { options: { baseRef: "v0.1.0-beta.9", chromium: "/usr/bin/chromium", strictOracle: true } }),
   ]) {
     const strictSteps = await contract.plan(strictCtx);
     const oracleRunners = strictSteps.filter((st) => st.command.includes("conformance/run.ts") || st.command.includes("conformance/events/run.ts"));
@@ -112,7 +119,34 @@ test("contract runs public reference conformance and enforces --require-oracle u
       assert.ok(s.command.includes("--require-oracle"), `${s.name} must pass --require-oracle`);
       assert.ok(s.kind === "run" && s.expect instanceof RegExp, `${s.name} must assert PASS output`);
     }
+    const expectsComplete = strictCtx.options.strictOracle === true
+      || strictCtx.env.ARCHWAY_RELEASE_QUALIFICATION === "1"
+      || strictCtx.env.CONFORMANCE_REQUIRE_COMPLETE === "1";
+    for (const s of strictSteps.filter((st) => st.command.includes("conformance/run.ts"))) {
+      assert.equal(s.command.includes("--require-complete-corpus"), expectsComplete, `${s.name} complete-corpus flag mismatch`);
+    }
   }
+});
+
+test("db suite plans populated upgrade and pg_dump/pg_restore check and detects missing backup binaries cleanly", async () => {
+  const dbSuite = SUITES.find((s) => s.name === "db")!;
+  const steps = await dbSuite.plan(ctx("db"));
+  const upgradeStep = steps.find((s) => s.name === "populated upgrade, pg_dump/pg_restore, tenant RLS and invariants");
+  assert.ok(upgradeStep, "db suite must include populated upgrade + backup-restore step");
+  assert.ok(upgradeStep.command.includes("--run-upgrade-restore"));
+  assert.equal(pgBackupToolsProblem(() => ({ ok: true })), undefined);
+  assert.match(pgBackupToolsProblem((cmd) => ({ ok: !cmd.endsWith("pg_restore") })) ?? "", /pg_restore not found in PATH/);
+  assert.match(pgBackupToolsProblem(() => ({ ok: false })) ?? "", /pg_dump and pg_restore not found in PATH/);
+  assert.equal(
+    resolvePgBackupBinary("pg_dump", 18, (cmd) => (
+      cmd === "pg_dump"
+        ? { ok: true, stdout: "pg_dump (PostgreSQL) 17.5\n" }
+        : cmd === "/opt/homebrew/opt/postgresql@18/bin/pg_dump"
+          ? { ok: true, stdout: "pg_dump (PostgreSQL) 18.7\n" }
+          : { ok: false }
+    )),
+    "/opt/homebrew/opt/postgresql@18/bin/pg_dump",
+  );
 });
 
 test("the ui families are main, setx, set2, ful and inv, and each spec file belongs to exactly one", () => {

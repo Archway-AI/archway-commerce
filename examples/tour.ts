@@ -501,14 +501,17 @@ async function main(): Promise<void> {
 
   const amountDue = Number(cart.cost.totalAmount.amount);
   const cardDepleted = !appliedCard || Number(appliedCard.amountUsed.amount) <= 0;
+  const recoveryHint =
+    `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts --refund. `
+    + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the demo volume: docker compose down -v && ./scripts/quickstart.sh`;
   if (cardDepleted && amountDue > 0) {
     throw new Error(
-      `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. Issue a fresh gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the local demo volume: docker compose down -v && ./scripts/quickstart.sh`,
+      `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. ${recoveryHint}`,
     );
   }
   if (amountDue > 0) {
     throw new Error(
-      `Checkout cannot complete with $0 due: ${formatMoney(cart.cost.totalAmount)} remains due after applying ${DEMO_DISCOUNT_CODE} and ${DEMO_GIFT_CARD_CODE}.`,
+      `Checkout cannot complete with $0 due: ${formatMoney(cart.cost.totalAmount)} remains due after applying ${DEMO_DISCOUNT_CODE} and ${DEMO_GIFT_CARD_CODE}. ${recoveryHint}`,
     );
   }
 
@@ -663,7 +666,16 @@ async function main(): Promise<void> {
         `Cleanup refund returned ${formatMoney(refunded)}, expected ${formatMoney(orderTotal)}`,
       );
     }
-    log(`6. Cleanup       Refunded ${formatMoney(refunded)} back to gift card ...${appliedCard?.lastCharacters ?? "2026"}`);
+    const afterRes = await admin<{ order: AdminOrder | null }>(ADMIN_ORDER_BY_ID_QUERY, { id: matched.id });
+    const afterOrder = afterRes.data.order;
+    if (!afterOrder || afterOrder.displayFinancialStatus !== "REFUNDED") {
+      throw new Error(
+        `Cleanup refund for order ${matched.name} left displayFinancialStatus=${JSON.stringify(afterOrder?.displayFinancialStatus ?? null)} (expected "REFUNDED")`,
+      );
+    }
+    log(`6. Cleanup       Refunded ${formatMoney(refunded)} back to gift card ...${appliedCard?.lastCharacters ?? "2026"} (order ${matched.name} REFUNDED)`);
+  } else if (appliedCard && Number(appliedCard.balance.amount) < variant.numericPrice) {
+    log(`   Tip:          ${DEMO_GIFT_CARD_CODE} has ${formatMoney(appliedCard.balance)} left; run ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts --refund to preserve balance.`);
   }
 }
 

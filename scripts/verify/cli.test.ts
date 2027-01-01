@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { databaseName } from "./db-lifecycle.ts";
-import { liveKeyRefusal, makeRunId, parseCli, UsageError } from "./cli.ts";
+import { liveKeyRefusal, makeRunId, parseCli, resolveDefaultBase, UsageError } from "./cli.ts";
 import { SUITE_NAMES } from "./suites/index.ts";
 
 const CLI = fileURLToPath(new URL("./cli.ts", import.meta.url));
@@ -15,11 +15,16 @@ test("parses a suite and its options", () => {
   assert.deepEqual(parseCli(["db", "--out", "/tmp/x", "--keep-db", "--only", "invariants", "--base-ref", "HEAD~1"], {}), {
     kind: "run", suite: "db", out: "/tmp/x", dryRun: false, keepDb: true, only: "invariants", verbose: false, baseRef: "HEAD~1", chromium: "/usr/bin/chromium", strictOracle: false,
   });
+  const viaBaseFlag = parseCli(["fast", "--base", "v0.1.0-beta.8"], {});
+  assert.equal(viaBaseFlag.kind === "run" && viaBaseFlag.baseRef, "v0.1.0-beta.8");
+  const viaEnv = parseCli(["fast"], { VERIFY_BASE: "v0.1.0-beta.9" });
+  assert.equal(viaEnv.kind === "run" && viaEnv.baseRef, "v0.1.0-beta.9");
   const run = parseCli(["ui", "--dry-run", "--strict-oracle"], { CHROMIUM_PATH: "/opt/chromium" });
   assert.equal(run.kind === "run" && run.dryRun, true);
   assert.equal(run.kind === "run" && run.strictOracle, true);
   assert.equal(run.kind === "run" && run.chromium, "/opt/chromium");
-  assert.equal(run.kind === "run" && run.baseRef, "origin/m1/v1");
+  assert.equal(run.kind === "run" && run.baseRef, resolveDefaultBase(fileURLToPath(new URL("../../", import.meta.url))));
+  assert.notEqual(run.kind === "run" && run.baseRef, "origin/m1/v1");
 });
 
 test("knows --list, --help and every suite", () => {
@@ -30,7 +35,7 @@ test("knows --list, --help and every suite", () => {
 });
 
 test("refuses what it does not know", () => {
-  for (const argv of [[], ["nope"], ["fast", "db"], ["--list", "fast"], ["fast", "--frobnicate"], ["fast", "--only", " "], ["fast", "--out"]]) {
+  for (const argv of [[], ["nope"], ["fast", "db"], ["--list", "fast"], ["fast", "--frobnicate"], ["fast", "--only", " "], ["fast", "--out"], ["fast", "--base", " "], ["fast", "--base", "a", "--base-ref", "b"]]) {
     assert.throws(() => parseCli(argv), UsageError, JSON.stringify(argv));
   }
 });
