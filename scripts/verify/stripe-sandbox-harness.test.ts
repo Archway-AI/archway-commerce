@@ -120,8 +120,14 @@ test("simulated mode runs every provider without credentials and emits a valid s
     assert.deepEqual(report.missing, []);
     assert.deepEqual(reportProblems(report), []);
     assert.deepEqual([...new Set(report.entries.map((e) => e.provider))].sort(), ["braintree", "paypal", "stripe", "stripe-tax"]);
+    assert.equal(REQUIRED.length, 20);
+    assert.equal(report.entries.length, 20);
     const ids = report.entries.map((e) => `${e.provider}/${e.scenario}`);
     for (const id of REQUIRED) assert.ok(ids.includes(id), id);
+    const byId = new Map(report.entries.map((e) => [`${e.provider}/${e.scenario}`, e]));
+    assert.match(byId.get("stripe-tax/mixed-taxable-non-taxable-refund")!.terminalProviderState, /txcd_00000000/);
+    assert.match(byId.get("paypal/address-agreement-and-pending-refund-failure")!.terminalProviderState, /SET_PROVIDED_ADDRESS\/NO_SHIPPING; refund FAILED/);
+    assert.match(byId.get("braintree/lost-settled-refund-recovers")!.finalLocalState, /recovered 1 refund/);
     for (const e of report.entries) {
       assert.deepEqual(Object.keys(e).filter((k) => k !== "backing").sort(), ["adapterVersion", "commit", "executedAt", "finalLocalState", "provider", "scenario", "status", "terminalProviderState"]);
       assert.equal(e.status, "pass", `${e.provider}/${e.scenario}: ${e.finalLocalState}`);

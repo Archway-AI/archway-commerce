@@ -10,6 +10,12 @@
   "bugs": { "url": "https://github.com/Archway-AI/archway-commerce/issues" },
   "engines": { "node": ">=26" },
   "bin": { "archway": "./src/cli.ts" },
+  "dependencies": {
+    "@babel/parser": "^8.1.9",
+    "graphql": "17.0.2",
+    "liquidjs": "10.31.0",
+    "smol-toml": "^1.9.1"
+  },
   "scripts": {
     "test": "node --test \"src/**/*.test.ts\""
   }

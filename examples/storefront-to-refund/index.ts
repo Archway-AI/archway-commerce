@@ -167,13 +167,14 @@ export async function run(api: string, owner: string, token = "prototype-not-a-s
   assert.equal(fulfillment?.status, "SUCCESS");
   assert.equal(fulfillment.totalQuantity, 1);
 
+  const refundKey = `refund-${order.id}`;
   const refunded = await graphql<{ refundCreate: Payload<{ refund: { id: string } | null }> }>("admin", `
-    mutation Refund($input: RefundInput!) {
-      refundCreate(input: $input) { refund { id } userErrors { message } }
+    mutation Refund($input: RefundInput!, $key: String!) {
+      refundCreate(input: $input) @idempotent(key: $key) { refund { id } userErrors { message } }
     }`, { input: {
       orderId: order.id, notify: false, shipping: { fullRefund: true },
       refundLineItems: [{ lineItemId: order.lineItems.nodes[0].id, quantity: 1, restockType: "NO_RESTOCK" }],
-    } }, `refund-${order.id}`);
+    }, key: refundKey }, refundKey);
   assert(checked(refunded.refundCreate).refund?.id, "Missing refund");
 
   const { order: final } = await graphql<{ order: Pick<Order, "id" | "name" | "displayFinancialStatus" | "totalRefundedSet"> | null }>("admin", `

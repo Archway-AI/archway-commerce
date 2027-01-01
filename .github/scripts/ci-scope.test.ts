@@ -898,6 +898,11 @@ describe("ci.yml workflow structure", () => {
       ".github/scripts/ci-scope.test.ts", "pnpm conformance\n", "pnpm conformance:discovery", "pnpm conformance:events",
       "node scripts/seed-mockshop.ts --second-shop", "prototype-not-a-secret second-conformance-shop",
       "node scripts/shopify-events/seed-engine.ts", "node conformance/cart/flow.ts", "pnpm invariants", "pnpm check:rls-money",
+      "node scripts/generate-compatibility-matrix.ts --check", "node conformance/reference/run.ts",
+      'DATABASE_URL="$cluster/commerce_matrix" node scripts/verify/stripe-sandbox-harness.ts --simulate',
+      "scripts/compatibility-matrix.test.ts", "scripts/release-smoke.test.ts", "scripts/tour.test.ts",
+      "examples/shopify-app-webhook-loop/index.test.ts", "examples/storefront-to-refund/index.test.ts",
+      "examples/shopify-import-rehearsal/index.test.ts",
     ]) assert.ok(driver.includes(command), command);
     assert.equal(driver.match(/pnpm db:reset/g)?.length, 1);
     assert.deepEqual(driver.match(/CREATE DATABASE \w+ TEMPLATE commerce_ci_template/g), [
@@ -906,7 +911,7 @@ describe("ci.yml workflow structure", () => {
       "CREATE DATABASE commerce_cart TEMPLATE commerce_ci_template",
     ]);
     assert.match(driver, /wait_all "\$api_pid" "\$events_pid" "\$cart_pid" "\$rls_pid"/);
-    assert.match(driver, /wait_all "\$suites" "\$guards" "\$types" "\$operator" "\$workflow"/);
+    assert.match(driver, /wait_all "\$suites" "\$guards" "\$types" "\$operator" "\$workflow" "\$gates"/);
     assert.match(driver, /wait "\$pid" \|\| status=1/);
   });
 
@@ -1710,5 +1715,78 @@ describe("ci-scope.ts CLI with real temporary git repositories", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("release-gate workflows and Dependabot config", () => {
+  test("dependabot updates the pnpm workspace from root directory '/' only", () => {
+    const dependabot = parseYaml(readFileSync(join(REPO_ROOT, ".github/dependabot.yml"), "utf8"));
+    assert.ok(Array.isArray(dependabot.updates), "dependabot.yml must define updates");
+    const npm = dependabot.updates.find((entry) => isYamlObject(entry) && entry["package-ecosystem"] === "npm");
+    assert.ok(isYamlObject(npm), "expected npm update entry in dependabot.yml");
+    assert.equal(npm.directory, "/");
+    assert.equal("directories" in npm, false, "npm ecosystem must not list workspace subdirectories separately");
+  });
+
+  test("docker.yml watches Wave I verification inputs and runs strict tour, release smoke, and doctor", () => {
+    const dockerWf = parseYaml(readFileSync(join(REPO_ROOT, ".github/workflows/docker.yml"), "utf8"));
+    assert.ok(isYamlObject(dockerWf.on) && isYamlObject(dockerWf.on.pull_request) && isYamlObject(dockerWf.on.push));
+    const prPaths = dockerWf.on.pull_request.paths;
+    const pushPaths = dockerWf.on.push.paths;
+    assert.ok(Array.isArray(prPaths) && Array.isArray(pushPaths));
+    assert.deepEqual(pushPaths, prPaths);
+    for (const requiredPath of [
+      "scripts/release-smoke.ts",
+      "examples/tour.ts",
+      "src/http/discovery.ts",
+      "packages/cli/src/doctor.ts",
+      "packages/cli/src/cli.ts",
+    ]) {
+      assert.ok(prPaths.includes(requiredPath), `docker.yml must watch ${requiredPath}`);
+    }
+    const dockerJobs = getJobs(dockerWf);
+    const setupNode = (dockerJobs.compose.steps ?? []).find((step) => step.uses === "actions/setup-node@v7");
+    assert.ok(setupNode && isYamlObject(setupNode.with));
+    assert.equal(setupNode.with["node-version-file"], ".nvmrc");
+    const tourStep = getStep(dockerJobs.compose, "Sign in with a new demo owner key and run strict checkout tour");
+    const runText = String(tourStep.run);
+    assert.match(runText, /node examples\/tour\.ts --strict/);
+    assert.match(runText, /node scripts\/release-smoke\.ts[\s\S]*--org-id "\$ARCHWAY_ADMIN_TOKEN_ORG"[\s\S]*--admin-token "\$owner_key"[\s\S]*--with-refund[\s\S]*--json/);
+    assert.match(runText, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo[\s\S]*--api-url http:\/\/127\.0\.0\.1:4318[\s\S]*--admin-url http:\/\/127\.0\.0\.1:3713/);
+  });
+
+  test("docker-publish.yml exports the published tag and verifies prebuilt GHCR images end to end", () => {
+    const publishWf = parseYaml(readFileSync(join(REPO_ROOT, ".github/workflows/docker-publish.yml"), "utf8"));
+    const publishJobs = getJobs(publishWf);
+    assert.equal(publishJobs.publish.outputs?.image_tag, "${{ steps.meta.outputs.version }}");
+    const verify = publishJobs["verify-prebuilt"];
+    assert.ok(verify, "verify-prebuilt job must exist");
+    assert.deepEqual(normalizeNeeds(verify.needs), ["publish"]);
+    assert.equal(verify.if, "${{ github.repository_owner == 'Archway-AI' }}");
+    assert.equal(verify["runs-on"], "ubuntu-latest");
+    const verifyRaw = verify as unknown as Record<string, YamlValue>;
+    assert.deepEqual(verifyRaw.permissions, { contents: "read", packages: "read" });
+    const setupNode = (verify.steps ?? []).find((step) => step.uses === "actions/setup-node@v7");
+    assert.ok(setupNode && isYamlObject(setupNode.with));
+    assert.equal(setupNode.with["node-version-file"], ".nvmrc");
+    const credsStep = getStep(verify, "Generate credentials for this run");
+    assert.ok(isYamlObject(credsStep.env));
+    assert.equal(credsStep.env.PUBLISHED_IMAGE_TAG, "${{ needs.publish.outputs.image_tag }}");
+    assert.match(String(credsStep.run), /umask 077/);
+    assert.match(String(credsStep.run), /COMMERCE_IMAGE_TAG=\$PUBLISHED_IMAGE_TAG/);
+    const pullStep = getStep(verify, "Pull published prebuilt images");
+    assert.match(String(pullStep.run), /docker compose -f docker-compose\.prebuilt\.yml pull/);
+    assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce:\$COMMERCE_IMAGE_TAG/);
+    assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce-admin:\$COMMERCE_IMAGE_TAG/);
+    const proofStep = getStep(verify, "Verify engine health and runtime proof");
+    assert.match(String(proofStep.run), /docker compose -f docker-compose\.prebuilt\.yml exec -T app node scripts\/runtime-proof\.ts/);
+    const smokeStep = getStep(verify, "Sign in with a new demo owner key and run strict checkout tour and release smoke");
+    const smokeRun = String(smokeStep.run);
+    assert.match(smokeRun, /node examples\/tour\.ts --strict/);
+    assert.match(smokeRun, /node scripts\/release-smoke\.ts[\s\S]*--org-id "\$ARCHWAY_ADMIN_TOKEN_ORG"[\s\S]*--admin-token "\$owner_key"[\s\S]*--with-refund[\s\S]*--json/);
+    assert.match(smokeRun, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo/);
+    const stopStep = getStep(verify, "Stop the stack");
+    assert.equal(stopStep.if, "always()");
+    assert.equal(stopStep.run, "docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans");
   });
 });

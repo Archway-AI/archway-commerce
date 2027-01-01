@@ -16,6 +16,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { STRIPE_CLIENT_CALL, signPayload, stripePort, verifyEvent } from "../../src/checkout/stripe.ts";
 import type { StripePort } from "../../src/checkout/stripe.ts";
+import { braintreeRefundOrderId } from "../../src/payments/braintree-operations.ts";
 import { FakeBraintree } from "../../src/payments/fake-braintree.ts";
 import { FakePayPal, fakePayPalSignature } from "../../src/payments/fake-paypal.ts";
 import { braintreeVerifier } from "../../src/payments/braintree-webhooks.ts";
@@ -25,6 +26,7 @@ import { PayPalClient, toMoney } from "../../src/payments/paypal-client.ts";
 import { normalizePayPalEvent, verifyPayPalWebhook } from "../../src/payments/paypal-webhooks.ts";
 import type { Purchase, Result, Route } from "../../src/payments/port.ts";
 import { StripeGatewayAdapter, stripeFailure } from "../../src/payments/stripe-adapter.ts";
+import { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE, taxLineFields } from "../../src/tax/product-tax-code.ts";
 import { redact, type Env } from "./safety.ts";
 import { FakeStripeHttp } from "./stripe-http-fake.ts";
 import { tagStripePort, VALIDATION_KEY } from "./stripe-tag.ts";
@@ -41,9 +43,9 @@ export type Registry = Record<string, { provider: Provider; run: ScenarioFn; bac
 /** Every scenario the matrix must hold, as `<provider>/<scenario>`. A run without one of them, or with one failing, fails. */
 export const REQUIRED = [
   "stripe/manual-capture-partial", "stripe/void-authorization", "stripe/refund-partial-idempotent", "stripe/decline-classified", "stripe/lost-response-reconciles", "stripe/webhook-signature",
-  "stripe-tax/calculate-record-reverse",
-  "paypal/auto-capture-partial-refund", "paypal/manual-capture-partial", "paypal/void-and-expiry", "paypal/lost-write-converges", "paypal/webhook-verify-normalize",
-  "braintree/authorize-capture-refund", "braintree/void-and-decline", "braintree/three-d-secure-gate", "braintree/lost-response-converges", "braintree/webhook-verify-normalize",
+  "stripe-tax/calculate-record-reverse", "stripe-tax/mixed-taxable-non-taxable-refund",
+  "paypal/auto-capture-partial-refund", "paypal/manual-capture-partial", "paypal/void-and-expiry", "paypal/lost-write-converges", "paypal/webhook-verify-normalize", "paypal/address-agreement-and-pending-refund-failure",
+  "braintree/authorize-capture-refund", "braintree/void-and-decline", "braintree/three-d-secure-gate", "braintree/lost-response-converges", "braintree/webhook-verify-normalize", "braintree/lost-settled-refund-recovers",
 ] as const;
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
@@ -200,6 +202,40 @@ const stripeScenarios: Registry = {
       return { terminalProviderState: `${lines.type} tax ${taxBack}`, finalLocalState: `sale reversed by ${-taxBack} of tax` };
     },
   },
+  "stripe-tax/mixed-taxable-non-taxable-refund": {
+    provider: "stripe-tax", run: async () => {
+      const { fake, port } = stripeWorld();
+      const taxableCode = "txcd_99999999";
+      const cart = [
+        { reference: "sku-taxable", amount: 10000, ...taxLineFields({ taxable: true, taxCode: taxableCode }) },
+        { reference: "sku-nontaxable", amount: 5000, ...taxLineFields({ taxable: false, taxCode: taxableCode }) },
+      ];
+      const lineItems = cart.map((line) => {
+        const taxCode = effectiveStripeTaxCode(line);
+        return { amount: line.amount, reference: line.reference, tax_behavior: "exclusive" as const, ...(taxCode ? { tax_code: taxCode } : {}) };
+      });
+      expect(lineItems[0].tax_code === taxableCode && lineItems[1].tax_code === NON_TAXABLE_STRIPE_TAX_CODE, "variants.taxable=false to resolve to txcd_00000000 while taxable sibling keeps its code");
+      const quote = await port.calculateTax({
+        currency: "usd",
+        line_items: lineItems,
+        customer_details: { address: { country: "US", state: "CA", postal_code: "94104" }, address_source: "shipping" },
+      }, "calc-mixed-1", CALL);
+      expect(quote.id && quote.amount_total > 15000, "mixed cart calculation to add tax");
+      const calcReq = fake.requests.find((r) => r.method === "POST" && r.path === "tax/calculations");
+      expect(calcReq?.params["line_items[0][reference]"] === "sku-taxable" && calcReq?.params["line_items[0][tax_code]"] === taxableCode, "taxable line to send its taxable tax_code");
+      expect(calcReq?.params["line_items[1][reference]"] === "sku-nontaxable" && calcReq?.params["line_items[1][tax_code]"] === NON_TAXABLE_STRIPE_TAX_CODE, "non-taxable variant to send tax_code=txcd_00000000");
+      const sale = await port.recordTax(quote.id!, "order-mixed-1001", CALL);
+      const reversal = await port.reverseTax(sale.id, 5000, "refund-mixed-1001", "reversal-mixed-1", CALL);
+      expect((await port.reverseTax(sale.id, 5000, "refund-mixed-1001", "reversal-mixed-1", CALL)).id === reversal.id, "reversal replay to return the same reversal");
+      const lines = await port.retrieveTaxTransactionLines(reversal.id, CALL);
+      const taxBack = lines.lineItems.reduce((n, l) => n + l.amountTax, 0);
+      expect(lines.type === "reversal" && lines.originalTransaction === sale.id && taxBack < 0, "mixed-cart refund reversal to produce negative tax");
+      return {
+        terminalProviderState: `${lines.type} tax ${taxBack}, exempt=${NON_TAXABLE_STRIPE_TAX_CODE}`,
+        finalLocalState: `taxable=${taxableCode}, nontaxable=${NON_TAXABLE_STRIPE_TAX_CODE}, reversed ${-taxBack}`,
+      };
+    },
+  },
 };
 
 const payPalRoute = { orgId: "org", accountId: "account", merchantAccountId: "merchant", live: false, paymentProvider: "paypal" } as const;
@@ -295,6 +331,57 @@ const payPalScenarios: Registry = {
       return { terminalProviderState: "PAYMENT.CAPTURE.COMPLETED", finalLocalState: `${event.kind}:${event.state}` };
     },
   },
+  "paypal/address-agreement-and-pending-refund-failure": {
+    provider: "paypal", run: async () => {
+      const { fake, gateway } = payPalWorld();
+      const digital = await value(gateway.createSession({
+        ...payPalPurchase("auto", "digital-create"), checkoutId: "checkout-digital", shippingRequired: false,
+      }, once), "create digital order");
+      expect(fake.orders.get(digital.id)?.shipping_preference === "NO_SHIPPING" && fake.orders.get(digital.id)?.purchase_units[0].shipping === undefined, "digital order to set NO_SHIPPING");
+
+      const shippingAddress = { name: "Alex Mercer", address1: "150 Elgin St", city: "Ottawa", provinceCode: "ON", zip: "K2P 1L4", countryCode: "CA" };
+      const mismatched = await value(gateway.createSession({
+        ...payPalPurchase("auto", "ship-bad-create"), checkoutId: "checkout-ship-bad", shippingRequired: true, shippingAddress,
+      }, once), "create shippable order for mismatch check");
+      expect(fake.orders.get(mismatched.id)?.shipping_preference === "SET_PROVIDED_ADDRESS", "shippable order to set SET_PROVIDED_ADDRESS");
+      fake.approve(mismatched.id, { shipping: { address: { address_line_1: "999 Other Rd", admin_area_2: "Toronto", admin_area_1: "ON", postal_code: "M5V 1A1", country_code: "CA" } } });
+      const refused = await failure(gateway.confirm({ key: "ship-bad-confirm", sessionId: mismatched.id, token: mismatched.id }, once), "confirm with altered shipping address");
+      expect(refused.kind === "provider" && refused.code === "conflict" && refused.reason === "shipping_address_mismatch" && fake.captures.size === 0, "altered shipping address to be refused before capture");
+
+      const shippable = await value(gateway.createSession({
+        ...payPalPurchase("auto", "ship-ok-create"), checkoutId: "checkout-ship-ok", shippingRequired: true, shippingAddress,
+      }, once), "create shippable order");
+      expect(fake.orders.get(shippable.id)?.shipping_preference === "SET_PROVIDED_ADDRESS" && fake.orders.get(shippable.id)?.purchase_units[0].shipping?.address?.postal_code === "K2P 1L4", "shippable order to freeze provided address");
+      fake.approve(shippable.id);
+      const paid = await value(gateway.confirm({ key: "ship-ok-confirm", sessionId: shippable.id, token: shippable.id }, once), "confirm shippable order");
+      expect(paid.state === "paid" && Boolean(paid.paymentId), "matching shipping address to capture");
+
+      fake.nextRefundStatus = "PENDING";
+      const refund = await value(gateway.refund({ key: "pending-refund-1", paymentId: paid.paymentId!, amount: { currency: "USD", minor: 500n } }, once), "issue pending refund");
+      expect(refund.status === "pending", "initial refund status to be pending");
+      const pendingEvent = normalizePayPalEvent({
+        id: "WH-REF-PENDING",
+        event_type: "PAYMENT.REFUND.PENDING",
+        resource: { id: refund.id, amount: toMoney({ currency: "USD", minor: 500n }), supplementary_data: { related_ids: { order_id: shippable.id, capture_id: paid.paymentId! } } },
+      });
+      expect(pendingEvent?.kind === "refund" && pendingEvent.state === "pending" && pendingEvent.id === refund.id && pendingEvent.captureId === paid.paymentId, "PAYMENT.REFUND.PENDING to normalize");
+
+      fake.setRefundStatus(refund.id, "FAILED");
+      const failedEvent = normalizePayPalEvent({
+        id: "WH-REF-FAILED",
+        event_type: "PAYMENT.REFUND.FAILED",
+        resource: { id: refund.id, amount: toMoney({ currency: "USD", minor: 500n }), supplementary_data: { related_ids: { order_id: shippable.id, capture_id: paid.paymentId! } } },
+      });
+      expect(failedEvent?.kind === "refund" && failedEvent.state === "failed" && failedEvent.id === refund.id && failedEvent.captureId === paid.paymentId, "PAYMENT.REFUND.FAILED to normalize");
+
+      const refreshed = await value(gateway.findOperation("pending-refund-1", once), "refresh pending refund status");
+      expect(refreshed && "status" in refreshed && refreshed.id === refund.id && refreshed.status === "failed", "pending refund to refresh to failed");
+      return {
+        terminalProviderState: `${fake.orders.get(shippable.id)?.shipping_preference}/${fake.orders.get(digital.id)?.shipping_preference}; refund ${fake.refunds.get(refund.id)?.status}`,
+        finalLocalState: `mismatch refused, refund ${pendingEvent.state}->${failedEvent.state}, refreshed ${refreshed.status}`,
+      };
+    },
+  },
 };
 
 const btSale = (orderId: string, nonce: string, capture: boolean, amount = "12.34") =>
@@ -378,6 +465,35 @@ const braintreeScenarios: Registry = {
       const tampered = await verifier.verify(Buffer.from(notification("transaction_settled", settled).toString().replace("fake_public", "wrong")), form);
       expect(!tampered.ok && tampered.status === 401, "a wrong key to be unauthorized");
       return { terminalProviderState: "transaction_settled", finalLocalState: `${event.kind}:${event.payment.state}; tampered refused` };
+    },
+  },
+  "braintree/lost-settled-refund-recovers": {
+    provider: "braintree", run: async () => {
+      const fake = new FakeBraintree("test", "CAD");
+      const sale = (await fake.transaction.sale(btSale("order-lost-refund", fake.nonce(), true, "12.34"))).transaction!;
+      fake.settle(sale.id);
+      const refundOrderId = braintreeRefundOrderId("refund-op-lost-1");
+      expect(/^rf_[0-9a-f]{32}$/.test(refundOrderId), "deterministic rf_<hash> refund orderId");
+      fake.loseNextResponse = true;
+      let lost = false;
+      try {
+        await fake.transaction.refund(sale.id, { amount: "5.00", orderId: refundOrderId });
+      } catch (error) {
+        lost = (error as { code?: string }).code === "ETIMEDOUT";
+      }
+      expect(lost, "the lost refund response to surface as a timeout");
+      const parent = await fake.transaction.find(sale.id);
+      const refundIds = parent.refundIds ?? [];
+      expect(refundIds.length === 1, "parent transaction to expose one refund id");
+      const children = await Promise.all(refundIds.map((id) => fake.transaction.find(id)));
+      const matched = children.filter((c) => c.refundedTransactionId === sale.id && c.orderId === refundOrderId && c.amount === "5.00");
+      expect(matched.length === 1, "one child refund to match parent refundIds and rf_<hash> orderId");
+      const credits = [...fake.transactions.values()].filter((t) => t.refundedTransactionId === sale.id);
+      expect(credits.length === 1, "no duplicate refund to be created");
+      return {
+        terminalProviderState: `${parent.status} (refund ${matched[0].status})`,
+        finalLocalState: "recovered 1 refund via refundIds + rf_ orderId, no duplicate",
+      };
     },
   },
 };

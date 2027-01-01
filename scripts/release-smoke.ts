@@ -134,7 +134,7 @@ const ORDER_QUERY = `query SmokeOrder($id: ID!) { order(id: $id) {
   totalRefundedSet { shopMoney { amount currencyCode } }
   lineItems(first: 1) { nodes { id quantity } } } }`;
 
-const REFUND_MUTATION = `mutation SmokeRefund($input: RefundInput!) { refundCreate(input: $input) {
+const REFUND_MUTATION = `mutation SmokeRefund($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) {
   refund { totalRefundedSet { shopMoney { amount currencyCode } } }
   userErrors { field message } } }`;
 
@@ -393,10 +393,11 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       type OrderRead = { order: { totalRefundedSet: { shopMoney: Money }; lineItems: { nodes: { id: string; quantity: number }[] } } | null };
       const before = (await admin<OrderRead>(ORDER_QUERY, { id })).order ?? fail("order not readable before refund");
       const line = before.lineItems.nodes[0] ?? fail("order has no line items to refund");
+      const key = randomUUID();
       const made = await admin<{ refundCreate: { refund: { totalRefundedSet: { shopMoney: Money } } | null; userErrors: UserError[] } }>(
         REFUND_MUTATION,
-        { input: { orderId: id, refundLineItems: [{ lineItemId: line.id, quantity: 1 }] } },
-        { "idempotency-key": randomUUID() },
+        { input: { orderId: id, refundLineItems: [{ lineItemId: line.id, quantity: 1 }] }, key },
+        { "idempotency-key": key },
       );
       const { refund, userErrors } = made.refundCreate;
       if (userErrors.length > 0) fail(`refundCreate: ${userErrors.map((e) => e.message).join("; ")}`);

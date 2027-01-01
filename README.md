@@ -180,7 +180,7 @@ See [all examples](examples/README.md) for setup and offline tests.
 
 **Do passwords and subscription payment tokens transfer?** Passwords cannot transfer. Invite customers to sign in with one-time codes. Arrange token migration separately with the providers or keep existing subscriptions on Shopify. See the [import checklist](docs/shopify-import.md#before-switching-stores).
 
-**How do I verify a release?** With the demo owner key exported, run [`node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY"`](scripts/release-smoke.ts) against a disposable shop. Use [`pnpm verify --list`](scripts/verify/cli.ts) to inspect suites and `pnpm verify release` for the release run. Check skipped steps and [Storefront fixture coverage](conformance/COVERAGE.md).
+**How do I verify a release?** With the demo owner key exported, run [`node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY" --with-refund --json`](scripts/release-smoke.ts) against a disposable shop. Use [`pnpm verify --list`](scripts/verify/cli.ts) to inspect suites and `pnpm verify release` for the release run. Read [docs/verification-evidence.md](docs/verification-evidence.md) for all offline, PostgreSQL 18, and sandbox commands, exact counts, and [Storefront fixture coverage](conformance/COVERAGE.md).
 
 ## Release status
 
@@ -274,6 +274,7 @@ See [docs/apps.md](docs/apps.md#github-repo-apps-archwayappv1) for the manifest 
 - [Storefront GraphQL coverage](conformance/COVERAGE.md)
 - [Webhooks](docs/webhooks.md)
 - [Payments release runbook](docs/payments-release-runbook.md)
+- [Release verification evidence](docs/verification-evidence.md)
 - [Live-money launch checklist](docs/launch/live-money-checklist.md)
 - [Base Layer governance port](docs/base-layer-port.md)
 - [Data provenance](docs/data-provenance.md)

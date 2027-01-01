@@ -98,9 +98,10 @@ async function exercise(fault?: "auto" | "wrong" | "unpaid" | "short" | "pending
           assert.deepEqual(variables, { fulfillment: { notifyCustomer: false, lineItemsByFulfillmentOrder: [{ fulfillmentOrderId }] } });
           return send({ fulfillmentCreate: { fulfillment: { status: "SUCCESS", totalQuantity: 1 }, userErrors: [] } });
         case "Refund":
+          assert.match(query, /refundCreate\s*\(\s*input:\s*\$input\s*\)\s*@idempotent\s*\(\s*key:\s*\$key\s*\)/);
           assert.equal(req.headers["idempotency-key"], "refund-" + orderId);
           assert.deepEqual(variables, { input: { orderId, notify: false, shipping: { fullRefund: true },
-            refundLineItems: [{ lineItemId: lineId, quantity: 1, restockType: "NO_RESTOCK" }] } });
+            refundLineItems: [{ lineItemId: lineId, quantity: 1, restockType: "NO_RESTOCK" }] }, key: "refund-" + orderId });
           if (fault === "refused") return send({ refundCreate: { refund: null, userErrors: [{ message: "Approval required" }] } });
           return send({ refundCreate: { refund: { id: "gid://shopify/Refund/1" }, userErrors: [] } });
         case "Verify":

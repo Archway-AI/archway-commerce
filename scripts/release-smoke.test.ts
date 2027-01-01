@@ -24,7 +24,7 @@ type Mode = {
   refundDelta?: string;
 };
 
-type Mock = { url: string; hits: string[]; close: () => Promise<void> };
+type Mock = { url: string; hits: string[]; refundKeys: string[]; close: () => Promise<void> };
 
 async function body(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -39,6 +39,7 @@ const json = (res: ServerResponse, status: number, payload: unknown) => {
 
 async function startMock(mode: Mode = {}): Promise<Mock> {
   const hits: string[] = [];
+  const refundKeys: string[] = [];
   let url = "";
   let refunded = 0;
   let cartOpen = false;
@@ -115,14 +116,24 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
 
     if (path === "/admin/api/2026-10/graphql.json") {
       if (req.headers["x-shopify-access-token"] !== TOKEN) return json(res, 401, { errors: "unauthorized" });
-      const { query } = JSON.parse(await body(req)) as { query: string };
+      const { query, variables } = JSON.parse(await body(req)) as { query: string; variables?: Record<string, unknown> };
       if (query.includes("SmokeOrders")) {
         const nodes = mode.adminOrders === "unrelated" ? [{ id: "gid://shopify/Order/999", name: "#999", displayFinancialStatus: "PAID" }]
           : mode.adminOrders === "none" ? []
             : [{ id: "gid://shopify/Order/999", name: "#999", displayFinancialStatus: "PAID" }, { id: "gid://shopify/Order/101", name: "#101", displayFinancialStatus: status }];
         return json(res, 200, { data: { orders: { nodes } } });
       }
-      if (query.includes("SmokeRefund")) {
+      if (query.includes("refundCreate")) {
+        const hasDirective = /refundCreate\s*\([^)]*\)\s*@idempotent\s*\(\s*key\s*:\s*\$key\s*\)/.test(query);
+        const key = variables?.key;
+        const headerKey = req.headers["idempotency-key"];
+        if (!hasDirective || typeof key !== "string" || !key.trim()) {
+          return json(res, 200, { errors: [{ message: "refundCreate requires @idempotent(key: ...).", extensions: { code: "BAD_USER_INPUT" } }] });
+        }
+        if (headerKey !== undefined && headerKey !== key) {
+          return json(res, 200, { errors: [{ message: "Conflicting idempotency keys.", extensions: { code: "BAD_USER_INPUT" } }] });
+        }
+        refundKeys.push(key);
         refunded += 10;
         return json(res, 200, { data: { refundCreate: { refund: { totalRefundedSet: { shopMoney: { amount: "10.0", currencyCode: "CAD" } } }, userErrors: [] } } });
       }
@@ -136,7 +147,7 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { url, hits, close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }) };
+  return { url, hits, refundKeys, close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }) };
 }
 
 const open: Mock[] = [];
@@ -182,9 +193,11 @@ describe("happy path", () => {
   });
 
   test("with refund and org id", async () => {
-    const { result } = await smoke({}, { withRefund: true, orgId: ORG });
+    const { result, mock } = await smoke({}, { withRefund: true, orgId: ORG });
     assert.deepEqual(result.checks.filter((c) => !c.ok), []);
     assert.match(byName(result, "refund")!.detail, /exactly 10/);
+    assert.equal(mock.refundKeys.length, 1);
+    assert.ok(mock.refundKeys[0].trim().length > 0);
     assert.ok(byName(result, "admin-org"));
   });
 });
@@ -222,6 +235,42 @@ describe("failures", () => {
   test("refund total that moves by a different amount fails", async () => {
     const { result } = await smoke({ refundDelta: "1" }, { withRefund: true });
     assertFailsAt(result, "refund", /moved by/);
+  });
+
+  test("admin mock rejects refundCreate without @idempotent(key: $key), empty key, or conflicting header", async () => {
+    const mock = await startMock({});
+    open.push(mock);
+    const post = (query: string, variables: Record<string, unknown>, headerKey?: string) => fetch(`${mock.url}/admin/api/2026-10/graphql.json`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-shopify-access-token": TOKEN,
+        ...(headerKey !== undefined ? { "idempotency-key": headerKey } : {}),
+      },
+      body: JSON.stringify({ query, variables }),
+    }).then((r) => r.json() as Promise<{ errors?: { message: string; extensions?: { code?: string } }[] }>);
+
+    const noDirective = await post(
+      "mutation SmokeRefund($input: RefundInput!) { refundCreate(input: $input) { refund { totalRefundedSet { shopMoney { amount currencyCode } } } userErrors { field message } } }",
+      { input: { orderId: "gid://shopify/Order/101" } },
+      "key-1",
+    );
+    assert.match(noDirective.errors?.[0]?.message ?? "", /requires @idempotent/);
+    assert.equal(noDirective.errors?.[0]?.extensions?.code, "BAD_USER_INPUT");
+
+    const emptyKey = await post(
+      "mutation SmokeRefund($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { totalRefundedSet { shopMoney { amount currencyCode } } } userErrors { field message } } }",
+      { input: { orderId: "gid://shopify/Order/101" }, key: "   " },
+      "   ",
+    );
+    assert.match(emptyKey.errors?.[0]?.message ?? "", /requires @idempotent/);
+
+    const conflicting = await post(
+      "mutation SmokeRefund($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { totalRefundedSet { shopMoney { amount currencyCode } } } userErrors { field message } } }",
+      { input: { orderId: "gid://shopify/Order/101" }, key: "key-a" },
+      "key-b",
+    );
+    assert.match(conflicting.errors?.[0]?.message ?? "", /Conflicting idempotency keys/);
   });
 
   test("/ready fails and the flow is skipped without side effects", async () => {
