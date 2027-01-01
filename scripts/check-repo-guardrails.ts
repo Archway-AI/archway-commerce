@@ -65,10 +65,12 @@ function checkInlineAllow(
 // A keyword right after a member-access dot (Buffer.from, module.require) or `@import` (CSS in a string) is not a module reference; a spread
 // (...require) is.
 const MAY_HAVE_TEST_IMPORT =
-  /(?:(?<![\w$])(?<!(?<!\.)\.)(?:from|require)\b|(?<![\w$@])(?<!(?<!\.)\.)import\b|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})[\w$]*)(?:[\s(]|<[^>\r\n]*>|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:"[^"\\\r\n]*(?:\.test|\\)|'[^'\\\r\n]*(?:\.test|\\)|`[^`\\]*(?:\.test|\\))/;
+  /(?:(?<![\w$])(?<!(?<!\.)\.)(?:from|require)\b|(?<![\w$@])(?<!(?<!\.)\.)import\b|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})[\w$]*)(?:[\s(]|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:"[^"\\\r\n]*(?:\.test|\\)|'[^'\\\r\n]*(?:\.test|\\)|`[^`\\]*(?:\.test|\\))/;
+const MAY_HAVE_GENERIC_REQUIRE =
+  /(?:(?<![\w$])(?<!(?<!\.)\.)require\b|\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})[\w$]*)(?:[\s]|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*</;
 
 function checkTestImports(file: string, source: string): GuardrailFinding[] {
-  if (!MAY_HAVE_TEST_IMPORT.test(source)) return [];
+  if (!MAY_HAVE_TEST_IMPORT.test(source) && !MAY_HAVE_GENERIC_REQUIRE.test(source)) return [];
   const findings: GuardrailFinding[] = [];
   const ast = parse(source, { sourceType: "module", plugins: ["typescript"], createImportExpressions: true });
 
@@ -144,7 +146,6 @@ type SourceFile = { path: string; text: string };
 
 const ENV_ROOTS = ["src", "scripts"];
 const TEST_ROOTS = DEFAULT_PATTERNS.map((pattern) => pattern.slice(0, pattern.indexOf("/")));
-// Segment-wise order: a depth-first walk that visits each directory's entries sorted.
 const bySegments = (a: string, b: string) => {
   const x = a.split("/"), y = b.split("/");
   for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i]! < y[i]! ? -1 : 1;
@@ -159,7 +160,7 @@ const envSkipped = (path: string) => path.split("/").slice(1, -1).some((seg) => 
  * Which guardrails read which .ts files: the environment scan (src/ and scripts/), the raw-origin scan (non-test files in src/) and the test-import
  * scan (DEFAULT_PATTERNS). Symlinked folders are followed outside node_modules, the same or more than each scan followed on its own.
  */
-export function guardrailFiles(repoRoot: string): { env: string[]; origin: string[]; tests: string[]; all: string[] } {
+function guardrailFiles(repoRoot: string): { env: string[]; origin: string[]; tests: string[]; all: string[] } {
   const found: string[] = [];
   const walk = (rel: string, inNodeModules: boolean) => {
     let entries: Dirent[];
@@ -197,7 +198,7 @@ export function scanRepoSrc(repoRoot: string, opts: ScanOptions = {}): Guardrail
 }
 
 /** scanRepoSrc with each file read once, up to `concurrency` reads in flight. */
-export async function scanRepoSrcConcurrently(repoRoot: string, opts: ScanOptions = {}, concurrency = 64): Promise<GuardrailFinding[]> {
+async function scanRepoSrcConcurrently(repoRoot: string, opts: ScanOptions = {}, concurrency = 64): Promise<GuardrailFinding[]> {
   const files = guardrailFiles(repoRoot);
   const text = new Map<string, string>();
   let next = 0;
@@ -211,8 +212,7 @@ export async function scanRepoSrcConcurrently(repoRoot: string, opts: ScanOption
   return scanFiles(files, text, opts);
 }
 
-/** The command line: the exit code. */
-export async function main(argv: readonly string[]): Promise<number> {
+async function main(argv: readonly string[]): Promise<number> {
   const repoRoot = fileURLToPath(new URL("../", import.meta.url));
   const findings =
     argv.length > 0

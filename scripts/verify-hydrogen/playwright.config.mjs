@@ -1,13 +1,7 @@
-import { existsSync } from "node:fs";
 import { defineConfig } from "@playwright/test";
+import { findSystemBrowser } from "./browser.mjs";
 
-// Use CHROMIUM_PATH or a system browser when one exists. Otherwise Playwright launches the Chromium it installed.
-const SYSTEM_BROWSERS = [
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-];
-const executablePath = process.env.CHROMIUM_PATH || SYSTEM_BROWSERS.find((path) => existsSync(path));
+const executablePath = findSystemBrowser();
 
 export default defineConfig({
   testDir: ".",

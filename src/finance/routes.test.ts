@@ -4,9 +4,8 @@ import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
-import pg from "pg";
 import { adminDepsFromEnv, adminRoutes } from "../admin/routes.ts";
-import { restrictedTestDatabase } from "../db/rls-test-support.ts";
+import { restrictedTestDatabase, trackClientOverlaps } from "../db/rls-test-support.ts";
 import { FakeStripe, beginCheckout, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
 import { disputes, financeState, fraudAccounts, fraudEvaluations, fraudOperations, fulfillments, orders, payouts, shops } from "../db/schema.ts";
@@ -459,35 +458,16 @@ describe("finance admin routes", () => {
     assert.equal(badOrderId.status, 400);
     assert.deepEqual(badOrderId.json.userErrors[0].field, ["orderId"]);
 
-    // Verify zero pg.Client overlap under restricted tenant RLS role on finance GET routes.
     const { admin, app: restricted } = await restrictedTestDatabase(ctx, "fin_ro_tx");
     const rShop = await seedShop(admin.db, { stockA: 1 });
     const rOwner = await createKey(admin.db, { orgId: rShop.orgId, kind: "person", role: "owner", display: "Fin RO" });
     const rApp = adminRoutes(restricted.db, { finance: new FakeFinance() });
-    const active = new WeakMap<pg.Client, number>();
-    let overlaps = 0;
-    const original = pg.Client.prototype.query;
-    pg.Client.prototype.query = new Proxy(original, {
-      apply(query, client: pg.Client, args) {
-        const pending = active.get(client) ?? 0;
-        if (pending) overlaps++;
-        active.set(client, pending + 1);
-        const done = () => active.set(client, active.get(client)! - 1);
-        const cb = args.at(-1);
-        if (typeof cb === "function") args[args.length - 1] = (...v: unknown[]) => { done(); return cb(...v); };
-        const res = Reflect.apply(query, client, args);
-        if (res instanceof Promise) res.then(done, done);
-        return res;
-      },
-    });
-    try {
+    const { overlaps } = await trackClientOverlaps(async () => {
       for (const path of ["/finance/summary", "/finance/payouts", "/finance/transactions", "/finance/disputes"]) {
         const res = await rApp.request(`/admin/v1/orgs/${rShop.orgId}${path}`, { headers: { authorization: `Bearer ${rOwner.key}` } });
         assert.equal(res.status, 200, path);
       }
-      assert.equal(overlaps, 0);
-    } finally {
-      pg.Client.prototype.query = original;
-    }
+    });
+    assert.equal(overlaps, 0);
   });
 });

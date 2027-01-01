@@ -24,7 +24,6 @@ import {
   loadAllowLists,
   parseAllowList,
   readTrackedFiles,
-  readTrackedFilesConcurrently,
   type RepoFile,
   scanBlockedTokens,
 } from "./oss-hygiene.ts";
@@ -498,10 +497,6 @@ describe("oss hygiene guard: synthetic self-tests", () => {
 });
 
 describe("oss hygiene guard: repository state", () => {
-  test("concurrent reads return the same files in the same order", async () => {
-    assert.deepEqual(await readTrackedFilesConcurrently(REPO_ROOT), readTrackedFiles(REPO_ROOT));
-  });
-
   test("tracked repository files satisfy OSS hygiene rules and allow-lists", () => {
     const files = readTrackedFiles(REPO_ROOT);
     const allowlists = loadAllowLists();

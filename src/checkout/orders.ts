@@ -40,7 +40,7 @@ import { finishTender, heldTender } from "../giftcards/tender.ts";
 import { finishStoreCreditTender, heldStoreCreditTender } from "../customer/store-credit-tender.ts";
 import { logger } from "../ops/log.ts";
 import { CHECK_VIOLATION, pgError } from "./db-errors.ts";
-import { AddressChangedHands, HoldersBusy, lockWaitFailed } from "../customer/holders.ts";
+import { lockCustomersOf } from "../customer/holders.ts";
 import type { CheckoutSession, StripeEvent } from "./stripe.ts";
 import type { SnapshotLine } from "./start.ts";
 import { attachContract } from "../subscriptions/contract-create.ts";
@@ -116,21 +116,49 @@ const addReason = (current: string | null, reason: string) => (current ? `${curr
 export const sessionBuyerEmail = (session: Pick<SessionLike, "customer_details" | "customer_email">): string | null =>
   (session.customer_details?.email ?? session.customer_email ?? "").trim().toLowerCase() || null;
 
+const CHECKOUT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Whether a session belongs to this org and names a checkout. Sessions made by anything else (a probe, another app) do not. */
 export const checkoutIdOf = (orgId: string, session: Pick<SessionLike, "client_reference_id" | "metadata">): string | null =>
   session.metadata?.org_id === orgId ? (session.client_reference_id ?? session.metadata?.checkout_id ?? null) : null;
 
+/** Valid checkout UUID carried on a PaymentIntent's metadata for this org, or null when absent/invalid. */
+export const paymentIntentCheckoutIdOf = (orgId: string, intent: { metadata?: Record<string, string> | null }): string | null => {
+  const id = intent.metadata?.org_id === orgId ? intent.metadata.checkout_id : null;
+  return id && CHECKOUT_UUID.test(id) ? id : null;
+};
+
 type CheckoutKey = [orgId: string, checkoutId: string];
 // Materialize the checkout PK lookup first so PG18 always drives cm__carts_pkey on (chk.org_id, chk.cart_id)
 // instead of mis-planning an O(N^2) Nested Loop or cm__carts_org_id_token_key scan when a new org has stale MCV stats.
+// Fuses store-credit customer locking (FOR UPDATE, ordered by id) before locking cm__carts in one round trip.
 const lockCheckoutCart = prepared<CheckoutKey, Pick<typeof carts.$inferSelect, "id" | "buyerEmail" | "billingAddress">>("lock_checkout_cart", sql`
   with chk as materialized (
-    select co.org_id, co.cart_id, co.cart_version from base.cm__checkouts co
+    select co.org_id, co.cart_id, co.cart_version, co.store_credit_customer_id
+    from base.cm__checkouts co
     where co.org_id = $1 and co.id = $2
+  ),
+  ids as materialized (
+    select id from (
+      select chk.store_credit_customer_id as id from chk where chk.store_credit_customer_id is not null
+      union
+      select h.customer_id as id
+      from base.cm__store_credit_holds h
+      where h.org_id = $1 and h.checkout_id = $2 and h.status = 'pending'
+    ) u
+    order by id
+  ),
+  cust as materialized (
+    select cu.id
+    from ids
+    join base.cm__customers cu on cu.org_id = $1 and cu.id = ids.id
+    order by cu.id
+    for update of cu
   )
   select c.id, c.buyer_email as "buyerEmail",
     case when c.status = 'checking_out' and c.version = chk.cart_version + 1 then c.billing_address end as "billingAddress"
   from chk
+  cross join (select count(*) from cust) _locked
   join base.cm__carts c on c.org_id = chk.org_id and c.id = chk.cart_id
   for update of c`);
 
@@ -201,7 +229,37 @@ const insertOrderCustomer = prepared<[orgId: string, id: string, legacyId: strin
 const customerByEmail = prepared<[orgId: string, email: string], { id: string }>("order_customer_by_email", sql`
   select id from base.cm__customers where org_id = $1 and email = $2`);
 const lockOrder = prepared<[orgId: string, orderId: string], Packed>("lock_order_for_settlement", sql`
-  select ${packRow(orderFields)} as fields from base.cm__orders where org_id = $1 and id = $2 for update`);
+  with ord as materialized (
+    select o.org_id, o.id, o.checkout_id, o.store_credit_minor
+    from base.cm__orders o
+    where o.org_id = $1 and o.id = $2
+  ),
+  ids as materialized (
+    select id from (
+      select co.store_credit_customer_id as id
+      from ord
+      join base.cm__checkouts co on co.org_id = ord.org_id and co.id = ord.checkout_id
+      where ord.store_credit_minor > 0 and co.store_credit_customer_id is not null
+      union
+      select h.customer_id as id
+      from ord
+      join base.cm__store_credit_holds h on h.org_id = ord.org_id and h.checkout_id = ord.checkout_id and h.status = 'pending'
+      where ord.store_credit_minor > 0
+    ) u
+    order by id
+  ),
+  cust as materialized (
+    select cu.id
+    from ids
+    join base.cm__customers cu on cu.org_id = $1 and cu.id = ids.id
+    order by cu.id
+    for update of cu
+  )
+  select ${packRow(orderFields)} as fields
+  from base.cm__orders
+  cross join (select count(*) from cust) _locked
+  where cm__orders.org_id = $1 and cm__orders.id = $2
+  for update of cm__orders`);
 const markOrderPaid = prepared<[orgId: string, orderId: string, capturedMinor: string, now: Date], OrderRow>("mark_order_paid", sql`
   update base.cm__orders set captured_minor = $3::bigint, financial_status = 'paid', updated_at = $4, version = version + 1
   where org_id = $1 and id = $2 returning ${orderResult.columns}`, orderResult);
@@ -228,7 +286,7 @@ const checkoutCustomerTargets = prepared<[orgId: string, checkoutId: string, ema
     union all
     select co.store_credit_customer_id as id, true as exclusive
     from base.cm__checkouts co
-    where co.org_id = $1::uuid and co.id = $2::uuid and co.store_credit_minor > 0 and co.store_credit_customer_id is not null
+    where co.org_id = $1::uuid and co.id = $2::uuid and co.store_credit_customer_id is not null
     union all
     select h.customer_id as id, true as exclusive
     from base.cm__store_credit_holds h
@@ -237,66 +295,19 @@ const checkoutCustomerTargets = prepared<[orgId: string, checkoutId: string, ema
   where id is not null
   group by id
   order by id`);
-const shareCheckoutCustomers = prepared<[orgId: string, ids: string[]], { id: string }>("checkout_customers_key_share", sql`
-  select id from base.cm__customers where org_id = $1 and id = any($2::uuid[]) order by id for key share`);
-const lockCheckoutCustomersExclusive = prepared<[orgId: string, ids: string[]], { id: string }>("checkout_customers_for_update", sql`
-  select id from base.cm__customers where org_id = $1 and id = any($2::uuid[]) order by id for update`);
-const lockCheckoutStoreCreditCustomers = prepared<CheckoutKey, { id: string }>("lock_checkout_store_credit_customers", sql`
-  select cu.id
-  from base.cm__customers cu
-  where cu.org_id = $1
-    and cu.id in (
-      select co.store_credit_customer_id from base.cm__checkouts co
-      where co.org_id = $1 and co.id = $2 and co.store_credit_customer_id is not null
-      union
-      select h.customer_id from base.cm__store_credit_holds h
-      where h.org_id = $1 and h.checkout_id = $2 and h.status = 'pending'
-    )
-  order by cu.id
-  for update of cu`);
-const lockOrderStoreCreditCustomers = prepared<[orgId: string, orderId: string], { id: string }>("lock_order_store_credit_customers", sql`
-  select cu.id
-  from base.cm__customers cu
-  where cu.org_id = $1
-    and cu.id in (
-      select co.store_credit_customer_id
-      from base.cm__orders o
-      join base.cm__checkouts co on co.org_id = o.org_id and co.id = o.checkout_id
-      where o.org_id = $1 and o.id = $2 and o.store_credit_minor > 0 and co.store_credit_customer_id is not null
-      union
-      select h.customer_id
-      from base.cm__orders o
-      join base.cm__store_credit_holds h on h.org_id = o.org_id and h.checkout_id = o.checkout_id and h.status = 'pending'
-      where o.org_id = $1 and o.id = $2 and o.store_credit_minor > 0
-    )
-  order by cu.id
-  for update of cu`);
 
 /**
  * Locks every customer row `ensureOrder` will reference, in id order before `carts`/`checkouts` (src/customer/holders.ts):
  * FOR UPDATE when the checkout holds store credit (so `finishStoreCreditTender` neither inverts locks nor upgrades FOR KEY SHARE),
  * otherwise FOR KEY SHARE matching `lockHolders`.
  */
-async function lockCheckoutCustomers(tx: Tx, orgId: string, checkoutId: string, email: string | null): Promise<void> {
-  const first = await checkoutCustomerTargets(tx, orgId, checkoutId, email);
-  if (!first.length) return;
-  const ids = first.map((r) => r.id);
-  const exclusive = first.some((r) => r.exclusive);
-  try {
-    if (exclusive) await lockCheckoutCustomersExclusive(tx, orgId, ids);
-    else await shareCheckoutCustomers(tx, orgId, ids);
-  } catch (error) {
-    if (lockWaitFailed(error)) throw new HoldersBusy();
-    throw error;
-  }
-  const taken = new Set(ids);
-  const second = await checkoutCustomerTargets(tx, orgId, checkoutId, email);
-  if (second.some((r) => !taken.has(r.id) || (r.exclusive && !exclusive))) throw new AddressChangedHands();
+export async function lockCheckoutCustomers(tx: Tx, orgId: string, checkoutId: string, email: string | null): Promise<void> {
+  const normalizedEmail = email ? email.trim().toLowerCase() || null : null;
+  await lockCustomersOf(tx, orgId, () => checkoutCustomerTargets(tx, orgId, checkoutId, normalizedEmail));
 }
 
 /** Takes the cart row of a checkout (after any store-credit customer row, per src/customer/holders.ts), then returns whether the checkout exists. Every path that then locks or ends the checkout starts here. */
 export async function lockCartOf(tx: Tx, orgId: string, checkoutId: string): Promise<boolean> {
-  await lockCheckoutStoreCreditCustomers(tx, orgId, checkoutId);
   return (await lockCheckoutCart(tx, orgId, checkoutId)).length > 0;
 }
 
@@ -325,8 +336,6 @@ export async function ensureOrder(tx: Tx, ctx: EventCtx, session: SessionLike, o
   const checkoutId = checkoutIdOf(orgId, session);
   if (!checkoutId) return null;
 
-  // The customer the order will name, before the cart (the lock order, src/customer/holders.ts): the order's insert takes this row's key share, store credit settlement takes FOR UPDATE, and an erasure of the buyer holds the row and then wants this
-  // cart. Waiting for the row here, with no cart held, leaves the erasure nothing to wait for and avoids upgrading FOR KEY SHARE -> FOR UPDATE in finishStoreCreditTender. Stripe's page always asks for an email; a session with none makes an order with no customer.
   const email = sessionBuyerEmail(session);
   await lockCheckoutCustomers(tx, orgId, checkoutId, email);
   // The session says it is ours, so a missing checkout is a fault to see, not an event to skip.
@@ -1023,9 +1032,8 @@ function assertDirectRoute(ctx: EventCtx, row: Pick<OrderRow, "paymentProvider" 
  * A zero amount writes no transaction (a 100%-off order moves no money).
  */
 export async function settlePayment(tx: Tx, ctx: EventCtx, orderId: string, payment: string | SettlementIdentity, amount: bigint, outcome: "succeeded" | "pending" | "failed", providerCurrency: string | null = null, asyncPayment = false): Promise<boolean> {
-  // Global lock order (src/customer/holders.ts): lock any store-credit customer FOR UPDATE before locking the order
-  // so finishStoreCreditTender never acquires customers FOR UPDATE while holding cm__orders.
-  await lockOrderStoreCreditCustomers(tx, ctx.orgId, orderId);
+  // Global lock order (src/customer/holders.ts): lockOrder locks any store-credit customer FOR UPDATE before locking
+  // cm__orders so finishStoreCreditTender never acquires customers FOR UPDATE while holding cm__orders.
   const [locked] = await lockOrder(tx, ctx.orgId, orderId);
   if (!locked) throw new Error(`Order ${orderId} does not exist`);
   const order = unpackRow(orderFields, locked.fields);

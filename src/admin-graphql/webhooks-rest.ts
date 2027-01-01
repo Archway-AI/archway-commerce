@@ -131,7 +131,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
 
   app.delete("/admin/api/:version/webhooks/:id", handle(async (ctx, c) => {
     const { appMutationResolvers } = await loadApps();
-    const out = await call(appMutationResolvers.webhookSubscriptionDelete, { id: one(c) }, ctx);
+    const out = await call(appMutationResolvers.webhookSubscriptionDelete, { rest: true, id: one(c) }, ctx);
     if (out.userErrors.length) {
       if (out.userErrors.some((e: { code?: string }) => e.code === "NOT_FOUND")) return notFound(c);
       return c.json(unprocessable(out.userErrors), 422);

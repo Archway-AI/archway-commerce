@@ -26,6 +26,7 @@ type Row = {
   pixels: PixelJson[];
   catalog: Catalog;
   gift_payments: { lastCharacters: string; amountMinor: string }[];
+  store_credit_paid_minor: string;
   bought_cards: { code: string; amountMinor: string; issuedMs: string }[];
 };
 
@@ -57,6 +58,9 @@ const pageQuery = (ctes: SQL, orderParam: SQL) => sql`
     coalesce((select json_agg(json_build_object('lastCharacters', g.last_characters, 'amountMinor', t.amount_minor::text) order by t.created_at, t.id)
       from base.cm__payment_transactions t join base.cm__gift_cards g on g.org_id = t.org_id and g.id = t.gift_card_id
       where ${orderParam} is not null and t.org_id = $1 and t.order_id = ${orderParam} and t.provider = 'gift_card' and t.kind = 'sale' and t.status = 'succeeded'), '[]') as gift_payments,
+    coalesce((select sum(t.amount_minor)
+      from base.cm__payment_transactions t
+      where ${orderParam} is not null and t.org_id = $1 and t.order_id = ${orderParam} and t.provider = 'store_credit' and t.kind = 'sale' and t.status = 'succeeded'), 0)::text as store_credit_paid_minor,
     coalesce((select json_agg(json_build_object('code', o.code, 'amountMinor', g.initial_minor::text,
         'issuedMs', floor(extract(epoch from o.created_at) * 1000)::bigint::text) order by o.order_line_id, o.unit_index)
       from base.cm__order_gift_cards o join base.cm__gift_cards g on g.org_id = o.org_id and g.id = o.gift_card_id
@@ -94,6 +98,7 @@ export async function readPageShop(db: Db, orgId: string, opts: { lines?: { vari
     pixels: row.pixels.map((p): PixelRow => ({ ...p, createdAt: new Date(p.createdAt), updatedAt: new Date(p.updatedAt) })),
     catalog: catalogOf(lines, variants.length ? row.catalog : null),
     giftPayments: row.gift_payments.map((g) => ({ lastCharacters: g.lastCharacters, amountMinor: BigInt(g.amountMinor) })),
+    storeCreditPaidMinor: BigInt(row.store_credit_paid_minor),
     boughtCards: row.bought_cards.map((c) => ({ code: c.code, amountMinor: BigInt(c.amountMinor), issuedAt: new Date(Number(c.issuedMs)) })),
     policy: async (): Promise<UrlPolicy> => policy ??= urlPolicyFrom(row.domains, await settingsOf(db, orgId, row.settings_rows), opts.urls),
   };

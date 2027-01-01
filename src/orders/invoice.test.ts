@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import pg from "pg";
+import { withPgQuerySpy } from "../db/rls-test-support.ts";
 import { createKey } from "../governance/keys.ts";
 import { ADMIN_TOKEN, orderWorld, type OrderWorld } from "./test-support.ts";
 import { and, eq } from "drizzle-orm";
@@ -126,20 +126,10 @@ describe("admin invoices", () => {
     await settleBackgroundEmails();
     const [thirdRow] = await w.db.select({ legacyId: orders.legacyId }).from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.id, third.id)));
     const orderSqls: string[] = [];
-    const original = pg.Client.prototype.query;
-    pg.Client.prototype.query = new Proxy(original, {
-      apply(query, client, args) {
-        const text = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
-        if (/\bfrom\s+"?base"?\."?cm__orders"?\b/i.test(text)) orderSqls.push(text);
-        return Reflect.apply(query, client, args);
-      },
-    });
-    let res: Response;
-    try {
-      res = await get(third.id, `?format=json&orders=${number},${second},${thirdRow.legacyId.toString()}`);
-    } finally {
-      pg.Client.prototype.query = original;
-    }
+    const res = await withPgQuerySpy(
+      (text) => { if (/\bfrom\s+"?base"?\."?cm__orders"?\b/i.test(text)) orderSqls.push(text); },
+      () => get(third.id, `?format=json&orders=${number},${second},${thirdRow.legacyId.toString()}`),
+    );
     assert.equal(res.status, 200);
     const body = (await res.json()) as { invoices: { orderNumber: number }[] };
     assert.deepEqual(body.invoices.map((i) => i.orderNumber), [third.number, number, second, third.number]);

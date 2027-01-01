@@ -455,7 +455,7 @@ const checkoutInsert = insertShape(checkouts, [
   "paymentProvider", "providerAccountId", "merchantAccountId", "taxProvider", "taxAccountId", "giftDeliveryAddress", "checkoutHandle", "paymentSelection",
   "fraudProvider", "fraudAccountId",
   "orgId", "id", "cartId", "cartVersion", "status", "currency", "subtotalMinor", "discountMinor", "shippingMinor", "taxMinor", "totalMinor", "tipMinor",
-  "discountCodes", "note", "attributes", "lines", "expiresAt", "shippingOptions", "taxExemptCustomerId", "taxMode", "mode",
+  "discountCodes", "note", "attributes", "lines", "expiresAt", "shippingOptions", "taxExemptCustomerId", "storeCreditCustomerId", "taxMode", "mode",
   "agentSource", "agentProfileUrl", "createdAt", "marketId", "shopCurrency", "exchangeRate", "rateSource", "rateFetchedAt", "taxesIncluded",
 ]);
 const insertCheckout = prepared<[unknown, ...unknown[]], never>("start_checkout", checkoutInsert.statement);
@@ -507,12 +507,17 @@ export const checkoutPolicy = prepared<[orgId: string, cartId: string | null, no
   from base.cm__shops s left join base.cm__customer_account_settings a on a.org_id = s.org_id
   where s.org_id = $1`);
 
+const openCheckoutColumns = sql`id, payment_provider as "paymentProvider", provider_account_id as "providerAccountId", merchant_account_id as "merchantAccountId",
+      ${checkoutSession.stripeSessionId} as "stripeSessionId",
+      created_at as "createdAt"`;
 const lockOpenCheckout = prepared<[orgId: string, cartId: string], CheckoutRoute & { id: string; stripeSessionId: string | null; createdAt: string }>(
   "checkout_open", sql`
-    select id, payment_provider as "paymentProvider", provider_account_id as "providerAccountId", merchant_account_id as "merchantAccountId",
-      ${checkoutSession.stripeSessionId} as "stripeSessionId",
-      created_at as "createdAt"
+    select ${openCheckoutColumns}
     from base.cm__checkouts where org_id = $1 and cart_id = $2 and status = 'open' for update`);
+const readOpenCheckout = prepared<[orgId: string, cartId: string], CheckoutRoute & { id: string; stripeSessionId: string | null; createdAt: string }>(
+  "checkout_open_read", sql`
+    select ${openCheckoutColumns}
+    from base.cm__checkouts where org_id = $1 and cart_id = $2 and status = 'open'`);
 
 async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymentsShop?: string, settlement?: string, opts: PrepareInputs = {}, pendingRuns?: PendingFunctionRun[], shippingCountries?: string[], tax?: CheckoutDeps["tax"]): Promise<Created | Preview | Superseded | { kind: "gift_card_removed" }> {
   const candidates = await checkoutCandidates(tx, token, keyHash);
@@ -549,7 +554,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (!supportsCheckoutCurrency(cart.currency)) throw new CheckoutRefused("unavailable", `Checkout does not support ${cart.currency} yet.`);
 
   if (opts.express && cart.version !== opts.express.cartVersion) throw new CheckoutRefused("in_progress", "The cart changed.");
-  const [open] = await lockOpenCheckout(tx, orgId, cart.id);
+  const [open] = opts.preview ? await readOpenCheckout(tx, orgId, cart.id) : await lockOpenCheckout(tx, orgId, cart.id);
   if (open && opts.preview && !await releaseCheckout(tx, orgId, open.id, open))
     throw new CheckoutRefused("in_progress", "Payment is being checked.");
   if (open && !opts.preview) return { kind: "superseded", route: open, orgId, checkoutId: open.id, stripeSessionId: open.stripeSessionId, createdAt: new Date(open.createdAt) };
@@ -776,7 +781,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     orgId, id: checkoutId, cartId: cart.id, cartVersion: cart.version, status: "open" as const, currency: cart.currency, checkoutHandle: sessionHandle,
     subtotalMinor: pricing.subtotalMinor, discountMinor: pricing.discountMinor, shippingMinor, taxMinor: 0n, tipMinor: 0n, totalMinor: baseTotal,
     discountCodes: codeRows.map((r) => r.code), note: cart.note, attributes: cart.attributes, lines: snapshot, expiresAt,
-    shippingOptions: offer, taxExemptCustomerId: inputs.taxExemptCustomerId, taxMode: "none" as const, mode: plans.size ? "subscription" as const : "payment" as const,
+    shippingOptions: offer, taxExemptCustomerId: inputs.taxExemptCustomerId, storeCreditCustomerId: useStoreCredit ? storeCreditCustomerId : null,
+    taxMode: "none" as const, mode: plans.size ? "subscription" as const : "payment" as const,
     agentSource, agentProfileUrl, createdAt: now, ...frozenTerms(cart.marketId, inputs.presentment, inputs.taxInclusive),
   };
   async function reserve() {
@@ -1338,39 +1344,44 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
 
 async function prepareGiftTender(db: Db, stripe: NonNullable<CheckoutDeps["stripe"]>, c: Created, settlement?: string, engine?: CheckoutDeps["tax"]) {
   const { net, calculationId, shippingTaxMinor, tax, address, amounts } = await quoteTender(db, stripe, c, settlement, engine);
-  await withTx(db, async tx => {
-    // Global lock order (src/customer/holders.ts): lock the customer FOR UPDATE before touching checkouts
-    // so holdStoreCreditTender neither inverts checkout -> customer nor upgrades an FK FOR KEY SHARE lock.
-    if ((c.storeCreditMinor ?? 0n) > 0n) {
-      if (!c.storeCreditCustomerId) {
+  const storeCreditMinor = c.storeCreditMinor ?? 0n;
+  const storeCreditCustomerId = storeCreditMinor > 0n ? c.storeCreditCustomerId ?? null : null;
+  if (storeCreditMinor > 0n && !storeCreditCustomerId) {
+    throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
+  }
+  try {
+    await withTx(db, async tx => {
+      // Global lock order (src/customer/holders.ts): lock the customer FOR UPDATE before touching checkouts
+      // so holdStoreCreditTender neither inverts checkout -> customer nor upgrades an FK FOR KEY SHARE lock.
+      if (storeCreditCustomerId) {
+        const [customer] = await tx
+          .select({ id: customers.id, redactedAt: customers.redactedAt })
+          .from(customers)
+          .where(and(eq(customers.orgId, c.orgId), eq(customers.id, storeCreditCustomerId)))
+          .for("update");
+        if (!customer || customer.redactedAt) {
+          throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
+        }
+      }
+      const saved = await tx.update(checkouts).set({
+        ...net, lines: c.lines, taxCalculationId: calculationId, shippingTaxMinor, taxMinor: tax, totalMinor: c.totalMinor,
+        giftCardMinor: c.giftCardMinor ?? 0n,
+        storeCreditMinor,
+        storeCreditCustomerId,
+        giftDeliveryAddress: address,
+      }).where(and(eq(checkouts.orgId, c.orgId), eq(checkouts.id, c.checkoutId), eq(checkouts.status, "open"))).returning({ id: checkouts.id });
+      if (!saved.length) throw new CheckoutRefused("in_progress", "This checkout has already ended.");
+      if (amounts.length && !await holdTender(tx, c.orgId, c.checkoutId, amounts)) {
+        throw new CheckoutRefused("unavailable", "A gift card balance changed. Review your cart and try again.");
+      }
+      if (storeCreditCustomerId && !await holdStoreCreditTender(tx, c.orgId, c.checkoutId, storeCreditCustomerId, c.currency, storeCreditMinor)) {
         throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
       }
-      const [customer] = await tx
-        .select({ id: customers.id, redactedAt: customers.redactedAt })
-        .from(customers)
-        .where(and(eq(customers.orgId, c.orgId), eq(customers.id, c.storeCreditCustomerId)))
-        .for("update");
-      if (!customer || customer.redactedAt) {
-        throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
-      }
-    }
-    const saved = await tx.update(checkouts).set({
-      ...net, lines: c.lines, taxCalculationId: calculationId, shippingTaxMinor, taxMinor: tax, totalMinor: c.totalMinor,
-      giftCardMinor: c.giftCardMinor ?? 0n,
-      storeCreditMinor: c.storeCreditMinor ?? 0n,
-      storeCreditCustomerId: (c.storeCreditMinor ?? 0n) > 0n ? (c.storeCreditCustomerId ?? null) : null,
-      giftDeliveryAddress: address,
-    }).where(and(eq(checkouts.orgId, c.orgId), eq(checkouts.id, c.checkoutId), eq(checkouts.status, "open"))).returning({ id: checkouts.id });
-    if (!saved.length) throw new CheckoutRefused("in_progress", "This checkout has already ended.");
-    if (amounts.length && !await holdTender(tx, c.orgId, c.checkoutId, amounts)) {
-      throw new CheckoutRefused("unavailable", "A gift card balance changed. Review your cart and try again.");
-    }
-    if ((c.storeCreditMinor ?? 0n) > 0n) {
-      if (!c.storeCreditCustomerId || !await holdStoreCreditTender(tx, c.orgId, c.checkoutId, c.storeCreditCustomerId, c.currency, c.storeCreditMinor!)) {
-        throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
-      }
-    }
-  });
+    });
+  } catch (error) {
+    if (lockFailure(error)) throw new CheckoutRefused("in_progress", "This cart is being changed by another request. Please try again.");
+    throw error;
+  }
 }
 
 export async function finishStripe(db: Db, deps: CheckoutDeps & { stripe: NonNullable<CheckoutDeps["stripe"]> }, c: Created): Promise<StartResult> {
@@ -1426,10 +1437,14 @@ export async function finishStripe(db: Db, deps: CheckoutDeps & { stripe: NonNul
           version: sql`${carts.version} + 1`, updatedAt: sql`now()` }).where(and(eq(carts.orgId, c.orgId), eq(carts.id, c.cartId),
           sql`${error.applicationKey}::uuid = any(${carts.giftCardKeys})`));
       }
+    }).catch((releaseError) => {
+      if (lockFailure(releaseError)) logger.warn("checkout.release_deferred", { checkoutId: c.checkoutId });
+      else throw releaseError;
     });
     await dropCoupon(stripe, c.checkoutId, CLOSE_BUDGET_MS);
     if (error instanceof GiftCardCodeChanged) throw new CheckoutRefused("unavailable", giftCardRemovedMessage);
     if (error instanceof CheckoutRefused) throw error;
+    if (lockFailure(error)) throw new CheckoutRefused("in_progress", "This cart is being changed by another request. Please try again.");
     logger.error("checkout.stripe_session_failed", error, { checkoutId: c.checkoutId });
     throw new CheckoutRefused("payment_provider", "The payment provider could not start this checkout.");
   }

@@ -2,9 +2,8 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { eq } from "drizzle-orm";
-import pg from "pg";
 import { adminDepsFromEnv, adminRoutes } from "./routes.ts";
-import { restrictedTestDatabase } from "../db/rls-test-support.ts";
+import { restrictedTestDatabase, trackClientOverlaps } from "../db/rls-test-support.ts";
 import { orgs, shops } from "../db/schema.ts";
 import { FakeStripe, fakeDeps, seedShop, testDatabase } from "../checkout/test-support.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
@@ -212,38 +211,17 @@ describe("GET /admin/v1/me", () => {
     const owner = await createKey(admin.db, { orgId: rShop.orgId, kind: "person", role: "owner", display: "RO Me Owner", expiresAt });
     const rApp = adminRoutes(restricted.db, {});
 
-    const active = new WeakMap<pg.Client, number>();
-    let overlaps = 0;
-    let readTxs = 0;
-    const original = pg.Client.prototype.query;
-    pg.Client.prototype.query = new Proxy(original, {
-      apply(query, client: pg.Client, args) {
-        const text = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
-        if (/^begin\s+read only/i.test(text)) readTxs++;
-        const pending = active.get(client) ?? 0;
-        if (pending) overlaps++;
-        active.set(client, pending + 1);
-        const done = () => active.set(client, active.get(client)! - 1);
-        const cb = args.at(-1);
-        if (typeof cb === "function") args[args.length - 1] = (...v: unknown[]) => { done(); return cb(...v); };
-        const res = Reflect.apply(query, client, args);
-        if (res instanceof Promise) res.then(done, done);
-        return res;
-      },
-    });
-    try {
-      const res = await rApp.request("/admin/v1/me", { headers: { authorization: `Bearer ${owner.key}` } });
-      assert.equal(res.status, 200);
-      const body = (await res.json()) as { org: { id: string; name: string; shopName: string; timezone: string }; expiresAt: string };
-      assert.equal(body.org.id, rShop.orgId);
-      assert.equal(body.org.name, "Test org");
-      assert.equal(body.org.shopName, "Test shop");
-      assert.equal(body.org.timezone, "UTC");
-      assert.equal(body.expiresAt, expiresAt.toISOString());
-      assert.equal(overlaps, 0);
-      assert.equal(readTxs, 1);
-    } finally {
-      pg.Client.prototype.query = original;
-    }
+    const { result: res, overlaps, readOnlyBegins } = await trackClientOverlaps(() =>
+      rApp.request("/admin/v1/me", { headers: { authorization: `Bearer ${owner.key}` } }),
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { org: { id: string; name: string; shopName: string; timezone: string }; expiresAt: string };
+    assert.equal(body.org.id, rShop.orgId);
+    assert.equal(body.org.name, "Test org");
+    assert.equal(body.org.shopName, "Test shop");
+    assert.equal(body.org.timezone, "UTC");
+    assert.equal(body.expiresAt, expiresAt.toISOString());
+    assert.equal(overlaps, 0);
+    assert.equal(readOnlyBegins, 1);
   });
 });

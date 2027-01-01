@@ -364,7 +364,6 @@ describe("UCP over MCP", () => {
       assert.ok(cartDisc && cartDisc.amount < 0, `expected negative cart items_discount, got ${JSON.stringify(discounted.totals)}`);
       assert.ok(lineDisc && lineDisc.amount < 0, `expected negative line items_discount, got ${JSON.stringify(discounted.line_items[0].totals)}`);
 
-      // create_cart with context.address_country and NO buyer.email must still apply buyerIdentity.countryCode -> GBP market.
       const gbCart = (await call("create_cart", {
         cart: { line_items: [{ item: { id: variant }, quantity: 1 }], context: { address_country: "gb" } },
       })).out;
@@ -374,7 +373,6 @@ describe("UCP over MCP", () => {
       const [gbRow] = await t.db.select().from(carts).where(eq(carts.token, gbToken));
       assert.equal(gbRow.buyerCountry, "GB");
 
-      // update_cart with context.address_country and NO buyer.email must update buyerCountry -> EUR market.
       const deCart = (await call("update_cart", {
         id: gbCart.id,
         cart: { line_items: [{ id: gbCart.line_items[0].id, item: { id: variant }, quantity: 1 }], context: { address_country: "de" } },
@@ -383,7 +381,6 @@ describe("UCP over MCP", () => {
       const [deRow] = await t.db.select().from(carts).where(eq(carts.token, gbToken));
       assert.equal(deRow.buyerCountry, "DE");
 
-      // update_cart changing only context.address_country preserves an existing buyer.email.
       const withEmail = (await call("create_cart", {
         cart: { line_items: [{ item: { id: variant }, quantity: 1 }], buyer: { email: "keep@example.com" }, context: { address_country: "GB" } },
       })).out;

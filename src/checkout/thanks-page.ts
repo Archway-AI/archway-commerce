@@ -45,7 +45,7 @@ export type ThanksOrder = {
   paymentMethod?: PaymentMethod | null;
   /** The gift cards that paid part or all of `capturedMinor`, each with what it paid. The rest went through Stripe. */
   giftCards?: { lastCharacters: string; amountMinor: bigint }[];
-  /** Store credit redeemed toward this order. */
+  /** Store credit that paid part or all of `capturedMinor` (succeeded store_credit sale transactions). */
   storeCreditMinor?: bigint;
   /** Gift cards this order bought (gift card products): the code is shown to the buyer here once the order is paid. */
   purchasedGiftCards?: { code: string; amountMinor: bigint }[];

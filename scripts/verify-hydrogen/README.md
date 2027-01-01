@@ -9,7 +9,7 @@ In Hydrogen 2026.10, Shopify renamed `templates/skeleton` (which lived on the `2
 - Node.js 26+ (native TypeScript execution)
 - `pnpm`
 - Local Postgres reachable at `DATABASE_URL` (unless `--archway-url` is provided)
-- System Chromium/Chrome (auto-detected) or Playwright's installed Chromium (override with `CHROMIUM_PATH`)
+- System Chromium or Chrome, auto-detected, or Playwright's installed Chromium. Override with `CHROMIUM_PATH`.
 - Network access to clone `https://github.com/Shopify/hydrogen.git` and install workspace dependencies (unless reusing a clone with `--reuse-clone`)
 
 ## Quick Start

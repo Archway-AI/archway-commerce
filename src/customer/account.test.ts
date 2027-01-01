@@ -222,7 +222,6 @@ describe("customer account", () => {
       const txns = res.json.data.order.transactions as { id: string; kind: string; status: string; type: string }[];
       assert.ok(txns.length >= 1 + seededIds.length);
       assert.ok(txns.every((tx) => tx.type !== "UNKNOWN"), `unexpected UNKNOWN in ${JSON.stringify(txns)}`);
-      // Checkout's own Stripe payment transaction maps to CARD.
       const stripeTxn = txns.find((tx) => !seededIds.some((s) => s.id === tx.id));
       assert.equal(stripeTxn?.type, "CARD");
       const byId = new Map(txns.map((tx) => [tx.id, tx.type]));
@@ -385,7 +384,6 @@ describe("customer account", () => {
       assert.deepEqual(userErrors, []);
       assert.equal(customerAddress.zoneCode, "TX");
 
-      // CountryCode ZZ is a valid GraphQL enum literal but not a real country: must map to COUNTRY_NOT_EXIST without GraphQL serialization errors.
       const badCountryCreate = await query(c, tokens.access_token, CREATE, { address: { address1: "1 Main St", countryCode: "ZZ" } });
       assert.equal(badCountryCreate.json.errors, undefined, JSON.stringify(badCountryCreate.json.errors));
       assert.equal(badCountryCreate.json.data.customerAddressCreate.customerAddress, null);
@@ -488,7 +486,6 @@ describe("customer account", () => {
         userErrors: [],
       });
 
-      // Missing customer must return schema-valid enum codes (EMAIL_ADDRESS_NOT_FOUND, never INTERNAL_ERROR) across all three mutations.
       const schema = await customerAccountSchema();
       const missingCtx = {
         db: t.db,

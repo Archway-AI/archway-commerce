@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import pg from "pg";
+import { withPgQuerySpy } from "../db/rls-test-support.ts";
 import { world } from "../bundles/test-support.ts";
 import type { World } from "../bundles/test-support.ts";
 import { checkInvariants, formatViolations } from "../checkout/invariants.ts";
@@ -503,19 +503,10 @@ describe("analytics & reports truth test", () => {
   test("report routes load shopMeta at most once per request without duplicate cm__shops queries", async () => {
     const countShopQueries = async (path: string) => {
       let shopQueries = 0;
-      const original = pg.Client.prototype.query;
-      pg.Client.prototype.query = new Proxy(original, {
-        apply(query, client, args) {
-          const text = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
-          if (/\bfrom\s+base\.cm__shops\b/i.test(text)) shopQueries++;
-          return Reflect.apply(query, client, args);
-        },
-      });
-      try {
-        await getJson(path);
-      } finally {
-        pg.Client.prototype.query = original;
-      }
+      await withPgQuerySpy(
+        (text) => { if (/\bfrom\s+base\.cm__shops\b/i.test(text)) shopQueries++; },
+        () => getJson(path),
+      );
       return shopQueries;
     };
 

@@ -1,6 +1,3 @@
-// Storefront @inContext directive variable default values: when a directive argument is a GraphQL variable
-// with a default value and the request omits that variable, execution must use the default value (while
-// explicit overrides and explicit null follow GraphQL coercion rules).
 import assert from "node:assert/strict";
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";

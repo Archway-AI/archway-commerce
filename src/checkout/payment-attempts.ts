@@ -9,7 +9,7 @@ import { and, count, eq } from "drizzle-orm";
 import type { Tx } from "../db/client.ts";
 import { checkouts, orders, outbox, paymentAttempts } from "../db/schema.ts";
 import { assertStripeRoute, routeColumns } from "../payments/events.ts";
-import { lockCartOf } from "./orders.ts";
+import { lockCartOf, paymentIntentCheckoutIdOf } from "./orders.ts";
 import type { EventCtx } from "./orders.ts";
 import { releaseCheckout } from "./release.ts";
 
@@ -23,15 +23,13 @@ export type PaymentIntentLike = {
   last_payment_error?: { code?: string | null; decline_code?: string | null; message?: string | null } | null;
 };
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /** A payment intent no new attempt can be made on: Stripe has cancelled it. Any other state is the shopper's to retry. */
 export const isTerminal = (intent: PaymentIntentLike): boolean => intent.status === "canceled";
 
 export async function applyPaymentFailed(tx: Tx, ctx: EventCtx, intent: PaymentIntentLike): Promise<void> {
   const { orgId } = ctx;
-  const checkoutId = intent.metadata?.org_id === orgId ? intent.metadata.checkout_id : undefined;
-  if (!checkoutId || !UUID.test(checkoutId) || !(await lockCartOf(tx, orgId, checkoutId))) return; // another app's payment, or one this database never made
+  const checkoutId = paymentIntentCheckoutIdOf(orgId, intent);
+  if (!checkoutId || !(await lockCartOf(tx, orgId, checkoutId))) return; // another app's payment, or one this database never made
 
   const [checkout] = await tx.select().from(checkouts).where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId))).for("update");
   await assertStripeRoute(tx, orgId, checkout, ctx.route);

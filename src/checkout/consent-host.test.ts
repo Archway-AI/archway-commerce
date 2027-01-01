@@ -88,17 +88,14 @@ describe("the checkout boxes and the request's host", () => {
       checkoutHandle: randomBytes(32).toString("hex"),
     });
 
-    // Foreign verified domain is rejected.
     assert.equal((await post("a.shop.test", `/checkouts/cn/${token}`, { sessionId, acceptsMarketing: true })).status, 404);
     assert.equal(await setMarketingChoice(t.db, token, "CS_WRONG_SESSION", true, b.orgId), false);
 
-    // Marketing consent succeeds through both HTTP route and direct helper, updating checkout and cart.
     assert.equal((await post("b.shop.test", `/checkouts/cn/${token}`, { sessionId, acceptsMarketing: true })).status, 204);
     assert.deepEqual(await attributes(checkoutId), [{ key: MARKETING_KEY, value: "true" }]);
     const [cartAfterConsent] = await t.db.select({ a: carts.attributes }).from(carts).where(and(eq(carts.orgId, b.orgId), eq(carts.id, cartId)));
     assert.deepEqual(cartAfterConsent.a, [{ key: MARKETING_KEY, value: "true" }]);
 
-    // Optional phone is refused when shippingPhone is not OPTIONAL, then saved and cleared when OPTIONAL.
     assert.equal(await setPagePhone(t.db, token, sessionId, "+1 416 555 0199", b.orgId), "refused");
     await t.db.insert(checkoutSettings).values({ orgId: b.orgId, shippingPhone: "OPTIONAL" })
       .onConflictDoUpdate({ target: checkoutSettings.orgId, set: { shippingPhone: "OPTIONAL" } });

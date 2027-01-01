@@ -105,20 +105,16 @@ describe("REST /admin/api/2026-10/webhooks", () => {
     assert.equal(del1.status, 200, JSON.stringify(del1.json));
     assert.deepEqual(del1.json, {});
 
-    // Retrying the same DELETE with the same Idempotency-Key after deletion must replay 200 {}.
     const delReplay = await restWithHeaders("DELETE", `/webhooks/${firstId}.json`, { "idempotency-key": key });
     assert.equal(delReplay.status, 200, JSON.stringify(delReplay.json));
     assert.deepEqual(delReplay.json, {});
 
-    // Deleting the already-deleted webhook without a matching key returns 404.
     const delFreshKey = await restWithHeaders("DELETE", `/webhooks/${firstId}.json`, { "idempotency-key": "rest-webhook-delete-fresh-key" });
     assert.equal(delFreshKey.status, 404, JSON.stringify(delFreshKey.json));
 
-    // Reusing the prior Idempotency-Key to delete a different existing webhook is rejected with 422 (idempotency conflict).
     const delConflict = await restWithHeaders("DELETE", `/webhooks/${secondId}.json`, { "idempotency-key": key });
     assert.equal(delConflict.status, 422, JSON.stringify(delConflict.json));
 
-    // App-owned webhook DELETE also replays 200 {} with the same Idempotency-Key.
     const app = await s.ok("POST", "/apps", { title: "Replay App", kind: "custom", scopes: ["read_products"] }, 201);
     const appToken = (await s.ok("POST", `/apps/${app.app.id}/install`, {})).accessToken as string;
     const appHook = await restWithHeaders("POST", "/webhooks.json", {}, { webhook: { topic: "products/create", address: "https://app.example.com/app-replay", format: "json" } }, appToken);
@@ -136,5 +132,41 @@ describe("REST /admin/api/2026-10/webhooks", () => {
 
     const appDelAfter = await restWithHeaders("DELETE", `/webhooks/${appHookId}.json`, {}, undefined, appToken);
     assert.equal(appDelAfter.status, 404, JSON.stringify(appDelAfter.json));
+  });
+
+  test("DELETE returns 404 for non-Shopify-enum shop subscriptions while preserving normal DELETE and idempotent replay", async () => {
+    const restWithHeaders = async (method: string, path: string, headers: Record<string, string>) => {
+      const res = await s.app.request(`/admin/api/2026-10${path}`, {
+        method,
+        headers: { "x-shopify-access-token": ADMIN_TOKEN, "content-type": "application/json", ...headers },
+      });
+      return { status: res.status, json: (await res.json()) as Json };
+    };
+
+    const nonEnum = await s.ok("POST", "/webhooks", {
+      topic: "BLOGS_CREATE",
+      webhookSubscription: { callbackUrl: "https://app.example.com/non-shopify-enum" },
+    }, 201);
+    const nonEnumLegacyId = String(nonEnum.webhookSubscription.id).split("/").pop()!;
+
+    assert.equal((await rest("GET", `/webhooks/${nonEnumLegacyId}.json`)).status, 404);
+    assert.equal((await rest("DELETE", `/webhooks/${nonEnumLegacyId}.json`)).status, 404);
+    assert.equal((await restWithHeaders("DELETE", `/webhooks/${nonEnumLegacyId}.json`, { "idempotency-key": "non-enum-del-key" })).status, 404);
+    assert.equal((await s.admin("GET", `/webhooks/${nonEnumLegacyId}`)).status, 200);
+
+    const normal = await rest("POST", "/webhooks.json", { webhook: { topic: "orders/paid", address: "https://app.example.com/normal-del", format: "json" } });
+    assert.equal(normal.status, 201, JSON.stringify(normal.json));
+    const normalId = normal.json.webhook.id as number;
+    const key = "rest-normal-delete-replay-key";
+    const deleted = await restWithHeaders("DELETE", `/webhooks/${normalId}.json`, { "idempotency-key": key });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.json));
+    assert.deepEqual(deleted.json, {});
+
+    const replayed = await restWithHeaders("DELETE", `/webhooks/${normalId}.json`, { "idempotency-key": key });
+    assert.equal(replayed.status, 200, JSON.stringify(replayed.json));
+    assert.deepEqual(replayed.json, {});
+
+    assert.equal((await restWithHeaders("DELETE", `/webhooks/${nonEnumLegacyId}.json`, { "idempotency-key": key })).status, 404);
+    assert.equal((await s.admin("GET", `/webhooks/${nonEnumLegacyId}`)).status, 200);
   });
 });

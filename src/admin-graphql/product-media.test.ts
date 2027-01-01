@@ -124,19 +124,16 @@ describe("product media through Admin GraphQL", () => {
     await s.db.delete(govPolicy);
     const { id, a, b, c } = await create("dual-errors");
 
-    // Success path: both mediaUserErrors and deprecated userErrors must be non-null empty arrays.
     const ok = await call(reorderBoth, { id, moves: [{ id: c.id, newPosition: "0" }] });
     assert.equal(ok.job.done, true);
     assert.deepEqual(ok.mediaUserErrors, []);
     assert.deepEqual(ok.userErrors, []);
 
-    // Validation/write error path: both error arrays populated with the same error.
     const invalid = await call(reorderBoth, { id, moves: [{ id: b.id.replace("MediaImage", "Video"), newPosition: "0" }] });
     assert.equal(invalid.job, null);
     assert.equal(invalid.mediaUserErrors[0].code, "MEDIA_DOES_NOT_EXIST_ON_PRODUCT");
     assert.deepEqual(invalid.userErrors, [{ field: invalid.mediaUserErrors[0].field, message: invalid.mediaUserErrors[0].message }]);
 
-    // Governance error path (pending approval): both error arrays populated without GraphQL nullability errors.
     await s.db.insert(govPolicy).values({ orgId: s.orgId, rules: { "cm.product_media.set": { level: 1, twoPeople: true } } });
     const pending = await call(reorderBoth, { id, moves: [{ id: a.id, newPosition: "0" }] });
     assert.equal(pending.job, null);

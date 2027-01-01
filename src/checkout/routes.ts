@@ -631,6 +631,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const paymentMethod = order.capturedMinor > 0n || (order.paymentProvider && order.paymentProvider !== "stripe" && order.authorizedMinor > 0n)
           ? await orderPaymentMethod(db, deps.stripe, order) : null;
         const giftCards = read.giftPayments;
+        const storeCreditMinor = read.storeCreditPaidMinor;
         // A card's full code shows for a day after it was issued, then only its last characters: the page needs no sign-in, and a code is money.
         // A held order shows none: its cards are void until a person releases the hold (src/giftcards/products.ts).
         const purchasedGiftCards = order.holdReason !== null ? [] : read.boughtCards
@@ -643,6 +644,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         return c.html(thanksPage({
           ...order,
           ...shopperPrices(order),
+          storeCreditMinor,
           purchasedGiftCards,
           downloads: await buyerLinks(db, order, deps.statusLinkSecret, deps.publicUrl),
           refundPending: state.refundPending,

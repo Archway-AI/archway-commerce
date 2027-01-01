@@ -1,39 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
 import { describe, test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { mockShop } from "../content/test-support.ts";
+import { measureEagerModules } from "../ops/module-graph-test-support.ts";
 import { findSubscription, sendTestNotification } from "./webhooks.ts";
 import type { EventsConfig } from "./webhooks.ts";
 
-const REPO_ROOT = resolve(import.meta.dirname, "../..");
-
 describe("events/webhooks lazy Shopify samples loading", () => {
   test("importing src/events/webhooks.ts does not eagerly load src/events/shopify/samples.ts", () => {
-    const entryUrl = pathToFileURL(resolve(REPO_ROOT, "src/events/webhooks.ts")).href;
-    const script = `
-      import { registerHooks } from "node:module";
-      const loaded = new Set();
-      registerHooks({
-        load(url, context, nextLoad) {
-          const marker = "/src/";
-          const idx = url.indexOf(marker);
-          if (idx !== -1 && url.endsWith(".ts")) {
-            loaded.add(url.slice(idx + marker.length));
-          }
-          return nextLoad(url, context);
-        },
-      });
-      await import(${JSON.stringify(entryUrl)});
-      process.stdout.write(JSON.stringify({ hasSamples: loaded.has("events/shopify/samples.ts") }));
-    `;
-    const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    const out = JSON.parse(stdout) as { hasSamples: boolean };
-    assert.equal(out.hasSamples, false, "events/webhooks.ts must not eagerly import events/shopify/samples.ts");
+    const loaded = measureEagerModules("src/events/webhooks.ts");
+    assert.equal(loaded.includes("events/shopify/samples.ts"), false, "events/webhooks.ts must not eagerly import events/shopify/samples.ts");
   });
 
   test("sendTestNotification lazily loads Shopify sample payloads for shopify_v1 subscriptions", async (t) => {

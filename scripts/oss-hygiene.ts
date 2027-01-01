@@ -254,30 +254,6 @@ export function readTrackedFiles(rootDir: string): RepoFile[] {
   });
 }
 
-/** readTrackedFiles with up to `concurrency` reads in flight. Same files, same order. */
-export async function readTrackedFilesConcurrently(rootDir: string, concurrency = 64): Promise<RepoFile[]> {
-  const paths = trackedPaths(rootDir);
-  const files = new Array<RepoFile>(paths.length);
-  let next = 0;
-  const reader = async (): Promise<void> => {
-    while (next < paths.length) {
-      const index = next++;
-      const relPath = paths[index];
-      let buf: Buffer | null = null;
-      if (!isBinaryPath(relPath)) {
-        try {
-          buf = await readFile(join(rootDir, relPath));
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-      }
-      files[index] = repoFile(relPath, buf);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, reader));
-  return files;
-}
-
 function checkManifestLicense(filePath: string, text: string): string | null {
   const name = basename(filePath);
   if (name === "package.json") {
@@ -445,7 +421,7 @@ export function findSdlProse(sdl: string): string[] {
  * What the checks learn from one file's text, before allow-lists, skipSelf or other files apply. It depends only on the path and the text, so a
  * cache can keep it per file.
  */
-export type FileFacts = {
+type FileFacts = {
   /** The file was read as text (not binary, not missing, no NUL byte in its first 8 KiB). */
   text: boolean;
   manifest?: string;
@@ -459,7 +435,7 @@ export type FileFacts = {
 };
 
 /** The facts of `file`. `blocked` is its blocked-token result when already known; otherwise the text is scanned here. */
-export function fileFacts(file: RepoFile, blockedTokenHashes: ReadonlySet<string>, clean: CleanCache, blocked?: BlockedTokenHit | null): FileFacts {
+function fileFacts(file: RepoFile, blockedTokenHashes: ReadonlySet<string>, clean: CleanCache, blocked?: BlockedTokenHit | null): FileFacts {
   if (file.text === undefined) return { text: false };
   const { path, text } = file;
   const facts: FileFacts = { text: true };
@@ -495,7 +471,7 @@ export function fileFacts(file: RepoFile, blockedTokenHashes: ReadonlySet<string
  * The violations of the files with these facts, in file order. `carriedWhole(path)` says whether an applied migration carries that file's whole
  * text, which excuses its internal tags; it is asked only for files that have some.
  */
-export function violationsFromFacts(
+function violationsFromFacts(
   files: ReadonlyArray<readonly [string, FileFacts]>,
   allowlists: AllowLists,
   skipSelf: boolean,
@@ -624,7 +600,7 @@ export function findStaleAllowEntries(
 }
 
 
-export const CACHE_PATH = "node_modules/.cache/archway-oss-hygiene.json";
+const CACHE_PATH = "node_modules/.cache/archway-oss-hygiene.json";
 /** A file changed this close to the start of a run may have changed while it was read (some file systems keep mtimes to the second). */
 export const MTIME_SLACK_MS = 2000;
 
@@ -744,7 +720,7 @@ export async function checkRepository(root: string, options: RunOptions = {}): P
  * The command line: the exit code. --no-cache reads every file; --workers=N caps the blocked-token
  * scan threads (run-guardrails leaves the cores to the TypeScript checker that runs beside it).
  */
-export async function main(argv: readonly string[]): Promise<number> {
+async function main(argv: readonly string[]): Promise<number> {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const workersArg = argv.find((arg) => arg.startsWith("--workers="));
   const workers = workersArg === undefined ? undefined : Number(workersArg.slice("--workers=".length));

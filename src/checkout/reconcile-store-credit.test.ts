@@ -1,39 +1,20 @@
-// Stripe reconciliation parity for store credit tenders (alongside gift cards):
-// loadOrderRecords and reconcileWindow count store_credit sales in giftCaptured,
-// add checkouts.storeCreditMinor into giftApplied, and subtract store_credit refunds
-// from refundedMinor so store-credit orders reconcile cleanly with zero false findings.
 import assert from "node:assert/strict";
-import { randomUUID, randomUUIDv7 } from "node:crypto";
+import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { writeCart } from "../cart/cart.ts";
-import { issueTokens } from "../customer/store.ts";
 import { withTx } from "../db/client.ts";
-import { carts, checkouts, customerAccountClients, orders, shippingRates, shippingZones } from "../db/schema.ts";
+import { carts, checkouts, orders, shippingRates, shippingZones } from "../db/schema.ts";
 import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { loadOrderRecords, reconcileWindow } from "./reconcile-run.ts";
-import { deliver, sessionObject, stripeEvent } from "./test-support.ts";
+import { deliver, sessionObject, signedInCustomer, stripeEvent } from "./test-support.ts";
 
 const OTTAWA = { country: "CA", address1: "12 Old St", city: "Ottawa", province: "ON", zip: "K1A 0B1" };
 const TAG = { archway_env: "test", archway_host: "archway.test" };
 const nowSec = () => Math.floor(Date.now() / 1000);
 
-async function signedInCustomer(w: OrderWorld, email: string) {
-  const created = await w.ok("POST", "/customers", { email, firstName: "Ada", lastName: "Lovelace" }, 201);
-  const customerId = created.id as string;
-  const clientId = `reconcile-sc-${randomUUID()}`;
-  await w.db.insert(customerAccountClients).values({
-    orgId: w.shop.orgId,
-    id: randomUUIDv7(),
-    clientId,
-    redirectUris: ["https://store.example.test/callback"],
-  });
-  const tokens = await withTx(w.db, (tx) => issueTokens(tx, w.shop.orgId, customerId, clientId, new Date(), "openid email customer-account-api:full", randomUUID()));
-  return { customerId, accessToken: tokens.accessToken };
-}
-
-describe("Stripe reconciliation store_credit parity", () => {
+describe("Stripe reconciliation with store credit", () => {
   let w: OrderWorld;
 
   before(async () => {
@@ -106,7 +87,6 @@ describe("Stripe reconciliation store_credit parity", () => {
     assert.equal(clean.orders, 1);
     assert.deepEqual(clean.differences, []);
 
-    // Refund 1800n (1500n store credit + 300n Stripe): store_credit refund must be excluded from Stripe refundedMinor.
     const refundRes = await w.ok("POST", `/orders/${order.number}/refunds`, { amountMinor: 1800, reason: "partial return" }, 201);
     assert.ok(refundRes.allocation.some((a: { tender: string; amountMinor: string }) => a.tender === "store_credit" && a.amountMinor === "1500"));
     const stripeRefund = w.stripe.refundCalls.at(-1)!;
@@ -123,7 +103,6 @@ describe("Stripe reconciliation store_credit parity", () => {
     const afterClean = await reconcileWindow(w.db, w.stripe, { orgId: w.shop.orgId, since: now - 3600, until: now + 3600, env: "test", host: "archway.test" });
     assert.deepEqual(afterClean.differences, []);
 
-    // A genuine Stripe capture mismatch on the same store-credit order is still detected.
     w.stripe.listedCharges = w.stripe.listedCharges.map((c) => ((c as { id: string }).id === chargeId ? { ...(c as Record<string, unknown>), amount_captured: stripeDue - 100 } : c));
     const mismatch = await reconcileWindow(w.db, w.stripe, { orgId: w.shop.orgId, since: now - 3600, until: now + 3600, env: "test", host: "archway.test" });
     assert.ok(mismatch.differences.some((d) => d.kind === "captured" && d.ref.includes(chargeId)));

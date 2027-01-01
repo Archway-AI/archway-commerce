@@ -70,7 +70,7 @@ type ProductEditorMeta = {
 export async function loadProductEditorMeta(session: SessionData, productId?: string): Promise<ProductEditorMeta> {
   const path = "/products?fields=editor_meta" + (productId ? `&productId=${encodeURIComponent(productId)}` : "");
   const res = await engineOrgFetch<ProductEditorMeta | ProductListResponse>(session, path);
-  if (!res.ok || !res.data) return { vendors: [], productTypes: [], prev: null, next: null };
+  if (!res.ok) return { vendors: [], productTypes: [], prev: null, next: null };
   if (!("products" in res.data)) return res.data;
 
   // Older engines ignore fields. Reuse the returned page without a second request.

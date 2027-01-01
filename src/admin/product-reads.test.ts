@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID, randomUUIDv7 } from "node:crypto";
 import { test } from "node:test";
 import { eq } from "drizzle-orm";
-import pg from "pg";
+import type pg from "pg";
 import { seedShop, testDatabase } from "../checkout/test-support.ts";
+import { withPgQuerySpy } from "../db/rls-test-support.ts";
 import { govKeys, inventoryAdjustments, inventoryLevels, locations, media, products, shopDomains, shops, taxonomyCategories, variants } from "../db/schema.ts";
 import { ADMIN_SESSION_HEADER } from "../governance/auth.ts";
 import { createKey, revokeKey } from "../governance/keys.ts";
@@ -39,49 +40,39 @@ async function checkProductRead(run: () => Response | Promise<Response>, maxQuer
   const outside = new Set<string>();
   const tables = new Set<string>();
   let reader: pg.Client | undefined;
-  const original = pg.Client.prototype.query;
-  pg.Client.prototype.query = new Proxy(original, {
-    apply(query, client, args) {
-      const text = typeof args[0] === "string" ? args[0] : args[0].text;
-      if (/^begin\s+read only/i.test(text)) {
-        transactions++;
-        reader = client;
+  const response = await withPgQuerySpy((text, client) => {
+    if (/^begin\s+read only/i.test(text)) {
+      transactions++;
+      reader = client;
+    }
+    if (/^(commit|rollback)/i.test(text)) reader = undefined;
+    if (text.includes("cm__gov_keys")) keys++;
+    if (text.includes("cm__shop_settings")) settings++;
+    if (text.includes("cm__gov_keys") || text.includes("cm__shop_settings")) {
+      assert.equal(reader === client, true);
+      routingTransactions.add(transactions);
+    }
+    if (/cm__(products|variants|media|inventory_levels)\b/.test(text)) {
+      reads++;
+      productTransactions.add(transactions);
+    }
+    for (const table of ["products", "variants", "media", "inventory_levels"]) {
+      if (text.includes("cm__" + table)) {
+        tables.add(table);
+        if (client !== reader) outside.add(table);
       }
-      if (/^(commit|rollback)/i.test(text)) reader = undefined;
-      if (text.includes("cm__gov_keys")) keys++;
-      if (text.includes("cm__shop_settings")) settings++;
-      if (text.includes("cm__gov_keys") || text.includes("cm__shop_settings")) {
-        assert.equal(reader === client, true);
-        routingTransactions.add(transactions);
-      }
-      if (/cm__(products|variants|media|inventory_levels)\b/.test(text)) {
-        reads++;
-        productTransactions.add(transactions);
-      }
-      for (const table of ["products", "variants", "media", "inventory_levels"]) {
-        if (text.includes("cm__" + table)) {
-          tables.add(table);
-          if (client !== reader) outside.add(table);
-        }
-      }
-      return Reflect.apply(query, client, args);
-    },
-  });
-  try {
-    const response = await run();
-    assert.equal(response.status, 200);
-    assert.equal(keys, 1);
-    assert.equal(settings, 1);
-    assert.equal(routingTransactions.size, 1);
-    assert.equal(productTransactions.size, 1);
-    assert.equal(tables.size, 4);
-    assert.equal(outside.size, 0);
-    assert.ok(!reader);
-    if (maxQueries !== undefined) assert.ok(reads > 0 && reads <= maxQueries);
-    return response.json();
-  } finally {
-    pg.Client.prototype.query = original;
-  }
+    }
+  }, run);
+  assert.equal(response.status, 200);
+  assert.equal(keys, 1);
+  assert.equal(settings, 1);
+  assert.equal(routingTransactions.size, 1);
+  assert.equal(productTransactions.size, 1);
+  assert.equal(tables.size, 4);
+  assert.equal(outside.size, 0);
+  assert.ok(!reader);
+  if (maxQueries !== undefined) assert.ok(reads > 0 && reads <= maxQueries);
+  return response.json();
 }
 
 test("routed Admin product reads check the key once per request and bind one transaction per page", async (t) => {
@@ -239,26 +230,14 @@ test("GET /products?fields=editor_meta returns distinct vendors/productTypes and
   const get = (path: string) =>
     app.request(`/admin/v1/orgs/${orgId}/${path}`, { headers: { authorization: "Bearer " + staff.key } });
 
-  // Without productId: 2 distinct queries on products, 0 queries on variants/media/inventory_levels, prev/next null.
   let productQueries = 0;
   let heavyQueries = 0;
-  const original = pg.Client.prototype.query;
-  pg.Client.prototype.query = new Proxy(original, {
-    apply(query, client, args) {
-      const text = typeof args[0] === "string" ? args[0] : args[0]?.text ?? "";
-      if (/\bcm__products\b/.test(text)) productQueries++;
-      if (/\bcm__(variants|media|inventory_levels)\b/.test(text)) heavyQueries++;
-      return Reflect.apply(query, client, args);
-    },
-  });
-  let baseMeta: unknown;
-  try {
-    const res = await get("products?fields=editor_meta");
-    assert.equal(res.status, 200);
-    baseMeta = await res.json();
-  } finally {
-    pg.Client.prototype.query = original;
-  }
+  const res = await withPgQuerySpy((text) => {
+    if (/\bcm__products\b/.test(text)) productQueries++;
+    if (/\bcm__(variants|media|inventory_levels)\b/.test(text)) heavyQueries++;
+  }, () => get("products?fields=editor_meta"));
+  assert.equal(res.status, 200);
+  const baseMeta = await res.json();
   assert.equal(productQueries, 2);
   assert.equal(heavyQueries, 0);
   assert.deepEqual(baseMeta, {
@@ -268,7 +247,6 @@ test("GET /products?fields=editor_meta returns distinct vendors/productTypes and
     next: null,
   });
 
-  // Order in created_at DESC, id DESC is: [idNewest, idB, idA, tee]
   const atNewest = await (await get(`products?fields=editor_meta&productId=${idNewest}`)).json();
   assert.deepEqual(atNewest.prev, null);
   assert.deepEqual(atNewest.next, { id: idB, title: "Tied B" });
@@ -285,13 +263,11 @@ test("GET /products?fields=editor_meta returns distinct vendors/productTypes and
   assert.deepEqual(atOldest.prev, { id: idA, title: "Tied A" });
   assert.deepEqual(atOldest.next, null);
 
-  // Unknown or foreign productId yields null neighbors without leaking other orgs.
   const atForeign = await (await get(`products?fields=editor_meta&productId=${otherProdId}`)).json();
   assert.deepEqual(atForeign.prev, null);
   assert.deepEqual(atForeign.next, null);
   assert.deepEqual(atForeign.vendors, ["Alpha Supply", "Beta Co"]);
 
-  // Validation on fields and productId.
   assert.equal((await get("products?fields=unknown")).status, 400);
   assert.equal((await get("products?fields=editor_meta&productId=not-a-uuid")).status, 400);
 });

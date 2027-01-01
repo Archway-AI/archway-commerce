@@ -10,17 +10,10 @@ import { shopImageUrl } from "../fulfillment/slip-html.ts";
 import { html } from "../http/html.ts";
 import { addressLines, mailingAddress } from "./address.ts";
 import { currentTotal } from "./edit.ts";
+import { parseOrderRef, type ParsedOrderRef } from "./holds.ts";
 import { linePrice, orderPrices, shownTaxesIncluded } from "./imported-refunds.ts";
 
 export const MAX_INVOICES = 50;
-
-type ParsedOrderRef = { kind: "number"; value: number } | { kind: "legacy"; value: bigint } | { kind: "id"; value: string };
-const parseOrderRef = (ref: string): ParsedOrderRef => {
-  if (/^\d{1,9}$/.test(ref)) return { kind: "number", value: Number(ref) };
-  if (/^\d{10,18}$/.test(ref)) return { kind: "legacy", value: BigInt(ref) };
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref)) return { kind: "id", value: ref.toLowerCase() };
-  throw new WriteError(404, "order not found");
-};
 
 // A single snapshot keeps the transaction list consistent with captured and refunded totals.
 export async function invoicesOf(db: Db, orgId: string, refs: string[], pii: boolean, origins: readonly string[]) {
@@ -34,7 +27,11 @@ export async function invoicesOf(db: Db, orgId: string, refs: string[], pii: boo
       name: store.name, logoUrl: shopImageUrl(store.logo ?? "", { orgId, origins }),
       email: pii ? store.contact ?? store.email : null, address: pii ? mailingAddress(store.address) : null,
     };
-    const parsedRefs = refs.map(parseOrderRef);
+    const parsedRefs = refs.map((ref) => {
+      const parsed = parseOrderRef(ref);
+      if (!parsed) throw new WriteError(404, "order not found");
+      return parsed;
+    });
     const numbers = [...new Set(parsedRefs.filter((r): r is Extract<ParsedOrderRef, { kind: "number" }> => r.kind === "number").map((r) => r.value))];
     const legacyIds = [...new Set(parsedRefs.filter((r): r is Extract<ParsedOrderRef, { kind: "legacy" }> => r.kind === "legacy").map((r) => r.value))];
     const uuids = [...new Set(parsedRefs.filter((r): r is Extract<ParsedOrderRef, { kind: "id" }> => r.kind === "id").map((r) => r.value))];

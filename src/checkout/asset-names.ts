@@ -1,4 +1,4 @@
-// The checkout pages' own scripts and stylesheet, read once at start-up from ./assets, and the content-hashed names the pages use for the two
+// The checkout pages' own scripts and stylesheet, read lazily on first access from ./assets, and the content-hashed names the pages use for the two
 // that every checkout page loads. A hashed name is cached for good (routes.ts): new bytes get a new name, so a release never serves a stale
 // stylesheet. checkout.js's name covers the modules it imports, which keep their plain names and short cache, and the provider adapters it may
 // load (providers/*.js), which also have hashed names of their own: the page names its adapter's (PROVIDER_ADAPTERS), so a browser fetches

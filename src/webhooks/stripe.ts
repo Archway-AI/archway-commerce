@@ -10,7 +10,7 @@ import type { Context } from "hono";
 import type { CheckoutDeps } from "../checkout/config.ts";
 import { applyDispute, disputedOrder } from "../checkout/disputes.ts";
 import type { DisputeObject } from "../checkout/disputes.ts";
-import { applyEarlyRefunds, applyRefund, applyRefundUpdate, chargeIsOurs, checkoutIdOf, ensureOrder, lockCartOf, noteCharge, paymentIntentOf, requestSiblingClosureIfPaid, sessionBuyerEmail, sessionSettlement, settlePayment } from "../checkout/orders.ts";
+import { applyEarlyRefunds, applyRefund, applyRefundUpdate, chargeIsOurs, checkoutIdOf, ensureOrder, lockCartOf, lockCheckoutCustomers, noteCharge, paymentIntentCheckoutIdOf, paymentIntentOf, requestSiblingClosureIfPaid, sessionBuyerEmail, sessionSettlement, settlePayment } from "../checkout/orders.ts";
 import { CLOSE_BUDGET_MS, closeWithinBudget } from "../checkout/close.ts";
 import { dropCoupon } from "../checkout/coupon.ts";
 import { afterEvent } from "../checkout/tax-sale.ts";
@@ -773,10 +773,19 @@ function canCreateCheckoutOrder(event: StripeEvent): boolean {
   return event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded" || event.type === "checkout.session.async_payment_failed";
 }
 
-/** The events that take a cart or make an order, and the customer each one names: a session's buyer, a renewal invoice's contract owner. An expired session takes its event row and then the cart, and an erasure holds the cart and then updates the stored events of the buyer. */
+const CHECKOUT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The events that take a cart or make an order, and the customer each one names: a session's buyer and store-credit holder, a payment intent's store-credit holder, or a renewal invoice's contract owner. */
 async function lockBuyerOf(tx: Tx, orgId: string, event: StripeEvent): Promise<void> {
   if (canCreateCheckoutOrder(event) || event.type === "checkout.session.expired") {
-    await lockHolders(tx, orgId, { emails: [sessionBuyerEmail(event.data.object as unknown as SessionLike)] });
+    const session = event.data.object as unknown as SessionLike;
+    const checkoutId = checkoutIdOf(orgId, session);
+    const buyerEmail = sessionBuyerEmail(session);
+    if (checkoutId && CHECKOUT_UUID.test(checkoutId)) await lockCheckoutCustomers(tx, orgId, checkoutId, buyerEmail);
+    else await lockHolders(tx, orgId, { emails: [buyerEmail] });
+  } else if (event.type === "payment_intent.payment_failed" || event.type === "payment_intent.canceled" || event.type === "payment_intent.succeeded") {
+    const checkoutId = paymentIntentCheckoutIdOf(orgId, event.data.object as unknown as PaymentIntentLike);
+    if (checkoutId) await lockCheckoutCustomers(tx, orgId, checkoutId, null);
   } else if (event.type === "invoice.paid") {
     const invoice = event.data.object as unknown as InvoiceLike;
     const subscriptionId = invoiceSubscription(invoice);

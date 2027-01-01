@@ -204,7 +204,7 @@ export const appMutationResolvers: Record<string, Resolver> = {
     return { webhookSubscription: updated ? subscriptionNode(updated) : null, userErrors: [] };
   },
 
-  webhookSubscriptionDelete: async (_p, { id }: { id: string }, ctx) => {
+  webhookSubscriptionDelete: async (_p, { id, rest }: { id: string; rest?: boolean }, ctx) => {
     const app = ctx.credential.app;
     const action = app ? "cm.app.webhook_unsubscribe" : "cm.webhook.unsubscribe";
     const prior = await findPriorGovRequest(ctx, action);
@@ -224,7 +224,7 @@ export const appMutationResolvers: Record<string, Resolver> = {
       }
     }
     const row = await findVisibleSubscription(ctx.db, ctx.orgId, id, app?.installationId);
-    if (!row) {
+    if (!row || (rest && !representable(row, true))) {
       return { deletedWebhookSubscriptionId: null, userErrors: [{ field: ["id"], message: "Webhook subscription does not exist", code: "NOT_FOUND" }] };
     }
     const deletedId = adminGid("WebhookSubscription", row.legacyId);

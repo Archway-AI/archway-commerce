@@ -40,7 +40,6 @@ import { ArchiveOrderPanel, CancelPanel, CommentBox, FulfillActions, FulfillPane
 export const metadata: Metadata = { title: "Order detail" };
 export const dynamic = "force-dynamic";
 
-// Start ID- and status-dependent reads as soon as the order resolves, independently of the other panels.
 async function loadOrderDetails(session: SessionData, id: string) {
   const res = await engineOrgFetch<OrderDetailResponse>(session, `/orders/${encodeURIComponent(id)}`);
   if (!res.ok) return res;

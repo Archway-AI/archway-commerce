@@ -238,15 +238,11 @@ describe("content-hashed checkout assets", () => {
       `,
     ], { encoding: "utf8" }).trim();
     const result = JSON.parse(out);
-    // Importing asset-names.ts executes zero SHA-256 hashes and skips the 20 ASSETS + STRIPE_ENTRY file reads.
     assert.equal(result.afterImport.hashes, 0);
     assert.deepEqual(result.afterImport.reads.filter((f: string) => f !== "pixel-runtime.js"), []);
-    // First assetUrl initializes the 19 ASSETS files + 17 hashes (hosted-card + 16 COVERS) once.
     assert.equal(result.afterFirstAssetUrl.readCount - result.afterImport.reads.length, 19);
     assert.equal(result.afterFirstAssetUrl.hashes, 17);
-    // Subsequent assetUrl / isCurrentHash / compressedAsset (non-Stripe) reuse cached reads and hashes.
     assert.deepEqual(result.afterCachedCalls, result.afterFirstAssetUrl);
-    // First STRIPE_ENTRY access lazily reads checkout-stripe.js (1 read) and hashes it (1 hash).
     assert.equal(result.afterStripeEntry.readCount - result.afterCachedCalls.readCount, 1);
     assert.equal(result.afterStripeEntry.hashes - result.afterCachedCalls.hashes, 1);
     assert.match(result.url1, /^\/checkout-assets\/checkout\.[0-9a-f]{12}\.js$/);
