@@ -15,6 +15,14 @@ export type ApprovalExecutionView = {
   finished: boolean;
 };
 
+/** Approval and settlement are separate. A split refund can fail after one tender succeeded. */
+export function refundFailure(approval: ApprovalItem): string {
+  const decision = approval.approval === "person" ? "Approval saved. "
+    : approval.approval === "policy" ? "Approved by policy. "
+    : approval.approval === "self_owner" ? "Owner approval saved. " : "";
+  return decision + "Refund failed. Part may have gone through. Check the order before refunding again.";
+}
+
 /** Maps a POST /approvals/:id/{approve|reject|execute} response to UI feedback and any one-time values to display once. */
 export function interpretApprovalExecution(
   action: "approve" | "reject" | "execute",
@@ -40,7 +48,7 @@ export function interpretApprovalExecution(
   const storedBody = onceFields && result?.body && typeof result.body === "object"
     ? Object.fromEntries(Object.entries(result.body).filter(([field]) => !onceFields.includes(field)))
     : null;
-  const summary = summarizeResultBody(isRefund ? result?.body : storedBody);
+  const summary = summarizeResultBody(isRefund ? result?.body : storedBody, isRefund);
 
   if (action === "reject") {
     return {
@@ -53,11 +61,12 @@ export function interpretApprovalExecution(
 
   if (approval?.status === "failed") {
     const outcomeError = approval.outcome && "ok" in approval.outcome && !approval.outcome.ok ? approval.outcome.error : null;
-    const message = summary.error ?? outcomeError ?? (action === "approve" ? "Request approved, but execution failed." : "The request failed.");
+    const error = summary.error ?? (isRefund ? outcomeError?.trim() : outcomeError);
+    const fallback = action === "approve" ? "Request approved, but execution failed." : "The request failed.";
     return {
-      feedback: { kind: "error", message },
+      feedback: { kind: "error", message: isRefund ? error || refundFailure(approval) : error ?? fallback },
       onceValues,
-      summaryRows: summary.rows,
+      summaryRows: isRefund && error ? [{ label: "Refund result", value: refundFailure(approval) }, ...summary.rows] : summary.rows,
       finished: true,
     };
   }
@@ -67,7 +76,9 @@ export function interpretApprovalExecution(
     return {
       feedback: {
         kind: "unknown",
-        message: reason ? `Outcome is still unknown: ${reason}` : "Outcome is still unknown. Try finishing again.",
+        message: isRefund
+          ? ["Outcome unknown. Do not refund again until it settles.", reason].filter(Boolean).join(" ")
+          : reason ? `Outcome is still unknown: ${reason}` : "Outcome is still unknown. Try finishing again.",
       },
       onceValues,
       summaryRows: summary.rows,

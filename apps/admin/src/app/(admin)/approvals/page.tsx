@@ -36,7 +36,7 @@ export default async function ApprovalsPage({ searchParams }: { searchParams: Pr
   const { prevHref, nextHref } = pageHrefs("/approvals", params, paged.nextCursor);
 
   const rows: IndexRow[] = paged.items.map((item) => {
-    const amount = item.movesMoney && item.action === "cm.payment.refund" ? formatApprovalAmount(item) : null;
+    const amount = item.movesMoney && item.action === "cm.payment.refund" ? formatApprovalAmount(item) ?? "Amount unavailable" : null;
     const check = canDecideApproval(session.principal, item);
     const finishCheck = canExecuteApproval(session.principal, item);
     return {
