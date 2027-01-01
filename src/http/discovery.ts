@@ -280,7 +280,7 @@ pre{margin:0;flex:1;min-height:18rem;overflow:auto;background:var(--input);borde
         <button type="button" id="schema-close" class="preset">Close</button>
       </div>
     </div>
-    <input id="schema-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter types &amp; fields...">
+    <input id="schema-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter types and fields...">
     <div id="schema-status" class="hint">Open to introspect the selected endpoint.</div>
     <div id="schema-list" class="schema-list"></div>
   </aside>

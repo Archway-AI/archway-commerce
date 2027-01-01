@@ -137,8 +137,9 @@ export async function lineStatesByOrderIds(db: Queryable, orgId: string, orderId
     const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);
     const nonFulfillableQuantity = Math.min(Math.max(0, ordered - fulfilled), cancelledByRefund);
     const refundableQuantity = Math.max(0, ordered - refunded);
-    let entry = out.get(line.orderId);
-    if (!entry) out.set(line.orderId, (entry = { states: [], disposed: disposedByOrder.get(line.orderId) ?? [] }));
+    const orderId = line.orderId ?? (uniqueIds.length === 1 ? uniqueIds[0] : line.orderId);
+    let entry = out.get(orderId);
+    if (!entry) out.set(orderId, (entry = { states: [], disposed: disposedByOrder.get(orderId) ?? [] }));
     entry.states.push({
       line, ordered, fulfilled, cancelledByRefund, confirmedCancelled,
       returnedByRefund, noRestockRefunded, refunded, currentQuantity,

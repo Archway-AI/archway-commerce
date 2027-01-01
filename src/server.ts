@@ -773,10 +773,8 @@ function shopRoutes(schema: GraphQLSchema, db: Db, defaults: ShopRouteDeps, opti
     if (tooLarge) return c.json({ errors: [tooLarge] });
     if (key && !answer.errors && answer.data && Object.values(answer.data).every(value => value != null)) {
       const json = JSON.stringify(answer);
-      cache.set(key, json);
-      const encoded = await cache.getEncoded(key, preferredEncoding);
-      if (encoded) return encodedJsonResponse(c, encoded);
-      return c.body(json, 200, { "Content-Type": "application/json", Vary: "Accept-Encoding" });
+      const encoded = await cache.setEncoded(key, json, preferredEncoding);
+      return encodedJsonResponse(c, encoded);
     }
     return c.json(answer);
   });

@@ -1372,6 +1372,7 @@
     "draftOrderBulkDelete": ["write_draft_orders"],
     "draftOrderBulkRemoveTags": ["write_draft_orders"],
     "draftOrderCalculate": ["write_draft_orders"],
+    "draftOrderComplete": ["write_draft_orders"],
     "draftOrderCreate": ["write_draft_orders"],
     "draftOrderCreateFromOrder": ["write_draft_orders"],
     "draftOrderDelete": ["write_draft_orders"],
