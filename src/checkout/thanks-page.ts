@@ -90,6 +90,7 @@ export function thanksLead(order: ThanksOrder): string {
   const { capturedMinor: captured, refundedMinor: refunded } = order;
   if (captured > 0n && refunded >= captured) return `Order ${n} was refunded. Your payment of ${m(captured)} was returned.`;
   if (order.status === "cancelled") {
+    if (captured === 0n) return `Order ${n} was cancelled. You have not been charged.`;
     // Money was taken and is not all back. Promise a return and an email only while a refund is in flight (its success sends the email). When the
     // refunds failed (the bank sent one back, say) nothing is on its way and nothing will be sent, so the shopper is told to ask.
     if (order.refundPending) return `Order ${n} was cancelled. Your payment of ${m(captured)} is being returned, and we will email you at ${email} when it is.`;
@@ -166,7 +167,7 @@ function detailsHtml(order: ThanksOrder): string {
   }
   // The payment: each tender, what it was made with when we know, and what it took. Nothing is said of money that was not taken.
   const gifts = order.giftCards ?? [];
-  const storeCredit = order.storeCreditMinor ?? 0n;
+  const storeCredit = order.capturedMinor > 0n ? (order.storeCreditMinor ?? 0n) : 0n;
   const charged = subtractMinor(order.capturedMinor, sumMinor([...gifts.map((g) => g.amountMinor), storeCredit]));
   const tenders = gifts.map((g) => `Gift card ending in ${esc(g.lastCharacters)} &middot; ${m(g.amountMinor)}`);
   if (storeCredit > 0n) tenders.push(`Store credit &middot; ${m(storeCredit)}`);

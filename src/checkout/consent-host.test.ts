@@ -2,9 +2,13 @@
 // When the request's host is a shop's verified domain, the cart must be that shop's, as the page itself requires (src/shop/resolve.ts cartOrgs):
 // one shop's domain cannot change another shop's checkout. A host that is no shop's domain (the API's own, behind a proxy) works as before.
 import assert from "node:assert/strict";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { after, before, describe, test } from "node:test";
-import { checkouts } from "../db/schema.ts";
+import { carts, checkoutSettings, checkouts } from "../db/schema.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
+import { MARKETING_KEY, PHONE_KEY, setMarketingChoice, setPagePhone } from "./consent.ts";
 import { beginCheckout, FakeStripe, fakeDeps, seedShop, testApp, testDatabase } from "./test-support.ts";
 import type { Shop } from "./test-support.ts";
 
@@ -48,5 +52,63 @@ describe("the checkout boxes and the request's host", () => {
       assert.equal(res.status, 200, `${host}: ${await res.clone().text()}`);
       assert.deepEqual(await res.json(), { discountCodes: ["SAVE10"] });
     }
+  });
+
+  test("Adyen checkouts save marketing consent and optional phone via providerSessionId and reject foreign hosts", async () => {
+    const account = await withOrg(b.orgId, () => registerPaymentAccount(t.db, b.orgId, { paymentProvider: "adyen", merchantRef: `company-${randomUUID()}`, live: false, accepting: true }));
+    const merchant = await withOrg(b.orgId, () => registerMerchantAccount(t.db, b.orgId, { providerAccountId: account.id, externalRef: `merch-${randomUUID()}`, currency: "CAD" }));
+    const cartId = randomUUID();
+    const checkoutId = randomUUID();
+    const token = randomUUID().replaceAll("-", "");
+    const key = randomUUID();
+    const sessionId = `CS_ADYEN_${randomBytes(8).toString("hex")}`;
+    await t.db.insert(carts).values({
+      orgId: b.orgId,
+      id: cartId,
+      token,
+      keySha256: createHash("sha256").update(key).digest("hex"),
+      currency: "CAD",
+    });
+    await t.db.insert(checkouts).values({
+      orgId: b.orgId,
+      id: checkoutId,
+      cartId,
+      cartVersion: 1,
+      status: "open",
+      currency: "CAD",
+      subtotalMinor: 1000n,
+      totalMinor: 1000n,
+      lines: [],
+      expiresAt: new Date(Date.now() + 3_600_000),
+      paymentProvider: "adyen",
+      providerAccountId: account.id,
+      merchantAccountId: merchant.id,
+      providerSessionId: sessionId,
+      stripeSessionId: null,
+      checkoutHandle: randomBytes(32).toString("hex"),
+    });
+
+    // Foreign verified domain is rejected.
+    assert.equal((await post("a.shop.test", `/checkouts/cn/${token}`, { sessionId, acceptsMarketing: true })).status, 404);
+    assert.equal(await setMarketingChoice(t.db, token, "CS_WRONG_SESSION", true, b.orgId), false);
+
+    // Marketing consent succeeds through both HTTP route and direct helper, updating checkout and cart.
+    assert.equal((await post("b.shop.test", `/checkouts/cn/${token}`, { sessionId, acceptsMarketing: true })).status, 204);
+    assert.deepEqual(await attributes(checkoutId), [{ key: MARKETING_KEY, value: "true" }]);
+    const [cartAfterConsent] = await t.db.select({ a: carts.attributes }).from(carts).where(and(eq(carts.orgId, b.orgId), eq(carts.id, cartId)));
+    assert.deepEqual(cartAfterConsent.a, [{ key: MARKETING_KEY, value: "true" }]);
+
+    // Optional phone is refused when shippingPhone is not OPTIONAL, then saved and cleared when OPTIONAL.
+    assert.equal(await setPagePhone(t.db, token, sessionId, "+1 416 555 0199", b.orgId), "refused");
+    await t.db.insert(checkoutSettings).values({ orgId: b.orgId, shippingPhone: "OPTIONAL" })
+      .onConflictDoUpdate({ target: checkoutSettings.orgId, set: { shippingPhone: "OPTIONAL" } });
+    assert.equal((await post("b.shop.test", `/checkouts/cn/${token}`, { sessionId, phone: "+1 416 555 0199" })).status, 204);
+    assert.deepEqual(await attributes(checkoutId), [
+      { key: MARKETING_KEY, value: "true" },
+      { key: PHONE_KEY, value: "+1 416 555 0199" },
+    ]);
+    assert.equal(await setPagePhone(t.db, token, sessionId, null, b.orgId), "saved");
+    assert.deepEqual(await attributes(checkoutId), [{ key: MARKETING_KEY, value: "true" }]);
+    assert.equal(await setPagePhone(t.db, token, sessionId, "+1 416 555 0199", a.orgId), "not_found");
   });
 });

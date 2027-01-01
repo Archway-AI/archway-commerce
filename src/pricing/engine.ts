@@ -296,13 +296,17 @@ type Exports = {
   allocate_refund(ptr: number, len: number): number;
 };
 
-const compiled = new WebAssembly.Module(readFileSync(new URL("./engine.wasm", import.meta.url)));
+let compiled: WebAssembly.Module | undefined;
 let instance: Exports | undefined;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+function getCompiled(): WebAssembly.Module {
+  return (compiled ??= new WebAssembly.Module(readFileSync(new URL("./engine.wasm", import.meta.url))));
+}
+
 function callEngine(operation: "price_cart" | "allocate_refund", payload: unknown): unknown {
-  const wasm = (instance ??= new WebAssembly.Instance(compiled, {}).exports as unknown as Exports);
+  const wasm = (instance ??= new WebAssembly.Instance(getCompiled(), {}).exports as unknown as Exports);
   let answer: unknown;
   try {
     const input = encoder.encode(JSON.stringify(payload));

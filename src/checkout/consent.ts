@@ -34,6 +34,8 @@ export async function acceptsMarketing(db: Queryable, checkout: typeof checkouts
 export const withoutMarketing = <T extends Attribute>(attributes: readonly T[] | null | undefined): T[] =>
   (attributes ?? []).filter((a) => a.key !== MARKETING_KEY);
 
+const PROVIDER_SESSION_PROVIDERS = ["braintree", "nmi", "authorizenet", "paypal", "adyen"] as const;
+
 /**
  * Sets the choice on the open checkout of cart `token` whose Stripe session is `sessionId`. Both must belong to the same checkout: the session id
  * is the page's own secret, and the token in the path keeps one shopper's page from changing another's. `hostOrgId`, the shop whose verified domain
@@ -43,7 +45,7 @@ export async function setMarketingChoice(db: Db, token: string, sessionId: strin
   return withTx(db, async (tx) => {
     const [found] = await tx.select({ orgId: checkouts.orgId, id: checkouts.id, cartId: checkouts.cartId })
       .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
-      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, ["braintree", "nmi", "authorizenet", "paypal"]), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
+      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, PROVIDER_SESSION_PROVIDERS), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
     if (!found) return false;
     // Match writeCart's offer path: lock cart first, then recheck the open checkout under its own lock.
     const [cart] = await tx.select({ attributes: carts.attributes }).from(carts).where(and(eq(carts.orgId, found.orgId), eq(carts.id, found.cartId))).for("update");
@@ -80,7 +82,7 @@ export async function setPagePhone(db: Db, token: string, sessionId: string, pho
   return withTx(db, async (tx) => {
     const [found] = await tx.select({ orgId: checkouts.orgId, id: checkouts.id })
       .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
-      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, ["braintree", "nmi", "authorizenet", "paypal"]), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
+      .where(and(or(eq(checkouts.stripeSessionId, sessionId), and(inArray(checkouts.paymentProvider, PROVIDER_SESSION_PROVIDERS), eq(checkouts.providerSessionId, sessionId))), eq(carts.token, token), eq(checkouts.status, "open"), hostOrgId ? eq(carts.orgId, hostOrgId) : undefined));
     if (!found) return "not_found";
     if ((await readCheckoutSettings(tx, found.orgId)).shippingPhone !== "OPTIONAL") return "refused";
     const [row] = await tx.select({ orgId: checkouts.orgId, id: checkouts.id, attributes: checkouts.attributes }).from(checkouts)

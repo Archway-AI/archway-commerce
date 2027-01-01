@@ -13,7 +13,7 @@ import { setLogSink } from "../ops/log.ts";
 import { FakeStripe, beginCheckout, chargeObject, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testApp, testDatabase } from "./test-support.ts";
 import type { Shop } from "./test-support.ts";
 import { describePaymentMethod } from "./payment-method.ts";
-import { GAVE_UP, PENDING, thanksPage } from "./thanks-page.ts";
+import { GAVE_UP, PENDING, thanksLead, thanksPage } from "./thanks-page.ts";
 import type { ThanksOrder } from "./thanks-page.ts";
 import { mailingAddress } from "../orders/address.ts";
 
@@ -333,6 +333,29 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
       assert.equal(title(order({ status: "cancelled" })), "Your order was cancelled");
       assert.equal(title(order({ refundedMinor: 1000n, financialStatus: "refunded" })), "Your order was refunded");
       assert.equal(title(order({ capturedMinor: 0n, financialStatus: "authorized" })), "Your order is received");
+    });
+
+    test("zero-capture cancelled order tells the shopper they were not charged, not that a $0.00 refund failed", () => {
+      const zeroCancelled = order({ status: "cancelled", financialStatus: "voided", capturedMinor: 0n, refundedMinor: 0n });
+      const lead = thanksLead(zeroCancelled);
+      assert.equal(lead, 'Order <strong id="order-number">#1008</strong> was cancelled. You have not been charged.');
+      assert.doesNotMatch(lead, /refund did not go through|\$0\.00/);
+      assert.ok(render(zeroCancelled).includes(`<p class="lead">${lead}</p>`));
+
+      const capturedCancelled = order({ status: "cancelled", capturedMinor: 1000n, refundedMinor: 0n });
+      assert.match(thanksLead(capturedCancelled), /Your payment of CA\$10\.00 has not been returned: the refund did not go through/);
+    });
+
+    test("store credit payment tender is shown only when money was actually captured", () => {
+      const uncaptured = render(order({ status: "cancelled", financialStatus: "voided", capturedMinor: 0n, storeCreditMinor: 500n }));
+      assert.doesNotMatch(uncaptured, /<dt>Payment method<\/dt>/);
+      assert.doesNotMatch(uncaptured, /Store credit &middot;/);
+
+      const pending = render(order({ status: "open", financialStatus: "pending", capturedMinor: 0n, storeCreditMinor: 500n }));
+      assert.doesNotMatch(pending, /Store credit &middot;/);
+
+      const captured = render(order({ status: "open", financialStatus: "paid", capturedMinor: 1000n, storeCreditMinor: 500n }));
+      assert.match(captured, /<dt>Payment method<\/dt><dd>Store credit &middot; CA\$5\.00<br>CA\$5\.00<\/dd>/);
     });
   });
 });

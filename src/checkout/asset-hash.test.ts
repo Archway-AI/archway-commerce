@@ -1,6 +1,7 @@
 // Content-hashed checkout assets: the pages name /checkout-assets/checkout.<hash>.css and checkout.<hash>.js, served with an immutable cache;
 // the old names keep working with the short cache they had, for pages and proxies that still name them.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { describe, test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { ASSETS, assetUrl, hashedName, PROVIDER_ADAPTERS, providerAdapterUrl } from "./asset-names.ts";
@@ -181,6 +182,79 @@ describe("content-hashed checkout assets", () => {
     // No tenant data in a static asset: the adapter is the same bytes for every shop, with no key, secret or shop-specific URL in it.
     assert.ok(!/pk_(test|live)_|sk_(test|live)_|whsec_|client_secret/.test(ASSETS["providers/stripe.js"].body));
     assert.ok(!/AQE|test_[A-Z0-9]{20,}|live_[A-Z0-9]{20,}|hmac/i.test(ASSETS["providers/adyen.js"].body));
+  });
+
+  test("importing asset-names.ts lazily defers asset reads and SHA-256 hashes until first access", () => {
+    const modUrl = new URL("./asset-names.ts", import.meta.url).href;
+    const out = execFileSync(process.execPath, [
+      "--input-type=module",
+      "-e",
+      `
+        import fs from "node:fs";
+        import crypto from "node:crypto";
+        import { syncBuiltinESMExports } from "node:module";
+
+        const reads = [];
+        let hashes = 0;
+        const origRead = fs.readFileSync;
+        const origHash = crypto.createHash;
+        fs.readFileSync = function (path, ...rest) {
+          const text = String(path);
+          if (text.includes("/checkout/assets/")) reads.push(text.slice(text.indexOf("/checkout/assets/") + "/checkout/assets/".length));
+          return origRead.call(this, path, ...rest);
+        };
+        crypto.createHash = function (...args) {
+          hashes++;
+          return origHash.apply(this, args);
+        };
+        syncBuiltinESMExports();
+
+        const mod = await import(${JSON.stringify(modUrl)});
+        const afterImport = { reads: [...reads], hashes };
+
+        const url1 = mod.assetUrl("checkout.js");
+        const afterFirstAssetUrl = { readCount: reads.length, hashes };
+
+        const url2 = mod.assetUrl("checkout.css");
+        const current = mod.isCurrentHash("checkout.js", url1.slice(mod.ASSET_PATH.length + 1));
+        const compressed = mod.compressedAsset("checkout.css", "br");
+        const afterCachedCalls = { readCount: reads.length, hashes };
+
+        const stripeFile = mod.STRIPE_ENTRY.file;
+        const afterStripeEntry = { readCount: reads.length, hashes };
+
+        console.log(JSON.stringify({
+          afterImport,
+          afterFirstAssetUrl,
+          afterCachedCalls,
+          afterStripeEntry,
+          url1,
+          url2,
+          current,
+          compressedPlain: compressed?.plain,
+          stripeFile,
+          pixelRuntimeLen: mod.PIXEL_RUNTIME.length,
+        }));
+      `,
+    ], { encoding: "utf8" }).trim();
+    const result = JSON.parse(out);
+    // Importing asset-names.ts executes zero SHA-256 hashes and skips the 20 ASSETS + STRIPE_ENTRY file reads.
+    assert.equal(result.afterImport.hashes, 0);
+    assert.deepEqual(result.afterImport.reads.filter((f: string) => f !== "pixel-runtime.js"), []);
+    // First assetUrl initializes the 19 ASSETS files + 17 hashes (hosted-card + 16 COVERS) once.
+    assert.equal(result.afterFirstAssetUrl.readCount - result.afterImport.reads.length, 19);
+    assert.equal(result.afterFirstAssetUrl.hashes, 17);
+    // Subsequent assetUrl / isCurrentHash / compressedAsset (non-Stripe) reuse cached reads and hashes.
+    assert.deepEqual(result.afterCachedCalls, result.afterFirstAssetUrl);
+    // First STRIPE_ENTRY access lazily reads checkout-stripe.js (1 read) and hashes it (1 hash).
+    assert.equal(result.afterStripeEntry.readCount - result.afterCachedCalls.readCount, 1);
+    assert.equal(result.afterStripeEntry.hashes - result.afterCachedCalls.hashes, 1);
+    assert.match(result.url1, /^\/checkout-assets\/checkout\.[0-9a-f]{12}\.js$/);
+    assert.match(result.url2, /^\/checkout-assets\/checkout\.[0-9a-f]{12}\.css$/);
+    assert.equal(result.current, true);
+    assert.equal(result.compressedPlain, "checkout.css");
+    assert.match(result.stripeFile, /^checkout\.[0-9a-f]{12}\.js$/);
+    assert.ok(result.pixelRuntimeLen > 0);
   });
 });
 

@@ -1339,6 +1339,21 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
 async function prepareGiftTender(db: Db, stripe: NonNullable<CheckoutDeps["stripe"]>, c: Created, settlement?: string, engine?: CheckoutDeps["tax"]) {
   const { net, calculationId, shippingTaxMinor, tax, address, amounts } = await quoteTender(db, stripe, c, settlement, engine);
   await withTx(db, async tx => {
+    // Global lock order (src/customer/holders.ts): lock the customer FOR UPDATE before touching checkouts
+    // so holdStoreCreditTender neither inverts checkout -> customer nor upgrades an FK FOR KEY SHARE lock.
+    if ((c.storeCreditMinor ?? 0n) > 0n) {
+      if (!c.storeCreditCustomerId) {
+        throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
+      }
+      const [customer] = await tx
+        .select({ id: customers.id, redactedAt: customers.redactedAt })
+        .from(customers)
+        .where(and(eq(customers.orgId, c.orgId), eq(customers.id, c.storeCreditCustomerId)))
+        .for("update");
+      if (!customer || customer.redactedAt) {
+        throw new CheckoutRefused("unavailable", "Your store credit balance changed. Review your cart and try again.");
+      }
+    }
     const saved = await tx.update(checkouts).set({
       ...net, lines: c.lines, taxCalculationId: calculationId, shippingTaxMinor, taxMinor: tax, totalMinor: c.totalMinor,
       giftCardMinor: c.giftCardMinor ?? 0n,
