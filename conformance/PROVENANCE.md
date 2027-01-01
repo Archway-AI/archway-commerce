@@ -127,121 +127,121 @@ Commit is the one that added the file (short hash, date). Markers are what the c
 
 | File | Group | Added in | Markers |
 | --- | --- | --- | --- |
-| `COVERAGE.md` | G2 | 73a3b448 2026-12-21 | mock.shop text |
+| `COVERAGE.md` | G2 | f93e4871 2026-12-05 | mock.shop text |
 | `PROVENANCE.md` | G1 | this file |  |
-| `acp/README.md` | G2 | 73a3b448 2026-12-21 |  |
-| `acp/fixtures/01-discovery.json` | G5 | 73a3b448 2026-12-21 |  |
-| `acp/fixtures/02-feed.json` | G5 | 73a3b448 2026-12-21 |  |
-| `acp/fixtures/03-checkout-create-and-update.json` | G5 | 73a3b448 2026-12-21 |  |
-| `acp/fixtures/04-delegate-payment-and-complete.json` | G5 | 73a3b448 2026-12-21 |  |
-| `acp/fixtures/05-cancel-errors-and-idempotency.json` | G5 | 73a3b448 2026-12-21 |  |
-| `acp/lib.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `acp/run.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `admin-graphql/run.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `admin-graphql/tier-one.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `cart/build-gift-card-fixtures.py` | G2 | 73a3b448 2026-12-21 | mock.shop text |
-| `cart/flow.ts` | G2 | 73a3b448 2026-12-21 | mock.shop text |
-| `cart/server.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `cases.json` | G3 | 73a3b448 2026-12-21 |  |
-| `customer-account/build-fixtures.py` | G2 | 73a3b448 2026-12-21 |  |
-| `customer-account/fixtures/01-customerUpdate--vercel-shop.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/02-CustomerUpdate--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/03-getCustomerProfile--vercel-shop.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/04-getCustomerAddresses--vercel-shop--none.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/05-CustomerDetails--skeleton--none.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/06-customerAddressCreate--vercel-shop--default.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/07-customerAddressCreate--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/08-customerAddressCreate--userErrors.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/09-getCustomerAddresses--vercel-shop.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/10-CustomerDetails--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/11-customerAddressUpdate--vercel-shop.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/12-customerAddressUpdate--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/13-customerAddressDelete--default-refused.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/14-customerAddressDelete--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/15-getCustomerOrders--vercel-shop.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/16-CustomerOrders--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/17-getCustomerOrder--vercel-shop.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/18-Order--skeleton.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/19-getCustomerOrder--unknown-id.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/20-customerEmailMarketingSubscribe.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/21-customerEmailMarketingUnsubscribe.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/22-openid-configuration.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/fixtures/23-jwks.json` | G7 | 73a3b448 2026-12-21 | Reproduced |
-| `customer-account/run.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `discovery.ts` | G2 | 73a3b448 2026-12-21 | mock.shop text |
-| `discovery/filters-collection-tag-active.json` | G4 | 73a3b448 2026-12-21 | mock.shop text |
-| `discovery/filters-collection.json` | G4 | 73a3b448 2026-12-21 | mock.shop text |
-| `discovery/menu-missing.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/menu.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/metafields.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/metaobject.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/metaobjects.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/setup.sql` | G2 | 73a3b448 2026-12-21 |  |
-| `discovery/shop-brand.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/teardown.sql` | G2 | 73a3b448 2026-12-21 |  |
-| `discovery/url-redirects-none.json` | G4 | 73a3b448 2026-12-21 |  |
-| `discovery/url-redirects.json` | G4 | 73a3b448 2026-12-21 |  |
-| `events/DIFF.md` | G2 | 73a3b448 2026-12-21 |  |
-| `events/allowances.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/cases.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/documents.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/lib/compare.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/lib/normalise.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/lib/refs.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/run.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `events/subscriber-fixtures/orders-create.json` | G15 | 73a3b448 2026-12-21 |  |
-| `fields.mjs` | G2 | 73a3b448 2026-12-21 |  |
-| `fixtures/Cart--2ae19a5263.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fixtures/CartCreate--3dc36b2026.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fixtures/CartCreate--8b42c9b010.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fixtures/CartGiftCardCodesAdd--ef27580117.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fixtures/CartGiftCardCodesRemove--cb66ed5cba.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fixtures/CartGiftCardCodesUpdate--0ba493d352.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fixtures/CartGiftCardCodesUpdate--2fc4725078.json` | G8 | 73a3b448 2026-12-21 | Reproduced |
-| `fulfillment/departures.json` | G15 | 73a3b448 2026-12-21 |  |
-| `lib/country.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `lib/diff.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `lib/evidence.test.ts` | G2 | 399e16ae 2026-12-31 |  |
-| `lib/evidence.ts` | G2 | 399e16ae 2026-12-31 |  |
-| `lib/image-urls.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `lib/oracle.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `lib/policy-allowance.test.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `lib/policy-allowance.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `lib/storefront-documents.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `record.ts` | G2 | 73a3b448 2026-12-21 | mock.shop text |
-| `reference/cases/cart-discount-gift-card-tender.json` | G6b | 399e16ae 2026-12-31 |  |
-| `reference/cases/partial-fulfillment-refund-quantities.json` | G6b | 399e16ae 2026-12-31 |  |
-| `reference/cases/webhook-envelope-hmac.json` | G6b | 399e16ae 2026-12-31 |  |
-| `reference/run.test.ts` | G2 | 399e16ae 2026-12-31 |  |
-| `reference/run.ts` | G2 | 399e16ae 2026-12-31 |  |
-| `run.ts` | G2 | 73a3b448 2026-12-21 | mock.shop text |
-| `storefront-queries.json` | G3b | 73a3b448 2026-12-21 | path 2026-07 |
-| `subscriptions.ts` | G2 | 73a3b448 2026-12-21 | mock.shop text |
-| `subscriptions/product-no-plans.json` | G4 | 73a3b448 2026-12-21 |  |
-| `subscriptions/product-plans.json` | G4 | 73a3b448 2026-12-21 |  |
-| `subscriptions/setup.sql` | G2 | 73a3b448 2026-12-21 |  |
-| `subscriptions/teardown.sql` | G2 | 73a3b448 2026-12-21 |  |
-| `ucp/README.md` | G2 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/01-initialize.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/02-search.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/03-search-pagination.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/04-search-filters.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/05-lookup.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/06-get-product.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/07-cart-create.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/08-cart-update-replaces.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/09-cart-cancel.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/10-profile-required.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/11-checkout-lifecycle.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/12-no-stock-leak.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/13-ask.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/13-checkout-complete-and-order.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/14-checkout-escalation-handoff.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/14-locations.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/15-checkout-cancel-and-errors.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/15-order.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/16-signature.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/17-discovery.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/fixtures/18-customer-mcp.json` | G6 | 73a3b448 2026-12-21 |  |
-| `ucp/lib.ts` | G2 | 73a3b448 2026-12-21 |  |
-| `ucp/run.ts` | G2 | 73a3b448 2026-12-21 |  |
+| `acp/README.md` | G2 | 3bf323b6 2026-12-07 |  |
+| `acp/fixtures/01-discovery.json` | G5 | 3bf323b6 2026-12-07 |  |
+| `acp/fixtures/02-feed.json` | G5 | 3bf323b6 2026-12-07 |  |
+| `acp/fixtures/03-checkout-create-and-update.json` | G5 | 3bf323b6 2026-12-07 |  |
+| `acp/fixtures/04-delegate-payment-and-complete.json` | G5 | 3bf323b6 2026-12-07 |  |
+| `acp/fixtures/05-cancel-errors-and-idempotency.json` | G5 | 3bf323b6 2026-12-07 |  |
+| `acp/lib.ts` | G2 | 3bf323b6 2026-12-07 |  |
+| `acp/run.ts` | G2 | 3bf323b6 2026-12-07 |  |
+| `admin-graphql/run.ts` | G2 | 72a13975 2026-12-07 |  |
+| `admin-graphql/tier-one.ts` | G2 | 6a5899cb 2026-12-10 |  |
+| `cart/build-gift-card-fixtures.py` | G2 | 2e09c96b 2026-12-06 | mock.shop text |
+| `cart/flow.ts` | G2 | 9829e9b4 2026-12-05 | mock.shop text |
+| `cart/server.ts` | G2 | 9829e9b4 2026-12-05 |  |
+| `cases.json` | G3 | f93e4871 2026-12-05 |  |
+| `customer-account/build-fixtures.py` | G2 | 0c3d63c2 2026-12-06 |  |
+| `customer-account/fixtures/01-customerUpdate--vercel-shop.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/02-CustomerUpdate--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/03-getCustomerProfile--vercel-shop.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/04-getCustomerAddresses--vercel-shop--none.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/05-CustomerDetails--skeleton--none.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/06-customerAddressCreate--vercel-shop--default.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/07-customerAddressCreate--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/08-customerAddressCreate--userErrors.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/09-getCustomerAddresses--vercel-shop.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/10-CustomerDetails--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/11-customerAddressUpdate--vercel-shop.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/12-customerAddressUpdate--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/13-customerAddressDelete--default-refused.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/14-customerAddressDelete--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/15-getCustomerOrders--vercel-shop.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/16-CustomerOrders--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/17-getCustomerOrder--vercel-shop.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/18-Order--skeleton.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/19-getCustomerOrder--unknown-id.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/20-customerEmailMarketingSubscribe.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/21-customerEmailMarketingUnsubscribe.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/22-openid-configuration.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/fixtures/23-jwks.json` | G7 | 0c3d63c2 2026-12-06 | Reproduced |
+| `customer-account/run.ts` | G2 | 0c3d63c2 2026-12-06 |  |
+| `discovery.ts` | G2 | e103695e 2026-12-06 | mock.shop text |
+| `discovery/filters-collection-tag-active.json` | G4 | e103695e 2026-12-06 | mock.shop text |
+| `discovery/filters-collection.json` | G4 | e103695e 2026-12-06 | mock.shop text |
+| `discovery/menu-missing.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/menu.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/metafields.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/metaobject.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/metaobjects.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/setup.sql` | G2 | e103695e 2026-12-06 |  |
+| `discovery/shop-brand.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/teardown.sql` | G2 | e103695e 2026-12-06 |  |
+| `discovery/url-redirects-none.json` | G4 | e103695e 2026-12-06 |  |
+| `discovery/url-redirects.json` | G4 | e103695e 2026-12-06 |  |
+| `events/DIFF.md` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/allowances.ts` | G2 | 88d8f4c1 2026-12-06 |  |
+| `events/cases.ts` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/documents.ts` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/lib/compare.ts` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/lib/normalise.ts` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/lib/refs.ts` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/run.ts` | G2 | 0e2c116e 2026-12-06 |  |
+| `events/subscriber-fixtures/orders-create.json` | G15 | d0b4c72d 2026-12-07 |  |
+| `fields.mjs` | G2 | 9829e9b4 2026-12-05 |  |
+| `fixtures/Cart--2ae19a5263.json` | G8 | 2e09c96b 2026-12-06 | Reproduced |
+| `fixtures/CartCreate--3dc36b2026.json` | G8 | e2d14611 2026-12-06 | Reproduced |
+| `fixtures/CartCreate--8b42c9b010.json` | G8 | 2e09c96b 2026-12-06 | Reproduced |
+| `fixtures/CartGiftCardCodesAdd--ef27580117.json` | G8 | 2e09c96b 2026-12-06 | Reproduced |
+| `fixtures/CartGiftCardCodesRemove--cb66ed5cba.json` | G8 | 2e09c96b 2026-12-06 | Reproduced |
+| `fixtures/CartGiftCardCodesUpdate--0ba493d352.json` | G8 | 2e09c96b 2026-12-06 | Reproduced |
+| `fixtures/CartGiftCardCodesUpdate--2fc4725078.json` | G8 | 2e09c96b 2026-12-06 | Reproduced |
+| `fulfillment/departures.json` | G15 | 0f2feaf6 2026-12-06 |  |
+| `lib/country.ts` | G2 | d028764e 2026-12-07 |  |
+| `lib/diff.ts` | G2 | 9829e9b4 2026-12-05 |  |
+| `lib/evidence.test.ts` | G2 | 78f31249 2026-12-31 |  |
+| `lib/evidence.ts` | G2 | 78f31249 2026-12-31 |  |
+| `lib/image-urls.ts` | G2 | cd9190d4 2026-12-05 |  |
+| `lib/oracle.ts` | G2 | f28433ab 2026-12-20 |  |
+| `lib/policy-allowance.test.ts` | G2 | 7309bf67 2026-12-11 |  |
+| `lib/policy-allowance.ts` | G2 | 7309bf67 2026-12-11 |  |
+| `lib/storefront-documents.ts` | G2 | f93e4871 2026-12-05 |  |
+| `record.ts` | G2 | f93e4871 2026-12-05 | mock.shop text |
+| `reference/cases/cart-discount-gift-card-tender.json` | G6b | 78f31249 2026-12-31 |  |
+| `reference/cases/partial-fulfillment-refund-quantities.json` | G6b | 78f31249 2026-12-31 |  |
+| `reference/cases/webhook-envelope-hmac.json` | G6b | 78f31249 2026-12-31 |  |
+| `reference/run.test.ts` | G2 | 78f31249 2026-12-31 |  |
+| `reference/run.ts` | G2 | 78f31249 2026-12-31 |  |
+| `run.ts` | G2 | 9829e9b4 2026-12-05 | mock.shop text |
+| `storefront-queries.json` | G3b | f28433ab 2026-12-20 | path 2026-07 |
+| `subscriptions.ts` | G2 | b14999a7 2026-12-06 | mock.shop text |
+| `subscriptions/product-no-plans.json` | G4 | b14999a7 2026-12-06 |  |
+| `subscriptions/product-plans.json` | G4 | b14999a7 2026-12-06 |  |
+| `subscriptions/setup.sql` | G2 | b14999a7 2026-12-06 |  |
+| `subscriptions/teardown.sql` | G2 | b14999a7 2026-12-06 |  |
+| `ucp/README.md` | G2 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/01-initialize.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/02-search.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/03-search-pagination.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/04-search-filters.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/05-lookup.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/06-get-product.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/07-cart-create.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/08-cart-update-replaces.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/09-cart-cancel.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/10-profile-required.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/11-checkout-lifecycle.json` | G6 | 3bf323b6 2026-12-07 |  |
+| `ucp/fixtures/12-no-stock-leak.json` | G6 | a430ed01 2026-12-06 |  |
+| `ucp/fixtures/13-ask.json` | G6 | 14aa365b 2026-12-07 |  |
+| `ucp/fixtures/13-checkout-complete-and-order.json` | G6 | 3bf323b6 2026-12-07 |  |
+| `ucp/fixtures/14-checkout-escalation-handoff.json` | G6 | 3bf323b6 2026-12-07 |  |
+| `ucp/fixtures/14-locations.json` | G6 | b333b23e 2026-12-07 |  |
+| `ucp/fixtures/15-checkout-cancel-and-errors.json` | G6 | 3bf323b6 2026-12-07 |  |
+| `ucp/fixtures/15-order.json` | G6 | 9d369b87 2026-12-07 |  |
+| `ucp/fixtures/16-signature.json` | G6 | 9d369b87 2026-12-07 |  |
+| `ucp/fixtures/17-discovery.json` | G6 | 9d369b87 2026-12-07 |  |
+| `ucp/fixtures/18-customer-mcp.json` | G6 | 9d369b87 2026-12-07 |  |
+| `ucp/lib.ts` | G2 | a430ed01 2026-12-06 |  |
+| `ucp/run.ts` | G2 | a430ed01 2026-12-06 |  |
