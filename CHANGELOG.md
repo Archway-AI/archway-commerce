@@ -7,6 +7,29 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.10] - 2027-01-01
+
+### Fixed
+
+- Replaced `healthcheck: disable: true` on the `cron` service across
+  `docker-compose.yml`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, and
+  `deploy/production/docker-compose.production.yml` with a PID-1 process
+  healthcheck (`scripts/docker-cron.ts`) and a regression test in
+  `scripts/deploy-templates.test.ts`. Supersedes the `v0.1.0-beta.9` tag, whose
+  pre-promote `verify-candidate (arm64)` gate blocked GHCR publication after
+  catching Ubuntu 24.04 LTS `docker compose up -d --wait` failing on
+  `healthcheck: disable: true`.
+
+### Changed
+
+- Updated `docker-compose.prebuilt.yml`, `deploy/vps/docker-compose.caddy.yml`,
+  `deploy/render/render.yaml`, `deploy/render/README.md`,
+  `deploy/production/docker-compose.production.yml`, and
+  `deploy/production/README.md` to pin `0.1.0-beta.10`.
+- Updated `.github/workflows/docker-publish.yml` and `.github/workflows/docker.yml`
+  to fail CI if `archway doctor --demo --json` emits any `warn` or `fail` status.
+
 ## [0.1.0-beta.9] - 2027-01-01
 
 ### Added
@@ -364,7 +387,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.9...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.10...HEAD
+[0.1.0-beta.10]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.9...v0.1.0-beta.10
 [0.1.0-beta.9]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.8...v0.1.0-beta.9
 [0.1.0-beta.8]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.7]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...v0.1.0-beta.7

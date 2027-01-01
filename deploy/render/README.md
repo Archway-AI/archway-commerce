@@ -105,7 +105,7 @@ Add this Render cron job service under `services:` in your fork's [deploy/render
     name: archway-commerce-cron
     runtime: image
     image:
-      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.9
+      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.10
     plan: starter
     schedule: "*/5 * * * *"
     dockerCommand: "node scripts/docker-cron.ts --once"
@@ -134,7 +134,7 @@ If you want one-minute webhook delivery, payment replay, and exact per-route UTC
     name: archway-commerce-cron
     runtime: image
     image:
-      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.9
+      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.10
     plan: starter
     dockerCommand: "node scripts/docker-cron.ts"
     envVars:

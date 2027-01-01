@@ -200,3 +200,18 @@ test("VPS README passes --env-file .env to every Compose command", () => {
     assert.match(command, /--env-file(?:\s+|=)\.env\b/, command);
   }
 });
+
+test("cron defines a process healthcheck across all Compose stacks instead of disable: true", () => {
+  for (const composeFile of [
+    "docker-compose.yml",
+    "docker-compose.prebuilt.yml",
+    "deploy/vps/docker-compose.caddy.yml",
+    "deploy/production/docker-compose.production.yml",
+  ]) {
+    const cron = compose(composeFile).cron;
+    assert.ok(cron, composeFile);
+    const hc = cron.healthcheck as { disable?: boolean; test?: unknown } | undefined;
+    assert.ok(hc && !hc.disable, `${composeFile}: cron must not use healthcheck.disable: true (breaks docker compose up --wait on Ubuntu 24.04)`);
+    assert.ok(Array.isArray(hc.test) && hc.test.join(" ").includes("scripts/docker-cron.ts"), `${composeFile}: cron healthcheck must verify scripts/docker-cron.ts`);
+  }
+});
