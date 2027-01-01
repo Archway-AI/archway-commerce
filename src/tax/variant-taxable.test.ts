@@ -10,12 +10,14 @@ import { startCheckout, type SnapshotLine } from "../checkout/start.ts";
 import { beginCheckout, deliver, fakeDeps, sessionObject, stripeEvent, testApp } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { carts, checkouts, customerAccountClients, orderLines, orders, products, shops, variants } from "../db/schema.ts";
+import { carts, checkouts, customerAccountClients, discountCodes, inventoryLevels, orderLines, orders, products, shops, variants } from "../db/schema.ts";
 import { issueTokens } from "../customer/store.ts";
 import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
+import { TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 import { editOrder } from "../orders/edit.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
+import { parseRange, taxLiability } from "../reports/reports.ts";
 import { anrokTaxProvider } from "./anrok-adapter.ts";
 import { avalaraTaxProvider } from "./avalara-adapter.ts";
 import { FakeAnrok } from "./fake-anrok.ts";
@@ -184,6 +186,8 @@ describe("variant taxable flag across Stripe Tax checkout, edits, drafts, and re
     const revA = w.stripe.taxReversals.slice(reversalsBeforeA);
     assert.equal(revA.length, 1);
     assert.deepEqual(revA[0].lines, [{ reference: ordA.taxReference, amountMinor: 7200, taxMinor: 720 }]);
+    const [afterRecordedRefunds] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+    assert.equal(afterRecordedRefunds.attentionReason, null, "explicit provider per-line tax reversals keep the split verified");
   });
 
   test("quoteTender with store-credit tender also sends txcd_00000000 for the non-taxable sibling", async () => {
@@ -348,3 +352,337 @@ for (const provider of ["avalara", "anrok"] as const) {
     }
   });
 }
+
+describe("targeted discount allocation and mixed-tax split honesty in Stripe Tax Checkout", () => {
+  type ProductFixture = { productId: string; variant: { id: string; gid: string; title: string } };
+
+  async function seedProduct(
+    w: OrderWorld,
+    opts: { title: string; handle: string; priceMinor: bigint; taxable: boolean; taxCode: string | null; requiresShipping?: boolean },
+  ): Promise<ProductFixture> {
+    const productId = randomUUIDv7();
+    const variantId = randomUUIDv7();
+    const legacyProductId = BigInt(Math.floor(Math.random() * 1_000_000_000) + 10_000);
+    const legacyVariantId = legacyProductId + 1n;
+    await w.db.insert(products).values({
+      orgId: w.shop.orgId,
+      id: productId,
+      legacyId: legacyProductId,
+      handle: opts.handle,
+      title: opts.title,
+      status: "active",
+      taxCode: opts.taxCode,
+    });
+    await w.db.insert(variants).values({
+      orgId: w.shop.orgId,
+      id: variantId,
+      legacyId: legacyVariantId,
+      productId,
+      title: "Default Title",
+      position: 1,
+      priceMinor: opts.priceMinor,
+      currency: "CAD",
+      taxable: opts.taxable,
+      requiresShipping: opts.requiresShipping ?? false,
+      inventoryTracked: true,
+    });
+    await w.db.insert(inventoryLevels).values({
+      orgId: w.shop.orgId,
+      variantId,
+      locationId: w.shop.locationId,
+      onHand: 100,
+      committed: 0,
+      reserved: 0,
+    });
+    return { productId, variant: { id: variantId, gid: `gid://shopify/ProductVariant/${legacyVariantId}`, title: "Default Title" } };
+  }
+
+  test("$10 targeted fixed and 20% targeted percentage discounts preserve exact taxable base on Stripe Checkout (tax-exclusive and tax-inclusive) and agree end-to-end", async () => {
+    for (const pricesIncludeTax of [false, true] as const) {
+      const w = await orderWorld(pricesIncludeTax ? "targdisc_inc" : "targdisc_exc", { stockA: 20 });
+      try {
+        const { orgId } = w.shop;
+        await w.db.update(shops).set({
+          taxMode: "stripe_tax",
+          pricesIncludeTax,
+          flatShippingMinor: 0n,
+          ianaTimezone: "UTC",
+        }).where(eq(shops.orgId, orgId));
+
+        const priceA = pricesIncludeTax ? 5500n : 5000n;
+        const fixedOff = pricesIncludeTax ? 1100n : 1000n;
+        const prodA = await seedProduct(w, { title: "Taxable Jacket", handle: "taxable-jacket", priceMinor: priceA, taxable: true, taxCode: "txcd_99999999" });
+        const prodB = await seedProduct(w, { title: "Exempt Book", handle: "exempt-book", priceMinor: 5000n, taxable: false, taxCode: null });
+
+        await w.db.insert(discountCodes).values([
+          { orgId, id: randomUUIDv7(), code: "FIX_A", kind: "fixed_amount", amountOffMinor: fixedOff, currency: "CAD", appliesTo: "products", productIds: [prodA.productId] },
+          { orgId, id: randomUUIDv7(), code: "FIX_B", kind: "fixed_amount", amountOffMinor: 1000n, currency: "CAD", appliesTo: "products", productIds: [prodB.productId] },
+          { orgId, id: randomUUIDv7(), code: "PCT_A", kind: "percentage", percentOff: "20.00", appliesTo: "products", productIds: [prodA.productId] },
+          { orgId, id: randomUUIDv7(), code: "PCT_B", kind: "percentage", percentOff: "20.00", appliesTo: "products", productIds: [prodB.productId] },
+        ]);
+
+        const app = testApp(w.db, fakeDeps(w.stripe));
+        const cases = [
+          { code: "FIX_A", expectedA: Number(priceA - fixedOff), expectedB: 5000, expectedTaxA: 400, expectedTaxableSales: 4000 },
+          { code: "FIX_B", expectedA: Number(priceA), expectedB: 4000, expectedTaxA: 500, expectedTaxableSales: 5000 },
+          { code: "PCT_A", expectedA: Number(priceA - (priceA * 20n) / 100n), expectedB: 5000, expectedTaxA: 400, expectedTaxableSales: 4000 },
+          { code: "PCT_B", expectedA: Number(priceA), expectedB: 4000, expectedTaxA: 500, expectedTaxableSales: 5000 },
+        ];
+
+        let expectedCumTaxableSales = 0;
+        let expectedCumTax = 0;
+        let seq = 0;
+
+        for (const tc of cases) {
+          const couponsBefore = w.stripe.coupons.length;
+          const started = await beginCheckout(app, w.shop, w.stripe, [
+            { variant: prodA.variant, quantity: 1 },
+            { variant: prodB.variant, quantity: 1 },
+          ], [tc.code], `targeted-${++seq}@example.com`);
+
+          assert.equal(w.stripe.coupons.length, couponsBefore, `${tc.code}: must not create an unrestricted session coupon`);
+          assert.equal(started.session.params.discounts, undefined, `${tc.code}: session must not attach a coupon`);
+          assert.deepEqual(started.session.params.automatic_tax, { enabled: true });
+
+          const snap = started.checkout.lines as SnapshotLine[];
+          const snapA = snap.find((l) => l.variantId === prodA.variant.id)!;
+          const snapB = snap.find((l) => l.variantId === prodB.variant.id)!;
+          const itemA = started.session.params.line_items!.find((i) => i.metadata?.cart_line_id === snapA.lineId)!;
+          const itemB = started.session.params.line_items!.find((i) => i.metadata?.cart_line_id === snapB.lineId)!;
+
+          assert.equal(itemA.quantity, 1);
+          assert.equal(itemB.quantity, 1);
+          assert.equal(itemA.price_data!.unit_amount, tc.expectedA, `${tc.code}: Stripe net amount for taxable A`);
+          assert.equal(itemB.price_data!.unit_amount, tc.expectedB, `${tc.code}: Stripe net amount for exempt B`);
+          assert.equal(itemA.price_data!.tax_behavior, pricesIncludeTax ? "inclusive" : "exclusive");
+          assert.equal(itemB.price_data!.tax_behavior, pricesIncludeTax ? "inclusive" : "exclusive");
+          assert.equal(itemA.price_data!.product_data!.tax_code, "txcd_99999999");
+          assert.equal(itemB.price_data!.product_data!.tax_code, NON_TAXABLE_STRIPE_TAX_CODE);
+
+          const stripeLineSum = started.session.params.line_items!.reduce((s, i) => s + i.quantity! * i.price_data!.unit_amount!, 0);
+          assert.equal(BigInt(stripeLineSum), started.checkout.subtotalMinor - started.checkout.discountMinor);
+
+          const amountTotal = pricesIncludeTax ? stripeLineSum : stripeLineSum + tc.expectedTaxA;
+          const session = sessionObject({
+            checkoutId: started.checkout.id,
+            orgId,
+            sessionId: started.sessionId,
+            amountTotal,
+            paymentIntent: `pi_targ_${pricesIncludeTax ? "inc" : "exc"}_${seq}`,
+            tax: { amount: tc.expectedTaxA },
+            shipping: { amount: 0, tax: 0 },
+            address: { country: "CA", state: "ON", postalCode: "M5V 2T6" },
+          });
+          const done = stripeEvent("checkout.session.completed", {
+            ...session,
+            line_items: {
+              has_more: false,
+              data: [
+                { metadata: { cart_line_id: snapA.lineId }, amount_tax: tc.expectedTaxA },
+                { metadata: { cart_line_id: snapB.lineId }, amount_tax: 0 },
+              ],
+            },
+          });
+          assert.equal((await deliver(w.app, orgId, done)).status, 200);
+
+          const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, started.checkout.id)));
+          const dbLines = await w.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+          const ordA = dbLines.find((l) => l.variantId === prodA.variant.id)!;
+          const ordB = dbLines.find((l) => l.variantId === prodB.variant.id)!;
+          assert.equal(ordA.taxMinor, BigInt(tc.expectedTaxA));
+          assert.equal(ordB.taxMinor, 0n);
+          assert.equal(ordA.unitPriceMinor * BigInt(ordA.quantity) - ordA.discountMinor, BigInt(tc.expectedTaxableSales));
+          assert.equal(ordB.unitPriceMinor * BigInt(ordB.quantity) - ordB.discountMinor, BigInt(tc.expectedB));
+
+          expectedCumTaxableSales += tc.expectedTaxableSales;
+          expectedCumTax += tc.expectedTaxA;
+
+          const repBeforeRefund = await withOrg(orgId, () => taxLiability(w.db, orgId, parseRange(() => undefined, "UTC")));
+          assert.equal(repBeforeRefund.totals[0].taxableSalesMinor, expectedCumTaxableSales);
+          assert.equal(repBeforeRefund.totals[0].netTaxLiabilityMinor, expectedCumTax);
+
+          if (tc.code === "FIX_A") {
+            const refB = await w.ok("POST", `/orders/${order.id}/refunds`, {
+              refundLineItems: [{ lineItemId: ordB.id, quantity: 1 }],
+              reason: "Refund exempt product separately",
+            }, 201);
+            assert.equal(Number(refB.refund.taxMinor), 0);
+
+            const [flaggedOrder] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+            assert.ok(flaggedOrder.attentionReason?.split("; ").includes(TAX_SPLIT_FLAG), String(flaggedOrder.attentionReason));
+
+            const repAfterB = await withOrg(orgId, () => taxLiability(w.db, orgId, parseRange(() => undefined, "UTC")));
+            assert.equal(repAfterB.totals[0].taxableSalesMinor, expectedCumTaxableSales);
+            assert.equal(repAfterB.totals[0].netTaxLiabilityMinor, expectedCumTax);
+
+            const refA = await w.ok("POST", `/orders/${order.id}/refunds`, {
+              refundLineItems: [{ lineItemId: ordA.id, quantity: 1 }],
+              reason: "Refund taxable product separately",
+            }, 201);
+            assert.equal(Number(refA.refund.taxMinor), tc.expectedTaxA);
+
+            expectedCumTaxableSales -= tc.expectedTaxableSales;
+            expectedCumTax -= tc.expectedTaxA;
+            const repAfterA = await withOrg(orgId, () => taxLiability(w.db, orgId, parseRange(() => undefined, "UTC")));
+            assert.equal(repAfterA.totals[0].taxableSalesMinor, expectedCumTaxableSales);
+            assert.equal(repAfterA.totals[0].netTaxLiabilityMinor, expectedCumTax);
+          }
+        }
+      } finally {
+        await settleBackgroundEmails();
+        await w.done();
+      }
+    }
+  });
+
+  test("mixed tax rates and multi-quantity indivisible discounts conserve exact cents across Wasm, Stripe Checkout, order lines, and tax report", async () => {
+    const w = await orderWorld("mixedrate_indiv", { stockA: 20 });
+    try {
+      const { orgId } = w.shop;
+      await w.db.update(shops).set({ taxMode: "stripe_tax", flatShippingMinor: 0n, ianaTimezone: "UTC" }).where(eq(shops.orgId, orgId));
+
+      const prodA = await seedProduct(w, { title: "Standard Rate Mug", handle: "std-mug", priceMinor: 1000n, taxable: true, taxCode: "txcd_99999999" });
+      const prodB = await seedProduct(w, { title: "Reduced Rate Food", handle: "red-food", priceMinor: 2000n, taxable: true, taxCode: "txcd_40030001" });
+      await w.db.insert(discountCodes).values({
+        orgId,
+        id: randomUUIDv7(),
+        code: "ONE_OFF_A",
+        kind: "fixed_amount",
+        amountOffMinor: 100n,
+        currency: "CAD",
+        appliesTo: "products",
+        productIds: [prodA.productId],
+      });
+
+      const app = testApp(w.db, fakeDeps(w.stripe));
+      const couponsBefore = w.stripe.coupons.length;
+      const started = await beginCheckout(app, w.shop, w.stripe, [
+        { variant: prodA.variant, quantity: 3 },
+        { variant: prodB.variant, quantity: 1 },
+      ], ["ONE_OFF_A"], "indiv@example.com");
+
+      assert.equal(w.stripe.coupons.length, couponsBefore);
+      assert.equal(started.session.params.discounts, undefined);
+
+      const snap = started.checkout.lines as SnapshotLine[];
+      const snapA = snap.find((l) => l.variantId === prodA.variant.id)!;
+      const snapB = snap.find((l) => l.variantId === prodB.variant.id)!;
+      const itemA = started.session.params.line_items!.find((i) => i.metadata?.cart_line_id === snapA.lineId)!;
+      const itemB = started.session.params.line_items!.find((i) => i.metadata?.cart_line_id === snapB.lineId)!;
+
+      assert.deepEqual([itemA.quantity, itemA.price_data!.unit_amount, itemA.price_data!.product_data!.tax_code], [1, 2900, "txcd_99999999"]);
+      assert.deepEqual([itemB.quantity, itemB.price_data!.unit_amount, itemB.price_data!.product_data!.tax_code], [1, 2000, "txcd_40030001"]);
+      const stripeSum = started.session.params.line_items!.reduce((s, i) => s + i.quantity! * i.price_data!.unit_amount!, 0);
+      assert.equal(BigInt(stripeSum), 4900n);
+      assert.equal(BigInt(stripeSum), started.checkout.subtotalMinor - started.checkout.discountMinor);
+
+      const session = sessionObject({
+        checkoutId: started.checkout.id,
+        orgId,
+        sessionId: started.sessionId,
+        amountTotal: 4900 + 290 + 100,
+        paymentIntent: "pi_mixedrate_indiv",
+        tax: { amount: 390 },
+        shipping: { amount: 0, tax: 0 },
+        address: { country: "CA", state: "ON", postalCode: "M5V 2T6" },
+      });
+      const done = stripeEvent("checkout.session.completed", {
+        ...session,
+        line_items: {
+          has_more: false,
+          data: [
+            { metadata: { cart_line_id: snapA.lineId }, amount_tax: 290 },
+            { metadata: { cart_line_id: snapB.lineId }, amount_tax: 100 },
+          ],
+        },
+      });
+      assert.equal((await deliver(w.app, orgId, done)).status, 200);
+
+      const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, started.checkout.id)));
+      const dbLines = await w.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+      const ordA = dbLines.find((l) => l.variantId === prodA.variant.id)!;
+      const ordB = dbLines.find((l) => l.variantId === prodB.variant.id)!;
+      assert.equal(ordA.quantity, 3);
+      assert.equal(ordA.unitPriceMinor * BigInt(ordA.quantity) - ordA.discountMinor, 2900n);
+      assert.equal(ordA.taxMinor, 290n);
+      assert.equal(ordB.unitPriceMinor * BigInt(ordB.quantity) - ordB.discountMinor, 2000n);
+      assert.equal(ordB.taxMinor, 100n);
+
+      const rep = await withOrg(orgId, () => taxLiability(w.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(rep.totals[0].taxableSalesMinor, 4900);
+      assert.equal(rep.totals[0].grossTaxMinor, 390);
+      assert.equal(rep.totals[0].netTaxLiabilityMinor, 390);
+
+      await w.ok("POST", `/orders/${order.id}/refunds`, {
+        refundLineItems: [{ lineItemId: ordB.id, quantity: 1 }],
+        reason: "Refund reduced-rate line",
+      }, 201);
+      const [afterRefund] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+      assert.ok(afterRefund.attentionReason?.split("; ").includes(TAX_SPLIT_FLAG), String(afterRefund.attentionReason));
+
+      const repAfter = await withOrg(orgId, () => taxLiability(w.db, orgId, parseRange(() => undefined, "UTC")));
+      assert.equal(repAfter.totals[0].taxableSalesMinor, 2900);
+      assert.equal(repAfter.totals[0].netTaxLiabilityMinor, 290);
+      assert.equal(repAfter.totals[0].effectiveRateBps, 1000);
+    } finally {
+      await settleBackgroundEmails();
+      await w.done();
+    }
+  });
+
+  test("$80 taxable ($8 tax) + $20 exempt ($0 tax) on automatic Stripe Tax checkout is NOT marked verified on partial refund", async () => {
+    const w = await orderWorld("mixed8020", { stockA: 20 });
+    try {
+      const { orgId } = w.shop;
+      await w.db.update(shops).set({ taxMode: "stripe_tax", flatShippingMinor: 0n }).where(eq(shops.orgId, orgId));
+      const prodA = await seedProduct(w, { title: "Taxable Coat", handle: "taxable-coat", priceMinor: 8000n, taxable: true, taxCode: "txcd_99999999" });
+      const prodB = await seedProduct(w, { title: "Exempt Booklet", handle: "exempt-booklet", priceMinor: 2000n, taxable: false, taxCode: null });
+
+      const app = testApp(w.db, fakeDeps(w.stripe));
+      const started = await beginCheckout(app, w.shop, w.stripe, [
+        { variant: prodA.variant, quantity: 1 },
+        { variant: prodB.variant, quantity: 1 },
+      ], [], "mixed8020@example.com");
+      const snap = started.checkout.lines as SnapshotLine[];
+      const snapA = snap.find((l) => l.variantId === prodA.variant.id)!;
+      const snapB = snap.find((l) => l.variantId === prodB.variant.id)!;
+
+      const session = sessionObject({
+        checkoutId: started.checkout.id,
+        orgId,
+        sessionId: started.sessionId,
+        amountTotal: 10800,
+        paymentIntent: "pi_mixed_80_20",
+        tax: { amount: 800 },
+        shipping: { amount: 0, tax: 0 },
+      });
+      const done = stripeEvent("checkout.session.completed", {
+        ...session,
+        line_items: {
+          has_more: false,
+          data: [
+            { metadata: { cart_line_id: snapA.lineId }, amount_tax: 800 },
+            { metadata: { cart_line_id: snapB.lineId }, amount_tax: 0 },
+          ],
+        },
+      });
+      assert.equal((await deliver(w.app, orgId, done)).status, 200);
+
+      const [order] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, started.checkout.id)));
+      const dbLines = await w.db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+      const ordB = dbLines.find((l) => l.variantId === prodB.variant.id)!;
+      assert.equal(order.attentionReason, null);
+
+      await w.ok("POST", `/orders/${order.id}/refunds`, {
+        refundLineItems: [{ lineItemId: ordB.id, quantity: 1 }],
+        reason: "Refund exempt $20 item",
+      }, 201);
+
+      const [flagged] = await w.db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id)));
+      assert.ok(flagged.attentionReason?.split("; ").includes(TAX_SPLIT_FLAG), String(flagged.attentionReason));
+    } finally {
+      await settleBackgroundEmails();
+      await w.done();
+    }
+  });
+});

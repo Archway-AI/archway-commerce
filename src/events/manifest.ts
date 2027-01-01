@@ -277,6 +277,17 @@ export const ACTION_ENTRIES: Record<ActionName, Entry> = {
     }, ["idOrNumber"]),
     [{ method: "POST", path: "/returns/{returnId}/refund" }, { method: "POST", path: "/admin/api/2026-10/graphql.json" }],
   ),
+  "cm.payment.reconciliation_resolve": E(
+    "Resolve an unresolved payment provider operation (confirm capture/order, reverse via void or refund, bind an ambiguous refund candidate, or mark failed) with an audited reason. Only a person may ask.",
+    "POST",
+    "/payments/reconciliation/{operationId}/resolve",
+    obj({
+      operationId: str("encoded reconciliation operation identifier"),
+      resolution: { type: "string", enum: ["confirm", "refund_or_void", "bind_candidate", "mark_failed"] },
+      providerReferenceId: str("optional provider transaction or refund ID; required for bind_candidate"),
+      reason: str("audited reason for the resolution"),
+    }, ["operationId", "resolution", "reason"]),
+  ),
   "cm.webhook.subscribe": E("Subscribe an address to an event topic (webhookSubscriptionCreate). Supports payloadFormat 'shopify' (default) or 'archway_v1'. The signing secret is shown once.", "POST", "/webhooks", create("{ topic, webhookSubscription: { callbackUrl, format, payloadFormat, includeFields, metafieldNamespaces, preserveOnFailure } }")),
   "cm.key.scope_grant": E("Grant a key a scope: customer_pii lets an agent key read customers' personal data; finance lets an agent key or a staff person's key read the Finance pages. Only an owner may ask.", "POST", "/keys/{keyId}/scopes", obj({ keyId: uuid, scope: { type: "string", enum: [...GRANTABLE_SCOPES] } })),
   "cm.session.console_exchange": E("Exchange a verified Console access token for a short-lived person key.", "POST", "/admin/v1/session/console-exchange", obj({ role: { type: "string", enum: ["owner", "staff"] } })),
@@ -697,7 +708,7 @@ export const PERSON_ONLY: ReadonlySet<string> = new Set([
   // Settings checks are a person's, as the Settings pages are: a send reaches a real mailbox.
   "cm.shipping.managed_enable", "cm.shipping.managed_disable", "cm.shipping.managed_wallet_add", "cm.domain.add", "cm.domain.verify", "cm.domain.remove",
   "cm.payments.paypal_connect.complete", "cm.payments.paypal_connect.disconnect", "cm.payments.paypal_connect.verify", "cm.payments.paypal_connect.start",
-  "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule",
+  "cm.payments.stripe_connect.complete", "cm.payments.stripe_connect.disconnect", "cm.payments.stripe_connect.verify", "cm.finance.dispute_evidence.submit", "cm.payments.stripe_connect.start", "cm.payments.create_routing_rule", "cm.payments.retire_routing_rule", "cm.payment.reconciliation_resolve",
   "cm.email.send_test", "cm.media.test_connection", "cm.payments.test_connection",
   // A subscription contract's draft, a new contract, next billing date, unskip and a billing attempt: a person's, refused for an agent before submit.
   ...SUBSCRIPTION_PERSON_ONLY,

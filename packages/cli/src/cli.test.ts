@@ -15,6 +15,7 @@ import type { DoctorOptions } from "./doctor.ts";
 
 const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
 const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+const repoRelease = (JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const ORG = "00000000-0000-4000-8000-000000000001";
 const ORG2 = "11111111-2222-4333-8444-555555555555";
 const fixtures = new URL("../../../fixtures/", import.meta.url);
@@ -50,7 +51,15 @@ describe("help, version and unknown commands", () => {
     for (const flag of ["--help", "-h"]) {
       const out = run(flag);
       assert.equal(out.status, 0);
-      for (const usage of [/archway shopify adapt \[app-dir\]/, /archway shopify migrate-theme \[theme-dir\]/, /archway doctor/, /archway app inspect <source>/, /archway mcp config/]) {
+      for (const usage of [
+        /archway shopify adapt \[app-dir\]/,
+        /archway shopify migrate-theme \[theme-dir\]/,
+        /archway doctor/,
+        /archway app inspect <source>/,
+        /archway mcp config/,
+        /archway payments reconciliation list/,
+        /archway payments reconciliation resolve/,
+      ]) {
         assert.match(out.stdout, usage);
       }
     }
@@ -223,12 +232,13 @@ describe("archway doctor", () => {
     assert.match(unseeded.detail, /seeded/);
   });
 
-  test("after the quickstart (a Compose .env with host ports) the command exits 0 with only --demo", async (t) => {
+  test("after the quickstart (a Compose .env with host ports) the command exits 0 with only --demo and zero warnings when /.well-known/ucp is 404", async (t) => {
     const seen: { url?: string; token?: string }[] = [];
     const url = await serve(t, (req, _body, res) => {
       seen.push({ url: req.url, token: req.headers["x-shopify-storefront-access-token"] as string | undefined });
-      if (req.url === "/health" || req.url === "/ready" || req.url === "/api/health" || req.url === "/.well-known/ucp") return json(res, 200, { ok: true });
-      if (req.url === "/") return json(res, 200, { service: "archway-commerce", apiVersion: "2026-10" });
+      if (req.url === "/health" || req.url === "/api/health") return json(res, 200, { ok: true });
+      if (req.url === "/ready") return res.writeHead(200, { "content-type": "application/json", "x-archway-version": repoRelease }).end(JSON.stringify({ ok: true }));
+      if (req.url === "/") return res.writeHead(200, { "content-type": "application/json", "x-archway-version": repoRelease }).end(JSON.stringify({ service: "archway-commerce", version: repoRelease, apiVersion: "2026-10" }));
       if (req.url === "/playground") return res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html>");
       if (req.url === "/api/2026-10/graphql.json") return json(res, 200, { data: { shop: { name: "Archway Demo" } } });
       json(res, 404, {});
@@ -241,13 +251,18 @@ describe("archway doctor", () => {
     assert.match(out.stdout, /^ok +\.env +Docker Compose mode/m);
     assert.match(out.stdout, new RegExp(`ok +engine /ready +http://127\\.0\\.0\\.1:${port}/ready answered 200`));
     assert.match(out.stdout, /ok +storefront graphql +shop "Archway Demo" \(demo token\)/);
-    assert.match(out.stdout, /ok +engine \/ image version +serves \/ready, \/playground, \/\.well-known\/ucp at API 2026-10/);
-    assert.deepEqual(seen.map((s) => s.url).sort(), ["/", "/.well-known/ucp", "/api/2026-10/graphql.json", "/api/health", "/health", "/playground", "/ready"]);
+    assert.match(out.stdout, new RegExp(`ok +engine / image version +serves /ready, /playground at API 2026-10; engine ${repoRelease.replaceAll(".", "\\.")}`));
+    assert.doesNotMatch(out.stdout, /^warn\b/m);
+    assert.deepEqual(seen.map((s) => s.url).sort(), ["/", "/api/2026-10/graphql.json", "/api/health", "/health", "/playground", "/ready"]);
   });
 
   test("the command prints JSON with --json and exits 0 when nothing fails", async (t) => {
-    const served = new Set(["/health", "/api/health", "/ready", "/playground", "/.well-known/ucp"]);
-    const url = await serve(t, (req, _body, res) => (served.has(req.url ?? "") ? json(res, 200, { ok: true }) : json(res, 404, {})));
+    const served = new Set(["/health", "/api/health", "/ready", "/playground", "/"]);
+    const url = await serve(t, (req, _body, res) => {
+      if (!served.has(req.url ?? "")) return json(res, 404, {});
+      if (req.url === "/") return res.writeHead(200, { "content-type": "application/json", "x-archway-version": repoRelease }).end(JSON.stringify({ service: "archway-commerce", version: repoRelease, apiVersion: "2026-10" }));
+      return json(res, 200, { ok: true });
+    });
     const out = await runAsync(["doctor", "--api-url", url, "--admin-url", url, "--json"], {}, tempDir(t));
     assert.equal(out.status, 0, out.stderr);
     const report = JSON.parse(out.stdout) as { ok: boolean; checks: { name: string; status: string }[] };
@@ -339,5 +354,161 @@ describe("--api-url is an alias for --api-base-url on the Shopify commands", () 
     const out = run("shopify", "migrate-theme", theme, "--target", "astro", "--out", join(dir, "plan"), "--api-url", "http://127.0.0.1:4776", "--org-id", ORG);
     assert.equal(out.status, 0, out.stderr);
     assert.match(readFileSync(join(dir, "plan", "theme-migration-plan.json"), "utf8"), /"apiBaseUrl": "http:\/\/127\.0\.0\.1:4776"/);
+  });
+});
+
+describe("archway payments reconciliation", () => {
+  test("help works for payments, payments reconciliation, list, and resolve", () => {
+    for (const args of [["payments", "--help"], ["payments", "reconciliation", "--help"], ["payments", "reconciliation"]]) {
+      const out = run(...args);
+      assert.equal(out.status, 0, args.join(" "));
+      assert.match(out.stdout, /archway payments reconciliation list/);
+      assert.match(out.stdout, /archway payments reconciliation resolve/);
+    }
+    assert.match(run("payments", "reconciliation", "list", "--help").stdout, /^Usage: archway payments reconciliation list/);
+    assert.match(run("payments", "reconciliation", "resolve", "--help").stdout, /^Usage: archway payments reconciliation resolve/);
+    const bad = run("payments", "reconciliation", "nope");
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /^archway payments reconciliation: unknown command "nope"/);
+  });
+
+  test("list fetches unresolved operations with candidates and formats human or JSON output", async (t) => {
+    const seen: { method?: string; url?: string; auth?: string }[] = [];
+    const payload = {
+      items: [
+        {
+          operationId: "op_bt_1",
+          provider: "braintree",
+          kind: "refund",
+          state: "needs_manual_resolution",
+          reason: "ambiguous_refund_manual_review",
+          orderId: "00000000-0000-4000-8000-000000001042",
+          orderNumber: 1042,
+          checkoutId: "00000000-0000-4000-8000-000000002042",
+          providerOperationId: "bt_parent_9",
+          amountMinor: "2500",
+          currency: "USD",
+          candidates: [
+            { id: "bt_ref_1", status: "settled", amountMinor: "2500", currency: "USD", createdAt: "2026-04-01T10:00:00Z", correlationTag: "rf_abc123" },
+            { id: "bt_ref_2", status: "submitted_for_settlement", amountMinor: "2500", currency: "USD", createdAt: null, correlationTag: null },
+          ],
+          createdAt: "2026-04-01T09:58:00.000Z",
+          updatedAt: "2026-04-01T10:00:00.000Z",
+        },
+        {
+          operationId: "op_pp_2",
+          provider: "paypal",
+          kind: "confirm",
+          state: "reconciling",
+          reason: "paypal_post_capture_shipping_address_mismatch",
+          orderId: null,
+          orderNumber: null,
+          checkoutId: "00000000-0000-4000-8000-000000003042",
+          providerOperationId: "CAP-55",
+          amountMinor: null,
+          currency: null,
+          candidates: [],
+          createdAt: "2026-04-01T10:01:00.000Z",
+          updatedAt: "2026-04-01T10:02:00.000Z",
+        },
+      ],
+      counts: {
+        total: 2,
+        reconciling: 1,
+        needsManualResolution: 1,
+        unknown: 0,
+      },
+    };
+    const url = await serve(t, (req, _body, res) => {
+      seen.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+      if (req.headers.authorization !== `Bearer ${OWNER_KEY}`) return json(res, 403, { error: "forbidden" });
+      json(res, 200, payload);
+    });
+    const out = await runAsync(["payments", "reconciliation", "list", "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY]);
+    assert.equal(out.status, 0, out.stderr);
+    assert.deepEqual(seen[0], { method: "GET", url: `/admin/v1/orgs/${ORG}/payments/reconciliation`, auth: `Bearer ${OWNER_KEY}` });
+    assert.match(out.stdout, /Unresolved payment operations \(2\):/);
+    assert.match(out.stdout, /- op_bt_1 \[braintree\/refund\] state=needs_manual_resolution amount=2500 USD/);
+    assert.match(out.stdout, /order=#1042 orderId=00000000-0000-4000-8000-000000001042 checkout=00000000-0000-4000-8000-000000002042 ref=bt_parent_9/);
+    assert.match(out.stdout, /candidates \(2\):/);
+    assert.match(out.stdout, /\* bt_ref_1 status=settled amount=2500 USD at=2026-04-01T10:00:00Z tag=rf_abc123/);
+    assert.match(out.stdout, /\* bt_ref_2 status=submitted_for_settlement amount=2500 USD\n/);
+    assert.match(out.stdout, /- op_pp_2 \[paypal\/confirm\] state=reconciling\n/);
+    assert.match(out.stdout, /checkout=00000000-0000-4000-8000-000000003042 ref=CAP-55/);
+    assert.doesNotMatch(out.stdout, /\[paypal\/operation\]|at=null|tag=null|amount=null/);
+    assert.ok(!out.stdout.includes(OWNER_KEY));
+
+    const asJson = await runAsync(["payments", "reconciliation", "list", "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY, "--json"]);
+    assert.equal(asJson.status, 0, asJson.stderr);
+    assert.deepEqual(JSON.parse(asJson.stdout), payload);
+  });
+
+  test("resolve posts to /payments/reconciliation/:operationId/resolve with Idempotency-Key and validates arguments", async (t) => {
+    const seen: { method?: string; url?: string; auth?: string; key?: string; body: string }[] = [];
+    const url = await serve(t, (req, body, res) => {
+      seen.push({
+        method: req.method, url: req.url, auth: req.headers.authorization,
+        key: req.headers["idempotency-key"] as string | undefined, body,
+      });
+      json(res, 200, {
+        ok: true,
+        operationId: "op_bt_1",
+        provider: "braintree",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        providerReferenceId: "bt_ref_1",
+        resolvedBy: "person:owner-1",
+        resolvedAt: "2026-04-01T10:05:00.000Z",
+      });
+    });
+
+    const resolved = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_bt_1", "--resolution", "bind_candidate",
+      "--provider-reference-id", "bt_ref_1", "--reason", "Matched merchant settlement report",
+      "--idempotency-key", "reconcile-op-bt-1",
+    ]);
+    assert.equal(resolved.status, 0, resolved.stderr);
+    assert.deepEqual(seen[0], {
+      method: "POST",
+      url: `/admin/v1/orgs/${ORG}/payments/reconciliation/op_bt_1/resolve`,
+      auth: `Bearer ${OWNER_KEY}`,
+      key: "reconcile-op-bt-1",
+      body: JSON.stringify({ resolution: "bind_candidate", reason: "Matched merchant settlement report", providerReferenceId: "bt_ref_1" }),
+    });
+    assert.match(resolved.stdout, /Resolved payment operation op_bt_1/);
+    assert.match(resolved.stdout, /Resolution: bind_candidate/);
+    assert.match(resolved.stdout, /Provider reference: bt_ref_1/);
+    assert.match(resolved.stdout, /Idempotency key: reconcile-op-bt-1/);
+    assert.ok(!resolved.stdout.includes(OWNER_KEY));
+
+    const missingRef = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_bt_1", "--resolution", "bind_candidate", "--reason", "missing ref",
+    ]);
+    assert.equal(missingRef.status, 1);
+    assert.match(missingRef.stderr, /--provider-reference-id is required when --resolution is bind_candidate/);
+
+    const badRes = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", url, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_bt_1", "--resolution", "invalid_action", "--reason", "test",
+    ]);
+    assert.equal(badRes.status, 1);
+    assert.match(badRes.stderr, /--resolution must be one of confirm, refund_or_void, bind_candidate, mark_failed/);
+
+    const failUrl = await serve(t, (_req, _body, res) => json(res, 503, { error: "engine overloaded" }));
+    const retryable = await runAsync([
+      "payments", "reconciliation", "resolve",
+      "--api-url", failUrl, "--org-id", ORG, "--token", OWNER_KEY,
+      "--operation-id", "op_bt_1", "--resolution", "confirm", "--reason", "Verified in PayPal",
+      "--idempotency-key", "retry-key-7",
+    ]);
+    assert.equal(retryable.status, 1);
+    assert.match(retryable.stderr, /503: engine overloaded/);
+    assert.match(retryable.stderr, /Retry with --idempotency-key retry-key-7/);
+    assert.ok(!retryable.stderr.includes(OWNER_KEY));
   });
 });

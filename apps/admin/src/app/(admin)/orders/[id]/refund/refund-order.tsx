@@ -1,21 +1,27 @@
 "use client";
 
-// Group refund lines by fulfillment status. Staff can refund shipping and add a private reason.
-// POST /orders/:id/refunds/suggest receives the exact restockType and locationId that submission will send.
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
 import { ReplacementCardDialog, type ReplacementCard } from "../../../../../components/replacement-card-dialog.tsx";
-import { Card } from "../../../../../components/ui.tsx";
+import { Card, StatusBadge, type BadgeTone } from "../../../../../components/ui.tsx";
 import { useGovernedAction } from "../../../../../components/use-governed-action.ts";
 import { formatMoney, inputToMinor, minorToInput } from "../../../../../lib/format.ts";
 import type { Held } from "../../../../../lib/held-request.ts";
 import { extractReplacementGiftCard, replacementGiftCardId } from "../../../../../lib/shown-once.ts";
 import {
+  executeCoordinatedRefund,
+  type CoordinatedRefundOutcome,
+  type RefundLegReceipt,
+} from "../../../../../lib/refund-exec.ts";
+import {
   applyQuoteResponse,
-  buildRefundLineItems,
+  buildCoordinatedRefundRequests,
+  buildRefundExecutionPlan,
   buildSuggestBody,
   canConfirmRefund,
+  combineSuggestedRefunds,
   gatewayLabel,
   isQuoteFresh,
   maxSelectableForCardLine,
@@ -25,31 +31,36 @@ import {
   type CardStatus,
   type RefundFormLine,
   type RefundQuoteState,
+  type SuggestedRefundQuote,
 } from "../../../../../lib/refund-form.ts";
 import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
 import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
 import { FramePage } from "../../../../../components/frame-page.tsx";
 
-type Suggested = {
-  suggestedRefund: {
-    amountMinor: string; subtotalMinor: string; totalTaxMinor: string; maximumRefundableMinor: string;
-    shipping: { amountMinor: string; maximumRefundableMinor: string };
-    suggestedTransactions: { gateway: string; amountMinor: string; maximumRefundableMinor: string }[];
-  };
-};
+type Suggested = { suggestedRefund: SuggestedRefundQuote };
 type Tender = { gateway: string; input: string; maxMinor: number };
-/** The replacement gift card the refund funded, and whether the refund went through (then the page goes back to the order once it is dismissed). */
 type Delivery = { card: ReplacementCard; done: boolean };
+type CoordinatedRunState = {
+  baseKey: string;
+  fingerprint: string;
+  outcome: CoordinatedRefundOutcome;
+};
 
 const field = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
 const button = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-3 min-h-8 py-1 text-sm font-medium text-fg hover:bg-hover disabled:opacity-50";
 const primary = "rounded-[var(--radius-sm)] bg-fg px-4 min-h-8 py-1 text-sm font-medium text-bg disabled:opacity-50";
 const CARD_TITLE: Record<CardStatus, string> = { unfulfilled: "Unfulfilled", fulfilled: "Fulfilled" };
 
+const RECEIPT_BADGE: Record<RefundLegReceipt["status"], { label: string; tone: BadgeTone }> = {
+  succeeded: { label: "Succeeded", tone: "success" },
+  pending_approval: { label: "Needs approval", tone: "warning" },
+  failed: { label: "Failed", tone: "danger" },
+  unknown: { label: "Outcome unknown", tone: "warning" },
+  pending: { label: "Not sent", tone: "neutral" },
+};
+
 export function RefundOrder({ orderId, orderNumber, currency, email, refundableMinor, lines, locations, itemsFenced = null, cancelled = false }: {
-  /** The engine's refusal of item refunds on this order, shown in place of the items. */
   itemsFenced?: string | null;
-  /** The order was cancelled: its unshipped items were restocked then, so they are not offered for restock again. */
   cancelled?: boolean;
   orderId: string; orderNumber: number; currency: string; email: string; refundableMinor: number; lines: RefundFormLine[];
   locations: { id: string; name: string }[];
@@ -70,14 +81,16 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   const [shippingInput, setShippingInput] = useState("");
   const [reason, setReason] = useState("");
   const [notify, setNotify] = useState(true);
-  const [suggested, setSuggested] = useState<Suggested["suggestedRefund"] | null>(null);
+  const [suggested, setSuggested] = useState<SuggestedRefundQuote | null>(null);
+  const [legQuotes, setLegQuotes] = useState<SuggestedRefundQuote[]>([]);
   const [tenders, setTenders] = useState<Tender[]>([]);
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
   const [quoteRetry, setQuoteRetry] = useState(0);
+  const [coordinatedBusy, setCoordinatedBusy] = useState(false);
+  const [coordinatedRun, setCoordinatedRun] = useState<CoordinatedRunState | null>(null);
   const quoteNonceRef = useRef(0);
   const keyPrefix = `ui-refund-${orderId}`;
-  // A held refund for more than is left can no longer be made as sent, so the person may start over.
   const tooLarge = (held: Held) => {
     try { return ((JSON.parse(held.fingerprint) as { transactions?: { amountMinor: number }[] }).transactions ?? []).reduce((s, t) => s + t.amountMinor, 0) > refundableMinor; } catch { return false; }
   };
@@ -98,35 +111,39 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   });
   const picked = picks.filter((p) => p.quantity > 0);
   const shippingMinor = refundShipping && shippingInput.trim() ? inputToMinor(shippingInput, currency) : 0;
-  const builtLines = buildRefundLineItems(picks, restockLocationId);
-  const splitDispositionError = builtLines.ok ? null : builtLines.splitDispositionError;
-  const suggestBody = builtLines.ok
-    ? buildSuggestBody({ items: builtLines.items, shippingMinor: refundShipping ? shippingMinor : null })
+  const plan = buildRefundExecutionPlan(picks, restockLocationId, refundShipping ? shippingMinor : null);
+  const planError = plan.ok ? null : plan.error;
+  const suggestBodies = plan.ok
+    ? plan.legs.map((leg) => buildSuggestBody({ items: leg.items, shippingMinor: leg.shippingMinor }))
     : null;
-  const key = suggestBody
-    ? JSON.stringify([suggestBody, restock.unfulfilled, restock.fulfilled, restockLocationId])
-    : `conflict:${splitDispositionError}`;
+  const key = suggestBodies
+    ? JSON.stringify([plan.mode, suggestBodies, restock.unfulfilled, restock.fulfilled, restockLocationId])
+    : `conflict:${planError}`;
   const [quote, setQuote] = useState<RefundQuoteState>(() => ({ status: "loading", key, nonce: 0 }));
 
-  // A monotonic nonce plus the serialized selection key ensures stale or out-of-order quotes never enable Confirm.
   useEffect(() => {
     let live = true;
     const nonce = quoteNonceRef.current + 1;
     quoteNonceRef.current = nonce;
-    if (!suggestBody) return () => { live = false; };
-    callAdminApi<Suggested>(`/orders/${orderId}/refunds/suggest`, {
-      method: "POST",
-      body: suggestBody,
-    }).then((res) => {
+    if (!suggestBodies) return () => { live = false; };
+    Promise.all(
+      suggestBodies.map((body) =>
+        callAdminApi<Suggested>(`/orders/${orderId}/refunds/suggest`, {
+          method: "POST",
+          body,
+        }),
+      ),
+    ).then((results) => {
       if (!live || nonce !== quoteNonceRef.current) return;
+      const failed = results.find((res) => !res.ok || !res.data);
       const nextState = applyQuoteResponse(
         { status: "loading", key, nonce },
         {
           activeNonce: quoteNonceRef.current,
           responseNonce: nonce,
           key,
-          ok: Boolean(res.ok && res.data),
-          error: res.error,
+          ok: !failed,
+          error: failed?.error,
         },
       );
       setQuote(nextState);
@@ -134,33 +151,104 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
         setFeedback({ kind: "error", message: nextState.message });
         return;
       }
-      const s = res.data!.suggestedRefund;
+      const quotes = results.map((res) => res.data!.suggestedRefund);
+      const combined = combineSuggestedRefunds(quotes);
       setFeedback(null);
-      setSuggested(s);
-      if (!refundShipping && !shippingInput) setShippingInput(minorToInput(s.shipping.maximumRefundableMinor, currency));
-      setTenders(s.suggestedTransactions.length
-        ? s.suggestedTransactions.map((t) => ({ gateway: t.gateway, input: minorToInput(t.amountMinor, currency), maxMinor: Number(t.maximumRefundableMinor) }))
+      setLegQuotes(quotes);
+      setSuggested(combined);
+      if (!refundShipping && !shippingInput) setShippingInput(minorToInput(combined.shipping.maximumRefundableMinor, currency));
+      setTenders(combined.suggestedTransactions.length
+        ? combined.suggestedTransactions.map((t) => ({ gateway: t.gateway, input: minorToInput(t.amountMinor, currency), maxMinor: Number(t.maximumRefundableMinor) }))
         : [{ gateway: "", input: minorToInput(0, currency), maxMinor: refundableMinor }]);
     });
     return () => { live = false; };
-    // shippingInput is only read to fill the field once; it must not ask again on every keystroke. refundableMinor is read for the fallback tender only:
-    // the re-read after an unknown outcome must not reset the amounts, so the same refund can be sent again under its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, orderId, currency, quoteRetry]);
 
-  const quoteFresh = !splitDispositionError && isQuoteFresh(quote, key);
-  const recalculating = !splitDispositionError && (quote.status === "loading" || quote.key !== key);
-  const quoteFailed = !splitDispositionError && quote.status === "error" && quote.key === key;
+  const partialFailureLocked = coordinatedRun?.outcome.status === "partial_failure";
+  const isBusy = busy || coordinatedBusy;
+  const quoteFresh = !planError && isQuoteFresh(quote, key);
+  const recalculating = !planError && (quote.status === "loading" || quote.key !== key);
+  const quoteFailed = !planError && quote.status === "error" && quote.key === key;
   const amounts = tenders.map((t) => ({ gateway: t.gateway, amountMinor: t.input.trim() ? inputToMinor(t.input, currency) : 0 }));
   const totalMinor = amounts.reduce((s, t) => s + (Number.isSafeInteger(t.amountMinor) ? t.amountMinor : 0), 0);
   const over = tenders.some((t, i) => (amounts[i]?.amountMinor ?? 0) > t.maxMinor);
   const short = quoteFresh && suggested !== null && Number(suggested.amountMinor) > 0 && totalMinor < Number(suggested.amountMinor);
   const itemCount = picked.reduce((s, p) => s + p.quantity, 0);
-  const canRefund = canConfirmRefund({ busy, totalMinor, over, unsettled, quote, currentKey: key, splitDispositionError });
+  const canRefund = !partialFailureLocked && canConfirmRefund({
+    busy: isBusy,
+    totalMinor,
+    over,
+    unsettled,
+    quote,
+    currentKey: key,
+    splitDispositionError: planError,
+  });
+
+  async function runCoordinated(existingRun: CoordinatedRunState | null = null) {
+    if (!plan.ok || plan.mode !== "coordinated") return;
+    const fingerprint = JSON.stringify([plan.legs, amounts, reason.trim(), notify]);
+    const reuse = existingRun && existingRun.fingerprint === fingerprint ? existingRun : null;
+    const baseKey = reuse?.baseKey ?? `${keyPrefix}-${crypto.randomUUID()}`;
+    const requests = buildCoordinatedRefundRequests({
+      baseKey,
+      plan,
+      legQuotes,
+      transactions: amounts,
+      reason,
+      notify,
+    });
+    setCoordinatedBusy(true);
+    setFeedback(null);
+    try {
+      const outcome = await executeCoordinatedRefund({
+        baseKey,
+        legs: requests,
+        ...(reuse ? { priorReceipts: reuse.outcome.receipts } : {}),
+        call: (body, idempotencyKey) => callAdminApi(`/orders/${orderId}/refunds`, { method: "POST", body, idempotencyKey }),
+      });
+      setConfirmingKey(null);
+      if (outcome.status === "completed") {
+        setCoordinatedRun(null);
+        const cardReceipt = outcome.receipts.map((r) => r.replacementCard).find((c): c is NonNullable<typeof c> => c !== null);
+        if (cardReceipt?.code) return setDelivery({ card: { code: cardReceipt.code }, done: true });
+        if (cardReceipt?.cardId) return setDelivery({ card: { cardId: cardReceipt.cardId }, done: true });
+        leave();
+        return;
+      }
+
+      setCoordinatedRun({ baseKey, fingerprint, outcome });
+      const failedLeg = outcome.receipts.find((r) => r.status === "failed" || r.status === "unknown" || r.status === "pending_approval");
+      if (outcome.status === "partial_failure") {
+        setFeedback({
+          kind: failedLeg?.status === "unknown" ? "unknown" : "error",
+          message: `Step 1 (Return) succeeded, but Step 2 (Cancel) did not finish. Review the per-step receipts below before retrying Step 2.`,
+        });
+        router.refresh();
+      } else if (failedLeg?.status === "pending_approval" && failedLeg.requestId) {
+        setFeedback({ kind: "pending", requestId: failedLeg.requestId, reason: failedLeg.error ?? "Waiting for approval" });
+      } else if (failedLeg?.status === "unknown") {
+        setFeedback({ kind: "unknown", message: failedLeg.error ?? "We could not confirm whether Step 1 went through." });
+        router.refresh();
+      } else {
+        setFeedback({ kind: "error", message: failedLeg?.error ?? "Step 1 could not be completed." });
+      }
+
+      const partialCard = outcome.receipts.map((r) => r.replacementCard).find((c): c is NonNullable<typeof c> => c !== null);
+      if (partialCard?.code) setDelivery({ card: { code: partialCard.code }, done: false });
+      else if (partialCard?.cardId) setDelivery({ card: { cardId: partialCard.cardId }, done: false });
+    } finally {
+      setCoordinatedBusy(false);
+    }
+  }
 
   async function submit() {
-    if (splitDispositionError || !isQuoteFresh(quote, key)) {
+    if (!plan.ok || !isQuoteFresh(quote, key)) {
       setConfirmingKey(null);
+      return;
+    }
+    if (plan.mode === "coordinated") {
+      await runCoordinated(coordinatedRun);
       return;
     }
     let body;
@@ -174,7 +262,6 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
     });
     setConfirmingKey(null);
     if (!result) return;
-    // A refund that funded a replacement gift card answers with its code once (201, or 409 when another leg failed): show it before anything else.
     const done = result.outcome.kind === "done";
     const code = extractReplacementGiftCard(result.answer?.data);
     const cardId = code ? null : replacementGiftCardId(result.answer?.data);
@@ -195,10 +282,86 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
     router.refresh();
   }
 
+  const tenderSummary = tenders
+    .filter((_, i) => (amounts[i]?.amountMinor ?? 0) > 0)
+    .map((t) => (t.gateway ? gatewayLabel(t.gateway) : "the original payment"))
+    .join(" and ");
+
+  const confirmDescription = plan.ok && plan.mode === "coordinated"
+    ? (() => {
+        const returnQty = plan.legs[0].items.reduce((sum, item) => sum + item.quantity, 0);
+        const cancelQty = plan.legs[1].items.reduce((sum, item) => sum + item.quantity, 0);
+        const step1Total = money(legQuotes[0]?.amountMinor ?? "0");
+        const step2Total = money(legQuotes[1]?.amountMinor ?? "0");
+        return `This refund runs in 2 coordinated steps for order #${orderNumber}: Step 1 returns ${returnQty} fulfilled ${returnQty === 1 ? "unit" : "units"} (${step1Total}), then Step 2 cancels ${cancelQty} unfulfilled ${cancelQty === 1 ? "unit" : "units"} (${step2Total}). Combined refund: ${money(totalMinor)} to ${tenderSummary}.`;
+      })()
+    : `Refund ${money(totalMinor)} to ${tenderSummary} for order #${orderNumber}.`;
+
+  const secondLeg = coordinatedRun?.outcome.receipts[1];
+  const canRetrySecondLeg = Boolean(
+    partialFailureLocked &&
+    secondLeg &&
+    (secondLeg.status === "failed" || secondLeg.status === "unknown"),
+  );
+
   return (
     <div>
       <FramePage title="Refund" back={{ label: `Order #${orderNumber}`, href: `/orders/${orderId}` }} />
       <GovernedFeedback feedback={feedback} onStartOver={startOver} />
+      {coordinatedRun && (
+        <section
+          aria-label="Coordinated refund receipts"
+          data-testid="refund-leg-receipts"
+          className="mt-3 space-y-3 rounded-[var(--radius-lg)] border border-line-strong bg-surface p-4 text-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-fg">Coordinated refund progress</h2>
+              <p className="text-xs text-muted">
+                Each leg uses its own deterministic idempotency key so completed steps are never re-submitted.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {canRetrySecondLeg && (
+                <button
+                  type="button"
+                  data-testid="retry-second-leg"
+                  disabled={isBusy}
+                  className={primary}
+                  onClick={() => void runCoordinated(coordinatedRun)}
+                >
+                  {isBusy ? "Retrying…" : "Retry Step 2 (Cancel)"}
+                </button>
+              )}
+              <Link href={`/orders/${orderId}`} className={button}>
+                Back to order
+              </Link>
+            </div>
+          </div>
+          <ol className="divide-y divide-line rounded-[var(--radius-md)] border border-line">
+            {coordinatedRun.outcome.receipts.map((receipt) => {
+              const badge = RECEIPT_BADGE[receipt.status];
+              return (
+                <li key={receipt.legId} data-testid={`refund-leg-receipt-${receipt.legId}`} className="space-y-1 px-3 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-fg">{receipt.label}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="tabular-nums font-medium text-fg">{money(receipt.amountMinor)}</span>
+                      <StatusBadge label={badge.label} tone={badge.tone} />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-muted">
+                    <span>Key: <code className="font-mono text-fg">{receipt.idempotencyKey}</code></span>
+                    {receipt.refundId && <span>Refund ID: <code className="font-mono text-fg">{receipt.refundId}</code></span>}
+                    {receipt.requestId && <span>Request: <code className="font-mono text-fg">{receipt.requestId}</code></span>}
+                  </div>
+                  {receipt.error && <p className="text-danger">{receipt.error}</p>}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      )}
       {itemsFenced && <p role="status" data-testid="items-fenced" className="mt-2 rounded-[var(--radius-md)] border border-line bg-surface p-3 text-sm text-fg">{itemsFenced}</p>}
       <div className="mt-4 grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
@@ -227,11 +390,16 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                               <p className="font-medium text-fg">{l.productTitle}</p>
                               {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
                               {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
+                              {splitLineIds.has(l.id) && (
+                                <p className="text-xs text-muted">
+                                  {card.status === "fulfilled" ? "Shipped units (RETURN)" : "Unshipped units (CANCEL)"}
+                                </p>
+                              )}
                             </td>
                             <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
                             <td className="py-2.5 pr-4 text-right whitespace-nowrap">
                               <input
-                                type="number" min={0} max={effectiveMax} value={q} aria-label={label} className={`${field} w-16 text-right`}
+                                type="number" min={0} max={effectiveMax} value={q} disabled={partialFailureLocked} aria-label={label} className={`${field} w-16 text-right disabled:opacity-50`}
                                 onChange={(e) => {
                                   const n = Math.trunc(Number(e.target.value));
                                   const clamped = Number.isFinite(n) ? Math.min(effectiveMax, Math.max(0, n)) : 0;
@@ -249,7 +417,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                 </div>
                 <label className="mt-3 flex items-center gap-2 text-sm text-fg">
                   <input
-                    type="checkbox" checked={restock[card.status] && !cardLock} disabled={cardLock !== null}
+                    type="checkbox" checked={restock[card.status] && !cardLock} disabled={cardLock !== null || partialFailureLocked}
                     aria-describedby={cardLock ? `restock-locked-${card.status}` : undefined}
                     onChange={(e) => {
                       const checked = e.target.checked;
@@ -277,7 +445,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                 {cardLock && <p id={`restock-locked-${card.status}`} className="mt-1 text-xs text-muted">{cardLock}</p>}
                 {card.status === "fulfilled" && restock.fulfilled && !cardLock && locations.length > 0 && (
                   <label className="mt-2 block text-xs text-muted">Restock location
-                    <NativeSelect className={`${field} mt-1 block`} value={restockLocationId} onChange={(e) => setRestockLocationId(e.target.value)}>
+                    <NativeSelect className={`${field} mt-1 block`} value={restockLocationId} disabled={partialFailureLocked} onChange={(e) => setRestockLocationId(e.target.value)}>
                       <option value="">Default location</option>
                       {locations.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
                     </NativeSelect>
@@ -289,18 +457,18 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
 
           <Card title="Refund shipping">
             <label className="flex items-center gap-2 text-sm text-fg">
-              <input type="checkbox" checked={refundShipping} onChange={(e) => setRefundShipping(e.target.checked)} />
+              <input type="checkbox" checked={refundShipping} disabled={partialFailureLocked} onChange={(e) => setRefundShipping(e.target.checked)} />
               Shipping · {money(suggested?.shipping.maximumRefundableMinor ?? "0")} left to refund
             </label>
             {refundShipping && (
               <label className="mt-2 block text-xs text-muted">Amount
-                <input inputMode="decimal" className={`${field} mt-1 block w-32`} value={shippingInput} onChange={(e) => setShippingInput(e.target.value)} />
+                <input inputMode="decimal" disabled={partialFailureLocked} className={`${field} mt-1 block w-32`} value={shippingInput} onChange={(e) => setShippingInput(e.target.value)} />
               </label>
             )}
           </Card>
 
           <Card title="Reason for refund">
-            <input aria-label="Reason for refund" className={`${field} w-full`} value={reason} onChange={(e) => setReason(e.target.value)} />
+            <input aria-label="Reason for refund" disabled={partialFailureLocked} className={`${field} w-full`} value={reason} onChange={(e) => setReason(e.target.value)} />
             <p className="mt-1 text-xs text-muted">Only you and other staff can see this reason.</p>
           </Card>
         </div>
@@ -316,6 +484,32 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                   <div className="flex justify-between border-t border-line pt-2 font-medium text-fg"><dt>Refund total</dt><dd className="tabular-nums">{money(suggested?.amountMinor ?? "0")}</dd></div>
                 </dl>
               )}
+              {plan.ok && plan.mode === "coordinated" && (
+                <div
+                  role="status"
+                  data-testid="refund-coordinated-plan"
+                  className="space-y-1.5 rounded-[var(--radius-md)] border border-line bg-bg px-3 py-2.5 text-xs"
+                >
+                  <p className="font-semibold text-fg">Coordinated 2-step refund</p>
+                  <p className="text-muted">
+                    Fulfilled returns and unfulfilled cancellations submit in order with separate idempotency keys.
+                  </p>
+                  <ol className="space-y-1 pt-1">
+                    {plan.legs.map((leg, idx) => {
+                      const qty = leg.items.reduce((sum, item) => sum + item.quantity, 0);
+                      const legQuote = legQuotes[idx];
+                      return (
+                        <li key={leg.id} className="flex items-center justify-between gap-2 text-fg">
+                          <span>{leg.label} ({qty})</span>
+                          <span className="tabular-nums font-medium">
+                            {quoteFresh && legQuote ? money(legQuote.amountMinor) : "—"}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
+              )}
               <label className="block text-xs text-muted">Refund method
                 <NativeSelect className={`${field} mt-1 block w-full`} value="original" disabled aria-describedby="refund-method-note">
                   <option value="original">Original payment</option>
@@ -327,16 +521,16 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                 {tenders.map((t, i) => (
                   <label key={`${t.gateway}-${i}`} className="block text-xs text-muted">{t.gateway ? gatewayLabel(t.gateway) : "Refund amount"}
                     <input
-                      inputMode="decimal" className={`${field} mt-1 block w-full`} value={t.input}
+                      inputMode="decimal" disabled={partialFailureLocked} className={`${field} mt-1 block w-full`} value={t.input}
                       onChange={(e) => setTenders(tenders.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))}
                     />
                     <span className="mt-0.5 block">{money(t.maxMinor)} available for refund</span>
                   </label>
                 ))}
               </div>
-              {splitDispositionError && (
+              {planError && (
                 <div role="alert" data-testid="refund-split-disposition-error" className="rounded-[var(--radius-md)] border border-danger/40 bg-danger/5 px-2.5 py-2 text-xs text-danger">
-                  {splitDispositionError}
+                  {planError}
                 </div>
               )}
               {recalculating && (
@@ -361,7 +555,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
               )}
               {short && <p role="status" className="text-xs text-warning">You are refunding less than the full value of the selected items.</p>}
               {over && <p role="alert" className="text-xs text-danger">An amount is more than is available for refund.</p>}
-              <label className="flex items-center gap-2 text-xs text-fg"><input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} /> Send a notification to {email}</label>
+              <label className="flex items-center gap-2 text-xs text-fg"><input type="checkbox" checked={notify} disabled={partialFailureLocked} onChange={(e) => setNotify(e.target.checked)} /> Send a notification to {email}</label>
               <button
                 type="button"
                 className={`${primary} w-full`}
@@ -379,10 +573,10 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
       <ConfirmDialog
         open={confirmingKey === key && quoteFresh}
         onOpenChange={(open) => setConfirmingKey(open ? key : null)}
-        title="Confirm refund"
-        description={`Refund ${money(totalMinor)} to ${tenders.filter((_, i) => (amounts[i]?.amountMinor ?? 0) > 0).map((t) => (t.gateway ? gatewayLabel(t.gateway) : "the original payment")).join(" and ")} for order #${orderNumber}.`}
+        title={plan.ok && plan.mode === "coordinated" ? "Confirm 2-step refund" : "Confirm refund"}
+        description={confirmDescription}
         confirmLabel={`Refund ${money(totalMinor)}`}
-        busy={busy}
+        busy={isBusy}
         onConfirm={submit}
       />
 

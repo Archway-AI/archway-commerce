@@ -18,8 +18,10 @@ import { registerMerchantAccount, registerPaymentAccount } from "../payments/acc
 import { braintreeGateway, resolveAmbiguousBraintreeRefund } from "../payments/braintree-adapter.ts";
 import {
   BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+  braintreeAmbiguousCandidatesSnapshotId,
   braintreeManualResolutionSnapshotId,
   braintreeRefundOrderId,
+  digest,
 } from "../payments/braintree-operations.ts";
 import { pollBraintreeTransactions } from "../payments/braintree-poller.ts";
 import { settleDirectRefund } from "../payments/braintree-settlement.ts";
@@ -608,17 +610,109 @@ test("P1-2 PG18: Braintree lost-response settled refund recovers via correlation
   const [order2After] = await db.select().from(orders).where(eq(orders.id, order2.id));
   assert.equal(order2After.refundedMinor, 1000n);
 
-  // 3. Unique unambiguous fallback (legacy untagged child when zero other unbound refund ops exist on parent) recovers cleanly.
   const { order: order3, tx: tx3 } = await placeOrder(true);
-  fake.loseNextResponse = true;
-  assert.equal((await postRefund(order3.id, { amountMinor: 600, reason: "Legacy untagged lost" })).status, 502);
-  const legacyChild = [...fake.transactions.values()].find(c => c.refundedTransactionId === tx3.id)!;
-  // Strip correlation tag to simulate a legacy Braintree refund carrying parent's orderId.
-  legacyChild.orderId = tx3.orderId;
-  fake.settle(legacyChild.id);
+  const taggedKey3 = randomUUID();
+  fake.timeoutNext = true;
+  const failed3 = await postRefund(order3.id, { amountMinor: 600, reason: "Tagged refund dropped" }, taggedKey3);
+  assert.equal(failed3.status, 502);
+  const [taggedRefundRow3] = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order3.id)));
+  const [taggedOp3] = await db.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, orgId),
+    eq(providerOperations.operationKey, taggedRefundRow3.id),
+  ));
+  assert.equal(taggedOp3.state, "unknown");
+  assert.equal(taggedOp3.remoteId, null);
+
+  const extMerchantRes = await fake.transaction.refund(tx3.id, "6.00");
+  assert.equal(extMerchantRes.success, true);
+  const extMerchantChild = extMerchantRes.transaction!;
+  extMerchantChild.orderId = tx3.orderId;
+  fake.settle(extMerchantChild.id);
+
   await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
   const [order3After] = await db.select().from(orders).where(eq(orders.id, order3.id));
-  assert.equal(order3After.refundedMinor, 600n, "single untagged candidate must recover cleanly");
+  assert.equal(order3After.refundedMinor, 0n, "tagged operation must NEVER silently adopt an untagged external refund");
+  assert.match(order3After.attentionReason ?? "", /requires manual review/i);
+  const [taggedOp3Parked] = await db.select().from(providerOperations).where(eq(providerOperations.operationKey, taggedOp3.operationKey));
+  assert.equal(taggedOp3Parked.state, "unknown");
+  assert.equal(taggedOp3Parked.remoteId, null);
+  assert.equal(taggedOp3Parked.lastErrorCode, BRAINTREE_AMBIGUOUS_REFUND_ERROR);
+  assert.equal(taggedOp3Parked.nextDueAt, null);
+  const [candSnap3] = await db.select().from(paymentSnapshots).where(and(
+    eq(paymentSnapshots.orgId, orgId),
+    eq(paymentSnapshots.id, braintreeAmbiguousCandidatesSnapshotId(taggedOp3.requestDigest)),
+  ));
+  assert.ok(candSnap3, "ambiguous candidates must be persisted for operator review");
+  assert.deepEqual(((candSnap3.money as { candidates: { id: string }[] }).candidates).map(c => c.id), [extMerchantChild.id]);
+
+  const { order: order3Legacy, tx: tx3Legacy } = await placeOrder(true);
+  const legacyOpKey = "bt-legacy-in-window-" + randomUUID();
+  const legacyReqDigest = digest([gateway.route, "refund", { key: legacyOpKey, paymentId: tx3Legacy.id }]);
+  const legacyNow = new Date();
+  await db.insert(paymentSnapshots).values({
+    orgId,
+    id: legacyReqDigest.slice(0, 32),
+    money: { checkoutId: order3Legacy.checkoutId ?? randomUUID(), sessionId: null, parentId: tx3Legacy.id, minor: "600", currency: "CAD", scope: "payment:" + tx3Legacy.id },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: legacyNow,
+  });
+  await db.insert(providerOperations).values({
+    orgId,
+    paymentProvider: "braintree",
+    providerAccountId: gateway.route.accountId,
+    merchantAccountId: gateway.route.merchantAccountId,
+    operationKey: legacyOpKey,
+    operation: "refund",
+    requestDigest: legacyReqDigest,
+    state: "unknown",
+    createdAt: legacyNow,
+    updatedAt: legacyNow,
+  });
+  const legacyInWindowRes = await fake.transaction.refund(tx3Legacy.id, "6.00");
+  assert.equal(legacyInWindowRes.success, true);
+  legacyInWindowRes.transaction!.orderId = tx3Legacy.orderId;
+  fake.settle(legacyInWindowRes.transaction!.id);
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(legacyNow.getTime() + 60_000));
+  const [order3LegacyAfter] = await db.select().from(orders).where(eq(orders.id, order3Legacy.id));
+  assert.equal(order3LegacyAfter.refundedMinor, 600n, "genuinely legacy untagged op within [-5m,+15m] recovers cleanly");
+
+  const { order: order3Late, tx: tx3Late } = await placeOrder(true);
+  const lateOpKey = "bt-legacy-outside-window-" + randomUUID();
+  const lateReqDigest = digest([gateway.route, "refund", { key: lateOpKey, paymentId: tx3Late.id }]);
+  const lateOpCreated = new Date(Date.now() - 25 * 60_000);
+  await db.insert(paymentSnapshots).values({
+    orgId,
+    id: lateReqDigest.slice(0, 32),
+    money: { checkoutId: order3Late.checkoutId ?? randomUUID(), sessionId: null, parentId: tx3Late.id, minor: "600", currency: "CAD", scope: "payment:" + tx3Late.id },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: lateOpCreated,
+  });
+  await db.insert(providerOperations).values({
+    orgId,
+    paymentProvider: "braintree",
+    providerAccountId: gateway.route.accountId,
+    merchantAccountId: gateway.route.merchantAccountId,
+    operationKey: lateOpKey,
+    operation: "refund",
+    requestDigest: lateReqDigest,
+    state: "unknown",
+    createdAt: lateOpCreated,
+    updatedAt: lateOpCreated,
+  });
+  const lateExtRes = await fake.transaction.refund(tx3Late.id, "6.00");
+  assert.equal(lateExtRes.success, true);
+  lateExtRes.transaction!.orderId = tx3Late.orderId;
+  fake.settle(lateExtRes.transaction!.id);
+  await pollBraintreeTransactions(db, gateway, orgId, new Date());
+  const [order3LateAfter] = await db.select().from(orders).where(eq(orders.id, order3Late.id));
+  assert.equal(order3LateAfter.refundedMinor, 0n, "legacy untagged op must enforce +15m upper bound and refuse later external refund");
+  const [lateOpParked] = await db.select().from(providerOperations).where(eq(providerOperations.operationKey, lateOpKey));
+  assert.equal(lateOpParked.lastErrorCode, BRAINTREE_AMBIGUOUS_REFUND_ERROR);
+  assert.equal(lateOpParked.nextDueAt, null);
 
   // 4. Ambiguous multi-candidate refund -> refuses automatic guess, parks for manual review, and resolves cleanly via audited manual resolution!
   const { order: order4, tx: tx4 } = await placeOrder(true);

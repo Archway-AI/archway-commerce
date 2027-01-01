@@ -30,7 +30,8 @@ import type { Db } from "../db/client.ts";
 import {
   editPriceDifferenceShop, lineGross, orderChargedWithEdits, orderGrossWithEdits,
   taxLiabilityEditChangeNet, taxLiabilityEditTaxableSales, taxLiabilityOrderGrossSales,
-  taxLiabilityOrderTaxableSales, taxLiabilityPlacedLineNet, taxLiabilityRefundTaxableSales, unitsCost,
+  taxLiabilityOrderTaxableSales, taxLiabilityOrderUnclassifiedSales, taxLiabilityPlacedLineNet,
+  taxLiabilityRefundTaxableSales, taxLiabilityRefundUnclassifiedSales, unitsCost,
 } from "../money/report-sql.ts";
 import { minorAsNumber, positiveMinor, shareMinor, subtractMinor, sumMinor, sumMinorSql } from "../money/money.ts";
 import { RETAINED_RETURN_FEES, STATED_REFUNDS } from "../orders/imported-refunds.ts";
@@ -1414,13 +1415,18 @@ export async function customerCohorts(db: Db, orgId: string, r: Range, opts?: { 
 function liabilityTotals(row: Row) {
   const grossSales = BigInt(String(row.gross_sales));
   const taxable = BigInt(String(row.taxable_sales));
+  const unclassified = BigInt(String(row.unclassified_sales ?? 0));
+  const hasMixedHistorical = Boolean(row.has_mixed_historical) || unclassified !== 0n;
   const gross = BigInt(String(row.gross));
   const refunded = subtractMinor(BigInt(String(row.refunded)), BigInt(String(row.edit_tax)));
   const net = subtractMinor(gross, refunded);
   return {
     currency: String(row.currency), orderCount: n(row.orders),
     grossSalesMinor: minorAsNumber(grossSales),
-    taxableSalesMinor: minorAsNumber(taxable), shippingTaxMinor: minorAsNumber(String(row.shipping_tax)),
+    taxableSalesMinor: minorAsNumber(taxable),
+    unclassifiedSalesMinor: unclassified.toString(),
+    basisSource: hasMixedHistorical ? "mixed_historical" as const : "recorded" as const,
+    shippingTaxMinor: minorAsNumber(String(row.shipping_tax)),
     grossTaxMinor: minorAsNumber(gross), refundedTaxMinor: minorAsNumber(refunded),
     netTaxLiabilityMinor: minorAsNumber(net), effectiveRateBps: basisPoints(net, taxable),
   };
@@ -1477,11 +1483,35 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
         sum(rr.customs_fee_minor)::bigint as customs_fee_minor
       from refund_rows rr
       group by rr.order_id, rr.group_key
-      having sum(rr.tax_minor) <> 0
+    ), refund_events as (
+      select
+        f.order_id,
+        ${taxLiabilityRefundTaxableSales} as taxable_sales,
+        ${taxLiabilityRefundUnclassifiedSales} as unclassified_sales,
+        f.tax_minor::bigint as refunded
+      from refund_groups f
+      join base.cm__orders o on o.org_id = ${orgId} and o.id = f.order_id
+      left join lateral (
+        select
+          count(*)::int as line_count,
+          coalesce(sum(rl.tax_minor), 0)::bigint as line_tax_sum,
+          coalesce(sum(rl.amount_minor) filter (
+            where rl.tax_minor > 0 or coalesce(l.edited_tax_minor, l.tax_minor, 0) > 0 or coalesce(l.tax_minor, 0) > 0
+          ), 0)::bigint as recorded_taxable_line_amount,
+          coalesce(sum(rl.amount_minor) filter (
+            where rl.tax_minor = 0 and coalesce(l.edited_tax_minor, l.tax_minor, 0) = 0 and coalesce(l.tax_minor, 0) = 0
+              and l.tax_recovery_state is distinct from 'known'
+              and not coalesce(l.is_gift_card, false)
+          ), 0)::bigint as unclassified_line_amount
+        from base.cm__refund_lines rl
+        left join base.cm__order_lines l on l.org_id = rl.org_id and l.id = rl.order_line_id
+        where rl.org_id = ${orgId} and rl.order_id = f.order_id and rl.refund_id = any(f.refund_ids)
+      ) rls on true
     ), events as (
       select o.id as order_id, 1 as orders,
         ${taxLiabilityOrderGrossSales} as gross_sales,
         ${taxLiabilityOrderTaxableSales} as taxable_sales,
+        ${taxLiabilityOrderUnclassifiedSales} as unclassified_sales,
         coalesce(o.shipping_tax_minor, 0)::bigint as shipping_tax, o.tax_minor::bigint as gross, 0::bigint as refunded, 0::bigint as edit_tax
       from base.cm__orders o
       left join lateral (
@@ -1491,39 +1521,21 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
           coalesce(bool_or(l.tax_minor > 0 or l.tax_recovery_state = 'known'), false) as line_tax_known,
           coalesce(sum(${taxLiabilityPlacedLineNet}) filter (where l.tax_minor > 0), 0)::bigint as taxed_line_sales,
           coalesce(sum(${taxLiabilityPlacedLineNet}) filter (
-            where not coalesce(l.is_gift_card, coalesce(p.is_gift_card, false)) and coalesce(v.taxable, true)
-          ), 0)::bigint as catalog_taxable_sales
+            where l.tax_minor = 0 and l.tax_recovery_state is distinct from 'known' and not coalesce(l.is_gift_card, false)
+          ), 0)::bigint as unclassified_line_sales
         from base.cm__order_lines l
-        left join base.cm__variants v on v.org_id = l.org_id and v.id = l.variant_id
-        left join base.cm__products p on p.org_id = l.org_id and p.id = l.product_id
         where l.org_id = o.org_id and l.order_id = o.id
           and l.added_by_edit_id is null and l.added_by_return_id is null
       ) ol on true
       where o.org_id = ${orgId} and ${within(r, sql`o.placed_at`)}
       union all
-      select f.order_id, 0, 0::bigint,
-        ${taxLiabilityRefundTaxableSales},
-        0::bigint, 0::bigint, f.tax_minor::bigint, 0::bigint
-      from refund_groups f
-      join base.cm__orders o on o.org_id = ${orgId} and o.id = f.order_id
-      left join lateral (
-        select
-          count(*)::int as line_count,
-          coalesce(sum(rl.tax_minor), 0)::bigint as line_tax_sum,
-          coalesce(sum(rl.amount_minor) filter (where rl.tax_minor > 0), 0)::bigint as taxed_line_amount,
-          coalesce(sum(rl.amount_minor) filter (
-            where l.tax_minor > 0
-              or (l.tax_recovery_state in ('pending', 'review') and not coalesce(l.is_gift_card, coalesce(p.is_gift_card, false)) and coalesce(v.taxable, true))
-          ), 0)::bigint as catalog_taxable_amount
-        from base.cm__refund_lines rl
-        left join base.cm__order_lines l on l.org_id = rl.org_id and l.id = rl.order_line_id
-        left join base.cm__variants v on v.org_id = l.org_id and v.id = l.variant_id
-        left join base.cm__products p on p.org_id = l.org_id and p.id = l.product_id
-        where rl.org_id = ${orgId} and rl.order_id = f.order_id and rl.refund_id = any(f.refund_ids)
-      ) rls on true
+      select re.order_id, 0, 0::bigint, re.taxable_sales, re.unclassified_sales, 0::bigint, 0::bigint, re.refunded, 0::bigint
+      from refund_events re
+      where re.refunded <> 0 or re.taxable_sales <> 0 or re.unclassified_sales <> 0
       union all
       select e.order_id, 0, 0::bigint,
         ${taxLiabilityEditTaxableSales},
+        0::bigint,
         0::bigint, 0::bigint, 0::bigint, e.tax_difference_minor::bigint
       from base.cm__order_edits e
       join base.cm__orders o on o.org_id = e.org_id and o.id = e.order_id
@@ -1552,18 +1564,29 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       where ${qualifyingSale}
     )
     select currency, country, province, provider, taxes_included, grouping(country) as summary,
-      sum(orders) as orders, sum(gross_sales) as gross_sales, sum(taxable_sales) as taxable_sales, sum(shipping_tax) as shipping_tax,
-      sum(gross) as gross, sum(refunded) as refunded, sum(edit_tax) as edit_tax
+      sum(orders) as orders, sum(gross_sales) as gross_sales, sum(taxable_sales) as taxable_sales,
+      sum(unclassified_sales) as unclassified_sales, bool_or(unclassified_sales <> 0) as has_mixed_historical,
+      sum(shipping_tax) as shipping_tax, sum(gross) as gross, sum(refunded) as refunded, sum(edit_tax) as edit_tax
     from jurisdictions group by grouping sets ((currency, country, province, provider, taxes_included), (currency))
     order by currency, country, province, provider, taxes_included`);
+  const rows = amounts.filter((x) => !x.summary).map((x) => ({
+    countryCode: String(x.country), provinceCode: String(x.province), taxProvider: String(x.provider),
+    taxesIncluded: Boolean(x.taxes_included), ...liabilityTotals(x),
+  }));
+  const totals = amounts.filter((x) => x.summary).map(liabilityTotals);
+  const basisSource = totals.some((t) => t.basisSource === "mixed_historical") ? "mixed_historical" as const : "recorded" as const;
+  const unclassifiedSalesMinor = totals.length > 1
+    ? null
+    : totals.length === 1
+      ? totals[0].unclassifiedSalesMinor
+      : "0";
   return {
     report: "tax_liability", ...r, money: "minor_units",
-    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include taxed lines and shipping, net of taxable refunds and signed order edits. Refunded tax includes signed order edit adjustments.",
-    rows: amounts.filter((x) => !x.summary).map((x) => ({
-      countryCode: String(x.country), provinceCode: String(x.province), taxProvider: String(x.provider),
-      taxesIncluded: Boolean(x.taxes_included), ...liabilityTotals(x),
-    })),
-    totals: amounts.filter((x) => x.summary).map(liabilityTotals),
+    basisSource,
+    unclassifiedSalesMinor,
+    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include recorded taxed lines and shipping, net of taxable refunds and signed order edits. Historical orders without persisted line-level tax are tracked separately in unclassifiedSalesMinor rather than inferred from current catalog settings. Refunded tax includes signed order edit adjustments.",
+    rows,
+    totals,
   };
 }
 

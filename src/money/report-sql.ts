@@ -47,34 +47,52 @@ export const taxLiabilityOrderGrossSales: SQL = sql`((o.subtotal_minor::numeric 
 /** Net placed merchandise value of one order line (`unit_price * quantity - discount`, floored at 0). */
 export const taxLiabilityPlacedLineNet: SQL = sql`greatest(0::bigint, l.unit_price_minor * l.quantity - l.discount_minor)`;
 
-/** Placed taxable sales basis on an order (`o` with lateral placed-lines summary `ol`). */
 export const taxLiabilityOrderTaxableSales: SQL = sql`((case
   when o.tax_minor = 0 then 0::bigint
   when ol.line_count = 0 then
     case when coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then 0::bigint
     else (o.subtotal_minor - o.discount_minor)::bigint end
   when ol.line_tax_known or coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then ol.taxed_line_sales
-  else ol.catalog_taxable_sales
+  else 0::bigint
 end)
 + (case
   when o.shipping_minor = 0 or o.tax_minor = 0 then 0::bigint
   when coalesce(o.shipping_tax_minor, 0) > 0 then o.shipping_minor
-  when o.shipping_tax_minor is null and ol.line_tax_sum < o.tax_minor then o.shipping_minor
+  when o.shipping_tax_minor is null and (ol.line_count = 0 or ol.line_tax_known) and ol.line_tax_sum < o.tax_minor then o.shipping_minor
+  else 0::bigint
+end))::bigint`;
+
+export const taxLiabilityOrderUnclassifiedSales: SQL = sql`((case
+  when o.tax_minor = 0 then 0::bigint
+  when ol.line_count = 0 then 0::bigint
+  when coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then 0::bigint
+  when not ol.line_tax_known then ol.unclassified_line_sales
+  when ol.line_tax_sum + coalesce(o.shipping_tax_minor, 0) < o.tax_minor then ol.unclassified_line_sales
+  else 0::bigint
+end)
++ (case
+  when o.shipping_minor > 0 and o.tax_minor > 0 and o.shipping_tax_minor is null and ol.line_count > 0 and not ol.line_tax_known then o.shipping_minor
   else 0::bigint
 end))::bigint`;
 
 /** Signed taxable sales adjustment for a succeeded refund request group (`f` joined to `o` with lateral refund-lines summary `rls`). */
 export const taxLiabilityRefundTaxableSales: SQL = sql`-(case
+  when o.tax_minor = 0 then 0::bigint
   when rls.line_count > 0 then
-    (case
-      when rls.line_tax_sum > 0 then rls.taxed_line_amount
-      when rls.catalog_taxable_amount > 0 and coalesce(o.shipping_tax_minor, 0) < o.tax_minor then rls.catalog_taxable_amount
-      else 0::bigint
-    end)
-    + (case when f.shipping_minor > 0 and (f.tax_minor - rls.line_tax_sum) > 0 then f.shipping_minor else 0::bigint end)
-  else
+    rls.recorded_taxable_line_amount
+    + (case when f.shipping_minor > 0 and ((f.tax_minor - rls.line_tax_sum) > 0 or coalesce(o.shipping_tax_minor, 0) > 0) then f.shipping_minor else 0::bigint end)
+  when f.tax_minor <> 0 then
     greatest(0::bigint, f.amount_minor - f.tax_minor - f.duty_minor - f.import_tax_minor - f.customs_fee_minor
       - (case when f.shipping_minor > 0 and o.shipping_tax_minor = 0 then f.shipping_minor else 0::bigint end))
+  when f.shipping_minor > 0 and coalesce(o.shipping_tax_minor, 0) > 0 then
+    f.shipping_minor
+  else 0::bigint
+end)::bigint`;
+
+export const taxLiabilityRefundUnclassifiedSales: SQL = sql`-(case
+  when o.tax_minor = 0 or coalesce(o.shipping_tax_minor, 0) >= o.tax_minor then 0::bigint
+  when rls.line_count > 0 then rls.unclassified_line_amount
+  else 0::bigint
 end)::bigint`;
 
 /** Signed net merchandise change for one `cm__order_edits.changes` entry (`c`). */

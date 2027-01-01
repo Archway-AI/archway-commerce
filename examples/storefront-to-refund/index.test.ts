@@ -1,18 +1,33 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import test from "node:test";
-import { run } from "./index.ts";
+import { parseMinor, run } from "./index.ts";
 
-const steps = ["Catalog", "Create", "Review", "Confirm", "Thanks", "PaidOrder", "Ship", "Refund", "Verify"];
+const giftSteps = ["Catalog", "Create", "Review", "Confirm", "Thanks", "PaidOrder", "PartialShip", "AfterPartialFulfillment", "PartialRefund", "Verify"];
+const stripeSteps = ["Catalog", "Create", "StripeCheckout", "StripeWebhook", "PaidOrder", "PartialShip", "AfterPartialFulfillment", "PartialRefund", "Verify"];
+const orgId = "00000000-0000-4000-8000-000000000001";
 const orderId = "gid://shopify/Order/101";
 const lineId = "gid://shopify/LineItem/9";
 const fulfillmentOrderId = "gid://shopify/FulfillmentOrder/1";
+const fulfillmentOrderLineId = "gid://shopify/FulfillmentOrderLineItem/9";
 const variantId = "gid://shopify/ProductVariant/12";
 const money = (amount: string) => ({ amount, currencyCode: "CAD" });
 
-async function exercise(fault?: "auto" | "wrong" | "unpaid" | "short" | "pending" | "refused" | "foreign") {
+type Fault =
+  | "auto"
+  | "wrong"
+  | "unpaid"
+  | "not-partial-fulfill"
+  | "wrong-remaining"
+  | "refused"
+  | "pending"
+  | "conservation"
+  | "foreign";
+
+async function exerciseGiftCard(fault?: Fault) {
   let email = "";
   let api = "";
   const seen: string[] = [];
@@ -27,7 +42,7 @@ async function exercise(fault?: "auto" | "wrong" | "unpaid" | "short" | "pending
         : path === "/checkouts/cn/demo?key=test" ? "Review"
         : path === "/checkouts/cn/demo/place?a=1&b=2" ? "Confirm"
         : path === "/orders/thanks?session_id=free_demo" ? "Thanks" : undefined;
-      assert.equal(step, steps[seen.length]);
+      assert.equal(step, giftSteps[seen.length]);
       assert(step);
       seen.push(step);
       assert.equal(req.method, gql || step === "Confirm" ? "POST" : "GET");
@@ -53,17 +68,19 @@ async function exercise(fault?: "auto" | "wrong" | "unpaid" | "short" | "pending
           email = variables.input.buyerIdentity.email;
           assert.match(email, /^demo\+[a-f0-9-]+@example\.com$/);
           assert.deepEqual(variables.input, {
-            lines: [{ merchandiseId: variantId, quantity: 1 }],
+            lines: [{ merchandiseId: variantId, quantity: 2 }],
             buyerIdentity: { email, countryCode: "CA", deliveryAddressPreferences: [{ deliveryAddress: {
               firstName: "Demo", lastName: "Buyer", address1: "150 Elgin St", city: "Ottawa",
               country: "CA", province: "ON", zip: "K2P 1L4",
             } }] },
-            discountCodes: ["WELCOME10"], giftCardCodes: ["DEMO-GIFT-CARD-2026"],
+            discountCodes: ["WELCOME10"],
+            giftCardCodes: ["DEMO-GIFT-CARD-2026"],
           });
           return send({ cartCreate: { userErrors: [], cart: {
-            checkoutUrl: api + "/checkouts/cn/demo?key=test", cost: { totalAmount: money("0.00") },
+            checkoutUrl: api + "/checkouts/cn/demo?key=test",
+            cost: { totalAmount: money("0.00") },
             discountCodes: [{ code: "WELCOME10", applicable: true }],
-            appliedGiftCards: [{ lastCharacters: "2026", amountUsed: money("22.50") }],
+            appliedGiftCards: [{ lastCharacters: "2026", amountUsed: money("50.00") }],
           } } });
         case "Review":
           if (fault === "auto") return redirect();
@@ -87,27 +104,76 @@ async function exercise(fault?: "auto" | "wrong" | "unpaid" | "short" | "pending
         case "PaidOrder":
           assert.deepEqual(variables, { query: `name:"#101" email:"${email}"` });
           return send({ orders: { nodes: [{
-            name: fault === "wrong" ? "#1011" : "#101", email, id: orderId,
+            name: fault === "wrong" ? "#1011" : "#101",
+            email,
+            id: orderId,
             displayFinancialStatus: fault === "unpaid" ? null : "PAID",
-            totalPriceSet: { shopMoney: money("27.50") }, totalRefundedSet: { shopMoney: money("0.00") },
-            lineItems: { nodes: [{ id: lineId, quantity: 1 }] },
-            fulfillmentOrders: { nodes: [{ id: fulfillmentOrderId }] },
+            displayFulfillmentStatus: "UNFULFILLED",
+            totalPriceSet: { shopMoney: money("50.00") },
+            currentTotalPriceSet: { shopMoney: money("50.00") },
+            totalRefundedSet: { shopMoney: money("0.00") },
+            lineItems: { nodes: [{ id: lineId, quantity: 2 }] },
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "OPEN",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 2, totalQuantity: 2 }] },
+            }] },
           }] } });
-        case "Ship":
-          assert.equal(req.headers["idempotency-key"], "ship-" + orderId);
-          assert.deepEqual(variables, { fulfillment: { notifyCustomer: false, lineItemsByFulfillmentOrder: [{ fulfillmentOrderId }] } });
+        case "PartialShip":
+          assert.equal(req.headers["idempotency-key"], "ship-partial-" + orderId);
+          assert.deepEqual(variables, {
+            fulfillment: {
+              notifyCustomer: false,
+              lineItemsByFulfillmentOrder: [{
+                fulfillmentOrderId,
+                fulfillmentOrderLineItems: [{ id: fulfillmentOrderLineId, quantity: 1 }],
+              }],
+            },
+          });
           return send({ fulfillmentCreate: { fulfillment: { status: "SUCCESS", totalQuantity: 1 }, userErrors: [] } });
-        case "Refund":
+        case "AfterPartialFulfillment":
+          assert.deepEqual(variables, { id: orderId });
+          return send({ order: {
+            id: orderId,
+            displayFinancialStatus: "PAID",
+            displayFulfillmentStatus: fault === "not-partial-fulfill" ? "FULFILLED" : "PARTIALLY_FULFILLED",
+            fulfillments: [{ status: "SUCCESS", totalQuantity: 1 }],
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "IN_PROGRESS",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: fault === "wrong-remaining" ? 2 : 1, totalQuantity: 2 }] },
+            }] },
+          } });
+        case "PartialRefund":
           assert.match(query, /refundCreate\s*\(\s*input:\s*\$input\s*\)\s*@idempotent\s*\(\s*key:\s*\$key\s*\)/);
-          assert.equal(req.headers["idempotency-key"], "refund-" + orderId);
-          assert.deepEqual(variables, { input: { orderId, notify: false, shipping: { fullRefund: true },
-            refundLineItems: [{ lineItemId: lineId, quantity: 1, restockType: "NO_RESTOCK" }] }, key: "refund-" + orderId });
+          assert.equal(req.headers["idempotency-key"], "refund-partial-" + orderId);
+          assert.deepEqual(variables, {
+            input: {
+              orderId,
+              notify: false,
+              refundLineItems: [{ lineItemId: lineId, quantity: 1, restockType: "CANCEL" }],
+            },
+            key: "refund-partial-" + orderId,
+          });
           if (fault === "refused") return send({ refundCreate: { refund: null, userErrors: [{ message: "Approval required" }] } });
-          return send({ refundCreate: { refund: { id: "gid://shopify/Refund/1" }, userErrors: [] } });
+          return send({ refundCreate: { refund: { id: "gid://shopify/Refund/1", totalRefundedSet: { shopMoney: money("22.50") } }, userErrors: [] } });
         case "Verify":
           assert.deepEqual(variables, { id: orderId });
-          return send({ order: { id: orderId, name: "#101", displayFinancialStatus: fault === "pending" ? "PAID" : "REFUNDED",
-            totalRefundedSet: { shopMoney: money(fault === "short" ? "22.50" : "27.50") } } });
+          return send({ order: {
+            id: orderId,
+            name: "#101",
+            displayFinancialStatus: fault === "pending" ? "PAID" : "PARTIALLY_REFUNDED",
+            displayFulfillmentStatus: "FULFILLED",
+            totalPriceSet: { shopMoney: money("50.00") },
+            currentTotalPriceSet: { shopMoney: money(fault === "conservation" ? "27.49" : "27.50") },
+            totalRefundedSet: { shopMoney: money("22.50") },
+            fulfillments: [{ status: "SUCCESS", totalQuantity: 1 }],
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "CLOSED",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 0, totalQuantity: 2 }] },
+            }] },
+          } });
       }
     } catch (error) {
       failure = error;
@@ -120,19 +186,229 @@ async function exercise(fault?: "auto" | "wrong" | "unpaid" | "short" | "pending
     const address = server.address();
     assert(address && typeof address !== "string");
     api = `http://127.0.0.1:${address.port}`;
-    await run(api, "cmk_demo");
-    assert.deepEqual(seen, steps);
+    const summary = await run(api, "cmk_demo");
+    assert.deepEqual(seen, giftSteps);
+    assert.equal(summary.displayFinancialStatus, "PARTIALLY_REFUNDED");
+    assert.equal(summary.displayFulfillmentStatus, "FULFILLED");
+    assert.equal(summary.fulfilledQuantity, 1);
+    assert.equal(summary.refundedQuantity, 1);
+    assert.deepEqual(summary.currentTotal, money("27.50"));
+    assert.deepEqual(summary.refundedTotal, money("22.50"));
   } finally {
     await server[Symbol.asyncDispose]();
     if (failure) throw failure;
   }
 }
 
-test("reviews, confirms, fulfills and refunds one gift-card order including shipping", () => exercise());
-test("rejects a checkout that completes on GET", () => assert.rejects(exercise("auto"), /checkout review/));
-test("rejects a foreign confirmation action", () => assert.rejects(exercise("foreign"), /confirmation origin/));
-test("refuses a similar order name", () => assert.rejects(exercise("wrong"), /No matching order/));
-test("requires explicit PAID", () => assert.rejects(exercise("unpaid"), /PAID/));
-test("reports refund user errors", () => assert.rejects(exercise("refused"), /Approval required/));
-test("verifies full refund including shipping", () => assert.rejects(exercise("short"), /original order total/));
-test("requires REFUNDED after refundCreate", () => assert.rejects(exercise("pending"), /REFUNDED/));
+test("gift-card mode: 2-unit cart -> 1-unit partial fulfillment -> 1-unit partial CANCEL refund with money conservation", () => exerciseGiftCard());
+test("rejects a checkout that completes on GET", () => assert.rejects(exerciseGiftCard("auto"), /checkout review/));
+test("rejects a foreign confirmation action", () => assert.rejects(exerciseGiftCard("foreign"), /confirmation origin/));
+test("refuses a similar order name", () => assert.rejects(exerciseGiftCard("wrong"), /No matching order/));
+test("requires explicit PAID", () => assert.rejects(exerciseGiftCard("unpaid"), /PAID/));
+test("requires PARTIALLY_FULFILLED after 1-of-2 shipment", () => assert.rejects(exerciseGiftCard("not-partial-fulfill"), /PARTIALLY_FULFILLED/));
+test("requires remainingQuantity=1 after 1-of-2 shipment", () => assert.rejects(exerciseGiftCard("wrong-remaining"), /1 unshipped unit remaining/));
+test("reports refund user errors", () => assert.rejects(exerciseGiftCard("refused"), /Approval required/));
+test("requires PARTIALLY_REFUNDED after refundCreate", () => assert.rejects(exerciseGiftCard("pending"), /PARTIALLY_REFUNDED/));
+test("detects 1-cent money conservation drift", () => assert.rejects(exerciseGiftCard("conservation"), /Money conservation failed/));
+
+test("--stripe-test mode refuses live keys before making any request", async () => {
+  await assert.rejects(
+    run("http://127.0.0.1:1", "cmk_demo", { paymentMode: "stripe-test", stripeSecretKey: "sk_live_not_allowed" }),
+    /live Stripe key/,
+  );
+  await assert.rejects(
+    run("http://127.0.0.1:1", "cmk_demo", { paymentMode: "stripe-test", stripeSecretKey: "" }),
+    /STRIPE_SECRET_KEY=sk_test_/,
+  );
+});
+
+test("--stripe-test mode drives Stripe test session, PaymentIntent, webhook settlement, partial fulfillment, and partial refund", async () => {
+  const stripeKey = "sk_test_example_not_real";
+  const webhookSecret = "whsec_stripe_example_test";
+  const sessionId = "cs_test_example_2unit_001";
+  const paymentIntentId = "pi_test_example_2unit_001";
+  let email = "";
+  let engineApi = "";
+  const seen: string[] = [];
+  const stripeCalls: string[] = [];
+  let failure: unknown;
+
+  const stripeServer = createServer(async (req, res) => {
+    try {
+      assert.equal(req.headers.authorization, `Bearer ${stripeKey}`);
+      const raw = await text(req);
+      if (req.method === "GET" && req.url === `/v1/checkout/sessions/${sessionId}`) {
+        stripeCalls.push("session:get");
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          id: sessionId,
+          livemode: false,
+          mode: "payment",
+          status: "open",
+          amount_total: 5000,
+          currency: "cad",
+          metadata: { org_id: orgId, checkout_id: "chk_demo_2unit" },
+        }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/payment_intents") {
+        stripeCalls.push("pi:create");
+        assert.equal(req.headers["idempotency-key"], `example-pi-${sessionId}`);
+        const form = new URLSearchParams(raw);
+        assert.equal(form.get("amount"), "5000");
+        assert.equal(form.get("currency"), "cad");
+        assert.equal(form.get("payment_method"), "pm_card_visa");
+        assert.equal(form.get("confirm"), "true");
+        assert.equal(form.get("metadata[org_id]"), orgId);
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          id: paymentIntentId,
+          livemode: false,
+          status: "succeeded",
+        }));
+        return;
+      }
+      res.writeHead(404).end("{}");
+    } catch (error) {
+      failure = error;
+      res.writeHead(500).end("{}");
+    }
+  });
+
+  const engineServer = createServer(async (req, res) => {
+    try {
+      const path = req.url;
+      const raw = await text(req);
+      if (req.method === "GET" && path === "/checkouts/cn/stripe-demo?key=test") {
+        seen.push("StripeCheckout");
+        res.writeHead(200, { "Content-Type": "text/html" }).end(`<script>const secret="${sessionId}_secret_abc123";</script>`);
+        return;
+      }
+      if (req.method === "POST" && path === `/webhooks/stripe/${orgId}`) {
+        seen.push("StripeWebhook");
+        const sigHeader = req.headers["stripe-signature"];
+        assert.equal(typeof sigHeader, "string");
+        const match = /^t=(\d+),v1=([0-9a-f]+)$/.exec(sigHeader as string);
+        assert(match, "Expected Stripe-Signature header");
+        const expected = createHmac("sha256", webhookSecret).update(`${match[1]}.${raw}`, "utf8").digest("hex");
+        assert.equal(match[2], expected, "Stripe webhook signature mismatch");
+        const event = JSON.parse(raw) as { type: string; data: { object: { id: string; payment_intent: string; payment_status: string } } };
+        assert.equal(event.type, "checkout.session.completed");
+        assert.equal(event.data.object.id, sessionId);
+        assert.equal(event.data.object.payment_intent, paymentIntentId);
+        assert.equal(event.data.object.payment_status, "paid");
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ received: true, receipt: "applied" }));
+        return;
+      }
+
+      const { query, variables } = JSON.parse(raw);
+      const step = /(?:mutation|query) (\w+)/.exec(query)?.[1];
+      assert(step);
+      seen.push(step);
+      const send = (data: unknown) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ data }));
+
+      switch (step) {
+        case "Catalog":
+          return send({ products: { nodes: [{ variants: { nodes: [
+            { id: variantId, availableForSale: true, requiresShipping: true, price: money("25.00") },
+          ] } }] } });
+        case "Create":
+          email = variables.input.buyerIdentity.email;
+          assert.equal(variables.input.giftCardCodes, undefined);
+          assert.deepEqual(variables.input.lines, [{ merchandiseId: variantId, quantity: 2 }]);
+          return send({ cartCreate: { userErrors: [], cart: {
+            checkoutUrl: engineApi + "/checkouts/cn/stripe-demo?key=test",
+            cost: { totalAmount: money("50.00") },
+            discountCodes: [{ code: "WELCOME10", applicable: true }],
+            appliedGiftCards: [],
+          } } });
+        case "PaidOrder":
+          return send({ orders: { nodes: [{
+            id: orderId,
+            name: "#102",
+            email,
+            displayFinancialStatus: "PAID",
+            displayFulfillmentStatus: "UNFULFILLED",
+            totalPriceSet: { shopMoney: money("50.00") },
+            currentTotalPriceSet: { shopMoney: money("50.00") },
+            totalRefundedSet: { shopMoney: money("0.00") },
+            lineItems: { nodes: [{ id: lineId, quantity: 2 }] },
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "OPEN",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 2, totalQuantity: 2 }] },
+            }] },
+          }] } });
+        case "PartialShip":
+          return send({ fulfillmentCreate: { fulfillment: { status: "SUCCESS", totalQuantity: 1 }, userErrors: [] } });
+        case "AfterPartialFulfillment":
+          return send({ order: {
+            id: orderId,
+            displayFinancialStatus: "PAID",
+            displayFulfillmentStatus: "PARTIALLY_FULFILLED",
+            fulfillments: [{ status: "SUCCESS", totalQuantity: 1 }],
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "IN_PROGRESS",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 1, totalQuantity: 2 }] },
+            }] },
+          } });
+        case "PartialRefund":
+          return send({ refundCreate: { refund: { id: "gid://shopify/Refund/2", totalRefundedSet: { shopMoney: money("22.50") } }, userErrors: [] } });
+        case "Verify":
+          return send({ order: {
+            id: orderId,
+            name: "#102",
+            displayFinancialStatus: "PARTIALLY_REFUNDED",
+            displayFulfillmentStatus: "FULFILLED",
+            totalPriceSet: { shopMoney: money("50.00") },
+            currentTotalPriceSet: { shopMoney: money("27.50") },
+            totalRefundedSet: { shopMoney: money("22.50") },
+            fulfillments: [{ status: "SUCCESS", totalQuantity: 1 }],
+            fulfillmentOrders: { nodes: [{
+              id: fulfillmentOrderId,
+              status: "CLOSED",
+              lineItems: { nodes: [{ id: fulfillmentOrderLineId, remainingQuantity: 0, totalQuantity: 2 }] },
+            }] },
+          } });
+      }
+    } catch (error) {
+      failure = error;
+      res.writeHead(500).end();
+    }
+  });
+
+  stripeServer.listen(0, "127.0.0.1");
+  engineServer.listen(0, "127.0.0.1");
+  await Promise.all([once(stripeServer, "listening"), once(engineServer, "listening")]);
+
+  try {
+    const stripeAddr = stripeServer.address();
+    const engineAddr = engineServer.address();
+    assert(stripeAddr && typeof stripeAddr !== "string");
+    assert(engineAddr && typeof engineAddr !== "string");
+    engineApi = `http://127.0.0.1:${engineAddr.port}`;
+    const stripeApiBase = `http://127.0.0.1:${stripeAddr.port}`;
+
+    const summary = await run(engineApi, "cmk_demo", {
+      paymentMode: "stripe-test",
+      stripeSecretKey: stripeKey,
+      stripeWebhookSecret: webhookSecret,
+      stripeApiBase,
+    });
+    assert.deepEqual(seen, stripeSteps);
+    assert.deepEqual(stripeCalls, ["session:get", "pi:create"]);
+    assert.equal(summary.paymentMode, "stripe-test");
+    assert.equal(summary.orderName, "#102");
+    assert.equal(summary.displayFinancialStatus, "PARTIALLY_REFUNDED");
+    assert.equal(summary.displayFulfillmentStatus, "FULFILLED");
+  } finally {
+    await Promise.all([stripeServer[Symbol.asyncDispose](), engineServer[Symbol.asyncDispose]()]);
+    if (failure) throw failure;
+  }
+});
+
+test("parseMinor handles integer minor units without floating-point math", () => {
+  assert.equal(parseMinor({ amount: "27.50", currencyCode: "CAD" }), 2750n);
+  assert.equal(parseMinor({ amount: "1000", currencyCode: "JPY" }), 1000n);
+  assert.equal(parseMinor({ amount: "1.250", currencyCode: "KWD" }), 1250n);
+  assert.throws(() => parseMinor({ amount: "1.255", currencyCode: "CAD" }), /Too many decimal/);
+});

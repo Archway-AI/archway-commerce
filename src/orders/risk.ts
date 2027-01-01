@@ -30,6 +30,7 @@ import type { OrderRow } from "./common.ts";
 import { editPayments } from "./payment-intents.ts";
 
 export type RiskLevel = "LOW" | "MEDIUM" | "HIGH";
+export type RiskAssessmentState = "complete" | "pending" | "not_applicable";
 export type Check = "pass" | "fail" | "unavailable" | "unchecked" | null;
 
 /** What a Stripe charge says about its payment, reduced to what the assessment reads. */
@@ -130,7 +131,7 @@ function missingChargeFact(ctx: PaymentRiskContext): RiskFact {
 }
 
 /** The assessment of one order from its signals. Pure: the same signals give the same answer. */
-export function assessSignals(s: RiskSignals): { level: RiskLevel; score: number; facts: RiskFact[] } {
+export function assessSignals(s: RiskSignals): { level: RiskLevel; score: number; facts: RiskFact[]; assessmentState: RiskAssessmentState } {
   const facts: RiskFact[] = [];
   let score = 0;
   const bad = (weight: number, f: RiskFact) => { score += weight; facts.push(f); };
@@ -169,7 +170,13 @@ export function assessSignals(s: RiskSignals): { level: RiskLevel; score: number
     else facts.push(fact("first_order", "NEUTRAL", "This is the customer's first order"));
   } else facts.push(fact("returning_customer", "POSITIVE", `The customer has ${s.priorPaidOrders} earlier paid order${s.priorPaidOrders === 1 ? "" : "s"}`));
 
-  return { level: score >= HIGH_AT ? "HIGH" : score >= MEDIUM_AT ? "MEDIUM" : "LOW", score, facts };
+  const assessmentState: RiskAssessmentState = c
+    ? "complete"
+    : (s.paymentContext ?? { kind: "stripe_pending" }).kind === "stripe_pending"
+      ? "pending"
+      : "not_applicable";
+
+  return { level: score >= HIGH_AT ? "HIGH" : score >= MEDIUM_AT ? "MEDIUM" : "LOW", score, facts, assessmentState };
 }
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -285,8 +292,15 @@ const addReason = (current: string | null, reason: string) => (current ? `${curr
 
 export type AssessmentRow = typeof orderRiskAssessments.$inferSelect;
 
+export function assessmentStateOf(facts: readonly Pick<RiskFact, "signal">[]): RiskAssessmentState {
+  const chargeFact = facts.find((f) => f.signal === "charge" || f.signal === "charge_not_applicable");
+  if (!chargeFact) return "complete";
+  if (chargeFact.signal === "charge_not_applicable") return "not_applicable";
+  return "pending";
+}
+
 export const assessmentView = (a: Pick<AssessmentRow, "id" | "riskLevel" | "provider" | "facts" | "createdAt">) => ({
-  id: a.id, riskLevel: a.riskLevel, provider: a.provider, createdAt: a.createdAt.toISOString(),
+  id: a.id, riskLevel: a.riskLevel, assessmentState: assessmentStateOf(a.facts), provider: a.provider, createdAt: a.createdAt.toISOString(),
   facts: a.facts.map((f) => ({ description: f.description, sentiment: f.sentiment, signal: f.signal })),
 });
 

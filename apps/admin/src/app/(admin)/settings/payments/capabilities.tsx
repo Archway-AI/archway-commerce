@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { Pill, SectionCard } from "../../../../components/settings-screen.tsx";
 import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import type { PaymentsView } from "../../../../lib/settings-types.ts";
@@ -5,9 +6,43 @@ import {
   PROVIDER_CAPABILITY_ROWS,
   SUPPORTED_CHECKOUT_CURRENCIES,
   paymentCapabilityNotices,
+  validatePaymentsViewConfiguration,
   type CapabilityCell,
+  type PaymentCompatibilityIssue,
 } from "./capabilities.ts";
 import type { RoutingSettings } from "./routing.ts";
+
+export function CompatibilityIssueList({
+  issues,
+  testId = "payment-compatibility-alerts",
+}: {
+  issues: readonly PaymentCompatibilityIssue[];
+  testId?: string;
+}) {
+  if (issues.length === 0) return null;
+  return (
+    <div className="space-y-2" data-testid={testId}>
+      {issues.map((issue) => (
+        <div
+          key={`${issue.code}-${issue.severity}`}
+          role={issue.severity === "block" ? "alert" : "status"}
+          data-testid={`compatibility-issue-${issue.code}`}
+          data-severity={issue.severity}
+          className={issue.severity === "block" ? "banner banner-err space-y-1" : "banner banner-warn space-y-1"}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs font-semibold text-fg">{issue.title}</p>
+            <Pill tone={issue.severity === "block" ? "danger" : "warning"}>
+              {issue.severity === "block" ? "Incompatible" : "Requires review"}
+            </Pill>
+          </div>
+          <p className="text-xs text-fg">{issue.message}</p>
+          <p className="text-xs text-muted">{issue.remediation}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function CapabilityBadge({ cell }: { cell: CapabilityCell }) {
   return (
@@ -28,6 +63,8 @@ export function ProviderCapabilities({
   taxMode?: TaxModeResponse["taxMode"] | null;
 }) {
   const notices = paymentCapabilityNotices({ payments, routingTargets, taxMode });
+  const validation = validatePaymentsViewConfiguration({ payments, routingTargets, taxMode });
+  const blockingIssues = validation.issues.filter((i) => i.severity === "block");
 
   return (
     <SectionCard
@@ -35,6 +72,20 @@ export function ProviderCapabilities({
       title="Provider capabilities"
       description="Checkout features supported by each built-in payment provider."
     >
+      {blockingIssues.length > 0 && (
+        <div className="space-y-2" data-testid="provider-compatibility-conflicts">
+          <CompatibilityIssueList issues={blockingIssues} testId="provider-blocking-conflicts" />
+          <div className="flex flex-wrap gap-3 text-xs">
+            <Link href="/settings/taxes" className="font-medium text-fg underline underline-offset-4">
+              Review automatic tax settings
+            </Link>
+            <Link href="/settings/archway/payment-provider" className="font-medium text-fg underline underline-offset-4">
+              Change payment provider routing
+            </Link>
+          </div>
+        </div>
+      )}
+
       {notices.length > 0 && (
         <div className="space-y-2" data-testid="provider-capability-notices">
           {notices.map((notice) => (

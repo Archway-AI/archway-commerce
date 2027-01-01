@@ -1,5 +1,3 @@
-// Engine discovery (GET /), database readiness (GET /ready), and development GraphQL explorer (GET /playground).
-// Shopless deployment endpoints: never read or leak tenant rows, settings, or secrets.
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
@@ -11,7 +9,16 @@ import { API_VERSION } from "./api-version.ts";
 import { clientRetryAfter, throttled } from "./client-limit.ts";
 import { escapeHtml } from "./html.ts";
 
-const ENGINE_VERSION = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+export function readEngineVersion(packageUrl: URL = new URL("../../package.json", import.meta.url)): string {
+  try {
+    const pkg = JSON.parse(readFileSync(packageUrl, "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+export const ENGINE_VERSION = readEngineVersion();
 
 export type DiscoveryPayload = {
   service: "archway-commerce";
@@ -29,12 +36,10 @@ export type DiscoveryPayload = {
   };
 };
 
-/** Built-in GraphQL explorer is enabled outside production, or in production when explicitly opted in. */
 export function isPlaygroundEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.NODE_ENV !== "production" || env.ARCHWAY_ENABLE_PLAYGROUND === "1";
 }
 
-/** Public, zero-tenant discovery document for GET /. */
 export function discoveryPayload(env: NodeJS.ProcessEnv = process.env): DiscoveryPayload {
   return {
     service: "archway-commerce",
@@ -874,6 +879,7 @@ export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env, li
   app.get("/playground", (c) => {
     c.header("Cache-Control", "no-store");
     c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Archway-Version", ENGINE_VERSION);
     if (!isPlaygroundEnabled(env)) {
       return c.json({ error: "not found" }, 404);
     }

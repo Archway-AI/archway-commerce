@@ -488,6 +488,16 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     const orgId = (await hostShop(c)) ?? deps.paymentsShop;
     return orgId ? shopBrand(db, orgId) : {};
   }
+  function parseFormTip(form: URLSearchParams): unknown {
+    const choice = form.get("bps");
+    if (choice === "custom" || (!form.has("bps") && form.has("minor"))) return { minor: form.get("minor") };
+    if (form.has("bps")) return { bps: choice && /^\d{1,4}$/.test(choice) ? Number(choice) : null };
+    if (form.has("tip")) {
+      try { return JSON.parse(form.get("tip")!); } catch { return null; }
+    }
+    return undefined;
+  }
+
   async function checkoutPageHandler(c: Context) {
     if (requestPublicOrigin(c.req.raw) === deps.challengeOrigin && deps.challengeOrigin !== deps.checkoutOrigin) return c.notFound();
     // The URL holds the cart's secret key, so nothing may cache it or pass it on as a referrer.
@@ -525,7 +535,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       requestOrigin: requestPublicOrigin(c.req.raw),
       adyenHandle: c.req.query("h") || undefined,
       browserCompleted: (cart) => checkoutDone(c, deps.statusLinkSecret, cart),
-      allowZeroDueWithoutProvider: c.req.method === "GET",
+      allowZeroDueWithoutProvider: true,
       reviewZeroDue: true,
     });
     switch (outcome.kind) {
@@ -654,9 +664,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       c.header("Content-Security-Policy", plainCsp(brand));
       return c.html(refusalPage("This order confirmation is invalid or has expired. Review your order again.", deps.storefrontUrl, brand, reviewUrl, "Review your order"), 403);
     }
+    const tip = parseFormTip(form);
     const outcome = await confirmZeroDueSession(db, deps, {
       token,
       key,
+      ...(tip !== undefined ? { tip } : {}),
       shippingRate,
       shippingRates,
       hostOrgId: await hostShop(c),

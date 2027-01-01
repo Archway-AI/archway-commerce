@@ -35,6 +35,7 @@ import { shopExecutors } from "../shop/executors.ts";
 import { submitDisputeEvidence } from "../finance/dispute-evidence.ts";
 import { managedShippingExecutors } from "../fulfillment/managed-shipping.ts";
 import { paypalConnectExecutors } from "../payments/paypal-connect.ts";
+import { paymentReconciliationExecutors } from "../payments/reconciliation-api.ts";
 import { connectExecutors } from "../payments/stripe-connect.ts";
 import { routingExecutorsFor } from "../payments/routing-admin.ts";
 import { platformTestExecutors, type SettingsProbes } from "../shop/platform-tests.ts";
@@ -122,7 +123,7 @@ export type ExecutorDeps = {
   /** The one shop whose Stripe account this process holds (src/ops/payments-shop.ts). The refund and recovery executors refuse any other shop. */
   paymentsShop?: string;
   /** The checkout settings a draft order's payment link needs (public URLs, environment tag). */
-  checkout?: OrderExecutorDeps["checkout"] & Pick<import("../checkout/config.ts").CheckoutDeps, "registry">;
+  checkout?: OrderExecutorDeps["checkout"] & Pick<import("../checkout/config.ts").CheckoutDeps, "registry" | "scheduledRegistry">;
   /** The fulfilment providers, by name; the stub and the shop's own 3PLs when omitted. */
   fulfillment?: OrderExecutorDeps["fulfillment"];
   /** Test seams for the shop's own 3PL adapters (local base URLs). */
@@ -205,6 +206,7 @@ export function buildExecutors(deps: ExecutorDeps): Executors {
     "cm.finance.dispute_evidence.submit": submitDisputeEvidence,
     ...connectExecutors,
     ...paypalConnectExecutors,
+    ...paymentReconciliationExecutors(deps),
     ...managedShippingExecutors,
     ...domainExecutors,
     ...platformTestExecutors(deps.probes),

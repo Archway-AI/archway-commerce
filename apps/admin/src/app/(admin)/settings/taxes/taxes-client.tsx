@@ -30,6 +30,8 @@ import {
   registrationStateFor,
 } from "./regions-data.ts";
 import { NativeSelect } from "../../../../components/ui/native-select.tsx";
+import { validatePaymentConfiguration } from "../payments/capabilities.ts";
+import { CompatibilityIssueList } from "../payments/capabilities.tsx";
 
 type StatusTab = "all" | "active" | "scheduled" | "expired";
 
@@ -65,6 +67,10 @@ type Props = {
   collections?: { id: string; title: string }[];
   markets?: TaxMarketSummary[];
   experimentalAdaptersEnabled?: boolean;
+  paymentProviders?: {
+    primaryProvider?: string | null | undefined;
+    enabledProviders?: readonly string[] | undefined;
+  } | undefined;
   loadError: string | null;
 };
 
@@ -246,6 +252,7 @@ export function TaxesAndDutiesClient({
   collections = [],
   markets = [],
   experimentalAdaptersEnabled = false,
+  paymentProviders,
   loadError,
 }: Props) {
   const router = useRouter();
@@ -253,6 +260,18 @@ export function TaxesAndDutiesClient({
 
   const [taxMode, setTaxMode] = useState<"none" | "stripe_tax">(initialTaxMode);
   const [togglingTax, setTogglingTax] = useState(false);
+
+  const stripeTaxCompatibility = useMemo(
+    () =>
+      validatePaymentConfiguration({
+        primaryProvider: paymentProviders?.primaryProvider ?? null,
+        enabledProviders: paymentProviders?.enabledProviders ?? [],
+        taxMode: "stripe_tax",
+      }),
+    [paymentProviders],
+  );
+  const blockingTaxIssues = stripeTaxCompatibility.issues.filter((i) => i.severity === "block");
+  const blockedEnablingStripeTax = taxMode === "none" && stripeTaxCompatibility.hasBlockingConflicts;
 
   const [registrations, setRegistrations] = useState<TaxRegistrationRecord[]>(initialRegistrations);
   const [statusTab, setStatusTab] = useState<StatusTab>("all");
@@ -539,6 +558,13 @@ export function TaxesAndDutiesClient({
 
   async function handleToggleTaxMode() {
     const nextMode: "none" | "stripe_tax" = taxMode === "stripe_tax" ? "none" : "stripe_tax";
+    if (nextMode === "stripe_tax" && stripeTaxCompatibility.hasBlockingConflicts) {
+      setFeedback({
+        kind: "error",
+        message: blockingTaxIssues[0]?.message ?? "Turn off PayPal or Braintree before enabling automatic Stripe Tax.",
+      });
+      return;
+    }
     setFeedback(null);
     setTogglingTax(true);
     try {
@@ -769,7 +795,7 @@ export function TaxesAndDutiesClient({
               role="switch"
               aria-checked={taxMode === "stripe_tax"}
               aria-labelledby="calc-tax-label"
-              disabled={togglingTax}
+              disabled={togglingTax || blockedEnablingStripeTax}
               onClick={() => void handleToggleTaxMode()}
               className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50 ${
                 taxMode === "stripe_tax"
@@ -788,6 +814,15 @@ export function TaxesAndDutiesClient({
             </span>
           </div>
         </div>
+
+        {blockingTaxIssues.length > 0 && (
+          <div className="mt-4 space-y-1.5" data-testid="tax-payment-compatibility-alert">
+            <CompatibilityIssueList issues={blockingTaxIssues} testId="tax-payment-conflicts" />
+            <Link href="/settings/archway/payment-provider" className="inline-block text-xs font-medium text-fg underline underline-offset-4">
+              Review payment provider settings
+            </Link>
+          </div>
+        )}
 
         {taxMode === "stripe_tax" && configured && originStatus !== "active" && (
           <div className="mt-4 rounded-[var(--radius-md)] border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-fg">

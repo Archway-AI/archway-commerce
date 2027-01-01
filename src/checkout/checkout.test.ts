@@ -8,7 +8,7 @@ import { createCatalogPort } from "../catalog/port.ts";
 import { fractionDigits } from "../format.ts";
 import { createApp } from "../server.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
-import { carts, checkouts, discountCodes, giftCards, inventoryLevels, inventoryReservations, locations, orders, paymentTransactions, products, shopPolicies, shops, variants } from "../db/schema.ts";
+import { carts, checkouts, discountCodes, giftCards, inventoryLevels, inventoryReservations, locations, orders, paymentTransactions, products, shopPolicies, shops, shopSettingsRows, variants } from "../db/schema.ts";
 import { issueGiftCard } from "../giftcards/store.ts";
 import { registerTaxAccount } from "../payments/accounts.ts";
 import { noneTaxProvider } from "../tax/port.ts";
@@ -466,6 +466,131 @@ describe("checkout", () => {
       assert.equal(allOrders[0].totalMinor, 2900n);
       const [cardAfter] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
       assert.equal(cardAfter.balanceMinor, 7100n);
+      assert.deepEqual(await checkInvariants(t.pool), []);
+    });
+
+    test("100% gift card checkout with nonzero preset and custom tips reviews cleanly, confirms exact tip, and rejects tampered tip or token", async () => {
+      const secret = "gift-tip-zero-due-secret-0123456789abcdef";
+      const withStripe = testApp(t.db, fakeDeps(stripe, { paymentsShop: shop.orgId, statusLinkSecret: secret }));
+      const bare = testApp(t.db, fakeDeps(stripe, { paymentsShop: shop.orgId, stripe: undefined, stripePublishableKey: undefined, statusLinkSecret: secret }));
+      await t.db.insert(shopSettingsRows).values({
+        orgId: shop.orgId,
+        settings: {
+          "checkout.tippingEnabled": "true",
+          "checkout.tippingPresets": "500,1000,1500",
+          "checkout.tippingCustomEnabled": "false",
+          "checkout.tippingMaxBps": "5000",
+        },
+      });
+      const cardCode = "GIFT-TIP0-CARD-2026";
+      const issued = await withTx(t.db, (tx) => issueGiftCard(tx, shop.orgId, {
+        initialMinor: 10000, currency: "CAD",
+        codeSha256: createHash("sha256").update("GIFTTIP0CARD2026", "utf8").digest("hex"),
+        lastCharacters: "2026", expiresAt: null, note: "tip gift test",
+      }, "seed", randomUUIDv7()), { orgId: shop.orgId });
+
+      const buyer = {
+        email: "gift-tip@example.com",
+        countryCode: "CA",
+        deliveryAddressPreferences: [{
+          deliveryAddress: { firstName: "Ada", lastName: "Lovelace", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" },
+        }],
+      };
+
+      const presetCart = await writeCart(shop.ctx, {
+        kind: "create",
+        input: { lines: [{ merchandiseId: shop.A.gid, quantity: 1 }], giftCardCodes: [cardCode], buyerIdentity: buyer },
+      });
+      assert.ok(presetCart.cart);
+      const { token: pToken, key: pKey } = presetCart.cart.credentials;
+      const presetReview = await withStripe.request(`/checkouts/cn/${pToken}/tip?key=${pKey}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ bps: "1000" }).toString(),
+      });
+      assert.equal(presetReview.status, 200);
+      const presetHtml = await presetReview.text();
+      assert.match(presetHtml, /Review and place your order/);
+      assert.match(presetHtml, /<dt>Tip<\/dt>/);
+      assert.equal(stripe.sessions.size, 0);
+      assert.equal((await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 10000n);
+      assert.equal((await levelOf(t.db, shop.orgId, shop.A.id)).reserved, 0);
+      assert.deepEqual(await checkoutsOf(presetCart.cart.cart.id), []);
+
+      const presetAction = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(presetHtml)?.[1]!;
+      const presetConfirmToken = /name="confirm_token" value="([^"]+)"/.exec(presetHtml)?.[1]!;
+      assert.ok(presetAction && presetConfirmToken);
+
+      const badBodies: Record<string, string>[] = [
+        { confirm_token: presetConfirmToken, bps: "500" },
+        { confirm_token: presetConfirmToken, bps: "0" },
+        { confirm_token: presetConfirmToken, minor: "300" },
+        { confirm_token: `${presetConfirmToken.slice(0, -2)}xx` },
+      ];
+      for (const badBody of badBodies) {
+        const res = await withStripe.request(presetAction, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+          body: new URLSearchParams(badBody).toString(),
+        });
+        assert.ok([400, 403, 409].includes(res.status), `expected rejection, got ${res.status}`);
+        assert.equal((await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 10000n);
+      }
+
+      const confirmPreset = () => withStripe.request(presetAction, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: presetConfirmToken }).toString(),
+      });
+      const donePreset = await confirmPreset();
+      assert.equal(donePreset.status, 303);
+      const replayPreset = await confirmPreset();
+      assert.equal(replayPreset.status, 303);
+      assert.equal(replayPreset.headers.get("location"), donePreset.headers.get("location"));
+      assert.equal(stripe.sessions.size, 0);
+
+      const presetSessionId = new URL(donePreset.headers.get("location")!).searchParams.get("session_id")!;
+      const [presetOrder] = await t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.stripeCheckoutSessionId, presetSessionId)));
+      assert.equal(presetOrder.tipMinor, 200n);
+      assert.equal(presetOrder.totalMinor, 2700n);
+      assert.equal(presetOrder.capturedMinor, 2700n);
+      assert.equal((await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 7300n);
+
+      await t.db.update(shopSettingsRows).set({
+        settings: {
+          "checkout.tippingEnabled": "true",
+          "checkout.tippingPresets": "500,1000,1500",
+          "checkout.tippingCustomEnabled": "true",
+          "checkout.tippingMaxBps": "5000",
+        },
+      }).where(eq(shopSettingsRows.orgId, shop.orgId));
+      const customCart = await writeCart(shop.ctx, {
+        kind: "create",
+        input: { lines: [{ merchandiseId: shop.B.gid, quantity: 1 }], giftCardCodes: [cardCode], buyerIdentity: buyer },
+      });
+      assert.ok(customCart.cart);
+      const customReview = await bare.request(`/checkouts/cn/${customCart.cart.credentials.token}/tip?key=${customCart.cart.credentials.key}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ bps: "custom", minor: "350" }).toString(),
+      });
+      assert.equal(customReview.status, 200);
+      const customHtml = await customReview.text();
+      assert.equal((await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 7300n);
+      const customAction = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(customHtml)?.[1]!;
+      const customConfirmToken = /name="confirm_token" value="([^"]+)"/.exec(customHtml)?.[1]!;
+      const doneCustom = await bare.request(customAction, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: customConfirmToken }).toString(),
+      });
+      assert.equal(doneCustom.status, 303);
+      const customSessionId = new URL(doneCustom.headers.get("location")!).searchParams.get("session_id")!;
+      const [customOrder] = await t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.stripeCheckoutSessionId, customSessionId)));
+      assert.equal(customOrder.tipMinor, 350n);
+      assert.equal(customOrder.totalMinor, 1850n);
+      assert.equal(customOrder.capturedMinor, 1850n);
+      assert.equal((await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 5450n);
       assert.deepEqual(await checkInvariants(t.pool), []);
     });
 

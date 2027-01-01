@@ -39,6 +39,7 @@ import { registerPricingRoutes } from "./pricing-routes.ts";
 import { orderPageRoutes } from "../orders/page-routes.ts";
 import { registerManagedShippingRoutes, type ManagedShippingOptions } from "../fulfillment/managed-shipping.ts";
 import { registerPayPalConnectRoutes, type PayPalConnectOptions } from "../payments/paypal-connect.ts";
+import { paymentReconciliationRoutes } from "../payments/reconciliation-api.ts";
 import { registerConnectRoutes, type ConnectOptions } from "../payments/stripe-connect.ts";
 import { registerRoutingRoutes } from "../payments/routing-admin.ts";
 import type { AdminKit, Plan } from "./kit.ts";
@@ -284,6 +285,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   // in with a person's key by cookie; and the approvals API.
   registerCsvExports(app, db);
   app.route("/", orderApiRoutes(db, rt));
+  app.route("/", paymentReconciliationRoutes(db, rt));
   app.route("/", orderPageRoutes(db, {}, limiter));
   app.route("/", governanceRoutes(rt));
 

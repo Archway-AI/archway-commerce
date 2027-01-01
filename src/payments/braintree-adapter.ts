@@ -44,11 +44,15 @@ import {
   type PaymentState,
   type Purchase,
   type Refund,
+  type RefundCandidate,
   type Result,
   type Route,
   type Session,
   type Write,
 } from "./port.ts";
+
+const LEGACY_REFUND_WINDOW_BEFORE_MS = 5 * 60_000;
+const LEGACY_REFUND_WINDOW_AFTER_MS = 15 * 60_000;
 
 // Uncategorized evidence omits the optional category. A shipping date is not proof of receipt.
 const textCategories: Record<string, string> = { shipping_carrier: "CARRIER_NAME", shipping_tracking_number: "TRACKING_NUMBER" };
@@ -610,31 +614,65 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
               toMinor(child.amount, expectedAmount.currency) !== expectedAmount.minor
             ) continue;
             const createdMs = new Date(child.createdAt).getTime();
-            if (!Number.isFinite(createdMs) || createdMs < op.createdAt.getTime() - 300_000) continue;
+            if (!Number.isFinite(createdMs) || createdMs < op.createdAt.getTime() - LEGACY_REFUND_WINDOW_BEFORE_MS) continue;
             candidates.push(child);
           }
           if (!candidates.length) return null;
-          const expectedOrderId = op.facts.refundOrderId ?? braintreeRefundOrderId(key);
+          const toCandidate = (c: Transaction): RefundCandidate => ({
+            id: c.id,
+            status: c.status,
+            amountMinor: String(toMinor(c.amount, c.currencyIsoCode)),
+            currency: c.currencyIsoCode,
+            createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : typeof c.createdAt === "string" ? c.createdAt : null,
+            correlationTag: c.orderId ?? null,
+          });
+          const explicitOrderId = typeof op.facts.refundOrderId === "string" && op.facts.refundOrderId.length > 0
+            ? op.facts.refundOrderId
+            : null;
+          const expectedOrderId = explicitOrderId ?? braintreeRefundOrderId(key);
           const correlated = candidates.filter(c => c.orderId === expectedOrderId);
           let chosen: Transaction | undefined;
+          let ambiguousCandidates: Transaction[] = [];
           if (correlated.length === 1) {
             chosen = correlated[0];
-          } else if (correlated.length === 0 && candidates.length === 1 && !candidates[0].orderId?.startsWith("rf_")) {
-            const hasConcurrentUnbound = await store.hasOtherUnboundRefunds(key, parentId);
-            if (!hasConcurrentUnbound) chosen = candidates[0];
+          } else if (correlated.length > 1) {
+            ambiguousCandidates = correlated;
+          } else {
+            const untagged = candidates.filter(c => !c.orderId?.startsWith("rf_"));
+            if (!untagged.length) return null;
+            if (explicitOrderId !== null) {
+              ambiguousCandidates = untagged;
+            } else {
+              const opMs = op.createdAt.getTime();
+              const inWindow = untagged.filter(c => {
+                const createdMs = new Date(c.createdAt).getTime();
+                return Number.isFinite(createdMs)
+                  && createdMs >= opMs - LEGACY_REFUND_WINDOW_BEFORE_MS
+                  && createdMs <= opMs + LEGACY_REFUND_WINDOW_AFTER_MS;
+              });
+              if (inWindow.length === 1 && untagged.length === 1) {
+                const hasConcurrentUnbound = await store.hasOtherUnboundRefunds(key, parentId);
+                if (!hasConcurrentUnbound) chosen = inWindow[0];
+                else ambiguousCandidates = untagged;
+              } else {
+                ambiguousCandidates = untagged;
+              }
+            }
           }
           if (chosen) {
             const outcome = await store.claimRefundRemoteId(key, parentId, chosen.id, now());
             if (outcome === "claimed") return mapRefund(chosen, parentId, expectedAmount);
+            ambiguousCandidates = [chosen];
           }
-          await store.markAmbiguousRefund(key, now());
+          const preserved = (ambiguousCandidates.length ? ambiguousCandidates : candidates).map(toCandidate);
+          await store.markAmbiguousRefund(key, now(), preserved);
           logger.warn("braintree.refund_ambiguous", {
             orgId,
             provider: "braintree",
             operation: "refund",
             operationKey: key,
             parentId,
-            candidateCount: candidates.length,
+            candidateCount: preserved.length,
             code: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
           });
           rejectProvider("conflict", true, "ambiguous_refund");

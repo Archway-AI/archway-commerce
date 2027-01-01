@@ -27,13 +27,13 @@ import { exitCodeOf, overallOf, renderReport, type StepResult, type Verdict } fr
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 
-export type Options = { suite: string; out?: string; dryRun: boolean; keepDb: boolean; only?: string; verbose: boolean; baseRef: string; chromium: string };
+export type Options = { suite: string; out?: string; dryRun: boolean; keepDb: boolean; only?: string; verbose: boolean; baseRef: string; chromium: string; strictOracle: boolean };
 export type Command = { kind: "help" } | { kind: "list" } | ({ kind: "run" } & Options);
 
 export class UsageError extends Error {}
 
 export const USAGE = `Usage: pnpm verify --list
-       pnpm verify <${SUITE_NAMES.join("|")}> [--out <dir>] [--dry-run] [--keep-db] [--only "<step name>"] [--verbose] [--base-ref <ref>] [--chromium <path>]
+       pnpm verify <${SUITE_NAMES.join("|")}> [--out <dir>] [--dry-run] [--keep-db] [--only "<step name>"] [--verbose] [--base-ref <ref>] [--chromium <path>] [--strict-oracle]
        pnpm verify anonymize --in <raw-dir> --out <anon-dir> [--salt-file <file>] [--renumber]
        pnpm verify oracle --money|--analytics|--catalog|--customers [--fixtures <anon-dir>] [--shop-tz <iana>] [--out <dir>] [--keep-db]
        pnpm verify oracle --self-test [--out <dir>]
@@ -48,6 +48,7 @@ export function parseCli(argv: string[], env: Env = {}): Command {
       options: {
         list: { type: "boolean" }, help: { type: "boolean", short: "h" }, out: { type: "string" }, "dry-run": { type: "boolean" }, "keep-db": { type: "boolean" },
         only: { type: "string" }, scenario: { type: "string" }, verbose: { type: "boolean" }, "base-ref": { type: "string" }, chromium: { type: "string" },
+        "strict-oracle": { type: "boolean" },
       },
     });
   } catch (error) {
@@ -71,7 +72,7 @@ export function parseCli(argv: string[], env: Env = {}): Command {
   }
   return {
     kind: "run", suite, out: values.out, dryRun: !!values["dry-run"], keepDb: !!values["keep-db"], only: values.only, verbose: !!values.verbose,
-    baseRef: values["base-ref"] ?? "origin/m1/v1", chromium: values.chromium ?? env.CHROMIUM_PATH ?? "/usr/bin/chromium",
+    baseRef: values["base-ref"] ?? "origin/m1/v1", chromium: values.chromium ?? env.CHROMIUM_PATH ?? "/usr/bin/chromium", strictOracle: !!values["strict-oracle"],
   };
 }
 
@@ -148,7 +149,7 @@ const selected = (steps: Step[], only?: string) => (only ? steps.filter((s) => s
 
 function contextFor(suite: Suite, runid: string, out: string, opts: Options, env: Env, created: Set<string>): Context {
   return {
-    repo: REPO, out, runid, suite: suite.name, env, options: { baseRef: opts.baseRef, chromium: opts.chromium }, port: freePort,
+    repo: REPO, out, runid, suite: suite.name, env, options: { baseRef: opts.baseRef, chromium: opts.chromium, strictOracle: opts.strictOracle }, port: freePort,
     db: (part) => {
       const name = databaseName(suite.name, runid, part);
       const target = checkTarget(env.DATABASE_URL, name);

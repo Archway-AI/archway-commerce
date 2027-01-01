@@ -14,7 +14,7 @@ Stripe, Stripe Tax, PayPal Complete Payments and Braintree ship without the expe
 
 The [12 checkout currencies](../src/money/currencies.ts) are CAD, USD, EUR, GBP, AUD, MXN, BRL, CHF, PLN, SEK, NOK and DKK. Individual accounts and payment methods can narrow this list.
 
-Merchant Admin displays this matrix and the 12 supported currencies under **Settings > Payments**:
+Merchant Admin displays this matrix and the 12 supported currencies under **Settings > Payments**.
 
 [![Merchant Admin Provider capabilities matrix](assets/admin-payments-capabilities.png)](assets/admin-payments-capabilities.png)
 
@@ -22,22 +22,60 @@ Check the [checkout rules](../src/checkout/start.ts) before testing. PayPal and 
 
 Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd, NoFraud and Zonos require `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. These previews have contract or fake-server tests and need vendor traces. Shipping and fulfillment previews include EasyPost, ShipEngine, ShipStation V1 and ShipBob. Shippo is unavailable.
 
-### What each check proves
+### What each verification tier proves
 
-| Check | Evidence | What remains |
+Archway Commerce qualifies payment releases through the [four-tier release evidence model](verification-evidence.md#four-tier-release-evidence-model). Each release records `VERDICT.json`, `REPORT.md`, `provider-matrix.json` (`archway.provider-matrix/v1`), and the multi-arch digest summary in `GITHUB_STEP_SUMMARY`.
+
+| Tier and check | Evidence | What remains |
 | --- | --- | --- |
-| [Connectivity](../scripts/verify-vendor-sandboxes.ts) | `pnpm verify:sandboxes` inspects configuration locally. `--check` probes sandbox endpoints. `--deep` adds adapter reads or test calls without creating charges, labels or orders. | Anrok, Signifyd and NoFraud can report reachability alone. Exercise each transaction separately. |
-| Local simulation | `pnpm verify money` runs database tests, the 21-scenario simulated provider matrix, money properties, and seeded invariants. The matrix covers 20 offline scenarios and one PostgreSQL Stripe Tax reversal. See [verification evidence](verification-evidence.md) for exact commands and counts. [PayPal](../src/payments/paypal-webhooks.test.ts) and [Braintree](../src/payments/p3a-braintree.test.ts) tests exercise local contracts. | Verify redirects, signatures and settlement against the vendor. |
-| [Stripe test mode](../scripts/verify/suites/stripe-sandbox.ts) | `pnpm verify stripe-sandbox` runs all nine L4 scenarios (checkout, Apple Pay domain route, webhooks, edits and refunds, disputes, subscriptions, tax refund, recovery and gift cards) once `STRIPE_SECRET_KEY=sk_test_...` is set, tagging every Stripe object with `archway_validation=<runid>`. | Requires a Stripe test key and network access. Count only executed passes in `VERDICT.json` and `REPORT.md`. |
-| [Live vendor sandboxes](#pre-live-sandbox-matrix) | Use test accounts to run the lifecycle below. Record redacted operation IDs, events, order state and amounts for each provider. | Record skips and manual checks separately. Production requires separate approval. |
+| Tier 1. Offline provider matrix simulation | `node scripts/verify/stripe-sandbox-harness.ts --simulate` runs 21 required in-process scenarios across Stripe (6), Stripe Tax (2), PayPal Complete Payments (6), and Braintree (7). The tax-code-honoring Stripe fake verifies zero tax and zero refund tax reversal on `txcd_00000000`. | Does not prove live vendor redirects, signatures, or network settlement. |
+| Tier 2. PostgreSQL 18 integration and upgrade recovery | `pnpm verify money` and `pnpm verify db` run database tests, the 22-scenario provider matrix (adding `stripe-tax/checkout-refund-postgres` and running both Braintree lost-refund and unrelated-external-refund scenarios under `postgres` backing), money properties, seeded invariants, forced tenant RLS, and upgrade recovery over pre-existing pending PayPal and Braintree records. | Does not contact external provider sandboxes. |
+| Tier 3. Live provider sandbox qualification | `pnpm verify:sandboxes --deep` checks vendor sandbox reads without creating charges. `pnpm verify stripe-sandbox` runs the nine Stripe L4 test-mode scenarios (`STRIPE_SECRET_KEY=sk_test_...`, `ARCHWAY_VALIDATION=<runid>`). Run the [pre-live sandbox matrix](#pre-live-sandbox-matrix) for Stripe Tax mixed carts, PayPal Complete Payments, and Braintree and record redacted operation IDs, amounts, and counts. | Requires sandbox credentials and network access. Count only executed passes in `VERDICT.json`, `REPORT.md`, and archived redacted sandbox outputs. Production requires separate approval. |
+| Tier 4. Native multi-arch GHCR candidate verification | `verify-candidate` pulls candidate `linux/amd64` and `linux/arm64` digests with workflow credentials on native runners, boots PostgreSQL 18 with forced RLS, and runs `examples/tour.ts --strict --refund` and `scripts/release-smoke.ts --with-refund --json` before `publish`. After `publish`, `verify-prebuilt` runs `docker logout ghcr.io` on `ubuntu-latest` to verify anonymous OSS pulls of the promoted multi-arch tag and writes both platform digests and `GITHUB_SHA` to `GITHUB_STEP_SUMMARY`. | Validates the shipped binary and container stack. Live merchant payment accounts still follow the 11-step rehearsal below. |
 
 ### Recover uncertain payments
 
-Keep the original operation key. Compare the provider payment ID, currency and amount with the immutable payment snapshot before retrying. Check the [replay worker](../src/ops/provider-replay-worker.ts) and the order before starting another charge.
+Keep the original operation key. Compare the provider payment ID, currency, and amount with the immutable payment snapshot before retrying. Check the [replay worker](../src/ops/provider-replay-worker.ts) and the order before starting another charge. Never encourage a second payment while a completed remote capture or authorization is awaiting reconciliation.
 
-- **Stripe**. Replay the signed event or recover the session through the checkout sweep. Check that replay leaves one order and the expected payment and outbox records.
-- **PayPal**. Inspect `cm__provider_operations`. A pending refund can settle asynchronously. The worker polls unresolved operations and applies successful or failed refund results. Investigate `conflict` and `manual_review` against the merchant account before taking further action.
-- **Braintree**. Compare the gateway transaction with the [poller](../src/payments/braintree-poller.ts) and [settlement handler](../src/payments/braintree-settlement.ts). Check for an existing void or refund after a timeout. Reconcile the final amount before retrying.
+- **Stripe.** Replay the signed event or recover the session through `/internal/cron/replay-stripe-events` and `/internal/cron/sweep-checkouts`. Check that replay leaves one order and the expected payment and outbox records.
+- **PayPal Complete Payments.** Inspect `cm__provider_operations` and Merchant Admin `/settings/payments/reconciliation`. If a remote capture succeeds and address validation fails afterward, Archway preserves the remote capture identity, keeps checkout and inventory reserved, and marks the operation for reconciliation instead of refusing it as a decline. A pending refund settles asynchronously through `/internal/cron/replay-stripe-events` polling, including historical and externally observed pending refunds. Never auto-adopt an untagged external refund. Investigate `reconciling`, `needs_manual_resolution`, and `unknown` operations against the PayPal merchant account before acting.
+- **Braintree.** Compare the gateway transaction with the [poller](../src/payments/braintree-poller.ts) and [settlement handler](../src/payments/braintree-settlement.ts). Refund recovery requires exact `rf_<hash>` correlation when supplied and flags untagged candidates as ambiguous rather than adopting an unrelated external refund. Reconcile the final amount before retrying.
+- **Stripe Tax reversal classification.** Discounted carts send exact Rust/Wasm net-line amounts to Stripe Checkout so Stripe Tax matches Wasm taxable bases. Refund reversals are marked verified when the order carries one tax rate or an independently verified provider reversal split, and marked estimated for operator review when mixed rates or mixed taxability leave the provider split unverified. Unverified mixed-tax refund splits raise `TAX_SPLIT_FLAG` on `orders.attention_reason` for order review rather than entering the payment provider reconciliation queue.
+
+### Merchant Admin reconciliation queue and CLI workflow
+
+Use either Merchant Admin or the CLI with an owner key (`cmk_...`) to resolve stuck provider captures, pending refunds, and ambiguous untagged refunds tracked by `/settings/payments/reconciliation`. Mixed-tax refund split warnings appear separately on `orders.attention_reason` (`TAX_SPLIT_FLAG`).
+
+1. Open Merchant Admin **Settings > Payments > Reconciliation** (`/settings/payments/reconciliation`) to view every open `reconciling`, `needs_manual_resolution`, and `unknown` item with its provider reference ID, captured or refunded minor units, refund candidates, and immutable snapshot.
+2. From the terminal, run the CLI reconciliation commands against the same audited endpoints. Pass `--provider-reference-id` when `--resolution` is `bind_candidate`, and pass `--idempotency-key <key>` when retrying a failed request.
+
+```sh
+archway payments reconciliation list --api-url "$ARCHWAY_API_URL" --org-id "$ARCHWAY_ORG_ID"
+archway payments reconciliation resolve \
+  --operation-id <id> \
+  --resolution <confirm|refund_or_void|bind_candidate|mark_failed> \
+  --provider-reference-id <id> \
+  --reason "<text>" \
+  --api-url "$ARCHWAY_API_URL" --org-id "$ARCHWAY_ORG_ID"
+```
+
+3. Verify that the resolved operation disappears from the open queue, the order's financial status and inventory match the provider account, and the governance audit log recorded your actor ID and reason.
+
+### Eleven-step merchant rehearsal before going live
+
+Complete the [11-step merchant rehearsal checklist](verification-evidence.md#eleven-step-merchant-rehearsal-checklist) on a disposable staging shop before enabling `ARCHWAY_ALLOW_LIVE_PAYMENTS=1`. Confirm every step across your enabled Phase 1 providers.
+
+1. Install and configure the store with forced PostgreSQL 18 tenant RLS (`scripts/runtime-proof.ts`).
+2. Import a representative Shopify catalog, inventory levels, and historical paid and refunded orders (`examples/shopify-import-rehearsal/index.ts`), and trigger customer account invitations.
+3. Configure payment, tax, shipping, notification, and scheduled cron jobs (`deploy/render/README.md` or Compose `cron`).
+4. Sell physical and digital products.
+5. Complete discounted taxable and exempt purchases and verify Wasm net-line Stripe Tax parity.
+6. Redeem gift cards and store credit and confirm GET never spends stored value.
+7. Partially fulfill a multi-unit order (`PARTIALLY_FULFILLED`).
+8. Cancel and refund the remaining unshipped inventory (`PARTIALLY_REFUNDED` with `restockType: "CANCEL"`).
+9. Return and refund shipped goods (`restockType: "RETURN"`) and confirm tax reversal classification.
+10. Reconcile provider payments, tax liability, stock ledger, and sales reports.
+11. Recover an interrupted payment and a delayed refund through `/settings/payments/reconciliation` and `archway payments reconciliation`.
 
 ### Shipping checks
 
@@ -49,9 +87,9 @@ The [ShipStation sandbox](https://docs.shipstation.com/authentication) check cov
 
 ## Set up one shop
 
-Set `ARCHWAY_SECRETS_KEY`, `ARCHWAY_PUBLIC_URL` and `CRON_SECRET`. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=0` for sandbox checks. To test or opt into experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud), explicitly set `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. Open Archway Commerce > **Settings > Payment provider credentials** (or call `PATCH /admin/v1/orgs/{orgId}/settings` and `POST /admin/v1/orgs/{orgId}/settings/secrets`) and save credentials per shop. The engine encrypts secrets in `cm__shop_secrets` and tracks merchant accounts in `cm__payment_merchant_accounts`.
+Set `ARCHWAY_SECRETS_KEY`, `ARCHWAY_PUBLIC_URL` and `CRON_SECRET`. Set `ARCHWAY_ALLOW_LIVE_PAYMENTS=0` for sandbox checks. To test or opt into experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud), explicitly set `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. Open **Settings > Archway Commerce > Payment provider credentials** (or call `PATCH /admin/v1/orgs/{orgId}/settings` and `POST /admin/v1/orgs/{orgId}/settings/secrets`) and save credentials per shop. The engine encrypts secrets in `cm__shop_secrets` and tracks merchant accounts in `cm__payment_merchant_accounts`.
 
-At runtime (`createShopApp`), the engine reads payment, tax, landed-cost, fraud, and shipping settings strictly from per-shop database rows (`cm__shop_settings` and `cm__shop_secrets`) and does not fall back to `process.env`. In the single-shop Docker quickstart, `scripts/seed-mockshop.ts` seals unset `webhooks.signingKey` and `customer.secret` and writes unset demo URLs from `.env` into the demo shop when `ARCHWAY_SECRETS_KEY` is set, while payment provider credentials are still saved per shop in Admin or through the settings API. The environment variables in the table below are used by standalone CLI checks (`pnpm verify:sandboxes`), startup checks, and `settingsFromEnv()` test harnesses (`src/shop/settings.ts`). Use `sandbox` or `production` for environment fields except Adyen, which uses `test` or `live`.
+At runtime (`createShopApp`), the engine reads payment, tax, landed-cost, fraud, and shipping settings strictly from per-shop database rows (`cm__shop_settings` and `cm__shop_secrets`) and does not fall back to `process.env`. In the single-shop Docker quickstart, `scripts/seed-mockshop.ts` seals unset `webhooks.signingKey` and `customer.secret` and writes unset demo URLs from `.env` into the demo shop when `ARCHWAY_SECRETS_KEY` is set, while payment provider credentials are still saved per shop in Admin or through the settings API. The environment variables in the table below are used by standalone CLI checks (`pnpm verify:sandboxes`), startup checks, and `settingsFromEnv()` test runners (`src/shop/settings.ts`). Use `sandbox` or `production` for environment fields except Adyen, which uses `test` or `live`.
 
 | Provider | CLI verifier / `settingsFromEnv()` variables | Runtime [shop settings](../src/shop/settings-registry.ts) |
 | --- | --- | --- |
@@ -73,7 +111,7 @@ At runtime (`createShopApp`), the engine reads payment, tax, landed-cost, fraud,
 
 1. Match each sandbox key to its account and environment. Run Test connection. A missing test case confirms reachability only. Verify a real sandbox decision before enabling fraud checks.
 2. Copy the shop's webhook URLs from Admin. Check signed delivery and replay. Use the cron bearer token to call `/internal/cron/replay-stripe-events` every minute and `/internal/cron/sweep-checkouts` every five minutes.
-3. Check the primary merchant account, currency and wallet selection. Under Taxes and duties, check warehouse countries, weights, HS codes and product origins. Exclude active tax registrations from DDP destinations. Choose the quote failure and refund policies.
+3. Check the primary merchant account, currency and wallet selection. Under **Settings > Taxes and duties**, check warehouse countries, weights, HS codes and product origins. Exclude active tax registrations from DDP destinations. Choose the quote failure and refund policies.
 4. Under Fraud protection, select one provider. Confirm that a review blocks shipping and that approval preserves any separate duty hold.
 5. Record redacted evidence for each sandbox check. After release approval, use production credentials with matching labels and set `ARCHWAY_ALLOW_LIVE_PAYMENTS=1` only on the approved deployment. Verify the first order through fulfillment.
 
@@ -124,7 +162,7 @@ For a refused DDP commit, have a person POST an empty object to `/admin/v1/orgs/
 | Check | Confirm in sandbox |
 | --- | --- |
 | Stripe | Exercise [alternative payment methods](../src/checkout/stripe-apms.test.ts) through redirect and return. Compare the [Stripe Tax quote](../src/tax/quote.test.ts) with the session and order. |
-| Stripe Tax | Mix taxable and non-taxable variants. Require `variants.taxable=false` to map to `txcd_00000000` in quotes and checkout. Refund each line and verify that reversals preserve the original tax allocation. |
+| Stripe Tax | Mix taxable and non-taxable variants with targeted discounts. Require `variants.taxable=false` to map to `txcd_00000000` and verify exact Wasm net-line amounts reach Stripe Checkout. Refund the taxable line and exempt line separately, confirm zero tax reversal on the exempt line, and check verified versus estimated reversal classification. |
 | PayPal Complete Payments | Validate the provided shipping address, capture once, then issue a partial refund. Check pending settlement, replay and recovery after a lost response. |
 | Braintree | Exercise card, vault, manual capture, void, refund, recovery and webhooks. Complete the [PayPal Fastlane](../src/checkout/braintree-fastlane.test.ts) and Venmo client checks on the shop domain. |
 | Adyen | Complete a Drop-in payment, verify notification HMAC, reject an altered delivery and reconcile a [refund](../src/payments/p3b-adyen.test.ts). |

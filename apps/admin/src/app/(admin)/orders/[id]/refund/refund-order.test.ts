@@ -27,25 +27,31 @@ const hooks = vi.hoisted(() => {
   };
 });
 
-type ApiCall = { path: string; method?: string | undefined; body?: unknown };
+type ApiCall = { path: string; method?: string | undefined; body?: unknown; idempotencyKey?: string | undefined };
 const api = vi.hoisted(() => ({
   calls: [] as ApiCall[],
-  handler: (() => ({
-    ok: true,
-    status: 200,
-    pending: null,
-    error: null,
-    data: {
-      suggestedRefund: {
-        amountMinor: "5000",
-        subtotalMinor: "5000",
-        totalTaxMinor: "0",
-        maximumRefundableMinor: "7500",
-        shipping: { amountMinor: "0", maximumRefundableMinor: "0" },
-        suggestedTransactions: [{ gateway: "stripe", amountMinor: "5000", maximumRefundableMinor: "7500" }],
+  handler: ((_path: string, init?: { method?: string; body?: unknown; idempotencyKey?: string }) => {
+    const items = (init?.body as { refundLineItems?: { quantity: number }[] } | undefined)?.refundLineItems ?? [];
+    const qty = items.reduce((sum, item) => sum + item.quantity, 0);
+    const amountMinor = String(qty * 2500);
+    return {
+      ok: true,
+      status: 200,
+      pending: null,
+      error: null,
+      requestId: null,
+      data: {
+        suggestedRefund: {
+          amountMinor,
+          subtotalMinor: amountMinor,
+          totalTaxMinor: "0",
+          maximumRefundableMinor: "7500",
+          shipping: { amountMinor: "0", maximumRefundableMinor: "0" },
+          suggestedTransactions: [{ gateway: "stripe", amountMinor, maximumRefundableMinor: "7500" }],
+        },
       },
-    },
-  })) as (path: string, init?: { method?: string; body?: unknown }) => unknown,
+    };
+  }) as (path: string, init?: { method?: string; body?: unknown; idempotencyKey?: string }) => unknown,
 }));
 
 vi.mock("react", async (original) => ({
@@ -63,8 +69,8 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("../../../../../components/governed-notice.tsx", async (original) => ({
   ...await original<typeof import("../../../../../components/governed-notice.tsx")>(),
-  callAdminApi: async (path: string, init?: { method?: string; body?: unknown }) => {
-    api.calls.push({ path, method: init?.method, body: init?.body });
+  callAdminApi: async (path: string, init?: { method?: string; body?: unknown; idempotencyKey?: string }) => {
+    api.calls.push({ path, method: init?.method, body: init?.body, idempotencyKey: init?.idempotencyKey });
     return api.handler(path, init);
   },
 }));
@@ -80,6 +86,7 @@ vi.mock("../../../../../components/use-governed-action.ts", () => ({
   }),
 }));
 
+import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
 import { NativeSelect } from "../../../../../components/ui/native-select.tsx";
 import { RefundOrder } from "./refund-order.tsx";
 
@@ -137,13 +144,13 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
     });
   };
 
-  it("sends exact CANCEL and RETURN + locationId dispositions to /refunds/suggest and blocks split-restock conflicts", async () => {
+  it("quotes single CANCEL/RETURN legs and coordinates mixed RETURN + CANCEL with derived keys and per-leg receipts on failure", async () => {
+    const defaultHandler = api.handler;
     let tree = renderPartial();
     hooks.runEffects();
     await settle();
     tree = renderPartial();
 
-    // Select 2 unshipped units -> quote sends CANCEL qty 2 (not NO_RESTOCK!)
     const unfulfilledInput = one(
       tree,
       (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)",
@@ -162,7 +169,6 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
       refundLineItems: [{ lineItemId: "line-1", quantity: 2, restockType: "CANCEL" }],
     });
 
-    // Also select 1 fulfilled unit while restock is checked on both -> surfaces splitDispositionError & skips server call
     tree = renderPartial();
     const fulfilledInput = one(
       tree,
@@ -172,22 +178,6 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
     expect(fulfilledInput.max).toBe(1);
     (fulfilledInput.onChange as (e: unknown) => void)({ target: { value: "1" } });
 
-    api.calls.length = 0;
-    tree = renderPartial();
-    hooks.runEffects();
-    await settle();
-    expect(api.calls).toHaveLength(0);
-    expect(elements(tree).some((el) => el.props["data-testid"] === "refund-split-disposition-error")).toBe(true);
-    const refundBtn = one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund button");
-    expect(refundBtn.disabled).toBe(true);
-
-    // Zero unfulfilled, choose East Warehouse -> quote sends RETURN qty 1 with locationId
-    const unfulfilledReset = one(
-      tree,
-      (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)",
-      "unfulfilled reset input",
-    );
-    (unfulfilledReset.onChange as (e: unknown) => void)({ target: { value: "0" } });
     tree = renderPartial();
     const locSelect = one(
       tree,
@@ -200,10 +190,148 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
     tree = renderPartial();
     hooks.runEffects();
     await settle();
-    expect(api.calls).toHaveLength(1);
+    expect(api.calls).toHaveLength(2);
     expect(api.calls[0]?.body).toEqual({
       refundLineItems: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN", locationId: "loc-east" }],
     });
+    expect(api.calls[1]?.body).toEqual({
+      refundLineItems: [{ lineItemId: "line-1", quantity: 2, restockType: "CANCEL" }],
+    });
+
+    tree = renderPartial();
+    expect(elements(tree).some((el) => el.props["data-testid"] === "refund-coordinated-plan")).toBe(true);
+    const refundBtn = one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund button");
+    expect(refundBtn.disabled).toBe(false);
+    (refundBtn.onClick as () => void)();
+
+    tree = renderPartial();
+    const dialog = one(tree, (el) => el.type === ConfirmDialog, "confirm dialog");
+    expect(dialog.open).toBe(true);
+    expect(dialog.title).toBe("Confirm 2-step refund");
+    expect(String(dialog.description)).toContain("Step 1 returns 1 fulfilled unit ($25.00)");
+    expect(String(dialog.description)).toContain("Step 2 cancels 2 unfulfilled units ($50.00)");
+    expect(String(dialog.description)).toContain("Combined refund: $75.00");
+
+    api.calls.length = 0;
+    let cancelAttempts = 0;
+    api.handler = (path, init) => {
+      if (path === "/orders/ord-1/refunds") {
+        if (init?.idempotencyKey?.endsWith(":return")) {
+          return { ok: true, status: 201, pending: null, error: null, requestId: "req-ret", data: { refund: { id: "ref-ret-1" } } };
+        }
+        cancelAttempts += 1;
+        if (cancelAttempts === 1) {
+          return { ok: false, status: 409, pending: null, error: "Inventory reservation mismatch", requestId: "req-can-fail", data: { error: "Inventory reservation mismatch" } };
+        }
+        return { ok: true, status: 201, pending: null, error: null, requestId: "req-can-ok", data: { refund: { id: "ref-can-2" } } };
+      }
+      return defaultHandler(path, init);
+    };
+
+    try {
+      await (dialog.onConfirm as () => Promise<void>)();
+      await settle();
+
+      expect(api.calls).toHaveLength(2);
+      const returnKey = api.calls[0]!.idempotencyKey!;
+      const cancelKey = api.calls[1]!.idempotencyKey!;
+      expect(returnKey.endsWith(":return")).toBe(true);
+      expect(cancelKey.endsWith(":cancel")).toBe(true);
+      expect(returnKey.slice(0, -":return".length)).toBe(cancelKey.slice(0, -":cancel".length));
+      expect(api.calls[0]!.body).toMatchObject({
+        refundLineItems: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN", locationId: "loc-east" }],
+        transactions: [{ kind: "REFUND", gateway: "stripe", amountMinor: 2500 }],
+        notify: false,
+      });
+      expect(api.calls[1]!.body).toMatchObject({
+        refundLineItems: [{ lineItemId: "line-1", quantity: 2, restockType: "CANCEL" }],
+        transactions: [{ kind: "REFUND", gateway: "stripe", amountMinor: 5000 }],
+        notify: true,
+      });
+
+      tree = renderPartial();
+      expect(elements(tree).some((el) => el.props["data-testid"] === "refund-leg-receipts")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "refund-leg-receipt-return")).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "refund-leg-receipt-cancel")).toBe(true);
+
+      const retryBtn = one(tree, (el) => el.props["data-testid"] === "retry-second-leg", "retry second leg button");
+      api.calls.length = 0;
+      await (retryBtn.onClick as () => Promise<void>)();
+      await settle();
+      expect(api.calls).toHaveLength(1);
+      expect(api.calls[0]!.idempotencyKey).toBe(cancelKey);
+    } finally {
+      api.handler = defaultHandler;
+    }
+  });
+
+  it("ignores stale out-of-order 2-leg quote responses via monotonic nonce and blocks confirmation if either leg quote fails", async () => {
+    const defaultHandler = api.handler;
+    const deferred: Array<(value: unknown) => void> = [];
+    let holdRequests = false;
+    api.handler = (path, init) => {
+      if (holdRequests && path.endsWith("/refunds/suggest")) {
+        return new Promise((resolve) => {
+          deferred.push(resolve);
+        });
+      }
+      return defaultHandler(path, init);
+    };
+
+    try {
+      let tree = renderPartial();
+      hooks.runEffects();
+      await settle();
+      tree = renderPartial();
+
+      holdRequests = true;
+      (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)", "u").onChange as (e: unknown) => void)({ target: { value: "2" } });
+      tree = renderPartial();
+      (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (fulfilled)", "f").onChange as (e: unknown) => void)({ target: { value: "1" } });
+      tree = renderPartial();
+      hooks.runEffects();
+      expect(deferred).toHaveLength(2);
+
+      holdRequests = false;
+      (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)", "u reset").onChange as (e: unknown) => void)({ target: { value: "0" } });
+      tree = renderPartial();
+      hooks.runEffects();
+      await settle();
+      tree = renderPartial();
+      const btnAfterNew = one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund btn after newer quote");
+      expect(btnAfterNew.disabled).toBe(false);
+      expect(btnAfterNew.children).toBe("Refund $25.00");
+
+      deferred[0]!({
+        ok: true, status: 200, pending: null, error: null, requestId: null,
+        data: { suggestedRefund: { amountMinor: "2500", subtotalMinor: "2500", totalTaxMinor: "0", maximumRefundableMinor: "7500", shipping: { amountMinor: "0", maximumRefundableMinor: "0" }, suggestedTransactions: [{ gateway: "stripe", amountMinor: "2500", maximumRefundableMinor: "7500" }] } },
+      });
+      deferred[1]!({
+        ok: true, status: 200, pending: null, error: null, requestId: null,
+        data: { suggestedRefund: { amountMinor: "5000", subtotalMinor: "5000", totalTaxMinor: "0", maximumRefundableMinor: "7500", shipping: { amountMinor: "0", maximumRefundableMinor: "0" }, suggestedTransactions: [{ gateway: "stripe", amountMinor: "5000", maximumRefundableMinor: "7500" }] } },
+      });
+      await settle();
+      tree = renderPartial();
+      const btnAfterStale = one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund btn after stale response");
+      expect(btnAfterStale.children).toBe("Refund $25.00");
+
+      api.handler = (path, init) => {
+        const items = (init?.body as { refundLineItems?: { restockType: string }[] } | undefined)?.refundLineItems ?? [];
+        if (items.some((item) => item.restockType === "CANCEL")) {
+          return { ok: false, status: 503, pending: null, error: "Quote unavailable for CANCEL leg", requestId: null, data: null };
+        }
+        return defaultHandler(path, init);
+      };
+      (one(tree, (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (unfulfilled)", "u fail").onChange as (e: unknown) => void)({ target: { value: "2" } });
+      tree = renderPartial();
+      hooks.runEffects();
+      await settle();
+      tree = renderPartial();
+      expect(elements(tree).some((el) => el.props["data-testid"] === "refund-quote-error")).toBe(true);
+      expect(one(tree, (el) => el.props["data-archway-action"] === "cm.payment.refund", "refund btn blocked on leg quote error").disabled).toBe(true);
+    } finally {
+      api.handler = defaultHandler;
+    }
   });
 
   it("caps Fulfilled quantity at restockableMax while Restock is checked, allows non-restockable units when unchecked, and auto-clamps on re-check", async () => {

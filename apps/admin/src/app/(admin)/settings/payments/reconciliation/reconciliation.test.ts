@@ -1,0 +1,531 @@
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { proxyPathProblem } from "../../../../../lib/proxy-prefixes.ts";
+import { unknownOutcomeMessage } from "../../../../../lib/settings-write.ts";
+import {
+  buildResolutionPayload,
+  defaultResolutionFor,
+  filterReconciliationItems,
+  formatReconciliationAmount,
+  kindLabel,
+  providerLabel,
+  recomputeReconciliationCounts,
+  reconciliationIdempotencyKey,
+  resolveReconciliationOperation,
+  type ReconciliationCounts,
+  type ReconciliationItem,
+} from "./reconciliation.ts";
+
+const hooks = vi.hoisted(() => {
+  const slots: unknown[] = [];
+  let cursor = 0;
+  return {
+    active: false,
+    begin() { cursor = 0; },
+    reset() { slots.length = 0; cursor = 0; },
+    useState(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof initial === "function" ? (initial as () => unknown)() : initial;
+      return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? (next as (v: unknown) => unknown)(slots[i]) : next; }];
+    },
+  };
+});
+
+vi.mock("react", async (original) => {
+  const actual = await original<typeof import("react")>();
+  return {
+    ...actual,
+    useState: (initial: unknown) => (hooks.active ? hooks.useState(initial) : actual.useState(initial)),
+    useMemo: (make: () => unknown, deps: unknown[]) => (hooks.active ? make() : actual.useMemo(make, deps)),
+  };
+});
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }),
+  usePathname: () => "/settings/payments/reconciliation",
+  useSearchParams: () => new URLSearchParams(),
+}));
+
+const sessionMock = vi.hoisted(() => ({
+  role: "owner" as "owner" | "staff" | "agent",
+}));
+
+vi.mock("../../../../../lib/principal.ts", () => ({
+  requireServerSession: async () => ({
+    principal: {
+      id: "user-1",
+      name: "Store owner",
+      kind: sessionMock.role === "agent" ? "agent" : "person",
+      role: sessionMock.role,
+      orgId: "org-1",
+      orgName: "Fieldwork Goods",
+      currency: "USD",
+      timezone: "UTC",
+    },
+    key: "fixture",
+    exp: 1800000000,
+    sid: "fixture-sid",
+  }),
+}));
+
+import { DialogDescription } from "../../../../../components/ui/dialog.tsx";
+import { ReconciliationQueue } from "./reconciliation-queue.tsx";
+import PaymentReconciliationPage from "./page.tsx";
+
+const PAYPAL_MISMATCH: ReconciliationItem = {
+  operationId: "op-pp-1",
+  provider: "paypal",
+  kind: "confirm",
+  state: "needs_manual_resolution",
+  reason: "provider:conflict:shipping_address_mismatch_after_capture",
+  orderId: null,
+  orderNumber: null,
+  checkoutId: "chk-101",
+  providerOperationId: "PP-CAP-9001",
+  amountMinor: "4999",
+  currency: "USD",
+  candidates: [],
+  createdAt: "2026-12-20T10:00:00.000Z",
+  updatedAt: "2026-12-20T10:05:00.000Z",
+};
+
+const BRAINTREE_AMBIGUOUS: ReconciliationItem = {
+  operationId: "op-bt-1",
+  provider: "braintree",
+  kind: "refund",
+  state: "needs_manual_resolution",
+  reason: "braintree_ambiguous_refund",
+  orderId: "ord-202",
+  orderNumber: 1088,
+  checkoutId: null,
+  providerOperationId: null,
+  amountMinor: "2500",
+  currency: "USD",
+  candidates: [
+    { id: "bt_ref_001", amountMinor: "2500", currency: "USD", status: "settled", createdAt: null, correlationTag: "rf_1088_a" },
+    { id: "bt_ref_002", amountMinor: "2500", currency: "USD", status: "submitted_for_settlement", createdAt: "2026-12-20T11:02:00.000Z", correlationTag: null },
+  ],
+  createdAt: "2026-12-20T11:00:00.000Z",
+  updatedAt: "2026-12-20T11:04:00.000Z",
+};
+
+const STRIPE_PENDING: ReconciliationItem = {
+  operationId: "op-st-1",
+  provider: "stripe",
+  kind: "external_refund",
+  state: "reconciling",
+  reason: "pending_refund_settlement",
+  orderId: "ord-303",
+  orderNumber: 1099,
+  checkoutId: null,
+  providerOperationId: "re_3abc",
+  amountMinor: "1200",
+  currency: "EUR",
+  candidates: [],
+  createdAt: "2026-12-20T12:00:00.000Z",
+  updatedAt: "2026-12-20T12:01:00.000Z",
+};
+
+const ADYEN_NULL_AMOUNT: ReconciliationItem = {
+  operationId: "op-ad-1",
+  provider: "adyen",
+  kind: "createSession",
+  state: "unknown",
+  reason: "unknown_outcome",
+  orderId: null,
+  orderNumber: null,
+  checkoutId: "chk-404",
+  providerOperationId: null,
+  amountMinor: null,
+  currency: null,
+  candidates: [],
+  createdAt: "2026-12-20T12:30:00.000Z",
+  updatedAt: "2026-12-20T12:31:00.000Z",
+};
+
+const ALL_ITEMS = [PAYPAL_MISMATCH, BRAINTREE_AMBIGUOUS, STRIPE_PENDING];
+const ALL_COUNTS: ReconciliationCounts = {
+  total: 3,
+  reconciling: 1,
+  needsManualResolution: 2,
+  unknown: 0,
+};
+
+type Props = Record<string, unknown> & { children?: ReactNode };
+
+function elements(node: unknown): ReactElement<Props>[] {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  if (!isValidElement<Props>(node)) return [];
+  return [node, ...Object.values(node.props).flatMap((v) => (Array.isArray(v) || isValidElement(v) ? elements(v) : []))];
+}
+
+const one = (tree: ReactNode, match: (el: ReactElement<Props>) => boolean, what: string) => {
+  const found = elements(tree).filter(match);
+  expect(found, what).toHaveLength(1);
+  return found[0]!.props;
+};
+
+describe("payment reconciliation helpers", () => {
+  it("filters by provider, state, kind, and search query across IDs, order numbers, reasons, and candidates", () => {
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "paypal", state: "all", kind: "all", query: "" }).map((i) => i.operationId)).toEqual(["op-pp-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "reconciling", kind: "all", query: "" }).map((i) => i.operationId)).toEqual(["op-st-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "confirm", query: "" }).map((i) => i.operationId)).toEqual(["op-pp-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "external_refund", query: "" }).map((i) => i.operationId)).toEqual(["op-st-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "refund", query: "" }).map((i) => i.operationId)).toEqual(["op-bt-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "bt_ref_002" }).map((i) => i.operationId)).toEqual(["op-bt-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "rf_1088_a" }).map((i) => i.operationId)).toEqual(["op-bt-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "#1099" }).map((i) => i.operationId)).toEqual(["op-st-1"]);
+    expect(filterReconciliationItems(ALL_ITEMS, { provider: "all", state: "all", kind: "all", query: "address_mismatch" }).map((i) => i.operationId)).toEqual(["op-pp-1"]);
+  });
+
+  it("formats all backend providers, kinds, unknown future values, and nullable amounts safely", () => {
+    expect(providerLabel("adyen")).toBe("Adyen");
+    expect(providerLabel("nmi")).toBe("NMI");
+    expect(providerLabel("authorizenet")).toBe("Authorize.Net");
+    expect(providerLabel("future_psp")).toBe("future_psp");
+
+    expect(kindLabel("confirm")).toBe("Payment confirmation");
+    expect(kindLabel("external_refund")).toBe("External refund");
+    expect(kindLabel("refund_poll")).toBe("Refund poll");
+    expect(kindLabel("createSession")).toBe("Session creation");
+    expect(kindLabel("chargeMit")).toBe("chargeMit");
+
+    expect(formatReconciliationAmount(null, null)).toBe("—");
+    expect(formatReconciliationAmount(null, "USD")).toBe("—");
+    expect(formatReconciliationAmount("4999", null)).toBe("4999 minor units");
+    expect(formatReconciliationAmount("4999", "USD")).toBe("$49.99");
+  });
+
+  it("picks sensible default resolutions based on candidates and reason", () => {
+    expect(defaultResolutionFor(BRAINTREE_AMBIGUOUS)).toBe("bind_candidate");
+    expect(defaultResolutionFor(PAYPAL_MISMATCH)).toBe("refund_or_void");
+    expect(defaultResolutionFor(STRIPE_PENDING)).toBe("confirm");
+  });
+
+  it("validates audit reason and candidate binding and produces deterministic Idempotency-Keys", () => {
+    expect(buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "   ",
+    })).toEqual({
+      ok: false,
+      error: "Enter an audit reason explaining how this operation was verified.",
+    });
+
+    expect(buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: "",
+      reason: "Verified in Braintree portal",
+    })).toEqual({
+      ok: false,
+      error: "Select a matching provider candidate before binding.",
+    });
+
+    expect(buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: undefined,
+      reason: "Verified in Braintree portal",
+    })).toEqual({
+      ok: false,
+      error: "Select a matching provider candidate before binding.",
+    });
+
+    const first = buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: " bt_ref_002 ",
+      reason: " Verified transaction timestamp in Braintree portal ",
+    });
+    const second = buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "Verified transaction timestamp in Braintree portal",
+    });
+    expect(first.ok && second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(first.body).toEqual({
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "Verified transaction timestamp in Braintree portal",
+    });
+    expect(first.idempotencyKey).toBe(second.idempotencyKey);
+    expect(first.idempotencyKey).toBe(reconciliationIdempotencyKey("op-bt-1", first.body));
+
+    const differentAction = buildResolutionPayload(BRAINTREE_AMBIGUOUS, {
+      resolution: "mark_failed",
+      providerReferenceId: "",
+      reason: "Verified no settlement occurred",
+    });
+    expect(differentAction.ok).toBe(true);
+    if (differentAction.ok) {
+      expect(differentAction.body).toEqual({
+        resolution: "mark_failed",
+        reason: "Verified no settlement occurred",
+      });
+      expect(differentAction.idempotencyKey).not.toBe(first.idempotencyKey);
+    }
+  });
+
+  it("recomputes queue counts accurately after removing resolved items", () => {
+    expect(recomputeReconciliationCounts(ALL_ITEMS)).toEqual(ALL_COUNTS);
+    expect(recomputeReconciliationCounts([PAYPAL_MISMATCH, STRIPE_PENDING])).toEqual({
+      total: 2,
+      reconciling: 1,
+      needsManualResolution: 1,
+      unknown: 0,
+    });
+  });
+
+  it("maps HTTP 409 in_progress to retryable unknownOutcomeMessage so operators reuse the deterministic key", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ error: "in_progress" }, { status: 409 }),
+    );
+    try {
+      const result = await resolveReconciliationOperation(
+        "op-bt-1",
+        { resolution: "bind_candidate", providerReferenceId: "bt_ref_001", reason: "Verified" },
+        "recon-op-bt-1-bind_candidate-abc",
+      );
+      expect(result).toEqual({
+        kind: "error",
+        message: unknownOutcomeMessage(true),
+        userErrors: [],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("allows owner and staff reconciliation proxy routes and blocks agent keys", () => {
+    expect(proxyPathProblem(["payments", "reconciliation"], "GET", "owner")).toBeNull();
+    expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "owner")).toBeNull();
+    expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "staff")).toBeNull();
+    expect(proxyPathProblem(["payments", "reconciliation"], "GET", "agent")).toMatchObject({ status: 403 });
+    expect(proxyPathProblem(["payments", "reconciliation", "op-bt-1", "resolve"], "POST", "agent")).toMatchObject({ status: 403 });
+  });
+});
+
+describe("ReconciliationQueue component", () => {
+  beforeEach(() => {
+    hooks.active = false;
+    hooks.reset();
+  });
+
+  afterEach(() => {
+    hooks.active = false;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("renders count summary, scrollable table, candidate badges, order links, and no h1", () => {
+    const html = renderToStaticMarkup(
+      createElement(ReconciliationQueue, {
+        initialItems: ALL_ITEMS,
+        initialCounts: ALL_COUNTS,
+        timeZone: "UTC",
+      }),
+    );
+    expect(html).not.toContain("<h1");
+    expect(html).toContain('data-testid="reconciliation-counts"');
+    expect(html).toContain("min-w-0 max-w-full overflow-x-auto");
+    expect(html).toContain("PayPal");
+    expect(html).toContain("Braintree");
+    expect(html).toContain("Stripe");
+    expect(html).toContain("$49.99");
+    expect(html).toContain("$25.00");
+    expect(html).toContain("€12.00");
+    expect(html).toContain("Payment confirmation");
+    expect(html).toContain("External refund");
+    expect(html).toContain("2 candidates");
+    expect(html).toContain("bt_ref_001, bt_ref_002");
+    expect(html).toContain('href="/orders/ord-202"');
+    expect(html).toContain("Order #1088");
+  });
+
+  it("handles J1 live confirm/external_refund payloads, single-candidate auto-bind with null createdAt, nullable amounts, and unknown future kinds without throwing", () => {
+    const singleCandidateOp: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      operationId: "op-bt-single",
+      candidates: [
+        { id: "bt_ref_only", status: "settled", amountMinor: "2500", currency: "USD", createdAt: null, correlationTag: "rf_single" },
+      ],
+    };
+    const unknownKindOp: ReconciliationItem = {
+      ...ADYEN_NULL_AMOUNT,
+      operationId: "op-future-1",
+      kind: "chargeMit",
+      amountMinor: "1500",
+      currency: null,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ReconciliationQueue, {
+        initialItems: [PAYPAL_MISMATCH, ADYEN_NULL_AMOUNT, unknownKindOp],
+        initialCounts: { total: 3, reconciling: 0, needsManualResolution: 1, unknown: 2 },
+        timeZone: "UTC",
+      }),
+    );
+    expect(html).toContain("Adyen");
+    expect(html).toContain("Session creation");
+    expect(html).toContain("chargeMit");
+    expect(html).toContain("1500 minor units");
+    expect(html).not.toContain("$15.00");
+
+    hooks.active = true;
+    const render = (items: ReconciliationItem[]) => {
+      hooks.begin();
+      return ReconciliationQueue({
+        initialItems: items,
+        initialCounts: recomputeReconciliationCounts(items),
+        timeZone: "UTC",
+      });
+    };
+
+    // Opening resolve dialog on PayPal kind:"confirm" and future unknown kind never throws on KIND_LABELS[kind].toLowerCase()
+    let tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-pp-1", "open paypal confirm").onClick as () => void)();
+    tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    expect(one(tree, (el) => el.type === DialogDescription, "paypal confirm dialog description").children)
+      .toBe("PayPal payment confirmation · $49.99");
+
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-future-1", "open unknown kind").onClick as () => void)();
+    tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    expect(one(tree, (el) => el.type === DialogDescription, "unknown kind dialog description").children)
+      .toBe("Adyen chargemit · 1500 minor units");
+
+    // Opening resolve dialog on single-candidate item auto-selects candidate.id (not undefined) and renders correlationTag with null createdAt
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-single", "open single candidate").onClick as () => void)();
+    tree = render([PAYPAL_MISMATCH, singleCandidateOp, unknownKindOp]);
+    const radio = one(tree, (el) => el.type === "input" && el.props.name === "candidate", "single candidate radio");
+    expect(radio.value).toBe("bt_ref_only");
+    expect(radio.checked).toBe(true);
+    expect(elements(tree).some((el) => el.props.children === "rf_single")).toBe(true);
+    expect(elements(tree).some((el) => el.props.children === "bt_ref_only")).toBe(true);
+  });
+
+  it("submits audited candidate binding with deterministic Idempotency-Key, removes resolved item, and displays receipt", async () => {
+    const calls: { url: string; method: string; idempotencyKey: string | null; body: unknown }[] = [];
+    vi.stubGlobal("fetch", async (url: URL | string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        idempotencyKey: headers.get("idempotency-key"),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      });
+      return Response.json({
+        ok: true,
+        operationId: "op-bt-1",
+        provider: "braintree",
+        resolution: "bind_candidate",
+        state: "confirmed",
+        providerReferenceId: "bt_ref_002",
+        resolvedBy: "owner@example.com",
+        resolvedAt: "2026-12-20T15:00:00.000Z",
+      });
+    });
+
+    hooks.active = true;
+    const render = () => {
+      hooks.begin();
+      return ReconciliationQueue({ initialItems: ALL_ITEMS, initialCounts: ALL_COUNTS, timeZone: "UTC" });
+    };
+
+    let tree = render();
+    const openBtn = one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-1", "open resolve dialog");
+    (openBtn.onClick as () => void)();
+
+    tree = render();
+    const candidateRadios = elements(tree).filter((el) => el.type === "input" && el.props.name === "candidate");
+    expect(candidateRadios).toHaveLength(2);
+    (candidateRadios[1]!.props.onChange as () => void)();
+
+    tree = render();
+    expect(one(tree, (el) => el.props["data-testid"] === "reconciliation-submit", "submit btn").disabled).toBe(true);
+
+    const reasonInput = one(tree, (el) => el.props.id === "recon-reason", "audit reason textarea");
+    (reasonInput.onChange as (e: unknown) => void)({ target: { value: "Matched bt_ref_002 in Braintree settlement batch" } });
+
+    tree = render();
+    const submitBtn = one(tree, (el) => el.props["data-testid"] === "reconciliation-submit", "submit btn enabled");
+    expect(submitBtn.disabled).toBe(false);
+
+    const form = one(tree, (el) => el.type === "form", "resolve form");
+    await (form.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe("/api/admin/payments/reconciliation/op-bt-1/resolve");
+    expect(calls[0]?.method).toBe("POST");
+    expect(calls[0]?.body).toEqual({
+      resolution: "bind_candidate",
+      providerReferenceId: "bt_ref_002",
+      reason: "Matched bt_ref_002 in Braintree settlement batch",
+    });
+    expect(calls[0]?.idempotencyKey).toBe(
+      reconciliationIdempotencyKey("op-bt-1", {
+        resolution: "bind_candidate",
+        providerReferenceId: "bt_ref_002",
+        reason: "Matched bt_ref_002 in Braintree settlement batch",
+      }),
+    );
+
+    tree = render();
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-resolved-receipts")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(false);
+  });
+
+  it("displays an inline error banner and preserves the item when the resolution API rejects", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ error: "Candidate bt_ref_001 is already bound to another refund." }, { status: 409 }),
+    );
+
+    hooks.active = true;
+    const render = () => {
+      hooks.begin();
+      return ReconciliationQueue({ initialItems: [BRAINTREE_AMBIGUOUS], initialCounts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 }, timeZone: "UTC" });
+    };
+
+    let tree = render();
+    (one(tree, (el) => el.props["data-testid"] === "resolve-open-op-bt-1", "open").onClick as () => void)();
+    tree = render();
+    const radios = elements(tree).filter((el) => el.type === "input" && el.props.name === "candidate");
+    (radios[0]!.props.onChange as () => void)();
+    tree = render();
+    (one(tree, (el) => el.props.id === "recon-reason", "reason").onChange as (e: unknown) => void)({ target: { value: "Binding candidate 1" } });
+    tree = render();
+    await (one(tree, (el) => el.type === "form", "form").onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+
+    tree = render();
+    const errBanner = one(tree, (el) => el.props["data-testid"] === "reconciliation-dialog-error", "dialog error");
+    expect(errBanner.children).toBe("Candidate bt_ref_001 is already bound to another refund.");
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-bt-1")).toBe(true);
+  });
+
+  it("renders PaymentReconciliationPage server route using Page frame with zero h1 and blocks agents", async () => {
+    vi.stubGlobal("fetch", async (url: URL | string) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname.endsWith("/payments/reconciliation")) {
+        return Response.json({ items: ALL_ITEMS, counts: ALL_COUNTS });
+      }
+      if (pathname.endsWith("/shop")) {
+        return Response.json({ ianaTimezone: "UTC" });
+      }
+      throw new Error(`unexpected fetch: ${pathname}`);
+    });
+    try {
+      sessionMock.role = "owner";
+      const html = renderToStaticMarkup(await PaymentReconciliationPage());
+      expect(html).not.toContain("<h1");
+      expect(html).toContain('data-testid="reconciliation-counts"');
+      expect(html).toContain("op-pp-1");
+      expect(html).toContain("op-bt-1");
+
+      sessionMock.role = "agent";
+      const agentHtml = renderToStaticMarkup(await PaymentReconciliationPage());
+      expect(agentHtml).toContain("Agent credentials cannot open store settings");
+      expect(agentHtml).not.toContain("op-pp-1");
+    } finally {
+      sessionMock.role = "owner";
+      vi.unstubAllGlobals();
+    }
+  });
+});

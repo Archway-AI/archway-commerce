@@ -2,12 +2,22 @@
   {
     "id": "gid://shopify/Order/7810001",
     "name": "#7801",
+    "orderNumber": 7801,
     "processedAt": "2025-03-03T09:30:00Z",
+    "updatedAt": "2025-03-05T10:12:00Z",
     "displayFinancialStatus": "PARTIALLY_REFUNDED",
+    "displayFulfillmentStatus": "FULFILLED",
+    "customer": {
+      "id": "gid://shopify/Customer/5100001",
+      "email": "maya.lin@example.com",
+      "firstName": "Maya",
+      "lastName": "Lin"
+    },
     "totalPriceSet": { "shopMoney": { "amount": "37.00", "currencyCode": "CAD" } },
     "lineItems": {
       "nodes": [
         {
+          "id": "gid://shopify/LineItem/8810001",
           "title": "Trail mug, enamel",
           "sku": "MUG-PINE",
           "quantity": 2,
@@ -19,20 +29,39 @@
       {
         "id": "gid://shopify/Refund/9810001",
         "createdAt": "2025-03-05T10:12:00Z",
-        "note": "Courtesy credit for late delivery",
-        "totalRefundedSet": { "shopMoney": { "amount": "5.00", "currencyCode": "CAD" } }
+        "note": "Returned one pine trail mug",
+        "totalRefundedSet": { "shopMoney": { "amount": "18.50", "currencyCode": "CAD" } },
+        "refundLineItems": [
+          {
+            "lineItemId": "gid://shopify/LineItem/8810001",
+            "quantity": 1,
+            "restockType": "RETURN",
+            "subtotalSet": { "shopMoney": { "amount": "18.50", "currencyCode": "CAD" } },
+            "totalTaxSet": { "shopMoney": { "amount": "0.00", "currencyCode": "CAD" } }
+          }
+        ]
       }
     ]
   },
   {
     "id": "gid://shopify/Order/7810002",
     "name": "#7802",
+    "orderNumber": 7802,
     "processedAt": "2025-03-07T14:15:00Z",
+    "updatedAt": "2025-03-07T14:15:00Z",
     "displayFinancialStatus": "PAID",
+    "displayFulfillmentStatus": "FULFILLED",
+    "customer": {
+      "id": "gid://shopify/Customer/5100001",
+      "email": "maya.lin@example.com",
+      "firstName": "Maya",
+      "lastName": "Lin"
+    },
     "totalPriceSet": { "shopMoney": { "amount": "9.95", "currencyCode": "CAD" } },
     "lineItems": {
       "nodes": [
         {
+          "id": "gid://shopify/LineItem/8810002",
           "title": "Field guide",
           "sku": "GUIDE-PKT",
           "quantity": 1,
@@ -41,5 +70,49 @@
       ]
     },
     "refunds": []
+  },
+  {
+    "id": "gid://shopify/Order/7810003",
+    "name": "#7803",
+    "orderNumber": 7803,
+    "processedAt": "2025-03-09T11:45:00Z",
+    "updatedAt": "2025-03-10T08:20:00Z",
+    "displayFinancialStatus": "REFUNDED",
+    "displayFulfillmentStatus": "UNFULFILLED",
+    "customer": {
+      "id": "gid://shopify/Customer/5100002",
+      "email": "omar.patel@example.com",
+      "firstName": "Omar",
+      "lastName": "Patel"
+    },
+    "totalPriceSet": { "shopMoney": { "amount": "19.00", "currencyCode": "CAD" } },
+    "lineItems": {
+      "nodes": [
+        {
+          "id": "gid://shopify/LineItem/8810003",
+          "title": "Trail mug, enamel",
+          "sku": "MUG-SAND",
+          "quantity": 1,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "19.00", "currencyCode": "CAD" } }
+        }
+      ]
+    },
+    "refunds": [
+      {
+        "id": "gid://shopify/Refund/9810002",
+        "createdAt": "2025-03-10T08:20:00Z",
+        "note": "Cancelled unshipped sand mug before dispatch",
+        "totalRefundedSet": { "shopMoney": { "amount": "19.00", "currencyCode": "CAD" } },
+        "refundLineItems": [
+          {
+            "lineItemId": "gid://shopify/LineItem/8810003",
+            "quantity": 1,
+            "restockType": "CANCEL",
+            "subtotalSet": { "shopMoney": { "amount": "19.00", "currencyCode": "CAD" } },
+            "totalTaxSet": { "shopMoney": { "amount": "0.00", "currencyCode": "CAD" } }
+          }
+        ]
+      }
+    ]
   }
 ]

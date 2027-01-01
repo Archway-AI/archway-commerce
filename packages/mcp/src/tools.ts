@@ -1,8 +1,5 @@
-// The tool list, generated from the engine's operator manifest. One tool per governed action (its name, summary and input schema are the
-// manifest's), one per read, and `commerce_approval_status`. Nothing here is written per action: a new action in the engine is a new tool at the
-// next start-up. A call is validated against the schema, sent through the admin API as the agent key, and answered with what the engine said.
 import type { Engine, EngineAnswer } from "./engine.ts";
-import { EngineUnreachable } from "./engine.ts";
+import { EngineUnreachable, ResponseAmbiguous } from "./engine.ts";
 import { ArgumentError, readRequest, writeRequest } from "./request.ts";
 import type { Args } from "./request.ts";
 import type { Toolset } from "./config.ts";
@@ -24,14 +21,12 @@ export type Tool = {
   run(args: Args): Promise<ToolResult>;
 };
 
-const DERIVED = ["fromMinor", "toMinor"];
-/** Reads that are the engine's own housekeeping, not for an agent's tool list (the manifest itself is how the tools are made). */
+const ENGINE_DERIVED_PRICE_FIELDS = ["fromMinor", "toMinor"];
 const NOT_TOOLS = new Set(["manifest_actions"]);
 
 const text = (value: unknown): ToolResult["content"] => [{ type: "text", text: JSON.stringify(value, null, 2) }];
 const failure = (value: unknown): ToolResult => ({ content: text(value), isError: true });
 
-/** What the engine accepts as an Idempotency-Key (src/governance/http.ts). */
 const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,200}$/;
 const RESERVED_PREFIX = "module-event:";
 const IDEMPOTENCY_KEY_RULE = "Required. A stable key for this one intent, 1 to 200 printable ASCII characters without spaces, such as refund-order-1042-damaged. "
@@ -46,12 +41,11 @@ function keyProblem(key: unknown): string | null {
   return null;
 }
 
-/** The write input schema, with what the engine works out itself no longer asked of the caller. */
-function relaxed(schema: Schema): Schema {
+function writeToolInputSchema(schema: Schema): Schema {
   const { $schema: _s, ...rest } = schema as Schema & { $schema?: string };
-  const properties = Object.fromEntries(Object.entries(rest.properties ?? {}).map(([k, v]) => [k, DERIVED.includes(k) ? { ...v, description: `${(v.description as string | undefined) ?? "Minor units"}. Optional: the engine reads the stored price itself.` } : v]));
+  const properties = Object.fromEntries(Object.entries(rest.properties ?? {}).map(([k, v]) => [k, ENGINE_DERIVED_PRICE_FIELDS.includes(k) ? { ...v, description: `${(v.description as string | undefined) ?? "Minor units"}. Optional: the engine reads the stored price itself.` } : v]));
   properties.idempotencyKey = { type: "string", minLength: 1, maxLength: 200, pattern: IDEMPOTENCY_KEY.source, description: IDEMPOTENCY_KEY_RULE };
-  return { ...rest, properties, required: [...(rest.required ?? []).filter((k) => !DERIVED.includes(k)), "idempotencyKey"], additionalProperties: false };
+  return { ...rest, properties, required: [...(rest.required ?? []).filter((k) => !ENGINE_DERIVED_PRICE_FIELDS.includes(k)), "idempotencyKey"], additionalProperties: false };
 }
 
 const DESTRUCTIVE = /\.(delete|redact|unsubscribe)$/;
@@ -67,7 +61,6 @@ function describeWrite(w: OperatorManifest["writes"][number]): string {
 
 export type Built = { tools: Tool[]; byName: Map<string, Tool> };
 
-/** What a pending answer tells an agent: which request, why, and who can decide it. */
 function pending(engine: Engine, action: string, body: Record<string, unknown>) {
   const id = String(body.requestId);
   return {
@@ -80,8 +73,31 @@ function pending(engine: Engine, action: string, body: Record<string, unknown>) 
   };
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const receiptOf = (engine: Engine, governanceRequest: string | null | undefined) =>
+  governanceRequest ? { requestId: governanceRequest, link: engine.link(`/approvals/${governanceRequest}`) } : null;
+
+function uncertainWrite(
+  engine: Engine,
+  action: string,
+  idempotencyKey: string,
+  opts: { status?: number; governanceRequest?: string | null; message: string },
+): ToolResult {
+  return failure({
+    outcome: "uncertain",
+    action,
+    ...(opts.status === undefined ? {} : { status: opts.status }),
+    receipt: receiptOf(engine, opts.governanceRequest),
+    idempotencyKey,
+    message: opts.message,
+    next: "The write may or may not have been applied by the engine. Retry this call with the same idempotencyKey or inspect status (or commerce_approval_status if a receipt id is present). Do not make a new key for this intent.",
+  });
+}
+
 function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool {
-  const schema = relaxed(w.inputSchema);
+  const schema = writeToolInputSchema(w.inputSchema);
   return {
     name: w.tool, description: describeWrite(w), inputSchema: schema,
     annotations: { title: w.action, readOnlyHint: false, destructiveHint: w.moves_money || DESTRUCTIVE.test(w.action), idempotentHint: true, openWorldHint: false },
@@ -99,8 +115,17 @@ function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool 
       let answer: EngineAnswer;
       try {
         answer = await engine.call({ ...call, headers: w.moves_money ? { "x-archway-approval": "required" } : undefined, idempotencyKey });
-      } catch (e) { return unreachable(e, idempotencyKey); }
-      return answered(engine, w.action, answer);
+      } catch (e) {
+        if (e instanceof ResponseAmbiguous) {
+          return uncertainWrite(engine, w.action, idempotencyKey, {
+            status: e.status,
+            governanceRequest: e.governanceRequest,
+            message: e.message,
+          });
+        }
+        return unreachable(e, idempotencyKey);
+      }
+      return answered(engine, w.action, answer, idempotencyKey);
     },
   };
 }
@@ -114,12 +139,25 @@ function unreachable(e: unknown, idempotencyKey?: string): ToolResult {
   });
 }
 
-function answered(engine: Engine, action: string, a: EngineAnswer): ToolResult {
-  const body = a.body && typeof a.body === "object" ? (a.body as Record<string, unknown>) : { message: a.body };
-  const receipt = a.governanceRequest ? { requestId: a.governanceRequest, link: engine.link(`/approvals/${a.governanceRequest}`) } : null;
-  if (a.status === 202 && body.status === "pending_approval") return { content: text({ ...pending(engine, action, body), receipt }) };
-  if (a.status >= 200 && a.status < 300) return { content: text({ outcome: "applied", action, receipt, result: body }) };
-  // The engine's own words (error, code, userErrors) stay as they came.
+function answered(engine: Engine, action: string, a: EngineAnswer, idempotencyKey: string): ToolResult {
+  const receipt = receiptOf(engine, a.governanceRequest);
+  if (a.status >= 200 && a.status < 300) {
+    if (a.malformedBody !== undefined || !isPlainObject(a.body)) {
+      const reason = a.malformedBody === "empty"
+        ? `the engine answered HTTP ${a.status} with an empty response body`
+        : a.malformedBody === "invalid_json"
+          ? `the engine answered HTTP ${a.status} with malformed JSON`
+          : `the engine answered HTTP ${a.status} with a non-object JSON body`;
+      return uncertainWrite(engine, action, idempotencyKey, {
+        status: a.status,
+        governanceRequest: a.governanceRequest,
+        message: `${reason}; the write outcome could not be verified.`,
+      });
+    }
+    if (a.status === 202 && a.body.status === "pending_approval") return { content: text({ ...pending(engine, action, a.body), receipt }) };
+    return { content: text({ outcome: "applied", action, receipt, result: a.body }) };
+  }
+  const body = isPlainObject(a.body) ? a.body : { message: a.body };
   return failure({ outcome: "refused", action, status: a.status, receipt, error: body });
 }
 
@@ -141,11 +179,23 @@ function readTool(engine: Engine, r: OperatorManifest["reads"][number]): Tool {
       if (bad.length) return failure({ outcome: "invalid_input", problems: bad, sent: false });
       let a: EngineAnswer;
       try { a = await engine.call(readRequest(path, args)); } catch (e) { return unreachable(e); }
-      if (a.status >= 200 && a.status < 300) return { content: text({ outcome: "read", result: a.body }) };
+      if (a.status >= 200 && a.status < 300) {
+        if (a.malformedBody !== undefined) {
+          return failure({
+            outcome: "uncertain",
+            status: a.status,
+            message: `the engine answered HTTP ${a.status} with ${a.malformedBody === "empty" ? "an empty body" : "malformed JSON"}`,
+          });
+        }
+        return { content: text({ outcome: "read", result: a.body }) };
+      }
       return failure({ outcome: "refused", status: a.status, error: a.body });
     },
   };
 }
+
+const isSummaryOnlyShopifyPreview = (body: unknown): body is Record<string, unknown> =>
+  isPlainObject(body) && !("profile" in body) && "plan" in body;
 
 function shopifyProfileTool(preview: () => Promise<EngineAnswer>): Tool {
   return {
@@ -157,8 +207,7 @@ function shopifyProfileTool(preview: () => Promise<EngineAnswer>): Tool {
       if (Object.keys(args).length) return failure({ outcome: "invalid_input", problems: ["The preview takes no arguments"], sent: false });
       try {
         const { status, body } = await preview();
-        // A failed provider read could echo connection details. Suppress its body, including transport errors.
-        if (status !== 200 || !body || typeof body !== "object" || "profile" in body || !("plan" in body)) {
+        if (status !== 200 || !isSummaryOnlyShopifyPreview(body)) {
           return failure({ outcome: "refused", status, error: "Shopify settings preview unavailable" });
         }
         return { content: text({ outcome: "read", result: body }) };
@@ -182,8 +231,11 @@ function approvalStatusTool(engine: Engine): Tool {
       let a: EngineAnswer;
       try { a = await engine.call({ method: "GET", path: `/approvals/${args.id as string}` }); } catch (e) { return unreachable(e); }
       if (a.status !== 200) return failure({ outcome: "refused", status: a.status, error: a.body });
-      const v = (a.body as { approval: Record<string, any> }).approval;
-      const status = v.status as string;
+      if (a.malformedBody !== undefined || !isPlainObject(a.body) || !isPlainObject(a.body.approval)) {
+        return failure({ outcome: "uncertain", status: a.status, message: "the engine answered HTTP 200 with a malformed approval status body" });
+      }
+      const v = a.body.approval;
+      const status = String(v.status);
       return { content: text({
         outcome: status === "executed" ? "applied" : status === "pending" ? "pending_approval" : status, action: v.action, status,
         receipt: { requestId: v.id, link: engine.link(`/approvals/${v.id}`) },
@@ -194,7 +246,6 @@ function approvalStatusTool(engine: Engine): Tool {
   };
 }
 
-/** Which toolset a tool's domain (an action's second segment, or a read's name) belongs to; the first match wins and anything else is settings. */
 const DOMAINS: [Toolset, RegExp][] = [
   ["analytics", /^(reports?|metrics|pixel)/],
   ["discounts", /^(discount|gift_card)/],
@@ -204,7 +255,6 @@ const DOMAINS: [Toolset, RegExp][] = [
   ["catalog", /^(product|variant|price|scheduled_price|collection|bundle|inventory|low_stock|location|purchase_order|metafield|metaobject|file|staged_upload|digital_asset|selling_plan_group|tags|search|filter)/],
 ];
 
-/** What an agent in a small tool budget (Cursor, OpenAI clients, Claude Desktop) reaches for: catalog, stock, orders, customers, metrics and approvals. */
 export const CORE: ReadonlySet<string> = new Set([
   "commerce_products_list", "commerce_products_get", "commerce_inventory_list", "commerce_low_stock_list", "commerce_locations_list",
   "commerce_orders_list", "commerce_orders_get", "commerce_order_timeline", "commerce_orders_suggested_refund", "commerce_returns_list",
@@ -217,7 +267,6 @@ export const CORE: ReadonlySet<string> = new Set([
   "cm_customer_create", "cm_customer_update", "cm_customer_comment_add", "cm_discount_create", "cm_discount_update",
 ]);
 
-/** The domain toolset of a tool name: `cm_<domain>_<verb>` for writes, `commerce_<read>` for reads. */
 export function toolsetOf(name: string, actions: ReadonlyMap<string, string>): Toolset {
   const action = actions.get(name);
   const domain = action ? action.split(".")[1] : name.replace(/^(commerce|cm)_/, "");

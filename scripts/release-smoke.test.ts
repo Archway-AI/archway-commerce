@@ -14,14 +14,21 @@ type Mode = {
   health?: number;
   ready?: number;
   discovery?: number;
+  apiVersion?: string;
   playground?: number;
   playgroundHtml?: string;
   adminUi?: "ok" | "sign-in" | "offsite" | "500";
   review?: 200 | 503 | 303;
+  confirmToken?: "present" | "missing" | "empty";
   adminOrders?: "match" | "unrelated" | "none";
   financialStatus?: string | null;
   orgId?: string;
+  orderTotal?: string;
+  orderCurrency?: string;
+  refundAmount?: string;
+  refundCurrency?: string;
   refundDelta?: string;
+  giftCardRestoreDelta?: string;
 };
 
 type Mock = { url: string; hits: string[]; refundKeys: string[]; close: () => Promise<void> };
@@ -43,6 +50,9 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
   let url = "";
   let refunded = 0;
   let cartOpen = false;
+  const orderTotal = Number(mode.orderTotal ?? "20.0");
+  const orderCurrency = mode.orderCurrency ?? "CAD";
+  let giftCardBalance = 100 - orderTotal;
   const status = mode.financialStatus === undefined ? "PAID" : mode.financialStatus;
 
   const server = createServer(async (req, res) => {
@@ -56,7 +66,7 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       if ((mode.discovery ?? 200) !== 200) return json(res, mode.discovery!, { error: "nope" });
       return json(res, 200, {
         service: "archway-commerce",
-        apiVersion: "2026-10",
+        apiVersion: mode.apiVersion ?? "2026-10",
         endpoints: { storefrontGraphql: "/api/2026-10/graphql.json", adminGraphql: "/admin/api/2026-10/graphql.json" },
       });
     }
@@ -74,6 +84,17 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       return void res.end("<html>admin</html>");
     }
     if (path === "/admin/v1/me") return json(res, 200, { orgId: mode.orgId ?? ORG });
+    if (/^\/admin\/v1\/orgs\/[^/]+\/orders\/101$/.test(path) && req.method === "GET") {
+      if (req.headers.authorization !== `Bearer ${TOKEN}`) return json(res, 401, { error: "unauthorized" });
+      if (mode.adminOrders === "none") return json(res, 404, { error: "order not found" });
+      if (mode.adminOrders === "unrelated") {
+        return json(res, 200, { order: { id: "ord-999", legacyId: "999", name: "#999" }, paymentTransactions: [] });
+      }
+      return json(res, 200, {
+        order: { id: "ord-101", legacyId: "101", name: "#101" },
+        paymentTransactions: [{ provider: "gift_card", giftCardId: "4200000000001" }],
+      });
+    }
 
     if (path === "/api/2026-10/graphql.json") {
       const { query } = JSON.parse(await body(req)) as { query: string };
@@ -83,12 +104,16 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
         checkoutUrl: `${url}/checkouts/cn/abc`,
         totalQuantity: cartOpen ? 1 : 0,
         discountCodes: [{ code: "WELCOME10", applicable: true }],
-        appliedGiftCards: [{ lastCharacters: "2026", amountUsed: { amount: "20.0", currencyCode: "CAD" } }],
+        appliedGiftCards: [{
+          lastCharacters: "2026",
+          amountUsed: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency },
+          balance: { amount: giftCardBalance.toFixed(2), currencyCode: orderCurrency },
+        }],
       };
       if (query.includes("SmokeCatalog")) {
         return json(res, 200, { data: {
           shop: { paymentSettings: { countryCode: "CA" } },
-          products: { nodes: [{ title: "Tee", variants: { nodes: [{ id: "gid://shopify/ProductVariant/1", availableForSale: true, price: { amount: "20.0", currencyCode: "CAD" } }] } }] },
+          products: { nodes: [{ title: "Tee", variants: { nodes: [{ id: "gid://shopify/ProductVariant/1", availableForSale: true, price: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency } }] } }] },
         } });
       }
       const field = /(cart[A-Za-z]+)\(/.exec(query)?.[1] ?? "cartCreate";
@@ -99,11 +124,16 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       if (mode.review === 503) { res.writeHead(503, { "content-type": "text/html" }); return void res.end("<p>no payment provider</p>"); }
       if (mode.review === 303) { res.writeHead(303, { location: "/orders/thanks?session_id=free_1" }); return void res.end(); }
       res.writeHead(200, { "content-type": "text/html", "set-cookie": "chk=abc123; Path=/; HttpOnly" });
-      return void res.end(`<html><form action='/checkouts/cn/abc/confirm' method='POST'><input name="token" type="hidden" value="t&amp;1"><button>Place order</button></form></html>`);
+      const hidden = mode.confirmToken === "missing"
+        ? `<input name="other_field" type="hidden" value="x">`
+        : mode.confirmToken === "empty"
+          ? `<input name="confirm_token" type="hidden" value="   ">`
+          : `<input name="confirm_token" type="hidden" value="t&amp;1">`;
+      return void res.end(`<html><form action='/checkouts/cn/abc/confirm' method='POST'>${hidden}<button>Place order</button></form></html>`);
     }
     if (path === "/checkouts/cn/abc/confirm" && req.method === "POST") {
       const form = new URLSearchParams(await body(req));
-      const good = req.headers.origin === url && req.headers.cookie === "chk=abc123" && form.get("token") === "t&1"
+      const good = req.headers.origin === url && req.headers.cookie === "chk=abc123" && form.get("confirm_token") === "t&1"
         && (req.headers["content-type"] ?? "").startsWith("application/x-www-form-urlencoded");
       if (!good) { res.writeHead(403); return void res.end(); }
       res.writeHead(303, { location: "/orders/thanks?session_id=free_1" });
@@ -117,11 +147,8 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
     if (path === "/admin/api/2026-10/graphql.json") {
       if (req.headers["x-shopify-access-token"] !== TOKEN) return json(res, 401, { errors: "unauthorized" });
       const { query, variables } = JSON.parse(await body(req)) as { query: string; variables?: Record<string, unknown> };
-      if (query.includes("SmokeOrders")) {
-        const nodes = mode.adminOrders === "unrelated" ? [{ id: "gid://shopify/Order/999", name: "#999", displayFinancialStatus: "PAID" }]
-          : mode.adminOrders === "none" ? []
-            : [{ id: "gid://shopify/Order/999", name: "#999", displayFinancialStatus: "PAID" }, { id: "gid://shopify/Order/101", name: "#101", displayFinancialStatus: status }];
-        return json(res, 200, { data: { orders: { nodes } } });
+      if (query.includes("orders(")) {
+        return json(res, 400, { errors: [{ message: "bounded orders() list scan must not be used" }] });
       }
       if (query.includes("refundCreate")) {
         const hasDirective = /refundCreate\s*\([^)]*\)\s*@idempotent\s*\(\s*key\s*:\s*\$key\s*\)/.test(query);
@@ -134,12 +161,59 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
           return json(res, 200, { errors: [{ message: "Conflicting idempotency keys.", extensions: { code: "BAD_USER_INPUT" } }] });
         }
         refundKeys.push(key);
-        refunded += 10;
-        return json(res, 200, { data: { refundCreate: { refund: { totalRefundedSet: { shopMoney: { amount: "10.0", currencyCode: "CAD" } } }, userErrors: [] } } });
+        const appliedRefund = Number(mode.refundAmount ?? orderTotal.toFixed(2));
+        const appliedCurrency = mode.refundCurrency ?? orderCurrency;
+        refunded += appliedRefund;
+        const restore = mode.giftCardRestoreDelta !== undefined ? Number(mode.giftCardRestoreDelta) : appliedRefund;
+        giftCardBalance += restore;
+        return json(res, 200, {
+          data: {
+            refundCreate: {
+              refund: { totalRefundedSet: { shopMoney: { amount: appliedRefund.toFixed(2), currencyCode: appliedCurrency } } },
+              userErrors: [],
+            },
+          },
+        });
+      }
+      if (query.includes("SmokeGiftCardById")) {
+        return json(res, 200, {
+          data: {
+            giftCard: {
+              id: String(variables?.id ?? "gid://shopify/GiftCard/4200000000001"),
+              lastCharacters: "2026",
+              balance: { amount: giftCardBalance.toFixed(2), currencyCode: orderCurrency },
+            },
+          },
+        });
+      }
+      if (query.includes("SmokeGiftCards")) {
+        return json(res, 200, {
+          data: {
+            giftCards: {
+              nodes: [{
+                id: "gid://shopify/GiftCard/4200000000001",
+                lastCharacters: "2026",
+                balance: { amount: giftCardBalance.toFixed(2), currencyCode: orderCurrency },
+              }],
+            },
+          },
+        });
       }
       if (query.includes("SmokeOrder")) {
         const shown = refunded + Number(mode.refundDelta ?? 0) * (refunded > 0 ? 1 : 0);
-        return json(res, 200, { data: { order: { totalRefundedSet: { shopMoney: { amount: shown.toFixed(1), currencyCode: "CAD" } }, lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] } } } });
+        return json(res, 200, {
+          data: {
+            order: {
+              id: String(variables?.id ?? "gid://shopify/Order/101"),
+              name: "#101",
+              displayFinancialStatus: status,
+              totalPriceSet: { shopMoney: { amount: orderTotal.toFixed(2), currencyCode: orderCurrency } },
+              totalShippingPriceSet: { shopMoney: { amount: "0.00", currencyCode: orderCurrency } },
+              totalRefundedSet: { shopMoney: { amount: shown.toFixed(2), currencyCode: orderCurrency } },
+              lineItems: { nodes: [{ id: "gid://shopify/LineItem/1", quantity: 1 }] },
+            },
+          },
+        });
       }
     }
     res.writeHead(404);
@@ -182,7 +256,7 @@ function assertFailsAt(r: ReleaseSmokeResult, name: string, pattern: RegExp) {
 }
 
 describe("happy path", () => {
-  test("review -> confirm -> thanks -> exact admin match", async () => {
+  test("review -> confirm -> thanks -> exact direct admin lookup by id", async () => {
     const { result, mock } = await smoke({});
     assert.deepEqual(result.checks.filter((c) => !c.ok), []);
     assert.equal(result.ok, true);
@@ -190,12 +264,13 @@ describe("happy path", () => {
     assert.equal(result.financialStatus, "PAID");
     assert.ok(mock.hits.indexOf("GET /checkouts/cn/abc") < mock.hits.indexOf("POST /checkouts/cn/abc/confirm"));
     assert.ok(mock.hits.includes("GET /orders/thanks"));
+    assert.ok(mock.hits.includes(`GET /admin/v1/orgs/${ORG}/orders/101`));
   });
 
-  test("with refund and org id", async () => {
+  test("with refund and org id verifies exact refund total, currency, and gift card balance restoration", async () => {
     const { result, mock } = await smoke({}, { withRefund: true, orgId: ORG });
     assert.deepEqual(result.checks.filter((c) => !c.ok), []);
-    assert.match(byName(result, "refund")!.detail, /exactly 10/);
+    assert.match(byName(result, "refund")!.detail, /refunded 20\.00 CAD, order delta 20, gift card \.\.\.2026 restored by 20 CAD/);
     assert.equal(mock.refundKeys.length, 1);
     assert.ok(mock.refundKeys[0].trim().length > 0);
     assert.ok(byName(result, "admin-org"));
@@ -203,6 +278,48 @@ describe("happy path", () => {
 });
 
 describe("failures", () => {
+  test("Astra false-positive (a): confirmation form lacking confirm_token or with empty confirm_token fails hard", async () => {
+    const missing = await smoke({ confirmToken: "missing" });
+    assertFailsAt(missing.result, "checkout-review", /confirm_token/);
+    assert.ok(!missing.mock.hits.includes("POST /checkouts/cn/abc/confirm"));
+
+    const empty = await smoke({ confirmToken: "empty" });
+    assertFailsAt(empty.result, "checkout-review", /confirm_token/);
+    assert.ok(!empty.mock.hits.includes("POST /checkouts/cn/abc/confirm"));
+  });
+
+  test("Astra false-positive (b): GET / discovery advertising apiVersion 2025-01 fails hard", async () => {
+    const { result, mock } = await smoke({ apiVersion: "2025-01" });
+    assertFailsAt(result, "discovery", /apiVersion="2025-01", expected 2026-10/);
+    assert.match(byName(result, "catalog")!.detail, /^skipped/);
+    assert.ok(!mock.hits.some((h) => h.includes("graphql")));
+  });
+
+  test("Astra false-positive (c): $0.01 USD refund on a $9 CAD order fails hard on currency and amount", async () => {
+    const wrongBoth = await smoke(
+      { orderTotal: "9.00", orderCurrency: "CAD", refundAmount: "0.01", refundCurrency: "USD" },
+      { withRefund: true },
+    );
+    assertFailsAt(wrongBoth.result, "refund", /refund currency USD does not match order currency CAD/);
+
+    const wrongAmount = await smoke(
+      { orderTotal: "9.00", orderCurrency: "CAD", refundAmount: "0.01", refundCurrency: "CAD" },
+      { withRefund: true },
+    );
+    assertFailsAt(wrongAmount.result, "refund", /refund amount 0\.01 CAD does not equal expected order total 9\.00 CAD/);
+
+    const wrongCurrency = await smoke(
+      { orderTotal: "9.00", orderCurrency: "CAD", refundAmount: "9.00", refundCurrency: "USD" },
+      { withRefund: true },
+    );
+    assertFailsAt(wrongCurrency.result, "refund", /refund currency USD does not match order currency CAD/);
+  });
+
+  test("gift card balance restoration mismatch fails hard", async () => {
+    const { result } = await smoke({ orderTotal: "9.00", orderCurrency: "CAD", giftCardRestoreDelta: "4.00" }, { withRefund: true });
+    assertFailsAt(result, "refund", /gift card balance moved by 4 CAD, expected restoration of 9 CAD/);
+  });
+
   test("GET checkoutUrl 503", async () => {
     const { result, mock } = await smoke({ review: 503 });
     assertFailsAt(result, "checkout-review", /503/);
@@ -219,7 +336,7 @@ describe("failures", () => {
 
   test("admin has only an unrelated order", async () => {
     const { result } = await smoke({ adminOrders: "unrelated" });
-    assertFailsAt(result, "admin-order", /no order named #101/);
+    assertFailsAt(result, "admin-order", /expected #101/);
   });
 
   test("matching order has null displayFinancialStatus", async () => {

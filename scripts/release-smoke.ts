@@ -38,7 +38,7 @@ type Cart = {
   checkoutUrl: string;
   totalQuantity: number;
   discountCodes?: { code: string; applicable: boolean }[] | null;
-  appliedGiftCards?: { lastCharacters: string; amountUsed: Money }[] | null;
+  appliedGiftCards?: { lastCharacters: string; amountUsed: Money; balance?: Money | null }[] | null;
 };
 type Jar = Map<string, string>;
 
@@ -49,6 +49,7 @@ const DEFAULT_DISCOUNT_CODE = "WELCOME10";
 const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
 const BUYER_EMAIL = "release-smoke@example.com";
 const MAX_VARIANT_PRICE = 85;
+export const EXPECTED_API_VERSION = "2026-10";
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " };
 
@@ -123,16 +124,25 @@ function describe(value: unknown): string {
 
 const CART_FIELDS = `id checkoutUrl totalQuantity
   discountCodes { code applicable }
-  appliedGiftCards { lastCharacters amountUsed { amount currencyCode } }`;
+  appliedGiftCards { lastCharacters amountUsed { amount currencyCode } balance { amount currencyCode } }`;
 
 const CATALOG_QUERY = `query SmokeCatalog { shop { paymentSettings { countryCode } }
   products(first: 20) { nodes { id title variants(first: 5) { nodes { id availableForSale price { amount currencyCode } } } } } }`;
 
-const ORDERS_QUERY = `query SmokeOrders { orders(first: 20, sortKey: CREATED_AT, reverse: true) { nodes { id name displayFinancialStatus } } }`;
-
 const ORDER_QUERY = `query SmokeOrder($id: ID!) { order(id: $id) {
+  id
+  name
+  displayFinancialStatus
+  totalPriceSet { shopMoney { amount currencyCode } }
+  totalShippingPriceSet { shopMoney { amount currencyCode } }
   totalRefundedSet { shopMoney { amount currencyCode } }
-  lineItems(first: 1) { nodes { id quantity } } } }`;
+  lineItems(first: 20) { nodes { id quantity } } } }`;
+
+const GIFT_CARDS_QUERY = `query SmokeGiftCards($query: String!) { giftCards(first: 20, query: $query) {
+  nodes { id lastCharacters balance { amount currencyCode } } } }`;
+
+const GIFT_CARD_BY_ID_QUERY = `query SmokeGiftCardById($id: ID!) { giftCard(id: $id) {
+  id lastCharacters balance { amount currencyCode } } }`;
 
 const REFUND_MUTATION = `mutation SmokeRefund($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) {
   refund { totalRefundedSet { shopMoney { amount currencyCode } } }
@@ -148,15 +158,19 @@ function addressFor(country: string) {
 
 type Flow = {
   apiVersion?: string;
+  orgId?: string;
   cartId?: string;
   country?: string;
   variantId?: string;
+  giftCardLastChars?: string;
+  giftCardId?: string;
   checkoutUrl?: string;
   form?: ConfirmationForm;
   jar: Jar;
   thanksUrl?: string;
   orderName?: string;
   orderGid?: string;
+  orderTotal?: Money;
   financialStatus?: string;
 };
 
@@ -231,7 +245,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (res.status !== 200) fail(`GET / answered HTTP ${res.status}`);
     const body = await getJson(res, "discovery");
     if (body.service !== "archway-commerce") fail(`discovery service=${describe(body.service)}`);
-    if (typeof body.apiVersion !== "string" || !/^\d{4}-\d{2}$/.test(body.apiVersion)) fail(`discovery apiVersion=${describe(body.apiVersion)}`);
+    if (body.apiVersion !== EXPECTED_API_VERSION) fail(`discovery apiVersion=${describe(body.apiVersion)}, expected ${EXPECTED_API_VERSION}`);
     const endpoints = body.endpoints as Record<string, unknown> | null;
     if (!endpoints || typeof endpoints.storefrontGraphql !== "string" || typeof endpoints.adminGraphql !== "string") fail("discovery lacks storefrontGraphql/adminGraphql endpoints");
     flow.apiVersion = body.apiVersion;
@@ -269,6 +283,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       if (res.status !== 200) fail(`GET /admin/v1/me answered HTTP ${res.status}`);
       const body = await getJson(res, "/admin/v1/me");
       if (typeof body.orgId !== "string" || body.orgId.toLowerCase() !== wanted.toLowerCase()) fail(`admin token is for org ${describe(body.orgId)}, expected ${wanted}`);
+      flow.orgId = body.orgId;
       return `admin token resolves to org ${wanted}`;
     });
   }
@@ -318,6 +333,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     const card = cart.appliedGiftCards?.find((g) => g.lastCharacters.length > 0 && tail.endsWith(g.lastCharacters.toUpperCase()));
     if (!card) fail(`gift card ${options.giftCardCode} not applied`);
     if (!(Number(card.amountUsed.amount) > 0)) fail(`gift card ${options.giftCardCode} applied ${card.amountUsed.amount}, expected more than 0`);
+    flow.giftCardLastChars = card.lastCharacters;
     return `gift card ...${card.lastCharacters} applied ${card.amountUsed.amount} ${card.amountUsed.currencyCode}`;
   });
 
@@ -340,8 +356,11 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (res.status === 503) fail("GET checkoutUrl answered HTTP 503");
     if (res.status !== 200) fail(`GET checkoutUrl answered HTTP ${res.status}`);
     if (!(res.headers.get("content-type") ?? "").includes("text/html")) fail(`checkout review is not HTML (${res.headers.get("content-type")})`);
-    flow.form = parseConfirmationForm(await res.text(), checkoutUrl);
-    return `200 html, form -> ${new URL(flow.form.action).pathname}, ${flow.form.fields.length} hidden fields`;
+    const form = parseConfirmationForm(await res.text(), checkoutUrl);
+    const confirmToken = form.fields.find(([name]) => name === "confirm_token")?.[1]?.trim() ?? "";
+    if (!confirmToken) fail("checkout review confirmation form is missing a non-empty confirm_token hidden input");
+    flow.form = form;
+    return `200 html, form -> ${new URL(flow.form.action).pathname}, ${flow.form.fields.length} hidden fields (confirm_token present)`;
   });
 
   step("checkout-confirm", false, async () => {
@@ -374,39 +393,124 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     return `200, order ${name}`;
   });
 
+  const resolveOrgId = async (): Promise<string> => {
+    if (flow.orgId) return flow.orgId;
+    if (options.orgId) {
+      flow.orgId = options.orgId;
+      return options.orgId;
+    }
+    const res = await http(`${apiUrl}/admin/v1/me`, { headers: { authorization: `Bearer ${options.adminToken}`, accept: "application/json" } });
+    if (res.status !== 200) fail(`GET /admin/v1/me answered HTTP ${res.status}`);
+    const body = await getJson(res, "/admin/v1/me");
+    if (typeof body.orgId !== "string" || !body.orgId) fail(`/admin/v1/me returned no orgId`);
+    flow.orgId = body.orgId;
+    return body.orgId;
+  };
+
+  type OrderNode = {
+    id: string;
+    name: string;
+    displayFinancialStatus: string | null;
+    totalPriceSet: { shopMoney: Money };
+    totalShippingPriceSet?: { shopMoney: Money } | null;
+    totalRefundedSet: { shopMoney: Money };
+    lineItems: { nodes: { id: string; quantity: number }[] };
+  };
+  type GiftCardNode = { id: string; lastCharacters: string; balance: Money };
+
   step("admin-order", false, async () => {
     const wanted = flow.orderName ?? fail("no order name");
-    const data = await admin<{ orders: { nodes: { id: string; name: string; displayFinancialStatus: string | null }[] } }>(ORDERS_QUERY);
-    const found = data.orders.nodes.find((o) => o.name === wanted)
-      ?? fail(`Admin orders (first 20) has no order named ${wanted}; saw ${data.orders.nodes.map((o) => o.name).join(", ") || "none"}`);
+    const orderNumber = wanted.replace(/^#/, "");
+    const orgId = await resolveOrgId();
+    const restRes = await http(`${apiUrl}/admin/v1/orgs/${encodeURIComponent(orgId)}/orders/${encodeURIComponent(orderNumber)}`, {
+      headers: { authorization: `Bearer ${options.adminToken}`, accept: "application/json" },
+    });
+    if (restRes.status !== 200) fail(`GET /admin/v1/orgs/${orgId}/orders/${orderNumber} answered HTTP ${restRes.status}`);
+    const restBody = await getJson(restRes, `GET order ${orderNumber}`) as {
+      order?: { id?: string; legacyId?: string; name?: string };
+      paymentTransactions?: { provider?: string; giftCardId?: string | null }[];
+    };
+    const restOrder = restBody.order ?? fail(`REST order lookup for ${wanted} returned no order`);
+    if (restOrder.name !== wanted) fail(`REST order lookup returned ${describe(restOrder.name)}, expected ${wanted}`);
+    const refId = restOrder.legacyId ?? restOrder.id ?? fail(`REST order ${wanted} has neither legacyId nor id`);
+    const orderGid = refId.startsWith("gid://") ? refId : `gid://shopify/Order/${refId}`;
+    const gcTx = restBody.paymentTransactions?.find((tx) => tx.provider === "gift_card" && typeof tx.giftCardId === "string" && tx.giftCardId.length > 0);
+    if (gcTx?.giftCardId) flow.giftCardId = gcTx.giftCardId;
+
+    const data = await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id: orderGid });
+    const found = data.order ?? fail(`Admin GraphQL order(id: ${orderGid}) returned null for ${wanted}`);
+    if (found.name !== wanted) fail(`Admin GraphQL order(id: ${orderGid}) returned ${describe(found.name)}, expected ${wanted}`);
     flow.orderGid = found.id;
     const status = found.displayFinancialStatus;
     if (typeof status !== "string") fail(`order ${wanted} displayFinancialStatus is ${describe(status)}`);
     flow.financialStatus = status;
     if (status !== "PAID") fail(`order ${wanted} displayFinancialStatus=${status}, expected PAID`);
-    return `${wanted} found, PAID`;
+    const total = found.totalPriceSet?.shopMoney ?? fail(`order ${wanted} lacks totalPriceSet.shopMoney`);
+    if (toMicros(total.amount) <= 0n) fail(`order ${wanted} totalPriceSet is ${total.amount}`);
+    flow.orderTotal = total;
+    return `${wanted} found by id ${found.id}, PAID (${total.amount} ${total.currencyCode})`;
   });
 
   if (options.withRefund) {
     step("refund", false, async () => {
       const id = flow.orderGid ?? fail("no order id");
-      type OrderRead = { order: { totalRefundedSet: { shopMoney: Money }; lineItems: { nodes: { id: string; quantity: number }[] } } | null };
-      const before = (await admin<OrderRead>(ORDER_QUERY, { id })).order ?? fail("order not readable before refund");
-      const line = before.lineItems.nodes[0] ?? fail("order has no line items to refund");
+      const before = (await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id })).order ?? fail("order not readable before refund");
+      if (before.lineItems.nodes.length === 0) fail("order has no line items to refund");
+      const orderCurrency = before.totalPriceSet.shopMoney.currencyCode.trim().toUpperCase();
+      const expectedTotalMicros = toMicros(before.totalPriceSet.shopMoney.amount);
+      if (expectedTotalMicros <= 0n) fail(`expected positive order total, got ${before.totalPriceSet.shopMoney.amount}`);
+      const shippingMicros = before.totalShippingPriceSet?.shopMoney ? toMicros(before.totalShippingPriceSet.shopMoney.amount) : 0n;
+
+      let giftCardBefore: GiftCardNode | null = null;
+      if (flow.giftCardId) {
+        const cardGid = flow.giftCardId.startsWith("gid://") ? flow.giftCardId : `gid://shopify/GiftCard/${flow.giftCardId}`;
+        giftCardBefore = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: cardGid })).giftCard;
+      } else if (flow.giftCardLastChars) {
+        const listed = await admin<{ giftCards: { nodes: GiftCardNode[] } }>(GIFT_CARDS_QUERY, { query: flow.giftCardLastChars });
+        giftCardBefore = listed.giftCards.nodes.find((c) => c.lastCharacters.toUpperCase() === flow.giftCardLastChars!.toUpperCase()
+          && c.balance.currencyCode.trim().toUpperCase() === orderCurrency) ?? null;
+      }
+      if (!giftCardBefore) fail(`gift card ending in ${flow.giftCardLastChars ?? "unknown"} not readable before refund`);
+      const beforeCardCurrency = giftCardBefore.balance.currencyCode.trim().toUpperCase();
+      if (beforeCardCurrency !== orderCurrency) fail(`gift card currency ${beforeCardCurrency} does not match order currency ${orderCurrency}`);
+      const beforeCardMicros = toMicros(giftCardBefore.balance.amount);
+
       const key = randomUUID();
+      const refundInput: Record<string, unknown> = {
+        orderId: id,
+        refundLineItems: before.lineItems.nodes.map((line) => ({ lineItemId: line.id, quantity: line.quantity })),
+        ...(shippingMicros > 0n ? { shipping: { fullRefund: true } } : {}),
+      };
       const made = await admin<{ refundCreate: { refund: { totalRefundedSet: { shopMoney: Money } } | null; userErrors: UserError[] } }>(
         REFUND_MUTATION,
-        { input: { orderId: id, refundLineItems: [{ lineItemId: line.id, quantity: 1 }] }, key },
+        { input: refundInput, key },
         { "idempotency-key": key },
       );
       const { refund, userErrors } = made.refundCreate;
       if (userErrors.length > 0) fail(`refundCreate: ${userErrors.map((e) => e.message).join("; ")}`);
-      const refunded = toMicros((refund ?? fail("refundCreate returned no refund")).totalRefundedSet.shopMoney.amount);
-      if (refunded <= 0n) fail("refund amount is 0");
-      const after = (await admin<OrderRead>(ORDER_QUERY, { id })).order ?? fail("order not readable after refund");
+      const refundMoney = (refund ?? fail("refundCreate returned no refund")).totalRefundedSet.shopMoney;
+      const refundCurrency = refundMoney.currencyCode.trim().toUpperCase();
+      if (refundCurrency !== orderCurrency) fail(`refund currency ${refundCurrency} does not match order currency ${orderCurrency}`);
+      const refundedMicros = toMicros(refundMoney.amount);
+      if (refundedMicros !== expectedTotalMicros) {
+        fail(`refund amount ${refundMoney.amount} ${refundCurrency} does not equal expected order total ${before.totalPriceSet.shopMoney.amount} ${orderCurrency}`);
+      }
+
+      const after = (await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id })).order ?? fail("order not readable after refund");
+      const afterCurrency = after.totalRefundedSet.shopMoney.currencyCode.trim().toUpperCase();
+      if (afterCurrency !== orderCurrency) fail(`order totalRefundedSet currency ${afterCurrency} does not match order currency ${orderCurrency}`);
       const delta = toMicros(after.totalRefundedSet.shopMoney.amount) - toMicros(before.totalRefundedSet.shopMoney.amount);
-      if (delta !== refunded) fail(`order refunded total moved by ${Number(delta) / 1e6}, refund was ${Number(refunded) / 1e6}`);
-      return `refunded ${after.totalRefundedSet.shopMoney.amount} ${after.totalRefundedSet.shopMoney.currencyCode} total, order moved by exactly ${Number(refunded) / 1e6}`;
+      if (delta !== expectedTotalMicros) fail(`order refunded total moved by ${Number(delta) / 1e6} ${afterCurrency}, expected ${Number(expectedTotalMicros) / 1e6} ${orderCurrency}`);
+
+      const giftCardAfter = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: giftCardBefore.id })).giftCard
+        ?? fail(`gift card ${giftCardBefore.id} not readable after refund`);
+      const afterCardCurrency = giftCardAfter.balance.currencyCode.trim().toUpperCase();
+      if (afterCardCurrency !== orderCurrency) fail(`gift card currency after refund ${afterCardCurrency} does not match order currency ${orderCurrency}`);
+      const cardDelta = toMicros(giftCardAfter.balance.amount) - beforeCardMicros;
+      if (cardDelta !== expectedTotalMicros) {
+        fail(`gift card balance moved by ${Number(cardDelta) / 1e6} ${afterCardCurrency}, expected restoration of ${Number(expectedTotalMicros) / 1e6} ${orderCurrency}`);
+      }
+      return `refunded ${refundMoney.amount} ${refundCurrency}, order delta ${Number(delta) / 1e6}, gift card ...${giftCardAfter.lastCharacters} restored by ${Number(cardDelta) / 1e6} ${afterCardCurrency}`;
     });
   }
 

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FakeStripe } from "../../src/checkout/test-support.ts";
-import { defaultRegistry, REQUIRED, reportProblems, runProviderMatrix, writeEvidence, type Registry, type Report } from "./provider-matrix-harness.ts";
+import { defaultRegistry, REQUIRED, reportProblems, runMixedTaxScenario, runProviderMatrix, writeEvidence, type Registry, type Report } from "./provider-matrix-harness.ts";
 import { guardedFetch, liveRefusal, main, runScenario, SCENARIOS } from "./stripe-sandbox-harness.ts";
 import { FakeStripeHttp } from "./stripe-http-fake.ts";
 import { CREATE_PATHS, tagStripePort, UNTAGGABLE_PATHS } from "./stripe-tag.ts";
@@ -41,9 +41,80 @@ test("every scenario runs offline, and every Stripe object it creates carries ar
 
 test("the tax calculation is the one write that cannot carry the tag, and it is the only one left out", async () => {
   const fake = new FakeStripeHttp();
-  await runScenario("tax-refund", { env: ENV, fetch: fake.fetch as typeof fetch });
+  const result = await runScenario("tax-refund", { env: ENV, fetch: fake.fetch as typeof fetch });
+  assert.ok(result.ok, JSON.stringify(result.steps.filter((s) => !s.ok)));
   const untagged = fake.requests.filter((r) => r.method === "POST" && CREATE_PATHS.includes(r.path) && !r.metadata.archway_validation).map((r) => r.path);
   assert.deepEqual([...new Set(untagged)], ["tax/calculations"]);
+  const calc = fake.requests.find((r) => r.method === "POST" && r.path === "tax/calculations");
+  assert.equal(calc?.params["line_items[1][tax_code]"], "txcd_00000000");
+});
+
+test("Elements checkout uses production ui_mode=elements, subscriptions recover past-due renewals, and full gift card skips Stripe", async () => {
+  const checkoutFake = new FakeStripeHttp();
+  const checkoutRes = await runScenario("checkout", { env: ENV, fetch: checkoutFake.fetch as typeof fetch });
+  assert.ok(checkoutRes.ok, JSON.stringify(checkoutRes.steps.filter((s) => !s.ok)));
+  const sessions = checkoutFake.requests.filter((r) => r.method === "POST" && r.path === "checkout/sessions");
+  assert.equal(sessions.some((r) => r.params.ui_mode === "elements"), true);
+  assert.equal(sessions.some((r) => r.params.ui_mode === "custom"), false);
+
+  const subFake = new FakeStripeHttp();
+  const subRes = await runScenario("subscriptions", { env: ENV, fetch: subFake.fetch as typeof fetch, sleep: async () => {} });
+  assert.ok(subRes.ok, JSON.stringify(subRes.steps.filter((s) => !s.ok)));
+  assert.equal(subFake.requests.some((r) => r.method === "POST" && /^test_helpers\/test_clocks\/[^/]+\/advance$/.test(r.path)), true);
+  assert.equal(subFake.requests.some((r) => r.method === "POST" && /^invoices\/[^/]+\/pay$/.test(r.path)), true);
+
+  const gcFake = new FakeStripeHttp();
+  const gcRes = await runScenario("giftcards", { env: ENV, fetch: gcFake.fetch as typeof fetch });
+  assert.ok(gcRes.ok, JSON.stringify(gcRes.steps.filter((s) => !s.ok)));
+  const gcCoupons = gcFake.requests.filter((r) => r.method === "POST" && r.path === "coupons");
+  assert.deepEqual(gcCoupons.map((r) => r.params.amount_off), ["1200", "1475"], "full 1500 gift card must not call Stripe");
+});
+
+test("mixed-tax scenario fails when txcd_00000000 is removed from the exempt line (negative mutation test)", async () => {
+  const ok = await runMixedTaxScenario();
+  assert.match(ok.terminalProviderState, /sale tax 825 \(exempt 0\), exempt reversal tax 0, taxable reversal tax -413/);
+  await assert.rejects(() => runMixedTaxScenario({ omitExemptTaxCode: true }), /exempt \$50 line tax to equal 0, got 413/);
+});
+
+test("FakeStripeHttp honors txcd_00000000 for exclusive and inclusive calculations and line-level reversals", async () => {
+  const fake = new FakeStripeHttp();
+  const call = (path: string, body: Record<string, string>) => fake.fetch(`https://api.stripe.com/v1/${path}`, {
+    method: "POST",
+    headers: { authorization: "Bearer sk_test_fake", "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(body).toString(),
+  }).then(async (r) => ({ status: r.status, body: await r.json() as Record<string, unknown> }));
+
+  const inclusive = await call("tax/calculations", {
+    currency: "usd",
+    "line_items[0][amount]": "10825",
+    "line_items[0][reference]": "inc-taxable",
+    "line_items[0][tax_code]": "txcd_99999999",
+    "line_items[0][tax_behavior]": "inclusive",
+    "line_items[1][amount]": "5000",
+    "line_items[1][reference]": "inc-exempt",
+    "line_items[1][tax_code]": "txcd_00000000",
+    "line_items[1][tax_behavior]": "inclusive",
+  });
+  assert.equal(inclusive.status, 200);
+  assert.equal(inclusive.body.tax_amount_inclusive, 825);
+  assert.equal(inclusive.body.tax_amount_exclusive, 0);
+  assert.equal(inclusive.body.amount_total, 15825);
+  const incLines = (inclusive.body.line_items as { data: { reference: string; amount_tax: number }[] }).data;
+  assert.equal(incLines[0].amount_tax, 825);
+  assert.equal(incLines[1].amount_tax, 0);
+
+  const tx = await call("tax/transactions/create_from_calculation", { calculation: String(inclusive.body.id), reference: "sale-inc-1" });
+  const txLines = (tx.body.line_items as { data: { id: string; reference: string }[] }).data;
+  const badExemptRev = await call("tax/transactions/create_reversal", {
+    original_transaction: String(tx.body.id),
+    mode: "partial",
+    reference: "rev-bad-exempt",
+    "line_items[0][original_line_item]": txLines[1].id,
+    "line_items[0][amount]": "-5000",
+    "line_items[0][amount_tax]": "-100",
+    "line_items[0][reference]": "inc-exempt",
+  });
+  assert.equal(badExemptRev.status, 400);
 });
 
 test("the harness refuses without a sk_test_ key and a run id, and never sends a request", async () => {
@@ -120,14 +191,16 @@ test("simulated mode runs every provider without credentials and emits a valid s
     assert.deepEqual(report.missing, []);
     assert.deepEqual(reportProblems(report), []);
     assert.deepEqual([...new Set(report.entries.map((e) => e.provider))].sort(), ["braintree", "paypal", "stripe", "stripe-tax"]);
-    assert.equal(REQUIRED.length, 20);
-    assert.equal(report.entries.length, 20);
+    assert.equal(REQUIRED.length, 21);
+    assert.equal(report.entries.length, 21);
     const ids = report.entries.map((e) => `${e.provider}/${e.scenario}`);
     for (const id of REQUIRED) assert.ok(ids.includes(id), id);
     const byId = new Map(report.entries.map((e) => [`${e.provider}/${e.scenario}`, e]));
     assert.match(byId.get("stripe-tax/mixed-taxable-non-taxable-refund")!.terminalProviderState, /txcd_00000000/);
+    assert.match(byId.get("stripe-tax/mixed-taxable-non-taxable-refund")!.finalLocalState, /taxable=825, exempt=0, exemptRev=0, taxableRev=-413/);
     assert.match(byId.get("paypal/address-agreement-and-pending-refund-failure")!.terminalProviderState, /SET_PROVIDED_ADDRESS\/NO_SHIPPING; refund FAILED/);
-    assert.match(byId.get("braintree/lost-settled-refund-recovers")!.finalLocalState, /recovered 1 refund/);
+    assert.match(byId.get("braintree/lost-settled-refund-recovers")!.finalLocalState, /recovered 1/);
+    assert.match(byId.get("braintree/unrelated-external-refund-not-adopted")!.finalLocalState, /refused silent adoption/);
     for (const e of report.entries) {
       assert.deepEqual(Object.keys(e).filter((k) => k !== "backing").sort(), ["adapterVersion", "commit", "executedAt", "finalLocalState", "provider", "scenario", "status", "terminalProviderState"]);
       assert.equal(e.status, "pass", `${e.provider}/${e.scenario}: ${e.finalLocalState}`);
@@ -175,4 +248,20 @@ test("the matrix fails closed when a required scenario is missing, when one fail
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("with DATABASE_URL set, provider matrix runs real Postgres Braintree adapter recovery and webhooks duplicate guard", { skip: !process.env.DATABASE_URL }, async () => {
+  const report = await runProviderMatrix({ env: process.env });
+  assert.equal(report.status, "pass", JSON.stringify(report.entries.filter((e) => e.status !== "pass")));
+  assert.equal(report.backing, "postgres+in-process");
+  const byId = new Map(report.entries.map((e) => [`${e.provider}/${e.scenario}`, e]));
+  assert.equal(byId.get("braintree/lost-settled-refund-recovers")?.backing, "postgres");
+  assert.equal(byId.get("braintree/unrelated-external-refund-not-adopted")?.backing, "postgres");
+  assert.match(byId.get("braintree/lost-settled-refund-recovers")!.finalLocalState, /braintreeGateway \+ pollBraintreeTransactions/);
+  assert.match(byId.get("braintree/unrelated-external-refund-not-adopted")!.finalLocalState, /refused silent adoption/);
+
+  const fake = new FakeStripeHttp();
+  const wh = await runScenario("webhooks", { env: { ...ENV, DATABASE_URL: process.env.DATABASE_URL }, fetch: fake.fetch as typeof fetch });
+  assert.ok(wh.ok, JSON.stringify(wh.steps.filter((s) => !s.ok)));
+  assert.ok(wh.steps.some((s) => /production Stripe webhook route/.test(s.name) && s.ok));
 });

@@ -10,7 +10,7 @@ export const CREATE_PATHS = [
   "tax/transactions/create_from_calculation", "tax/transactions/create_reversal", "test_helpers/test_clocks", "webhook_endpoints",
 ];
 /** Objects Stripe gives no metadata field: nothing on them can carry the tag. */
-export const UNTAGGABLE_PATHS = ["tax/calculations"];
+export const UNTAGGABLE_PATHS = ["tax/calculations", "test_helpers/test_clocks"];
 
 /** `{ archway_validation: tag }`, or `{}` when there is no tag. */
 export const validationMetadata = (tag: string | undefined): Record<string, string> => (tag ? { [VALIDATION_KEY]: tag } : {});

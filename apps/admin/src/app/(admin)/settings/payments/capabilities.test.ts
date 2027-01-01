@@ -1,15 +1,58 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import type { PaymentsView } from "../../../../lib/settings-types.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PaymentsView, SettingsPageView } from "../../../../lib/settings-types.ts";
 import {
   PROVIDER_CAPABILITY_ROWS,
   SUPPORTED_CHECKOUT_CURRENCIES,
   paymentCapabilityNotices,
+  validatePaymentConfiguration,
+  validatePaymentsViewConfiguration,
 } from "./capabilities.ts";
 import { ProviderCapabilities } from "./capabilities.tsx";
+import { PayPalConnect } from "./paypal-connect.tsx";
+import { RoutingRules } from "./routing-rules.tsx";
+import { PlatformForm } from "../archway/[page]/platform-form.tsx";
+import { TaxesAndDutiesClient } from "../taxes/taxes-client.tsx";
+
+const hooks = vi.hoisted(() => {
+  const slots: unknown[] = [];
+  let cursor = 0;
+  return {
+    active: false,
+    begin() { cursor = 0; },
+    reset() { slots.length = 0; cursor = 0; },
+    useState(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof initial === "function" ? (initial as () => unknown)() : initial;
+      return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? (next as (v: unknown) => unknown)(slots[i]) : next; }];
+    },
+    useRef(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { current: initial };
+      return slots[i];
+    },
+  };
+});
+
+vi.mock("react", async (original) => {
+  const actual = await original<typeof import("react")>();
+  return {
+    ...actual,
+    useState: (initial: unknown) => (hooks.active ? hooks.useState(initial) : actual.useState(initial)),
+    useRef: (initial: unknown) => (hooks.active ? hooks.useRef(initial) : actual.useRef(initial)),
+    useMemo: (make: () => unknown, deps: unknown[]) => (hooks.active ? make() : actual.useMemo(make, deps)),
+    useCallback: (fn: unknown, deps: unknown[]) => (hooks.active ? fn : actual.useCallback(fn as never, deps)),
+  };
+});
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }),
+  usePathname: () => "/settings/payments",
+  useSearchParams: () => new URLSearchParams(),
+}));
 
 const basePayments = (over: Partial<PaymentsView> = {}): PaymentsView => ({
   provider: {
@@ -136,7 +179,247 @@ describe("provider capabilities matrix", () => {
     expect(html).toContain("Braintree");
     expect(html).toContain('data-testid="capability-notice-non-stripe-with-stripe-tax"');
     expect(html).toContain('data-testid="capability-notice-stripe-combination-limits"');
+    expect(html).toContain('data-testid="provider-compatibility-conflicts"');
     expect(html).toContain("CAD, USD, EUR, GBP, AUD, MXN, BRL, CHF, PLN, SEK, NOK, DKK");
     expect(html).not.toContain("<h1");
   });
+});
+
+describe("payment configuration compatibility validator and pre-save guards", () => {
+  it("accepts Stripe + Stripe Tax with zero conflicts or warnings", () => {
+    const result = validatePaymentConfiguration({
+      primaryProvider: "stripe",
+      enabledProviders: ["stripe"],
+      taxMode: "stripe_tax",
+    });
+    expect(result).toEqual({
+      valid: true,
+      hasBlockingConflicts: false,
+      requiresAcknowledgment: false,
+      issues: [],
+    });
+  });
+
+  it("blocks PayPal or Braintree combined with automatic Stripe Tax", () => {
+    const paypalTax = validatePaymentConfiguration({
+      primaryProvider: "stripe",
+      enabledProviders: ["paypal"],
+      taxMode: "stripe_tax",
+    });
+    expect(paypalTax.valid).toBe(false);
+    expect(paypalTax.hasBlockingConflicts).toBe(true);
+    expect(paypalTax.issues.find((i) => i.code === "stripe_tax_with_non_stripe_provider")).toMatchObject({
+      severity: "block",
+      providers: ["paypal"],
+    });
+
+    const braintreeTax = validatePaymentConfiguration({
+      primaryProvider: "braintree",
+      taxMode: "stripe_tax",
+    });
+    expect(braintreeTax.valid).toBe(false);
+    expect(braintreeTax.hasBlockingConflicts).toBe(true);
+    expect(braintreeTax.issues.map((i) => i.code)).toContain("stripe_tax_with_non_stripe_provider");
+  });
+
+  it("blocks Braintree when 3DS challenge linkage is required or shipping country is outside US/CA, and warns for unscoped Braintree", () => {
+    const ukRoute = validatePaymentConfiguration({
+      primaryProvider: "braintree",
+      taxMode: "none",
+      shippingCountry: "GB",
+    });
+    expect(ukRoute.valid).toBe(false);
+    expect(ukRoute.hasBlockingConflicts).toBe(true);
+    expect(ukRoute.issues.find((i) => i.code === "braintree_3ds_restriction")).toMatchObject({
+      severity: "block",
+    });
+
+    const explicit3ds = validatePaymentConfiguration({
+      primaryProvider: "braintree",
+      taxMode: "none",
+      require3dsLinkage: true,
+    });
+    expect(explicit3ds.hasBlockingConflicts).toBe(true);
+
+    const usRoute = validatePaymentConfiguration({
+      primaryProvider: "braintree",
+      taxMode: "none",
+      shippingCountry: "US",
+    });
+    expect(usRoute.valid).toBe(true);
+    expect(usRoute.hasBlockingConflicts).toBe(false);
+    expect(usRoute.requiresAcknowledgment).toBe(true);
+    expect(usRoute.issues.map((i) => i.code)).toEqual(["non_stripe_unsupported_cart_features"]);
+
+    const wildcardRoute = validatePaymentConfiguration({
+      primaryProvider: "braintree",
+      taxMode: "none",
+    });
+    expect(wildcardRoute.hasBlockingConflicts).toBe(false);
+    expect(wildcardRoute.requiresAcknowledgment).toBe(true);
+    expect(wildcardRoute.issues.map((i) => i.code)).toEqual([
+      "braintree_3ds_restriction",
+      "non_stripe_unsupported_cart_features",
+    ]);
+  });
+
+  it("flags active gift cards, subscriptions, and preorders on non-Stripe routes for acknowledgment", () => {
+    const result = validatePaymentConfiguration({
+      primaryProvider: "paypal",
+      taxMode: "none",
+      enabledFeatures: { giftCards: true, subscriptions: true, preorders: true },
+    });
+    expect(result.hasBlockingConflicts).toBe(false);
+    expect(result.requiresAcknowledgment).toBe(true);
+    const featureIssue = result.issues.find((i) => i.code === "non_stripe_unsupported_cart_features");
+    expect(featureIssue?.message).toContain("gift cards, subscriptions, preorders");
+    expect(featureIssue?.message).toContain("PayPal");
+  });
+
+  it("validates PaymentsView directly and surfaces blocking alerts in PayPalConnect, PlatformForm, and TaxesAndDutiesClient", () => {
+    const viewCheck = validatePaymentsViewConfiguration({
+      payments: basePayments({
+        paypalConnect: {
+          authMode: "oauth_partner",
+          testEnabled: true,
+          liveEnabled: false,
+          live: false,
+          usable: true,
+          disconnected: false,
+          banner: null,
+          chargesEnabled: true,
+          detailsSubmitted: true,
+          capabilitiesSyncedAt: null,
+          lastDisconnectedAt: null,
+        },
+      }),
+      taxMode: "stripe_tax",
+    });
+    expect(viewCheck.hasBlockingConflicts).toBe(true);
+
+    const paypalHtml = renderToStaticMarkup(
+      createElement(PayPalConnect, {
+        orgId: "org-1",
+        taxMode: "stripe_tax",
+        summary: {
+          authMode: null,
+          testEnabled: true,
+          liveEnabled: false,
+          live: false,
+          usable: false,
+          disconnected: false,
+          banner: null,
+          chargesEnabled: false,
+          detailsSubmitted: false,
+          capabilitiesSyncedAt: null,
+          lastDisconnectedAt: null,
+        },
+      }),
+    );
+    expect(paypalHtml).toContain('data-testid="paypal-compatibility-alert"');
+    expect(paypalHtml).toMatch(/<button[^>]*disabled[^>]*>Connect PayPal \(sandbox\)/);
+
+    const conflictView: SettingsPageView = {
+      id: "payment-provider",
+      group: "platform",
+      title: "Payment provider credentials",
+      hint: "",
+      href: "/settings/archway/payment-provider",
+      settings: { "payments.primary": "paypal", "tax.provider": "stripe_tax" },
+      secrets: {},
+      destinations: {},
+      destinationFields: {},
+      sections: [
+        {
+          title: "Active payment routing",
+          fields: [
+            { name: "payments.primary", label: "Primary payment provider", input: [{ value: "stripe", label: "Stripe" }, { value: "paypal", label: "Direct PayPal" }] },
+            { name: "tax.provider", label: "Tax engine", input: [{ value: "none", label: "None" }, { value: "stripe_tax", label: "Stripe Tax" }] },
+          ],
+        },
+      ],
+      status: { experimentalAdaptersEnabled: false },
+    };
+    const platformHtml = renderToStaticMarkup(createElement(PlatformForm, { view: conflictView }));
+    expect(platformHtml).toContain('data-testid="payment-provider-compatibility-alerts"');
+    expect(platformHtml).toContain("PayPal cannot run with automatic Stripe Tax");
+
+    const taxHtml = renderToStaticMarkup(
+      createElement(TaxesAndDutiesClient, {
+        initialTaxMode: "none",
+        configured: true,
+        initialRegistrations: [],
+        initialOrigin: null,
+        initialOriginStatus: "active",
+        paymentProviders: { primaryProvider: "paypal", enabledProviders: ["paypal"] },
+        loadError: null,
+      }),
+    );
+    expect(taxHtml).toContain('data-testid="tax-payment-compatibility-alert"');
+    expect(taxHtml).toMatch(/role="switch"[^>]*disabled/);
+  });
+
+  it("blocks conflicting auto-tax routing rules before save and requires acknowledgment for non-Stripe warning routes in RoutingRules", () => {
+    type Props = Record<string, unknown> & { children?: ReactNode };
+    const elements = (node: unknown): ReactElement<Props>[] => {
+      if (Array.isArray(node)) return node.flatMap(elements);
+      if (!isValidElement<Props>(node)) return [];
+      const expanded =
+        typeof node.type === "function"
+          ? elements((node.type as (props: Props) => ReactNode)(node.props))
+          : Object.values(node.props).flatMap((v) => (Array.isArray(v) || isValidElement(v) ? elements(v) : []));
+      return [node, ...expanded];
+    };
+    const targets = [
+      { paymentProvider: "stripe", providerAccountId: "a", merchantAccountId: "m-stripe", name: "Stripe Main", live: false },
+      { paymentProvider: "paypal", providerAccountId: "b", merchantAccountId: "m-paypal", name: "PayPal Main", live: false },
+      { paymentProvider: "braintree", providerAccountId: "c", merchantAccountId: "m-bt", name: "Braintree Main", live: false },
+    ];
+
+    try {
+      hooks.active = true;
+      hooks.reset();
+      const renderWithTax = (taxMode: "stripe_tax" | "none") => {
+        hooks.begin();
+        return RoutingRules({ rules: [], targets, taxMode });
+      };
+
+      let tree = renderWithTax("stripe_tax");
+      const createBtn = elements(tree).find((el) => el.type === "button" && el.props.children === "Create rule");
+      expect(createBtn).toBeDefined();
+      (createBtn!.props.onClick as () => void)();
+
+      tree = renderWithTax("stripe_tax");
+      const primarySelect = elements(tree).find((el) => el.type === "select" && el.props.name === "primary");
+      expect(primarySelect).toBeDefined();
+      (primarySelect!.props.onChange as (e: unknown) => void)({ target: { value: "m-paypal" } });
+
+      tree = renderWithTax("stripe_tax");
+      const saveBtnBlocked = elements(tree).find((el) => el.type === "button" && el.props.children === "Save rule");
+      expect(saveBtnBlocked?.props.disabled).toBe(true);
+      expect(elements(tree).some((el) => el.props["data-testid"] === "routing-compatibility-ack")).toBe(false);
+
+      hooks.reset();
+      tree = renderWithTax("none");
+      (elements(tree).find((el) => el.type === "button" && el.props.children === "Create rule")!.props.onClick as () => void)();
+      tree = renderWithTax("none");
+      (elements(tree).find((el) => el.type === "select" && el.props.name === "primary")!.props.onChange as (e: unknown) => void)({ target: { value: "m-bt" } });
+
+      tree = renderWithTax("none");
+      expect(elements(tree).find((el) => el.type === "button" && el.props.children === "Save rule")?.props.disabled).toBe(true);
+      const ackBox = elements(tree).find((el) => el.props["data-testid"] === "routing-compatibility-ack");
+      expect(ackBox).toBeDefined();
+      (ackBox!.props.onChange as (e: unknown) => void)({ target: { checked: true } });
+
+      tree = renderWithTax("none");
+      expect(elements(tree).find((el) => el.type === "button" && el.props.children === "Save rule")?.props.disabled).toBe(false);
+    } finally {
+      hooks.active = false;
+      hooks.reset();
+    }
+  });
+});
+
+afterEach(() => {
+  hooks.active = false;
 });

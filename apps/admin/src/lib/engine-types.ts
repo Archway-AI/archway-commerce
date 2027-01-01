@@ -987,6 +987,7 @@ export type OrderRisk = {
   riskLevel: "LOW" | "MEDIUM" | "HIGH";
   provider: string;
   createdAt: string;
+  assessmentState?: "complete" | "pending" | "pending_provider" | "not_applicable";
   facts: { description: string; sentiment: "NEGATIVE" | "NEUTRAL" | "POSITIVE"; signal: string }[];
 };
 

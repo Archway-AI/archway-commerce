@@ -1,6 +1,4 @@
-// Generates docs/compatibility-matrix.md from the committed SDL contracts and the real resolver wiring.
-// Usage: node scripts/generate-compatibility-matrix.ts [--check]
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Kind, parse } from "graphql";
@@ -114,6 +112,357 @@ const FENCES: Fence[] = [
     ],
   },
 ];
+
+const ARGUMENT_REFUSALS: Fence[] = [
+  {
+    id: "fulfillment-order-hold-notify", surface: "Admin GraphQL", source: "src/admin-graphql/fulfillment-holds.ts",
+    roots: ["fulfillmentOrderHold"],
+    note: "Rejects fulfillmentHold.notifyMerchant: true (Merchant notification is unsupported).",
+    checks: [{ file: "src/admin-graphql/fulfillment-holds.ts", includes: 'if (input.notifyMerchant === true) throw new UserError(400, "Merchant notification is unsupported"' }],
+  },
+  {
+    id: "refund-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["refundCreate"],
+    note: "Rejects input.processedAt, input.discrepancyReason, input.refundMethods, input.refundDuties, and input.allowOverRefunding.",
+    checks: [{ file: "src/admin-graphql/mutations.ts", includes: '["processedAt", "discrepancyReason", "refundMethods", "refundDuties", "allowOverRefunding"]' }],
+  },
+  {
+    id: "return-decision-notify", surface: "Admin GraphQL", source: "src/admin-graphql/returns.ts",
+    roots: ["returnApproveRequest", "returnDeclineRequest"],
+    note: "Rejects input.notifyCustomer: true (Customer notification is unavailable).",
+    checks: [{ file: "src/admin-graphql/returns.ts", includes: 'if (input.notifyCustomer) throw new UserError(400, "Customer notification is unavailable"' }],
+  },
+  {
+    id: "product-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["productCreate"],
+    note: "Rejects giftCard, requiresSellingPlan, templateSuffix, giftCardTemplateSuffix, combinedListingRole, claimOwnership, and linked metafield options (linkedMetafield, linkedMetafieldValue).",
+    checks: [
+      { file: "src/admin-graphql/mutations.ts", includes: "PRODUCT_CREATE_UNSUPPORTED" },
+      { file: "src/admin-graphql/mutations.ts", includes: '"Linked metafield options are not supported"' },
+      { file: "src/admin-graphql/mutations.ts", includes: '"Linked metafield option values are not supported"' },
+    ],
+  },
+  {
+    id: "product-update-options", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["productUpdate"],
+    note: "Rejects requiresSellingPlan, templateSuffix, giftCardTemplateSuffix, and deleteConflictingConstrainedMetafields.",
+    checks: [{ file: "src/admin-graphql/mutations.ts", includes: "PRODUCT_UPDATE_UNSUPPORTED" }],
+  },
+  {
+    id: "product-variants-bulk-update-options", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["productVariantsBulkUpdate"],
+    note: "Rejects optionValues, metafields, inventoryQuantities, quantityAdjustments, taxCode, mediaSrc, unitPriceMeasurement, showUnitPrice, requiresComponents, published, typed barcodes[].type, and inventoryItem.measurement.shippingPackageId.",
+    checks: [
+      { file: "src/admin-graphql/mutations.ts", includes: "UNSUPPORTED_VARIANT_BULK_FIELDS" },
+      { file: "src/admin-graphql/mutations.ts", includes: '"Typed barcodes are not supported; omit type"' },
+      { file: "src/admin-graphql/mutations.ts", includes: '"shippingPackageId is not supported on productVariantsBulkUpdate"' },
+    ],
+  },
+  {
+    id: "product-variants-bulk-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/variant-operations.ts",
+    roots: ["productVariantsBulkCreate"],
+    note: "Rejects optionValues[].linkedMetafieldValue, typed barcodes[].type (or more than one barcode), and unlisted variant or inventoryItem fields.",
+    checks: [
+      { file: "src/admin-graphql/variant-operations.ts", includes: '"Linked options are unsupported"' },
+      { file: "src/admin-graphql/variant-operations.ts", includes: '"Only one untyped barcode is supported"' },
+    ],
+  },
+  {
+    id: "product-synchronous-only", surface: "Admin GraphQL", source: "src/admin-graphql/catalog-lifecycle.ts",
+    roots: ["productDelete", "productDuplicate"],
+    note: "Rejects synchronous: false (Asynchronous product operations are not supported).",
+    checks: [{ file: "src/admin-graphql/catalog-lifecycle.ts", includes: 'if (synchronous === false) throw userError(400, ["synchronous"], "Asynchronous product operations are not supported."' }],
+  },
+  {
+    id: "order-update-fields", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["orderUpdate"],
+    note: "Rejects OrderInput fields other than id, note, tags, and shippingAddress.",
+    checks: [{ file: "src/admin-graphql/mutations.ts", includes: '!["id", "note", "tags", "shippingAddress"].includes(key)' }],
+  },
+  {
+    id: "order-manual-payment-options", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["orderCreateManualPayment"],
+    note: "Rejects paymentMethodName other than manual and partial manual payments below the unpaid balance.",
+    checks: [
+      { file: "src/admin-graphql/mutations.ts", includes: '"Only the manual payment method is available"' },
+      { file: "src/admin-graphql/mutations.ts", includes: '"Partial manual payments are unavailable"' },
+    ],
+  },
+  {
+    id: "inventory-item-update-fields", surface: "Admin GraphQL", source: "src/admin-graphql/mutations.ts",
+    roots: ["inventoryItemUpdate"],
+    note: "Rejects unlisted InventoryItemInput properties and requires measurement.weight when measurement is provided.",
+    checks: [{ file: "src/admin-graphql/mutations.ts", includes: '"This inventory property is unsupported"' }],
+  },
+  {
+    id: "collection-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/customer-collection.ts",
+    roots: ["collectionCreate"],
+    note: "Rejects unlisted CollectionInput fields and unsupported sortOrder values.",
+    checks: [{ file: "src/admin-graphql/customer-collection.ts", includes: '"This collection sort order is not supported"' }],
+  },
+  {
+    id: "collection-update-options", surface: "Admin GraphQL", source: "src/admin-graphql/customer-collection.ts",
+    roots: ["collectionUpdate"],
+    note: "Rejects redirectNewHandle: true (Automatic redirects are not supported), unlisted CollectionInput fields, and unsupported sortOrder values.",
+    checks: [
+      { file: "src/admin-graphql/customer-collection.ts", includes: '"Automatic redirects are not supported"' },
+      { file: "src/admin-graphql/customer-collection.ts", includes: '"This collection sort order is not supported"' },
+    ],
+  },
+  {
+    id: "customer-write-fields", surface: "Admin GraphQL", source: "src/admin-graphql/customer-collection.ts",
+    roots: ["customerCreate", "customerUpdate"],
+    note: "Rejects CustomerInput fields outside email, firstName, lastName, locale, note, phone, tags, taxExempt, and taxExemptions.",
+    checks: [{ file: "src/admin-graphql/customer-collection.ts", includes: 'assertKnownKeys(input, update ? [...CUSTOMER_FIELDS, "id"] : CUSTOMER_FIELDS)' }],
+  },
+  {
+    id: "order-edit-add-variant-options", surface: "Admin GraphQL", source: "src/admin-graphql/order-edits.ts",
+    roots: ["orderEditAddVariant"],
+    note: "Rejects locationId (uses shop inventory routing rules).",
+    checks: [{ file: "src/admin-graphql/order-edits.ts", includes: 'if (locationId != null) throw new UserError(400, "This edit uses the shop inventory routing rules."' }],
+  },
+  {
+    id: "order-edit-add-custom-item-options", surface: "Admin GraphQL", source: "src/admin-graphql/order-edits.ts",
+    roots: ["orderEditAddCustomItem"],
+    note: "Rejects locationId and taxable: false (Per-item tax exemptions are unavailable).",
+    checks: [
+      { file: "src/admin-graphql/order-edits.ts", includes: 'if (a.taxable === false) throw new UserError(400, "Per-item tax exemptions are unavailable."' },
+    ],
+  },
+  {
+    id: "publishable-scheduled-publishing", surface: "Admin GraphQL", source: "src/admin-graphql/publications.ts",
+    roots: ["publishablePublish", "publishableUnpublish"],
+    note: "Rejects input[].publishDate (Scheduled publishing is unavailable).",
+    checks: [{ file: "src/admin-graphql/publications.ts", includes: 'if (publishDate != null) throw new UserError(400, "Scheduled publishing is unavailable."' }],
+  },
+  {
+    id: "article-inline-blog", surface: "Admin GraphQL", source: "src/admin-graphql/editorial.ts",
+    roots: ["articleCreate", "articleUpdate"],
+    note: "Rejects inline blog creation input (use an existing blogId).",
+    checks: [{ file: "src/admin-graphql/editorial.ts", includes: '"Use an existing blogId. Creating a blog with an article is unsupported."' }],
+  },
+  {
+    id: "staged-uploads-resource", surface: "Admin GraphQL", source: "src/admin-graphql/bulk-operations.ts",
+    roots: ["stagedUploadsCreate"],
+    note: "Rejects resource values other than BULK_MUTATION_VARIABLES.",
+    checks: [{ file: "src/admin-graphql/bulk-operations.ts", includes: 'u.resource !== "BULK_MUTATION_VARIABLES"' }],
+  },
+  {
+    id: "inventory-shipment-receive-options", surface: "Admin GraphQL", source: "src/admin-graphql/inventory-transfers.ts",
+    roots: ["inventoryShipmentReceive"],
+    note: "Rejects dateReceived and CANCELED receive reasons or bulkReceiveAction.",
+    checks: [
+      { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Receipt times are recorded on arrival"' },
+      { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Canceling shipment units is unavailable"' },
+    ],
+  },
+  {
+    id: "subscription-contract-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/subscription-drafts.ts",
+    roots: ["subscriptionContractCreate"],
+    note: "Rejects billingPolicy minCycles/maxCycles/anchors, deliveryPolicy anchors, localDelivery/pickup delivery methods, and non-title shippingOption fields.",
+    checks: [
+      { file: "src/admin-graphql/subscription-drafts.ts", includes: "POLICY_EXTRAS" },
+      { file: "src/admin-graphql/subscription-drafts.ts", includes: '"Only shipping is supported as a subscription contract\'s delivery method"' },
+    ],
+  },
+  {
+    id: "subscription-contract-atomic-create-options", surface: "Admin GraphQL", source: "src/admin-graphql/subscription-drafts.ts",
+    roots: ["subscriptionContractAtomicCreate"],
+    note: "Rejects discountCodes, lines[].discounts, lines[].line.pricingPolicy, billingPolicy minCycles/maxCycles/anchors, deliveryPolicy anchors, localDelivery/pickup, and non-title shippingOption fields.",
+    checks: [
+      { file: "src/admin-graphql/subscription-drafts.ts", includes: '"Discount codes on a new subscription contract are not supported yet"' },
+      { file: "src/admin-graphql/subscription-drafts.ts", includes: '"Line discounts on a new subscription contract are not supported yet"' },
+    ],
+  },
+  {
+    id: "subscription-draft-update-options", surface: "Admin GraphQL", source: "src/admin-graphql/subscription-drafts.ts",
+    roots: ["subscriptionDraftUpdate"],
+    note: "Rejects input.paymentMethodId, input.billingPolicy, input.deliveryPolicy, localDelivery/pickup, and non-title shippingOption fields.",
+    checks: [{ file: "src/admin-graphql/subscription-drafts.ts", includes: "UNSUPPORTED_DRAFT_FIELDS" }],
+  },
+  {
+    id: "subscription-draft-line-pricing-policy", surface: "Admin GraphQL", source: "src/admin-graphql/subscription-drafts.ts",
+    roots: ["subscriptionDraftLineAdd", "subscriptionDraftLineUpdate"],
+    note: "Rejects input.pricingPolicy (Pricing policies are not supported).",
+    checks: [{ file: "src/admin-graphql/subscription-drafts.ts", includes: '"Pricing policies are not supported: a line bills the price it is given"' }],
+  },
+  {
+    id: "subscription-billing-cycle-schedule-date", surface: "Admin GraphQL", source: "src/admin-graphql/subscription-billing.ts",
+    roots: ["subscriptionBillingCycleScheduleEdit"],
+    note: "Rejects input.billingDate (Editing one cycle's billing date is unsupported).",
+    checks: [{ file: "src/admin-graphql/subscription-billing.ts", includes: '"Editing one cycle\'s billing date is unsupported"' }],
+  },
+  {
+    id: "subscription-billing-attempt-policy", surface: "Admin GraphQL", source: "src/admin-graphql/subscription-billing.ts",
+    roots: ["subscriptionBillingAttemptCreate"],
+    note: "Rejects paymentProcessingPolicy: SKIP_PAYMENT_AND_CREATE_UNPAID_ORDER.",
+    checks: [{ file: "src/admin-graphql/subscription-billing.ts", includes: 'input.paymentProcessingPolicy === "SKIP_PAYMENT_AND_CREATE_UNPAID_ORDER"' }],
+  },
+  {
+    id: "discount-basic-options", surface: "Admin GraphQL", source: "src/admin-graphql/discount-metafields.ts",
+    roots: ["discountCodeBasicCreate", "discountCodeBasicUpdate", "discountAutomaticBasicCreate", "discountAutomaticBasicUpdate"],
+    note: "Rejects customerGets.value.discountAmount.appliesOnEachItem: true, non-ALL context, and unlisted discount input fields.",
+    checks: [{ file: "src/admin-graphql/discount-metafields.ts", includes: '"Fixed amounts per item are unsupported"' }],
+  },
+  {
+    id: "discount-bxgy-options", surface: "Admin GraphQL", source: "src/admin-graphql/offers.ts",
+    roots: ["discountCodeBxgyCreate", "discountCodeBxgyUpdate", "discountAutomaticBxgyCreate", "discountAutomaticBxgyUpdate"],
+    note: "Rejects fixed-amount BXGY effect.amount (percentage only) and unlisted customerGets fields.",
+    checks: [{ file: "src/admin-graphql/offers.ts", includes: 'assertKnownKeys(get.value, ["discountOnQuantity"]' }],
+  },
+  {
+    id: "draft-order-delivery-options-session", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
+    roots: ["draftOrderAvailableDeliveryOptions"],
+    note: "Rejects sessionToken and cross-market shipping country mismatches.",
+    checks: [{ file: "src/admin-graphql/draft-orders.ts", includes: '"Delivery session tokens are unavailable."' }],
+  },
+  {
+    id: "draft-order-line-fields", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
+    roots: ["draftOrderCreate", "draftOrderUpdate", "draftOrderCalculate", "draftOrderInvoicePreview"],
+    note: "Rejects unlisted lineItems fields outside variantId, quantity, customAttributes, and priceOverride.",
+    checks: [{ file: "src/admin-graphql/draft-orders.ts", includes: 'assertKnownKeys(line, ["variantId", "quantity", "customAttributes", "priceOverride"]' }],
+  },
+  {
+    id: "abandoned-checkouts-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/abandoned-checkouts.ts",
+    roots: ["abandonedCheckouts", "abandonedCheckoutsCount"],
+    note: "Rejects savedSearchId (Saved searches are unavailable for abandoned checkouts).",
+    checks: [{ file: "src/admin-graphql/abandoned-checkouts.ts", includes: '"Saved searches are unavailable for abandoned checkouts."' }],
+  },
+  {
+    id: "discount-nodes-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/automatic-discounts.ts",
+    roots: ["discountNodes", "discountNodesCount"],
+    note: "Rejects savedSearchId (Saved discount searches are unsupported).",
+    checks: [{ file: "src/admin-graphql/automatic-discounts.ts", includes: '"Saved discount searches are unsupported."' }],
+  },
+  {
+    id: "draft-orders-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
+    roots: ["draftOrders", "draftOrdersCount"],
+    note: "Rejects savedSearchId (Saved searches are unavailable for draft orders).",
+    checks: [{ file: "src/admin-graphql/draft-orders.ts", includes: '"Saved searches are unavailable for draft orders."' }],
+  },
+  {
+    id: "gift-cards-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/gift-cards.ts",
+    roots: ["giftCards", "giftCardsCount"],
+    note: "Rejects savedSearchId (Saved searches are unavailable for gift cards).",
+    checks: [{ file: "src/admin-graphql/gift-cards.ts", includes: '"Saved searches are unavailable for gift cards."' }],
+  },
+  {
+    id: "inventory-transfers-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/inventory-transfers.ts",
+    roots: ["inventoryTransfers"],
+    note: "Rejects savedSearchId and sortKey: SOURCE_NAME.",
+    checks: [
+      { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Saved searches are unavailable for transfers."' },
+      { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Transfer sources are unavailable."' },
+    ],
+  },
+  {
+    id: "pages-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/editorial.ts",
+    roots: ["pages"],
+    note: "Rejects savedSearchId (Saved searches are unavailable for pages).",
+    checks: [{ file: "src/admin-graphql/editorial.ts", includes: '"Saved searches are unavailable for pages."' }],
+  },
+  {
+    id: "url-redirects-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/navigation.ts",
+    roots: ["urlRedirects", "urlRedirectsCount"],
+    note: "Rejects savedSearchId; urlRedirects also rejects sortKey: RELEVANCE.",
+    checks: [
+      { file: "src/admin-graphql/navigation.ts", includes: '"Saved redirect searches are unavailable."' },
+      { file: "src/admin-graphql/navigation.ts", includes: '"Redirect relevance sorting is unavailable."' },
+    ],
+  },
+  {
+    id: "counts-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/connections.ts",
+    roots: ["productsCount", "ordersCount", "customersCount"],
+    note: "Rejects savedSearchId (Saved searches are unavailable for counts).",
+    checks: [{ file: "src/admin-graphql/connections.ts", includes: '"Saved searches are unavailable for counts."' }],
+  },
+  {
+    id: "cart-create-options", surface: "Storefront", source: "src/cart/cart.ts",
+    roots: ["cartCreate"],
+    note: "Rejects input.sourceName, buyerIdentity.companyLocationId/preferences, delivery.addresses[] with selected: false, oneTimeUse: true, or copyFromCustomerAddressId, and nested lines[].parent.",
+    checks: [
+      { file: "src/cart/cart.ts", includes: '"This cart field is unavailable for guest carts."' },
+      { file: "src/cart/cart.ts", includes: '"This buyer identity field is unavailable for guest carts."' },
+      { file: "src/cart/cart.ts", includes: '"Nested cart lines are unavailable."' },
+    ],
+  },
+  {
+    id: "cart-lines-options", surface: "Storefront", source: "src/cart/cart.ts",
+    roots: ["cartLinesAdd", "cartLinesUpdate"],
+    note: "Rejects nested lines[].parent; cartLinesUpdate also rejects lines[].viewKey.",
+    checks: [
+      { file: "src/cart/cart.ts", includes: '"Nested cart lines are unavailable."' },
+      { file: "src/cart/cart.ts", includes: '"Cart line view keys are unavailable."' },
+    ],
+  },
+  {
+    id: "cart-lines-remove-view-keys", surface: "Storefront", source: "src/cart/cart.ts",
+    roots: ["cartLinesRemove"],
+    note: "Rejects viewKeys (Cart line view keys are unavailable).",
+    checks: [{ file: "src/cart/cart.ts", includes: 'if (change.viewKeys?.length) return userError(["viewKeys"], "Cart line view keys are unavailable.")' }],
+  },
+  {
+    id: "cart-buyer-identity-options", surface: "Storefront", source: "src/cart/cart.ts",
+    roots: ["cartBuyerIdentityUpdate"],
+    note: "Rejects buyerIdentity.companyLocationId and buyerIdentity.preferences for guest carts.",
+    checks: [{ file: "src/cart/cart.ts", includes: '"This buyer identity field is unavailable for guest carts."' }],
+  },
+  {
+    id: "cart-delivery-addresses-options", surface: "Storefront", source: "src/cart/cart.ts",
+    roots: ["cartDeliveryAddressesAdd", "cartDeliveryAddressesReplace", "cartDeliveryAddressesUpdate"],
+    note: "Rejects selected: false, oneTimeUse: true, and address.copyFromCustomerAddressId.",
+    checks: [
+      { file: "src/cart/cart.ts", includes: '"One-time delivery addresses are unavailable."' },
+      { file: "src/cart/cart.ts", includes: 'entry.address?.copyFromCustomerAddressId != null' },
+    ],
+  },
+];
+
+const ALL_RESTRICTIONS: Fence[] = [...FENCES, ...ARGUMENT_REFUSALS];
+
+const RESOLVER_SCAN_DIRS = ["src/admin-graphql", "src/cart", "src/customer"] as const;
+const EXPLICIT_REFUSAL_SIGNAL =
+  /\b(?:PRODUCT_CREATE_UNSUPPORTED|PRODUCT_UPDATE_UNSUPPORTED|UNSUPPORTED_VARIANT_BULK_FIELDS|UNSUPPORTED_DRAFT_FIELDS|FEATURE_NOT_ENABLED)\b|assertKnownKeys\(|["'`](?:[^"'`\\]*(?:is unsupported|are unsupported|is not supported|are not supported|does not support|is unavailable|are unavailable)[^"'`\\]*)["'`]/i;
+
+const NON_ROOT_SCANNER_ALLOWLIST: Record<string, string> = {
+  "src/admin-graphql/delivery-profiles.ts": "sort key validation on delivery profile methods",
+  "src/admin-graphql/metafield-definitions.ts": "enum/app-access checks for metafield owner types",
+  "src/admin-graphql/order-payments.ts": "runtime settlement state availability checks",
+  "src/admin-graphql/redeem-codes.ts": "nested DiscountCode.codes field filter/savedSearchId validation",
+  "src/admin-graphql/remove.ts": "shared return-remove allowed error code list",
+  "src/admin-graphql/saved-searches.ts": "saved search resource type validation",
+  "src/admin-graphql/schema.ts": "@idempotent directive validation",
+  "src/admin-graphql/segments.ts": "segment query expression syntax and statistic validation",
+  "src/admin-graphql/translations.ts": "translatable resource type lookup",
+  "src/cart/resolvers.ts": "runtime cart ownership lookup",
+  "src/customer/account-portal.ts": "HTML sign-in portal 503 messages",
+  "src/customer/graphql.ts": "HTTP transport @defer/@stream rejection",
+  "src/customer/invite.ts": "REST admin action (cm.customer.send_invite), not a GraphQL root field",
+  "src/customer/oauth.ts": "OAuth HTML/HTTP error responses",
+  "src/customer/segments-routes.ts": "REST admin customer-segments routes, not a GraphQL root field",
+};
+
+function scanResolverArgumentRefusals() {
+  const coveredFiles = new Set(ALL_RESTRICTIONS.flatMap((r) => [r.source, ...r.checks.map((c) => c.file)]));
+  const matchedFiles = new Set<string>();
+  const uncovered: string[] = [];
+  for (const dir of RESOLVER_SCAN_DIRS) {
+    for (const entry of readdirSync(join(ROOT, dir), { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
+      const rel = `${dir}/${entry.name}`;
+      if (!EXPLICIT_REFUSAL_SIGNAL.test(read(rel))) continue;
+      matchedFiles.add(rel);
+      if (!coveredFiles.has(rel) && !(rel in NON_ROOT_SCANNER_ALLOWLIST)) uncovered.push(rel);
+    }
+  }
+  if (uncovered.length) {
+    throw new Error(`Resolver file(s) contain explicit argument/input refusals not classified in ARGUMENT_REFUSALS or NON_ROOT_SCANNER_ALLOWLIST: ${uncovered.join(", ")}`);
+  }
+  const staleAllowlist = Object.keys(NON_ROOT_SCANNER_ALLOWLIST).filter((file) => !matchedFiles.has(file));
+  if (staleAllowlist.length) {
+    throw new Error(`Stale NON_ROOT_SCANNER_ALLOWLIST entries with no refusal signal: ${staleAllowlist.join(", ")}`);
+  }
+}
 
 type Limit = { name: string; behavior: string; roots: string; source: string; checks: Check[] };
 
@@ -265,14 +614,15 @@ const table = (head: string[], rows: string[][]) =>
 const code = (text: string) => "`" + text + "`";
 
 async function classify(): Promise<{ fields: RootField[]; sdlCounts: Record<SurfaceName, number> }> {
+  scanResolverArgumentRefusals();
   const fields: RootField[] = [];
   const sdlCounts = {} as Record<SurfaceName, number>;
   for (const { name, sdl } of SURFACES) {
     const sdlFields = sdlRootFields(sdl);
     const loaded = await loadSurface(name);
-    const fences = FENCES.filter((f) => f.surface === name);
-    for (const fence of fences) verify(fence.checks);
-    const fenceOf = (field: string) => fences.find((f) => f.roots.includes(field));
+    const restrictions = ALL_RESTRICTIONS.filter((f) => f.surface === name);
+    for (const restriction of restrictions) verify(restriction.checks);
+    const restrictionsOf = (field: string) => restrictions.filter((f) => f.roots.includes(field));
     sdlCounts[name] = sdlFields.query.length + sdlFields.mutation.length;
     for (const kind of ["Query", "Mutation"] as const) {
       const names = kind === "Query" ? sdlFields.query : sdlFields.mutation;
@@ -280,27 +630,27 @@ async function classify(): Promise<{ fields: RootField[]; sdlCounts: Record<Surf
       for (const field of [...names].sort()) {
         const isWired = wired.has(field);
         const refused = isWired ? false : await loaded.refusal(kind, field);
-        const fence = fenceOf(field);
+        const matched = restrictionsOf(field);
         let category: Category;
         let detail: string;
         if (isWired) {
-          category = fence ? "conditionally_supported" : "implemented";
-          detail = fence ? `${fence.note} (${fence.source})` : "resolver";
+          category = matched.length ? "conditionally_supported" : "implemented";
+          detail = matched.length ? matched.map((r) => `${r.note} (${r.source})`).join(" ") : "resolver";
         } else if (refused) {
-          if (fence) throw new Error(`${name} ${kind}.${field} is fenced in ${fence.id} but has no resolver`);
+          if (matched.length) throw new Error(`${name} ${kind}.${field} is restricted in ${matched[0].id} but has no resolver`);
           category = "explicitly_refused";
           detail = "UNSUPPORTED_OPERATION (src/http/unsupported-roots.ts)";
         } else {
-          if (fence) throw new Error(`${name} ${kind}.${field} is fenced in ${fence.id} but has no resolver`);
+          if (matched.length) throw new Error(`${name} ${kind}.${field} is restricted in ${matched[0].id} but has no resolver`);
           category = "schema_only";
           detail = "no resolver and no refusal; the default field resolver answers null";
         }
         fields.push({ surface: name, kind, name: field, category, detail });
       }
     }
-    for (const fence of fences) {
-      for (const root of fence.roots) {
-        if (!fields.some((f) => f.surface === name && f.name === root)) throw new Error(`Fence ${fence.id} names ${root}, which is not a root field of ${name}`);
+    for (const restriction of restrictions) {
+      for (const root of restriction.roots) {
+        if (!fields.some((f) => f.surface === name && f.name === root)) throw new Error(`Restriction ${restriction.id} names ${root}, which is not a root field of ${name}`);
       }
     }
   }
@@ -359,8 +709,8 @@ export async function buildCompatibilityMatrix(): Promise<Matrix> {
     `Generated by ${code(GENERATOR)}. Do not edit by hand. Run ${code("node scripts/generate-compatibility-matrix.ts")} to rewrite it and ${code("node scripts/generate-compatibility-matrix.ts --check")} to verify it is current.`,
     "Each Query and Mutation root field of the committed SDL contracts is classified from the running engine. The executable schema is built and its resolver wiring is read, not scraped from source text.",
     table(["Category", "Meaning"], [
-      [code("implemented"), "Wired to a resolver with no documented runtime fence."],
-      [code("conditionally_supported"), "Wired to a resolver that is bounded by a documented runtime fence (see Workflow and operational parity limits)."],
+      [code("implemented"), "Wired to a resolver with no documented runtime fence or argument-level refusal."],
+      [code("conditionally_supported"), "Wired to a resolver that is bounded by a documented runtime fence or explicit argument/input-field refusal (see Workflow and operational parity limits and per-field Detail)."],
       [code("explicitly_refused"), `In the SDL for compatibility. Every call answers ${code("UNSUPPORTED_OPERATION")} from ${code("rejectUnsupportedRoots")}.`],
       [code("schema_only"), "In the SDL with neither a resolver nor a refusal. The default field resolver answers null, or an error for a non-null field."],
     ]),

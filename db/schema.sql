@@ -15172,6 +15172,12 @@ CREATE INDEX cm__refunds_order_pi_ix ON base.cm__refunds USING btree (org_id, or
 CREATE INDEX cm__refunds_org_created_ix ON base.cm__refunds USING btree (org_id, created_at DESC) WHERE (status = 'succeeded'::text);
 
 --
+-- Name: cm__refunds_paypal_pending_ix; Type: INDEX; Schema: base; Owner: -
+--
+
+CREATE INDEX cm__refunds_paypal_pending_ix ON base.cm__refunds USING btree (org_id, provider_account_id, merchant_account_id, created_at) WHERE ((payment_provider = 'paypal'::text) AND (status = 'pending'::text) AND (provider_refund_id IS NOT NULL));
+
+--
 -- Name: cm__refunds_provider_refund_ux; Type: INDEX; Schema: base; Owner: -
 --
 

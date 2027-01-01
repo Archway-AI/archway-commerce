@@ -3,6 +3,7 @@ import { WriteError, uuid } from "../admin/input.ts";
 import type { Db } from "../db/client.ts";
 import { fractionDigits } from "../format.ts";
 import { toCsv } from "../importer/csv.ts";
+import { negateMinor } from "../money/money.ts";
 import {
   averageOrderValue,
   conversionFunnel,
@@ -43,7 +44,7 @@ export type ReportDefinition = {
 };
 
 const cohortColumns = ["cohort_month", "currency", "customers", "first_order_revenue", "total_revenue", "ltv", "month_offset", "active_customers", "orders", "revenue", "retention_bps"];
-const liabilityColumns = ["country_code", "province_code", "tax_provider", "currency", "taxes_included", "order_count", "gross_sales", "taxable_sales", "shipping_tax", "gross_tax", "refunded_tax", "net_tax_liability", "effective_rate_bps"];
+const liabilityColumns = ["country_code", "province_code", "tax_provider", "currency", "taxes_included", "order_count", "gross_sales", "taxable_sales", "unclassified_sales", "basis_source", "shipping_tax", "gross_tax", "refunded_tax", "net_tax_liability", "effective_rate_bps"];
 
 const funnelColumns = ["date", "sessions", "added_to_cart", "reached_checkout", "completed_orders", "add_to_cart_bps", "cart_to_checkout_bps", "checkout_to_purchase_bps", "conversion_bps"];
 const profitColumns = ["product_title", "units_sold", "net_sales", "cost_recorded", "cogs", "gross_profit", "gross_margin_bps"];
@@ -261,11 +262,12 @@ export const REPORT_CATALOG: readonly ReportDefinition[] = [
 ];
 
 /** Exact decimal formatting of minor units in shop currency without float rounding errors. */
-export function formatMinorDecimal(minor: number | null | undefined, currency: string | null): string {
+export function formatMinorDecimal(minor: number | bigint | string | null | undefined, currency: string | null): string {
   if (minor === null || minor === undefined) return "";
+  const value = typeof minor === "bigint" ? minor : typeof minor === "string" ? BigInt(minor) : BigInt(Math.trunc(minor));
   const d = fractionDigits(currency ?? "USD");
-  const neg = minor < 0;
-  const abs = Math.abs(Math.trunc(minor)).toString().padStart(d + 1, "0");
+  const neg = value < 0n;
+  const abs = (neg ? negateMinor(value) : value).toString().padStart(d + 1, "0");
   const formatted = d === 0 ? abs : `${abs.slice(0, -d)}.${abs.slice(-d)}`;
   return neg ? `-${formatted}` : formatted;
 }
@@ -280,7 +282,7 @@ export async function exportReportCsv(
 ): Promise<{ filename: string; csv: string }> {
   const { timezone } = await shopMeta(db, orgId);
   const range = () => parseRange(query, timezone);
-  const money = (v: number | null | undefined, cur: string | null) => formatMinorDecimal(v, cur);
+  const money = (v: number | bigint | string | null | undefined, cur: string | null) => formatMinorDecimal(v, cur);
 
   switch (slug) {
     case "sales":
@@ -387,7 +389,9 @@ export async function exportReportCsv(
       const { rows } = await taxLiability(db, orgId, range());
       const csv = toCsv(liabilityColumns, rows.map((r) => [
         r.countryCode, r.provinceCode, r.taxProvider, r.currency, r.taxesIncluded, r.orderCount,
-        money(r.grossSalesMinor, r.currency), money(r.taxableSalesMinor, r.currency), money(r.shippingTaxMinor, r.currency),
+        money(r.grossSalesMinor, r.currency), money(r.taxableSalesMinor, r.currency),
+        money(r.unclassifiedSalesMinor, r.currency), r.basisSource,
+        money(r.shippingTaxMinor, r.currency),
         money(r.grossTaxMinor, r.currency), money(r.refundedTaxMinor, r.currency),
         money(r.netTaxLiabilityMinor, r.currency), r.effectiveRateBps,
       ]));
