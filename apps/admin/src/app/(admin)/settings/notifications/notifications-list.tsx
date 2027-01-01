@@ -5,7 +5,7 @@ import { Disclosure } from "@archwayai/ui/ui";
 import { SummaryList } from "../../../../components/settings-patterns.tsx";
 import { SectionCard, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { FeaturedTemplates, featuredHandles, TemplateRow } from "./featured.tsx";
-import { AlertTriangle, Search } from "lucide-react";
+import { AlertTriangle, Check, ListFilter, Search } from "lucide-react";
 import { EmptyState } from "../../../../components/ui.tsx";
 import type { NotificationView } from "../../../../lib/engine-types.ts";
 import {
@@ -31,18 +31,20 @@ export function NotificationsList({ notifications }: { notifications: Notificati
   }, [notifications, tab, query, customized]);
   const additional = filtered.filter(t => !featuredHandles.has(t.handle));
   const hasDisabled = additional.some(t => t.topic !== null && t.enabled === false);
-  const sections = groupNotifications(additional);
+  const alertCount = useMemo(
+    () => notifications.filter((n) => n.recentOpsNotice !== null).length,
+    [notifications],
+  );
+
+  const showAll = tab !== "all" || Boolean(query) || customized || hasDisabled || alertCount > 0;
+  const previews = showAll ? [] : additional.filter(t => t.topic === null);
+  const sections = groupNotifications(showAll ? additional : additional.filter(t => t.topic !== null));
   const other = sections.flatMap(section => section.groups.map(({ group, items }) => (
     <SectionCard key={section.category + group} title={group}>
       <SummaryList>{items.map(item => <TemplateRow key={item.handle} handle={item.handle} label={item.title}
         description={item.description} template={item} />)}</SummaryList>
     </SectionCard>
   )));
-  const alertCount = useMemo(
-    () => notifications.filter((n) => n.recentOpsNotice !== null).length,
-    [notifications],
-  );
-
   return (
     <div className="space-y-5">
       {alertCount > 0 && (
@@ -72,7 +74,7 @@ export function NotificationsList({ notifications }: { notifications: Notificati
                   role="tab"
                   aria-selected={active}
                   onClick={() => setTab(t.id)}
-                  className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] transition-colors ${
+                  className={`rounded-[var(--radius-sm)] px-2.5 py-1 text-[13px] transition-colors max-sm:min-h-11 ${
                     active
                       ? "bg-surface-strong font-medium text-fg"
                       : "font-normal text-muted hover:bg-hover hover:text-fg"
@@ -91,11 +93,13 @@ export function NotificationsList({ notifications }: { notifications: Notificati
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search email templates"
               aria-label="Search email templates"
-              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-sm text-fg placeholder:text-muted"
+              className="w-full rounded-[var(--radius-sm)] border border-line-strong bg-bg py-1.5 pl-8 pr-3 text-sm text-fg placeholder:text-muted max-sm:min-h-11"
             />
           </div>
-          <button type="button" className={secondaryButton} aria-pressed={customized}
+          <button type="button" className={`${secondaryButton} group/filter max-sm:min-h-11 aria-pressed:border-fg aria-pressed:bg-surface-strong`} aria-pressed={customized}
             onClick={() => setCustomized(!customized)}>
+            <ListFilter className="size-3.5 shrink-0 group-aria-pressed/filter:hidden" aria-hidden />
+            <Check className="hidden size-3.5 shrink-0 group-aria-pressed/filter:block" aria-hidden />
             Customized or disabled
           </button>
         </div>
@@ -104,7 +108,13 @@ export function NotificationsList({ notifications }: { notifications: Notificati
             action={<button type="button" className={secondaryButton} onClick={() => { setTab("all"); setCustomized(false); setQuery(""); }}>Show all notifications</button>} />
         ) : <>
           <FeaturedTemplates templates={filtered} />
-          {tab !== "all" || query || customized || hasDisabled || alertCount > 0 ? other : other.length > 0 &&
+          {previews.length > 0 && (
+            <SectionCard title="Preview only">
+              <SummaryList>{previews.map(item => <TemplateRow key={item.handle} handle={item.handle} label={item.title}
+                description={item.description} template={item} />)}</SummaryList>
+            </SectionCard>
+          )}
+          {showAll ? other : other.length > 0 &&
             <Disclosure summary="More"><div className="space-y-5 pt-3">{other}</div></Disclosure>}
         </>}
     </div>

@@ -11,7 +11,7 @@ export const CUSTOMER_NOTIFICATION_GROUPS: readonly { title: string; rows: reado
     { name: "Draft order invoice", when: "Sent to the customer when you invoice a draft order", handle: "draft_order_invoice", topic: "draft_orders/update" },
     { name: "Shipping confirmation", when: "Sent to the customer when items are fulfilled and shipped", handle: "shipping_confirmation", topic: "fulfillments/create" },
     { name: "Order invoice", when: "Sent to the customer when an order has a balance left to pay", handle: "order_invoice", topic: "orders/edited" },
-    { name: "Order status link", when: "Sent to a guest customer who asks for a new link to their order", handle: "order_link", topic: null },
+    { name: "Order status link", when: "For a requested link to the order status page", handle: "order_link", topic: "orders/link_sent" },
   ] },
   { title: "Order exceptions", rows: [
     { name: "Order edited", when: "Sent to the customer when you change an order and choose to tell them", handle: "order_edited", topic: "orders/edited" },
@@ -23,11 +23,11 @@ export const CUSTOMER_NOTIFICATION_GROUPS: readonly { title: string; rows: reado
     { name: "Payment receipt", when: "Sent to the customer when a payment is recorded on their order", handle: "order_payment_receipt", topic: "orders/paid" },
     { name: "Pending payment succeeded", when: "Sent to the customer when a slow payment, such as a bank transfer, clears", handle: "pending_payment_success", topic: "orders/paid" },
     { name: "Pending payment failed", when: "Sent to the customer when a slow payment, such as a bank transfer, does not clear", handle: "pending_payment_error", topic: "orders/cancelled" },
-    { name: "Payment reminder", when: "Sent to the customer before or after a payment falls due", handle: "payment_reminder", topic: null },
+    { name: "Payment reminder", when: "For a reminder about an outstanding balance", handle: "payment_reminder", topic: "orders/payment_reminder" },
   ] },
   { title: "Shipping updated", rows: [
     { name: "Shipping update", when: "Sent to the customer when the tracking details of a shipment change", handle: "shipping_update", topic: "fulfillments/update" },
-    { name: "Out for delivery", when: "Sent to the customer when a carrier has their shipment out for delivery", handle: "out_for_delivery", topic: "fulfillments/update" },
+    { name: "Out for delivery", when: "For shipments marked out for delivery", handle: "out_for_delivery", topic: "fulfillments/update" },
     { name: "Delivered", when: "Sent to the customer when a carrier delivers their shipment", handle: "delivered", topic: "fulfillments/update" },
   ] },
   { title: "Local pickup", rows: [
@@ -49,7 +49,7 @@ export const CUSTOMER_NOTIFICATION_GROUPS: readonly { title: string; rows: reado
   ] },
   { title: "Gift cards and store credit", rows: [
     { name: "New gift card", when: "Sent to the recipient when a gift card is issued to them", handle: "gift_card_created", topic: "gift_cards/create" },
-    { name: "Gift card receipt", when: "Sent to the buyer of a gift card for someone else", handle: "gift_card_receipt", topic: null },
+    { name: "Gift card receipt", when: "For the buyer of an active gift card", handle: "gift_card_receipt", topic: "gift_cards/receipt" },
     { name: "Store credit issued", when: "Sent to the customer when store credit is added to their account", handle: "store_credit_issued", topic: "store_credit/credit" },
   ] },
   { title: "Back in stock", rows: [
@@ -59,13 +59,13 @@ export const CUSTOMER_NOTIFICATION_GROUPS: readonly { title: string; rows: reado
     { name: "Customer account invite", when: "Sent to the customer when you invite them to create an account", handle: "customer_account_invite", topic: "customer_invites/create" },
     { name: "Customer account welcome", when: "Sent to the customer when their account is activated", handle: "customer_account_welcome", topic: "customers/enable" },
     { name: "Customer password reset", when: "Accounts use passwordless sign-in with a one-time code (OTP)", handle: "customer_password_reset", topic: null },
-    { name: "Email change confirmation", when: "Sent to a customer's new address to confirm the change", handle: "customer_email_change_confirmation", topic: null },
-    { name: "Marketing confirmation", when: "Sent to confirm a marketing subscription when double opt-in is on", handle: "customer_marketing_confirmation", topic: null },
-    { name: "Contact customer", when: "The frame around a message your staff send to a customer", handle: "contact_customer", topic: null },
+    { name: "Email change confirmation", when: "For confirmation at the new email address", handle: "customer_email_change_confirmation", topic: "customers/email_changed" },
+    { name: "Marketing confirmation", when: "For confirmation of a marketing subscription", handle: "customer_marketing_confirmation", topic: "customers/marketing_confirmed" },
+    { name: "Contact customer", when: "For a message from your staff to a customer", handle: "contact_customer", topic: "customers/contacted" },
   ] },
   { title: "Saved payment methods", rows: [
     { name: "Add a payment method", when: "Sent to ask a customer to save a payment method", handle: "customer_payment_method_add_request", topic: null },
-    { name: "Update a payment method", when: "Sent to ask a customer to update a saved payment method", handle: "customer_payment_method_update_request", topic: null },
+    { name: "Update a payment method", when: "For a request to update a saved payment method", handle: "customer_payment_method_update_request", topic: "customer_payment_methods/update_requested" },
     { name: "Restore a payment method", when: "Sent to ask a customer to save a removed payment method again", handle: "customer_payment_method_restore_request", topic: null },
   ] },
   { title: "Abandoned checkouts", rows: [

@@ -11,7 +11,7 @@ export const featured = [
   ] },
   { title: "Shipping", rows: [
     ["shipping_confirmation", "Shipping confirmation", "Sent when an order is fulfilled"],
-    ["out_for_delivery", "Out for delivery", "Sent when the carrier marks the shipment out for delivery"],
+    ["out_for_delivery", "Out for delivery", "For shipments marked out for delivery"],
   ] },
   { title: "Accounts and checkout", rows: [
     ["abandoned_checkout", "Abandoned checkout", "Sent to shoppers who left"],

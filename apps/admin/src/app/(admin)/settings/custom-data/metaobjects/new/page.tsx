@@ -3,11 +3,11 @@ import { settingsSession } from "../../../../../../components/settings-gate.tsx"
 import { SettingsFrame } from "../../../../../../components/settings-screen.tsx";
 import { MetaobjectDefinitionForm } from "../../metaobject-definition-form.tsx";
 
-export const metadata: Metadata = { title: "Add metaobject definition" };
+export const metadata: Metadata = { title: "Add definition" };
 export const dynamic = "force-dynamic";
 
 export default async function NewMetaobjectDefinitionPage() {
-  const gate = await settingsSession("Add metaobject definition");
+  const gate = await settingsSession("Add definition");
   if (gate.denied) return gate.denied;
   return (
     <SettingsFrame title="Add definition" back={{ href: "/settings/custom-data", label: "Custom fields" }}>

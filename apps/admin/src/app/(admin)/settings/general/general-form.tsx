@@ -21,13 +21,14 @@ const ADDRESS_KEYS = ["countryCode", "company", "address1", "address2", "city", 
 /** `before` holds the keys that had an unsaved edit when the dialog opened, with that edit. */
 type Editor = { keys: readonly (keyof Values)[]; before: Partial<Values> } | null;
 
+type GeneralOutcome = SaveOutcome & { storeDetailsSaved?: true };
 type Versions = { shop: number; checkout: number | null };
 
 /**
  * Saves the shop's own fields, then order processing. When the second is refused after the first was saved, the answer names what was saved, so
  * the save bar keeps only what is still unsaved. Each write that is done reports the version the engine answered with (`saveVersioned`).
  */
-async function saveGeneral(current: Values, changed: (keyof Values)[], versions: Versions, onVersion: (which: keyof Versions, version: number) => void): Promise<SaveOutcome> {
+async function saveGeneral(current: Values, changed: (keyof Values)[], versions: Versions, onVersion: (which: keyof Versions, version: number) => void): Promise<GeneralOutcome> {
   const shopChanged = shopKeys(changed.filter((k) => !isProcessing(k)) as (keyof ShopValues)[]);
   const processing = changed.filter(isProcessing);
   let outcome: SaveOutcome = { kind: "saved" };
@@ -38,7 +39,9 @@ async function saveGeneral(current: Values, changed: (keyof Values)[], versions:
   if (processing.length && versions.checkout !== null) {
     const body = { ...Object.fromEntries(processing.map((k) => [k, current[k]])), expectedVersion: versions.checkout };
     const result = await saveVersioned("/checkout-settings", "PATCH", body, "checkout", onVersion);
-    if (result.kind === "error" && shopChanged.length && outcome.kind === "saved") return { ...result, applied: shopChanged };
+    if (shopChanged.length && outcome.kind === "saved" && result.kind !== "saved") {
+      return result.kind === "error" ? { ...result, applied: shopChanged } : { ...result, storeDetailsSaved: true };
+    }
     if (result.kind !== "saved") return result;
   }
   return outcome;
@@ -52,6 +55,7 @@ export function GeneralForm({ shop, checkout, zones, countries }: { shop: ShopDe
   const opened: Values = { ...openedValues(shop), autoFulfill: checkout?.autoFulfill ?? "NONE", autoArchive: checkout?.autoArchive ?? false };
   const { held, onVersion } = useHeldVersions<Versions>({ shop: shop.version, checkout: checkout?.version ?? null });
   const form = useSettingsForm<Values>(opened, (current, changed) => saveGeneral(current, changed, held, onVersion));
+  const outcome: GeneralOutcome | null = form.outcome;
   const v = form.values;
   const err = form.fieldErrors;
   const [editor, setEditor] = useState<Editor>(null);
@@ -71,12 +75,17 @@ export function GeneralForm({ shop, checkout, zones, countries }: { shop: ShopDe
   return (
     <div className="space-y-4">
       <SaveBar dirty={form.dirty} saving={form.busy} onSave={form.submit} onDiscard={form.discard} action="cm.shop.update" />
-      {form.outcome?.kind === "error" && form.outcome.applied?.length ? (
+      {!form.busy && outcome?.storeDetailsSaved && (
+        <p role="status" className="banner banner-warn">
+          Your store details were saved. {outcome.kind === "approval" ? "Order processing still needs approval." : "Review the conflict in order processing."}
+        </p>
+      )}
+      {outcome?.kind === "error" && outcome.applied?.length ? (
         <div role="alert" className="banner banner-warn space-y-1">
           <p className="font-medium">Your store details were saved.</p>
           <p className="font-medium">Order processing</p>
-          <p>{form.outcome.message}</p>
-          {form.dirty && <p>Discard removes only your unsaved changes.</p>}
+          <p>{outcome.message}</p>
+          {form.dirty && <p>Discard resets this form. It cannot undo changes already saved by the store.</p>}
         </div>
       ) : <SaveNotice outcome={form.outcome} onReload={form.reload} />}
       <fieldset aria-label="General settings" className="min-w-0 space-y-4">

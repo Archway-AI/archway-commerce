@@ -57,7 +57,7 @@ export default async function CustomDataPage({ searchParams }: { searchParams: P
         actions={<Link href="/settings/custom-data/metaobjects/new" className={`inline-flex items-center justify-center ${primaryButton}`}>Add definition</Link>}
       >
         {!metaobjects.ok ? (
-          <LoadError what="Metaobject definitions" />
+          <LoadError what="Content types" />
         ) : metaobjects.data.definitions.length === 0 ? (
           <EmptyNote title="No content types yet">A definition describes your own content type: its name and the fields each entry holds.</EmptyNote>
         ) : (

@@ -47,7 +47,9 @@ export default async function CustomerEventsPage() {
       {customPixels.supported && (
         <SectionCard
           title="Custom pixels"
-          description="Only an owner can add or change a pixel. Each pixel can reach only the domains listed below."
+          description={custom.ok && custom.data.pixels.length > 0
+            ? "Only an owner can add or change a pixel. Each pixel can reach only its allowed domains."
+            : "Only an owner can add or change a pixel."}
           info="Custom code runs on the checkout and thank-you pages in a sandbox. It cannot read the page, the payment form or cookies. A pixel receives checkout events only once the shopper gives the required consent."
         >
           {!custom.ok ? (
