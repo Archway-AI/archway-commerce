@@ -24,7 +24,7 @@ For a deployed storefront, give the engine its public `ARCHWAY_PUBLIC_URL`. Set 
 
 ## Verify the connection
 
-Install Node.js 26, pnpm, Git, and Chromium. The runner uses `/usr/bin/chromium` by default. Set `CHROMIUM_PATH` if Chromium is elsewhere. The runner needs network access to fetch Hydrogen and install dependencies. It sets the two Hydrogen environment variables itself and uses a local proxy to record Storefront requests.
+Install Node.js 26, pnpm, Git, and Chromium (or let Playwright use its installed Chromium). The runner auto-detects common system Chromium and Chrome paths, falls back to Playwright's Chromium, and honors `CHROMIUM_PATH` when set. The runner needs network access to fetch Hydrogen and install dependencies. It sets the two Hydrogen environment variables itself and uses a local proxy to record Storefront requests.
 
 From the Commerce repository root, run the browser tests against the seeded engine from the quickstart. The ref below pins Hydrogen to the revision in the recorded baseline.
 

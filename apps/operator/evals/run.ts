@@ -8,12 +8,13 @@ const ids = process.argv.slice(2);
 if (ids.some((id) => !/^(briefing|discount|low-stock|price|refund)$/.test(id))) {
   throw new Error("Pass case names only: briefing, discount, low-stock, price, refund.");
 }
-const database = new URL(process.env.DATABASE_URL ?? "postgres://postgres@127.0.0.1:5432/commerce_d2_eval");
-if (database.hostname !== "127.0.0.1" || !["", "5432"].includes(database.port) ||
-    !/^\/commerce_d2(?:_eval[a-z0-9_]*)?$/.test(database.pathname)) {
-  throw new Error("The evals require the local commerce_d2 or commerce_d2_eval database.");
+const database = new URL(process.env.DATABASE_URL ?? "postgres://postgres@127.0.0.1:5432/commerce_operator_eval");
+// commerce_d2 and commerce_d2_eval are older names that existing local setups still use.
+const family = /^\/commerce_(operator|d2)(?:_eval[a-z0-9_]*)?$/.exec(database.pathname)?.[1];
+if (database.hostname !== "127.0.0.1" || !["", "5432"].includes(database.port) || !family) {
+  throw new Error("The evals require the local commerce_operator_eval database.");
 }
-database.pathname = "/commerce_d2_eval";
+database.pathname = `/commerce_${family}_eval`;
 const app = fileURLToPath(new URL("../", import.meta.url));
 // Eve discovers its model from agent/agent.ts. Use the shipped agent files in a
 // temporary project, with only the model replaced by the deterministic fixture.

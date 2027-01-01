@@ -14,8 +14,9 @@ export async function storefront<T>(query: string, variables: Record<string, unk
     headers: { "content-type": "application/json", "x-shopify-storefront-access-token": TOKEN },
     body: JSON.stringify({ query, variables }),
   });
-  const body = (await res.json()) as { data?: T; errors?: { message: string }[] };
-  if (!res.ok || body.errors?.length || !body.data) throw new Error(`Storefront API answered ${res.status}: ${body.errors?.map((e) => e.message).join("; ") ?? "no data"}`);
+  const body = (await res.json().catch(() => ({}))) as { data?: T; errors?: { message: string }[]; error?: string };
+  const detail = body.errors?.length ? body.errors.map((e) => e.message).join("; ") : (body.error ?? "no data");
+  if (!res.ok || body.errors?.length || !body.data) throw new Error(`Storefront API answered ${res.status}: ${detail}`);
   return body.data;
 }
 

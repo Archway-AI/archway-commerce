@@ -86,6 +86,7 @@ mcp() {
   pnpm --filter @archway-ai/mcp run typecheck
   pnpm --filter @archway-ai/mcp run lint
   pnpm --filter @archway-ai/mcp test
+  pnpm --filter @archway/commerce-cli test
 }
 
 conformance & suites=$!

@@ -17,6 +17,8 @@ const HYDROGEN_REPO_URL = "https://github.com/Shopify/hydrogen.git";
 const HYDROGEN_TEMPLATE_PATH = "templates/react-router";
 const DEFAULT_STOREFRONT_TOKEN = "prototype-not-a-secret";
 const EXPECTED_STEPS = 6;
+// Playwright falls back to the Chromium it installed when none of these exists and CHROMIUM_PATH is unset.
+const SYSTEM_BROWSERS = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
 
 type CliOptions = {
   workDir: string | null;
@@ -510,7 +512,10 @@ async function main(): Promise<void> {
     }
 
     // 6. Run Playwright suite.
-    logStep("Running Playwright E2E suite");
+    const systemBrowser = process.env.CHROMIUM_PATH || SYSTEM_BROWSERS.find((path) => existsSync(path));
+    logStep(systemBrowser
+      ? `Running Playwright E2E suite with ${systemBrowser}`
+      : "Running Playwright E2E suite with Playwright's installed Chromium (run pnpm exec playwright install chromium if it is missing)");
     await runCommand("pnpm", ["exec", "playwright", "test", "--config", "playwright.config.mjs"], {
       cwd: HARNESS_DIR,
       inherit: true,
@@ -521,7 +526,7 @@ async function main(): Promise<void> {
         CART_STATE_FILE: cartStateFile,
         PLAYWRIGHT_JSON_OUTPUT_NAME: pwJsonPath,
         PLAYWRIGHT_OUTPUT_DIR: pwOutputDir,
-        CHROMIUM_PATH: process.env.CHROMIUM_PATH ?? "/usr/bin/chromium",
+        ...(systemBrowser ? { CHROMIUM_PATH: systemBrowser } : {}),
       },
     });
 

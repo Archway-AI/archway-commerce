@@ -326,10 +326,19 @@ main() {
     echo "The engine did not answer ${api_url}/health. Check: ${compose_cmd[*]} logs app" >&2
     exit 1
   fi
-  if ! curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "${api_url}/ready" >/dev/null; then
-    echo "The engine is up but ${api_url}/ready failed, so it cannot reach PostgreSQL. Check: ${compose_cmd[*]} logs app db" >&2
-    exit 1
-  fi
+  ready_status="$(curl -sS -o /dev/null -w '%{http_code}' --retry 10 --retry-connrefused --retry-delay 1 "${api_url}/ready" || true)"
+  ready_missing=0
+  case "$ready_status" in
+    200) ;;
+    404)
+      ready_missing=1
+      echo "Notice: ${api_url}/ready returned 404 (not included in this image tag). This image also predates Discovery and the GraphQL Playground, so the banner skips them."
+      ;;
+    *)
+      echo "The engine is up but ${api_url}/ready returned HTTP ${ready_status:-000}, so it cannot reach PostgreSQL. Check: ${compose_cmd[*]} logs app db" >&2
+      exit 1
+      ;;
+  esac
 
   agent_key=""
   if [ "$WITH_MCP" -eq 1 ]; then
@@ -352,17 +361,27 @@ main() {
     stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
   fi
 
-  mcp_step="./scripts/quickstart.sh --mcp     # print an MCP config for Claude Code, Cursor and Claude Desktop"
+  mcp_cmd="./scripts/quickstart.sh --mcp"
+  if [ "$PREBUILT" -eq 1 ]; then
+    mcp_cmd="./scripts/quickstart.sh --prebuilt --mcp"
+  fi
+  mcp_step="${mcp_cmd}     # print an MCP config for Claude Code, Cursor and Claude Desktop"
   if [ "$WITH_MCP" -eq 1 ]; then
     mcp_step="Paste the MCP config below into your agent client"
+  fi
+
+  discovery_lines="  Discovery:            ${api_url}/
+  GraphQL Playground:   ${api_url}/playground"
+  if [ "$ready_missing" -eq 1 ]; then
+    discovery_lines="  Discovery:            not available in this image tag
+  GraphQL Playground:   not available in this image tag"
   fi
 
   cat <<EOF
 
 Archway Commerce is running.
 
-  Discovery:            ${api_url}/
-  GraphQL Playground:   ${api_url}/playground
+${discovery_lines}
   Storefront GraphQL:   ${api_url}/api/${API_VERSION}/graphql.json
   Storefront token:     ${DEMO_STOREFRONT_TOKEN}  (public demo token)
   Admin GraphQL:        ${api_url}/admin/api/${API_VERSION}/graphql.json

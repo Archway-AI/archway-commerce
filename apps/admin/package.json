@@ -1,10 +1,22 @@
 {
   "name": "@archway-ai/commerce-admin",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "Archway Commerce Admin \u2014 Next.js module rendered inside Apache-2.0 @archwayai/ui",
+  "description": "The Archway Commerce Merchant Admin, a Next.js app built on @archwayai/ui.",
   "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Archway-AI/archway-commerce.git",
+    "directory": "apps/admin"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/apps/admin",
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-commerce/issues"
+  },
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "dev": "next dev --port 3713",
     "build": "next build",

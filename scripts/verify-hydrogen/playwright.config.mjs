@@ -1,4 +1,13 @@
+import { existsSync } from "node:fs";
 import { defineConfig } from "@playwright/test";
+
+// Use CHROMIUM_PATH or a system browser when one exists. Otherwise Playwright launches the Chromium it installed.
+const SYSTEM_BROWSERS = [
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+];
+const executablePath = process.env.CHROMIUM_PATH || SYSTEM_BROWSERS.find((path) => existsSync(path));
 
 export default defineConfig({
   testDir: ".",
@@ -24,7 +33,7 @@ export default defineConfig({
     baseURL: process.env.HYDROGEN_BASE_URL ?? "http://127.0.0.1:15173",
     headless: true,
     launchOptions: {
-      executablePath: process.env.CHROMIUM_PATH ?? "/usr/bin/chromium",
+      ...(executablePath ? { executablePath } : {}),
       args: ["--no-sandbox", "--disable-dev-shm-usage"],
     },
   },

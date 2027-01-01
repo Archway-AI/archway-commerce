@@ -52,7 +52,7 @@ The scheduled session stores its reply in the Eve stream. In development, POST t
 
 ## Run the deterministic evals
 
-Set local database credentials in the environment. The runner uses the D2 database name and starts test services on engine port 4739 and MCP port 4740. Stop manual servers on these ports before running it. The test project copies the shipped agent and replaces its model with Eve's `mockModel`. The engine uses its Stripe test adapter. Model-provider credentials are unnecessary.
+Set local database credentials in the environment. The runner uses the local `commerce_operator_eval` database on `127.0.0.1:5432` and starts test services on engine port 4739 and MCP port 4740. Stop manual servers on these ports before running it. The test project copies the shipped agent and replaces its model with Eve's `mockModel`. The engine uses its Stripe test adapter. Model-provider credentials are unnecessary.
 
 ```sh
 cd apps/operator

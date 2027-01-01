@@ -12,7 +12,11 @@ const readOnlyHint = TOKEN.startsWith("cmk_")
   : `\n${TOKEN_VAR} is not a cmk_ key. The ARCHWAY_ADMIN_TOKEN in .env is the shared read-only token, so writes fail with it. Set ARCHWAY_OWNER_KEY to the cmk_ owner key ./scripts/quickstart.sh printed.`;
 
 type Cost = { requestedQueryCost: number; actualQueryCost: number; throttleStatus: { maximumAvailable: number; currentlyAvailable: number; restoreRate: number } };
-type Answer<T> = { data?: T; errors?: { message: string }[]; extensions?: { cost?: Cost } };
+// A 401 carries `errors` as one string, the way Shopify sends `{ "errors": "[API] Invalid API key or access token" }`.
+type Answer<T> = { data?: T; errors?: string | { message: string }[]; extensions?: { cost?: Cost } };
+
+const errorText = (errors: Answer<unknown>["errors"]) =>
+  typeof errors === "string" ? errors : errors?.length ? errors.map((e) => e.message).join("; ") : undefined;
 
 async function admin<T>(query: string, variables: Record<string, unknown> = {}, idempotencyKey?: string): Promise<Answer<T> & { data: T }> {
   const res = await fetch(`${API_URL}/admin/api/${API_VERSION}/graphql.json`, {
@@ -20,8 +24,9 @@ async function admin<T>(query: string, variables: Record<string, unknown> = {}, 
     headers: { "content-type": "application/json", "x-shopify-access-token": TOKEN, ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) },
     body: JSON.stringify({ query, variables }),
   });
-  const body = (await res.json()) as Answer<T>;
-  if (!res.ok || body.errors?.length || !body.data) throw new Error(`Admin GraphQL answered ${res.status}: ${body.errors?.map((e) => e.message).join("; ") ?? "no data"}${readOnlyHint}`);
+  const body = (await res.json().catch(() => ({}))) as Answer<T>;
+  const errors = errorText(body.errors);
+  if (!res.ok || errors || !body.data) throw new Error(`Admin GraphQL answered ${res.status}: ${errors ?? "no data"}${readOnlyHint}`);
   return body as Answer<T> & { data: T };
 }
 
@@ -44,7 +49,7 @@ const CREATE = `mutation Create($product: ProductCreateInput!) {
 type Created = { productCreate: { product: { id: string; title: string; status: string } | null; userErrors: { field: string[]; message: string }[] } };
 const variables = { product: { title: `Example tee ${key.slice(0, 8)}`, status: "DRAFT" } };
 const first = await admin<Created>(CREATE, variables, key);
-const retry = await admin<Created>(CREATE, variables, key);
 if (first.data.productCreate.userErrors.length) throw new Error(first.data.productCreate.userErrors.map((e) => e.message).join("; ") + readOnlyHint);
+const retry = await admin<Created>(CREATE, variables, key);
 console.log(`productCreate  ${first.data.productCreate.product?.id}  (${cost(first.extensions?.cost)})`);
 console.log(`retry, same Idempotency-Key  ${retry.data.productCreate.product?.id}  ${retry.data.productCreate.product?.id === first.data.productCreate.product?.id ? "(the same product)" : "(a different product!)"}`);

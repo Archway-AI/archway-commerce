@@ -28,17 +28,15 @@ Pick the setup that matches where the engine runs.
 
 **Engine on the host** (`node src/server.ts`, see [docs/RUNBOOK.md](../../docs/RUNBOOK.md)). Start it with `ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` and subscribe `http://127.0.0.1:8787/`.
 
-**Engine in Docker Compose** (`./scripts/quickstart.sh`). Inside the `app` container `127.0.0.1` is the container itself, so subscribe `http://host.docker.internal:8787/` instead. `docker-compose.yml` forwards `ARCHWAY_WEBHOOKS_ALLOW_HTTP` from `.env`, so set `ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` in `.env` and apply it with `docker compose up -d --wait`. On Linux (where `host.docker.internal` is not mapped automatically) or when using `docker-compose.prebuilt.yml`, add a `docker-compose.override.yml` beside it:
+**Engine in Docker Compose** (`./scripts/quickstart.sh`). Inside the `app` container `127.0.0.1` is the container itself, so subscribe `http://host.docker.internal:8787/` instead. Both `docker-compose.yml` and `docker-compose.prebuilt.yml` forward `ARCHWAY_WEBHOOKS_ALLOW_HTTP` from `.env`. Set `ARCHWAY_WEBHOOKS_ALLOW_HTTP=1` in `.env` and apply it with `docker compose up -d --wait`, or `docker compose -f docker-compose.prebuilt.yml up -d --wait` with `--prebuilt`. Linux does not map `host.docker.internal` automatically, so add a `docker-compose.override.yml` beside it:
 
 ```yaml
 services:
   app:
-    environment:
-      ARCHWAY_WEBHOOKS_ALLOW_HTTP: "1"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 ```
 
-Then apply it with `docker compose up -d --wait`. Compose reads the override file automatically. With `--prebuilt`, pass both files with `docker compose -f docker-compose.prebuilt.yml -f docker-compose.override.yml up -d --wait`.
+Compose reads the override file automatically. With `--prebuilt`, pass both files with `docker compose -f docker-compose.prebuilt.yml -f docker-compose.override.yml up -d --wait`.
 
 Docker Desktop on macOS and Windows forwards `host.docker.internal` to services on the host's loopback, so the default `HOST=127.0.0.1` works. On Linux, `host-gateway` is the Docker bridge address, so start the receiver with `HOST=172.17.0.1` (check yours with `ip -4 addr show docker0`).

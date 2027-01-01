@@ -132,7 +132,7 @@ test("validate_compose_env rejects an existing .env with empty Compose secrets o
   }
 });
 
-function runQuickstartWithStubs(args: string[], envFileContent: string) {
+function runQuickstartWithStubs(args: string[], envFileContent: string, readyStatus = "200") {
   const root = mkdtempSync(join(tmpdir(), "quickstart-run-test-"));
   try {
     mkdirSync(join(root, "scripts"));
@@ -151,8 +151,13 @@ function runQuickstartWithStubs(args: string[], envFileContent: string) {
       "esac",
       "exit 0",
     ].join("\n"));
-    stub("curl", "exit 0");
-    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, STUB_LOG: log };
+    stub("curl", [
+      'case "$*" in',
+      '  *"%{http_code}"*/ready) printf \'%s\' "$READY_STATUS" ;;',
+      "esac",
+      "exit 0",
+    ].join("\n"));
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, STUB_LOG: log, READY_STATUS: readyStatus };
     for (const name of ["COMMERCE_PORT", "ADMIN_PORT", "POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD", "POSTGRES_APP_USER", "ADMIN_SESSION_SECRET"]) delete env[name];
     const result = spawnSync("bash", [join(root, "scripts", "quickstart.sh"), ...args], { cwd: root, encoding: "utf8", env });
     const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
@@ -261,4 +266,31 @@ test("print_mcp_config escapes JSON strings including control chars, resolves no
     );
     assert.equal(JSON.parse(encoded), controlInput, `${shell}: json_string control char roundtrip`);
   }
+});
+
+test("quickstart.sh treats a 404 from /ready as an older image tag, still prints the owner key, and exits 0", () => {
+  const run = runQuickstartWithStubs(["--prebuilt"], FILLED_ENV, "404");
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /\/ready returned 404 \(not included in this image tag\)/);
+  assert.match(run.stdout, new RegExp(`Demo owner key: +${OWNER_KEY}$`, "m"));
+  assert.match(run.stdout, /Storefront GraphQL: +http:\/\/127\.0\.0\.1:4318\/api\/2026-10\/graphql\.json$/m);
+  assert.match(run.stdout, /Discovery: +not available in this image tag$/m);
+  assert.doesNotMatch(run.stdout, /\/playground$/m);
+  assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+});
+
+test("quickstart.sh fails with the PostgreSQL hint when /ready returns 503", () => {
+  const run = runQuickstartWithStubs([], FILLED_ENV, "503");
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /\/ready returned HTTP 503, so it cannot reach PostgreSQL/);
+  assert.doesNotMatch(run.stdout, /Demo owner key/);
+});
+
+test("quickstart.sh --prebuilt keeps --prebuilt in the MCP next step", () => {
+  const run = runQuickstartWithStubs(["--prebuilt"], FILLED_ENV);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.calls, /^docker compose -f docker-compose\.prebuilt\.yml pull$/m);
+  assert.match(run.stdout, /3\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
+  assert.match(run.stdout, /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m);
+  assert.match(run.stdout, /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml down/);
 });
