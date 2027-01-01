@@ -12,6 +12,7 @@ export const RELEASE_SAFETY_TESTS = [
   "src/payments/paypal-async-refund.test.ts",
   "src/payments/reconciliation-api.test.ts",
   "src/tax/variant-taxable.test.ts",
+  "src/tax/stripe-amount-bounds.test.ts",
   "src/reports/tax-liability.test.ts",
   "scripts/verify/stripe-sandbox-harness.test.ts",
 ] as const;

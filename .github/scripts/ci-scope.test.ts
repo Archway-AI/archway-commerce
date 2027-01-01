@@ -1825,6 +1825,14 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(mergeRun, /expected_arm64=\$\(resolve_platform_manifest_digest arm64 "\$arm64_digest"\)/);
     assert.match(mergeRun, /\[\[ "\$published_amd64" != "\$expected_amd64" \]\]/);
     assert.match(mergeRun, /\[\[ "\$published_arm64" != "\$expected_arm64" \]\]/);
+    assert.match(mergeRun, /docker buildx imagetools inspect --format '\{\{\.Manifest\.Digest\}\}' "\$tag"/);
+    assert.match(mergeRun, /\/tmp\/published-digests\/index/);
+    assert.match(mergeRun, /\/tmp\/published-digests\/amd64/);
+    assert.match(mergeRun, /\/tmp\/published-digests\/arm64/);
+    const uploadPublished = (publishJobs.publish.steps ?? []).find((step) => step.uses === "actions/upload-artifact@v7");
+    assert.ok(uploadPublished && isYamlObject(uploadPublished.with), "publish must upload verified published digest artifact");
+    assert.equal(uploadPublished.with.name, "published-digest-${{ matrix.name }}");
+    assert.equal(uploadPublished.with.path, "/tmp/published-digests/*");
     const unwrapJqMatch = /jq -er --arg arch "\$arch" --arg fallback "\$candidate" '([\s\S]+?)'/.exec(mergeRun);
     assert.ok(unwrapJqMatch, "expected candidate manifest unwrap jq expression in publish step");
     const runUnwrapJq = (arch: string, fallback: string, manifestJson: unknown) =>
@@ -1922,12 +1930,21 @@ describe("release-gate workflows and Dependabot config", () => {
     const summaryJob = publishJobs["publish-summary"];
     assert.ok(summaryJob, "publish-summary job must exist");
     assert.deepEqual(normalizeNeeds(summaryJob.needs), ["publish", "verify-prebuilt"]);
+    const summaryDownloads = (summaryJob.steps ?? []).filter((step) => step.uses === "actions/download-artifact@v8");
+    assert.deepEqual(
+      summaryDownloads.map((step) => (isYamlObject(step.with) ? step.with.name : undefined)),
+      ["published-digest-engine", "published-digest-admin"],
+    );
     const summaryStep = getStep(summaryJob, "Publish multi-arch digest summary");
     const summaryRun = String(summaryStep.run);
+    assert.match(summaryRun, /\/tmp\/digests\/engine\/index/);
     assert.match(summaryRun, /\/tmp\/digests\/engine\/amd64/);
     assert.match(summaryRun, /\/tmp\/digests\/engine\/arm64/);
+    assert.match(summaryRun, /\/tmp\/digests\/admin\/index/);
     assert.match(summaryRun, /\/tmp\/digests\/admin\/amd64/);
     assert.match(summaryRun, /\/tmp\/digests\/admin\/arm64/);
+    assert.match(summaryRun, /ghcr\.io\/archway-ai\/archway-commerce:\$\{COMMERCE_IMAGE_TAG\}@\$\{engine_index\}/);
+    assert.match(summaryRun, /ghcr\.io\/archway-ai\/archway-commerce-admin:\$\{COMMERCE_IMAGE_TAG\}@\$\{admin_index\}/);
     assert.match(summaryRun, /GITHUB_SHA/);
     assert.match(summaryRun, /GITHUB_STEP_SUMMARY/);
   });

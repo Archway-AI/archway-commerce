@@ -123,7 +123,7 @@ describe("multi-leg refund settlement identities and aggregate status", () => {
     assert.deepEqual(res.json.legs, expectedLegs);
     assert.deepEqual(res.json.refund.legs, expectedLegs);
 
-    // GET /orders/:id reflects both underlying legs: leg 1 succeeded, leg 2 still pending.
+    // GET /orders/:id reflects both underlying legs AND authoritative refundPlans without leaking note/reason free text.
     const detailBefore = await w.admin("GET", `/orders/${order.id}`);
     assert.equal(detailBefore.status, 200);
     const byProviderIdBefore = new Map(
@@ -131,6 +131,20 @@ describe("multi-leg refund settlement identities and aggregate status", () => {
     );
     assert.equal(byProviderIdBefore.get(leg1.id), "succeeded");
     assert.equal(byProviderIdBefore.get(leg2.id), "pending");
+    const plansBefore = detailBefore.json.refundPlans as Array<{
+      requestId: string;
+      refundIds: string[];
+      legs: RefundLegSummary[];
+      replacementGiftCardId: string | null;
+      createdAt: string;
+    }>;
+    assert.equal(plansBefore.length, 1);
+    assert.deepEqual(plansBefore[0].refundIds, expectedIds);
+    assert.deepEqual(plansBefore[0].legs, expectedLegs);
+    assert.equal(plansBefore[0].replacementGiftCardId, null);
+    assert.ok(plansBefore[0].requestId.length > 0);
+    assert.ok(plansBefore[0].createdAt.length > 0);
+    assert.equal(JSON.stringify(plansBefore).includes("split leg test"), false, "refundPlans must not leak free-text reason");
 
     // Delivering Stripe refund.updated (succeeded) for leg 2 settles the remaining leg.
     const leg2Meta = (w.stripe.refundCalls.find((c) => c.id === leg2.id)?.params.metadata ?? {}) as Json;
@@ -254,7 +268,7 @@ describe("multi-leg refund settlement identities and aggregate status", () => {
     assert.deepEqual(replay.json, res.json);
     assert.equal(recordedCalls.length, 1);
 
-    // Order detail exposes both underlying refund rows with matching IDs.
+    // Order detail exposes both underlying refund rows AND authoritative refundPlans with matching IDs.
     const detail = await w.admin("GET", `/orders/${order.id}`);
     assert.equal(detail.status, 200);
     const refundRows = detail.json.refunds as Array<{ id: string; stripeRefundId: string | null; status: string }>;
@@ -262,6 +276,17 @@ describe("multi-leg refund settlement identities and aggregate status", () => {
     const stRow = refundRows.find((r) => r.stripeRefundId === stripeLeg.id);
     assert.equal(gcRow?.status, "succeeded");
     assert.equal(stRow?.status, "pending");
+    const plans = detail.json.refundPlans as Array<{
+      requestId: string;
+      refundIds: string[];
+      legs: RefundLegSummary[];
+      replacementGiftCardId: string | null;
+      createdAt: string;
+    }>;
+    assert.equal(plans.length, 1);
+    assert.deepEqual(plans[0].refundIds, [legs[0].refundId, stripeLeg.id]);
+    assert.deepEqual(plans[0].legs, legs);
+    assert.equal(JSON.stringify(plans).includes("gift card plus stripe pending"), false);
     assert.deepEqual(await w.violations(), []);
   });
 

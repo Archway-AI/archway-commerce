@@ -5,10 +5,12 @@ import { and, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db, Queryable, Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
-import { govOutcomeOutbox, govReceipts, govRequests } from "../db/schema.ts";
+import { govOutcomeOutbox, govReceipts, govRequests, orders } from "../db/schema.ts";
 import { UserError } from "../admin/input.ts";
 import { lockCustomersOf, lockFailure } from "../customer/holders.ts";
 import { lockOrder } from "../orders/common.ts";
+import { orderRefMatch } from "../orders/holds.ts";
+import { orderRefKey, orderRefKeys, orderRefKeySql } from "../orders/order-ref.ts";
 import { allocateReturnRefund } from "../orders/return-refund-balance.ts";
 import { fenceRefusal } from "../orders/fence.ts";
 import { lockForBaseRefund } from "../orders/refund.ts";
@@ -344,9 +346,82 @@ export async function recordDecision(tx: Tx, mode: Receipt["mode"], current: Gov
   return request;
 }
 
-export async function listRequests(db: Db, orgId: string, status?: RequestStatus): Promise<GovRequest[]> {
+export type ListRequestsFilter = {
+  action?: ActionName;
+  orderId?: string;
+  targetId?: string;
+};
+
+const SHOPIFY_ORDER_GID = /^gid:\/\/shopify\/Order\/(\d{1,18})$/i;
+
+function stripOrderGid(raw: string): string {
+  const trimmed = raw.trim();
+  const match = SHOPIFY_ORDER_GID.exec(trimmed);
+  return match ? match[1]! : trimmed;
+}
+
+async function resolveOrderRefKeys(db: Queryable, orgId: string, rawRef: string): Promise<string[]> {
+  const stripped = stripOrderGid(rawRef);
+  const match = orderRefMatch(stripped);
+  const [order] = match
+    ? await db
+      .select({ id: orders.id, number: orders.number, legacyId: orders.legacyId })
+      .from(orders)
+      .where(and(eq(orders.orgId, orgId), match))
+      .limit(1)
+    : [];
+  if (order) {
+    return [
+      ...orderRefKeys(order),
+      `u:#${order.number}`,
+      `u:gid://shopify/order/${order.legacyId}`,
+    ];
+  }
+  const trimmed = rawRef.trim();
+  const keys = [orderRefKey(stripped), `u:${trimmed.toLowerCase()}`];
+  return [...new Set(keys)];
+}
+
+export async function listRequests(
+  db: Db,
+  orgId: string,
+  status?: RequestStatus,
+  filter?: ListRequestsFilter,
+): Promise<GovRequest[]> {
+  const where = [
+    eq(govRequests.orgId, orgId),
+    status
+      ? eq(govRequests.status, status)
+      : inArray(govRequests.status, ["pending", "approved", "rejected", "executed", "failed", "expired", "outcome_unknown", "closed"]),
+  ];
+
+  if (filter?.action) {
+    where.push(eq(govRequests.action, filter.action));
+  }
+
+  const idOrNumberKey = orderRefKeySql(sql`${govRequests.params} ->> 'idOrNumber'`);
+  const orderIdKey = orderRefKeySql(sql`${govRequests.params} ->> 'orderId'`);
+
+  if (filter?.orderId) {
+    const keys = await resolveOrderRefKeys(db, orgId, filter.orderId);
+    where.push(or(inArray(idOrNumberKey, keys), inArray(orderIdKey, keys))!);
+  }
+
+  if (filter?.targetId) {
+    const keys = await resolveOrderRefKeys(db, orgId, filter.targetId);
+    const lower = filter.targetId.trim().toLowerCase();
+    where.push(or(
+      inArray(idOrNumberKey, keys),
+      inArray(orderIdKey, keys),
+      sql`lower(${govRequests.params} ->> 'returnId') = ${lower}`,
+      sql`lower(${govRequests.params} ->> 'customerId') = ${lower}`,
+      sql`lower(${govRequests.params} ->> 'draftOrderId') = ${lower}`,
+      sql`lower(${govRequests.params} ->> 'id') = ${lower}`,
+    )!);
+  }
+
   const rows = await db.select().from(govRequests)
-    .where(and(eq(govRequests.orgId, orgId), status ? eq(govRequests.status, status) : inArray(govRequests.status, ["pending", "approved", "rejected", "executed", "failed", "expired", "outcome_unknown", "closed"])))
+    .where(and(...where))
     .orderBy(desc(govRequests.createdAt), desc(govRequests.id)).limit(200);
   return rows.map(toRequest);
 }

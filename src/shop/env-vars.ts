@@ -94,6 +94,8 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   CRON_SECRET: "authenticates the scheduler that calls every shop's jobs; no shop owns it",
   COMMERCE_API_URL: "self-hosted scheduler only (scripts/docker-cron.ts): the engine whose job routes it calls for every shop; no shop reads it",
   CRON_TIMEOUT_MS: "self-hosted scheduler only (scripts/docker-cron.ts): how long it waits for one job route; no shop reads it",
+  CRON_HEALTH_FILE: "self-hosted scheduler only (scripts/docker-cron.ts): path to the atomic JSON health snapshot written after each tick and read by --check-health; no shop reads it",
+  CRON_MAX_CONSECUTIVE_FAILURES: "self-hosted scheduler only (scripts/docker-cron.ts): consecutive failed ticks allowed before --check-health exits 1; no shop reads it",
   ARCHWAY_ADMIN_TOKEN: "one shared secret for scripts and CI, bound to the one shop ARCHWAY_ADMIN_TOKEN_ORG names; it stands for no person. Shop staff use per-org keys",
   ARCHWAY_ADMIN_TOKEN_ORG: "which one shop the deployment's shared admin token works in",
   ARCHWAY_ADMIN_TOKEN_WRITES: "whether the deployment's shared admin token may write (as staff) in its one shop",

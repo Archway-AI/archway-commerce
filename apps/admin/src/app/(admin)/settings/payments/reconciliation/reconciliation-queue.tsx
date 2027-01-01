@@ -35,8 +35,10 @@ import {
   isUnsettledConfirmedItem,
   kindLabel,
   mergeReconciliationPages,
+  normalizeReconciliationCounts,
   providerLabel,
   recomputeReconciliationCounts,
+  reconcileRefreshedQueue,
   resolveReconciliationOperation,
   settlementStageOf,
   transitionReconciliationCounts,
@@ -69,11 +71,15 @@ export function ReconciliationQueue({
 }) {
   const router = useRouter();
   const [items, setItems] = useState<ReconciliationItem[]>(initialItems);
-  const [counts, setCounts] = useState<ReconciliationCounts>(initialCounts);
+  const [counts, setCounts] = useState<ReconciliationCounts>(() =>
+    normalizeReconciliationCounts(initialItems, initialCounts),
+  );
   const [workerHealth, setWorkerHealth] = useState<ReconciliationWorkerHealth | null>(initialWorkerHealth);
   const [nextCursor, setNextCursor] = useState<string | null>(initialNextCursor);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [filters, setFilters] = useState<ReconciliationFilters>({
     provider: "all",
     state: "all",
@@ -146,14 +152,46 @@ export function ReconciliationQueue({
         setLoadMoreError(result.error);
         return;
       }
-      setItems((prev) => mergeReconciliationPages(prev, result.data.items));
-      setCounts(result.data.counts);
+      const merged = mergeReconciliationPages(items, result.data.items);
+      setItems(merged);
+      setCounts(normalizeReconciliationCounts(merged, result.data.counts));
       setNextCursor(result.data.nextCursor ?? null);
       if (result.data.workerHealth !== undefined) {
         setWorkerHealth(result.data.workerHealth);
       }
     } finally {
       setLoadingMore(false);
+    }
+  }
+
+  function applyQueueSnapshot(next: {
+    items: ReconciliationItem[];
+    counts: ReconciliationCounts;
+    nextCursor?: string | null;
+    workerHealth?: ReconciliationWorkerHealth | null;
+  }) {
+    setItems(next.items);
+    setCounts(next.counts);
+    setNextCursor(next.nextCursor ?? null);
+    if (next.workerHealth !== undefined) {
+      setWorkerHealth(next.workerHealth);
+    }
+  }
+
+  async function handleRefreshQueue() {
+    if (refreshing) return;
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      const refreshed = await fetchReconciliationQueue();
+      if (!refreshed.ok) {
+        setRefreshError(refreshed.error);
+        return;
+      }
+      applyQueueSnapshot(reconcileRefreshedQueue(refreshed.data, null, pendingReceipts));
+      router.refresh();
+    } finally {
+      setRefreshing(false);
     }
   }
 
@@ -164,27 +202,7 @@ export function ReconciliationQueue({
   }) {
     const refreshed = await fetchReconciliationQueue();
     if (!refreshed.ok) return;
-
-    const serverItems = refreshed.data.items.map((item) =>
-      item.operationId === pendingOp.operationId
-        ? {
-            ...item,
-            resolutionStatus: item.resolutionStatus ?? pendingOp.resolution.resolutionStatus,
-            providerStatus: item.providerStatus ?? pendingOp.resolution.providerStatus,
-            nextDueAt: item.nextDueAt ?? pendingOp.resolution.nextDueAt,
-          }
-        : item,
-    );
-    const hasPendingRow = serverItems.some((item) => item.operationId === pendingOp.operationId);
-    const nextItems = hasPendingRow
-      ? serverItems
-      : mergeReconciliationPages(serverItems, [pendingOp.fallbackItem]);
-    setItems(nextItems);
-    setCounts(refreshed.data.counts);
-    setNextCursor(refreshed.data.nextCursor ?? null);
-    if (refreshed.data.workerHealth !== undefined) {
-      setWorkerHealth(refreshed.data.workerHealth);
-    }
+    applyQueueSnapshot(reconcileRefreshedQueue(refreshed.data, pendingOp, pendingReceipts));
   }
 
   async function handleSubmitResolution(e: FormEvent) {
@@ -391,6 +409,24 @@ export function ReconciliationQueue({
       )}
 
       <section aria-label="Filter reconciliation queue" className="rounded-[var(--radius-lg)] border border-line bg-surface p-3.5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          {refreshError ? (
+            <span role="alert" data-testid="reconciliation-refresh-error" className="text-xs text-danger">
+              {refreshError}
+            </span>
+          ) : (
+            <span className="text-xs text-muted">Filter or refresh unresolved payment operations</span>
+          )}
+          <button
+            type="button"
+            data-testid="reconciliation-refresh"
+            disabled={refreshing || submitting}
+            onClick={() => void handleRefreshQueue()}
+            className={BUTTON_SECONDARY}
+          >
+            {refreshing ? "Refreshing…" : "Refresh queue"}
+          </button>
+        </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label htmlFor="recon-provider" className="mb-1 block text-xs font-medium text-muted">Provider</label>
@@ -500,7 +536,13 @@ export function ReconciliationQueue({
                             <Link href={`/orders/${item.orderId}`} className="block font-medium text-fg underline underline-offset-4">
                               {item.orderNumber !== null ? `Order #${item.orderNumber}` : item.orderId}
                             </Link>
-                            <StatusBadge label="Locally settled order" tone="success" />
+                            {stage === "locally_settled" ? (
+                              <StatusBadge label="Locally settled order" tone="success" />
+                            ) : resolutionMeta && item.resolutionStatus !== "resolved" ? (
+                              <StatusBadge label={resolutionMeta.label} tone={resolutionMeta.tone} />
+                            ) : (
+                              <StatusBadge label={stageInfo.shortLabel} tone={stageInfo.tone} />
+                            )}
                           </div>
                         ) : stage === "provider_confirmed_awaiting_order" ? (
                           <span className="font-medium text-warning">Awaiting local order</span>

@@ -847,10 +847,112 @@ export type RefundLegSummary = {
   status: string;
   amountMinor: string;
 };
+export type OrderRefundPlanView = {
+  requestId: string;
+  refundIds: string[];
+  legs: RefundLegSummary[];
+  replacementGiftCardId: string | null;
+  createdAt: string;
+};
 type Plan = { result: Record<string, unknown>; stripeMinor: bigint };
 
 const PAYMENT_TENDERS: ReadonlySet<string> = new Set<PaymentProviderId>(["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"]);
 const isGatewayOrder = (order: Pick<OrderRow, "paymentProvider">) => Boolean(order.paymentProvider && order.paymentProvider !== "stripe");
+
+const nonEmptyTrimmed = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
+
+const numericMinorString = (value: unknown): string | null => {
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return value.trim();
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return null;
+};
+
+function parsePlanLegs(raw: unknown): RefundLegSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RefundLegSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const refundId = nonEmptyTrimmed(rec.refundId);
+    const provider = nonEmptyTrimmed(rec.provider);
+    const status = nonEmptyTrimmed(rec.status);
+    const amountMinor = numericMinorString(rec.amountMinor);
+    if (!refundId || !provider || !status || amountMinor === null) continue;
+    out.push({ refundId, provider, status, amountMinor });
+  }
+  return out;
+}
+
+function parsePlanRefundIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const id = nonEmptyTrimmed(item);
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/** Projects only structured, non-personal settlement metadata from a stored refund plan row. */
+export function projectRefundPlanView(row: {
+  requestId: string;
+  result: Record<string, unknown>;
+  replacementGiftCardId: string | null;
+  createdAt: Date;
+}): OrderRefundPlanView {
+  const result = row.result && typeof row.result === "object" && !Array.isArray(row.result) ? row.result : {};
+  const refundObj =
+    result.refund && typeof result.refund === "object" && !Array.isArray(result.refund)
+      ? (result.refund as Record<string, unknown>)
+      : null;
+
+  let legs = parsePlanLegs(Array.isArray(result.legs) ? result.legs : refundObj?.legs);
+  const rawIds = parsePlanRefundIds(Array.isArray(result.refundIds) ? result.refundIds : refundObj?.refundIds);
+  const refundIds: string[] = [...rawIds];
+
+  // Legacy plans predating result.legs / result.refundIds still record every provider split in result.allocation.
+  if (legs.length === 0 && refundIds.length === 0 && Array.isArray(result.allocation)) {
+    const legacyLegs: RefundLegSummary[] = [];
+    for (const entry of result.allocation) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      const tender = nonEmptyTrimmed(rec.tender);
+      const amountMinor = numericMinorString(rec.amountMinor);
+      if (!tender || !PAYMENT_TENDERS.has(tender) || amountMinor === null) continue;
+      const id = nonEmptyTrimmed(rec.refundId) ?? row.requestId;
+      legacyLegs.push({ refundId: id, provider: tender, status: "pending", amountMinor });
+    }
+    legs = legacyLegs;
+  }
+
+  for (const leg of legs) {
+    if (!refundIds.includes(leg.refundId)) refundIds.push(leg.refundId);
+  }
+
+  return {
+    requestId: row.requestId,
+    refundIds,
+    legs,
+    replacementGiftCardId: row.replacementGiftCardId ?? null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/** Authoritative planned refund legs for an order, used by Admin recovery instead of guessing derived IDs. */
+export async function refundPlansForOrder(db: Queryable, orgId: string, orderId: string): Promise<OrderRefundPlanView[]> {
+  const rows = await db
+    .select({
+      requestId: refundPlans.requestId,
+      result: refundPlans.result,
+      replacementGiftCardId: refundPlans.replacementGiftCardId,
+      createdAt: refundPlans.createdAt,
+    })
+    .from(refundPlans)
+    .where(and(eq(refundPlans.orgId, orgId), eq(refundPlans.orderId, orderId)))
+    .orderBy(asc(refundPlans.createdAt), asc(refundPlans.requestId));
+  return rows.map(projectRefundPlanView);
+}
 
 function aggregateRefundLegStatus(
   legs: readonly RefundLegSummary[],
