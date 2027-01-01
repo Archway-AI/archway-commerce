@@ -290,6 +290,10 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
             {visibleRows.map(({ item, counts, level }) => {
               const variant = hasRealVariant(item.variantTitle) ? item.variantTitle : null;
               const dirty = edits[item.inventoryItemId] !== undefined && changed.some((c) => c.item.inventoryItemId === item.inventoryItemId);
+              const lowStock = item.levels.some((entry) =>
+                (!locationId || entry.locationId === locationId) &&
+                entry.lowStockThreshold != null && entry.available <= entry.lowStockThreshold,
+              );
               const parts = unavailableParts(counts.unavailable);
               const full = `${item.productTitle}${variant ? `, ${variant}` : ""}`;
               const checked = selected.has(item.inventoryItemId);
@@ -319,11 +323,25 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                       <span className="hidden sm:inline-flex">
                         <ProductThumb url={item.imageUrl} />
                       </span>
-                      <div className="min-w-0">
-                        <Link href={`/inventory/items/${item.inventoryItemId}`} className="font-medium text-fg hover:underline">
+                      <div className="min-w-0 max-sm:w-44 max-sm:wrap-anywhere">
+                        <Link href={`/inventory/items/${item.inventoryItemId}`} className="font-medium text-fg hover:underline max-sm:inline-flex max-sm:min-h-11 max-sm:items-center">
                           {item.productTitle}
                         </Link>
                         {variant && <span className="ml-2 rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-xs text-muted">{variant}</span>}
+                        <div className="text-[13px] leading-[18px] text-muted md:hidden">
+                          <p>{item.sku ?? "No SKU"}</p>
+                          {locationId && level?.locationId !== locationId ? (
+                            <p className="sm:hidden">Location quantities unavailable</p>
+                          ) : (
+                            <div className="tabular-nums sm:hidden">
+                              <p className="text-fg">
+                                {edits[item.inventoryItemId] !== undefined ? "Saved ready to sell" : "Ready to sell"} · {counts.available}
+                              </p>
+                              {lowStock && <p className="text-warning">{locationId ? "Low stock" : "Low stock at a location"}</p>}
+                              <p>Committed {counts.committed} · At checkout {counts.reserved} · Incoming {counts.incoming}</p>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </td>

@@ -164,10 +164,15 @@ export function TransfersTable({
       header: "Transfer",
       cell: (t) => (
         <div>
-          <Link href={`/inventory/transfers/${t.id}`} className="font-medium text-fg hover:underline">
+          <Link href={`/inventory/transfers/${t.id}`} className="font-medium text-fg hover:underline max-sm:inline-flex max-sm:min-h-11 max-sm:items-center">
             {t.name}
           </Link>
           {t.referenceName ? <p className="text-xs text-muted">{t.referenceName}</p> : null}
+          <div className="text-[13px] leading-[18px] text-muted md:hidden">
+            <p className="sm:hidden">Created {t.dateLabel}</p>
+            <p>From {t.originName}</p>
+            <p className="sm:hidden">To {t.destinationName}</p>
+          </div>
         </div>
       ),
     },
@@ -178,7 +183,7 @@ export function TransfersTable({
       className: "hidden sm:table-cell",
     },
     { key: "origin", header: "Origin", cell: (t) => t.originName, className: "hidden md:table-cell" },
-    { key: "destination", header: "Destination", cell: (t) => t.destinationName },
+    { key: "destination", header: "Destination", cell: (t) => t.destinationName, className: "hidden sm:table-cell" },
     {
       key: "status",
       header: "Status",

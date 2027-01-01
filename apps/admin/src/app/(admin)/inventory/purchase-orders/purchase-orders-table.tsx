@@ -167,10 +167,18 @@ export function PurchaseOrdersTable({
       header: "Purchase order",
       cell: (po) => (
         <div>
-          <Link href={`/inventory/purchase-orders/${po.id}`} className="font-medium text-fg hover:underline">
+          <Link href={`/inventory/purchase-orders/${po.id}`} className="font-medium text-fg hover:underline max-sm:inline-flex max-sm:min-h-11 max-sm:items-center">
             {po.name}
           </Link>
           {po.referenceNumber ? <p className="text-xs text-muted">{po.referenceNumber}</p> : null}
+          <div className="text-[13px] leading-[18px] text-muted lg:hidden">
+            <p className="sm:hidden">From {po.supplierName}</p>
+            <p className="md:hidden">To {po.destinationName}</p>
+            <p>Expected <span className="whitespace-nowrap">{po.expectedLabel}</span></p>
+            {po.status !== "DRAFT" && (
+              <p className="text-fg sm:hidden">Received {po.receivedQuantity} of {po.totalQuantity}</p>
+            )}
+          </div>
         </div>
       ),
     },
