@@ -17,7 +17,7 @@ import { FrameSlotsProvider, type PageNotice, type FramePageState } from "./fram
 import { SettingsReturnProvider, useSettingsReturnHref } from "./settings-return.tsx";
 import { useConsoleFrame, type ConsoleFrameState } from "../lib/console-frame.ts";
 import { settingsCommands } from "../lib/settings-commands.ts";
-import { loadRecentRecords, mergeCommandEntries, searchLiveRecords, type CommandEntry } from "../lib/command-search.ts";
+import { createPaletteSearch, mergeCommandEntries, searchLiveRecords, type CommandEntry } from "../lib/command-search.ts";
 import { formatInt } from "../lib/format.ts";
 import { titleBarForPath, type AdminNavGroup, type AdminNavIconName, type AdminNavItem } from "../lib/nav.ts";
 import { usePhoneLayout } from "../lib/phone-layout.ts";
@@ -240,7 +240,11 @@ function AdminShellFrame({
     ? { label: storeAction.label, onSelect: () => requestLeave(() => window.location.assign(storeAction.href)) }
     : null;
 
-  const palettes = useRef(new WeakMap<Element, Promise<CommandEntry[]>>());
+  const [beginSearch] = useState(createPaletteSearch);
+  const searchScope = JSON.stringify([
+    consoleSession, consoleStoreId, role, organizationName, storeName, activeConsoleStore?.id,
+    typeof consoleFrame === "object" ? consoleFrame.org.id : consoleFrame,
+  ]);
   async function search(query: string, signal: AbortSignal) {
     const entries: CommandEntry[] = commands.map(cmd => ({ ...cmd, group: cmd.group ?? "Actions" }));
     // Search also matches href. Keep the external address only in the selection handler.
@@ -256,18 +260,22 @@ function AdminShellFrame({
         if (page) entries.push({ ...page, group: "Recent" });
       }
     }
+    if (signal.aborted) return [];
+    const request = beginSearch(document.querySelector(".aui-frame-search"), searchScope, query);
     // Cancel intermediate keystrokes before starting the list reads.
     if (query.trim().length >= 2) await new Promise(resolve => setTimeout(resolve, 180));
-    if (signal.aborted) return [];
-    const palette = document.querySelector(".aui-frame-search");
-    let recent = palette ? palettes.current.get(palette) : undefined;
-    if (query.trim().length >= 2 && palette && !recent) {
-      recent = loadRecentRecords();
-      palettes.current.set(palette, recent);
-    }
-    const records = await searchLiveRecords(query, signal, recent);
+    if (signal.aborted || !request.current()) return [];
+    let incomplete = false;
+    const records = await searchLiveRecords(query, signal, request.recent(), () => { incomplete = true; });
+    if (signal.aborted || !request.current()) return [];
     const results = mergeCommandEntries(entries, records, query);
-    return results.map(entry => ({
+    // The shared frame displays its existing failure state for a rejected search.
+    if (incomplete && !results.length) {
+      request.failed();
+      throw new Error("Search incomplete");
+    }
+    return results.map((entry, index) => ({
+      hint: incomplete && index === 0 ? "Partial results" : undefined,
       id: entry.id, label: entry.label, detail: entry.subtitle, group: entry.group,
       onSelect: picker && entry.id === "cmd-switch-store"
         ? picker.onSelect

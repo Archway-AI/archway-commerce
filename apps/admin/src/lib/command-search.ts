@@ -113,70 +113,121 @@ async function safeJson<T>(url: string, signal: AbortSignal): Promise<T | null> 
   }
 }
 
-// Each open palette owns its bounded first pages. Keystrokes only cancel the
-// server searches, never the reads shared by the rest of this palette.
-export function loadRecentRecords(): Promise<CommandEntry[]> {
-  const signal = new AbortController().signal;
-  async function page(path: string, key: string, kind: string, route: string, field: string) {
-    const data = await safeJson<Record<string, Record<string, unknown>[]>>(`/api/admin/${path}`, signal);
-    const rows = data?.[key];
-    if (!Array.isArray(rows)) return [];
-    return rows.flatMap(row => {
-      const label = row[field];
-      const id = row.id;
-      if (typeof label !== "string" || !label || typeof id !== "string" || !id) return [];
-      return [{ id: `${kind}:${id}`, label, subtitle: kind, group: kind, href: `${route}/${encodeURIComponent(id)}` }];
-    });
+type RecordPage = { entries: CommandEntry[]; incomplete: boolean };
+
+async function readRecords<T extends { id: string }>(
+  path: string, key: string, signal: AbortSignal, map: (row: T) => CommandEntry | undefined | null,
+): Promise<RecordPage> {
+  const data = await safeJson<Record<string, T[]>>(`/api/admin/${path}`, signal);
+  const rows = data?.[key];
+  const entries: CommandEntry[] = [];
+  if (!Array.isArray(rows)) return { entries, incomplete: true };
+
+  let incomplete = false;
+  for (const row of rows) {
+    try {
+      const entry = map(row);
+      if (entry === undefined) continue; // A redacted customer is intentionally excluded.
+      if (typeof row?.id !== "string" || !row.id.trim() || typeof entry?.label !== "string" || !entry.label.trim()) {
+        incomplete = true;
+        continue;
+      }
+      entries.push(entry);
+    } catch {
+      // A malformed row must not erase the other matches on this page.
+      incomplete = true;
+    }
   }
-  return Promise.all([
-    page("returns?first=50", "returns", "Returns", "/returns", "name"),
-    page("inventory/transfers?limit=50", "inventoryTransfers", "Transfers", "/inventory/transfers", "name"),
-    page("pages?first=50", "pages", "Pages", "/content/pages", "title"),
-    page("articles?first=50", "articles", "Posts", "/content/blog-posts", "title"),
-  ]).then(groups => groups.flat());
+  return { entries, incomplete };
 }
 
-export async function searchLiveRecords(query: string, signal: AbortSignal, recent?: Promise<CommandEntry[]>): Promise<CommandEntry[]> {
+// Each open palette owns its bounded first pages. A retry keeps completed
+// pages, including empty ones. Keystrokes cancel only the typed searches.
+export async function loadRecentRecords(previous?: Promise<RecordPage[]>): Promise<RecordPage[]> {
+  const signal = new AbortController().signal;
+  const cached = previous ? await previous : [];
+  const pages = [
+    ["returns?first=50", "returns", "Returns", "/returns", "name"],
+    ["inventory/transfers?limit=50", "inventoryTransfers", "Transfers", "/inventory/transfers", "name"],
+    ["pages?first=50", "pages", "Pages", "/content/pages", "title"],
+    ["articles?first=50", "articles", "Posts", "/content/blog-posts", "title"],
+  ] as const;
+  return Promise.all(pages.map(([path, key, kind, route, field], index) => {
+    const page = cached[index];
+    if (page && !page.incomplete) return page;
+    return readRecords<{ id: string; name?: string; title?: string }>(path, key, signal, row => ({
+      id: `${kind}:${row.id}`, label: row[field] ?? "", subtitle: kind, group: kind,
+      href: `${route}/${encodeURIComponent(row.id)}`,
+    }));
+  }));
+}
+
+type PaletteRequest = {
+  scope: string;
+  recent: Promise<RecordPage[]> | undefined;
+  failedQuery?: string;
+};
+
+export function createPaletteSearch() {
+  const requests = new WeakMap<Element, PaletteRequest>();
+  return (palette: Element | null, scope: string, query: string) => {
+    const previous = palette ? requests.get(palette) : undefined;
+    const sameScope = previous?.scope === scope;
+    const request: PaletteRequest = { scope, recent: sameScope ? previous.recent : undefined };
+    if (palette) requests.set(palette, request);
+
+    // The frame sends the identical query on Try again. Even an edit cancelled
+    // during the debounce replaces this request and disarms that retry.
+    const retry = sameScope && previous.failedQuery === query;
+    return {
+      current: () => !palette || requests.get(palette) === request,
+      failed: () => { request.failedQuery = query; },
+      recent: () => {
+        if (!palette || query.trim().length < 2) return undefined;
+        if (!request.recent || retry) request.recent = loadRecentRecords(request.recent);
+        return request.recent;
+      },
+    };
+  };
+}
+
+export async function searchLiveRecords(
+  query: string, signal: AbortSignal, recent?: Promise<RecordPage[]>, onIncomplete?: () => void,
+): Promise<CommandEntry[]> {
   const q = query.trim();
   if (q.length < 2 || signal.aborted) return [];
   const encoded = encodeURIComponent(q);
-  const [ordersRes, productsRes, customersRes, more, pages] = await Promise.all([
-    safeJson<{ orders?: RawOrder[] }>(`/api/admin/orders?q=${encoded}&limit=5`, signal),
-    safeJson<{ products?: RawProduct[] }>(`/api/admin/products?q=${encoded}&first=5`, signal),
-    safeJson<{ customers?: RawCustomer[] }>(`/api/admin/customers?q=${encoded}&first=5&redacted=false`, signal),
-    otherRecords(q, signal),
-    recent ?? [],
-  ]);
+  const reads = [
+    readRecords<RawOrder>(`orders?q=${encoded}&limit=5`, "orders", signal, row =>
+      Number.isSafeInteger(row.number) ? mapOrderResults([row])[0] : null),
+    readRecords<RawProduct>(`products?q=${encoded}&first=5`, "products", signal, row => mapProductResults([row])[0]),
+    readRecords<RawCustomer>(`customers?q=${encoded}&first=5&redacted=false`, "customers", signal, row => mapCustomerResults([row])[0]),
+    ...otherRecordReads(q, signal),
+  ];
+  const [live, pages] = await Promise.all([Promise.all(reads), recent ?? []]);
   if (signal.aborted) return [];
+  if (live.some(page => page.incomplete) || pages.some(page => page.incomplete)) onIncomplete?.();
   return [
-    ...mapOrderResults(ordersRes?.orders ?? []).slice(0, 5),
-    ...mapProductResults(productsRes?.products ?? []).slice(0, 5),
-    ...mapCustomerResults(customersRes?.customers ?? []).slice(0, 5),
-    ...more,
-    ...pages.filter(item => item.label.toLowerCase().includes(q.toLowerCase())).slice(0, 5),
+    ...live.flatMap(page => page.entries.slice(0, 5)),
+    ...pages.flatMap(page => page.entries).filter(item => item.label.toLowerCase().includes(q.toLowerCase())).slice(0, 5),
   ];
 }
 
-async function otherRecords(query: string, signal: AbortSignal) {
+function otherRecordReads(query: string, signal: AbortSignal) {
   const q = encodeURIComponent(query);
-  async function list<T extends { id: string }>(
+  function list<T extends { id: string }>(
     path: string, key: string, group: string, route: string, label: (row: T) => string,
-  ): Promise<CommandEntry[]> {
-    const result = await safeJson<Record<string, T[]>>(`/api/admin/${path}`, signal);
-    const rows = result?.[key];
-    if (!Array.isArray(rows)) return [];
-    return rows.flatMap(row => {
-      const name = label(row);
-      if (!row.id || !name) return [];
-      return [{ id: `${group}:${row.id}`, label: name, group, href: `${route}/${encodeURIComponent(row.id)}` }];
-    }).slice(0, 5);
+  ) {
+    return readRecords<T>(path, key, signal, row => ({
+      id: `${group}:${row.id}`, label: label(row), group, href: `${route}/${encodeURIComponent(row.id)}`,
+    }));
   }
   const reads = [
-    list<{ id: string; checkoutNumber: string }>(`abandoned-checkouts?q=${q}&limit=5`, "abandonedCheckouts", "Abandoned checkouts", "/abandoned-checkouts", r => String(r.checkoutNumber)),
+    list<{ id: string; checkoutNumber: string }>(`abandoned-checkouts?q=${q}&limit=5`, "abandonedCheckouts", "Abandoned checkouts", "/abandoned-checkouts", r => r.checkoutNumber),
     list<{ id: string; title: string }>(`collections?q=${q}&first=5`, "collections", "Collections", "/collections", r => r.title),
   ];
   if (/^[a-z0-9]{2,4}$/i.test(query)) reads.push(
     list<{ id: string; lastCharacters: string }>(`gift-cards?q=${q}&first=5`, "giftCards", "Gift cards", "/gift-cards", r => r.lastCharacters),
   );
-  return (await Promise.all(reads)).flat();
+  return reads;
 }
