@@ -492,7 +492,8 @@ describe("examples/tour.ts", () => {
       assert.match(run.stdout, /3\. Cart\s+1 item, WELCOME10 applied, gift card \.\.\.2026 \(-27\.50 CAD, 72\.50 CAD left\)/);
       assert.match(run.stdout, /4\. Checkout\s+\$0 order placed \(#1042\)/);
       assert.match(run.stdout, /Thank-you URL .*\/orders\/thanks\?session_id=free_tour_checkout_1/);
-      assert.match(run.stdout, /ARCHWAY_OWNER_KEY=<cmk_\.\.\.> node examples\/tour\.ts/);
+      assert.match(run.stdout, /ARCHWAY_OWNER_KEY='cmk_\.\.\.' node examples\/tour\.ts/);
+      assert.doesNotMatch(run.stdout, /ARCHWAY_OWNER_KEY=</, "must not print unquoted shell redirection placeholder");
       assert.equal(run.stdout.includes(storefrontToken), false, "must never print storefront token");
       assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes");
       assert.deepEqual(
@@ -599,7 +600,8 @@ describe("examples/tour.ts", () => {
       });
       assert.notEqual(run.code, 0, "must exit non-zero when gift card is depleted");
       assert.match(run.stderr, /DEMO-GIFT-CARD-2026/);
-      assert.match(run.stderr, /examples\/tour\.ts --refund/);
+      assert.match(run.stderr, /ARCHWAY_OWNER_KEY='cmk_\.\.\.' node examples\/tour\.ts --refund/);
+      assert.doesNotMatch(run.stderr, /ARCHWAY_OWNER_KEY=</, "must not print unquoted shell redirection placeholder");
       assert.equal(mock.requests.some((r) => r.path.startsWith("/checkouts/")), false);
     } finally {
       await mock.close();
