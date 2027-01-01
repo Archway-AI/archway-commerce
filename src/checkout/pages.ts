@@ -70,9 +70,15 @@ ${body}</body></html>`;
 }
 
 /** `cartUrl`: urls.cartUrl (src/checkout/config.ts); the storefront URL's /cart when absent. */
-export const refusalPage = (message: string, storefrontUrl: string, brand: Brand = {}, cartUrl = `${storefrontUrl}/cart`) =>
+export const refusalPage = (
+  message: string,
+  storefrontUrl: string,
+  brand: Brand = {},
+  cartUrl = `${storefrontUrl}/cart`,
+  actionLabel = "Back to your cart",
+) =>
   page("Checkout unavailable", `<main id="main" class="narrow"><div class="card"><h1>We could not start your checkout</h1><p role="alert">${esc(message)}</p>
-<p><a class="button" href="${esc(cartUrl)}">Back to your cart</a></p></div></main>`, { ...brand, homeUrl: storefrontUrl });
+<p><a class="button" href="${esc(cartUrl)}">${esc(actionLabel)}</a></p></div></main>`, { ...brand, homeUrl: storefrontUrl });
 
 /** A paid cart's link when its order's page cannot be shown (resolveSession refuses it): the cart is done, and nothing is to be paid again. */
 export const paidCartPage = (message: string, storefrontUrl: string, brand: Brand = {}) =>
@@ -94,6 +100,8 @@ export type Summary = {
   tipMinor?: bigint;
   taxMinor: bigint;
   totalMinor: bigint;
+  /** Optional override for the final total row label (e.g. "Due today" on the zero-due review screen). */
+  totalLabel?: string;
   /**
    * The checkout page's own parts (the thank-you page has none of them): the item count beside Subtotal, "Estimated taxes" until the shopper's
    * address is known (checkout.js says "Taxes" once the Session has it), and the discount code box with a Remove button per applied code.
@@ -144,7 +152,7 @@ ${s.discountMinor > 0n ? `<div class="discount"><dt>Discount${codes}</dt><dd>&mi
 <div><dt>Shipping</dt><dd data-row="shipping">${m(s.shippingMinor)}</dd></div>
 <div><dt${onCheckout ? ` data-label="tax"` : ""}>${s.taxesIncluded ? "Included tax" : onCheckout?.estimatedTax ? "Estimated taxes" : "Taxes"}</dt><dd data-row="tax">${m(s.taxMinor)}</dd></div>
 ${s.giftCardMinor ? `<div><dt>Gift cards</dt><dd>&minus;${m(s.giftCardMinor)}</dd></div>` : ""}
-${s.storeCreditMinor ? `<div><dt>Store credit</dt><dd>&minus;${m(s.storeCreditMinor)}</dd></div>\n` : ""}${s.tipMinor ? `<div><dt>Tip</dt><dd>${m(s.tipMinor)}</dd></div>` : ""}<div class="grand"><dt>${onCheckout?.subscription || onCheckout?.deferred ? "Due today" : hasTender ? "Amount due" : "Total"}</dt><dd><span class="cur">${esc(s.currency)}</span> <strong id="order-total" data-total>${m(s.totalMinor)}</strong></dd></div>
+${s.storeCreditMinor ? `<div><dt>Store credit</dt><dd>&minus;${m(s.storeCreditMinor)}</dd></div>\n` : ""}${s.tipMinor ? `<div><dt>Tip</dt><dd>${m(s.tipMinor)}</dd></div>` : ""}<div class="grand"><dt>${s.totalLabel ? esc(s.totalLabel) : onCheckout?.subscription || onCheckout?.deferred ? "Due today" : hasTender ? "Amount due" : "Total"}</dt><dd><span class="cur">${esc(s.currency)}</span> <strong id="order-total" data-total>${m(s.totalMinor)}</strong></dd></div>
 ${onCheckout?.deferred ? `<div class="remaining"><dt>Remaining balance due ${esc(onCheckout.deferred.due)}</dt><dd data-row="remaining">${m(onCheckout.deferred.remainingMinor)}</dd></div>
 ` : ""}</dl>`;
 }

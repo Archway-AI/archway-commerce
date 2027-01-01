@@ -142,6 +142,47 @@ function extractOrderNameFromHtml(html: string): string | null {
   return byHash?.[1] ?? null;
 }
 
+function decodeHtmlAttr(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseAttributes(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  for (const match of tag.matchAll(re)) {
+    const name = match[1]!.toLowerCase();
+    const raw = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs[name] = decodeHtmlAttr(raw);
+  }
+  return attrs;
+}
+
+function parseReviewConfirmForm(html: string, baseUrl: string): { actionUrl: URL; fields: URLSearchParams } {
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  for (const match of html.matchAll(formRe)) {
+    const attrs = parseAttributes(match[1] ?? "");
+    if ((attrs.method ?? "").toLowerCase() !== "post") continue;
+    if (!attrs.action) continue;
+    const fields = new URLSearchParams();
+    const inputRe = /<input\b([^>]*)>/gi;
+    for (const inputMatch of (match[2] ?? "").matchAll(inputRe)) {
+      const inputAttrs = parseAttributes(inputMatch[1] ?? "");
+      if ((inputAttrs.type ?? "").toLowerCase() !== "hidden") continue;
+      if (inputAttrs.name) fields.append(inputAttrs.name, inputAttrs.value ?? "");
+    }
+    if (!fields.has("confirm_token") && attrs.id !== "zero-due-confirm-form") continue;
+    return { actionUrl: new URL(attrs.action, baseUrl), fields };
+  }
+  throw new Error(
+    "Hosted checkout review HTML did not contain a POST confirmation form with a confirm_token field. Ensure the cart totals $0 and review confirmation is enabled.",
+  );
+}
+
 function pickDemoVariant(products: ProductNode[]) {
   const available = products.flatMap((product) =>
     product.variants.nodes
@@ -373,94 +414,90 @@ async function main(): Promise<void> {
     : `${DEMO_GIFT_CARD_CODE} has no remaining balance`;
   log(`3. Cart          ${cart.totalQuantity} item, ${discountSummary}, ${cardSummary}`);
 
-  const printDepletedFallback = (reason: string) => {
-    log(`4. Checkout      skipped (${reason})`);
-    log(`   Next:         Issue a fresh gift card in Merchant Admin (${adminUrl}/gift-cards),`);
-    log(`                 add Stripe/PayPal/Braintree test keys in Settings -> Payments,`);
-    log("                 or reset the local demo volume: docker compose down -v && ./scripts/quickstart.sh");
-    if (!ownerKey) {
-      log("5. Admin API     skipped (set ARCHWAY_OWNER_KEY to verify orders via Admin GraphQL)");
-      log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
-    }
-  };
-
-  const printPaymentProviderConfigured = (status: number) => {
-    const label = status === 200 ? "hosted payment page rendered" : "hosted payment redirect";
-    log(`4. Checkout      ${label} (HTTP ${status}; payment provider is configured on this server)`);
-    log(`   Checkout URL  ${cart.checkoutUrl}`);
-    if (!ownerKey) {
-      log("5. Admin API     skipped (set ARCHWAY_OWNER_KEY to verify orders via Admin GraphQL)");
-      log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
-    }
-  };
-
   const amountDue = Number(cart.cost.totalAmount.amount);
   const cardDepleted = !appliedCard || Number(appliedCard.amountUsed.amount) <= 0;
   if (cardDepleted && amountDue > 0) {
-    printDepletedFallback(`${DEMO_GIFT_CARD_CODE} balance is depleted or not seeded; ${formatMoney(cart.cost.totalAmount)} remains due`);
-    return;
+    throw new Error(
+      `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. Issue a fresh gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the local demo volume: docker compose down -v && ./scripts/quickstart.sh`,
+    );
+  }
+  if (amountDue > 0) {
+    throw new Error(
+      `Checkout cannot complete with $0 due: ${formatMoney(cart.cost.totalAmount)} remains due after applying ${DEMO_DISCOUNT_CODE} and ${DEMO_GIFT_CARD_CODE}.`,
+    );
   }
 
-  const checkoutRes = await fetch(cart.checkoutUrl, {
+  const checkoutOrigin = new URL(cart.checkoutUrl).origin;
+  const reviewRes = await fetch(cart.checkoutUrl, {
     method: "GET",
     redirect: "manual",
     headers: { accept: "text/html" },
   });
 
-  if (checkoutRes.status === 503) {
-    const partialBalance = appliedCard && amountDue > 0;
-    const reason = partialBalance
-      ? `${DEMO_GIFT_CARD_CODE} only covered ${formatMoney(appliedCard.amountUsed)} and ${formatMoney(cart.cost.totalAmount)} remains due without a payment provider`
-      : "this server has no payment provider configured for the remaining cart total";
-    printDepletedFallback(reason);
-    return;
+  if (reviewRes.status === 503) {
+    throw new Error(
+      `Hosted checkout answered HTTP 503 (payment provider not configured for remaining balance). Issue a fresh gift card in Merchant Admin (${adminUrl}/gift-cards) or add test credentials in Settings -> Payments.`,
+    );
+  }
+  if (reviewRes.status === 303 || reviewRes.status === 302) {
+    const location = reviewRes.headers.get("location") ?? "(missing Location)";
+    throw new Error(
+      `Hosted checkout unexpectedly redirected (HTTP ${reviewRes.status} -> ${location}) on GET instead of rendering the HTTP 200 final review page.`,
+    );
+  }
+  if (reviewRes.status !== 200) {
+    const body = (await reviewRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error(`Hosted checkout review answered HTTP ${reviewRes.status}${body ? `: ${body.slice(0, 200)}` : ""}`);
   }
 
-  let thanksUrl: string | null = null;
-  let orderName: string | null = null;
-
-  if (checkoutRes.status === 303 || checkoutRes.status === 302) {
-    const location = checkoutRes.headers.get("location");
-    if (!location) throw new Error(`Checkout redirect (HTTP ${checkoutRes.status}) had no Location header`);
-    const target = new URL(location, cart.checkoutUrl);
-    const isFreeOrderThanks =
-      target.origin === new URL(cart.checkoutUrl).origin &&
-      target.pathname === "/orders/thanks" &&
-      Boolean(target.searchParams.get("session_id")?.startsWith("free_"));
-    if (!isFreeOrderThanks) {
-      printPaymentProviderConfigured(checkoutRes.status);
-      return;
-    }
-    thanksUrl = target.toString();
-    const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
-    if (!thanksRes.ok) {
-      throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
-    }
-    const thanksHtml = await thanksRes.text();
-    orderName = extractOrderNameFromHtml(thanksHtml);
-
-    if (!orderName) {
-      const sessionId = target.searchParams.get("session_id");
-      if (sessionId) {
-        const statusRes = await fetch(`${apiUrl}/orders/status?session_id=${encodeURIComponent(sessionId)}`, {
-          headers: { accept: "application/json" },
-        });
-        if (statusRes.ok) {
-          const statusBody = (await statusRes.json().catch(() => null)) as { orderNumber?: number } | null;
-          if (typeof statusBody?.orderNumber === "number") orderName = `#${statusBody.orderNumber}`;
-        }
-      }
-    }
-
-    log(`4. Checkout      $0 order placed${orderName ? ` (${orderName})` : ""} via hosted checkout (HTTP ${checkoutRes.status})`);
-    log(`   Thank-you URL ${thanksUrl}`);
-  } else if (checkoutRes.ok) {
-    printPaymentProviderConfigured(checkoutRes.status);
-    return;
-  } else {
-    const body = (await checkoutRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-    throw new Error(`Hosted checkout answered HTTP ${checkoutRes.status}${body ? `: ${body.slice(0, 200)}` : ""}`);
+  const reviewHtml = await reviewRes.text();
+  const { actionUrl, fields } = parseReviewConfirmForm(reviewHtml, cart.checkoutUrl);
+  if (actionUrl.origin !== checkoutOrigin) {
+    throw new Error(`Refusing to submit review confirmation form to cross-origin URL ${actionUrl.origin} (expected ${checkoutOrigin})`);
   }
+
+  const confirmRes = await fetch(actionUrl.toString(), {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: checkoutOrigin,
+      accept: "text/html",
+    },
+    body: fields.toString(),
+  });
+
+  if (confirmRes.status !== 303) {
+    const body = (await confirmRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error(`Checkout confirmation POST answered HTTP ${confirmRes.status} (expected 303)${body ? `: ${body.slice(0, 200)}` : ""}`);
+  }
+
+  const location = confirmRes.headers.get("location");
+  if (!location) {
+    throw new Error("Checkout confirmation POST (HTTP 303) had no Location header");
+  }
+  const target = new URL(location, actionUrl);
+  const isFreeOrderThanks =
+    target.origin === checkoutOrigin &&
+    target.pathname === "/orders/thanks" &&
+    Boolean(target.searchParams.get("session_id")?.startsWith("free_"));
+  if (!isFreeOrderThanks) {
+    throw new Error(`Checkout confirmation redirected to unexpected URL ${target.toString()} (expected ${checkoutOrigin}/orders/thanks?session_id=free_...)`);
+  }
+
+  const thanksUrl = target.toString();
+  const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
+  if (!thanksRes.ok) {
+    throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
+  }
+  const thanksHtml = await thanksRes.text();
+  const orderName = extractOrderNameFromHtml(thanksHtml);
+  if (!orderName) {
+    throw new Error("Order thank-you page HTML did not contain a concrete order number");
+  }
+
+  log(`4. Checkout      $0 order placed (${orderName}) via review + POST confirm (HTTP 303)`);
+  log(`   Thank-you URL ${thanksUrl}`);
 
   if (!ownerKey) {
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
@@ -470,16 +507,20 @@ async function main(): Promise<void> {
 
   const adminRes = await admin<{ orders: { nodes: AdminOrder[] } }>(ADMIN_ORDERS_QUERY);
   const nodes = adminRes.data.orders.nodes;
-  const matched = (orderName ? nodes.find((o) => o.name === orderName) : undefined) ?? nodes[0];
+  const matched = nodes.find((o) => o.name === orderName);
   if (!matched) {
-    throw new Error("Admin GraphQL returned no orders after checkout completion");
+    const seen = nodes.map((o) => o.name).join(", ") || "none";
+    throw new Error(`Admin GraphQL did not return order ${orderName} (returned: ${seen})`);
   }
-  const resolvedName = matched.name || orderName || "#order";
+  if (matched.displayFinancialStatus !== "PAID") {
+    throw new Error(
+      `Admin order ${matched.name} has displayFinancialStatus=${JSON.stringify(matched.displayFinancialStatus ?? null)} (expected "PAID")`,
+    );
+  }
   const orderRef = matched.name.replace(/^#/, "") || matched.legacyResourceId || matched.id.split("/").pop() || "";
   const adminOrderUrl = `${adminUrl}/orders/${encodeURIComponent(orderRef)}`;
   const totalText = formatMoney(matched.totalPriceSet?.shopMoney);
-  const statusText = matched.displayFinancialStatus ?? "PAID";
-  log(`5. Admin API     Order ${resolvedName}  ${totalText}  ${statusText}  (${formatCost(adminRes.extensions?.cost)})`);
+  log(`5. Admin API     Order ${matched.name}  ${totalText}  ${matched.displayFinancialStatus}  (${formatCost(adminRes.extensions?.cost)})`);
   log(`   Merchant UI   ${adminOrderUrl}`);
 }
 

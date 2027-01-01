@@ -76,7 +76,16 @@ import { supportsCheckoutCurrency } from "../money/currencies.ts";
 import { minorAsNumber, multiplyMinor, subtractMinor, sumMinor } from "../money/money.ts";
 import { netOfQuotedTax } from "../money/tax-inclusive.ts";
 import { lockOrderNumberInTx } from "../db/shop-counters.ts";
-import { placeFreeOrder, requireFreeOrderDetails } from "./free.ts";
+import { safeEqual } from "../customer/crypto.ts";
+import {
+  hasFreeOrderDetails,
+  placeFreeOrder,
+  planZeroDueTenders,
+  requireFreeOrderDetails,
+  zeroDueTermsDigest,
+  zeroDueTermsOf,
+  type ZeroDueGiftCardTender,
+} from "./free.ts";
 
 /** Stripe allows a session to last 30 minutes to 24 hours; the extra minute covers the request's own latency. */
 const SESSION_MINUTES = 31;
@@ -206,7 +215,9 @@ export type Created = {
   /** `subscription` when any line is bought on a selling plan: the Stripe session is then in subscription mode. */
   mode: "payment" | "subscription";
   shopCountry: string;
-  giftCards?: { id: string; applicationKey: string; balanceMinor: bigint }[];
+  cartVersion?: number;
+  giftCards?: { id: string; applicationKey: string; lastCharacters?: string; balanceMinor: bigint }[];
+  giftCardTenders?: ZeroDueGiftCardTender[];
   /** What the gift card lines cost, as the engine priced them: paid in money, since a gift card does not pay for a gift card (crates/pricing). */
   giftCardLinesMinor?: bigint;
   giftCardMinor?: bigint;
@@ -259,6 +270,10 @@ export type PrepareOptions = {
   agentProfileUrl?: string | null;
   /** True when no payment provider is configured: succeed only for $0 orders (fully discounted or 100% covered by gift cards / store credit). */
   zeroDueOnly?: boolean;
+  /** True on GET requests: return a non-mutating review snapshot for zero-due checkouts instead of creating holds or placing orders. */
+  reviewZeroDue?: boolean;
+  /** Present on explicit POST confirmation of a zero-due checkout: verifies revision and bound commercial terms before writing any hold. */
+  confirmZeroDue?: { cartVersion: number; expectedDigest: string; cartToken: string; checkoutHandle: string };
 };
 /** What prepare is given beside the caller's options: live rates quoted before its transaction opened, if any (src/checkout/live-quote.ts). */
 type StorefrontStep = "CHECKOUT_INTERACTION" | "CHECKOUT_COMPLETION";
@@ -347,14 +362,21 @@ export async function prepareStorefrontFree(
   return result;
 }
 
-export async function prepareCheckout(
+export const ZERO_DUE_DRIFT_MESSAGE = "Your order details changed. Please review your checkout again before placing your order.";
+
+type PreparedStep =
+  | { kind: "created"; checkout: Created }
+  | { kind: "paid"; orgId: string; sessionId: string }
+  | { kind: "review"; checkout: Created };
+
+async function runPrepareCheckout(
   db: Db,
   deps: Pick<CheckoutDeps, "registry" | "adyenGateway" | "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode" | "stripe" | "tax" | "paymentsShop" | "settlementCurrency" | "shippingCountries" | "liveRates">,
   token: string,
   key: string,
   opts: PrepareOptions = {},
   now = () => new Date(),
-): Promise<{ kind: "created"; checkout: Created } | { kind: "paid"; orgId: string; sessionId: string }> {
+): Promise<PreparedStep> {
   // Discount function runs are logged after the pricing transaction, whether it committed or not.
   const pendingRuns: PendingFunctionRun[] = [];
   const keyHash = sha256(key);
@@ -367,6 +389,22 @@ export async function prepareCheckout(
       const runStart = pendingRuns.length;
       const step = await withTx(db, (tx) => prepare(tx, token, keyHash, now(), deps.paymentsShop, deps.settlementCurrency, inputs, pendingRuns, deps.shippingCountries, deps.tax)).catch(mapRefusal);
       if (step.kind === "preview") throw new Error("Unexpected checkout preview");
+      if (step.kind === "review") return step;
+      if (step.kind === "review_needs_tax") {
+        const estimate: Created = { ...step.checkout, lines: step.checkout.lines.map((line) => ({ ...line })) };
+        const quoted = await quoteTender(null, deps.stripe, estimate, deps.settlementCurrency, deps.tax);
+        const byKey = new Map((estimate.giftCards ?? []).map((card) => [card.applicationKey, card]));
+        estimate.giftCardTenders = quoted.amounts.map((a) => ({
+          id: a.id,
+          applicationKey: a.applicationKey,
+          ...(byKey.get(a.applicationKey)?.lastCharacters ? { lastCharacters: byKey.get(a.applicationKey)!.lastCharacters } : {}),
+          amountMinor: a.amount,
+        }));
+        const covered = sumMinor([estimate.giftCardMinor ?? 0n, estimate.storeCreditMinor ?? 0n]);
+        if (covered === estimate.totalMinor) return { kind: "review", checkout: estimate };
+        inputs.reviewZeroDue = false;
+        continue;
+      }
       if (step.kind === "gift_card_removed") throw new CheckoutRefused("unavailable", giftCardRemovedMessage);
       if (step.kind === "superseded") {
         if (inputs.express) inputs.express = { ...inputs.express, cartVersion: inputs.express.cartVersion + 1 };
@@ -396,6 +434,30 @@ export async function prepareCheckout(
   } finally {
     await recordFunctionRuns(db, pendingRuns);
   }
+}
+
+export async function prepareCheckout(
+  db: Db,
+  deps: Pick<CheckoutDeps, "registry" | "adyenGateway" | "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode" | "stripe" | "tax" | "paymentsShop" | "settlementCurrency" | "shippingCountries" | "liveRates">,
+  token: string,
+  key: string,
+  opts: PrepareOptions = {},
+  now = () => new Date(),
+): Promise<{ kind: "created"; checkout: Created } | { kind: "paid"; orgId: string; sessionId: string }> {
+  const result = await runPrepareCheckout(db, deps, token, key, { ...opts, reviewZeroDue: false }, now);
+  if (result.kind === "review") throw new Error("Unexpected checkout review");
+  return result;
+}
+
+export async function prepareCheckoutOrReview(
+  db: Db,
+  deps: Pick<CheckoutDeps, "registry" | "adyenGateway" | "stripeAccount" | "stripeLiveAllowed" | "stripeLivemode" | "stripe" | "tax" | "paymentsShop" | "settlementCurrency" | "shippingCountries" | "liveRates">,
+  token: string,
+  key: string,
+  opts: PrepareOptions = {},
+  now = () => new Date(),
+): Promise<PreparedStep> {
+  return await runPrepareCheckout(db, deps, token, key, opts, now);
 }
 
 /** `subscriptionShippingRateId`: PrepareOptions; prepare also ignores one the checkout does not offer. */
@@ -529,7 +591,7 @@ const readOpenCheckout = prepared<[orgId: string, cartId: string], CheckoutRoute
     select ${openCheckoutColumns}
     from base.cm__checkouts where org_id = $1 and cart_id = $2 and status = 'open'`);
 
-async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymentsShop?: string, settlement?: string, opts: PrepareInputs = {}, pendingRuns?: PendingFunctionRun[], shippingCountries?: string[], tax?: CheckoutDeps["tax"]): Promise<Created | Preview | Superseded | { kind: "gift_card_removed" }> {
+async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymentsShop?: string, settlement?: string, opts: PrepareInputs = {}, pendingRuns?: PendingFunctionRun[], shippingCountries?: string[], tax?: CheckoutDeps["tax"]): Promise<Created | Preview | Superseded | { kind: "gift_card_removed" } | { kind: "review"; checkout: Created } | { kind: "review_needs_tax"; checkout: Created }> {
   const candidates = await checkoutCandidates(tx, token, keyHash);
   const found = candidates.length === 1 ? candidates[0] : candidates.find(cart => cart.orgId === paymentsShop);
   if (!found) {
@@ -777,7 +839,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
 
   const candidate = shipping && policy.landedCostAccountId;
   const checkoutId = randomUUIDv7();
-  const sessionHandle = randomBytes(32).toString("hex");
+  const sessionHandle = opts.confirmZeroDue?.checkoutHandle ?? randomBytes(32).toString("hex");
   const giftBalance = sumMinor(inputs.giftCards.map(card => card.balanceMinor));
   // Store credit is only ever loaded for a verified signed-in customer on a non-subscription cart (zero queries on guest checkouts).
   const storeCreditCustomerId = inputs.verifiedCustomer && cart.verifiedSessionId && !plans.size && !deferred ? inputs.verifiedCustomer.id : null;
@@ -846,7 +908,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
       ...(storeCreditCustomerId && storeCreditAvailableMinor > 0n ? { storeCreditCustomerId, storeCreditAvailableMinor, useStoreCredit } : {}),
       giftCardLinesMinor: sumMinor(entries.flatMap(({ variant }, index) => variant.isGiftCard ? [pricing.lines[index].totalMinor] : [])),
-      deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
+      deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, cartVersion: cart.version, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
     };
     return { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp };
   }
@@ -907,19 +969,103 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
   }
   const zeroDueOnly = opts.zeroDueOnly === true;
-  if (zeroDueOnly) {
-    if (plans.size > 0 || deferred) throw new CheckoutNotConfigured();
-    const cardsMayPay = subtractMinor(totalMinor, priced.giftCardLinesMinor ?? 0n);
-    const tenderAvailable = sumMinor([
-      sumMinor((priced.giftCards ?? []).map((card) => card.balanceMinor)),
-      useStoreCredit ? storeCreditAvailableMinor : 0n,
-    ]);
-    const coverable = cardsMayPay < tenderAvailable ? cardsMayPay : tenderAvailable;
-    if (subtractMinor(totalMinor, coverable) > 0n) throw new CheckoutNotConfigured();
+  const confirmZeroDue = opts.confirmZeroDue;
+  const tenderPlan = !plans.size && !deferred && !candidate ? planZeroDueTenders(priced) : null;
+  if (opts.reviewZeroDue) {
+    if (zeroDueOnly) {
+      if (!tenderPlan || taxProvider !== "none" || taxMode !== "none" || tenderPlan.remainingMinor > 0n) {
+        throw new CheckoutNotConfigured();
+      }
+      requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
+      await previewLocations(tx, orgId, stockDemand(snapshot, byId));
+      return {
+        kind: "review",
+        checkout: {
+          ...priced,
+          taxMinor: 0n,
+          giftCardMinor: tenderPlan.giftCardMinor,
+          storeCreditMinor: tenderPlan.storeCreditMinor,
+          giftCardTenders: tenderPlan.giftCardTenders,
+        },
+      };
+    }
+    if (tenderPlan && tenderPlan.remainingMinor === 0n) {
+      if (totalMinor === 0n) {
+        requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
+        await previewLocations(tx, orgId, stockDemand(snapshot, byId));
+        return {
+          kind: "review",
+          checkout: { ...priced, taxMinor: 0n, giftCardMinor: 0n, storeCreditMinor: 0n, giftCardTenders: [] },
+        };
+      }
+      if (taxProvider === "none" && taxMode === "none") {
+        if (tenderPlan.storeCreditMinor > 0n) {
+          requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
+          await previewLocations(tx, orgId, stockDemand(snapshot, byId));
+          return {
+            kind: "review",
+            checkout: {
+              ...priced,
+              taxMinor: 0n,
+              giftCardMinor: tenderPlan.giftCardMinor,
+              storeCreditMinor: tenderPlan.storeCreditMinor,
+              giftCardTenders: tenderPlan.giftCardTenders,
+            },
+          };
+        }
+        if (hasFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress })) {
+          await previewLocations(tx, orgId, stockDemand(snapshot, byId));
+          return {
+            kind: "review",
+            checkout: {
+              ...priced,
+              taxMinor: 0n,
+              giftCardMinor: tenderPlan.giftCardMinor,
+              storeCreditMinor: 0n,
+              giftCardTenders: tenderPlan.giftCardTenders,
+            },
+          };
+        }
+      } else if (hasFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress })) {
+        await previewLocations(tx, orgId, stockDemand(snapshot, byId));
+        return { kind: "review_needs_tax", checkout: priced };
+      }
+    }
+  }
+  if (confirmZeroDue) {
+    if (cart.version !== confirmZeroDue.cartVersion) {
+      throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+    }
+    if (!tenderPlan) {
+      throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+    }
+    if (zeroDueOnly && (taxProvider !== "none" || taxMode !== "none")) {
+      throw new CheckoutNotConfigured();
+    }
+    requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
+    if (taxProvider === "none" && taxMode === "none") {
+      if (tenderPlan.remainingMinor > 0n) {
+        throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+      }
+      const previewed: Created = {
+        ...priced,
+        taxMinor: 0n,
+        giftCardMinor: tenderPlan.giftCardMinor,
+        storeCreditMinor: tenderPlan.storeCreditMinor,
+        giftCardTenders: tenderPlan.giftCardTenders,
+      };
+      const digest = zeroDueTermsDigest(zeroDueTermsOf(previewed, confirmZeroDue.cartToken, cart.version));
+      if (!safeEqual(digest, confirmZeroDue.expectedDigest)) {
+        throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+      }
+    }
+  } else if (zeroDueOnly) {
+    if (!tenderPlan || tenderPlan.remainingMinor > 0n) throw new CheckoutNotConfigured();
     requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
   }
+  const skipProviderRouting = zeroDueOnly || Boolean(confirmZeroDue);
   const primary = opts.hostedCard?.provider ?? (opts.paypalLive !== undefined ? "paypal" : opts.braintreeLive !== undefined ? "braintree" : opts.adyenLive !== undefined ? "adyen" : "stripe");
-  const live = storefrontFree || zeroDueOnly ? false : opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
+  const live = storefrontFree || skipProviderRouting ? false : opts.hostedCard?.live ?? opts.paypalLive ?? opts.braintreeLive ?? opts.adyenLive ?? (policy.hasAccounts || plans.size || deferred ? opts.stripeLivemode ?? paymentsFor(orgId).livemode : false);
   const fixedPrice = !plans.size && !deferred && !inputs.giftCards.length && !useStoreCredit && taxProvider === "none" && !opts.agentSource;
   const embeddedMarket = ["US", "CA"].includes(inputs.shopCountry) && ["US", "CA"].includes(inputs.destination.country);
   const hasAddress = !shipping || Boolean(cart.deliveryAddress?.address1 && cart.deliveryAddress.city && cart.deliveryAddress.countryCode);
@@ -931,7 +1077,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   if (!fixedPrice || !hasAddress) delete modes.paypal;
   if (!fixedPrice || !hasAddress || !cart.buyerEmail) delete modes.adyen;
-  const smart = !zeroDueOnly && totalMinor > 0n && policy.rules.length && !opts.agentSource
+  const smart = !skipProviderRouting && totalMinor > 0n && policy.rules.length && !opts.agentSource
     ? checkoutRoute(orgId, policy.routes, policy.rules, modes, live, checkoutId,
       { currency: cart.currency, amountMinor: totalMinor, country: cart.deliveryAddress?.countryCode })
     : undefined;
@@ -950,7 +1096,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (deferred && (dueNowMinor === 0n || (minimum !== null && dueNowMinor < minimum))) {
     throw new CheckoutRefused("unavailable", `A pre-order needs a payment today of at least ${decimal(minimum ?? 1n, cart.currency)} ${cart.currency}, which saves your card for the balance. Add to your cart to continue.`);
   }
-  if (minimum !== null && totalMinor > 0n && totalMinor < minimum && pricing.giftCardMinor === 0n && !useStoreCredit && taxMode === "none" && !plans.size) {
+  if (!skipProviderRouting && minimum !== null && totalMinor > 0n && totalMinor < minimum && pricing.giftCardMinor === 0n && !useStoreCredit && taxMode === "none" && !plans.size) {
     throw new CheckoutRefused("unavailable", `This order is below the smallest payment the card processor takes (${decimal(minimum, cart.currency)} ${cart.currency}). Add to your cart to continue.`);
   }
   // Nothing to pay: the order is placed without Stripe (free.ts), which needs what Stripe's page would have asked for.
@@ -968,7 +1114,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   let braintreeRoute: Created["braintreeRoute"];
   let hostedCardRoute: Route | undefined;
   let paypalRoute: Route | undefined;
-  if (!zeroDueOnly && (provider === "paypal" || provider === "braintree" || provider === "nmi" || provider === "authorizenet") && totalMinor !== 0n) {
+  if (!skipProviderRouting && (provider === "paypal" || provider === "braintree" || provider === "nmi" || provider === "authorizenet") && totalMinor !== 0n) {
     const unavailable = new CheckoutRefused("payments_unavailable", "This payment method is unavailable for this checkout.");
     if ((!smart && !isPrimaryProviderAllowed(provider, policy.primaryProvider, Boolean(opts.hostedCard))) ||
         !fixedPrice || (!embeddedMarket && provider !== "paypal" && !(provider === "braintree" && opts.braintreeSCA))) throw unavailable;
@@ -980,7 +1126,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     else if (provider === "paypal") paypalRoute = selected;
     else hostedCardRoute = selected;
     route = { paymentProvider: provider, providerAccountId: selected.accountId, merchantAccountId: selected.merchantAccountId };
-  } else if (!zeroDueOnly && provider === "adyen" && totalMinor !== 0n) {
+  } else if (!skipProviderRouting && provider === "adyen" && totalMinor !== 0n) {
     const unavailable = new CheckoutRefused("payments_unavailable", "This payment method is unavailable for this checkout.");
     // The Drop-in charges one fixed amount: no subscription, gift card tender, provider tax or agent checkout on this route yet.
     if ((!smart && !isPrimaryProviderAllowed("adyen", policy.primaryProvider, false)) || !fixedPrice) throw unavailable;
@@ -991,7 +1137,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!cart.buyerEmail) throw new CheckoutRefused("unavailable", "Add your email address to the cart before paying.");
     adyenRoute = paymentRoute(unavailable);
     route = { paymentProvider: "adyen", providerAccountId: adyenRoute.accountId, merchantAccountId: adyenRoute.merchantAccountId };
-  } else if (!storefrontFree && !zeroDueOnly && provider === "stripe" && (policy.hasAccounts || plans.size || deferred)) {
+  } else if (!storefrontFree && !skipProviderRouting && provider === "stripe" && (policy.hasAccounts || plans.size || deferred)) {
     const unavailable = new CheckoutRefused("payments_unavailable", "Payments are not available for this shop yet.");
     if (!smart && !isPrimaryProviderAllowed("stripe", policy.primaryProvider, false)) throw unavailable;
     stripeRoute = paymentRoute(unavailable);
@@ -1002,7 +1148,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     const selected = stripeRoute ?? braintreeRoute ?? adyenRoute ?? paypalRoute ?? hostedCardRoute;
     if (captureMethod !== "automatic" && (!selected || !opts.canCapture?.(selected, cart.currency))) captureMethod = "automatic";
   }
-  if (!zeroDueOnly) await customizePayments(priced, provider);
+  if (!skipProviderRouting) await customizePayments(priced, provider);
   const paymentSelection = priced.paymentMethods && priced.paymentCatalog
     ? { paymentMethods: priced.paymentMethods, paymentCatalog: priced.paymentCatalog } : null;
   const frozen = { paymentSelection, tipMinor, totalMinor, ...route, ...taxRoute, taxMode, giftDeliveryAddress: (ddp || braintreeRoute || adyenRoute || paypalRoute || hostedCardRoute) && shipping ? cart.deliveryAddress : undefined };
@@ -1374,6 +1520,13 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
 
 async function prepareGiftTender(db: Db, stripe: CheckoutDeps["stripe"], c: Created, settlement?: string, engine?: CheckoutDeps["tax"]) {
   const { net, calculationId, shippingTaxMinor, tax, address, amounts } = await quoteTender(db, stripe, c, settlement, engine);
+  const byKey = new Map((c.giftCards ?? []).map((card) => [card.applicationKey, card]));
+  c.giftCardTenders = amounts.map((a) => ({
+    id: a.id,
+    applicationKey: a.applicationKey,
+    ...(byKey.get(a.applicationKey)?.lastCharacters ? { lastCharacters: byKey.get(a.applicationKey)!.lastCharacters } : {}),
+    amountMinor: a.amount,
+  }));
   const storeCreditMinor = c.storeCreditMinor ?? 0n;
   const storeCreditCustomerId = storeCreditMinor > 0n ? c.storeCreditCustomerId ?? null : null;
   if (storeCreditMinor > 0n && !storeCreditCustomerId) {
@@ -1416,21 +1569,34 @@ async function prepareGiftTender(db: Db, stripe: CheckoutDeps["stripe"], c: Crea
 
 export async function completeZeroDueCheckout(
   db: Db,
-  deps: Pick<CheckoutDeps, "settlementCurrency">,
+  deps: Pick<CheckoutDeps, "settlementCurrency" | "stripe" | "tax">,
   c: Created,
+  verifyDigest?: { cartToken: string; cartVersion: number; expectedDigest: string },
 ): Promise<Extract<StartResult, { kind: "paid" }>> {
-  if (c.totalMinor === 0n) {
-    return await placeFreeOrder(db, c);
-  }
   try {
-    const cardsMayPay = subtractMinor(c.totalMinor, c.giftCardLinesMinor ?? 0n) > 0n;
-    const hasStoreCredit = Boolean(c.useStoreCredit && c.storeCreditCustomerId && (c.storeCreditAvailableMinor ?? 0n) > 0n);
-    if ((c.giftCards?.length || hasStoreCredit) && cardsMayPay) {
-      await prepareGiftTender(db, undefined, c, deps.settlementCurrency, undefined);
-    }
-    const tenderApplied = sumMinor([c.giftCardMinor ?? 0n, c.storeCreditMinor ?? 0n]);
-    if (tenderApplied !== c.totalMinor) {
-      throw new CheckoutNotConfigured();
+    if (c.totalMinor === 0n) {
+      if (verifyDigest) {
+        const digest = zeroDueTermsDigest(zeroDueTermsOf(c, verifyDigest.cartToken, verifyDigest.cartVersion));
+        if (!safeEqual(digest, verifyDigest.expectedDigest)) {
+          throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+        }
+      }
+    } else {
+      const cardsMayPay = subtractMinor(c.totalMinor, c.giftCardLinesMinor ?? 0n) > 0n;
+      const hasStoreCredit = Boolean(c.useStoreCredit && c.storeCreditCustomerId && (c.storeCreditAvailableMinor ?? 0n) > 0n);
+      if ((c.giftCards?.length || hasStoreCredit) && cardsMayPay) {
+        await prepareGiftTender(db, deps.stripe, c, deps.settlementCurrency, deps.tax);
+      }
+      const tenderApplied = sumMinor([c.giftCardMinor ?? 0n, c.storeCreditMinor ?? 0n]);
+      if (tenderApplied !== c.totalMinor) {
+        throw verifyDigest ? new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE) : new CheckoutNotConfigured();
+      }
+      if (verifyDigest) {
+        const digest = zeroDueTermsDigest(zeroDueTermsOf(c, verifyDigest.cartToken, verifyDigest.cartVersion));
+        if (!safeEqual(digest, verifyDigest.expectedDigest)) {
+          throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+        }
+      }
     }
   } catch (error) {
     await withTx(db, async (tx) => {

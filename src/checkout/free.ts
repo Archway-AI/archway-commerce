@@ -7,8 +7,10 @@ import { shopServerTimingEnabled } from "../ops/server-timing.ts";
 import { recordOrderCommit } from "./order-timing.ts";
 import { withTx } from "../db/client.ts";
 import { lockFailure } from "../customer/holders.ts";
+import { safeEqual, seal, sha256, unseal } from "../customer/crypto.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { checkouts } from "../db/schema.ts";
+import type { DeliveryAddress } from "../db/schema.ts";
 import { ensureOrder, lockCartOf, lockCheckoutCustomers } from "./orders.ts";
 import type { SessionLike } from "./orders.ts";
 import { releaseCheckout } from "./release.ts";
@@ -16,10 +18,242 @@ import { CheckoutRefused } from "./start.ts";
 import type { Created } from "./start.ts";
 import { logger } from "../ops/log.ts";
 import { preallocateCheckoutOrderCounters, withPreallocatedOrder } from "../db/shop-counters.ts";
-import { minorAsNumber } from "../money/money.ts";
+import { minorAsNumber, subtractMinor, sumMinor } from "../money/money.ts";
 
 export const freeSessionId = (checkoutId: string) => `free_${checkoutId}`;
 export const isFreeSession = (sessionId: string) => sessionId.startsWith("free_");
+
+export const ZERO_DUE_CONFIRM_TTL_MS = 30 * 60_000;
+const ZERO_DUE_CONFIRM_LABEL = "zero-due-confirm/v1";
+const HEX64 = /^[a-f0-9]{64}$/;
+
+export type ZeroDueGiftCardTender = {
+  id: string;
+  applicationKey: string;
+  lastCharacters?: string;
+  amountMinor: bigint;
+};
+
+export type ZeroDueTenderPlan = {
+  giftCardMinor: bigint;
+  storeCreditMinor: bigint;
+  giftCardTenders: ZeroDueGiftCardTender[];
+  remainingMinor: bigint;
+};
+
+export type ZeroDueTerms = {
+  orgId: string;
+  cartId: string;
+  cartToken: string;
+  cartVersion: number;
+  currency: string;
+  subtotalMinor: bigint;
+  discountMinor: bigint;
+  shippingMinor: bigint;
+  taxMinor: bigint;
+  tipMinor: bigint;
+  totalMinor: bigint;
+  shipping: boolean;
+  shippingOptionIds: string[];
+  deliveryAddressDigest: string | null;
+  buyerEmail: string;
+  giftCardTenders: { applicationKey: string; amountMinor: string }[];
+  useStoreCredit: boolean;
+  storeCreditMinor: bigint;
+  linesDigest: string;
+};
+
+export type ZeroDueConfirmClaims = {
+  v: 1;
+  orgId: string;
+  cartId: string;
+  cartToken: string;
+  cartVersion: number;
+  digest: string;
+  idemKey: string;
+  exp: number;
+};
+
+export function hasFreeOrderDetails(c: {
+  buyerEmail: string | null;
+  shipping: boolean;
+  deliveryAddress?: { address1?: string | null; city?: string | null } | null;
+}): boolean {
+  return Boolean(c.buyerEmail && (!c.shipping || (c.deliveryAddress?.address1 && c.deliveryAddress.city)));
+}
+
+/** Pure tender allocation for a checkout total against available gift cards and store credit. */
+export function planZeroDueTenders(c: Pick<
+  Created,
+  "totalMinor" | "giftCardLinesMinor" | "giftCards" | "useStoreCredit" | "storeCreditCustomerId" | "storeCreditAvailableMinor"
+>): ZeroDueTenderPlan {
+  if (c.totalMinor === 0n) {
+    return { giftCardMinor: 0n, storeCreditMinor: 0n, giftCardTenders: [], remainingMinor: 0n };
+  }
+  const cardsMayPay = subtractMinor(c.totalMinor, c.giftCardLinesMinor ?? 0n);
+  let remaining = cardsMayPay;
+  const giftCardTenders: ZeroDueGiftCardTender[] = [];
+  for (const card of c.giftCards ?? []) {
+    const amountMinor = card.balanceMinor < remaining ? card.balanceMinor : remaining;
+    remaining = subtractMinor(remaining, amountMinor);
+    if (amountMinor > 0n) {
+      giftCardTenders.push({
+        id: card.id,
+        applicationKey: card.applicationKey,
+        ...(card.lastCharacters ? { lastCharacters: card.lastCharacters } : {}),
+        amountMinor,
+      });
+    }
+  }
+  const giftCardMinor = subtractMinor(cardsMayPay, remaining);
+  const creditCap = c.useStoreCredit && c.storeCreditCustomerId ? (c.storeCreditAvailableMinor ?? 0n) : 0n;
+  const storeCreditMinor = creditCap < remaining ? creditCap : remaining;
+  const remainingMinor = subtractMinor(c.totalMinor, sumMinor([giftCardMinor, storeCreditMinor]));
+  return { giftCardMinor, storeCreditMinor, giftCardTenders, remainingMinor };
+}
+
+const normText = (v: string | null | undefined) => (v ?? "").trim();
+
+export function deliveryAddressDigest(address: DeliveryAddress | null | undefined): string | null {
+  if (!address) return null;
+  return sha256(JSON.stringify([
+    normText(address.firstName),
+    normText(address.lastName),
+    normText(address.company),
+    normText(address.address1),
+    normText(address.address2),
+    normText(address.city),
+    normText(address.provinceCode),
+    normText(address.zip),
+    normText(address.countryCode).toUpperCase(),
+    normText(address.phone),
+  ]));
+}
+
+function shippingOptionIdsOf(c: Pick<Created, "shipping" | "offer">): string[] {
+  if (!c.shipping || !c.offer) return [];
+  const ids: string[] = [];
+  if (c.offer.options[0]?.id) ids.push(c.offer.options[0].id);
+  if (c.offer.shipments?.length) {
+    const perShipment = c.offer.shipments
+      .map((s) => `${s.groupKey}:${s.selectedRateId}`)
+      .sort();
+    ids.push(...perShipment);
+  }
+  return ids;
+}
+
+function linesDigestOf(lines: Created["lines"]): string {
+  const canonical = [...lines]
+    .sort((a, b) => (a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0))
+    .map((l) => [l.lineId, l.variantId, l.quantity, l.unitMinor, l.discountMinor, l.taxMinor ?? "0"]);
+  return sha256(JSON.stringify(canonical));
+}
+
+export function zeroDueTermsOf(c: Created, cartToken: string, cartVersion: number): ZeroDueTerms {
+  const plan = c.giftCardTenders
+    ? {
+      giftCardTenders: c.giftCardTenders,
+      storeCreditMinor: c.storeCreditMinor ?? 0n,
+    }
+    : planZeroDueTenders(c);
+  return {
+    orgId: c.orgId,
+    cartId: c.cartId,
+    cartToken,
+    cartVersion,
+    currency: c.currency,
+    subtotalMinor: c.subtotalMinor,
+    discountMinor: c.discountMinor,
+    shippingMinor: c.shippingMinor,
+    taxMinor: c.taxMinor ?? 0n,
+    tipMinor: c.tipMinor ?? 0n,
+    totalMinor: c.totalMinor,
+    shipping: c.shipping,
+    shippingOptionIds: shippingOptionIdsOf(c),
+    deliveryAddressDigest: c.shipping ? deliveryAddressDigest(c.deliveryAddress) : null,
+    buyerEmail: (c.buyerEmail ?? "").trim().toLowerCase(),
+    giftCardTenders: plan.giftCardTenders.map((t) => ({
+      applicationKey: t.applicationKey,
+      amountMinor: t.amountMinor.toString(),
+    })),
+    useStoreCredit: Boolean(c.useStoreCredit),
+    storeCreditMinor: c.storeCreditMinor ?? plan.storeCreditMinor,
+    linesDigest: linesDigestOf(c.lines),
+  };
+}
+
+export function zeroDueTermsDigest(terms: ZeroDueTerms): string {
+  return sha256(JSON.stringify({
+    orgId: terms.orgId,
+    cartId: terms.cartId,
+    cartToken: terms.cartToken,
+    cartVersion: terms.cartVersion,
+    currency: terms.currency,
+    subtotalMinor: terms.subtotalMinor.toString(),
+    discountMinor: terms.discountMinor.toString(),
+    shippingMinor: terms.shippingMinor.toString(),
+    taxMinor: terms.taxMinor.toString(),
+    tipMinor: terms.tipMinor.toString(),
+    totalMinor: terms.totalMinor.toString(),
+    shipping: terms.shipping,
+    shippingOptionIds: terms.shippingOptionIds,
+    deliveryAddressDigest: terms.deliveryAddressDigest,
+    buyerEmail: terms.buyerEmail,
+    giftCardTenders: terms.giftCardTenders,
+    useStoreCredit: terms.useStoreCredit,
+    storeCreditMinor: terms.storeCreditMinor.toString(),
+    linesDigest: terms.linesDigest,
+  }));
+}
+
+/** Deterministic 64-hex confirmation handle / idempotency key derived from cart + cartVersion + commercial terms digest. */
+export function zeroDueCheckoutHandle(terms: ZeroDueTerms, digest = zeroDueTermsDigest(terms)): string {
+  return sha256(`zero-due-confirm:${terms.orgId}:${terms.cartId}:${terms.cartVersion}:${digest}`);
+}
+
+export function signZeroDueConfirmToken(secret: string, terms: ZeroDueTerms, now = Date.now()): string {
+  const digest = zeroDueTermsDigest(terms);
+  const idemKey = zeroDueCheckoutHandle(terms, digest);
+  return seal(secret, ZERO_DUE_CONFIRM_LABEL, {
+    v: 1,
+    orgId: terms.orgId,
+    cartId: terms.cartId,
+    cartToken: terms.cartToken,
+    cartVersion: terms.cartVersion,
+    digest,
+    idemKey,
+  }, ZERO_DUE_CONFIRM_TTL_MS, now);
+}
+
+export function verifyZeroDueConfirmToken(secret: string, token: unknown, now = Date.now()): ZeroDueConfirmClaims | null {
+  const payload = unseal(secret, ZERO_DUE_CONFIRM_LABEL, token, now);
+  if (!payload) return null;
+  if (
+    payload.v !== 1 ||
+    typeof payload.orgId !== "string" || !payload.orgId ||
+    typeof payload.cartId !== "string" || !payload.cartId ||
+    typeof payload.cartToken !== "string" || !payload.cartToken ||
+    typeof payload.cartVersion !== "number" || !Number.isSafeInteger(payload.cartVersion) || payload.cartVersion < 0 ||
+    typeof payload.digest !== "string" || !HEX64.test(payload.digest) ||
+    typeof payload.idemKey !== "string" || !HEX64.test(payload.idemKey) ||
+    typeof payload.exp !== "number"
+  ) {
+    return null;
+  }
+  const expectedIdemKey = sha256(`zero-due-confirm:${payload.orgId}:${payload.cartId}:${payload.cartVersion}:${payload.digest}`);
+  if (!safeEqual(payload.idemKey, expectedIdemKey)) return null;
+  return {
+    v: 1,
+    orgId: payload.orgId,
+    cartId: payload.cartId,
+    cartToken: payload.cartToken,
+    cartVersion: payload.cartVersion,
+    digest: payload.digest,
+    idemKey: payload.idemKey,
+    exp: payload.exp,
+  };
+}
 
 /** What a free order needs that Stripe's page would have collected. Throws CheckoutRefused (before anything is held) when the cart lacks it. */
 export function requireFreeOrderDetails(c: { buyerEmail: string | null; shipping: boolean; deliveryAddress?: { address1?: string | null; city?: string | null } | null }): void {

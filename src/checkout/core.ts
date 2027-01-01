@@ -38,7 +38,8 @@ import type { PageShop } from "./page-data.ts";
 import type { CheckoutDeps } from "./config.ts";
 import { CLOSE_BUDGET_MS } from "./close.ts";
 import { tagMetadata } from "./environment.ts";
-import { isFreeSession } from "./free.ts";
+import { isFreeSession, zeroDueTermsOf } from "./free.ts";
+import type { ZeroDueConfirmClaims, ZeroDueTerms } from "./free.ts";
 import { ensureOrder } from "./orders.ts";
 import type { SessionLike } from "./orders.ts";
 import { releaseCheckout } from "./release.ts";
@@ -52,7 +53,7 @@ import { paymentAnswer } from "./status-reconcile.ts";
 import type { PaymentAnswer, ReconcileOutcome, StatusReconciler } from "./status-reconcile.ts";
 import type { PendingKind } from "./thanks-page.ts";
 import { checkoutProviderModes, isCheckoutPaymentConfigured } from "./payment-readiness.ts";
-import { CheckoutNotConfigured, CheckoutRefused, PAID_CART_MESSAGE, completeZeroDueCheckout, prepareCheckout, finishStripe } from "./start.ts";
+import { CheckoutNotConfigured, CheckoutRefused, PAID_CART_MESSAGE, completeZeroDueCheckout, prepareCheckout, prepareCheckoutOrReview, finishStripe } from "./start.ts";
 import { isCheckoutHandle, resumeAdyen, startAdyen } from "./adyen.ts";
 import { placeFreeOrder } from "./free.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
@@ -72,10 +73,17 @@ export type SessionOutcome =
   | { kind: "refused"; reason: RefusalReason | "invalid_link"; message: string; orgId?: string; validationErrors?: CheckoutRefused["validationErrors"] }
   /** CHECKOUT_UI=hosted: the shopper goes to Stripe's page. */
   | { kind: "redirect"; url: string; checkout?: Created }
+  /** Non-mutating final review for a zero-due / stored-value-covered checkout (GET). */
+  | { kind: "review"; checkout: Created; cartVersion: number; terms: ZeroDueTerms }
   /** The payment form: `clientSecret` is for the form only (never a URL, never a log); `sessionId` lets the page confirm the order in place. */
   | { kind: "payment"; clientSecret: string; sessionData?: string; clientToken?: string; sessionId: string; checkout: Created; /** A non-Stripe page's client (src/checkout/adyen.ts). */ client?: CheckoutClient }
   /** The cart's last session is already paid; its order comes from the webhook or synchronous settlement. */
   | (Extract<StartResult, { kind: "paid" }> & { checkout?: Created; checkoutHandle?: string });
+
+export type ConfirmZeroDueOutcome =
+  | { kind: "not_configured" }
+  | { kind: "refused"; reason: RefusalReason | "invalid_link"; message: string; orgId?: string; validationErrors?: CheckoutRefused["validationErrors"] }
+  | { kind: "paid"; sessionId: string; orgId: string; cartId: string; free?: true; duplicate?: true; successUrl?: string | null; commitMs?: number };
 
 /**
  * `browserCompleted`: whether the request comes from the browser that completed the cart's checkout (its cookie, done-cookie.ts). The link of a
@@ -85,7 +93,7 @@ export type SessionOutcome =
  * `adyenHandle`: the page's URL is Adyen's return address (src/checkout/adyen.ts adyenReturnUrl), which carries the checkout's handle and never
  * the cart's key: the same open Adyen checkout is shown again, proved by the token and that handle.
  */
-export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean; allowZeroDueWithoutProvider?: boolean }): Promise<SessionOutcome> {
+export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean; allowZeroDueWithoutProvider?: boolean; reviewZeroDue?: boolean }): Promise<SessionOutcome> {
   const { stripe } = deps;
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const hostedCard = deps.hostedCard;
@@ -99,24 +107,41 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
       throw new CheckoutRefused("payments_unavailable", "Payment is unavailable. Please try again later.");
     }
     if (!isCheckoutPaymentConfigured(deps, adyen)) {
-      if (!input.allowZeroDueWithoutProvider) return { kind: "not_configured" };
-      const prepared = await prepareCheckout(db, deps, input.token, input.key, {
+      if (!input.allowZeroDueWithoutProvider || !input.reviewZeroDue) return { kind: "not_configured" };
+      const prepared = await prepareCheckoutOrReview(db, deps, input.token, input.key, {
         shipmentRates: parseShipmentRates(input.shippingRates),
         pickOnPage: deps.checkoutUi !== "hosted",
         zeroDueOnly: true,
+        reviewZeroDue: true,
       });
-      if (prepared.kind === "created" && prepared.checkout.mode === "payment") {
-        return await completeZeroDueCheckout(db, deps, prepared.checkout);
+      if (prepared.kind === "review") {
+        const cartVersion = prepared.checkout.cartVersion ?? 0;
+        return {
+          kind: "review",
+          checkout: prepared.checkout,
+          cartVersion,
+          terms: zeroDueTermsOf(prepared.checkout, input.token, cartVersion),
+        };
       }
       return { kind: "not_configured" };
     }
-    const prepared = await prepareCheckout(db, deps, input.token, input.key, {
+    const prepared = await prepareCheckoutOrReview(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
+      reviewZeroDue: input.reviewZeroDue === true,
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
       modes: checkoutProviderModes(deps, adyen), paypalWallets: deps.paypalWallets,
       ...(deps.paypalPrimary ? { paypalLive: deps.paypal?.live } : deps.adyenPrimary ? { adyenLive: adyen?.live } : deps.hostedCardPrimary ? { hostedCard }
         : deps.braintreePrimary ? { braintreeLive: deps.braintreeLive } : { subscriptionShippingRateId: input.shippingRate || null }),
     });
+    if (prepared.kind === "review") {
+      const cartVersion = prepared.checkout.cartVersion ?? 0;
+      return {
+        kind: "review",
+        checkout: prepared.checkout,
+        cartVersion,
+        terms: zeroDueTermsOf(prepared.checkout, input.token, cartVersion),
+      };
+    }
     if (prepared.kind === "created") {
       const { checkout } = prepared;
       if (checkout.totalMinor === 0n && checkout.mode === "payment") {
@@ -150,6 +175,172 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     if (paid) return { kind: "paid", ...paid };
     return { kind: "refused", reason: error.reason, message: error.message, ...(error.validationErrors && { validationErrors: error.validationErrors }), ...(cart && { orgId: cart.orgId }) };
   }
+}
+
+async function confirmedZeroDueReceipt(
+  db: Db,
+  deps: CheckoutDeps,
+  claims: ZeroDueConfirmClaims,
+): Promise<{ sessionId: string; successUrl: string | null } | null> {
+  const [row] = await db.select({
+    sessionId: orders.stripeCheckoutSessionId,
+    successUrl: carts.successUrl,
+  }).from(orders)
+    .innerJoin(checkouts, and(eq(checkouts.orgId, orders.orgId), eq(checkouts.id, orders.checkoutId)))
+    .innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
+    .where(and(
+      eq(checkouts.orgId, claims.orgId),
+      eq(checkouts.cartId, claims.cartId),
+      eq(checkouts.cartVersion, claims.cartVersion),
+      eq(checkouts.checkoutHandle, claims.idemKey),
+      eq(checkouts.status, "completed"),
+      sql`starts_with(${orders.stripeCheckoutSessionId}, 'free_')`,
+    ))
+    .orderBy(desc(orders.placedAt), desc(orders.id))
+    .limit(1);
+  if (!row?.sessionId) return null;
+  const state = await resolveSession(db, deps, row.sessionId);
+  return state.kind === "order" ? { sessionId: row.sessionId, successUrl: row.successUrl } : null;
+}
+
+async function hasInFlightZeroDue(db: Db, claims: ZeroDueConfirmClaims): Promise<boolean> {
+  const [row] = await db.select({ id: checkouts.id }).from(checkouts)
+    .where(and(
+      eq(checkouts.orgId, claims.orgId),
+      eq(checkouts.cartId, claims.cartId),
+      eq(checkouts.cartVersion, claims.cartVersion),
+      eq(checkouts.checkoutHandle, claims.idemKey),
+      eq(checkouts.status, "open"),
+    ))
+    .limit(1);
+  return Boolean(row);
+}
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Idempotent POST confirmation for a zero-due / stored-value-covered checkout reviewed on GET. */
+export async function confirmZeroDueSession(
+  db: Db,
+  deps: CheckoutDeps,
+  input: {
+    token: string;
+    key: string;
+    shippingRate?: string;
+    shippingRates?: string;
+    hostOrgId?: string;
+    claims: ZeroDueConfirmClaims;
+  },
+): Promise<ConfirmZeroDueOutcome> {
+  const { claims } = input;
+  if (!input.key || claims.cartToken !== input.token) {
+    return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
+  }
+  if (input.hostOrgId && input.hostOrgId !== claims.orgId) {
+    return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
+  }
+  return await withOrg(claims.orgId, async () => {
+    const cart = await cartOfLink(db, deps, input.token, input.key);
+    if (!cart || cart.orgId !== claims.orgId || cart.cartId !== claims.cartId) {
+      return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
+    }
+    const existing = await confirmedZeroDueReceipt(db, deps, claims);
+    if (existing) {
+      return {
+        kind: "paid",
+        sessionId: existing.sessionId,
+        orgId: claims.orgId,
+        cartId: claims.cartId,
+        successUrl: existing.successUrl,
+        duplicate: true,
+      };
+    }
+    const adyen = deps.adyen?.(deps.paymentsShop ?? "");
+    const configured = isCheckoutPaymentConfigured(deps, adyen);
+    try {
+      const prepared = await prepareCheckout(db, deps, input.token, input.key, {
+        shipmentRates: parseShipmentRates(input.shippingRates),
+        subscriptionShippingRateId: input.shippingRate || null,
+        pickOnPage: deps.checkoutUi !== "hosted",
+        zeroDueOnly: !configured,
+        confirmZeroDue: {
+          cartVersion: claims.cartVersion,
+          expectedDigest: claims.digest,
+          cartToken: input.token,
+          checkoutHandle: claims.idemKey,
+        },
+      });
+      if (prepared.kind === "paid") {
+        const replay = await confirmedZeroDueReceipt(db, deps, claims);
+        if (replay) {
+          return {
+            kind: "paid",
+            sessionId: replay.sessionId,
+            orgId: claims.orgId,
+            cartId: claims.cartId,
+            successUrl: replay.successUrl,
+            duplicate: true,
+          };
+        }
+        return { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE, orgId: claims.orgId };
+      }
+      const paid = await completeZeroDueCheckout(db, deps, prepared.checkout, {
+        cartToken: input.token,
+        cartVersion: claims.cartVersion,
+        expectedDigest: claims.digest,
+      });
+      return {
+        kind: "paid",
+        sessionId: paid.sessionId,
+        free: true,
+        orgId: claims.orgId,
+        cartId: claims.cartId,
+        successUrl: paid.successUrl,
+        commitMs: paid.commitMs,
+      };
+    } catch (error) {
+      if (error instanceof CheckoutNotConfigured) return { kind: "not_configured" };
+      if (!(error instanceof CheckoutRefused)) throw error;
+      if (error.reason === "cart_completed" || error.reason === "in_progress") {
+        const deadline = error.reason === "in_progress" ? Date.now() + 5_000 : Date.now();
+        for (;;) {
+          const replay = await confirmedZeroDueReceipt(db, deps, claims);
+          if (replay) {
+            return {
+              kind: "paid",
+              sessionId: replay.sessionId,
+              orgId: claims.orgId,
+              cartId: claims.cartId,
+              successUrl: replay.successUrl,
+              duplicate: true,
+            };
+          }
+          if (Date.now() >= deadline) break;
+          if (!(await hasInFlightZeroDue(db, claims))) {
+            const finalReplay = await confirmedZeroDueReceipt(db, deps, claims);
+            if (finalReplay) {
+              return {
+                kind: "paid",
+                sessionId: finalReplay.sessionId,
+                orgId: claims.orgId,
+                cartId: claims.cartId,
+                successUrl: finalReplay.successUrl,
+                duplicate: true,
+              };
+            }
+            break;
+          }
+          await pause(50);
+        }
+      }
+      return {
+        kind: "refused",
+        reason: error.reason,
+        message: error.message,
+        orgId: claims.orgId,
+        ...(error.validationErrors && { validationErrors: error.validationErrors }),
+      };
+    }
+  });
 }
 
 const PAID_CART_CANDIDATES = 5;

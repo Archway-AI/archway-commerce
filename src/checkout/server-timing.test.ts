@@ -200,7 +200,16 @@ test("a free browser checkout reports its committed order on the redirect", asyn
   await fixture.pool.query("update base.cm__variants set requires_shipping = false where org_id = $1", [shop.orgId]);
   const app = testApp(fixture.db, fakeDeps(new FakeStripe()));
   const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], ["FREE"], "free@example.com");
-  const response = await withOrg(shop.orgId, () => app.request(`/checkout/${cart.token}?key=${cart.key}`));
+  const review = await withOrg(shop.orgId, () => app.request(`/checkout/${cart.token}?key=${cart.key}`));
+  assert.equal(review.status, 200);
+  const html = await review.text();
+  const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html)?.[1] ?? "";
+  const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  const response = await withOrg(shop.orgId, () => app.request(action, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+    body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+  }));
   assert.equal(response.status, 303);
   const [order] = await fixture.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
   assert.ok(order.commitDurationMs && order.commitDurationMs > 0);
