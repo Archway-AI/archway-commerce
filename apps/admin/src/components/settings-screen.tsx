@@ -1,3 +1,4 @@
+import { CardDescription, CardHeader } from "@archwayai/ui/ui";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { BTN_DANGER, INPUT } from "./form-styles.ts";
@@ -13,7 +14,7 @@ export const secondaryButton = BUTTON_SECONDARY;
 export const dangerButton = BTN_DANGER;
 
 /** Settings pages share one column width. */
-export const SETTINGS_WIDTH = "mx-auto w-full max-w-[900px]";
+export const SETTINGS_WIDTH = "min-w-0 w-full max-w-[900px] [overflow-wrap:anywhere]";
 
 /**
  * The frame of every settings page: the page title (with a context such as the store name or a badge), its header actions, then one column of
@@ -35,7 +36,7 @@ export function SettingsFrame({
   children: ReactNode;
 }) {
   return (
-    <div className={`${SETTINGS_WIDTH} space-y-4`}>
+    <div className={`${SETTINGS_WIDTH} space-y-5 [&>div:first-child:empty]:hidden`}>
       <Page title={title} breadcrumb={back ? [back] : undefined} subtitle={back ? undefined : subtitle} context={context} secondary={actions ? [actions] : undefined} />
       {/* Page drops a subtitle beside a back link; a settings detail page shows it under the title (a metafield's namespace.key). */}
       {back && subtitle ? <p className="-mt-2 text-xs text-muted">{subtitle}</p> : null}
@@ -59,22 +60,28 @@ export function SectionCard({
   className?: string | undefined;
 }) {
   return (
-    <section id={id} aria-label={title} className={`scroll-mt-4 space-y-3 rounded-[var(--radius-lg)] border border-line bg-surface p-4 ${className}`}>
+    <section id={id} aria-label={title} className={`min-w-0 scroll-mt-4 rounded-[var(--radius-lg)] border border-line bg-surface [overflow-wrap:anywhere] ${className}`}>
       {(title || actions) && (
-        <div className="flex flex-wrap items-start justify-between gap-2">
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             {title && (
               <div className="flex items-center gap-1">
-                <h2 className="text-sm font-semibold text-fg">{title}</h2>
+                <h2 className="m-0 min-w-0 text-sm leading-5 font-medium text-fg">{title}</h2>
                 {info ? <InfoTip label={title}>{info}</InfoTip> : null}
               </div>
             )}
-            {description ? <p className="mt-0.5 text-xs text-muted">{description}</p> : null}
+            {description ? <CardDescription>{description}</CardDescription> : null}
           </div>
-          {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
-        </div>
+          {actions ? (
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 max-sm:[&>button]:min-h-11 max-sm:[&>a]:min-h-11 max-sm:[&>a]:inline-flex max-sm:[&>a]:items-center">
+              {actions}
+            </div>
+          ) : null}
+        </CardHeader>
       )}
-      {children}
+      <div className="min-w-0 space-y-3 p-4 empty:hidden has-[>.settings-rows:only-child]:p-0 [&>.settings-rows:only-child]:border-0">
+        {children}
+      </div>
     </section>
   );
 }
@@ -83,7 +90,7 @@ export function SectionCard({
 export function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-0.5 border-b border-line py-2.5 last:border-b-0 sm:flex-row sm:items-start sm:gap-4">
-      <dt className="w-48 shrink-0 text-xs font-medium text-muted">{label}</dt>
+      <dt className="w-48 max-w-full shrink-0 text-[13px] leading-[18px] font-medium text-muted">{label}</dt>
       <dd className="min-w-0 text-sm text-fg">{children}</dd>
     </div>
   );
@@ -92,10 +99,10 @@ export function Row({ label, children }: { label: string; children: ReactNode })
 export function Field({ label, htmlFor, hint, error, children }: { label: string; htmlFor: string; hint?: string | undefined; error?: string | null | undefined; children: ReactNode }) {
   return (
     <div>
-      <label htmlFor={htmlFor} className="mb-1 block text-xs font-medium text-fg">{label}</label>
+      <label htmlFor={htmlFor} className="mb-1.5 block text-[13px] leading-[18px] font-medium text-fg">{label}</label>
       {children}
-      {hint && !error && <p className="mt-1 text-xs text-muted">{hint}</p>}
-      {error && <p role="alert" className="mt-1 text-xs text-danger">{error}</p>}
+      {hint && !error && <p className="mt-1 text-[13px] leading-[18px] text-muted">{hint}</p>}
+      {error && <p role="alert" className="mt-1 text-[13px] leading-[18px] text-danger">{error}</p>}
     </div>
   );
 }

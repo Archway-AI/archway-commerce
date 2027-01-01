@@ -5,7 +5,8 @@ import { AppsViewTabs } from "../../src/app/(admin)/settings/apps/apps-header.ts
 import { BackupsPanel } from "../../src/app/(admin)/settings/archway/[page]/backups-panel.tsx";
 import { InventoryTabs } from "../../src/components/inv-ui/inventory-tabs.tsx";
 import { StatusBadge } from "../../src/components/inv-ui/status-badge.tsx";
-import { SummaryRow } from "../../src/components/settings-patterns.tsx";
+import { SummaryList, SummaryRow } from "../../src/components/settings-patterns.tsx";
+import { Field, SectionCard } from "../../src/components/settings-screen.tsx";
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/inventory/items/example",
@@ -52,5 +53,65 @@ describe("Admin navigation and status display", () => {
     const output = html(createElement(SummaryRow, { label: "Locations", value: 0, href: "/settings/locations" }));
     expect(output).toContain(">0<");
     expect(output).toContain('href="/settings/locations"');
+  });
+});
+
+describe("Shared settings sections", () => {
+  it("keeps section anchors, headings and action destinations above the summary", () => {
+    const locations = {
+      label: "Location details",
+      children: createElement(SummaryRow, { label: "Primary", value: "LongWarehouseNameWithoutSpaces" }),
+    };
+    const output = html(createElement(SectionCard, {
+      id: "locations",
+      title: "Fulfill from",
+      description: "Available locations",
+      actions: createElement("a", { href: "/settings/locations" }, "Manage locations"),
+    }, createElement(SummaryList, locations)));
+    expect(output).toMatch(/<section[^>]*id="locations"[^>]*aria-label="Fulfill from"/);
+    expect(output).toContain('data-slot="card-header"');
+    expect(output).toMatch(/<h2[^>]*>Fulfill from<\/h2>/);
+    expect(output).toContain("Available locations");
+    expect(output).toContain('href="/settings/locations"');
+    expect(output).toContain('aria-label="Location details"');
+    expect(output).toContain("Manage locations");
+    expect(output.indexOf("Manage locations")).toBeLessThan(output.indexOf("LongWarehouseNameWithoutSpaces"));
+    expect(output.match(/<a\b/g)).toHaveLength(1);
+    expect(output).not.toContain("<button");
+  });
+
+  it("keeps a headerless list distinct from a titled card without changing row actions", () => {
+    const onClick = vi.fn();
+    const rows = createElement(SummaryList, null,
+      createElement(SummaryRow, { label: "Locations", value: 0 }),
+      createElement(SummaryRow, { label: "General profile", href: "/settings/shipping/profiles/general" }),
+      createElement(SummaryRow, { label: "Pickup in store", onClick }),
+    );
+    const output = html(createElement(SectionCard, null, rows));
+    expect(output).not.toContain('data-slot="card-header"');
+    expect(output.match(/<li\b/g)).toHaveLength(3);
+    expect(output).toContain(">0<");
+    expect(output.match(/<a\b/g)).toHaveLength(1);
+    expect(output).toContain('href="/settings/shipping/profiles/general"');
+    expect(output.match(/<button type="button"/g)).toHaveLength(1);
+    expect(onClick).not.toHaveBeenCalled();
+  });
+
+  it("keeps labels and disabled fields intact and replaces help with a visible alert on error", () => {
+    const render = (error?: string) => {
+      const field = {
+        label: "Store name", htmlFor: "name", hint: "Contact an owner", error,
+        children: createElement("input", { id: "name", disabled: true }),
+      };
+      return html(createElement(SectionCard, { title: "General" }, createElement(Field, field)));
+    };
+    const disabled = render();
+    expect(disabled).toContain('for="name"');
+    expect(disabled).toMatch(/<input[^>]*id="name"[^>]*disabled/);
+    expect(disabled).toContain("Contact an owner");
+    expect(disabled).not.toContain('role="alert"');
+    const invalid = render("Name is unavailable");
+    expect(invalid).toMatch(/role="alert"[^>]*>Name is unavailable/);
+    expect(invalid).not.toContain("Contact an owner");
   });
 });
