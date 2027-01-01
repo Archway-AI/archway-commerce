@@ -1817,15 +1817,27 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.equal(publishJobs.publish.outputs?.image_tag, "${{ steps.meta.outputs.version }}");
     const mergeStep = getStep(publishJobs.publish, "Create and push multi-arch manifest list");
     assert.match(String(mergeStep.run), /docker buildx imagetools create/);
-    assert.match(String(mergeStep.run), /\/tmp\/digests\/amd64 \/tmp\/digests\/arm64/);
+    assert.match(String(mergeStep.run), /\/tmp\/digests\/amd64/);
+    assert.match(String(mergeStep.run), /\/tmp\/digests\/arm64/);
+    assert.match(String(mergeStep.run), /docker buildx imagetools inspect --raw/);
 
     const verify = publishJobs["verify-prebuilt"];
     assert.ok(verify, "verify-prebuilt job must exist");
     assert.deepEqual(normalizeNeeds(verify.needs), ["publish"]);
     assert.equal(verify.if, "${{ github.repository_owner == 'Archway-AI' }}");
-    assert.equal(verify["runs-on"], "ubuntu-latest");
+    assert.equal(verify["runs-on"], "${{ matrix.runner }}");
     const verifyRaw = verify as unknown as Record<string, YamlValue>;
     assert.deepEqual(verifyRaw.permissions, { contents: "read" });
+    const verifyStrategy = verifyRaw.strategy as Record<string, YamlValue>;
+    const verifyMatrix = verifyStrategy.matrix as Record<string, YamlValue>;
+    const verifyInclude = verifyMatrix.include as Array<Record<string, YamlValue>>;
+    assert.deepEqual(
+      verifyInclude.map((m) => `${m.arch}:${m.platform}@${m.runner}`),
+      [
+        "amd64:linux/amd64@ubuntu-latest",
+        "arm64:linux/arm64@ubuntu-24.04-arm",
+      ],
+    );
     assert.ok(
       !(verify.steps ?? []).some((step) => String(step.uses ?? "").startsWith("docker/login-action")),
       "verify-prebuilt must not log into GHCR before testing anonymous pulls",
@@ -1843,6 +1855,7 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(String(pullStep.run), /docker compose -f docker-compose\.prebuilt\.yml pull/);
     assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce:\$COMMERCE_IMAGE_TAG/);
     assert.match(String(pullStep.run), /ghcr\.io\/archway-ai\/archway-commerce-admin:\$COMMERCE_IMAGE_TAG/);
+    assert.match(String(pullStep.run), /docker image inspect --format '\{\{\.Architecture\}\}' "ghcr\.io\/archway-ai\/archway-commerce:\$COMMERCE_IMAGE_TAG"/);
     const proofStep = getStep(verify, "Verify engine health and runtime proof");
     assert.match(String(proofStep.run), /http:\/\/127\.0\.0\.1:4318\/ready/);
     assert.match(String(proofStep.run), /docker compose -f docker-compose\.prebuilt\.yml exec -T app node scripts\/runtime-proof\.ts/);
@@ -1851,7 +1864,14 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(smokeRun, /node examples\/tour\.ts --strict --refund/);
     assert.match(smokeRun, /node scripts\/release-smoke\.ts[\s\S]*--org-id "\$ARCHWAY_ADMIN_TOKEN_ORG"[\s\S]*--admin-token "\$owner_key"[\s\S]*--with-refund[\s\S]*--json/);
     assert.match(smokeRun, /node packages\/cli\/src\/cli\.ts doctor[\s\S]*--demo/);
-    const summaryStep = getStep(verify, "Publish multi-arch digest summary");
+    const stopStep = getStep(verify, "Stop the stack");
+    assert.equal(stopStep.if, "always()");
+    assert.equal(stopStep.run, "docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans");
+
+    const summaryJob = publishJobs["publish-summary"];
+    assert.ok(summaryJob, "publish-summary job must exist");
+    assert.deepEqual(normalizeNeeds(summaryJob.needs), ["publish", "verify-prebuilt"]);
+    const summaryStep = getStep(summaryJob, "Publish multi-arch digest summary");
     const summaryRun = String(summaryStep.run);
     assert.match(summaryRun, /\/tmp\/digests\/engine\/amd64/);
     assert.match(summaryRun, /\/tmp\/digests\/engine\/arm64/);
@@ -1859,8 +1879,5 @@ describe("release-gate workflows and Dependabot config", () => {
     assert.match(summaryRun, /\/tmp\/digests\/admin\/arm64/);
     assert.match(summaryRun, /GITHUB_SHA/);
     assert.match(summaryRun, /GITHUB_STEP_SUMMARY/);
-    const stopStep = getStep(verify, "Stop the stack");
-    assert.equal(stopStep.if, "always()");
-    assert.equal(stopStep.run, "docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans");
   });
 });

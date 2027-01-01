@@ -1391,14 +1391,14 @@ test("PG18: P0-4 & P1-2 unsettled confirmed confirm ops surface in queue, generi
     eq(providerOperations.operationKey, `paypal_confirm_${chk.id}`),
   ));
   assert.equal(opBefore.state, "confirmed");
-  assert.equal(opBefore.nextDueAt, null);
+  assert.notEqual(opBefore.nextDueAt, null, "confirmed PayPal confirm op keeps nextDueAt armed until local checkout settlement commits");
   assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, chk.id))).length, 0);
 
   const listedBefore = (await f.requestRecon(f.shopA.orgId, "", { method: "GET", token: f.ownerAKey })).json as unknown as ReconciliationListResponse;
   assert.equal(listedBefore.counts.unsettledConfirmed, 1);
   const unsettledItem = listedBefore.items.find(i => i.checkoutId === chk.id);
   assert.ok(unsettledItem, "confirmed confirm op with unsettled checkout MUST surface in queue");
-  assert.equal(unsettledItem.state, "needs_manual_resolution");
+  assert.equal(unsettledItem.state, "reconciling");
   assert.equal(unsettledItem.reason, CONFIRMED_CHECKOUT_UNSETTLED_REASON);
   assert.equal(unsettledItem.orderId, null);
 
@@ -1415,6 +1415,11 @@ test("PG18: P0-4 & P1-2 unsettled confirmed confirm ops surface in queue, generi
   assert.equal(createdOrders[0].financialStatus, "paid");
   const [chkAfter] = await f.adminDb.select().from(checkouts).where(eq(checkouts.id, chk.id));
   assert.equal(chkAfter.status, "completed");
+  const [opAfter] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, `paypal_confirm_${chk.id}`),
+  ));
+  assert.equal(opAfter.nextDueAt, null, "local checkout settlement clears nextDueAt atomically");
 
   const listedAfter = (await f.requestRecon(f.shopA.orgId, "", { method: "GET", token: f.ownerAKey })).json as unknown as ReconciliationListResponse;
   assert.equal(listedAfter.counts.unsettledConfirmed, 0);
