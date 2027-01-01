@@ -328,7 +328,32 @@ export function evaluateCronHealth(
   const failedJobs = Array.isArray(data.failedJobs)
     ? data.failedJobs.filter((item): item is string => typeof item === "string" && item.length > 0)
     : [];
-  const failedJobsText = failedJobs.length > 0 ? failedJobs.join(",") : "none";
+  const exceededJobs: { route: string; consecutiveFailures: number; lastError: string | null }[] = [];
+  const jobFailedRoutes: string[] = [];
+  if (data.jobs !== undefined) {
+    if (!data.jobs || typeof data.jobs !== "object" || Array.isArray(data.jobs)) {
+      return fail(`health file has invalid jobs map (${filePath}); ${unknownTail}`);
+    }
+    for (const [key, rawJob] of Object.entries(data.jobs as Record<string, unknown>)) {
+      if (!rawJob || typeof rawJob !== "object" || Array.isArray(rawJob)) {
+        return fail(`health file has invalid job entry for ${key} (${filePath}); ${unknownTail}`);
+      }
+      const job = rawJob as Record<string, unknown>;
+      const jobFailures = job.consecutiveFailures;
+      if (typeof jobFailures !== "number" || !Number.isSafeInteger(jobFailures) || jobFailures < 0) {
+        return fail(`health file has invalid job consecutiveFailures for ${key} (${filePath}); ${unknownTail}`);
+      }
+      const routeName = typeof job.route === "string" && job.route.trim().length > 0 ? job.route.trim() : key;
+      if (jobFailures > 0) jobFailedRoutes.push(routeName);
+      if (jobFailures >= maxConsecutiveFailures) {
+        const jobError = typeof job.lastError === "string" && job.lastError.trim().length > 0 ? job.lastError.trim() : null;
+        exceededJobs.push({ route: routeName, consecutiveFailures: jobFailures, lastError: jobError });
+      }
+    }
+    exceededJobs.sort((a, b) => a.route.localeCompare(b.route));
+  }
+  const allFailedJobs = [...new Set([...failedJobs, ...jobFailedRoutes])].sort();
+  const failedJobsText = allFailedJobs.length > 0 ? allFailedJobs.join(",") : "none";
   const lastError = typeof data.lastError === "string" && data.lastError.trim().length > 0 ? data.lastError : null;
   const statsTail = `consecutiveFailures=${consecutiveFailures}/${maxConsecutiveFailures} lastSuccessAt=${lastSuccessAt ?? "never"} failedJobs=${failedJobsText}`;
 
@@ -347,9 +372,12 @@ export function evaluateCronHealth(
     return fail(`cron health is stale (lastTickAt=${data.lastTickAt}, age=${ageSeconds}s > max=${maxStaleSeconds}s); ${statsTail}`);
   }
 
-  if (consecutiveFailures >= maxConsecutiveFailures) {
+  if (consecutiveFailures >= maxConsecutiveFailures || exceededJobs.length > 0) {
+    const jobDetail = exceededJobs.length > 0
+      ? `, failingRoutes=${exceededJobs.map((j) => `${j.route}=${j.consecutiveFailures}/${maxConsecutiveFailures}${j.lastError ? `(${j.lastError})` : ""}`).join(",")}`
+      : "";
     const errDetail = lastError ? ` lastError=${lastError}` : "";
-    return fail(`cron exceeded failure threshold (consecutiveFailures=${consecutiveFailures}/${maxConsecutiveFailures}, lastSuccessAt=${lastSuccessAt ?? "never"}, failedJobs=${failedJobsText}${errDetail})`);
+    return fail(`cron exceeded failure threshold (consecutiveFailures=${consecutiveFailures}/${maxConsecutiveFailures}, lastSuccessAt=${lastSuccessAt ?? "never"}, failedJobs=${failedJobsText}${jobDetail}${errDetail})`);
   }
 
   return {
@@ -410,7 +438,6 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
   let lastSuccessAt: string | null = null;
   let consecutiveFailures = 0;
   let lastError: string | null = null;
-  let failedJobs: string[] = [];
   const states = new Map<string, CronJobState>(
     routes.map(({ path }) => [path, {
       route: path,
@@ -422,13 +449,21 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
     }]),
   );
 
+  function failingStates(): CronJobState[] {
+    return [...states.values()]
+      .filter((state) => state.consecutiveFailures > 0)
+      .sort((a, b) => a.route.localeCompare(b.route));
+  }
+
   function snapshot(): CronStatusSnapshot {
     const jobs: Record<string, CronJobState> = {};
     for (const [path, state] of states) {
       jobs[path] = { ...state };
     }
+    const failing = failingStates();
+    const activeFailedJobs = failing.map((state) => state.route);
     return {
-      ok: consecutiveFailures === 0,
+      ok: consecutiveFailures === 0 && activeFailedJobs.length === 0,
       updatedAt: new Date().toISOString(),
       lastTickAt,
       lastSuccessAt,
@@ -436,7 +471,7 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
       maxConsecutiveFailures,
       intervalSeconds,
       lastError,
-      failedJobs: [...failedJobs],
+      failedJobs: activeFailedJobs,
       jobs,
     };
   }
@@ -457,18 +492,20 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
     const tickAt = new Date().toISOString();
     lastTickAt = tickAt;
     const failed = results.filter((result) => !result.ok);
+    const activeFailing = failingStates();
     if (failed.length > 0) {
       consecutiveFailures += 1;
-      failedJobs = [...new Set(failed.map((result) => result.route))].sort();
-      lastError = failed
-        .map((result) => `${result.route}:${result.failure ?? (result.status !== null ? `http_${result.status}` : "request_failed")}`)
-        .sort()
+      lastError = activeFailing
+        .map((state) => `${state.route}:${state.lastError ?? "request_failed"}`)
         .join(", ");
     } else if (results.length > 0) {
       consecutiveFailures = 0;
       lastSuccessAt = tickAt;
-      lastError = null;
-      failedJobs = [];
+      lastError = activeFailing.length === 0
+        ? null
+        : activeFailing
+          .map((state) => `${state.route}:${state.lastError ?? "request_failed"}`)
+          .join(", ");
     }
     writeStatusSnapshot();
   }
@@ -551,6 +588,11 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
     const started = selectedRoutes
       .map(({ path }) => start(path))
       .filter((running): running is Promise<CronResult> => running !== undefined);
+    // When routes were due but every single one was skipped because its prior call is still wedged in-flight,
+    // do not advance lastTickAt so --check-health surfaces staleness instead of masking hung jobs.
+    if (selectedRoutes.length > 0 && started.length === 0) {
+      return Promise.resolve([]);
+    }
     const tick = Promise.all(started).then((results) => {
       recordTick(results);
       return results;
@@ -668,9 +710,12 @@ async function main(args: readonly string[]): Promise<void> {
     return;
   }
   const baseConfig = readCronConfig(process.env);
+  const explicitOnceHealthFile = healthFile ?? statusFile;
   const config: CronConfig = {
     ...baseConfig,
-    healthFile: resolvedHealthFile,
+    ...(once
+      ? (explicitOnceHealthFile ? { healthFile: explicitOnceHealthFile } : {})
+      : { healthFile: resolvedHealthFile }),
     ...(statusFile ? { statusFile } : {}),
     maxConsecutiveFailures: healthSettings.maxConsecutiveFailures,
   };

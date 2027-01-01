@@ -22,7 +22,7 @@ Status words: **exact** means the whole response matches (cursors by type only, 
 | `getBlog` | `operations/blogs` | Blog page; article page (for the blog's article list) | 3 (`news` with 50 and with 2 articles, unknown blog) | exact |
 | `getBlogArticle` | `operations/blogs` | Article page | 5 (three articles, unknown article, unknown blog) | exact |
 | `getPage` | `operations/pages` | `/pages/[handle]` | 3 (`about` which does not exist on mock.shop, `contact`, `liquid`) | exact |
-| `getShopPolicies` | `operations/policies` | Footer, `/policies/[handle]`, `llms.txt`, sitemap | 2 (the second was recorded at `2026-07`; identical to the first) | exact |
+| `getShopPolicies` | `operations/policies` | Footer, `/policies/[handle]`, `llms.txt`, sitemap | 2 (the second was recorded at `2026-07`; identical to the first) | exact with policy-body allowance (`withPolicyBodyAllowance` in `conformance/run.ts`: four named sanitizer differences in `body`; titles, handles, urls, and ids match exactly) |
 | `getCollection` | `operations/collections` | `/collections/[handle]`, markdown view | 4 (`men` twice, the second recorded at `2026-07` and identical to the first; `women`; unknown handle) | exact |
 | `getCollections` | `operations/collections` | `/collections/[handle]` static params, `llms.txt` | 1 | exact |
 | `getCollectionsWithFeaturedImage` | `operations/collections` | `/collections` | 1 | exact |

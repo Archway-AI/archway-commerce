@@ -26,27 +26,44 @@ const RESOLVED_STATE_BY_RESOLUTION: Record<Resolution, "confirmed" | "refused"> 
   refund_or_void: "refused",
   mark_failed: "refused",
 };
-const PENDING_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
+const NON_TERMINAL_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
   "pending",
   "processing",
+  "submitted",
   "submitted_for_settlement",
   "settling",
   "settlement_pending",
-  "authorizing",
   "pendingsettlement",
   "capturedpendingsettlement",
   "pending_settlement",
   "pending_provider",
+  "created",
+  "saved",
+  "approved",
+  "payer_action_required",
+  "authorizing",
+  "open",
+  "action",
   "requires_action",
   "requires_capture",
   "requires_confirmation",
+  "requires_payment_method",
   "reconciling",
   "queued",
   "in_progress",
-  "submitted",
-  "open",
-  "action",
   "unknown",
+]);
+const CONFIRMED_FAILED_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "declined",
+  "denied",
+  "error",
+  "refused",
+  "rejected",
+  "expired",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
 ]);
 
 export type ReconciliationCandidate = {
@@ -344,6 +361,8 @@ export function parseReconciliationResolveResponse(
   const nextDueAt = body.nextDueAt as string | null;
   const checkoutReleased = body.checkoutReleased as boolean | undefined;
 
+  const normalizedProviderStatus = providerStatus === null ? null : providerStatus.trim().toLowerCase();
+  const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const contradictions: string[] = [];
   if (resolved) {
     if (resolutionStatus !== "resolved") contradictions.push(`resolved=true with resolutionStatus=${resolutionStatus}`);
@@ -353,13 +372,58 @@ export function parseReconciliationResolveResponse(
     if (state !== expectedState) {
       contradictions.push(`resolved=true with state=${state} (expected ${expectedState} for resolution=${resolution})`);
     }
-    if (providerStatus !== null && PENDING_PROVIDER_STATUSES.has(providerStatus.trim().toLowerCase())) {
-      contradictions.push(`resolved=true with pending providerStatus=${providerStatus}`);
+    if (normalizedProviderStatus === null || normalizedProviderStatus.length === 0) {
+      contradictions.push("resolved=true with missing providerStatus");
+    } else if (NON_TERMINAL_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
+      contradictions.push(`resolved=true with non-terminal providerStatus=${providerStatus}`);
+    } else if (state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(normalizedProviderStatus)) {
+      contradictions.push(`resolved=true with state=confirmed and failed providerStatus=${providerStatus}`);
     }
   } else {
-    if (resolutionStatus === "resolved") contradictions.push("resolved=false with resolutionStatus=resolved");
-    if (checkoutReleased === false && resolutionStatus === "resolved") {
-      contradictions.push("checkoutReleased=false with resolutionStatus=resolved");
+    if (resolutionStatus === "resolved") {
+      contradictions.push("resolved=false with resolutionStatus=resolved");
+    }
+    if (state === "confirmed" || state === "refused") {
+      contradictions.push(`resolved=false with terminal state=${state}`);
+    }
+    switch (resolutionStatus) {
+      case "ownership_bound_pending":
+      case "provider_pending":
+        if (state !== "reconciling") {
+          contradictions.push(`resolutionStatus=${resolutionStatus} requires state=reconciling (got ${state})`);
+        }
+        if (!hasNextDueAt) {
+          contradictions.push(`resolutionStatus=${resolutionStatus} requires non-null nextDueAt`);
+        }
+        break;
+      case "checkout_release_pending":
+        if (state !== "reconciling") {
+          contradictions.push(`resolutionStatus=checkout_release_pending requires state=reconciling (got ${state})`);
+        }
+        if (!hasNextDueAt) {
+          contradictions.push("resolutionStatus=checkout_release_pending requires non-null nextDueAt");
+        }
+        if (checkoutReleased !== false) {
+          contradictions.push("resolutionStatus=checkout_release_pending requires checkoutReleased=false");
+        }
+        break;
+      case "provider_failed":
+        if (state !== "needs_manual_resolution") {
+          contradictions.push(`resolutionStatus=provider_failed requires state=needs_manual_resolution (got ${state})`);
+        }
+        if (nextDueAt !== null) {
+          contradictions.push(`resolutionStatus=provider_failed requires nextDueAt=null (got ${nextDueAt})`);
+        }
+        break;
+      case "local_settlement_pending":
+        if (state !== "reconciling" && state !== "needs_manual_resolution") {
+          contradictions.push(`resolutionStatus=local_settlement_pending requires state=reconciling|needs_manual_resolution (got ${state})`);
+        } else if (state === "reconciling" && !hasNextDueAt) {
+          contradictions.push("resolutionStatus=local_settlement_pending with state=reconciling requires non-null nextDueAt");
+        } else if (state === "needs_manual_resolution" && nextDueAt !== null) {
+          contradictions.push(`resolutionStatus=local_settlement_pending with state=needs_manual_resolution requires nextDueAt=null (got ${nextDueAt})`);
+        }
+        break;
     }
   }
   if (contradictions.length > 0) {
