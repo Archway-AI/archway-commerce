@@ -14,7 +14,7 @@ import { Hono } from "hono";
 import { UserError } from "../admin/input.ts";
 import { esc, formatMoney, page } from "../checkout/pages.ts";
 import type { Db } from "../db/client.ts";
-import { withTx } from "../db/client.ts";
+import { withReadOnlyOrgTx, withTx } from "../db/client.ts";
 import {
   customers, fulfillments, orderLines, orders, products, returnLines, returns, shops, variants,
 } from "../db/schema.ts";
@@ -107,84 +107,86 @@ function prepaidLabelHtml(label: PrepaidLabel | null): string {
 }
 
 export async function loadPortalContext(db: Db, orgId: string, order: PortalOrderRow, now: Date) {
-  const [policy, lines, shipped, taken, existingReturns, shopRow] = await Promise.all([
-    loadReturnPolicy(db, orgId),
-    db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
-    db.select({ at: fulfillments.createdAt }).from(fulfillments)
-      .where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
-      .orderBy(desc(fulfillments.createdAt)).limit(1),
-    db.select({ orderLineId: returnLines.orderLineId, quantity: sql<number>`sum(${returnLines.quantity})::int` })
-      .from(returnLines)
-      .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
-      .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits))
-      .groupBy(returnLines.orderLineId),
-    listReturns(db, orgId, { orderId: order.id, limit: 50 }),
-    db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId)),
-  ]);
+  return withReadOnlyOrgTx(db, orgId, async () => {
+    const [policy, lines, shipped, taken, existingReturns, shopRow] = await Promise.all([
+      loadReturnPolicy(db, orgId),
+      db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
+      db.select({ at: fulfillments.createdAt }).from(fulfillments)
+        .where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id), eq(fulfillments.status, "success")))
+        .orderBy(desc(fulfillments.createdAt)).limit(1),
+      db.select({ orderLineId: returnLines.orderLineId, quantity: sql<number>`sum(${returnLines.quantity})::int` })
+        .from(returnLines)
+        .innerJoin(returns, and(eq(returns.orgId, returnLines.orgId), eq(returns.id, returnLines.returnId)))
+        .where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, order.id), claimsReturnedUnits))
+        .groupBy(returnLines.orderLineId),
+      listReturns(db, orgId, { orderId: order.id, limit: 50 }),
+      db.select({ name: shops.name }).from(shops).where(eq(shops.orgId, orgId)),
+    ]);
 
-  // A declined, canceled or closed return's label is no longer the customer's to use, even before the shop voids it.
-  const labels = await activeReturnLabels(db, orgId, existingReturns.filter((r) => (RETURN_LABEL_STATUSES as readonly string[]).includes(r.status.toLowerCase())).map((r) => r.id));
-  const productIds = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
-  const productRows = productIds.length
-    ? await db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags }).from(products)
-      .where(and(eq(products.orgId, orgId), inArray(products.id, productIds)))
-    : [];
-  const productsById = new Map(productRows.map((p) => [p.id, p]));
-  const returnedByLineId = new Map(taken.map((t) => [t.orderLineId, t.quantity]));
+    // A declined, canceled or closed return's label is no longer the customer's to use, even before the shop voids it.
+    const labels = await activeReturnLabels(db, orgId, existingReturns.filter((r) => (RETURN_LABEL_STATUSES as readonly string[]).includes(r.status.toLowerCase())).map((r) => r.id));
+    const productIds = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
+    const productRows = productIds.length
+      ? await db.select({ id: products.id, isFinalSale: products.isFinalSale, tags: products.tags }).from(products)
+        .where(and(eq(products.orgId, orgId), inArray(products.id, productIds)))
+      : [];
+    const productsById = new Map(productRows.map((p) => [p.id, p]));
+    const returnedByLineId = new Map(taken.map((t) => [t.orderLineId, t.quantity]));
 
-  const eligibility = evaluateOrderReturnEligibility({
-    policy,
-    order,
-    lines: lines.filter((l) => l.addedByReturnId === null),
-    productsById,
-    returnedByLineId,
-    latestFulfilledAt: shipped[0]?.at ?? null,
-    now,
+    const eligibility = evaluateOrderReturnEligibility({
+      policy,
+      order,
+      lines: lines.filter((l) => l.addedByReturnId === null),
+      productsById,
+      returnedByLineId,
+      latestFulfilledAt: shipped[0]?.at ?? null,
+      now,
+    });
+
+    // Available exchange variants in the order's currency (active products with sellable stock or untracked/continue).
+    const exchangeOptions = policy.allowExchanges
+      ? await db.select({
+          variantId: variants.id,
+          legacyId: variants.legacyId,
+          productId: products.id,
+          productTitle: products.title,
+          variantTitle: variants.title,
+          sku: variants.sku,
+          priceMinor: variants.priceMinor,
+          currency: variants.currency,
+          inventoryTracked: variants.inventoryTracked,
+          inventoryPolicy: variants.inventoryPolicy,
+          available: sql<number>`coalesce((select sum(il.on_hand - il.committed - il.reserved)::int from base.cm__inventory_levels il join base.cm__locations loc on loc.org_id = il.org_id and loc.id = il.location_id and loc.active where il.org_id = ${variants.orgId} and il.variant_id = ${variants.id}), 0)`,
+        })
+        .from(variants)
+        .innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
+        .where(and(eq(variants.orgId, orgId), eq(variants.currency, order.currency), eq(products.status, "active")))
+        .orderBy(asc(products.title), asc(variants.position))
+        .limit(100)
+      : [];
+
+    const inStockExchanges = exchangeOptions
+      .filter((v) => !v.inventoryTracked || v.inventoryPolicy === "continue" || v.available > 0)
+      .map((v) => ({
+        variantId: v.variantId,
+        productId: v.productId,
+        productTitle: v.productTitle,
+        variantTitle: v.variantTitle,
+        sku: v.sku,
+        priceMinor: String(v.priceMinor),
+        currency: v.currency,
+        available: v.inventoryTracked ? v.available : null,
+      }));
+
+    return {
+      shopName: shopRow[0]?.name ?? null,
+      policy,
+      lines: lines.filter((l) => l.addedByReturnId === null),
+      eligibility,
+      existingReturns: existingReturns.map((r) => ({ ...r, prepaidLabel: prepaidLabelOf(labels.get(r.id)) })),
+      exchangeOptions: inStockExchanges,
+    };
   });
-
-  // Available exchange variants in the order's currency (active products with sellable stock or untracked/continue).
-  const exchangeOptions = policy.allowExchanges
-    ? await db.select({
-        variantId: variants.id,
-        legacyId: variants.legacyId,
-        productId: products.id,
-        productTitle: products.title,
-        variantTitle: variants.title,
-        sku: variants.sku,
-        priceMinor: variants.priceMinor,
-        currency: variants.currency,
-        inventoryTracked: variants.inventoryTracked,
-        inventoryPolicy: variants.inventoryPolicy,
-        available: sql<number>`coalesce((select sum(il.on_hand - il.committed - il.reserved)::int from base.cm__inventory_levels il join base.cm__locations loc on loc.org_id = il.org_id and loc.id = il.location_id and loc.active where il.org_id = ${variants.orgId} and il.variant_id = ${variants.id}), 0)`,
-      })
-      .from(variants)
-      .innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId)))
-      .where(and(eq(variants.orgId, orgId), eq(variants.currency, order.currency), eq(products.status, "active")))
-      .orderBy(asc(products.title), asc(variants.position))
-      .limit(100)
-    : [];
-
-  const inStockExchanges = exchangeOptions
-    .filter((v) => !v.inventoryTracked || v.inventoryPolicy === "continue" || v.available > 0)
-    .map((v) => ({
-      variantId: v.variantId,
-      productId: v.productId,
-      productTitle: v.productTitle,
-      variantTitle: v.variantTitle,
-      sku: v.sku,
-      priceMinor: String(v.priceMinor),
-      currency: v.currency,
-      available: v.inventoryTracked ? v.available : null,
-    }));
-
-  return {
-    shopName: shopRow[0]?.name ?? null,
-    policy,
-    lines: lines.filter((l) => l.addedByReturnId === null),
-    eligibility,
-    existingReturns: existingReturns.map((r) => ({ ...r, prepaidLabel: prepaidLabelOf(labels.get(r.id)) })),
-    exchangeOptions: inStockExchanges,
-  };
 }
 
 function presentPortalPayload(
@@ -559,20 +561,27 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps, limiter: LimiterF
     if (client && (await badSignedLink.retryAfterSeconds(client)) > 0) {
       return c.html(lookupHtml(deps, { error: "Too many invalid attempts. Please wait a few minutes and try again." }), 429);
     }
-    const verified = await verifySignedOrder(c);
-    if (!verified) {
+    const orgId = c.req.param("orgId")?.toLowerCase() ?? "";
+    if (!deps.secret || !UUID.test(orgId)) {
       if (client) await badSignedLink.fail(client);
       return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
     }
-    const { orgId, order, sig, exp } = verified;
     bindOrg(orgId);
-    const now = deps.now();
-    const ctx = await loadPortalContext(db, orgId, order, now);
-    const qs = `sig=${encodeURIComponent(sig)}&exp=${encodeURIComponent(exp)}`;
-    return c.html(portalFormHtml(deps, order, ctx, {
-      actionUrl: `/orders/status/${orgId}/${order.legacyId}/return?${qs}`,
-      statusUrl: `/orders/status/${orgId}/${order.legacyId}?${qs}`,
-    }));
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      const verified = await verifySignedOrder(c);
+      if (!verified) {
+        if (client) await badSignedLink.fail(client);
+        return c.html(lookupHtml(deps, { error: "This return link is not valid or has expired." }), 404);
+      }
+      const { order, sig, exp } = verified;
+      const now = deps.now();
+      const ctx = await loadPortalContext(db, orgId, order, now);
+      const qs = `sig=${encodeURIComponent(sig)}&exp=${encodeURIComponent(exp)}`;
+      return c.html(portalFormHtml(deps, order, ctx, {
+        actionUrl: `/orders/status/${orgId}/${order.legacyId}/return?${qs}`,
+        statusUrl: `/orders/status/${orgId}/${order.legacyId}?${qs}`,
+      }));
+    });
   });
 
   app.post("/orders/status/:orgId/:legacyId{[0-9]{1,18}}/return", async (c) => {
@@ -686,11 +695,13 @@ export function returnPortalRoutes(db: Db, deps: CustomerDeps, limiter: LimiterF
     const { orgId, customerId } = auth.principal;
     const num = parseOrderNumber(c.req.param("orderNumber"));
     if (!num) return c.json({ error: "Invalid order number" }, 400);
-    const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.customerId, customerId), eq(orders.number, num)));
-    if (!order) return c.json({ error: "Order not found" }, 404);
-    const now = deps.now();
-    const ctx = await loadPortalContext(db, orgId, order, now);
-    return c.json(presentPortalPayload(order, ctx, { statusPageUrl: orderStatusLink(deps.publicUrl, deps.secret!, order, now) }));
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.customerId, customerId), eq(orders.number, num)));
+      if (!order) return c.json({ error: "Order not found" }, 404);
+      const now = deps.now();
+      const ctx = await loadPortalContext(db, orgId, order, now);
+      return c.json(presentPortalPayload(order, ctx, { statusPageUrl: orderStatusLink(deps.publicUrl, deps.secret!, order, now) }));
+    });
   });
 
   app.post("/:shopId{[0-9]{1,18}}/account/customer/api/returns", async (c) => {

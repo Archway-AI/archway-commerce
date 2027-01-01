@@ -6,7 +6,9 @@ import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { FakeStripe, beginCheckout, chargeObject, deliver, seedShop, sessionObject, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
-import { customerAccountClients, inventoryLevels, customerAddresses, customerConsents, customers, events, fulfillmentLines, fulfillments, locations, orderLines, orders, outbox, serverEventDeliveries } from "../db/schema.ts";
+import { customerAccountClients, inventoryLevels, customerAddresses, customerConsents, customers, events, fulfillmentLines, fulfillments, giftCards, locations, orderLines, orders, outbox, paymentAccounts, paymentMerchantAccounts, paymentTransactions, serverEventDeliveries } from "../db/schema.ts";
+import { graphql } from "graphql";
+import { customerAccountSchema, fieldResolver } from "./graphql.ts";
 import { dispatchServerEvents } from "../serverevents/dispatch.ts";
 import { ga4Adapter, metaAdapter } from "../serverevents/adapters.ts";
 import type { ProviderRequest } from "../serverevents/port.ts";
@@ -166,6 +168,69 @@ describe("customer account", () => {
       assert.ok(o.transactions.some((tx: Json) => tx.kind === "REFUND"));
     });
 
+    test("OrderTransaction.type maps every payment provider to a valid OrderTransactionType enum and never UNKNOWN", async () => {
+      // Dedicated org so seeding multi-provider payment accounts does not affect other checkout tests on `shop`.
+      const txnShop = await seedShop(t.db, { stockA: 5 });
+      const txnClient = await newClient(t.db, txnShop.orgId);
+      const email = "txn-types@example.com";
+      const started = await beginCheckout(c.app, txnShop, stripe, [{ variant: txnShop.B, quantity: 1 }], [], email);
+      const event = stripeEvent("checkout.session.completed", sessionObject({
+        checkoutId: started.checkout.id, orgId: txnShop.orgId, sessionId: started.sessionId,
+        amountTotal: Number(started.checkout.totalMinor), paymentStatus: "paid", email, paymentIntent: "pi_test_txn_types",
+      }));
+      assert.equal((await deliver(c.app, txnShop.orgId, event)).status, 200);
+      const [order] = await t.db.select().from(orders).where(and(eq(orders.orgId, txnShop.orgId), eq(orders.stripeCheckoutSessionId, started.sessionId)));
+
+      const giftCardId = randomUUIDv7();
+      await t.db.insert(giftCards).values({
+        orgId: txnShop.orgId, id: giftCardId, legacyId: 900_001n, codeSha256: "a".repeat(64),
+        lastCharacters: "1234", currency: order.currency, initialMinor: 500n, balanceMinor: 400n, issuedBy: "test",
+      });
+      const routeProviders = ["braintree", "adyen", "nmi", "authorizenet", "paypal"] as const;
+      const routes = new Map<string, { accountId: string; merchantId: string }>();
+      for (const provider of routeProviders) {
+        const accountId = randomUUIDv7();
+        const merchantId = randomUUIDv7();
+        await t.db.insert(paymentAccounts).values({
+          orgId: txnShop.orgId, id: accountId, paymentProvider: provider, merchantRef: `ref_${provider}`, live: false,
+        });
+        await t.db.insert(paymentMerchantAccounts).values({
+          orgId: txnShop.orgId, id: merchantId, paymentProvider: provider, providerAccountId: accountId, externalRef: `ext_${provider}`,
+        });
+        routes.set(provider, { accountId, merchantId });
+      }
+      const seededIds: { id: string; expectedType: string }[] = [];
+      const addTxn = async (values: typeof paymentTransactions.$inferInsert, expectedType: string) => {
+        await t.db.insert(paymentTransactions).values(values);
+        seededIds.push({ id: `gid://shopify/OrderTransaction/${values.id}`, expectedType });
+      };
+      await addTxn({ orgId: txnShop.orgId, id: randomUUIDv7(), orderId: order.id, kind: "manual", status: "succeeded", amountMinor: 100n, currency: order.currency, provider: "manual", stripeObjectId: "manual_txn_1", providerEventId: "evt_txn_manual_1" }, "MANUAL");
+      await addTxn({ orgId: txnShop.orgId, id: randomUUIDv7(), orderId: order.id, kind: "sale", status: "succeeded", amountMinor: 100n, currency: order.currency, provider: "gift_card", giftCardId, stripeObjectId: "gc_txn_1", providerEventId: "evt_txn_gc_1" }, "GIFT_CARD");
+      await addTxn({ orgId: txnShop.orgId, id: randomUUIDv7(), orderId: order.id, kind: "sale", status: "succeeded", amountMinor: 100n, currency: order.currency, provider: "store_credit", stripeObjectId: "sc_txn_1", providerEventId: "evt_txn_sc_1" }, "STORE_CREDIT");
+      for (const provider of routeProviders) {
+        const { accountId, merchantId } = routes.get(provider)!;
+        await addTxn({
+          orgId: txnShop.orgId, id: randomUUIDv7(), orderId: order.id, kind: "sale", status: "succeeded", amountMinor: 100n, currency: order.currency,
+          provider, providerAccountId: accountId, merchantAccountId: merchantId, providerObjectId: `obj_${provider}_1`, providerEventId: `evt_txn_${provider}_1`,
+        }, provider === "paypal" ? "CUSTOM" : "CARD");
+      }
+
+      const { tokens } = await signIn(c, txnClient, email);
+      const res = await query(c, tokens.access_token, `query($id: ID!) { order(id: $id) { transactions { id kind status type } } }`, { id: `gid://shopify/Order/${order.legacyId}` });
+      assert.equal(res.status, 200);
+      assert.equal(res.json.errors, undefined, JSON.stringify(res.json.errors));
+      const txns = res.json.data.order.transactions as { id: string; kind: string; status: string; type: string }[];
+      assert.ok(txns.length >= 1 + seededIds.length);
+      assert.ok(txns.every((tx) => tx.type !== "UNKNOWN"), `unexpected UNKNOWN in ${JSON.stringify(txns)}`);
+      // Checkout's own Stripe payment transaction maps to CARD.
+      const stripeTxn = txns.find((tx) => !seededIds.some((s) => s.id === tx.id));
+      assert.equal(stripeTxn?.type, "CARD");
+      const byId = new Map(txns.map((tx) => [tx.id, tx.type]));
+      for (const { id, expectedType } of seededIds) {
+        assert.equal(byId.get(id), expectedType, `${id} should map to ${expectedType}`);
+      }
+    });
+
     const SKELETON_ORDER = `
       fragment OrderMoney on MoneyV2 { amount currencyCode }
       fragment DiscountApplication on DiscountApplication { value { __typename ... on MoneyV2 { ...OrderMoney } ... on PricingPercentageValue { percentage } } }
@@ -319,6 +384,17 @@ describe("customer account", () => {
       })).json.data.customerAddressCreate;
       assert.deepEqual(userErrors, []);
       assert.equal(customerAddress.zoneCode, "TX");
+
+      // CountryCode ZZ is a valid GraphQL enum literal but not a real country: must map to COUNTRY_NOT_EXIST without GraphQL serialization errors.
+      const badCountryCreate = await query(c, tokens.access_token, CREATE, { address: { address1: "1 Main St", countryCode: "ZZ" } });
+      assert.equal(badCountryCreate.json.errors, undefined, JSON.stringify(badCountryCreate.json.errors));
+      assert.equal(badCountryCreate.json.data.customerAddressCreate.customerAddress, null);
+      assert.deepEqual(badCountryCreate.json.data.customerAddressCreate.userErrors.map((e: Json) => [e.code, e.field]), [["COUNTRY_NOT_EXIST", ["address", "countryCode"]]]);
+
+      const badCountryUpdate = await query(c, tokens.access_token, UPDATE, { addressId: customerAddress.id, address: { countryCode: "ZZ" } });
+      assert.equal(badCountryUpdate.json.errors, undefined, JSON.stringify(badCountryUpdate.json.errors));
+      assert.equal(badCountryUpdate.json.data.customerAddressUpdate.customerAddress, null);
+      assert.deepEqual(badCountryUpdate.json.data.customerAddressUpdate.userErrors.map((e: Json) => [e.code, e.field]), [["COUNTRY_NOT_EXIST", ["address", "countryCode"]]]);
     });
 
     test("a buyer updating an address with no zone must supply a valid zone", async () => {
@@ -399,6 +475,45 @@ describe("customer account", () => {
       const events = (await t.db.select().from(outbox).where(and(eq(outbox.orgId, shop.orgId), eq(outbox.topic, "customers/marketing_consent_update")))).filter((r) => (r.payload as Json).id === Number(customer.legacyId));
       assert.equal(events.length, 2);
       assert.equal((events[0].payload as Json).marketing_consent.source, "account");
+    });
+
+    test("customerEmailMarketingOptIn returns customerEmailAddress, and missing-customer errors use schema-valid enum codes", async () => {
+      const email = "optin@example.com";
+      const { tokens } = await signIn(c, client, email);
+      const optIn = await query(c, tokens.access_token, `mutation { customerEmailMarketingOptIn { customerEmailAddress { emailAddress marketingState } userErrors { code field message } } }`);
+      assert.equal(optIn.status, 200);
+      assert.equal(optIn.json.errors, undefined, JSON.stringify(optIn.json.errors));
+      assert.deepEqual(optIn.json.data.customerEmailMarketingOptIn, {
+        customerEmailAddress: { emailAddress: email, marketingState: "SUBSCRIBED" },
+        userErrors: [],
+      });
+
+      // Missing customer must return schema-valid enum codes (EMAIL_ADDRESS_NOT_FOUND, never INTERNAL_ERROR) across all three mutations.
+      const schema = await customerAccountSchema();
+      const missingCtx = {
+        db: t.db,
+        deps: c.deps,
+        secret: c.deps.secret!,
+        principal: { orgId: shop.orgId, customerId: randomUUIDv7(), clientId: client.clientId, sessionId: randomUUIDv7(), scope: "openid email customer-account-api:full" },
+        memo: new Map(),
+      };
+      const optInMissing = await graphql({
+        schema, fieldResolver, contextValue: missingCtx,
+        source: `mutation { customerEmailMarketingOptIn { customerEmailAddress { emailAddress } userErrors { code field message } } }`,
+      });
+      assert.equal(optInMissing.errors, undefined, JSON.stringify(optInMissing.errors));
+      assert.equal((optInMissing.data as Json).customerEmailMarketingOptIn.customerEmailAddress, null);
+      assert.equal((optInMissing.data as Json).customerEmailMarketingOptIn.userErrors[0].code, "EMAIL_ADDRESS_NOT_FOUND");
+
+      for (const field of ["customerEmailMarketingSubscribe", "customerEmailMarketingUnsubscribe"] as const) {
+        const res = await graphql({
+          schema, fieldResolver, contextValue: missingCtx,
+          source: `mutation { ${field} { emailAddress { emailAddress } userErrors { code field message } } }`,
+        });
+        assert.equal(res.errors, undefined, JSON.stringify(res.errors));
+        assert.equal((res.data as Json)[field].emailAddress, null);
+        assert.equal((res.data as Json)[field].userErrors[0].code, "EMAIL_ADDRESS_NOT_FOUND");
+      }
     });
 
     test("the consent ledger cannot be edited", async () => {

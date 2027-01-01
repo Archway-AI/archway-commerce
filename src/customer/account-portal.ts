@@ -23,7 +23,7 @@ import { checkoutLink } from "../checkout/origin.ts";
 import { formatMoney, logoHosts, page } from "../checkout/pages.ts";
 import { withThemeCsp } from "../checkout/theme.ts";
 import type { Db } from "../db/client.ts";
-import { withTx } from "../db/client.ts";
+import { withReadOnlyOrgTx, withTx } from "../db/client.ts";
 import { bindOrg, orgInScope, orgScope } from "../db/org-scope.ts";
 import { customerPaymentMethods, customerTokens, customers, orders, products, shops, variants } from "../db/schema.ts";
 import { EmailNotConfigured } from "../email/config.ts";
@@ -112,19 +112,29 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
 
   /**
    * The shop of this request, bound for its statements: the routed one, else `hint` (a sealed sign-in's), else `?orgId=`, else the session cookie's.
-   * A page that cannot be served answers here: no secret (503), no such shop or accounts turned off (404).
+   * A page that cannot be served answers here: no secret (503), no such shop (404).
    */
-  const open = async (c: Context, hint?: string): Promise<{ orgId: string } | Response> => {
+  const resolveShop = async (c: Context, hint?: string): Promise<{ orgId: string } | Response> => {
     if (!deps.secret) return message(c, 503, "Accounts are unavailable", "Customer accounts are not configured on this server.");
     const cookieOrg = cookieSession(c)?.org;
     const asked = orgInScope() ?? hint ?? c.req.query("orgId") ?? (isUuid(cookieOrg) ? cookieOrg : undefined);
     const orgId = asked === undefined || isUuid(asked) ? await resolveDeploymentShop(db, { orgId: asked?.toLowerCase() }) : null;
     if (!orgId) return message(c, 404, "Page not found", "There is no account page here.", null, { href: deps.storefrontUrl, text: "Back to the shop" });
     bindOrg(orgId);
+    return { orgId };
+  };
+
+  const checkEnabled = async (c: Context, orgId: string): Promise<Response | null> => {
     if ((await readAccountSettings(db, orgId)).customerAccounts === "DISABLED") {
       return message(c, 404, "Accounts are turned off", "This shop does not offer customer accounts. You can still check out as a guest.", await shopName(orgId), { href: deps.storefrontUrl, text: "Back to the shop" });
     }
-    return { orgId };
+    return null;
+  };
+
+  const open = async (c: Context, hint?: string): Promise<{ orgId: string } | Response> => {
+    const shop = await resolveShop(c, hint);
+    if (shop instanceof Response) return shop;
+    return (await checkEnabled(c, shop.orgId)) ?? shop;
   };
 
   /**
@@ -151,16 +161,21 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
   const authed = (handler: (c: Context, ctx: AccountCtx) => Promise<Response>) => async (c: Context) => {
     const post = c.req.method === "POST";
     headers(c);
-    const shop = await open(c);
+    const shop = await resolveShop(c);
     if (shop instanceof Response) return shop;
-    if (post && !fromThisSite(c)) return refused(c);
-    const ctx = await signedIn(c, shop.orgId);
-    if (!ctx) {
-      clearSession(c);
-      if (post) return message(c, 401, "You are signed out", "Sign in again to continue.", await shopName(shop.orgId), { href: loginUrl(shop.orgId), text: "Sign in" });
-      return c.redirect(loginUrl(shop.orgId), 303);
-    }
-    return handler(c, ctx);
+    const run = async () => {
+      const disabled = await checkEnabled(c, shop.orgId);
+      if (disabled) return disabled;
+      if (post && !fromThisSite(c)) return refused(c);
+      const ctx = await signedIn(c, shop.orgId);
+      if (!ctx) {
+        clearSession(c);
+        if (post) return message(c, 401, "You are signed out", "Sign in again to continue.", await shopName(shop.orgId), { href: loginUrl(shop.orgId), text: "Sign in" });
+        return c.redirect(loginUrl(shop.orgId), 303);
+      }
+      return handler(c, ctx);
+    };
+    return post ? run() : withReadOnlyOrgTx(db, shop.orgId, run);
   };
 
   /** A portal page in the shop's brand and checkout theme. The policy gains the logo's host and the theme's own (status.ts does the same). */
@@ -178,19 +193,27 @@ export function accountPortalRoutes(db: Db, deps: CustomerDeps, limiter = makeLi
 
   app.get(`${BASE}/login`, async (c) => {
     headers(c);
-    const shop = await open(c);
+    const shop = await resolveShop(c);
     if (shop instanceof Response) return shop;
-    if (await signedIn(c, shop.orgId)) return c.redirect(BASE, 303);
-    return c.html(emailPage(sealLogin({ org: shop.orgId }), shell(await shopName(shop.orgId))));
+    return withReadOnlyOrgTx(db, shop.orgId, async () => {
+      const disabled = await checkEnabled(c, shop.orgId);
+      if (disabled) return disabled;
+      if (await signedIn(c, shop.orgId)) return c.redirect(BASE, 303);
+      return c.html(emailPage(sealLogin({ org: shop.orgId }), shell(await shopName(shop.orgId))));
+    });
   });
 
   app.get(`${BASE}/login/restart`, async (c) => {
     headers(c);
     const login = openLogin(c.req.query("ctx"));
     if (!login) return message(c, 400, "This sign-in has expired", "Start again.", null, { href: `${BASE}/login`, text: "Sign in" });
-    const shop = await open(c, login.org);
+    const shop = await resolveShop(c, login.org);
     if (shop instanceof Response) return shop;
-    return c.html(emailPage(sealLogin({ org: shop.orgId }), shell(await shopName(shop.orgId))));
+    return withReadOnlyOrgTx(db, shop.orgId, async () => {
+      const disabled = await checkEnabled(c, shop.orgId);
+      if (disabled) return disabled;
+      return c.html(emailPage(sealLogin({ org: shop.orgId }), shell(await shopName(shop.orgId))));
+    });
   });
 
   // The two form steps, as the sign-in server's: refused from another site, the seal checked, the shop's setting checked, counted per caller address.

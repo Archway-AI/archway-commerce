@@ -2,17 +2,21 @@
 // per-session rate limiting on GraphQL & returns API, signed return-link failure throttling, CSRF on return
 // form POSTs, and OAuth /revoke failure throttling.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
+import pg from "pg";
 import { FakeStripe, beginCheckout, deliver, seedShop, sessionObject, stripeEvent, testDatabase } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
+import { restrictedTestDatabase } from "../db/rls-test-support.ts";
 import { orderEdits, orders } from "../db/schema.ts";
 import { seedKey } from "../governance/test-support.ts";
 import { setLogSink } from "../ops/log.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import { customerRoutes } from "./routes.ts";
 import { orderStatusLink } from "./crypto.ts";
-import { ADMIN_TOKEN, SECRET, SHOP_ID, basic, customerApp, form, newClient, query, signIn } from "./test-support.ts";
+import { ADMIN_TOKEN, SECRET, SHOP_ID, basic, customerApp, form, hidden, newClient, query, signIn } from "./test-support.ts";
 import type { Client, CustomerTestApp } from "./test-support.ts";
 
 describe("customer account batching, read-only tx, rate limits, and return-portal CSRF", () => {
@@ -240,5 +244,91 @@ describe("customer account batching, read-only tx, rate limits, and return-porta
     const retBlocked = await app.request(returnsPath, { headers: { authorization: `Bearer ${tokens.access_token}` } });
     assert.equal(retBlocked.status, 429);
     assert.ok(Number(retBlocked.headers.get("retry-after")) >= 1);
+  });
+
+  test("order status, account portal, and returns portal GET handlers share read-only transactions under forced RLS with zero pg.Client overlaps", async (t) => {
+    const restore = setLogSink(() => {});
+    t.after(restore);
+    const { admin, app: { db } } = await restrictedTestDatabase(t, "cust_portal_ro");
+    await admin.pool.query(readFileSync(new URL("../../db/activation/tenant_rls.sql", import.meta.url), "utf8"));
+    const rlsShop = await seedShop(admin.db, { stockA: 10, stockB: 10 });
+    const rlsStripe = new FakeStripe();
+    const rlsApp = customerApp(db, rlsStripe);
+    const rlsClient = await newClient(admin.db, rlsShop.orgId);
+
+    // Seed one paid order via the real webhook pipeline.
+    const email = "rls-portal@example.com";
+    const started = await beginCheckout(rlsApp.app, rlsShop, rlsStripe, [{ variant: rlsShop.B, quantity: 2 }], [], email);
+    const ev = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: started.checkout.id, orgId: rlsShop.orgId, sessionId: started.sessionId,
+      amountTotal: Number(started.checkout.totalMinor), paymentIntent: "pi_rls_portal_1", email,
+    }));
+    assert.equal((await deliver(rlsApp.app, rlsShop.orgId, ev)).status, 200);
+    const [order] = await admin.db.select().from(orders).where(and(eq(orders.orgId, rlsShop.orgId), eq(orders.stripePaymentIntentId, "pi_rls_portal_1")));
+
+    // Sign into both the hosted account portal (cookie) and Customer Account OAuth (Bearer token).
+    const sameSite = { "content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "same-origin" };
+    const loginPage = await rlsApp.app.request(`/account/login?orgId=${rlsShop.orgId}`);
+    assert.equal(loginPage.status, 200);
+    const codePage = await rlsApp.app.request("/account/login/email", { method: "POST", headers: sameSite, body: form({ ctx: hidden(await loginPage.text(), "ctx"), email }) });
+    assert.equal(codePage.status, 200);
+    const codeDone = await rlsApp.app.request("/account/login/code", { method: "POST", headers: sameSite, body: form({ ctx: hidden(await codePage.text(), "ctx"), code: rlsApp.mailbox.codeFor(email) }) });
+    assert.equal(codeDone.status, 303);
+    const cookie = /archway_account=[^;]+/.exec(codeDone.headers.get("set-cookie") ?? "")![0];
+    const { tokens } = await signIn(rlsApp, rlsClient, email);
+
+    // Watch pg.Client.prototype.query for overlaps, DeprecationWarnings, and BEGIN READ ONLY usage.
+    const active = new WeakMap<pg.Client, number>();
+    const counts = { overlaps: 0, warnings: 0, readOnlyBegins: 0 };
+    const onWarning = (err: Error) => {
+      if (err.name === "DeprecationWarning" && err.message.includes("Calling client.query()")) counts.warnings++;
+    };
+    process.on("warning", onWarning);
+    const originalQuery = pg.Client.prototype.query;
+    pg.Client.prototype.query = new Proxy(originalQuery, {
+      apply(target, client: pg.Client, args) {
+        const first = args[0];
+        const sqlText = typeof first === "string" ? first : typeof (first as { text?: unknown })?.text === "string" ? (first as { text: string }).text : "";
+        if (/^\s*begin\s+read\s+only\b/i.test(sqlText)) counts.readOnlyBegins++;
+        const pending = active.get(client) ?? 0;
+        if (pending) counts.overlaps++;
+        active.set(client, pending + 1);
+        const done = () => active.set(client, active.get(client)! - 1);
+        const cb = args.at(-1);
+        if (typeof cb === "function") {
+          args[args.length - 1] = (...vals: unknown[]) => { done(); return cb(...vals); };
+        }
+        const res = Reflect.apply(target, client, args);
+        if (res instanceof Promise) res.then(done, done);
+        return res;
+      },
+    });
+    t.after(() => {
+      pg.Client.prototype.query = originalQuery;
+      process.off("warning", onWarning);
+    });
+
+    const signed = new URL(orderStatusLink(rlsApp.deps.publicUrl, SECRET, order, rlsApp.deps.now()));
+    const endpoints: { label: string; run: () => Response | Promise<Response> }[] = [
+      { label: "status page", run: () => rlsApp.app.request(signed.pathname + signed.search) },
+      { label: "status receipt", run: () => rlsApp.app.request(`${signed.pathname}/receipt${signed.search}`) },
+      { label: "signed returns portal", run: () => rlsApp.app.request(`${signed.pathname}/return${signed.search}`) },
+      { label: "customer returns API", run: () => rlsApp.app.request(`/${rlsClient.shop}/account/customer/api/returns/orders/${order.number}`, { headers: { authorization: `Bearer ${tokens.access_token}` } }) },
+      { label: "account portal overview", run: () => rlsApp.app.request(`/account?orgId=${rlsShop.orgId}`, { headers: { cookie } }) },
+      { label: "account portal order", run: () => rlsApp.app.request(`/account/orders/${order.number}?orgId=${rlsShop.orgId}`, { headers: { cookie } }) },
+      { label: "account portal addresses", run: () => rlsApp.app.request(`/account/addresses?orgId=${rlsShop.orgId}`, { headers: { cookie } }) },
+      { label: "account portal profile", run: () => rlsApp.app.request(`/account/profile?orgId=${rlsShop.orgId}`, { headers: { cookie } }) },
+      { label: "account portal store credit", run: () => rlsApp.app.request(`/account/store-credit?orgId=${rlsShop.orgId}`, { headers: { cookie } }) },
+      { label: "account portal subscriptions", run: () => rlsApp.app.request(`/account/subscriptions?orgId=${rlsShop.orgId}`, { headers: { cookie } }) },
+    ];
+
+    for (const { label, run } of endpoints) {
+      const beforeBegins = counts.readOnlyBegins;
+      const res = await run();
+      assert.equal(res.status, 200, `${label}: expected 200, got ${res.status}`);
+      assert.ok(counts.readOnlyBegins > beforeBegins, `${label}: expected withReadOnlyOrgTx (BEGIN READ ONLY)`);
+    }
+    await setImmediate();
+    assert.deepEqual({ overlaps: counts.overlaps, warnings: counts.warnings }, { overlaps: 0, warnings: 0 });
   });
 });

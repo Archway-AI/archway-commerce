@@ -69,7 +69,8 @@ export const fieldResolver = (source: any, args: any, ctx: AccountCtx, info: any
   return value !== undefined ? value : emptyFor(info.returnType);
 };
 
-const userErrors = (errors: { code: string; field: string[]; message: string }[]) => errors.map((e) => ({ code: e.code, field: e.field, message: e.message }));
+const userErrors = (errors: { code: string; field: string[]; message: string }[]) =>
+  errors.map((e) => ({ code: e.code === "COUNTRY_CODE_NOT_VALID" ? "COUNTRY_NOT_EXIST" : e.code, field: e.field, message: e.message }));
 
 const addressIdOf = (id: string): bigint | null => {
   const parsed = parseGid(plainId(id));
@@ -85,11 +86,16 @@ const emailAddress = async (ctx: AccountCtx) => {
 /** Where the current time comes from: the deps' clock, so tests can move it. */
 const now = (ctx: AccountCtx) => ctx.deps.now();
 
-async function setConsent(ctx: AccountCtx, state: "subscribed" | "unsubscribed") {
+async function setConsent(ctx: AccountCtx, state: "subscribed" | "unsubscribed", optIn = false) {
   const updated = await recordEmailConsent(ctx.db, ctx.principal.orgId, ctx.principal.customerId, state, "account", now(ctx));
   ctx.memo.delete("customer");
-  if (!updated) return { emailAddress: null, userErrors: [{ code: "INTERNAL_ERROR", field: [], message: "Customer does not exist" }] };
-  return { emailAddress: await emailAddress(ctx), userErrors: [] };
+  const addr = updated ? await emailAddress(ctx) : null;
+  const errors = !updated
+    ? [{ code: "EMAIL_ADDRESS_NOT_FOUND", field: [], message: "Customer does not exist" }]
+    : !addr
+      ? [{ code: optIn ? "FAILED" : state === "subscribed" ? "FAILED_TO_SUBSCRIBE" : "FAILED_TO_UNSUBSCRIBE", field: [], message: "Customer does not exist" }]
+      : [];
+  return optIn ? { customerEmailAddress: addr, userErrors: errors } : { emailAddress: addr, userErrors: errors };
 }
 
 export const customerAccountResolvers: Record<string, Record<string, (parent: unknown, args: any, ctx: AccountCtx) => unknown>> = {
@@ -141,7 +147,7 @@ export const customerAccountResolvers: Record<string, Record<string, (parent: un
       return { customer: result.errors.length || !customer ? null : customerNode(ctx, customer), userErrors: userErrors(result.errors) };
     },
     customerEmailMarketingSubscribe: (_p, _a, ctx) => setConsent(ctx, "subscribed"),
-    customerEmailMarketingOptIn: (_p, _a, ctx) => setConsent(ctx, "subscribed"),
+    customerEmailMarketingOptIn: (_p, _a, ctx) => setConsent(ctx, "subscribed", true),
     customerEmailMarketingUnsubscribe: (_p, _a, ctx) => setConsent(ctx, "unsubscribed"),
     orderRequestReturn: async (
       _p,

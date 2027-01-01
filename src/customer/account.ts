@@ -159,6 +159,16 @@ const CANCEL_REASON: Record<string, string> = { customer: "CUSTOMER", declined: 
 const FULFILLMENT_RECORD: Record<string, string> = { pending: "PENDING", open: "OPEN", success: "SUCCESS", cancelled: "CANCELLED", failure: "FAILURE" };
 const TRANSACTION_KIND: Record<string, string> = { authorization: "AUTHORIZATION", capture: "CAPTURE", sale: "SALE", manual: "SALE", void: "VOID", refund: "REFUND", dispute: "CHANGE" };
 const TRANSACTION_STATUS: Record<string, string> = { pending: "PENDING", succeeded: "SUCCESS", failed: "FAILURE" };
+const TRANSACTION_TYPE = new Map<string, string>([
+  ["manual", "MANUAL"],
+  ["gift_card", "GIFT_CARD"],
+  ["store_credit", "STORE_CREDIT"],
+  ["stripe", "CARD"],
+  ["braintree", "CARD"],
+  ["adyen", "CARD"],
+  ["nmi", "CARD"],
+  ["authorizenet", "CARD"],
+]);
 
 /** The link a shopper can open without signing in: it carries a signature of the order, made with the server secret. */
 export const statusUrl = (deps: CustomerDeps, secret: string, order: OrderRow) => orderStatusLink(deps.publicUrl, secret, order, deps.now());
@@ -553,7 +563,7 @@ export function orderNode(ctx: AccountCtx, order: OrderRow) {
         for (const t of rows) if (!shopOf.has(t.id)) shopOf.set(t.id, shopShare(t.amountMinor, order.totalMinor, shopTotalMinor, order.exchangeRate, ex));
       }
       return rows.map((t) => ({
-        __typename: "OrderTransaction", id: `gid://shopify/OrderTransaction/${t.id}`, kind: TRANSACTION_KIND[t.kind], status: TRANSACTION_STATUS[t.status], type: t.provider === "manual" ? "MANUAL" : "UNKNOWN", createdAt: iso(t.createdAt), processedAt: iso(t.createdAt),
+        __typename: "OrderTransaction", id: `gid://shopify/OrderTransaction/${t.id}`, kind: TRANSACTION_KIND[t.kind], status: TRANSACTION_STATUS[t.status], type: TRANSACTION_TYPE.get(t.provider) ?? "CUSTOM", createdAt: iso(t.createdAt), processedAt: iso(t.createdAt),
         transactionAmount: { presentmentMoney: m(t.amountMinor), shopMoney: shopTotalMinor === null ? m(t.amountMinor) : money(shopOf.get(t.id)!, shopC!) },
       }));
     },

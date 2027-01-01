@@ -127,7 +127,12 @@ export function inContext(doc: DocumentNode, operationName: string | null, varia
   const read = (name: string): string | null => {
     const value = directive?.arguments?.find((a) => a.name.value === name)?.value;
     if (!value) return null;
-    if (value.kind === Kind.VARIABLE) return (variables[value.name.value] as string | null | undefined) ?? null;
+    if (value.kind === Kind.VARIABLE) {
+      const provided = Object.hasOwn(variables, value.name.value) ? variables[value.name.value] : undefined;
+      if (provided !== undefined) return typeof provided === "string" ? provided : null;
+      const def = op?.variableDefinitions?.find((d) => d.variable.name.value === value.name.value)?.defaultValue;
+      return def && (def.kind === Kind.ENUM || def.kind === Kind.STRING) ? def.value : null;
+    }
     return value.kind === Kind.ENUM || value.kind === Kind.STRING ? value.value : null;
   };
   return { country: read("country"), language: read("language") };
