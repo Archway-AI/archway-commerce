@@ -30,25 +30,33 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SyntaxKind } from "typescript/unstable/ast";
-import type { Expression, Node, SourceFile } from "typescript/unstable/ast";
-import {
-  isAsExpression, isBigIntLiteral, isBinaryExpression, isCallExpression, isElementAccessExpression, isIdentifier, isNonNullExpression, isNoSubstitutionTemplateLiteral, isNumericLiteral,
-  isParenthesizedExpression, isPrefixUnaryExpression, isPropertyAccessExpression, isSatisfiesExpression, isStringLiteral, isTaggedTemplateExpression,
-  isTemplateExpression,
-} from "typescript/unstable/ast/is";
-import { API, TypeFlags } from "typescript/unstable/sync";
+import { createRequire } from "node:module";
+import type { Expression, Node, SourceFile, SyntaxKind } from "typescript/unstable/ast";
 import type { Type } from "typescript/unstable/sync";
+
+// The TypeScript API loads on the first scan, so a run the cache answers does not pay for it.
+const require = createRequire(import.meta.url);
+let ast!: typeof import("typescript/unstable/ast");
+let is!: typeof import("typescript/unstable/ast/is");
+let tsApi!: typeof import("typescript/unstable/sync");
+let ARITHMETIC!: ReadonlySet<SyntaxKind>;
+function loadTypeScript(): void {
+  if (ast) return;
+  ast = require("typescript/unstable/ast") as typeof ast;
+  is = require("typescript/unstable/ast/is") as typeof is;
+  tsApi = require("typescript/unstable/sync") as typeof tsApi;
+  const { SyntaxKind } = ast;
+  ARITHMETIC = new Set<SyntaxKind>([
+    SyntaxKind.PlusToken, SyntaxKind.MinusToken, SyntaxKind.AsteriskToken, SyntaxKind.SlashToken, SyntaxKind.PercentToken, SyntaxKind.AsteriskAsteriskToken,
+    SyntaxKind.PlusEqualsToken, SyntaxKind.MinusEqualsToken, SyntaxKind.AsteriskEqualsToken, SyntaxKind.SlashEqualsToken, SyntaxKind.PercentEqualsToken,
+    SyntaxKind.AsteriskAsteriskEqualsToken,
+  ]);
+}
 
 export type Rule = "bigint" | "number-amount" | "to-number" | "scale" | "sql" | "negate";
 export type Finding = { file: string; line: number; rule: Rule; snippet: string };
 export type Baseline = { dbAfter: string; findings: Record<string, Record<string, number>> };
 
-const ARITHMETIC = new Set<SyntaxKind>([
-  SyntaxKind.PlusToken, SyntaxKind.MinusToken, SyntaxKind.AsteriskToken, SyntaxKind.SlashToken, SyntaxKind.PercentToken, SyntaxKind.AsteriskAsteriskToken,
-  SyntaxKind.PlusEqualsToken, SyntaxKind.MinusEqualsToken, SyntaxKind.AsteriskEqualsToken, SyntaxKind.SlashEqualsToken, SyntaxKind.PercentEqualsToken,
-  SyntaxKind.AsteriskAsteriskEqualsToken,
-]);
 /** A name that says the value is minor units. */
 export const MONEY_NAME = /(?:^|_)minor$|[a-z0-9]Minor$|^cents$|[a-z0-9]Cents$/;
 /** A bigint name that says it is not an amount (Shopify legacy ids, sizes): its conversion to a number is not listed. */
@@ -64,43 +72,43 @@ const collapse = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, 200
 
 function strip(e: Expression): Expression {
   for (;;) {
-    if (isParenthesizedExpression(e) || isAsExpression(e) || isSatisfiesExpression(e) || isNonNullExpression(e)) e = e.expression;
+    if (is.isParenthesizedExpression(e) || is.isAsExpression(e) || is.isSatisfiesExpression(e) || is.isNonNullExpression(e)) e = e.expression;
     else return e;
   }
 }
 /** The last name of an identifier, a property access or an element access with a string key. */
 function nameOf(e: Expression): string | null {
   const s = strip(e);
-  if (isIdentifier(s)) return s.text;
-  if (isPropertyAccessExpression(s)) return s.name.text;
-  if (isElementAccessExpression(s) && isStringLiteral(s.argumentExpression)) return s.argumentExpression.text;
+  if (is.isIdentifier(s)) return s.text;
+  if (is.isPropertyAccessExpression(s)) return s.name.text;
+  if (is.isElementAccessExpression(s) && is.isStringLiteral(s.argumentExpression)) return s.argumentExpression.text;
   return null;
 }
 const moneyNamed = (e: Expression) => MONEY_NAME.test(nameOf(e) ?? "");
 
 function toNumberCallee(callee: Expression, sf: SourceFile): boolean {
-  if (isIdentifier(callee) ? !TO_NUMBER.has(callee.text) : !(isPropertyAccessExpression(callee) && MATH_TO_NUMBER.has(callee.name.text))) return false;
+  if (is.isIdentifier(callee) ? !TO_NUMBER.has(callee.text) : !(is.isPropertyAccessExpression(callee) && MATH_TO_NUMBER.has(callee.name.text))) return false;
   return TO_NUMBER.has(callee.getText(sf));
 }
 
 function unparen(e: Expression): Expression {
-  while (isParenthesizedExpression(e)) e = e.expression;
+  while (is.isParenthesizedExpression(e)) e = e.expression;
   return e;
 }
-const stringOperand = (e: Expression) => { const u = unparen(e); return isStringLiteral(u) || isNoSubstitutionTemplateLiteral(u) || isTemplateExpression(u); };
+const stringOperand = (e: Expression) => { const u = unparen(e); return is.isStringLiteral(u) || is.isNoSubstitutionTemplateLiteral(u) || is.isTemplateExpression(u); };
 
 /** Whether `node` is (inside conversions and parentheses) an operand of arithmetic, which the arithmetic rules judge. */
 function inArithmetic(node: Node, sf: SourceFile): boolean {
   let up = node.parent;
-  while (up && (isParenthesizedExpression(up) || isAsExpression(up) || isNonNullExpression(up) || (isCallExpression(up) && toNumberCallee(up.expression, sf)))) up = up.parent;
-  return !!up && isBinaryExpression(up) && ARITHMETIC.has(up.operatorToken.kind);
+  while (up && (is.isParenthesizedExpression(up) || is.isAsExpression(up) || is.isNonNullExpression(up) || (is.isCallExpression(up) && toNumberCallee(up.expression, sf)))) up = up.parent;
+  return !!up && is.isBinaryExpression(up) && ARITHMETIC.has(up.operatorToken.kind);
 }
 
 /** The expressions an operand's verdict depends on: itself and, when it converts something to a number, what it converts. */
 function converted(e: Expression, sf: SourceFile): Expression | null {
   const s = strip(e);
-  if (isPrefixUnaryExpression(s) && s.operator === SyntaxKind.PlusToken) return s.operand as Expression;
-  if (isCallExpression(s) && s.arguments.length && toNumberCallee(s.expression, sf)) return s.arguments[0];
+  if (is.isPrefixUnaryExpression(s) && s.operator === ast.SyntaxKind.PlusToken) return s.operand as Expression;
+  if (is.isCallExpression(s) && s.arguments.length && toNumberCallee(s.expression, sf)) return s.arguments[0];
   return null;
 }
 
@@ -203,17 +211,17 @@ type Pending = { node: Node; needs: Expression[]; judge: (types: (Type | undefin
 
 /** The type, or one member of its union, has one of `flags`. */
 const has = (t: Type | undefined, flags: number) => !!t && ((t.flags & flags) !== 0 || (t.isUnionType() && t.getTypes().some((u) => (u.flags & flags) !== 0)));
-const bigintLike = (t: Type | undefined) => has(t, TypeFlags.BigIntLike);
-const stringLike = (t: Type | undefined) => has(t, TypeFlags.StringLike);
+const bigintLike = (t: Type | undefined) => has(t, tsApi.TypeFlags.BigIntLike);
+const stringLike = (t: Type | undefined) => has(t, tsApi.TypeFlags.StringLike);
 
 function scanFile(sf: SourceFile, file: string): { needs: Expression[]; finish: (types: (Type | undefined)[]) => { findings: Finding[]; unreadable: string[] } } {
   const pending: Pending[] = [];
   const sqlTexts: { node: Node; parts: (string | Expression)[] }[] = [];
 
   const visit = (node: Node): void => {
-    const numericLiterals = isBinaryExpression(node) && node.operatorToken.kind !== SyntaxKind.AsteriskAsteriskToken
-      && isNumericLiteral(unparen(node.left)) && isNumericLiteral(unparen(node.right));
-    if (isBinaryExpression(node) && ARITHMETIC.has(node.operatorToken.kind) && !stringOperand(node.left) && !stringOperand(node.right) && !numericLiterals) {
+    const numericLiterals = is.isBinaryExpression(node) && node.operatorToken.kind !== ast.SyntaxKind.AsteriskAsteriskToken
+      && is.isNumericLiteral(unparen(node.left)) && is.isNumericLiteral(unparen(node.right));
+    if (is.isBinaryExpression(node) && ARITHMETIC.has(node.operatorToken.kind) && !stringOperand(node.left) && !stringOperand(node.right) && !numericLiterals) {
       const sides = [node.left, node.right];
       const inner = sides.map((s) => converted(s, sf));
       const needs = [...sides, ...inner.filter((x): x is Expression => x !== null)];
@@ -224,7 +232,7 @@ function scanFile(sf: SourceFile, file: string): { needs: Expression[]; finish: 
           if (stringLike(l) || stringLike(r)) return null;
           const snippet = collapse(node.getText(sf));
           if (bigintLike(l) || bigintLike(r)) return { rule: "bigint", snippet };
-          if (node.operatorToken.kind === SyntaxKind.AsteriskAsteriskToken && strip(node.left).getText(sf) === "10") return { rule: "scale", snippet };
+          if (node.operatorToken.kind === ast.SyntaxKind.AsteriskAsteriskToken && strip(node.left).getText(sf) === "10") return { rule: "scale", snippet };
           let k = 2;
           const amount = sides.some((s, i) => {
             const conv = inner[i];
@@ -236,23 +244,23 @@ function scanFile(sf: SourceFile, file: string): { needs: Expression[]; finish: 
         },
       });
     }
-    if (isPrefixUnaryExpression(node) && node.operator === SyntaxKind.MinusToken) {
+    if (is.isPrefixUnaryExpression(node) && node.operator === ast.SyntaxKind.MinusToken) {
       const operand = node.operand as Expression;
       const literal = strip(operand);
-      if (!isNumericLiteral(literal) && !isBigIntLiteral(literal)) {
+      if (!is.isNumericLiteral(literal) && !is.isBigIntLiteral(literal)) {
         pending.push({ node, needs: [operand], judge: ([t]) => (bigintLike(t) ? { rule: "negate", snippet: collapse(node.getText(sf)) } : null) });
       }
     }
-    const conv = isCallExpression(node) || isPrefixUnaryExpression(node) ? converted(node as Expression, sf) : null;
+    const conv = is.isCallExpression(node) || is.isPrefixUnaryExpression(node) ? converted(node as Expression, sf) : null;
     if (conv && !inArithmetic(node, sf)) {
       const toNumber = () => ({ rule: "to-number" as const, snippet: collapse(node.getText(sf)) });
       if (moneyNamed(conv)) pending.push({ node, needs: [], judge: toNumber });
       else if (!NOT_MONEY_NAME.test(nameOf(conv) ?? "")) pending.push({ node, needs: [conv], judge: ([t]) => (bigintLike(t) ? toNumber() : null) });
     }
-    if (isTaggedTemplateExpression(node) && /(?:^|\.)sql$/.test(node.tag.getText(sf))) sqlTexts.push({ node, parts: templateParts(node.template) });
-    if (isCallExpression(node) && isPropertyAccessExpression(node.expression) && node.expression.name.text === "query" && node.arguments.length) {
+    if (is.isTaggedTemplateExpression(node) && /(?:^|\.)sql$/.test(node.tag.getText(sf))) sqlTexts.push({ node, parts: templateParts(node.template) });
+    if (is.isCallExpression(node) && is.isPropertyAccessExpression(node.expression) && node.expression.name.text === "query" && node.arguments.length) {
       const a = node.arguments[0];
-      if (isStringLiteral(a) || isNoSubstitutionTemplateLiteral(a) || isTemplateExpression(a)) sqlTexts.push({ node, parts: isStringLiteral(a) ? [a.text] : templateParts(a) });
+      if (is.isStringLiteral(a) || is.isNoSubstitutionTemplateLiteral(a) || is.isTemplateExpression(a)) sqlTexts.push({ node, parts: is.isStringLiteral(a) ? [a.text] : templateParts(a) });
     }
     node.forEachChild(visit);
   };
@@ -293,8 +301,8 @@ function scanFile(sf: SourceFile, file: string): { needs: Expression[]; finish: 
 }
 
 function templateParts(t: Expression): (string | Expression)[] {
-  if (isNoSubstitutionTemplateLiteral(t)) return [t.text];
-  if (!isTemplateExpression(t)) return [];
+  if (is.isNoSubstitutionTemplateLiteral(t)) return [t.text];
+  if (!is.isTemplateExpression(t)) return [];
   return [t.head.text, ...t.templateSpans.flatMap((s) => [s.expression, s.literal.text])];
 }
 
@@ -309,7 +317,8 @@ function withMigrations(root: string, findings: Finding[], dbAfter: string | nul
 }
 
 function scanTypeScript(root: string, tsconfig: string): { findings: Finding[]; inputs: string[] } {
-  const api = new API({ cwd: root });
+  loadTypeScript();
+  const api = new tsApi.API({ cwd: root });
   try {
     const project = api.updateSnapshot({ openProjects: [join(root, tsconfig)] }).getProjects()[0];
     if (!project) throw new Error(`could not load ${tsconfig}`);

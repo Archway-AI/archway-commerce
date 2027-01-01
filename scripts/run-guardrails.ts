@@ -11,7 +11,8 @@ type GuardrailCheck = {
 const CHECKS: readonly GuardrailCheck[] = [
   { name: "check-repo-guardrails", args: ["scripts/check-repo-guardrails.ts"] },
   { name: "check-money-arithmetic", args: ["scripts/check-money-arithmetic.ts"] },
-  { name: "oss-hygiene", args: ["scripts/oss-hygiene.ts"] },
+  // The money check's TypeScript checker needs the cores on a cold run; two scan threads keep this check off the critical path.
+  { name: "oss-hygiene", args: ["scripts/oss-hygiene.ts", "--workers=2"] },
   { name: "check-migration-safety", args: ["scripts/check-migration-safety.ts"] },
   { name: "build-checkout", args: ["scripts/build-checkout.ts", "--check"] },
 ];

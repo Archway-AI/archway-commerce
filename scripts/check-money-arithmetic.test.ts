@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -340,6 +341,23 @@ describe("check-money-arithmetic: the cache", () => {
     assert.equal(call(), 1);
     rmSync(join(proj, "src/more.ts"));
     assert.equal(call(), 0);
+  });
+
+  test("a run the cache answers does not load the TypeScript API", () => {
+    assert.equal(call(), 0);
+    assert.ok(existsSync(cachePath()));
+    const script = new URL("./check-money-arithmetic.ts", import.meta.url).href;
+    const child = `
+      import { registerHooks } from "node:module";
+      const loaded = [];
+      registerHooks({ resolve: (specifier, context, next) => { const r = next(specifier, context); loaded.push(r.url); return r; } });
+      const { run } = await import(${JSON.stringify(script)});
+      console.log = () => {};
+      const code = run(process.argv[1], []);
+      process.stdout.write(JSON.stringify({ code, typescript: loaded.filter((url) => url.includes("/typescript/")) }));
+    `;
+    const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", child, proj], { encoding: "utf8" }));
+    assert.deepEqual(out, { code: 0, typescript: [] });
   });
 
   test("a scan that starts right after an edit is not cached", () => {

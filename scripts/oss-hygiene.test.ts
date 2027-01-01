@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,8 @@ import { introspectionToZeroProseSdl } from "./generate-hydrogen-schemas.ts";
 import {
   BLOCKED_PRIVATE_TOKEN_HASHES,
   checkOssHygiene,
+  checkRepository,
+  MTIME_SLACK_MS,
   emptyAllowLists,
   extractIdentifierTokens,
   findSchemaDescriptions,
@@ -599,5 +603,104 @@ describe("oss hygiene guard: repository state", () => {
     const output = pruneIntrospection(seeded);
     assert.deepEqual(findSchemaDescriptions(output), []);
     assert.deepEqual(findSdlProse(introspectionToSdl(output.data)), []);
+  });
+});
+
+describe("oss hygiene guard: per-file cache", () => {
+  const blockedTokenHashes = new Set([hashIdentifierToken("synthetic-private-cloud")]);
+  const ALLOW_FILES = ["allow-tgz.txt", "allow-missing-license.txt", "allow-coupling-strings.txt", "allow-local-paths.txt"];
+
+  /** A git checkout with every file older than the slack, so the first run may cache them. */
+  function fixture(files: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), "oss-hygiene-cache-"));
+    const allowDir = join(root, "allow");
+    mkdirSync(allowDir);
+    for (const name of ALLOW_FILES) writeFileSync(join(allowDir, name), "");
+    const old = new Date(Date.now() - 60_000);
+    const write = (path: string, text: string, when: Date | null = old) => {
+      mkdirSync(join(root, path, ".."), { recursive: true });
+      writeFileSync(join(root, path), text);
+      if (when) utimesSync(join(root, path), when, when);
+    };
+    for (const [path, text] of Object.entries(files)) write(path, text);
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    writeFileSync(join(root, ".git/info/exclude"), "/allow/\n/node_modules/\n");
+    const add = () => execFileSync("git", ["add", "-A"], { cwd: root });
+    add();
+    // ctime moves on every write, so the runs start after the slack has passed for it too.
+    const run = (options: { noCache?: boolean; now?: number } = {}) =>
+      checkRepository(root, { blockedTokenHashes, allowDir, workers: 1, noCache: options.noCache, now: () => options.now ?? Date.now() + MTIME_SLACK_MS + 1000 });
+    return { root, write, add, run, [Symbol.dispose]: () => rmSync(root, { recursive: true, force: true }) };
+  }
+
+  const summary = (violations: { rule: string; path: string }[]) => violations.map((v) => `${v.rule} ${v.path}`);
+
+  test("a warm run reads no file and reports what a cold run and checkOssHygiene report", async () => {
+    using repo = fixture({
+      "README.md": "# fine\n",
+      "src/a.ts": "const x = 1;\n",
+      "src/b.ts": 'const host = "synthetic-private-cloud";\n',
+      "src/c.ts": 'import "@archway-ai/shell";\n',
+      "scripts/sql/tagged.sql": "-- CODEXREV kept\n",
+      "db/0001_x.sql": "select 1;\n-- CODEXREV kept\n",
+      "src/d.ts": "// CODEXREV note\n",
+      "package.json": "{}\n",
+    });
+    const cold = await repo.run();
+    const expected = ["oracle-leak src/b.ts", "coupling-string src/c.ts", "internal-tag src/d.ts", "missing-license package.json"];
+    assert.deepEqual(summary(cold.violations).sort(), [...expected].sort());
+    assert.deepEqual(cold.violations, checkOssHygiene(readTrackedFiles(repo.root), emptyAllowLists(), { skipSelf: true, blockedTokenHashes }));
+    assert.equal(cold.read, 8);
+    const warm = await repo.run();
+    assert.equal(warm.read, 0);
+    assert.deepEqual(warm.violations, cold.violations);
+  });
+
+  test("an edited file and a new file are read again and checked", async () => {
+    using repo = fixture({ "src/a.ts": "const x = 1;\n", "src/b.ts": "const y = 2;\n" });
+    assert.deepEqual((await repo.run()).violations, []);
+    repo.write("src/a.ts", 'const x = "synthetic-private-cloud";\n');
+    repo.write("src/new.ts", 'const p = "/Users/someone/x";\n');
+    repo.add();
+    const edited = await repo.run();
+    assert.equal(edited.read, 2);
+    assert.deepEqual(summary(edited.violations), ["oracle-leak src/a.ts", "local-path src/new.ts"]);
+    const warm = await repo.run();
+    assert.equal(warm.read, 0);
+    assert.deepEqual(warm.violations, edited.violations);
+  });
+
+  test("an edit that keeps the size and the mtime is still read again", async () => {
+    using repo = fixture({ "src/a.ts": 'const a = "fine-private-words";\n' });
+    await repo.run();
+    repo.write("src/a.ts", 'const a = "synthetic-private-cloud";\n'.slice(0, 'const a = "fine-private-words";\n'.length));
+    const rerun = await repo.run({ now: Date.now() + MTIME_SLACK_MS + 1000 });
+    assert.equal(rerun.read, 1);
+  });
+
+  test("noCache reads every file even when the cache matches", async () => {
+    using repo = fixture({ "src/a.ts": "const x = 1;\n", "src/b.ts": "const y = 2;\n" });
+    await repo.run();
+    assert.equal((await repo.run()).read, 0);
+    assert.equal((await repo.run({ noCache: true })).read, 2);
+  });
+
+  test("files changed within the slack of the start are not cached", async () => {
+    using repo = fixture({ "src/a.ts": "const x = 1;\n" });
+    repo.write("src/fresh.ts", "const y = 2;\n", null);
+    repo.add();
+    const now = Date.now();
+    assert.equal((await repo.run({ now })).read, 2);
+    // src/a.ts has an old mtime but was just written, so its ctime is fresh too.
+    assert.equal((await repo.run({ now })).read, 2);
+    assert.equal((await repo.run()).read, 2);
+    assert.equal((await repo.run()).read, 0);
+  });
+
+  test("the worker module loads nothing but Node built-ins", () => {
+    const source = readFileSync(join(REPO_ROOT, "scripts/oss-hygiene-worker.ts"), "utf8");
+    const specifiers = [...source.matchAll(/^import\b[^"']*["']([^"']+)["']/gm)].map((m) => m[1]);
+    assert.ok(specifiers.length > 0);
+    assert.deepEqual(specifiers.filter((s) => !s.startsWith("node:")), []);
   });
 });
