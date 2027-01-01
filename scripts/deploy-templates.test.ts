@@ -15,7 +15,7 @@ function parseYaml(source: string) {
     parser = require.resolve("yaml", { paths: [import.meta.dirname + "/../node_modules/.pnpm"] });
   } catch {
     // Filtered backend installs omit the workspace YAML package.
-    return JSON.parse(execFileSync("ruby", ["-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"], {
+    return JSON.parse(execFileSync("ruby", ["-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"], {
       input: source, encoding: "utf8",
     }));
   }
