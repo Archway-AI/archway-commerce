@@ -54,7 +54,7 @@ export function DialogContent({
         onOpenAutoFocus={noteOpener}
         onCloseAutoFocus={returnFocus}
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-[30rem] p-0 wrap-anywhere -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-lg)] border border-line bg-surface text-fg shadow-xl outline-none max-h-[85vh] overflow-y-auto",
+          "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-[30rem] p-0 wrap-anywhere [&_table]:wrap-normal -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-lg)] border border-line bg-surface text-fg shadow-xl outline-none max-h-[85vh] overflow-y-auto",
           className,
         )}
         {...props}

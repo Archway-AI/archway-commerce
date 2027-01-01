@@ -51,6 +51,15 @@ test("a padded form retains its width, footer offsets, help reference and hidden
   expect(html).toContain("min-h-11");
 });
 
+test("a table inside a dialog keeps whole words while other dialog text still wraps anywhere", () => {
+  const html = renderToStaticMarkup(h(Dialog, { open: true },
+    h(DialogContent, { "aria-describedby": undefined }, h(DialogHeader, null, h(DialogTitle, null, "Import products"))),
+  ));
+  const content = html.match(/<div[^>]*data-slot="dialog-content"[^>]*>/)?.[0];
+  expect(content).toContain("wrap-anywhere");
+  expect(content).toContain("[&amp;_table]:wrap-normal");
+});
+
 test("a full-bleed alert keeps its caller's role and has no negative footer offsets", () => {
   const html = renderToStaticMarkup(h(Dialog, { open: true },
     h(DialogContent, { className: "max-w-md p-0", role: "alertdialog", showClose: false },
