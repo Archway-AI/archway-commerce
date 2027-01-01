@@ -3,10 +3,11 @@ import { renderToStaticMarkup as html } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { AppsViewTabs } from "../../src/app/(admin)/settings/apps/apps-header.tsx";
 import { BackupsPanel } from "../../src/app/(admin)/settings/archway/[page]/backups-panel.tsx";
+import { LocalDeliveryLocation } from "../../src/app/(admin)/settings/local-delivery/local-delivery-forms.tsx";
 import { InventoryTabs } from "../../src/components/inv-ui/inventory-tabs.tsx";
 import { StatusBadge } from "../../src/components/inv-ui/status-badge.tsx";
 import { SummaryList, SummaryRow } from "../../src/components/settings-patterns.tsx";
-import { Field, SectionCard } from "../../src/components/settings-screen.tsx";
+import { Field, SectionCard, SettingsFrame } from "../../src/components/settings-screen.tsx";
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/inventory/items/example",
@@ -113,5 +114,48 @@ describe("Shared settings sections", () => {
     const invalid = render("Name is unavailable");
     expect(invalid).toMatch(/role="alert"[^>]*>Name is unavailable/);
     expect(invalid).not.toContain("Contact an owner");
+  });
+});
+
+describe("Readable settings tables", () => {
+  it("keeps local delivery zones scrollable without splitting names into letters", () => {
+    const delivery = createElement(LocalDeliveryLocation, {
+      currency: "USD",
+      view: {
+        locationId: "test", locationName: "LongWarehouseNameWithoutSpaces",
+        settings: { enabled: true, instructions: "", latitude: null, longitude: null, version: 1 },
+        zones: [{
+          id: "one", name: "Downtown", kind: "postcodes", country: "US", postcodes: ["00000"],
+          radiusKm: null, priceMinor: "0", minOrderMinor: null, active: true, version: 1,
+        }],
+      },
+    });
+    const frame = { title: "Local delivery", children: delivery };
+    const output = html(createElement(SettingsFrame, frame));
+    const root = output.slice(0, output.indexOf(">"));
+    expect(root).toContain("wrap-anywhere");
+    expect(root).toContain("[&amp;_table]:wrap-normal");
+    expect(output).toContain("LongWarehouseNameWithoutSpaces");
+    expect(output).toMatch(/<div class="[^"]*overflow-x-auto[^"]*"><table\b/);
+    expect(output).toContain("Downtown");
+  });
+
+  it("also protects snapshot counts in a standalone section card", () => {
+    const output = html(createElement(BackupsPanel, {
+      view: {
+        schedule: { enabled: false, cadence: "daily", retentionDays: 14, lastRunAt: null, nextRunAt: null },
+        downloads: false,
+        snapshots: [{
+          id: "snapshot", trigger: "manual", status: "completed", tableCount: 1, rowCount: "1234567",
+          byteSize: "512", manifestSha256: null, errorCode: null, createdAt: "2026-01-02T12:00:00Z",
+          completedAt: "2026-01-02T12:01:00Z", expiresAt: null, downloadUrl: null,
+        }],
+      },
+    }));
+    const card = output.match(/<section aria-label="Snapshot history"[^>]*>/)?.[0];
+    expect(card).toContain("wrap-anywhere");
+    expect(card).toContain("[&amp;_table]:wrap-normal");
+    expect(output).toMatch(/<div class="[^"]*overflow-x-auto[^"]*"><table\b/);
+    expect(output).toContain(">1,234,567<");
   });
 });

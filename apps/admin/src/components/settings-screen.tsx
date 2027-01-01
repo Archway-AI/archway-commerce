@@ -13,8 +13,11 @@ export const primaryButton = BUTTON_PRIMARY;
 export const secondaryButton = BUTTON_SECONDARY;
 export const dangerButton = BTN_DANGER;
 
+// Long labels can wrap, but tables need whole words for their intrinsic column widths.
+const SETTINGS_WRAP = "wrap-anywhere [&_table]:wrap-normal";
+
 /** Settings pages share one column width. */
-export const SETTINGS_WIDTH = "min-w-0 w-full max-w-[900px] [overflow-wrap:anywhere]";
+export const SETTINGS_WIDTH = `min-w-0 w-full max-w-[900px] ${SETTINGS_WRAP}`;
 
 /**
  * The frame of every settings page: the page title (with a context such as the store name or a badge), its header actions, then one column of
@@ -60,7 +63,7 @@ export function SectionCard({
   className?: string | undefined;
 }) {
   return (
-    <section id={id} aria-label={title} className={`min-w-0 scroll-mt-4 rounded-[var(--radius-lg)] border border-line bg-surface [overflow-wrap:anywhere] ${className}`}>
+    <section id={id} aria-label={title} className={`min-w-0 scroll-mt-4 rounded-[var(--radius-lg)] border border-line bg-surface ${SETTINGS_WRAP} ${className}`}>
       {(title || actions) && (
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">

@@ -1,3 +1,6 @@
+import { ChevronRight } from "lucide-react";
+import { Disclosure } from "@archwayai/ui/ui";
+import { eventLabel } from "./event-label.ts";
 import type { Metadata } from "next";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
 import { Pill, SectionCard, SettingsFrame } from "../../../../components/settings-screen.tsx";
@@ -7,7 +10,7 @@ import type { CustomerEventsView, CustomPixel, CustomPixelsResponse } from "../.
 import Link from "next/link";
 import { Button } from "../../../../components/ui/button.tsx";
 
-export const metadata: Metadata = { title: "Customer events" };
+export const metadata: Metadata = { title: "Events and pixels" };
 export const dynamic = "force-dynamic";
 
 type Pixel = CustomerEventsView["pixels"][number];
@@ -22,8 +25,8 @@ function dataLabel(p: Pixel): string {
 
 /** What a shopper must agree to before a custom pixel loads: analytics always, and each purpose it asks for. */
 function customDataLabel(p: CustomPixel): string {
-  const extra = [p.privacy.marketing && "marketing", p.privacy.preferences && "preferences", p.privacy.saleOfData && "sale of data"].filter(Boolean);
-  return extra.length ? `Needs analytics, ${extra.join(", ")} consent` : "Needs analytics consent";
+  const extra = [p.privacy.marketing && "marketing", p.privacy.preferences && "preferences", p.privacy.saleOfData && "sale of data"].filter(value => typeof value === "string");
+  return `Needs ${new Intl.ListFormat("en").format(["analytics", ...extra])} consent`;
 }
 
 export default async function CustomerEventsPage() {
@@ -33,81 +36,49 @@ export default async function CustomerEventsPage() {
     engineOrgFetch<CustomerEventsView>(gate.session, "/customer-events"),
     engineOrgFetch<CustomPixelsResponse>(gate.session, "/custom-pixels"),
   ]);
-  if (!res.ok) return <SettingsFrame title="Customer events"><LoadError what="Customer events" /></SettingsFrame>;
+  if (!res.ok) return <SettingsFrame title="Events and pixels"><LoadError what="Customer events" /></SettingsFrame>;
   const { pixels, assumeConsent, customPixels, events } = res.data;
   const owner = gate.session.principal.role === "owner";
   const zone = gate.session.principal.timezone;
 
   return (
-    <SettingsFrame title="Customer events">
+    <SettingsFrame title="Events and pixels" actions={customPixels.supported && owner && custom.ok && custom.data.pixels.length < custom.data.limit ? <Button asChild variant="default"><Link href="/settings/customer-events/pixels/new" prefetch={false}>Add custom pixel</Link></Button> : undefined}>
       {assumeConsent && <div role="status" className="banner banner-warn text-sm">This test setup counts a missing consent answer as granted. A live store never does.</div>}
-      <SectionCard title="Pixels" info="A pixel receives what shoppers do on your store, such as viewing a product or adding it to the cart. It only receives it after the shopper has given the consent it needs.">
-        {pixels.length === 0 ? (
-          <p className="text-sm text-muted">No pixels are connected to this store.</p>
-        ) : (
-          <div className="-mx-4 -mb-4 overflow-hidden border-t border-line">
-            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-line text-xs text-muted">
-                    <th scope="col" className="px-4 py-2 font-medium">Pixels</th>
-                    <th scope="col" className="px-4 py-2 font-medium">Status</th>
-                    <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Data</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {pixels.map((p) => (
-                    <tr key={p.id}>
-                      <td className="min-w-0 px-4 py-3">
-                        <p className="font-medium text-fg">{p.name}</p>
-                        <p className="text-xs text-muted sm:hidden">{dataLabel(p)}</p>
-                        <p className="break-words text-xs text-muted">{p.privacy.note}</p>
-                        <p className="text-xs text-muted">
-                          {p.events7d ?? 0} {p.events7d === 1 ? "event" : "events"} in the last 7 days. {p.lastEventAt ? `Last event ${formatRelativeDate(p.lastEventAt, new Date(), zone)}.` : "No events yet."}
-                        </p>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
-                      <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{dataLabel(p)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-      </SectionCard>
       {!customPixels.supported && <p className="text-xs text-muted">{customPixels.note}</p>}
       {customPixels.supported && (
         <SectionCard
           title="Custom pixels"
-          info="Code you add here runs on the checkout and thank-you pages, each pixel in its own sandbox: it cannot read the page, its payment form or its cookies, and it can only reach the domains you list. It receives the checkout events once the shopper has given the consent it needs."
-          actions={owner && custom.ok && custom.data.pixels.length < custom.data.limit ? <Button asChild variant="secondary"><Link href="/settings/customer-events/pixels/new" prefetch={false}>Add custom pixel</Link></Button> : undefined}
+          description="Only an owner can add or change a pixel"
         >
           {!custom.ok ? (
             <LoadError what="Custom pixels" />
           ) : custom.data.pixels.length === 0 ? (
             <p className="text-sm text-muted">No custom pixels.{owner ? "" : " Only an owner can add one."}</p>
           ) : (
-            <div className="-mx-4 -mb-4 overflow-hidden border-t border-line">
+            <div className="settings-rows overflow-hidden">
               <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
                 <table className="w-full text-left text-sm">
                   <thead>
-                    <tr className="border-b border-line text-xs text-muted">
-                      <th scope="col" className="px-4 py-2 font-medium">Pixel</th>
-                      <th scope="col" className="px-4 py-2 font-medium">Status</th>
-                      <th scope="col" className="hidden px-4 py-2 font-medium sm:table-cell">Data</th>
+                    <tr className="border-b border-line text-xs text-dim">
+                      <th scope="col" className="px-2 py-2 font-normal sm:px-4">Pixel</th>
+                      <th scope="col" className="px-2 py-2 font-normal sm:w-[19%] sm:px-4">Type</th>
+                      <th scope="col" className="w-32 px-2 py-2 font-normal sm:w-[18%] sm:px-4">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
                     {custom.data.pixels.map((p) => (
                       <tr key={p.id}>
-                        <td className="min-w-0 px-4 py-3">
+                        <td className="min-w-0 px-2 py-3 sm:px-4">
                           {owner ? <Link href={`/settings/customer-events/pixels/${p.id}`} prefetch={false} className="font-medium text-fg underline-offset-4 hover:underline">{p.name}</Link> : <p className="font-medium text-fg">{p.name}</p>}
-                          <p className="text-xs text-muted">{p.kind === "gtm" ? `Google Tag Manager ${p.gtm?.containerId ?? ""}` : "Custom code"}{p.allowedDomains.length ? ` · reaches ${p.allowedDomains.join(", ")}` : " · reaches no other domain"}</p>
-                          <p className="text-xs text-muted sm:hidden">{customDataLabel(p)}</p>
+                          <p className="text-[13px] text-muted">{customDataLabel(p)}</p>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Not connected"}</Pill></td>
-                        <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{customDataLabel(p)}</td>
+                        <td className="min-w-20 px-2 py-3 [overflow-wrap:normal] sm:px-4">{p.kind === "gtm" ? "Google Tag Manager" : "Custom code"}</td>
+                        <td className="px-2 py-3 sm:px-4">
+                          <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+                            <Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Disconnected"}</Pill>
+                            {owner && <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden />}
+                          </div>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -118,20 +89,74 @@ export default async function CustomerEventsPage() {
         </SectionCard>
       )}
       {customPixels.supported && !owner && <p className="text-xs text-muted">Only an owner can add, change, connect or delete a custom pixel.</p>}
-      <SectionCard title="Browser events" description="Events received in the last 7 days.">
+      <SectionCard title="Browser events, last 7 days">
         {events.length === 0 ? (
-          <p className="text-sm text-muted">No events received yet.</p>
+          <p className="text-sm text-muted">No events received in the last 7 days.</p>
         ) : (
-          <dl className="divide-y divide-line text-sm">
-            {events.map(event => (
-              <div key={event.name} className="flex items-center justify-between gap-3 py-2">
-                <dt className="break-all">{event.name}</dt>
-                <dd className="tabular-nums">{event.count}</dd>
-              </div>
-            ))}
-          </dl>
+          <div className="settings-rows min-w-0 max-w-full overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs text-dim"><tr><th scope="col" className="px-4 py-2 font-normal">Event</th><th scope="col" className="px-4 py-2 text-right font-normal">Received</th></tr></thead>
+              <tbody>{events.map(event => (
+                <tr key={event.name} className="border-t border-line">
+                  <td className="px-4 py-3 wrap-anywhere">{eventLabel(event.name)}</td>
+                  <td className="px-4 py-3 text-right tabular-nums">{event.count.toLocaleString("en-US")}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+
         )}
       </SectionCard>
+      <p className="text-xs text-muted">Events are received by the store. The pixel simulator does not send live events.</p>
+      <Disclosure summary="Permissions and provider pixels" open={pixels.length > 0}>
+      {customPixels.supported && custom.ok && (
+        <SectionCard title="Custom pixel permissions" description="Code you add here runs on the checkout and thank-you pages, each pixel in its own sandbox: it cannot read the page, its payment form or its cookies, and it can only reach the domains you list. It receives the checkout events once the shopper has given the consent it needs.">
+          <ul className="divide-y divide-line">
+            {custom.data.pixels.map(p => (
+              <li key={p.id} className="py-2 text-sm">
+                {p.name}
+                <p className="text-xs text-muted">{p.kind === "gtm" && p.gtm?.containerId && `${p.gtm.containerId} · `}{p.allowedDomains.length ? `Reaches ${p.allowedDomains.join(", ")}` : "No other domains"}</p>
+              </li>
+            ))}
+          </ul>
+        </SectionCard>
+      )}
+      <SectionCard title="Provider pixels" description="A pixel receives what shoppers do on your store, such as viewing a product or adding it to the cart. It only receives it after the shopper has given the consent it needs.">
+        {pixels.length === 0 ? (
+          <p className="text-sm text-muted">No pixels are connected to this store.</p>
+        ) : (
+          <div className="settings-rows overflow-hidden">
+            <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-line text-xs text-dim">
+                    <th scope="col" className="px-4 py-2 font-normal">Pixels</th>
+                    <th scope="col" className="px-4 py-2 font-normal">Status</th>
+                    <th scope="col" className="hidden px-4 py-2 font-normal sm:table-cell">Data</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {pixels.map((p) => (
+                    <tr key={p.id}>
+                      <td className="min-w-0 px-4 py-3">
+                        <p className="font-medium text-fg">{p.name}</p>
+                        <p className="text-xs text-muted sm:hidden">{dataLabel(p)}</p>
+                        <p className="break-words text-xs text-muted">{p.privacy.note}</p>
+                        <p className="text-xs text-muted">
+                          {p.events7d == null ? "Event count for the last 7 days is unknown." : `${p.events7d} ${p.events7d === 1 ? "event" : "events"} in the last 7 days.`} {p.lastEventAt ? `Last event ${formatRelativeDate(p.lastEventAt, new Date(), zone)}.` : "Last event not known."}
+                        </p>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 align-top"><Pill tone={p.status === "connected" ? "success" : "neutral"}>{p.status === "connected" ? "Connected" : "Disconnected"}</Pill></td>
+                      <td className="hidden px-4 py-3 align-top text-sm text-fg sm:table-cell">{dataLabel(p)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </SectionCard>
+      </Disclosure>
     </SettingsFrame>
   );
 }

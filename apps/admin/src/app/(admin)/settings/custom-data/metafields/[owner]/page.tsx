@@ -16,7 +16,7 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
   const { owner: slug } = await params;
   const owner = ownerBySlug(slug);
   if (!owner) notFound();
-  const gate = await settingsSession(`${owner.label} metafield definitions`);
+  const gate = await settingsSession(`${owner.label} fields`);
   if (gate.denied) return gate.denied;
   const { role, scopes } = gate.session.principal;
   const canAdd = canWriteOwnerDefinition(role, scopes, owner);
@@ -28,8 +28,8 @@ export default async function MetafieldDefinitionsPage({ params, searchParams }:
 
   return (
     <SettingsFrame
-      title={`${owner.label} metafield definitions`}
-      back={{ href: "/settings/custom-data", label: "Metafields and metaobjects" }}
+      title={`${owner.label} fields`}
+      back={{ href: "/settings/custom-data", label: "Custom fields" }}
       actions={canAdd && <Link href={`/settings/custom-data/metafields/${owner.slug}/new`} className={`inline-flex items-center justify-center ${primaryButton}`}>Add definition</Link>}
     >
       {!res.ok ? (
