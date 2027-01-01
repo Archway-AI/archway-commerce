@@ -923,6 +923,116 @@ describe("governed admin API", () => {
       });
     });
 
+    test("P1-8: validates complete, deduplicated refundIds against legs and never classifies partial or duplicate legs as succeeded", () => {
+      // 2 declared refundIds, 1 succeeded leg (r2 missing) -> NOT succeeded; pending with refundLegCount: 2.
+      const missingDeclaredLeg = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1", "r2"],
+            legs: [{ refundId: "r1", provider: "gift_card", status: "succeeded", amountMinor: "500" }],
+          },
+        },
+      }));
+      assert.deepEqual(missingDeclaredLeg.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "pending",
+          refundLegCount: 2,
+          pendingLegCount: 1,
+          failedLegCount: 0,
+        },
+      });
+
+      // 2 declared refundIds, duplicated r1 legs while r2 is absent -> NOT succeeded; refundLegCount: 2.
+      const duplicatedLeg = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1", "r2"],
+            legs: [
+              { refundId: "r1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+              { refundId: "r1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+            ],
+          },
+        },
+      }));
+      assert.notEqual((duplicatedLeg.outcome as { summary: { status?: string } }).summary.status, "succeeded");
+      assert.equal((duplicatedLeg.outcome as { summary: { refundLegCount?: number } }).summary.refundLegCount, 2);
+
+      // Contradictory statuses for the same refundId -> failed.
+      const contradictorySameLeg = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1"],
+            legs: [
+              { refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "500" },
+              { refundId: "r1", provider: "stripe", status: "failed", amountMinor: "500" },
+            ],
+          },
+        },
+      }));
+      assert.equal((contradictorySameLeg.outcome as { summary: { status?: string } }).summary.status, "failed");
+
+      // Missing refundId on a leg -> hasResourceId: false and NOT succeeded.
+      const emptyLegId = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1"],
+            legs: [{ refundId: "", provider: "stripe", status: "succeeded", amountMinor: "500" }],
+          },
+        },
+      }));
+      assert.equal((emptyLegId.outcome as { summary: { hasResourceId?: boolean } }).summary.hasResourceId, false);
+      assert.notEqual((emptyLegId.outcome as { summary: { status?: string } }).summary.status, "succeeded");
+
+      // Complete matching r1 + r2 succeeded legs -> succeeded with refundLegCount: 2.
+      const completeMatching = viewOf(makeRequest("cm.payment.refund", {
+        status: 201,
+        body: {
+          refund: {
+            id: "r1",
+            status: "succeeded",
+            refundIds: ["r1", "r2"],
+            legs: [
+              { refundId: "r1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+              { refundId: "r2", provider: "stripe", status: "succeeded", amountMinor: "1000" },
+            ],
+          },
+          refundIds: ["r1", "r2"],
+          legs: [
+            { refundId: "r1", provider: "gift_card", status: "succeeded", amountMinor: "500" },
+            { refundId: "r2", provider: "stripe", status: "succeeded", amountMinor: "1000" },
+          ],
+        },
+      }));
+      assert.deepEqual(completeMatching.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 201,
+          resourceKind: "refund",
+          hasResourceId: true,
+          status: "succeeded",
+          refundLegCount: 2,
+          pendingLegCount: 0,
+          failedLegCount: 0,
+        },
+      });
+    });
+
     test("projects reconciliation payloads including state, providerStatus, checkoutReleased, and sanitizes arbitrary strings", () => {
       const resolvedView = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
         status: 200,
@@ -1011,18 +1121,20 @@ describe("governed admin API", () => {
       assert.equal((cleanView.outcome as { summary: { status: string } }).summary.status, "succeeded");
     });
 
-    test("projects cm.order.collect_balance body.outcome fallback including requires_action without leaking paymentUrl", () => {
-      for (const [outcome, financialStatus] of [
-        ["paid", "paid"],
-        ["processing", "partially_paid"],
-        ["requires_action", "partially_paid"],
-        ["declined", "partially_paid"],
+    test("projects cm.order.collect_balance schedule proof and outcome without leaking paymentUrl or schedule id", () => {
+      for (const [outcome, scheduleStatus, financialStatus] of [
+        ["paid", "paid", "paid"],
+        ["paid", "paid", "partially_paid"],
+        ["processing", "pending", "partially_paid"],
+        ["requires_action", "pending", "partially_paid"],
+        ["declined", "overdue", "partially_paid"],
       ] as const) {
+        const scheduleId = randomUUID();
         const view = viewOf(makeRequest("cm.order.collect_balance", {
           status: 200,
           body: {
             outcome,
-            schedule: { id: randomUUID(), status: outcome === "paid" ? "paid" : "pending" },
+            schedule: { id: scheduleId, status: scheduleStatus, lastError: "Ada Lovelace card declined" },
             order: orderBrief(sampleOrder({ financialStatus })),
             paymentUrl: "https://checkout.stripe.com/c/pay/cs_test_secret_link_12345",
           },
@@ -1031,31 +1143,58 @@ describe("governed admin API", () => {
           ok: true,
           summary: {
             httpStatus: 200,
-            resourceKind: "order",
+            resourceKind: "payment_schedule",
             hasResourceId: true,
+            hasScheduleId: true,
+            scheduleStatus,
             financialStatus,
             status: outcome,
           },
-        }, outcome);
-        assert.equal(JSON.stringify(view.outcome).includes("cs_test_secret_link"), false, outcome);
+        }, `${outcome}/${financialStatus}`);
+        const json = JSON.stringify(view.outcome);
+        assert.equal(json.includes("cs_test_secret_link"), false, outcome);
+        assert.equal(json.includes(scheduleId), false, outcome);
+        assert.equal(json.includes("Ada Lovelace"), false, outcome);
       }
+
+      // Missing schedule proof preserves order financialStatus=unpaid and omits hasScheduleId/scheduleStatus.
+      const unpaidNoSchedule = viewOf(makeRequest("cm.order.collect_balance", {
+        status: 200,
+        body: {
+          outcome: "paid",
+          order: { id: randomUUID(), status: "open", financialStatus: "unpaid" },
+        },
+      }));
+      assert.deepEqual(unpaidNoSchedule.outcome, {
+        ok: true,
+        summary: {
+          httpStatus: 200,
+          resourceKind: "order",
+          hasResourceId: true,
+          financialStatus: "unpaid",
+          status: "paid",
+        },
+      });
     });
 
     test("sanitizeOutcomeSummary and redactOutcome keep only strictly allowlisted fields and strip all PII and secrets", () => {
       const sanitized = sanitizeOutcomeSummary({
         httpStatus: 200,
-        resourceKind: "reconciliation",
+        resourceKind: "payment_schedule",
         hasResourceId: true,
+        hasScheduleId: true,
+        scheduleStatus: "PAID",
         status: "requires_action",
-        financialStatus: "paid",
+        financialStatus: "unpaid",
         refundLegCount: 2,
         pendingLegCount: 1,
         failedLegCount: 0,
+        operation: "chargeMit",
         resolution: "confirm",
         state: "confirmed",
         resolutionStatus: "resolved",
         resolved: true,
-        providerStatus: "COMPLETED",
+        providerStatus: "PAYMENT_FAILED",
         nextDueAt: "2026-04-01T10:15:00.000Z",
         checkoutReleased: true,
         email: "buyer@example.com",
@@ -1065,18 +1204,21 @@ describe("governed admin API", () => {
       });
       assert.deepEqual(sanitized, {
         httpStatus: 200,
-        resourceKind: "reconciliation",
+        resourceKind: "payment_schedule",
         hasResourceId: true,
+        hasScheduleId: true,
+        scheduleStatus: "paid",
         status: "requires_action",
-        financialStatus: "paid",
+        financialStatus: "unpaid",
         refundLegCount: 2,
         pendingLegCount: 1,
         failedLegCount: 0,
+        operation: "chargemit",
         resolution: "confirm",
         state: "confirmed",
         resolutionStatus: "resolved",
         resolved: true,
-        providerStatus: "completed",
+        providerStatus: "payment_failed",
         nextDueAt: "2026-04-01T10:15:00.000Z",
         checkoutReleased: true,
       });
@@ -1086,6 +1228,9 @@ describe("governed admin API", () => {
         httpStatus: 999,
         resourceKind: "buyer@example.com",
         hasResourceId: "yes",
+        hasScheduleId: "true",
+        scheduleStatus: "CNRY3x_raw~",
+        operation: "CNRY4x_raw~",
         status: "CNRY1x_raw~",
         financialStatus: "arbitrary",
         refundLegCount: -1,
@@ -1096,14 +1241,17 @@ describe("governed admin API", () => {
         checkoutReleased: "true",
       }), undefined);
 
-      // redactOutcome preserves sanitized summary only when ok === true.
+      // redactOutcome preserves sanitized summary including payment_schedule proof only when ok === true.
       assert.deepEqual(redactOutcome({
         ok: true,
         summary: {
-          httpStatus: 201,
-          resourceKind: "refund",
+          httpStatus: 200,
+          resourceKind: "payment_schedule",
           hasResourceId: true,
-          status: "succeeded",
+          hasScheduleId: true,
+          scheduleStatus: "paid",
+          financialStatus: "partially_paid",
+          status: "paid",
           email: "buyer@example.com",
           note: "Ada Lovelace",
           once: { code: "GC-SECRET" },
@@ -1112,10 +1260,13 @@ describe("governed admin API", () => {
       }), {
         ok: true,
         summary: {
-          httpStatus: 201,
-          resourceKind: "refund",
+          httpStatus: 200,
+          resourceKind: "payment_schedule",
           hasResourceId: true,
-          status: "succeeded",
+          hasScheduleId: true,
+          scheduleStatus: "paid",
+          financialStatus: "partially_paid",
+          status: "paid",
         },
         detail: null,
       });

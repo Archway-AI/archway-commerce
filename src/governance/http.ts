@@ -91,6 +91,21 @@ const SUMMARY_FINANCIAL_STATUSES: ReadonlySet<string> = new Set([
   "partially_refunded",
   "pending",
   "expired",
+  "unpaid",
+]);
+
+const SUMMARY_SCHEDULE_STATUSES: ReadonlySet<string> = new Set([
+  "paid",
+  "pending",
+  "overdue",
+  "due",
+  "processing",
+  "requires_action",
+  "declined",
+  "failed",
+  "voided",
+  "cancelled",
+  "canceled",
 ]);
 
 const SUMMARY_STATUSES: ReadonlySet<string> = new Set([
@@ -125,6 +140,21 @@ const SUMMARY_RECONCILIATION_RESOLUTIONS: ReadonlySet<string> = new Set([
   "refund_or_void",
   "bind_candidate",
   "mark_failed",
+]);
+
+const SUMMARY_RECONCILIATION_OPERATIONS: ReadonlySet<string> = new Set([
+  "confirm",
+  "payment",
+  "authorize",
+  "chargemit",
+  "capture",
+  "order_capture",
+  "void",
+  "order_void",
+  "refund",
+  "refund_poll",
+  "credit",
+  "external_refund",
 ]);
 
 const SUMMARY_RECONCILIATION_STATES: ReadonlySet<string> = new Set([
@@ -182,6 +212,9 @@ const SUMMARY_PROVIDER_STATUSES: ReadonlySet<string> = new Set([
   "settlement_pending",
   "authorizing",
   "authorization_expired",
+  "payment_failed",
+  "not_found",
+  "absent",
   "requires_action",
   "requires_capture",
   "requires_payment_method",
@@ -228,6 +261,7 @@ const SUMMARY_RESOURCE_KINDS: ReadonlySet<string> = new Set([
   "order",
   "refund",
   "payment",
+  "payment_schedule",
   "reconciliation",
 ]);
 
@@ -236,18 +270,22 @@ const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const PAYMENT_BODY_KEYS = ["payment", "payments", "capture", "captures", "void", "voids", "transaction", "transactions"] as const;
 const REFUND_ID_KEYS = ["id", "refundId", "providerRefundId"] as const;
 const PAYMENT_ID_KEYS = ["id", "paymentId", "transactionId", "captureId", "voidId"] as const;
+const SCHEDULE_ID_KEYS = ["id", "scheduleId"] as const;
 
-export type OutcomeSummaryResourceKind = "order" | "refund" | "payment" | "reconciliation";
+export type OutcomeSummaryResourceKind = "order" | "refund" | "payment" | "payment_schedule" | "reconciliation";
 
 export type OutcomeSummary = {
   httpStatus?: number;
   resourceKind?: OutcomeSummaryResourceKind;
   hasResourceId?: boolean;
+  hasScheduleId?: boolean;
+  scheduleStatus?: string;
   financialStatus?: string;
   status?: string;
   refundLegCount?: number;
   pendingLegCount?: number;
   failedLegCount?: number;
+  operation?: string;
   resolution?: string;
   state?: string;
   resolutionStatus?: string;
@@ -303,6 +341,13 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   if (typeof value.hasResourceId === "boolean") {
     summary.hasResourceId = value.hasResourceId;
   }
+  if (typeof value.hasScheduleId === "boolean") {
+    summary.hasScheduleId = value.hasScheduleId;
+  }
+  const scheduleStatus = normalizedAllowlisted(value.scheduleStatus, SUMMARY_SCHEDULE_STATUSES);
+  if (scheduleStatus !== undefined) {
+    summary.scheduleStatus = scheduleStatus;
+  }
   const financialStatus = normalizedAllowlisted(value.financialStatus, SUMMARY_FINANCIAL_STATUSES);
   if (financialStatus !== undefined) {
     summary.financialStatus = financialStatus;
@@ -319,6 +364,10 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   }
   if (isNonNegativeInt(value.failedLegCount)) {
     summary.failedLegCount = value.failedLegCount;
+  }
+  const operation = normalizedAllowlisted(value.operation, SUMMARY_RECONCILIATION_OPERATIONS);
+  if (operation !== undefined) {
+    summary.operation = operation;
   }
   const resolution = normalizedAllowlisted(value.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
   if (resolution !== undefined) {
@@ -384,6 +433,198 @@ function firstPaymentEntity(body: Record<string, unknown>): Record<string, unkno
   return undefined;
 }
 
+function refundEntityIdOf(obj: Record<string, unknown>): string | null {
+  if ("refundId" in obj) {
+    return isNonEmptyString(obj.refundId) ? obj.refundId.trim() : null;
+  }
+  for (const key of REFUND_ID_KEYS) {
+    if (isNonEmptyString(obj[key])) return obj[key].trim();
+  }
+  return null;
+}
+
+type RefundLegAnalysis = {
+  present: boolean;
+  legsHaveIds: boolean;
+  refundLegCount: number;
+  pendingLegCount: number;
+  failedLegCount: number;
+  otherLegCount: number;
+  missingDeclaredCount: number;
+  hasDuplicateLegId: boolean;
+  hasContradictoryLegStatus: boolean;
+  hasMalformedLegs: boolean;
+};
+
+function analyzeRefundLegs(body: Record<string, unknown>, refund: Record<string, unknown> | undefined): RefundLegAnalysis {
+  const declaredSources: unknown[] = [];
+  if ("refundIds" in body) declaredSources.push(body.refundIds);
+  if (refund && "refundIds" in refund) declaredSources.push(refund.refundIds);
+
+  const legSources: unknown[] = [];
+  if ("legs" in body) legSources.push(body.legs);
+  if (refund && "legs" in refund) legSources.push(refund.legs);
+  if ("refunds" in body) legSources.push(body.refunds);
+
+  if (declaredSources.length === 0 && legSources.length === 0) {
+    return {
+      present: false,
+      legsHaveIds: true,
+      refundLegCount: 0,
+      pendingLegCount: 0,
+      failedLegCount: 0,
+      otherLegCount: 0,
+      missingDeclaredCount: 0,
+      hasDuplicateLegId: false,
+      hasContradictoryLegStatus: false,
+      hasMalformedLegs: false,
+    };
+  }
+
+  let hasMalformedLegs = false;
+  let legsHaveIds = true;
+  const declaredIds = new Set<string>();
+  const declaredSets: Set<string>[] = [];
+
+  for (const rawIds of declaredSources) {
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      hasMalformedLegs = true;
+      continue;
+    }
+    const perSource = new Set<string>();
+    for (const item of rawIds) {
+      if (!isNonEmptyString(item)) {
+        hasMalformedLegs = true;
+        continue;
+      }
+      const trimmed = item.trim();
+      perSource.add(trimmed);
+      declaredIds.add(trimmed);
+    }
+    declaredSets.push(perSource);
+  }
+  if (declaredSets.length > 1) {
+    const first = declaredSets[0];
+    for (let i = 1; i < declaredSets.length; i++) {
+      if (declaredSets[i].size !== first.size || [...first].some((id) => !declaredSets[i].has(id))) {
+        hasMalformedLegs = true;
+      }
+    }
+  }
+
+  const legLists: unknown[][] = [];
+  for (const rawList of legSources) {
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      hasMalformedLegs = true;
+      legsHaveIds = false;
+      continue;
+    }
+    legLists.push(rawList);
+  }
+
+  let hasDuplicateLegId = false;
+  let hasContradictoryLegStatus = false;
+  const statusesById = new Map<string, Set<string | null>>();
+  const perListIds: Set<string>[] = [];
+  const anonymousLegStatuses: (string | null)[] = [];
+
+  for (const list of legLists) {
+    const seenInList = new Set<string>();
+    for (const leg of list) {
+      if (!isPlainObject(leg)) {
+        hasMalformedLegs = true;
+        legsHaveIds = false;
+        anonymousLegStatuses.push(null);
+        continue;
+      }
+      const id = refundEntityIdOf(leg);
+      const legStatus = typeof leg.status === "string" && leg.status.trim() ? leg.status.trim().toLowerCase() : null;
+      if (!id) {
+        hasMalformedLegs = true;
+        legsHaveIds = false;
+        anonymousLegStatuses.push(legStatus);
+        continue;
+      }
+      if (seenInList.has(id)) {
+        hasDuplicateLegId = true;
+      }
+      seenInList.add(id);
+      let seenStatuses = statusesById.get(id);
+      if (!seenStatuses) {
+        seenStatuses = new Set<string | null>();
+        statusesById.set(id, seenStatuses);
+      }
+      seenStatuses.add(legStatus);
+    }
+    perListIds.push(seenInList);
+  }
+
+  if (perListIds.length > 1) {
+    const first = perListIds[0];
+    for (let i = 1; i < perListIds.length; i++) {
+      if (perListIds[i].size !== first.size || [...first].some((id) => !perListIds[i].has(id))) {
+        hasMalformedLegs = true;
+      }
+    }
+  }
+
+  let pendingLegCount = 0;
+  let failedLegCount = 0;
+  let otherLegCount = 0;
+
+  for (const seenStatuses of statusesById.values()) {
+    if (seenStatuses.size > 1) hasContradictoryLegStatus = true;
+    const values = [...seenStatuses];
+    if (values.some((st) => st !== null && SUMMARY_FAILED_LEG_STATUSES.has(st))) {
+      failedLegCount++;
+    } else if (values.some((st) => st !== null && SUMMARY_PENDING_LEG_STATUSES.has(st))) {
+      pendingLegCount++;
+    } else if (values.length === 1 && values[0] === "succeeded") {
+      continue;
+    } else {
+      otherLegCount++;
+    }
+  }
+
+  for (const legStatus of anonymousLegStatuses) {
+    if (legStatus !== null && SUMMARY_FAILED_LEG_STATUSES.has(legStatus)) failedLegCount++;
+    else if (legStatus !== null && SUMMARY_PENDING_LEG_STATUSES.has(legStatus)) pendingLegCount++;
+    else otherLegCount++;
+  }
+
+  let missingDeclaredCount = 0;
+  if (declaredIds.size > 0) {
+    if (legLists.length > 0) {
+      for (const id of declaredIds) {
+        if (!perListIds.every((ids) => ids.has(id))) {
+          missingDeclaredCount++;
+        }
+      }
+    } else {
+      const topRefundId = refund ? refundEntityIdOf(refund) : null;
+      for (const id of declaredIds) {
+        if (id !== topRefundId) missingDeclaredCount++;
+      }
+    }
+  }
+
+  const allDistinctIds = new Set<string>([...declaredIds, ...statusesById.keys()]);
+  const refundLegCount = allDistinctIds.size + anonymousLegStatuses.length;
+
+  return {
+    present: true,
+    legsHaveIds,
+    refundLegCount,
+    pendingLegCount,
+    failedLegCount,
+    otherLegCount,
+    missingDeclaredCount,
+    hasDuplicateLegId,
+    hasContradictoryLegStatus,
+    hasMalformedLegs,
+  };
+}
+
 function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
   if (!isPlainObject(detail)) return undefined;
   const summary: OutcomeSummary = {};
@@ -397,18 +638,18 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
     const order = isPlainObject(body.order) ? body.order : undefined;
     const refund = isPlainObject(body.refund) ? body.refund : undefined;
     const payment = firstPaymentEntity(body);
-    const rawLegs = Array.isArray(body.legs)
-      ? body.legs
-      : refund && Array.isArray(refund.legs)
-        ? refund.legs
-        : Array.isArray(body.refunds)
-          ? body.refunds
-          : undefined;
+    const schedule = isPlainObject(body.schedule)
+      ? body.schedule
+      : isPlainObject(body.paymentSchedule)
+        ? body.paymentSchedule
+        : undefined;
+    const legAnalysis = analyzeRefundLegs(body, refund);
 
     const isReconciliation =
       "resolutionStatus" in body || "resolved" in body || "operationId" in body || "resolution" in body;
-    const isRefund = "refund" in body || "refunds" in body || "legs" in body;
+    const isRefund = "refund" in body || "refunds" in body || "legs" in body || "refundIds" in body;
     const isPayment = PAYMENT_BODY_KEYS.some((key) => key in body);
+    const isSchedule = "schedule" in body || "paymentSchedule" in body;
     const isOrder = "order" in body;
 
     if (isReconciliation) {
@@ -416,15 +657,22 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       summary.hasResourceId = isNonEmptyString(body.operationId);
     } else if (isRefund) {
       summary.resourceKind = "refund";
-      const legsHaveIds = rawLegs === undefined
-        || (rawLegs.length > 0 && rawLegs.every((leg) => isPlainObject(leg) && hasAnyId(leg, REFUND_ID_KEYS)));
       const refundHasId = "refund" in body
         ? (refund !== undefined && hasAnyId(refund, REFUND_ID_KEYS))
-        : rawLegs !== undefined;
-      summary.hasResourceId = refundHasId && legsHaveIds;
+        : legAnalysis.present;
+      summary.hasResourceId = refundHasId && legAnalysis.legsHaveIds;
     } else if (isPayment) {
       summary.resourceKind = "payment";
       summary.hasResourceId = hasPaymentResourceIds(body);
+    } else if (isSchedule) {
+      summary.resourceKind = "payment_schedule";
+      const hasScheduleId = schedule !== undefined && hasAnyId(schedule, SCHEDULE_ID_KEYS);
+      summary.hasResourceId = hasScheduleId;
+      summary.hasScheduleId = hasScheduleId;
+      const scheduleStatus = normalizedAllowlisted(schedule?.status, SUMMARY_SCHEDULE_STATUSES);
+      if (scheduleStatus !== undefined) {
+        summary.scheduleStatus = scheduleStatus;
+      }
     } else if (isOrder) {
       summary.resourceKind = "order";
       summary.hasResourceId = order !== undefined && hasAnyId(order, ["id"]);
@@ -435,7 +683,8 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       summary.financialStatus = financialStatus;
     }
 
-    if (body.ok === false || body.success === false || body.applied === false || hasBodyError(body)) {
+    const forcedFailed = body.ok === false || body.success === false || body.applied === false || hasBodyError(body);
+    if (forcedFailed) {
       summary.status = "failed";
     } else {
       const status = normalizedAllowlisted(
@@ -447,33 +696,32 @@ function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
       }
     }
 
-    if (rawLegs !== undefined) {
-      let pendingLegCount = 0;
-      let failedLegCount = 0;
-      let otherLegCount = 0;
-      for (const leg of rawLegs) {
-        if (!isPlainObject(leg)) {
-          otherLegCount++;
-          continue;
+    if (legAnalysis.present) {
+      const structuralFault = legAnalysis.hasDuplicateLegId || legAnalysis.hasMalformedLegs;
+      summary.refundLegCount = legAnalysis.refundLegCount;
+      summary.pendingLegCount = structuralFault
+        ? legAnalysis.pendingLegCount
+        : legAnalysis.pendingLegCount + legAnalysis.missingDeclaredCount;
+      summary.failedLegCount = legAnalysis.failedLegCount;
+
+      if (!forcedFailed) {
+        if (legAnalysis.failedLegCount > 0 || legAnalysis.hasContradictoryLegStatus) {
+          summary.status = "failed";
+        } else if (structuralFault) {
+          summary.status = "unknown";
+        } else if (summary.status === "succeeded" || summary.status === undefined) {
+          if (legAnalysis.refundLegCount === 0 || legAnalysis.otherLegCount > 0) {
+            summary.status = "unknown";
+          } else if (legAnalysis.pendingLegCount > 0 || legAnalysis.missingDeclaredCount > 0) {
+            summary.status = "pending";
+          }
         }
-        const legStatus = typeof leg.status === "string" ? leg.status.trim().toLowerCase() : null;
-        if (legStatus === "succeeded") continue;
-        if (legStatus !== null && SUMMARY_FAILED_LEG_STATUSES.has(legStatus)) failedLegCount++;
-        else if (legStatus !== null && SUMMARY_PENDING_LEG_STATUSES.has(legStatus)) pendingLegCount++;
-        else otherLegCount++;
-      }
-      summary.refundLegCount = rawLegs.length;
-      summary.pendingLegCount = pendingLegCount;
-      summary.failedLegCount = failedLegCount;
-      if (summary.status === "succeeded") {
-        if (rawLegs.length === 0) summary.status = "unknown";
-        else if (failedLegCount > 0) summary.status = "failed";
-        else if (pendingLegCount > 0) summary.status = "pending";
-        else if (otherLegCount > 0) summary.status = "unknown";
       }
     }
 
     if (isReconciliation) {
+      const operation = normalizedAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS);
+      if (operation !== undefined) summary.operation = operation;
       const resolution = normalizedAllowlisted(body.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
       if (resolution !== undefined) summary.resolution = resolution;
       const state = normalizedAllowlisted(body.state, SUMMARY_RECONCILIATION_STATES);
