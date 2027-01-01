@@ -173,7 +173,10 @@ time ./scripts/quickstart.sh --prebuilt
 Live full-loop tour against the running quickstart stack:
 
 ```sh
-export ARCHWAY_OWNER_KEY=<cmk_... printed by quickstart>
+printf 'Paste the owner key printed by quickstart and press Enter: '
+IFS= read -rs ARCHWAY_OWNER_KEY </dev/tty
+printf '\n'
+export ARCHWAY_OWNER_KEY
 time node examples/tour.ts --strict
 ```
 

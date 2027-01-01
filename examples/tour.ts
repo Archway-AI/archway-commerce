@@ -4,7 +4,7 @@
 // BEFORE placing any order, and fail closed if the direct order lookup mismatches.
 // Pass --refund (or --cleanup) with ARCHWAY_OWNER_KEY to refund the placed demo order back to DEMO-GIFT-CARD-2026 so
 // repeated automated runs do not exhaust the seeded gift card.
-// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts [--strict] [--refund|--cleanup])
+// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts [--strict] [--refund|--cleanup])
 
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
@@ -502,7 +502,7 @@ async function main(): Promise<void> {
   const amountDueMicros = toMicros(cart.cost.totalAmount.amount);
   const cardDepleted = !appliedCard || toMicros(appliedCard.amountUsed.amount) <= 0n;
   const recoveryHint =
-    `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts --refund. `
+    `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund. `
     + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the demo volume: docker compose down -v && ./scripts/quickstart.sh`;
   if (cardDepleted && amountDueMicros !== 0n) {
     throw new Error(
@@ -594,7 +594,7 @@ async function main(): Promise<void> {
 
   if (!ownerKey) {
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
-    log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
+    log("   Next:         ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts");
     return;
   }
 
@@ -680,7 +680,7 @@ async function main(): Promise<void> {
     }
     log(`6. Cleanup       Refunded ${formatMoney(refunded)} back to gift card ...${appliedCard?.lastCharacters ?? "2026"} (order ${matched.name} REFUNDED)`);
   } else if (appliedCard && Number(appliedCard.balance.amount) < variant.numericPrice) {
-    log(`   Tip:          ${DEMO_GIFT_CARD_CODE} has ${formatMoney(appliedCard.balance)} left; run ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts --refund to preserve balance.`);
+    log(`   Tip:          ${DEMO_GIFT_CARD_CODE} has ${formatMoney(appliedCard.balance)} left; run ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund to preserve balance.`);
   }
 }
 
