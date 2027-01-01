@@ -82,7 +82,7 @@ test.describe("Analytics overview, Reports library, and CSV export", () => {
 
     // 2. Reports library: verify all 5 featured reports are listed and filterable.
     await page.goto("/reports");
-    await expect(page.getByRole("heading", { name: "Reports" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Reports", exact: true, level: 1 })).toBeVisible();
     for (const title of [
       "Sales by product",
       "Sales over time",

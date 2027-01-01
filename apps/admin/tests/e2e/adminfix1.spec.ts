@@ -8,11 +8,14 @@ test.describe("Admin on an order placed at checkout", () => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
     await page.goto(`/products/${fx.productId}`);
-    // The seeded shop holds 25 of variant A on hand; order #1001 (two of A, paid, not shipped) commits two.
-    const onHand = page.getByLabel(/^On hand for /).first();
-    await expect(onHand).toHaveValue("25");
-    await expect(page.getByLabel(/^Available for /).first()).toHaveValue("23");
-    await expect(page.getByText("2 committed to orders or held in checkouts").first()).toBeVisible();
+    // The seeded shop holds 25 of variant A (Small) on hand at Warehouse; order #1001 (two of A, paid, not shipped) commits two.
+    const main = page.getByRole("main");
+    const locationInventory = main
+      .getByTestId("variant-location-inventory")
+      .filter({ has: page.getByLabel("On hand at Warehouse for Small") });
+    await expect(locationInventory.getByLabel("On hand at Warehouse for Small")).toHaveValue("25");
+    await expect(locationInventory.getByLabel("Available at Warehouse for Small")).toHaveValue("23");
+    await expect(locationInventory.locator("tbody tr", { hasText: "Warehouse" }).locator("td").nth(2)).toHaveText("2");
   });
 
   test("the address card shows the customer's address, not only the name", async ({ page }) => {

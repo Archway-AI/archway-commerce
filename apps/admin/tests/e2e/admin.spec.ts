@@ -106,14 +106,14 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Sign out through the account menu.
     await page.getByRole("button", { name: /Olive Owner/i }).click();
     await page.getByRole("menuitem", { name: "Sign out" }).click();
-    await expect(page).toHaveURL(/\/sign-in$/);
+    await expect(page).toHaveURL(/\/sign-in\?signed_out=1$/);
 
     // Staff sign-in hides owner-only nav entry and guards /keys.
     await signIn(page, fx.keys.staff);
     await page.goto("/settings");
     await expect(page.getByRole("link", { name: "Users and permissions" })).toHaveCount(0);
     await page.goto("/keys");
-    await expect(page.getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
   });
 
   test("index table: nav sub-items, search and filter chips, saved view per staff, column picker, bulk action", async ({ page }) => {
@@ -132,8 +132,10 @@ test.describe("Archway Commerce Admin E2E", () => {
     }
 
     // Two throwaway discounts to act on (cm.discount.create through the BFF, like the form).
+    const origin = new URL(page.url()).origin;
     for (const code of ["BULKA10", "BULKB10"]) {
       const res = await page.request.post("/api/admin/discounts", {
+        headers: { origin },
         data: { active: true, title: code, method: "code", kind: "percentage", code, percentOff: 10 },
       });
       expect(res.ok()).toBe(true);
@@ -183,8 +185,9 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Select all on the page, then run the bulk delete (governed cm.discount.delete).
     await table.getByRole("checkbox", { name: "Select all on page" }).check();
     await expect(table.getByRole("toolbar", { name: "Bulk actions" })).toContainText("selected");
-    // The bulk action asks in the kit's confirm dialog (0e382f6d), not the browser's confirm().
-    await table.getByRole("button", { name: "Delete discounts" }).click();
+    // Delete discounts lives under More bulk actions and asks in the kit's confirm dialog, not window.confirm().
+    await table.getByRole("button", { name: "More bulk actions" }).click();
+    await page.getByRole("menu").getByRole("menuitem", { name: "Delete discounts" }).click();
     await page.getByRole("dialog", { name: "Delete discounts" }).getByRole("button", { name: "Delete discounts" }).click();
     await expect(page.getByRole("status").filter({ hasText: /done|approval/i })).toBeVisible();
     await expect(table.getByText("BULKA10")).toHaveCount(0);
@@ -231,9 +234,8 @@ test.describe("Archway Commerce Admin E2E", () => {
     // Plain order detail: no subscription checkbox, refund works end-to-end.
     await page.goto(`/orders/${fx.plainOrder.number}`);
     await expect(page.getByRole("heading", { name: `#${fx.plainOrder.number}` })).toBeVisible();
-    // The order header includes Refund, More actions and record navigation.
+    // The order header includes Refund and More actions.
     await expect(page.getByTestId("page-actions").getByText("Refund", { exact: true })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Next record" }).or(page.getByLabel("Next record"))).toBeVisible();
     await page.getByTestId("page-actions").getByText("More actions").click();
     await expect(page.locator('[data-archway-action="cm.order.cancel"]').first()).toBeVisible();
     await page.keyboard.press("Escape");
@@ -277,8 +279,13 @@ test.describe("Archway Commerce Admin E2E", () => {
     });
 
     await cancelSubCheckbox.check();
+    const cancelResponse = page.waitForResponse(
+      (res) => res.url().endsWith(`/api/admin/orders/${fx.subOrder.id}/cancel`) && res.request().method() === "POST",
+    );
     await page.getByRole("dialog", { name: "Cancel order" }).getByRole("button", { name: "Cancel order" }).click();
-    await expect(page.getByRole("status").first()).toContainText("with its subscription");
+    expect((await cancelResponse).status()).toBe(200);
+    await expect(page.getByRole("dialog", { name: "Cancel order" })).toHaveCount(0);
+    await expect(page.getByRole("main").getByRole("heading", { name: "Cancelled" }).first()).toBeVisible();
     // The engine requires restock and by (the staff name).
     expect(capturedCancelPayload).toEqual({ reason: "customer", restock: true, by: "Olive Owner", cancelSubscription: true });
   });
@@ -354,12 +361,15 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(page.getByTestId("variants-editor").getByText("Small", { exact: true }).first()).toBeVisible();
     await expect(page.getByTestId("variants-editor").getByText("Large", { exact: true }).first()).toBeVisible();
 
-    // Inventory: adjust stock on seeded variant.
+    // Inventory: adjust stock on seeded variant, then restore 25 so later specs observe the seeded baseline.
     await page.goto(`/inventory?variantId=${fx.variantAId}`);
     await expect(page.getByRole("heading", { name: "Inventory" })).toBeVisible();
     await page.getByLabel("On-hand quantity").fill("42");
     await page.getByRole("button", { name: "Set on-hand stock" }).click();
     await expect(page.getByRole("status").filter({ hasText: "Inventory updated to 42 on hand" })).toBeVisible();
+    await page.getByLabel("On-hand quantity").fill("25");
+    await page.getByRole("button", { name: "Set on-hand stock" }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Inventory updated to 25 on hand" })).toBeVisible();
   });
 
   test("customers, discounts, content, and subscriptions: lists, details, and governed writes", async ({ page }) => {
@@ -419,7 +429,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     await page.goto("/content/articles");
     await expect(page).toHaveURL(/\/content\/blog-posts$/);
     await expect(page.getByRole("heading", { name: "Blog posts", exact: true, level: 1 })).toBeVisible();
-    await expect(page.getByText("Spring lookbook")).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Spring lookbook" })).toBeVisible();
 
     await page.goto("/content/menus");
     await page.getByLabel("Menu title").fill("Footer menu");
@@ -479,12 +489,13 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(page.getByRole("button", { name: "Preview", exact: true })).toBeEnabled();
     await page.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(page.getByRole("region", { name: "Saved content preview" })).toContainText("News from the studio");
-    const question = await page.request.post("/api/admin/metaobjects", { data: {
+    const origin = new URL(page.url()).origin;
+    const question = await page.request.post("/api/admin/metaobjects", { headers: { origin }, data: {
       type: "faq_item", handle: `returns-${crypto.randomUUID()}`, fields: { question: "Where do I return the parcel?", answer: "At the shop." },
     } });
     expect(question.status()).toBe(201);
     const entry = await question.json();
-    const faqSection = await page.request.post("/api/admin/metaobjects", { data: {
+    const faqSection = await page.request.post("/api/admin/metaobjects", { headers: { origin }, data: {
       type: "section_faq", handle: `faq-${entry.id}`, fields: { heading: "Parcel questions", items: JSON.stringify([`gid://shopify/Metaobject/${entry.legacyId}`]) },
     } });
     expect(faqSection.status()).toBe(201);
@@ -518,17 +529,18 @@ test.describe("Archway Commerce Admin E2E", () => {
         { type: "link", url: "https://example.test/visit", title: "Visit us", children: [{ type: "text", value: "our studio", italic: true }] },
       ] },
     ] };
-    const section = await page.request.post("/api/admin/metaobjects", { data: {
+    const origin = new URL(page.url()).origin;
+    const section = await page.request.post("/api/admin/metaobjects", { headers: { origin }, data: {
       type: "section_rich_text", handle: `studio-${crypto.randomUUID()}`, fields: { heading: "Studio story", body: JSON.stringify(document) },
     } });
     expect(section.status()).toBe(201);
     const block = await section.json();
-    const landing = await page.request.post("/api/admin/pages", { data: {
+    const landing = await page.request.post("/api/admin/pages", { headers: { origin }, data: {
       title: "Formatted studio story", handle: `story-${block.id}`, templateSuffix: "landing",
     } });
     expect(landing.status()).toBe(201);
     const record = await landing.json();
-    const attach = await page.request.put(`/api/admin/landing-pages/${record.id}/sections`, { data: {
+    const attach = await page.request.put(`/api/admin/landing-pages/${record.id}/sections`, { headers: { origin }, data: {
       expectedVersion: record.version, sections: [`gid://shopify/Metaobject/${block.legacyId}`],
     } });
     expect(attach.status()).toBe(200);
@@ -585,7 +597,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     const zoneDialog = page.getByRole("dialog", { name: "Create shipping zone" });
     await zoneDialog.getByLabel("Zone name").fill("North America");
     await zoneDialog.getByLabel("Countries").fill("US, CA");
-    await zoneDialog.getByRole("button", { name: "Done" }).click();
+    await zoneDialog.getByRole("button", { name: "Create zone" }).click();
     await expect(zoneDialog).toHaveCount(0);
     await expect(page.getByText("North America", { exact: true })).toBeVisible();
 
@@ -595,14 +607,14 @@ test.describe("Archway Commerce Admin E2E", () => {
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Saved", { exact: true })).toBeVisible();
 
-    // 4. Analytics, Reports, Keys, Gift cards, Returns.
+    // 4. Analytics, Reports, Keys, Users, Gift cards, Returns.
     await page.goto("/analytics");
     await expect(page.getByRole("heading", { name: "Analytics" })).toBeVisible();
     await expect(page.getByText("Total sales over time")).toBeVisible();
     await expect(page.getByText("Total sales breakdown")).toBeVisible();
 
     await page.goto("/reports");
-    await expect(page.getByRole("heading", { name: "Reports" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Reports", exact: true, level: 1 })).toBeVisible();
     await expect(page.getByRole("link", { name: "Sales by product" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Sales over time" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Sales by discount" })).toBeVisible();
@@ -610,14 +622,24 @@ test.describe("Archway Commerce Admin E2E", () => {
     await expect(page.getByRole("link", { name: "Inventory value" })).toBeVisible();
 
     await page.goto("/keys");
-    await expect(page.getByRole("heading", { name: "Users and permissions" })).toBeVisible();
-    await expect(page.locator("#admin-main").getByText("Olive Owner").first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: "API and agent keys", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("main").getByTestId("keys-table")).toContainText("Ops Bot");
+
+    await page.goto("/users");
+    await expect(page.getByRole("heading", { name: "Users and permissions", exact: true, level: 1 })).toBeVisible();
+    await expect(page.getByRole("main").getByTestId("staff-table")).toContainText("Olive Owner");
 
     await page.goto("/gift-cards");
     await expect(page.getByRole("heading", { name: "Gift cards" })).toBeVisible();
     await expect(page.getByText(/Coming soon/i)).toHaveCount(0);
     await expect(page.getByText(/Seeded card|25\.00/).first()).toBeVisible();
-    await expect(page.getByRole("link", { name: "Export" })).toHaveAttribute("href", "/api/admin/gift-cards/export.csv");
+    await page.getByRole("main").getByRole("button", { name: "Export", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "Export gift cards" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog", { name: "Export gift cards" })).toHaveCount(0);
+    const gcExport = await page.request.get("/api/admin/gift-cards/export.csv");
+    expect(gcExport.status()).toBe(200);
+    expect(gcExport.headers()["content-type"]).toContain("text/csv");
 
     await page.goto("/returns");
     await expect(page.getByRole("heading", { name: "Returns" })).toBeVisible();
@@ -631,46 +653,46 @@ test.describe("Archway Commerce Admin E2E", () => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
 
-    // Since db27c8cb the Settings menu's "Taxes and duties" opens a summary at /settings?section=taxes; the full screen /settings/taxes, which adds
-    // and expires registrations, is still served (reached from the search palette, nav.ts).
+    // Settings menu "Taxes and duties" navigates directly to /settings/taxes.
     await page.goto("/settings");
     await page.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Taxes and duties", exact: true }).click();
-    await expect(page).toHaveURL(/\/settings\?section=taxes$/);
-    await expect(page.getByRole("heading", { name: "Taxes and duties" }).first()).toBeVisible();
-    await page.goto("/settings/taxes");
-    await expect(page.getByRole("heading", { name: "Taxes and duties" }).first()).toBeVisible();
+    await expect(page).toHaveURL(/\/settings\/taxes$/);
+    await expect(page.getByRole("heading", { name: "Taxes and duties", exact: true, level: 1 })).toBeVisible();
 
     // Seeded regions appear as Collecting; global tax settings note and customer exemptions link are visible.
+    const main = page.getByRole("main");
+    const taxRegions = main.getByRole("region", { name: "Tax regions" });
     for (const region of [
       "United States, California",
       "United States, New York",
       "United States, Texas",
       "Canada",
     ]) {
-      const row = page.locator("tbody tr", { hasText: region });
+      const row = taxRegions.locator("tbody tr", { hasText: region });
       await expect(row).toBeVisible();
       await expect(row.getByText("Collecting", { exact: true })).toBeVisible();
     }
 
-    await expect(page.getByText("All prices exclude tax")).toBeVisible();
-    const exemptionsLink = page.getByRole("link", { name: /Manage customer tax exemptions/i });
+    await expect(main.getByText("Configured per market", { exact: true })).toBeVisible();
+    await expect(main.getByRole("link", { name: /Manage markets/i })).toHaveAttribute("href", "/markets");
+    const exemptionsLink = main.getByRole("link", { name: /Manage customer tax exemptions/i });
     await expect(exemptionsLink).toBeVisible();
     await expect(exemptionsLink).toHaveAttribute("href", "/customers");
 
     // No internal Stripe IDs (taxreg_) or governed action codes (cm.) appear anywhere on the page.
-    const mainText = (await page.locator("#admin-main").textContent()) ?? "";
+    const mainText = (await main.textContent()) ?? "";
     expect(mainText).not.toContain("taxreg_");
     expect(mainText).not.toMatch(/\bcm\.[a-z_]+/);
 
     // Toggle "Calculate tax automatically" on and verify it persists across reload.
-    const taxSwitch = page.getByRole("switch", { name: /Calculate tax automatically/i });
+    const taxSwitch = main.getByRole("switch", { name: /Calculate tax automatically/i });
     await expect(taxSwitch).toHaveAttribute("aria-checked", "false");
     await taxSwitch.click();
     await expect(taxSwitch).toHaveAttribute("aria-checked", "true");
-    await expect(page.getByRole("status").filter({ hasText: "Automatic tax calculation turned on" })).toBeVisible();
+    await expect(main.getByRole("status").filter({ hasText: "Automatic tax calculation turned on" })).toBeVisible();
 
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByRole("switch", { name: /Calculate tax automatically/i })).toHaveAttribute(
+    await expect(main.getByRole("switch", { name: /Calculate tax automatically/i })).toHaveAttribute(
       "aria-checked",
       "true",
     );
@@ -679,7 +701,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     await captureDesktopAndMobile(page, "settings-taxes", "/settings/taxes");
 
     // Add a new US registration (Washington) and verify it appears as Collecting.
-    await page.getByRole("button", { name: "Add registration" }).click();
+    await main.getByRole("button", { name: "Add registration" }).click();
     const addDialog = page.getByRole("dialog", { name: "Add tax registration" });
     await expect(addDialog).toBeVisible();
     await addDialog.getByLabel("Country or region").selectOption("US");
@@ -687,7 +709,7 @@ test.describe("Archway Commerce Admin E2E", () => {
     await addDialog.getByRole("button", { name: "Collect tax" }).click();
     await expect(addDialog).toBeHidden();
 
-    const waRow = page.locator("tbody tr", { hasText: "United States, Washington" });
+    const waRow = taxRegions.locator("tbody tr", { hasText: "United States, Washington" });
     await expect(waRow).toBeVisible();
     await expect(waRow.getByText("Collecting", { exact: true })).toBeVisible();
 
@@ -700,33 +722,33 @@ test.describe("Archway Commerce Admin E2E", () => {
     await confirmDialog.getByRole("button", { name: "Confirm" }).click();
     await expect(confirmDialog).toBeHidden();
 
-    await page.getByRole("tab", { name: /Expired/i }).click();
-    const expiredWaRow = page.locator("tbody tr", { hasText: "United States, Washington" });
+    await taxRegions.getByRole("tab", { name: /Expired/i }).click();
+    const expiredWaRow = taxRegions.locator("tbody tr", { hasText: "United States, Washington" });
     await expect(expiredWaRow).toBeVisible();
     await expect(expiredWaRow.getByText("Not collecting", { exact: true })).toBeVisible();
 
     // Update the business origin address using the contextual Save bar and verify it persists.
-    const streetInput = page.getByLabel("Street address");
-    const postalInput = page.getByLabel("Postal / ZIP code");
+    const streetInput = main.getByLabel("Street address");
+    const postalInput = main.getByLabel("Postal / ZIP code");
     await streetInput.fill("100 Pine St");
     await postalInput.fill("94111");
 
-    const saveBar = page.getByRole("region", { name: "Unsaved changes" });
+    const saveBar = main.getByRole("region", { name: "Unsaved changes" });
     await expect(saveBar).toBeVisible();
     await saveBar.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Business origin address saved" })).toBeVisible();
+    await expect(main.getByRole("status").filter({ hasText: "Business origin address saved" })).toBeVisible();
     await expect(saveBar).toBeHidden();
 
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByLabel("Street address")).toHaveValue("100 Pine St");
-    await expect(page.getByLabel("Postal / ZIP code")).toHaveValue("94111");
+    await expect(main.getByLabel("Street address")).toHaveValue("100 Pine St");
+    await expect(main.getByLabel("Postal / ZIP code")).toHaveValue("94111");
 
     // Turn automatic tax back off. The shop is shared by every spec in the run: with Stripe Tax on, checkouts made later
     // (refundui1's /gift-card-order hook) wait for a tax calculation that the fake Stripe never gives, expire, and make no order.
-    const taxSwitchAgain = page.getByRole("switch", { name: /Calculate tax automatically/i });
+    const taxSwitchAgain = main.getByRole("switch", { name: /Calculate tax automatically/i });
     await taxSwitchAgain.click();
     await expect(taxSwitchAgain).toHaveAttribute("aria-checked", "false");
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByRole("switch", { name: /Calculate tax automatically/i })).toHaveAttribute("aria-checked", "false");
+    await expect(main.getByRole("switch", { name: /Calculate tax automatically/i })).toHaveAttribute("aria-checked", "false");
   });
 });

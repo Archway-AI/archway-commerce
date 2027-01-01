@@ -97,15 +97,15 @@ test.describe("ADMINPARITY4 Item 12: Growth and Markets", () => {
     const fx = loadFixture();
     await signIn(page, fx.keys.staff);
     await page.goto("/marketing");
-    const main = page.locator("#admin-main");
+    const main = page.getByRole("main");
     await expect(page.getByRole("heading", { name: "Marketing", exact: true })).toBeVisible();
     await expect(main.getByTestId("marketing-kpis")).toHaveCount(1);
     await expect(main.getByTestId("marketing-kpis")).toBeVisible();
-    await expect(page.getByTestId("marketing-channels")).toBeVisible();
-    await expect(page.getByTestId("marketing-campaigns")).toBeVisible();
-    await expect(page.getByTestId("marketing-automations")).toBeVisible();
-    await expect(page.getByRole("link", { name: "Review checkouts" })).toHaveAttribute("href", "/abandoned-checkouts");
-    await expect(page.getByRole("link", { name: "Open segments" })).toHaveAttribute("href", "/segments");
+    await expect(main.getByTestId("marketing-channels")).toBeVisible();
+    await expect(main.getByTestId("marketing-campaigns")).toBeVisible();
+    await expect(main.getByTestId("marketing-automations")).toBeVisible();
+    await expect(main.getByRole("link", { name: "Review checkouts" })).toHaveAttribute("href", "/abandoned-checkouts");
+    await expect(main.getByRole("link", { name: "Open segments" })).toHaveAttribute("href", "/segments");
     await shots(page, "item12-marketing-overview");
 
     // Switch reporting preset to 7d

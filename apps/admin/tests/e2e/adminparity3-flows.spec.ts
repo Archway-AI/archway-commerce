@@ -28,12 +28,13 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     const fx = loadFixture();
     const t = tag();
     await signIn(page, fx.keys.owner);
+    const main = page.getByRole("main");
     await page.goto("/drafts/new");
-    await page.getByLabel("Customer email").fill(`nodest.${t}@example.com`);
-    await page.getByLabel("Quantity for line 1").fill("2");
-    await page.getByLabel("Shipping name").fill("Flat rate");
-    await page.getByLabel("Shipping price").fill("5.00");
-    await page.getByRole("button", { name: "Create draft order" }).click();
+    await main.getByLabel("Customer email").fill(`nodest.${t}@example.com`);
+    await main.getByLabel("Quantity for line 1").fill("2");
+    await main.getByLabel("Shipping name").fill("Flat rate");
+    await main.getByLabel("Shipping price").fill("5.00");
+    await main.getByRole("button", { name: "Create draft order" }).click();
     await expect(page).toHaveURL(/\/drafts\/[0-9a-f-]{36}$/);
     const draftId = page.url().split("/").pop()!;
     const d = (await engine(request, fx.keys.owner, fx.orgId, "get", `/draft-orders/${draftId}`)).json.draftOrder as { totals: Record<string, string>; lines: { quantity: number }[]; shippingAddress: unknown };
@@ -41,12 +42,12 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     expect(d.shippingAddress).toBeNull();
     for (const p of [page, null]) {
       if (!p) await page.reload();
-      const payment = page.getByRole("region", { name: "Payment" });
+      const payment = main.getByRole("region", { name: "Payment" });
       await expect(payment).toContainText(`Subtotal${usd(d.totals.subtotalMinor!)}`);
       await expect(payment).toContainText("Flat rate");
       await expect(payment).toContainText(usd(d.totals.shippingMinor!));
       await expect(payment).toContainText(`Total${usd(d.totals.totalMinor!)}`);
-      await expect(page.getByText("No shipping address")).toBeVisible();
+      await expect(main.getByText("No shipping address")).toBeVisible();
     }
     await shots(page, "22-draft-no-destination");
   });
@@ -59,28 +60,29 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     const id = idOf(made.json, "draftOrder", "id");
     await signIn(page, fx.keys.owner);
     await page.goto(`/drafts/${id}`);
-    const send = page.getByRole("button", { name: "Send payment link" });
+    const main = page.getByRole("main");
+    const send = main.getByRole("button", { name: "Send payment link" });
     await expect(send).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Mark as paid" })).toBeDisabled();
-    const add = page.getByRole("button", { name: "Add customer" });
+    await expect(main.getByRole("button", { name: "Mark as paid" })).toBeDisabled();
+    const add = main.getByRole("button", { name: "Add customer" });
     await expect(add).toBeDisabled();
-    await page.getByLabel("Customer email for this draft").fill(`link.${tag()}@example.com`);
+    await main.getByLabel("Customer email for this draft").fill(`link.${tag()}@example.com`);
     await expect(add).toBeEnabled();
     await shots(page, "22-draft-needs-email");
     await add.click();
     await expect(send).toBeEnabled();
     await send.click();
-    await expect(page.getByTestId("draft-completed")).toBeVisible();
-    await expect(page.getByLabel("Payment link")).toHaveValue(/^https?:\/\//);
-    await expect(page.getByRole("button", { name: "Copy payment link" })).toBeVisible();
+    await expect(main.getByTestId("draft-completed")).toBeVisible();
+    await expect(main.getByLabel("Payment link")).toHaveValue(/^https?:\/\//);
+    await expect(main.getByRole("button", { name: "Copy payment link" })).toBeVisible();
     await page.reload();
-    await expect(page.getByText("Completed").first()).toBeVisible();
-    const view = page.getByRole("link", { name: /View order #\d+/ });
+    await expect(main.getByText("Completed").first()).toBeVisible();
+    const view = main.getByRole("link", { name: /View order #\d+/ });
     await expect(view).toBeVisible();
     await shots(page, "22-draft-link-sent");
     await view.click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]{36}$/);
-    await expect(page.getByText(/Payment pending/i).first()).toBeVisible();
+    await expect(main.getByText(/Payment pending/i).first()).toBeVisible();
     await shots(page, "22-draft-link-order");
   });
 
@@ -97,18 +99,19 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     expect(made.status, JSON.stringify(made.json)).toBe(201);
     const draftId = idOf(made.json, "draftOrder", "id");
     await signIn(page, fx.keys.owner);
+    const main = page.getByRole("main");
     await page.goto(`/drafts/${draftId}`);
-    await expect(page.getByTestId("draft-detail-line").first()).toContainText("× 5");
+    await expect(main.getByTestId("draft-detail-line").first()).toContainText("× 5");
     // Draft lines omit availability before conversion.
-    await expect(page.getByTestId("draft-detail-line").first()).not.toContainText(/available/i);
-    await page.getByRole("button", { name: "Mark as paid" }).click();
-    const refusal = page.getByRole("alert").filter({ hasText: "not enough stock" });
+    await expect(main.getByTestId("draft-detail-line").first()).not.toContainText(/available/i);
+    await main.getByRole("button", { name: "Mark as paid" }).click();
+    const refusal = main.getByRole("alert").filter({ hasText: "not enough stock" });
     await expect(refusal).toContainText(`"Scarce ${t}"`);
     await expect(refusal).not.toContainText(variantId);
     await expect(page).toHaveURL(new RegExp(`/drafts/${draftId}$`));
     await shots(page, "22-draft-over-stock-refused");
     await page.reload();
-    await expect(page.getByText("Open").first()).toBeVisible();
+    await expect(main.getByText("Open").first()).toBeVisible();
   });
 
   test("convert: Mark as paid makes a paid order that reads back after reload", async ({ page, request }) => {
@@ -118,16 +121,17 @@ test.describe("ADMINPARITY3 item 22: Draft Orders", () => {
     expect(made.status).toBe(201);
     const draftId = idOf(made.json, "draftOrder", "id");
     await signIn(page, fx.keys.owner);
+    const main = page.getByRole("main");
     await page.goto(`/drafts/${draftId}`);
-    await page.getByRole("button", { name: "Mark as paid" }).click();
+    await main.getByRole("button", { name: "Mark as paid" }).click();
     await expect(page).toHaveURL(/\/orders\/[0-9a-f-]{36}$/);
     await page.reload();
-    await expect(page.getByText(/^Paid$/).first()).toBeVisible();
-    await expect(page.getByText("Timeline").first()).toBeVisible();
+    await expect(main.getByText(/^Paid$/).first()).toBeVisible();
+    await expect(main.getByText("Timeline").first()).toBeVisible();
     await shots(page, "22-draft-converted-order");
     await page.goto(`/drafts/${draftId}`);
-    await expect(page.getByText("Completed").first()).toBeVisible();
-    await expect(page.getByRole("link", { name: /View order #\d+/ })).toBeVisible();
+    await expect(main.getByText("Completed").first()).toBeVisible();
+    await expect(main.getByRole("link", { name: /View order #\d+/ })).toBeVisible();
   });
 });
 
@@ -274,11 +278,12 @@ test.describe("ADMINPARITY3 item 24: Returns", () => {
     const order = await paidFulfilledOrder(request, fx, 1);
     await signIn(page, fx.keys.owner);
     await page.goto(`/orders/${order.id}/return`);
-    await page.getByRole("checkbox").first().click();
+    const main = page.getByRole("main");
+    await main.getByRole("checkbox").first().click();
     // The engine refuses exchanges for now (src/orders/fence.ts), so none is offered; the card says why instead of a silent disabled button.
-    await expect(page.getByRole("button", { name: "Add exchange item" })).toBeDisabled();
-    await expect(page.getByTestId("exchange-note")).toHaveText("Exchanges are not available for this order yet. The returned items will be refunded.");
-    await expect(page.getByRole("button", { name: "Create return" })).toBeEnabled();
+    await expect(main.getByRole("button", { name: "Add exchange item" })).toBeDisabled();
+    await expect(main.getByTestId("exchange-note")).toHaveText("Exchanges are not available for this order yet. The returned items will be refunded.");
+    await expect(main.getByRole("button", { name: "Create return" })).toBeEnabled();
     await shots(page, "24-exchange-unavailable");
   });
 });
