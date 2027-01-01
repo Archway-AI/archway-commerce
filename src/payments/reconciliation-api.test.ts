@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID, randomUUIDv7 } from "node:crypto";
+import { createHash, randomBytes, randomUUID, randomUUIDv7 } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { adminRoutes } from "../admin/routes.ts";
+import { settleBraintreeCheckout } from "../checkout/braintree.ts";
 import { checkoutDepsFor } from "../checkout/config.ts";
 import { newCart, seedShop, testApp } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
@@ -20,18 +21,21 @@ import {
   providerOperations,
   refunds,
   shops,
+  variants,
 } from "../db/schema.ts";
 import { createKey, ROLE_PRESETS } from "../governance/keys.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import { pollPayPalOperations } from "../ops/provider-replay-worker.ts";
+import { captureAuthorizedOrder, voidAuthorizedOrder } from "../orders/capture.ts";
 import { createApp } from "../server.ts";
 import { paymentsFromSettings } from "../shop/payments.ts";
 import { settingsFromEnv } from "../shop/settings.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "./accounts.ts";
 import { braintreeGateway } from "./braintree-adapter.ts";
-import { digest } from "./braintree-operations.ts";
-import { pollBraintreeTransactions } from "./braintree-poller.ts";
+import { braintreeRefundOrderId, digest } from "./braintree-operations.ts";
+import { BRAINTREE_SETTLEMENT_DECLINED_ERROR, pollBraintreeTransactions } from "./braintree-poller.ts";
 import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
+import { applyGatewayCheckout } from "./gateway-settlement.ts";
 import { FakeBraintree } from "./fake-braintree.ts";
 import { FakePayPal } from "./fake-paypal.ts";
 import { pollGatewayOperations } from "./gateway-replay.ts";
@@ -3963,4 +3967,1137 @@ test("PG18: H4 & M3 reject cross-refund mark_failed reuse (two $20 refunds on $1
   const ppRefundView = orderDetailBody.refunds.find((r) => r.id === ppRef2Key);
   assert.equal(giftRefundView?.giftTransactionId, giftTxId);
   assert.equal(ppRefundView?.giftTransactionId, null);
+});
+
+test("PG18: P0-4 manual capture and void reconciliation enforces strict terminal outcomes, settles local order ledger/stock for order_* and provider ops, protects mark_failed, and replays idempotently", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p04_manual_auth");
+
+  async function seedAuthorizedBraintreeOrder(email: string) {
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], email);
+    const checkoutId = randomUUID();
+    const createdAt = new Date(f.now());
+    const totalMinor = 2500n;
+    const [variantRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+      .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+    const [curLevel] = await f.adminDb.select().from(inventoryLevels).where(and(
+      eq(inventoryLevels.orgId, f.shopA.orgId),
+      eq(inventoryLevels.variantId, f.shopA.B.id),
+      eq(inventoryLevels.locationId, f.shopA.locationId),
+    ));
+    await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, cart.id));
+    await f.adminDb.insert(checkouts).values({
+      orgId: f.shopA.orgId,
+      id: checkoutId,
+      cartId: cart.id,
+      cartVersion: 1,
+      status: "open",
+      captureMethod: "manual",
+      currency: "CAD",
+      subtotalMinor: totalMinor,
+      totalMinor,
+      lines: [{
+        lineId: randomUUID(),
+        variantId: f.shopA.B.id,
+        productId: variantRow.productId,
+        productTitle: "Tee",
+        variantTitle: "Large",
+        sku: null,
+        quantity: 1,
+        unitMinor: String(totalMinor),
+        discountMinor: "0",
+        requiresShipping: true,
+        attributes: [],
+        allocations: [],
+      }],
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt,
+    });
+    await f.adminDb.insert(inventoryReservations).values({
+      orgId: f.shopA.orgId,
+      id: randomUUID(),
+      checkoutId,
+      variantId: f.shopA.B.id,
+      locationId: f.shopA.locationId,
+      quantity: 1,
+      status: "active",
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt,
+    });
+    await f.adminDb.update(inventoryLevels).set({
+      reserved: curLevel.reserved + 1,
+    }).where(and(
+      eq(inventoryLevels.orgId, f.shopA.orgId),
+      eq(inventoryLevels.variantId, f.shopA.B.id),
+      eq(inventoryLevels.locationId, f.shopA.locationId),
+    ));
+
+    const sess = await f.btGateway.createSession({
+      key: `bt-man-sess-${checkoutId}`,
+      checkoutId,
+      snapshotId: checkoutId,
+      method: "embedded",
+      capture: "manual",
+      amount: { currency: "CAD", minor: totalMinor },
+      returnUrl: "https://shop.example/return",
+    }, call);
+    assert.ok(sess.ok);
+    const auth = await f.btGateway.confirm({
+      key: `bt-man-conf-${checkoutId}`,
+      sessionId: sess.value.id,
+      token: f.fakeBraintree.nonce("card"),
+    }, call);
+    assert.ok(auth.ok && auth.value.paymentId && auth.value.state === "authorized");
+    await settleBraintreeCheckout(f.adminDb, f.btRoute, auth.value, createdAt);
+    const [order] = await f.adminDb.select().from(orders).where(eq(orders.checkoutId, checkoutId));
+    assert.ok(order);
+    assert.equal(order.financialStatus, "authorized");
+    assert.equal(order.capturedMinor, 0n);
+    assert.equal(order.authorizedMinor, totalMinor);
+    return { order, checkoutId, paymentId: auth.value.paymentId };
+  }
+
+  // 1. Braintree order_capture & paired capture:
+  //    While provider is still "authorized", confirm MUST return 409 and keep order authorized!
+  const capCase = await seedAuthorizedBraintreeOrder("p04-cap@example.org");
+  f.fakeBraintree.timeoutNext = true;
+  await assert.rejects(
+    withOrg(f.shopA.orgId, () => captureAuthorizedOrder(f.appDb, f.shopA.orgId, capCase.order.id, {
+      requestId: randomUUID(),
+      actor: "owner",
+      checkout: f.deps,
+      now: new Date(f.now()),
+    })),
+    /pending reconciliation/,
+  );
+  const [orderCapOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "order_capture"),
+    eq(providerOperations.remoteId, capCase.paymentId),
+  ));
+  const [provCapOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "capture"),
+    eq(providerOperations.operationKey, orderCapOp.requestDigest),
+  ));
+  assert.ok(orderCapOp && provCapOp);
+  assert.equal(orderCapOp.state, "unknown");
+  assert.equal(provCapOp.state, "unknown");
+
+  const orderCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: orderCapOp.operationKey,
+  });
+  const provCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: provCapOp.operationKey,
+  });
+
+  // Provider still authorized -> BOTH order_capture and capture MUST reject confirm with 409!
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Try confirming capture while still authorized" }),
+  })).status, 409);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${provCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Try confirming provider capture while still authorized" }),
+  })).status, 409);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, capCase.order.id)))[0].financialStatus, "authorized");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, orderCapOp.operationKey)))[0].state, "unknown");
+
+  // Now capture succeeds at Braintree (submitted_for_settlement -> state="paid"):
+  // mark_failed MUST reject with 409, and confirm MUST settle the local order + confirm both ops + replay idempotently!
+  const submitted = await f.fakeBraintree.transaction.submitForSettlement(capCase.paymentId, "25.00");
+  assert.equal(submitted.success, true);
+
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Cannot mark captured order_capture failed" }),
+  })).status, 409);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${provCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Cannot mark captured provider capture failed" }),
+  })).status, 409);
+
+  const capConfirmKey = randomUUID();
+  const capConfirmRes = await f.requestRecon(f.shopA.orgId, `/${orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: capConfirmKey,
+    body: JSON.stringify({ resolution: "confirm", reason: "Verified capture completed at Braintree" }),
+  });
+  assert.equal(capConfirmRes.status, 200, capConfirmRes.text);
+  assert.equal(capConfirmRes.json?.state, "confirmed");
+  assert.equal(capConfirmRes.json?.resolutionStatus, "resolved");
+  assert.equal(capConfirmRes.json?.resolved, true);
+  assert.equal(capConfirmRes.json?.providerStatus, "paid");
+  assert.equal(capConfirmRes.json?.nextDueAt, null);
+
+  const [capOrderAfter] = await f.adminDb.select().from(orders).where(eq(orders.id, capCase.order.id));
+  assert.equal(capOrderAfter.financialStatus, "paid");
+  assert.equal(capOrderAfter.capturedMinor, 2500n);
+  const capTxs = await f.adminDb.select().from(paymentTransactions).where(and(
+    eq(paymentTransactions.orgId, f.shopA.orgId),
+    eq(paymentTransactions.orderId, capCase.order.id),
+    eq(paymentTransactions.kind, "capture"),
+  ));
+  assert.equal(capTxs.length, 1);
+  assert.equal(capTxs[0].status, "succeeded");
+  assert.equal(capTxs[0].amountMinor, 2500n);
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, orderCapOp.operationKey)))[0].state, "confirmed");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, provCapOp.operationKey)))[0].state, "confirmed");
+
+  // Same Idempotency-Key replays identically without duplicating payment_transactions; new key returns 409!
+  const capReplay = await f.requestRecon(f.shopA.orgId, `/${orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: capConfirmKey,
+    body: JSON.stringify({ resolution: "confirm", reason: "Verified capture completed at Braintree" }),
+  });
+  assert.equal(capReplay.status, 200);
+  assert.deepEqual(capReplay.json, capConfirmRes.json);
+  assert.equal((await f.adminDb.select().from(paymentTransactions).where(and(
+    eq(paymentTransactions.orgId, f.shopA.orgId),
+    eq(paymentTransactions.orderId, capCase.order.id),
+    eq(paymentTransactions.kind, "capture"),
+  ))).length, 1);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${orderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Already confirmed" }),
+  })).status, 409);
+
+  // 2. Braintree order_void & paired void:
+  //    - provider authorized -> confirm 409 (stays unresolved)
+  //    - provider paid -> confirm 409 (NEVER confirm void on paid payment!), mark_failed 200
+  //    - provider voided -> mark_failed 409 (void SUCCEEDED!), confirm 200 (voids order, cancels, releases inventory!)
+  const voidPaidCase = await seedAuthorizedBraintreeOrder("p04-void-paid@example.org");
+  f.fakeBraintree.timeoutNext = true;
+  await assert.rejects(
+    withOrg(f.shopA.orgId, () => voidAuthorizedOrder(f.appDb, f.shopA.orgId, voidPaidCase.order.id, {
+      requestId: randomUUID(),
+      actor: "owner",
+      checkout: f.deps,
+      now: new Date(f.now()),
+    })),
+    /pending reconciliation/,
+  );
+  const [voidPaidOrderOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "order_void"),
+    eq(providerOperations.remoteId, voidPaidCase.paymentId),
+  ));
+  const [voidPaidProvOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "void"),
+    eq(providerOperations.operationKey, voidPaidOrderOp.requestDigest),
+  ));
+  const voidPaidOrderOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: voidPaidOrderOp.operationKey,
+  });
+  const voidPaidProvOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: voidPaidProvOp.operationKey,
+  });
+
+  // Still authorized -> BOTH order_void and void refuse confirm with 409!
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${voidPaidOrderOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Try confirming order_void while authorized" }),
+  })).status, 409);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${voidPaidProvOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Try confirming void while authorized" }),
+  })).status, 409);
+
+  // Payment captured at provider (state="paid") -> confirm on order_void/void MUST be 409!
+  assert.equal((await f.fakeBraintree.transaction.submitForSettlement(voidPaidCase.paymentId, "25.00")).success, true);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${voidPaidOrderOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Try confirming order_void when payment is paid" }),
+  })).status, 409);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${voidPaidProvOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Try confirming void when payment is paid" }),
+  })).status, 409);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, voidPaidCase.order.id)))[0].financialStatus, "authorized");
+
+  // mark_failed on order_void when provider is paid SUCCEEDS (capture beat void -> void failed) and retires paired void op!
+  const voidPaidFailRes = await f.requestRecon(f.shopA.orgId, `/${voidPaidOrderOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Payment was captured; void did not succeed" }),
+  });
+  assert.equal(voidPaidFailRes.status, 200, voidPaidFailRes.text);
+  assert.equal(voidPaidFailRes.json?.state, "refused");
+  assert.equal(voidPaidFailRes.json?.resolutionStatus, "resolved");
+  assert.equal(voidPaidFailRes.json?.resolved, true);
+  assert.equal(voidPaidFailRes.json?.providerStatus, "paid");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, voidPaidProvOp.operationKey)))[0].state, "refused");
+
+  // Now real void case: provider transitions to "voided"!
+  const [levelBeforeVoid] = await f.adminDb.select().from(inventoryLevels).where(and(
+    eq(inventoryLevels.orgId, f.shopA.orgId),
+    eq(inventoryLevels.variantId, f.shopA.B.id),
+  ));
+  const voidOkCase = await seedAuthorizedBraintreeOrder("p04-void-ok@example.org");
+  f.fakeBraintree.timeoutNext = true;
+  await assert.rejects(
+    withOrg(f.shopA.orgId, () => voidAuthorizedOrder(f.appDb, f.shopA.orgId, voidOkCase.order.id, {
+      requestId: randomUUID(),
+      actor: "owner",
+      checkout: f.deps,
+      now: new Date(f.now()),
+    })),
+    /pending reconciliation/,
+  );
+  const [voidOkOrderOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "order_void"),
+    eq(providerOperations.remoteId, voidOkCase.paymentId),
+  ));
+  const [voidOkProvOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "void"),
+    eq(providerOperations.operationKey, voidOkOrderOp.requestDigest),
+  ));
+  const voidOkOrderOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: voidOkOrderOp.operationKey,
+  });
+  const voidOkProvOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: voidOkProvOp.operationKey,
+  });
+
+  // Void succeeds at Braintree:
+  assert.equal((await f.fakeBraintree.transaction.void(voidOkCase.paymentId)).success, true);
+
+  // mark_failed on voided order_void & void MUST return 409 ("voided" means void SUCCEEDED, NEVER failed!)
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${voidOkOrderOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Must reject voided on order_void mark_failed" }),
+  })).status, 409);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${voidOkProvOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Must reject voided on void mark_failed" }),
+  })).status, 409);
+
+  // confirm on order_void settles void locally: order voided + cancelled, void tx recorded, stock restocked!
+  const voidConfirmRes = await f.requestRecon(f.shopA.orgId, `/${voidOkOrderOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Verified Braintree authorization voided" }),
+  });
+  assert.equal(voidConfirmRes.status, 200, voidConfirmRes.text);
+  assert.equal(voidConfirmRes.json?.state, "confirmed");
+  assert.equal(voidConfirmRes.json?.resolutionStatus, "resolved");
+  assert.equal(voidConfirmRes.json?.resolved, true);
+  assert.equal(voidConfirmRes.json?.providerStatus, "voided");
+  assert.equal(voidConfirmRes.json?.nextDueAt, null);
+
+  const [voidOrderAfter] = await f.adminDb.select().from(orders).where(eq(orders.id, voidOkCase.order.id));
+  assert.equal(voidOrderAfter.financialStatus, "voided");
+  assert.equal(voidOrderAfter.status, "cancelled");
+  const voidTxs = await f.adminDb.select().from(paymentTransactions).where(and(
+    eq(paymentTransactions.orgId, f.shopA.orgId),
+    eq(paymentTransactions.orderId, voidOkCase.order.id),
+    eq(paymentTransactions.kind, "void"),
+  ));
+  assert.equal(voidTxs.length, 1);
+  assert.equal(voidTxs[0].status, "succeeded");
+  const [levelAfterVoid] = await f.adminDb.select().from(inventoryLevels).where(and(
+    eq(inventoryLevels.orgId, f.shopA.orgId),
+    eq(inventoryLevels.variantId, f.shopA.B.id),
+    eq(inventoryLevels.locationId, f.shopA.locationId),
+  ));
+  assert.equal(levelAfterVoid.committed, levelBeforeVoid.committed, "void settlement must release committed inventory");
+  assert.equal(levelAfterVoid.reserved, levelBeforeVoid.reserved, "void settlement must leave no stale reserved inventory");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, voidOkOrderOp.operationKey)))[0].state, "confirmed");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, voidOkProvOp.operationKey)))[0].state, "confirmed");
+
+  // 3. Standalone provider-level capture op (no order_capture row) & PayPal order_capture (authId -> captureId transition):
+  const standaloneCapCase = await seedAuthorizedBraintreeOrder("p04-standalone-cap@example.org");
+  const standaloneCapKey = `bt-standalone-cap-${randomUUID()}`;
+  const standaloneCapDigest = digest(["bt-cap", standaloneCapKey]);
+  await f.adminDb.insert(paymentSnapshots).values({
+    orgId: f.shopA.orgId,
+    id: standaloneCapDigest.slice(0, 32),
+    money: { checkoutId: standaloneCapCase.checkoutId, minor: "2500", currency: "CAD", scope: `payment:${standaloneCapCase.paymentId}` },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: new Date(f.now()),
+  });
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: standaloneCapKey,
+    operation: "capture",
+    requestDigest: standaloneCapDigest,
+    state: "unknown",
+    remoteId: null,
+    createdAt: new Date(f.now()),
+    updatedAt: new Date(f.now()),
+  });
+  const standaloneCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: standaloneCapKey,
+  });
+  // Still authorized -> 409; once submitted -> 200 and settles local order!
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${standaloneCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Standalone capture while still authorized" }),
+  })).status, 409);
+  assert.equal((await f.fakeBraintree.transaction.submitForSettlement(standaloneCapCase.paymentId, "25.00")).success, true);
+  const standaloneCapRes = await f.requestRecon(f.shopA.orgId, `/${standaloneCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Standalone provider capture verified" }),
+  });
+  assert.equal(standaloneCapRes.status, 200, standaloneCapRes.text);
+  assert.equal(standaloneCapRes.json?.resolved, true);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, standaloneCapCase.order.id)))[0].financialStatus, "paid");
+
+  // PayPal manual authorization order_capture (auth A... -> capture C...):
+  const ppGw = f.makePayPalGateway();
+  const ppCart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], "p04-pp-man@example.org");
+  const ppChkId = randomUUID();
+  const ppCreatedAt = new Date(f.now());
+  const [ppVariantRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+    .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+  const [ppCurLevel] = await f.adminDb.select().from(inventoryLevels).where(and(
+    eq(inventoryLevels.orgId, f.shopA.orgId),
+    eq(inventoryLevels.variantId, f.shopA.B.id),
+    eq(inventoryLevels.locationId, f.shopA.locationId),
+  ));
+  await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, ppCart.id));
+  await f.adminDb.insert(checkouts).values({
+    orgId: f.shopA.orgId,
+    id: ppChkId,
+    cartId: ppCart.id,
+    cartVersion: 1,
+    status: "open",
+    captureMethod: "manual",
+    currency: "CAD",
+    subtotalMinor: 2500n,
+    totalMinor: 2500n,
+    lines: [{
+      lineId: randomUUID(),
+      variantId: f.shopA.B.id,
+      productId: ppVariantRow.productId,
+      productTitle: "Tee",
+      variantTitle: "Large",
+      sku: null,
+      quantity: 1,
+      unitMinor: "2500",
+      discountMinor: "0",
+      requiresShipping: false,
+      attributes: [],
+      allocations: [],
+    }],
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    expiresAt: new Date(f.now() + 3600_000),
+    createdAt: ppCreatedAt,
+  });
+  await f.adminDb.insert(inventoryReservations).values({
+    orgId: f.shopA.orgId,
+    id: randomUUID(),
+    checkoutId: ppChkId,
+    variantId: f.shopA.B.id,
+    locationId: f.shopA.locationId,
+    quantity: 1,
+    status: "active",
+    expiresAt: new Date(f.now() + 3600_000),
+    createdAt: ppCreatedAt,
+  });
+  await f.adminDb.update(inventoryLevels).set({
+    reserved: ppCurLevel.reserved + 1,
+  }).where(and(
+    eq(inventoryLevels.orgId, f.shopA.orgId),
+    eq(inventoryLevels.variantId, f.shopA.B.id),
+    eq(inventoryLevels.locationId, f.shopA.locationId),
+  ));
+  const ppSess = await ppGw.createSession({
+    key: `pp-man-sess-${ppChkId}`,
+    checkoutId: ppChkId,
+    snapshotId: ppChkId,
+    method: "paypal",
+    capture: "manual",
+    amount: { currency: "CAD", minor: 2500n },
+    returnUrl: "https://shop.example/return",
+    shippingRequired: false,
+  }, call);
+  assert.ok(ppSess.ok);
+  await f.adminDb.update(checkouts).set({ providerSessionId: ppSess.value.id }).where(eq(checkouts.id, ppChkId));
+  f.fakePayPal.approve(ppSess.value.id);
+  const ppAuth = await ppGw.confirm({ key: `paypal_confirm_${ppChkId}`, sessionId: ppSess.value.id, token: ppSess.value.id }, call);
+  assert.ok(ppAuth.ok && ppAuth.value.paymentId && ppAuth.value.state === "authorized");
+  await f.adminDb.transaction((tx) => applyGatewayCheckout(tx, f.ppRoute, ppAuth.value, ppCreatedAt, { shippingVerified: true }));
+  const [ppManOrder] = await f.adminDb.select().from(orders).where(eq(orders.checkoutId, ppChkId));
+  assert.ok(ppManOrder && ppManOrder.financialStatus === "authorized");
+
+  const ppCapReqId = randomUUID();
+  const ppOrderCapKey = `order:${ppManOrder.id}:${ppCapReqId}:2500`;
+  const ppOrderCapDigest = createHash("sha256").update([f.shopA.orgId, "order_capture", ppOrderCapKey, ppAuth.value.paymentId].join("/")).digest("hex");
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppOrderCapKey,
+    operation: "order_capture",
+    requestDigest: ppOrderCapDigest,
+    remoteId: ppAuth.value.paymentId,
+    state: "unknown",
+    createdAt: ppCreatedAt,
+    updatedAt: ppCreatedAt,
+  });
+  const ppOrderCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppOrderCapKey,
+  });
+  // While PayPal auth is still CREATED (authorized), confirm MUST return 409!
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${ppOrderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "PayPal auth still authorized" }),
+  })).status, 409);
+
+  // Capture at PayPal (auth A... -> capture C...) -> confirm on order_capture settles order locally!
+  const ppCaptured = await ppGw.capture({
+    key: ppOrderCapDigest,
+    paymentId: ppAuth.value.paymentId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.ok(ppCaptured.ok && ppCaptured.value.chargeId);
+  const ppCapConfirmRes = await f.requestRecon(f.shopA.orgId, `/${ppOrderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Verified PayPal capture completed" }),
+  });
+  assert.equal(ppCapConfirmRes.status, 200, ppCapConfirmRes.text);
+  assert.equal(ppCapConfirmRes.json?.resolved, true);
+  assert.equal(ppCapConfirmRes.json?.providerReferenceId, ppCaptured.value.chargeId);
+  const [ppManOrderAfter] = await f.adminDb.select().from(orders).where(eq(orders.id, ppManOrder.id));
+  assert.equal(ppManOrderAfter.financialStatus, "paid");
+  assert.equal(ppManOrderAfter.capturedMinor, 2500n);
+  assert.equal(ppManOrderAfter.providerChargeId, ppCaptured.value.chargeId);
+
+  // 4. mark_failed on timed-out order_capture while still authorized marks BOTH ops refused and leaves order authorized!
+  const failAuthCase = await seedAuthorizedBraintreeOrder("p04-fail-auth@example.org");
+  f.fakeBraintree.timeoutNext = true;
+  await assert.rejects(
+    withOrg(f.shopA.orgId, () => captureAuthorizedOrder(f.appDb, f.shopA.orgId, failAuthCase.order.id, {
+      requestId: randomUUID(),
+      actor: "owner",
+      checkout: f.deps,
+      now: new Date(f.now()),
+    })),
+    /pending reconciliation/,
+  );
+  const [failAuthOrderOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "order_capture"),
+    eq(providerOperations.remoteId, failAuthCase.paymentId),
+  ));
+  const [failAuthProvOp] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operation, "capture"),
+    eq(providerOperations.operationKey, failAuthOrderOp.requestDigest),
+  ));
+  const failAuthOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: failAuthOrderOp.operationKey,
+  });
+  const markFailAuthRes = await f.requestRecon(f.shopA.orgId, `/${failAuthOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Verified capture never executed; authorization remains open" }),
+  });
+  assert.equal(markFailAuthRes.status, 200, markFailAuthRes.text);
+  assert.equal(markFailAuthRes.json?.state, "refused");
+  assert.equal(markFailAuthRes.json?.resolved, true);
+  assert.equal(markFailAuthRes.json?.providerStatus, "authorized");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, failAuthOrderOp.operationKey)))[0].state, "refused");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, failAuthProvOp.operationKey)))[0].state, "refused");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, failAuthCase.order.id)))[0].financialStatus, "authorized");
+});
+
+test("PG18: P0-5 direct external_refund reconciliation enforces operation-specific correlation attribution on both confirm and mark_failed for PayPal and Braintree", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p05_direct_refund");
+
+  const tokRes = await f.fakePayPal.fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+    method: "POST",
+    headers: { authorization: "Basic " + Buffer.from("platform:test-only").toString("base64"), "content-type": "application/x-www-form-urlencoded" },
+    body: "grant_type=client_credentials",
+  });
+  const ppToken = (await tokRes.json() as { access_token: string }).access_token;
+  const ppAssertion = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url") + "."
+    + Buffer.from(JSON.stringify({ iss: "platform", payer_id: "PP_RECON_SELLER" })).toString("base64url") + ".";
+
+  const createPayPalRefund = async (captureId: string, value: string, status: "COMPLETED" | "FAILED", customId?: string) => {
+    f.fakePayPal.nextRefundStatus = status;
+    const res = await f.fakePayPal.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${captureId}/refund`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ppToken}`,
+        "paypal-auth-assertion": ppAssertion,
+        "paypal-request-id": "pp-p05-" + randomUUID(),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        amount: { currency_code: "CAD", value },
+        ...(customId !== undefined ? { custom_id: customId } : {}),
+      }),
+    });
+    assert.equal(res.status, 201);
+    return (await res.json() as { id: string }).id;
+  };
+
+  // --- PayPal direct external_refund (rf_...) ---
+  const ppOrder1 = await f.placePayPalOrder(10_000n);
+  const ppOrder2 = await f.placePayPalOrder(10_000n);
+
+  const ppUnboundConfirmId = randomUUID();
+  const ppUnboundFailId = randomUUID();
+  const ppBoundMismatchId = randomUUID();
+  await f.adminDb.insert(refunds).values([
+    {
+      orgId: f.shopA.orgId,
+      id: ppUnboundConfirmId,
+      orderId: ppOrder1.orderId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      providerPaymentId: ppOrder1.paymentId,
+      providerRefundId: null,
+      status: "pending",
+      amountMinor: 500n,
+      createdAt: new Date(f.now()),
+    },
+    {
+      orgId: f.shopA.orgId,
+      id: ppUnboundFailId,
+      orderId: ppOrder1.orderId,
+      paymentProvider: "paypal",
+      providerAccountId: f.ppRoute.accountId,
+      merchantAccountId: f.ppRoute.merchantAccountId,
+      providerPaymentId: ppOrder1.paymentId,
+      providerRefundId: null,
+      status: "pending",
+      amountMinor: 500n,
+      createdAt: new Date(f.now()),
+    },
+  ]);
+
+  const ppUnrelatedOk = await createPayPalRefund(ppOrder1.captureId, "5.00", "COMPLETED", paypalRefundAttemptCustomId(randomUUID(), 1));
+  const ppUnrelatedFail = await createPayPalRefund(ppOrder1.captureId, "5.00", "FAILED", paypalRefundAttemptCustomId(randomUUID(), 1));
+  const ppMissingTagOk = await createPayPalRefund(ppOrder1.captureId, "5.00", "COMPLETED");
+  const ppMissingTagFail = await createPayPalRefund(ppOrder1.captureId, "5.00", "FAILED");
+  const ppWrongParentOk = await createPayPalRefund(ppOrder2.captureId, "5.00", "COMPLETED", paypalRefundAttemptCustomId(ppUnboundConfirmId, 1));
+  const ppWrongParentFail = await createPayPalRefund(ppOrder2.captureId, "5.00", "FAILED", paypalRefundAttemptCustomId(ppUnboundFailId, 1));
+  const ppMatchingOk = await createPayPalRefund(ppOrder1.captureId, "5.00", "COMPLETED", paypalRefundAttemptCustomId(ppUnboundConfirmId, 1));
+  const ppMatchingFail = await createPayPalRefund(ppOrder1.captureId, "5.00", "FAILED", paypalRefundAttemptCustomId(ppUnboundFailId, 1));
+
+  const ppConfirmOpId = encodeOperationId({ kind: "refund", refundId: ppUnboundConfirmId });
+  const ppFailOpId = encodeOperationId({ kind: "refund", refundId: ppUnboundFailId });
+
+  for (const badRef of [ppUnrelatedOk, ppMissingTagOk, ppWrongParentOk]) {
+    const res = await f.requestRecon(f.shopA.orgId, `/${ppConfirmOpId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({ resolution: "confirm", providerReferenceId: badRef, reason: "Unattributed PayPal refund" }),
+    });
+    assert.equal(res.status, 409, `PayPal unbound confirm must reject ${badRef}: ${res.text}`);
+  }
+  for (const badRef of [ppUnrelatedFail, ppMissingTagFail, ppWrongParentFail]) {
+    const res = await f.requestRecon(f.shopA.orgId, `/${ppFailOpId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({ resolution: "mark_failed", providerReferenceId: badRef, reason: "Unattributed PayPal failure" }),
+    });
+    assert.equal(res.status, 409, `PayPal unbound mark_failed must reject ${badRef}: ${res.text}`);
+  }
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, ppUnboundConfirmId)))[0].providerRefundId, null);
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, ppUnboundFailId)))[0].providerRefundId, null);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrder1.orderId)))[0].refundedMinor, 0n);
+
+  // Already-bound PayPal refund with explicitly contradicting custom_id is ALSO rejected!
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: ppBoundMismatchId,
+    orderId: ppOrder1.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppOrder1.paymentId,
+    providerRefundId: ppUnrelatedOk,
+    status: "pending",
+    amountMinor: 500n,
+    createdAt: new Date(f.now()),
+  });
+  const ppBoundMismatchOpId = encodeOperationId({ kind: "refund", refundId: ppBoundMismatchId });
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${ppBoundMismatchOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Contradicting tag on bound PayPal refund" }),
+  })).status, 409);
+
+  // Matching PayPal correlation tag succeeds on BOTH confirm AND mark_failed!
+  const ppConfirmGood = await f.requestRecon(f.shopA.orgId, `/${ppConfirmOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", providerReferenceId: ppMatchingOk, reason: "Verified correlated PayPal refund" }),
+  });
+  assert.equal(ppConfirmGood.status, 200, ppConfirmGood.text);
+  const [ppConfirmRow] = await f.adminDb.select().from(refunds).where(eq(refunds.id, ppUnboundConfirmId));
+  assert.equal(ppConfirmRow.status, "succeeded");
+  assert.equal(ppConfirmRow.providerRefundId, ppMatchingOk);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppOrder1.orderId)))[0].refundedMinor, 500n);
+
+  const ppFailGood = await f.requestRecon(f.shopA.orgId, `/${ppFailOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", providerReferenceId: ppMatchingFail, reason: "Verified correlated failed PayPal refund" }),
+  });
+  assert.equal(ppFailGood.status, 200, ppFailGood.text);
+  const [ppFailRow] = await f.adminDb.select().from(refunds).where(eq(refunds.id, ppUnboundFailId));
+  assert.equal(ppFailRow.status, "failed");
+  assert.equal(ppFailRow.providerRefundId, ppMatchingFail);
+
+  // --- Braintree direct external_refund (rf_...) ---
+  const btOrder1 = await f.placeBraintreeOrder(10_000n);
+  const btOrder2 = await f.placeBraintreeOrder(10_000n);
+  const createBtRefund = async (paymentId: string, amount: string, terminal: "settled" | "settlement_declined", orderId?: string) => {
+    const res = await f.fakeBraintree.transaction.refund(paymentId, orderId ? { amount, orderId } : amount);
+    assert.equal(res.success, true);
+    const tx = res.transaction!;
+    if (terminal === "settled") f.fakeBraintree.settle(tx.id);
+    else f.fakeBraintree.transactions.get(tx.id)!.status = "settlement_declined";
+    return tx.id;
+  };
+
+  const btUnboundConfirmId = randomUUID();
+  const btUnboundFailId = randomUUID();
+  const btBoundMismatchId = randomUUID();
+  await f.adminDb.insert(refunds).values([
+    {
+      orgId: f.shopA.orgId,
+      id: btUnboundConfirmId,
+      orderId: btOrder1.orderId,
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      providerPaymentId: btOrder1.paymentId,
+      providerRefundId: null,
+      status: "pending",
+      amountMinor: 500n,
+      createdAt: new Date(f.now()),
+    },
+    {
+      orgId: f.shopA.orgId,
+      id: btUnboundFailId,
+      orderId: btOrder1.orderId,
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      providerPaymentId: btOrder1.paymentId,
+      providerRefundId: null,
+      status: "pending",
+      amountMinor: 500n,
+      createdAt: new Date(f.now()),
+    },
+  ]);
+
+  const btUnrelatedOk = await createBtRefund(btOrder1.paymentId, "5.00", "settled", braintreeRefundOrderId(randomUUID()));
+  const btUnrelatedFail = await createBtRefund(btOrder1.paymentId, "5.00", "settlement_declined", braintreeRefundOrderId(randomUUID()));
+  const btMissingTagOk = await createBtRefund(btOrder1.paymentId, "5.00", "settled");
+  const btMissingTagFail = await createBtRefund(btOrder1.paymentId, "5.00", "settlement_declined");
+  const btWrongParentOk = await createBtRefund(btOrder2.paymentId, "5.00", "settled", braintreeRefundOrderId(btUnboundConfirmId));
+  const btWrongParentFail = await createBtRefund(btOrder2.paymentId, "5.00", "settlement_declined", braintreeRefundOrderId(btUnboundFailId));
+  const btMatchingOk = await createBtRefund(btOrder1.paymentId, "5.00", "settled", braintreeRefundOrderId(btUnboundConfirmId));
+  const btMatchingFail = await createBtRefund(btOrder1.paymentId, "5.00", "settlement_declined", braintreeRefundOrderId(btUnboundFailId));
+
+  const btConfirmOpId = encodeOperationId({ kind: "refund", refundId: btUnboundConfirmId });
+  const btFailOpId = encodeOperationId({ kind: "refund", refundId: btUnboundFailId });
+
+  for (const badRef of [btUnrelatedOk, btMissingTagOk, btWrongParentOk]) {
+    const res = await f.requestRecon(f.shopA.orgId, `/${btConfirmOpId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({ resolution: "confirm", providerReferenceId: badRef, reason: "Unattributed Braintree refund" }),
+    });
+    assert.equal(res.status, 409, `Braintree unbound confirm must reject ${badRef}: ${res.text}`);
+  }
+  for (const badRef of [btUnrelatedFail, btMissingTagFail, btWrongParentFail]) {
+    const res = await f.requestRecon(f.shopA.orgId, `/${btFailOpId}/resolve`, {
+      method: "POST",
+      token: f.ownerAKey,
+      idempotencyKey: randomUUID(),
+      body: JSON.stringify({ resolution: "mark_failed", providerReferenceId: badRef, reason: "Unattributed Braintree failure" }),
+    });
+    assert.equal(res.status, 409, `Braintree unbound mark_failed must reject ${badRef}: ${res.text}`);
+  }
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, btUnboundConfirmId)))[0].providerRefundId, null);
+  assert.equal((await f.adminDb.select().from(refunds).where(eq(refunds.id, btUnboundFailId)))[0].providerRefundId, null);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, btOrder1.orderId)))[0].refundedMinor, 0n);
+
+  // Already-bound Braintree refund with contradicting orderId is ALSO rejected!
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: btBoundMismatchId,
+    orderId: btOrder1.orderId,
+    paymentProvider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    providerPaymentId: btOrder1.paymentId,
+    providerRefundId: btUnrelatedOk,
+    status: "pending",
+    amountMinor: 500n,
+    createdAt: new Date(f.now()),
+  });
+  const btBoundMismatchOpId = encodeOperationId({ kind: "refund", refundId: btBoundMismatchId });
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${btBoundMismatchOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Contradicting tag on bound Braintree refund" }),
+  })).status, 409);
+
+  // Matching Braintree correlation tag succeeds on BOTH confirm AND mark_failed!
+  const btConfirmGood = await f.requestRecon(f.shopA.orgId, `/${btConfirmOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", providerReferenceId: btMatchingOk, reason: "Verified correlated Braintree refund" }),
+  });
+  assert.equal(btConfirmGood.status, 200, btConfirmGood.text);
+  const [btConfirmRow] = await f.adminDb.select().from(refunds).where(eq(refunds.id, btUnboundConfirmId));
+  assert.equal(btConfirmRow.status, "succeeded");
+  assert.equal(btConfirmRow.providerRefundId, btMatchingOk);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, btOrder1.orderId)))[0].refundedMinor, 500n);
+
+  const btFailGood = await f.requestRecon(f.shopA.orgId, `/${btFailOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", providerReferenceId: btMatchingFail, reason: "Verified correlated failed Braintree refund" }),
+  });
+  assert.equal(btFailGood.status, 200, btFailGood.text);
+  const [btFailRow] = await f.adminDb.select().from(refunds).where(eq(refunds.id, btUnboundFailId));
+  assert.equal(btFailRow.status, "failed");
+  assert.equal(btFailRow.providerRefundId, btMatchingFail);
+});
+
+test("PG18: P1-3 Braintree submitted_for_settlement stays visible in reconciliation queue, counts, and pagination after confirm until poller sees settled or escalates settlement_declined", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_p13_bt_settlement_queue");
+
+  async function seedTimedOutBraintreeSubmittedCheckout(email: string) {
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], email);
+    const checkoutId = randomUUID();
+    const createdAt = new Date(f.now());
+    const [variantRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+      .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+    const [curLevel] = await f.adminDb.select().from(inventoryLevels).where(and(
+      eq(inventoryLevels.orgId, f.shopA.orgId),
+      eq(inventoryLevels.variantId, f.shopA.B.id),
+      eq(inventoryLevels.locationId, f.shopA.locationId),
+    ));
+    await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, cart.id));
+    await f.adminDb.insert(checkouts).values({
+      orgId: f.shopA.orgId,
+      id: checkoutId,
+      cartId: cart.id,
+      cartVersion: 1,
+      status: "open",
+      currency: "CAD",
+      subtotalMinor: 2500n,
+      totalMinor: 2500n,
+      lines: [{
+        lineId: randomUUID(),
+        variantId: f.shopA.B.id,
+        productId: variantRow.productId,
+        productTitle: "Tee",
+        variantTitle: "Large",
+        sku: null,
+        quantity: 1,
+        unitMinor: "2500",
+        discountMinor: "0",
+        requiresShipping: true,
+        attributes: [],
+        allocations: [],
+      }],
+      paymentProvider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt,
+    });
+    await f.adminDb.insert(inventoryReservations).values({
+      orgId: f.shopA.orgId,
+      id: randomUUID(),
+      checkoutId,
+      variantId: f.shopA.B.id,
+      locationId: f.shopA.locationId,
+      quantity: 1,
+      status: "active",
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt,
+    });
+    await f.adminDb.update(inventoryLevels).set({
+      reserved: curLevel.reserved + 1,
+    }).where(and(
+      eq(inventoryLevels.orgId, f.shopA.orgId),
+      eq(inventoryLevels.variantId, f.shopA.B.id),
+      eq(inventoryLevels.locationId, f.shopA.locationId),
+    ));
+    const sess = await f.btGateway.createSession({
+      key: `bt-p13-sess-${checkoutId}`,
+      checkoutId,
+      snapshotId: checkoutId,
+      method: "embedded",
+      capture: "auto",
+      amount: { currency: "CAD", minor: 2500n },
+      returnUrl: "https://shop.example/return",
+    }, call);
+    assert.ok(sess.ok);
+    const confirmKey = `bt-p13-conf-${checkoutId}`;
+    f.fakeBraintree.loseNextResponse = true;
+    const lostConfirm = await f.btGateway.confirm({
+      key: confirmKey,
+      sessionId: sess.value.id,
+      token: f.fakeBraintree.nonce("card"),
+    }, call);
+    assert.equal(lostConfirm.ok, false);
+    const tx = [...f.fakeBraintree.transactions.values()].find((item) => item.orderId === confirmKey)!;
+    assert.equal(tx.status, "submitted_for_settlement");
+    const opId = encodeOperationId({
+      kind: "op",
+      provider: "braintree",
+      providerAccountId: f.btRoute.accountId,
+      merchantAccountId: f.btRoute.merchantAccountId,
+      operationKey: confirmKey,
+    });
+    return { checkoutId, confirmKey, opId, txId: tx.id };
+  }
+
+  // Scenario A: submitted_for_settlement -> confirm -> stays in queue + counts + pagination -> poller settles -> leaves queue!
+  const settleCase = await seedTimedOutBraintreeSubmittedCheckout("p13-settle@example.org");
+  const resolveSettle = await f.requestRecon(f.shopA.orgId, `/${settleCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Recover submitted Braintree sale" }),
+  });
+  assert.equal(resolveSettle.status, 200, resolveSettle.text);
+  assert.equal(resolveSettle.json?.state, "reconciling");
+  assert.equal(resolveSettle.json?.resolutionStatus, "provider_pending");
+  assert.equal(resolveSettle.json?.resolved, false);
+  assert.equal(resolveSettle.json?.providerStatus, "submitted_for_settlement");
+  assert.ok(typeof resolveSettle.json?.nextDueAt === "string");
+
+  const [placedOrder] = await f.adminDb.select().from(orders).where(eq(orders.checkoutId, settleCase.checkoutId));
+  assert.ok(placedOrder, "order must already exist after Braintree confirm resolution");
+  assert.equal(placedOrder.financialStatus, "paid");
+
+  // Reload queue: confirmed payment with existing order and nextDueAt != null MUST stay visible!
+  const queueAfterConfirm = (await f.requestRecon(f.shopA.orgId, "?provider=braintree", {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(queueAfterConfirm.counts.total, 1);
+  assert.equal(queueAfterConfirm.counts.reconciling, 1);
+  assert.equal(queueAfterConfirm.counts.needsManualResolution, 0);
+  assert.equal(queueAfterConfirm.counts.unsettledConfirmed, 0);
+  assert.equal(queueAfterConfirm.items.length, 1);
+  assert.equal(queueAfterConfirm.items[0].operationId, settleCase.opId);
+  assert.equal(queueAfterConfirm.items[0].state, "reconciling");
+  assert.equal(queueAfterConfirm.items[0].reason, "pending_provider_settlement");
+  assert.equal(queueAfterConfirm.items[0].orderId, placedOrder.id);
+
+  // Pagination across multiple items with limit=1 preserves exact counts and surfaces the pending Braintree item cleanly.
+  const extraManualKey = `bt-p13-manual-${randomUUID()}`;
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.shopA.orgId,
+    paymentProvider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: extraManualKey,
+    operation: "refund",
+    requestDigest: digest(["p13-manual", extraManualKey]),
+    state: "unknown",
+    lastErrorCode: "manual_review",
+    nextDueAt: null,
+    createdAt: new Date(f.now() - 10_000),
+    updatedAt: new Date(f.now() - 10_000),
+  });
+  const page1 = (await f.requestRecon(f.shopA.orgId, "?provider=braintree&limit=1", {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(page1.counts.total, 2);
+  assert.equal(page1.counts.needsManualResolution, 1);
+  assert.equal(page1.counts.reconciling, 1);
+  assert.equal(page1.items.length, 1);
+  assert.ok(page1.nextCursor);
+  const page2 = (await f.requestRecon(f.shopA.orgId, `?provider=braintree&limit=1&cursor=${encodeURIComponent(page1.nextCursor!)}`, {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(page2.counts.total, 2);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0].operationId, settleCase.opId);
+  assert.equal(page2.nextCursor, null);
+  await f.adminDb.delete(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, extraManualKey),
+  ));
+
+  // Polling while still submitted_for_settlement keeps it in queue!
+  await pollBraintreeTransactions(f.appDb, f.btGateway, f.shopA.orgId, new Date(Date.now() + 60_000));
+  const queueStillPending = (await f.requestRecon(f.shopA.orgId, "?provider=braintree", {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(queueStillPending.counts.total, 1);
+  assert.equal(queueStillPending.counts.reconciling, 1);
+
+  // Settle in Braintree -> poller clears nextDueAt -> leaves queue, counts drop to 0!
+  f.fakeBraintree.settle(settleCase.txId);
+  await pollBraintreeTransactions(f.appDb, f.btGateway, f.shopA.orgId, new Date(Date.now() + 10 * 60_000));
+  const [settledOpRow] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, settleCase.confirmKey));
+  assert.equal(settledOpRow.state, "confirmed");
+  assert.equal(settledOpRow.nextDueAt, null);
+  const queueAfterSettled = (await f.requestRecon(f.shopA.orgId, "?provider=braintree", {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(queueAfterSettled.counts.total, 0);
+  assert.equal(queueAfterSettled.counts.reconciling, 0);
+  assert.deepEqual(queueAfterSettled.items, []);
+
+  // Scenario B: submitted_for_settlement -> confirm -> poller sees settlement_declined -> flags order & escalates to needs_manual_resolution!
+  const declineCase = await seedTimedOutBraintreeSubmittedCheckout("p13-decline@example.org");
+  const resolveDecline = await f.requestRecon(f.shopA.orgId, `/${declineCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Recover Braintree sale that later declines settlement" }),
+  });
+  assert.equal(resolveDecline.status, 200, resolveDecline.text);
+  assert.equal(resolveDecline.json?.resolutionStatus, "provider_pending");
+  assert.equal(resolveDecline.json?.resolved, false);
+
+  f.fakeBraintree.transactions.get(declineCase.txId)!.status = "settlement_declined";
+  await pollBraintreeTransactions(f.appDb, f.btGateway, f.shopA.orgId, new Date(Date.now() + 60_000));
+
+  const [declinedOrder] = await f.adminDb.select().from(orders).where(eq(orders.checkoutId, declineCase.checkoutId));
+  assert.match(declinedOrder.attentionReason ?? "", /settlement_declined/);
+  const [declinedOpRow] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, declineCase.confirmKey));
+  assert.equal(declinedOpRow.state, "unknown");
+  assert.equal(declinedOpRow.nextDueAt, null);
+  assert.equal(declinedOpRow.lastErrorCode, BRAINTREE_SETTLEMENT_DECLINED_ERROR);
+
+  const queueAfterDecline = (await f.requestRecon(f.shopA.orgId, "?provider=braintree", {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(queueAfterDecline.counts.total, 1);
+  assert.equal(queueAfterDecline.counts.reconciling, 0);
+  assert.equal(queueAfterDecline.counts.needsManualResolution, 1);
+  assert.equal(queueAfterDecline.items[0].operationId, declineCase.opId);
+  assert.equal(queueAfterDecline.items[0].state, "needs_manual_resolution");
+  assert.equal(queueAfterDecline.items[0].reason, BRAINTREE_SETTLEMENT_DECLINED_ERROR);
+
+  // Subsequent poll does NOT re-poll or clear the escalated settlement_declined item!
+  assert.equal(await pollBraintreeTransactions(f.appDb, f.btGateway, f.shopA.orgId, new Date(Date.now() + 10 * 60_000)), 0);
+
+  // Operator closes the escalated item via mark_failed -> queue drops to 0!
+  const closeDecline = await f.requestRecon(f.shopA.orgId, `/${declineCase.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Braintree settlement_declined reviewed and closed" }),
+  });
+  assert.equal(closeDecline.status, 200, closeDecline.text);
+  assert.equal(closeDecline.json?.state, "refused");
+  assert.equal(closeDecline.json?.resolutionStatus, "resolved");
+  assert.equal(closeDecline.json?.resolved, true);
+  assert.equal(closeDecline.json?.providerStatus, "declined");
+  const queueAfterClose = (await f.requestRecon(f.shopA.orgId, "?provider=braintree", {
+    method: "GET",
+    token: f.ownerAKey,
+  })).json as unknown as ReconciliationListResponse;
+  assert.equal(queueAfterClose.counts.total, 0);
+  assert.deepEqual(queueAfterClose.items, []);
 });

@@ -22,6 +22,8 @@ import {
   reversalClaimKey,
 } from "./paypal-adapter.ts";
 
+export const BRAINTREE_SETTLEMENT_DECLINED_ERROR = "settlement_declined";
+
 const options = { timeoutMs: 10_000, retries: 1 } as const;
 const interval = 5 * 60_000;
 const escalation = 15 * 60_000;
@@ -200,6 +202,7 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
             isNull(ops.lastErrorCode),
             notInArray(ops.lastErrorCode, [
               BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+              BRAINTREE_SETTLEMENT_DECLINED_ERROR,
               RECONCILED_REFUND_FAILED_ERROR,
               LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
             ]),
@@ -612,6 +615,7 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
         }
         const { payment, status } = response.value;
         const failed = ["declined", "voided", "expired"].includes(payment.state);
+        let bookedOrderDeclined = false;
         if (failed) {
           await db.transaction(async (tx) => {
             const [order] = await tx
@@ -627,7 +631,8 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
                 ),
               )
               .for("update");
-            if (order && order.capturedMinor > 0n) {
+            if (order && (order.capturedMinor > 0n || status === "settlement_declined")) {
+              bookedOrderDeclined = true;
               const prefix = "Braintree settlement requires review";
               await editFlag(tx, order, (current) => withSegment(current, prefix, prefix + " (" + status + ")"), now);
             }
@@ -655,7 +660,18 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
         }
         await db
           .update(ops)
-          .set({ updatedAt: now, nextDueAt: failed || status === "settled" ? null : nextDueAt, lastErrorCode: failed ? "declined" : null })
+          .set(
+            bookedOrderDeclined
+              ? {
+                state: "unknown",
+                updatedAt: now,
+                nextDueAt: null,
+                lastErrorCode: status === "settlement_declined" ? BRAINTREE_SETTLEMENT_DECLINED_ERROR : "manual_review",
+              }
+              : status === "settled"
+                ? { state: "confirmed", updatedAt: now, nextDueAt: null, lastErrorCode: null }
+                : { updatedAt: now, nextDueAt: failed ? null : nextDueAt, lastErrorCode: failed ? "declined" : null },
+          )
           .where(where);
       } catch {
         logger.warn("braintree.poll_failed", {

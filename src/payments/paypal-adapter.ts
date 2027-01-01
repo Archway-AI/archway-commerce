@@ -46,10 +46,13 @@ export type ResolveAmbiguousPayPalRefundInput = {
   actor: string;
   reason?: string;
 };
+export type RetrievedPayPalRefund = Refund & {
+  readonly correlationTag: string | null;
+};
 export type PayPalGateway = Omit<PaymentGatewayPort, "route" | "finance"> & {
   readonly route: PayPalRoute;
   readonly finance: ProviderFinancePort;
-  retrieveRefund(refundId: string, captureId: string, expectedAmount: Amount, o: CallOptions): Result<Refund | null>;
+  retrieveRefund(refundId: string, captureId: string, expectedAmount: Amount, o: CallOptions): Result<RetrievedPayPalRefund | null>;
   resolveAmbiguousRefund(input: ResolveAmbiguousPayPalRefundInput, o: CallOptions): Result<Refund>;
 };
 export function isPayPalGateway(g: PaymentGatewayPort): g is PayPalGateway {
@@ -453,6 +456,14 @@ const paypalRefundCustomId = (operationKey: string) =>
   `rf_${digest(["paypal:refund", operationKey]).slice(0, 32)}`;
 export const paypalRefundAttemptCustomId = (operationKey: string, attempt: number) =>
   paypalRefundCustomId(paypalRefundAttemptWireKey(operationKey, attempt));
+export function isPayPalRefundCorrelationTagForKey(tag: string, operationKey: string): boolean {
+  const normalized = tag.trim();
+  if (!normalized || !operationKey.trim()) return false;
+  for (let attempt = 1; attempt <= MAX_PAYPAL_REFUND_ATTEMPTS; attempt++) {
+    if (paypalRefundAttemptCustomId(operationKey, attempt) === normalized) return true;
+  }
+  return false;
+}
 
 function paypalShippingAddressesMatch(expected: ShippingAddressInput, actual: PayPalAddress): boolean {
   if (!actual.country_code || normAddrText(actual.country_code) !== normAddrText(expected.countryCode)) return false;
@@ -1183,7 +1194,7 @@ export function createPayPalGateway(
     return { ok: false, error };
   }
 
-  async function retrieveRefundImpl(refundId: string, captureId: string, expectedAmount: Amount, o: CallOptions): Result<Refund | null> {
+  async function retrieveRefundImpl(refundId: string, captureId: string, expectedAmount: Amount, o: CallOptions): Result<RetrievedPayPalRefund | null> {
     if (!refundId.trim() || !captureId.trim() || !valid(expectedAmount)) return fail("invalid");
     let matched: PaymentResource | undefined;
     const direct = await client.getRefund(refundId, o);
@@ -1212,7 +1223,10 @@ export function createPayPalGateway(
     if (!matched) return ok(null);
     const mapped = mapRefundResource(matched, captureId, expectedAmount);
     if (!mapped) return fail("conflict", true);
-    return ok(mapped);
+    const correlationTag = typeof matched.custom_id === "string" && matched.custom_id.trim()
+      ? matched.custom_id.trim()
+      : null;
+    return ok({ ...mapped, correlationTag });
   }
 
   const gateway: PayPalGateway = {

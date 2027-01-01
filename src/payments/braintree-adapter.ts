@@ -122,6 +122,14 @@ export type ResolveAmbiguousBraintreeRefundInput = {
   actor: string;
   reason?: string;
 };
+export type RetrievedBraintreeRefund = Refund & {
+  readonly correlationTag: string | null;
+};
+export function isBraintreeRefundCorrelationTagForKey(tag: string, operationKey: string): boolean {
+  const normalized = tag.trim();
+  if (!normalized || !operationKey.trim()) return false;
+  return normalized === braintreeRefundOrderId(operationKey);
+}
 export interface CommerceBraintree extends PaymentGatewayPort {
   readonly threeDSecureLinkageProven?: boolean;
   readonly merchantAccountId: string;
@@ -135,7 +143,7 @@ export interface CommerceBraintree extends PaymentGatewayPort {
   clientToken(o: TokenOptions & { sessionId: string }): Result<{ clientToken: string; storeInVaultOnSuccess: boolean }>;
   createSession(p: Purchase, o: TokenOptions): Result<Session>;
   inspect(id: string, o: CallOptions): Result<{ payment: Payment; status: string }>;
-  retrieveRefund(refundTransactionId: string, parentPaymentId: string, expectedAmount: Amount, o: CallOptions): Result<Refund | null>;
+  retrieveRefund(refundTransactionId: string, parentPaymentId: string, expectedAmount: Amount, o: CallOptions): Result<RetrievedBraintreeRefund | null>;
   resolveAmbiguousRefund(input: ResolveAmbiguousBraintreeRefundInput, o: CallOptions): Result<Refund>;
 }
 
@@ -577,14 +585,14 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
           throw error;
         }
         if (refId === parentId) {
-          if (parent.status === "voided") return mapRefund(parent, parentId, expectedAmount);
+          if (parent.status === "voided") return { ...mapRefund(parent, parentId, expectedAmount), correlationTag: null };
           if (parent.currencyIsoCode !== expectedAmount.currency || toMinor(parent.amount, expectedAmount.currency) !== expectedAmount.minor) {
             rejectProvider("conflict", true);
           }
           if (states[parent.status] === "declined" || states[parent.status] === "expired") {
-            return { id: parent.id, paymentId: parentId, amount: expectedAmount, status: "failed" };
+            return { id: parent.id, paymentId: parentId, amount: expectedAmount, status: "failed", correlationTag: null };
           }
-          return { id: parent.id, paymentId: parentId, amount: expectedAmount, status: "pending" };
+          return { id: parent.id, paymentId: parentId, amount: expectedAmount, status: "pending", correlationTag: null };
         }
         if (parent.status !== "settled" && parent.status !== "settling") rejectProvider("conflict", true);
         if (!(parent.refundIds ?? []).includes(refId)) rejectProvider("conflict", true);
@@ -602,10 +610,13 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
         if (child.currencyIsoCode !== expectedAmount.currency || toMinor(child.amount, expectedAmount.currency) !== expectedAmount.minor) {
           rejectProvider("conflict", true);
         }
+        const rawChildOrderId = typeof child.orderId === "string" && child.orderId.trim() ? child.orderId.trim() : null;
+        const rawParentOrderId = typeof parent.orderId === "string" && parent.orderId.trim() ? parent.orderId.trim() : null;
+        const correlationTag = rawChildOrderId && rawChildOrderId !== rawParentOrderId ? rawChildOrderId : null;
         if (child.status === "voided") {
-          return { id: child.id, paymentId: parentId, amount: expectedAmount, status: "failed" };
+          return { id: child.id, paymentId: parentId, amount: expectedAmount, status: "failed", correlationTag };
         }
-        return mapRefund(child, parentId, expectedAmount);
+        return { ...mapRefund(child, parentId, expectedAmount), correlationTag };
       }),
     retrievePayment: (id, o) => call("retrievePayment", o, false, async (g) => (await inspect(g, id)).payment),
     retrieveSessionStatus: (id, o) =>
