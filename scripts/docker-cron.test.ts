@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createCronScheduler, isDue, parseCronRoutes, parseCronSchedule, readCronConfig, type CronLog } from "./docker-cron.ts";
+import {
+  createCronScheduler,
+  inspectCronResponseBody,
+  isDue,
+  parseCronArgs,
+  parseCronRoutes,
+  parseCronSchedule,
+  readCronConfig,
+  type CronLog,
+  type CronStatusSnapshot,
+} from "./docker-cron.ts";
 
 const SCRIPT = fileURLToPath(new URL("docker-cron.ts", import.meta.url));
 const VERCEL_JSON = readFileSync(new URL("../vercel.json", import.meta.url), "utf8");
@@ -232,6 +244,128 @@ describe("--once", () => {
       assert.deepEqual([err.status, err.ok, err.skipped], [503, false, undefined]);
     }
     assert.doesNotMatch(stdout + stderr, new RegExp(`${SECRET}|Shop configuration unavailable|Service Unavailable`));
+  });
+
+  test("v4 audit repro: HTTP 200 JSON with failed > 0 (sweep-tax) fails --once with non-zero exit and zero leaked body text", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-status-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const statusFile = join(dir, "status.json");
+    const url = await listen(t, (req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/internal/cron/sweep-tax") {
+        res.end(JSON.stringify({ failed: 1, recorded: 0, note: `secret=${SECRET} shopper@example.com` }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, failed: 0 }));
+    });
+    const { code, stdout, stderr } = await launch(
+      t,
+      ["--once", "--status-file", statusFile],
+      { CRON_SECRET: SECRET, COMMERCE_API_URL: url },
+    ).closed;
+    assert.equal(code, 1);
+    const errLines = stderr.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(errLines.length, 1);
+    assert.deepEqual(
+      [errLines[0]!.route, errLines[0]!.status, errLines[0]!.ok, errLines[0]!.failure],
+      ["/internal/cron/sweep-tax", 200, false, "failed=1"],
+    );
+    assert.doesNotMatch(stdout + stderr, new RegExp(`${SECRET}|shopper@example.com`));
+
+    const snap = JSON.parse(readFileSync(statusFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(snap.ok, false);
+    assert.equal(snap.jobs["/internal/cron/sweep-tax"]?.consecutiveFailures, 1);
+    assert.equal(snap.jobs["/internal/cron/sweep-tax"]?.lastError, "failed=1");
+    assert.equal(snap.jobs["/internal/cron/sweep-tax"]?.lastSuccessAt, null);
+    assert.ok(snap.jobs["/internal/cron/sweep-tax"]?.lastRunAt);
+    assert.equal(snap.jobs["/internal/cron/sweep-checkouts"]?.consecutiveFailures, 0);
+    assert.ok(snap.jobs["/internal/cron/sweep-checkouts"]?.lastSuccessAt);
+  });
+
+  test("detects ok=false, errors count/array, error string, differences > 0, nested summary, multi-shop failures, and malformed JSON", () => {
+    const enc = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value)).buffer;
+
+    assert.deepEqual(inspectCronResponseBody(enc({ failed: 0, errors: 0, ok: true })), { ok: true });
+    assert.deepEqual(inspectCronResponseBody(enc({ failed: 1, recorded: 0 })), { ok: false, reason: "failed=1" });
+    assert.deepEqual(inspectCronResponseBody(enc({ ok: false })), { ok: false, reason: "ok=false" });
+    assert.deepEqual(inspectCronResponseBody(enc({ errors: 3 })), { ok: false, reason: "errors=3" });
+    assert.deepEqual(inspectCronResponseBody(enc({ errors: ["boom"] })), { ok: false, reason: "errors=1" });
+    assert.deepEqual(inspectCronResponseBody(enc({ error: "db down with secret" })), { ok: false, reason: "error" });
+    assert.deepEqual(inspectCronResponseBody(enc({ differences: 2, failed: 0 })), { ok: false, reason: "differences=2" });
+    assert.deepEqual(inspectCronResponseBody(enc({ summary: { failed: 4 } })), { ok: false, reason: "nested:failed=4" });
+    assert.deepEqual(
+      inspectCronResponseBody(enc({
+        shops: [
+          { orgId: "org-1", status: 200, result: { failed: 0, recorded: 1 } },
+          { orgId: "org-2", status: 200, result: { failed: 2, recorded: 0 } },
+        ],
+      })),
+      { ok: false, reason: "shops:failed=2" },
+    );
+    assert.deepEqual(
+      inspectCronResponseBody(enc({
+        shops: [
+          { orgId: "org-1", status: 503, result: { error: "Set ARCHWAY_WEBHOOK_KEY" } },
+          { orgId: "org-2", status: 200, result: { failed: 0 } },
+        ],
+      }), { route: "/internal/webhooks/deliver" }),
+      { ok: true },
+    );
+    assert.deepEqual(
+      inspectCronResponseBody(enc({
+        shops: [
+          { orgId: "org-1", status: 503, result: { error: "unexpected" } },
+        ],
+      }), { route: "/internal/webhooks/deliver" }),
+      { ok: false, reason: "shops:status=503" },
+    );
+    assert.deepEqual(
+      inspectCronResponseBody(enc("not-json"), { contentType: "application/json; charset=utf-8" }),
+      { ok: false, reason: "invalid_json" },
+    );
+    assert.deepEqual(
+      inspectCronResponseBody(enc("plain text"), { contentType: "text/plain" }),
+      { ok: true },
+    );
+    assert.deepEqual(parseCronArgs(["--once", "--status-file=/tmp/s.json"]), { once: true, statusFile: "/tmp/s.json" });
+    assert.throws(() => parseCronArgs(["--status-file"]), /--status-file needs a file path/);
+    assert.throws(() => parseCronArgs(["--unknown"]), /Usage:/);
+  });
+
+  test("daemon mode tracks consecutive failures, resets on recovery, writes status snapshot, and continues running", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-daemon-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const statusFile = join(dir, "health.json");
+    let attempt = 0;
+    const url = await listen(t, (_req, res) => {
+      attempt++;
+      res.setHeader("content-type", "application/json");
+      if (attempt <= 2) {
+        res.end(JSON.stringify({ failed: attempt, recorded: 0 }));
+      } else {
+        res.end(JSON.stringify({ failed: 0, recorded: 1 }));
+      }
+    });
+    const { lines, log } = recorder();
+    const scheduler = createCronScheduler({ ...configFor(url), statusFile }, [route("/internal/cron/sweep-tax")], log);
+
+    await scheduler.runAll();
+    assert.equal(scheduler.status().ok, false);
+    assert.equal(scheduler.status().jobs["/internal/cron/sweep-tax"]?.consecutiveFailures, 1);
+    assert.equal(scheduler.status().jobs["/internal/cron/sweep-tax"]?.lastError, "failed=1");
+    assert.equal(scheduler.status().jobs["/internal/cron/sweep-tax"]?.lastSuccessAt, null);
+
+    await scheduler.runAll();
+    assert.equal(scheduler.status().jobs["/internal/cron/sweep-tax"]?.consecutiveFailures, 2);
+    assert.equal(scheduler.status().jobs["/internal/cron/sweep-tax"]?.lastError, "failed=2");
+
+    await scheduler.runAll();
+    const finalSnap = JSON.parse(readFileSync(statusFile, "utf8")) as CronStatusSnapshot;
+    assert.equal(finalSnap.ok, true);
+    assert.equal(finalSnap.jobs["/internal/cron/sweep-tax"]?.consecutiveFailures, 0);
+    assert.equal(finalSnap.jobs["/internal/cron/sweep-tax"]?.lastError, null);
+    assert.ok(finalSnap.jobs["/internal/cron/sweep-tax"]?.lastSuccessAt);
+    assert.deepEqual(lines.map((l) => [l.level, l.entry.ok]), [["error", false], ["error", false], ["info", true]]);
   });
 });
 
