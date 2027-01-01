@@ -7,8 +7,8 @@ import type { LiquidAnalysis, ManualItem } from "./liquid.ts";
 import type { Diagnostic, ThemeFile, ThemeScan } from "./scanner.ts";
 
 export const PLAN_FORMAT = "archway.theme-migration-plan.v1";
-export type Target = "nextjs" | "hydrogen";
-export const TARGETS: readonly Target[] = ["hydrogen", "nextjs"];
+export type Target = "nextjs" | "hydrogen" | "astro";
+export const TARGETS: readonly Target[] = ["astro", "hydrogen", "nextjs"];
 export type Readiness = "auto_mapped" | "ai_assisted" | "manual_review";
 const RANK: Record<Readiness, number> = { auto_mapped: 0, ai_assisted: 1, manual_review: 2 };
 const worst = (...values: Readiness[]): Readiness => values.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), "auto_mapped");
@@ -37,11 +37,21 @@ export const STOREFRONT_QUERIES: Record<string, string> = {
   CartPage: `query CartPage($id: ID!) { cart(id: $id) { id checkoutUrl totalQuantity cost { subtotalAmount ${PRICE} totalAmount ${PRICE} } lines(first: 100) { nodes { id quantity merchandise { ... on ProductVariant { id title product { handle title } } } } } } }`,
   CollectionPage: `query CollectionPage($handle: String!, $first: Int = 24, $after: String) { collection(handle: $handle) { id handle title descriptionHtml image { url altText } products(first: $first, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${CARD} } } } }`,
   CollectionsPage: `query CollectionsPage { collections(first: 50) { nodes { id handle title image { url altText } } } }`,
-  CustomerPage: `query CustomerPage($customerAccessToken: String!) { customer(customerAccessToken: $customerAccessToken) { id firstName lastName email orders(first: 20) { nodes { id name processedAt } } } }`,
   IndexPage: `query IndexPage { shop { name description } collections(first: 8) { nodes { id handle title } } products(first: 8) { nodes { ${CARD} } } }`,
   PagePage: `query PagePage($handle: String!) { page(handle: $handle) { id handle title body seo { title description } } }`,
   ProductPage: `query ProductPage($handle: String!) { product(handle: $handle) { id handle title vendor descriptionHtml featuredImage { url altText } options { name } variants(first: 100) { nodes { id title availableForSale price ${PRICE} compareAtPrice ${PRICE} selectedOptions { name value } } } seo { title description } } }`,
   SearchPage: `query SearchPage($query: String!) { search(query: $query, first: 24, types: [PRODUCT]) { nodes { ... on Product { ${CARD} } } } }`,
+};
+
+/**
+ * Customer Account API documents for `POST /:shopId/account/customer/api/<version>/graphql`,
+ * authenticated with a Customer Account OIDC + PKCE access token (validated against
+ * `src/customer/customer-account.schema.graphql`).
+ */
+export const CUSTOMER_ACCOUNT_QUERIES: Record<string, string> = {
+  CustomerAccountPage: `query CustomerAccountPage { customer { id firstName lastName emailAddress { emailAddress } orders(first: 20) { nodes { id name processedAt } } } }`,
+  CustomerAddressesPage: `query CustomerAddressesPage { customer { id defaultAddress { id address1 city zoneCode territoryCode zip } addresses(first: 20) { nodes { id address1 address2 city zoneCode territoryCode zip } } } }`,
+  CustomerOrderPage: `query CustomerOrderPage($id: ID!) { order(id: $id) { id name processedAt totalPrice { amount currencyCode } } }`,
 };
 
 /** Where a variable's value comes from: a dynamic route segment, a search parameter, or the visitor's session (loaded client-side). */
@@ -50,7 +60,9 @@ export type RouteSpec = {
   path: string;
   nextjs: string;
   hydrogen: string;
+  astro: string;
   query: string | null;
+  customerAccountQuery?: string | null;
   variables: Record<string, VariableSource>;
   readiness: Readiness;
   note?: string;
@@ -59,23 +71,23 @@ export type RouteSpec = {
 const param = (name: string): VariableSource => ({ from: "param", name });
 /** Shopify template types (the template name before any `.alternate` suffix) and the route each becomes. */
 export const ROUTES: Record<string, RouteSpec> = {
-  "404": { path: "*", nextjs: "app/not-found.tsx", hydrogen: "app/routes/$.tsx", query: null, variables: {}, readiness: "auto_mapped" },
-  article: { path: "/blogs/[blog]/[handle]", nextjs: "app/blogs/[blog]/[handle]/page.tsx", hydrogen: "app/routes/blogs.$blog.$handle.tsx", query: "ArticlePage", variables: { blog: param("blog"), handle: param("handle") }, readiness: "auto_mapped" },
-  blog: { path: "/blogs/[handle]", nextjs: "app/blogs/[handle]/page.tsx", hydrogen: "app/routes/blogs.$handle._index.tsx", query: "BlogPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
-  cart: { path: "/cart", nextjs: "app/cart/page.tsx", hydrogen: "app/routes/cart.tsx", query: "CartPage", variables: { id: { from: "session", name: "cartId" } }, readiness: "auto_mapped", note: "Load the cart with the id your storefront stores after cartCreate" },
-  collection: { path: "/collections/[handle]", nextjs: "app/collections/[handle]/page.tsx", hydrogen: "app/routes/collections.$handle.tsx", query: "CollectionPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
-  "customers/account": { path: "/account", nextjs: "app/account/page.tsx", hydrogen: "app/routes/account._index.tsx", query: "CustomerPage", variables: { customerAccessToken: { from: "session", name: "customerAccessToken" } }, readiness: "ai_assisted", note: "Customer pages need a customer access token from your sign-in flow" },
-  "customers/activate_account": { path: "/account/activate", nextjs: "app/account/activate/page.tsx", hydrogen: "app/routes/account.activate.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Rebuild with the customerActivate mutation" },
-  "customers/addresses": { path: "/account/addresses", nextjs: "app/account/addresses/page.tsx", hydrogen: "app/routes/account.addresses.tsx", query: "CustomerPage", variables: { customerAccessToken: { from: "session", name: "customerAccessToken" } }, readiness: "ai_assisted", note: "Rebuild address forms with the customerAddress* mutations" },
-  "customers/login": { path: "/account/login", nextjs: "app/account/login/page.tsx", hydrogen: "app/routes/account.login.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Rebuild with the customerAccessTokenCreate mutation" },
-  "customers/order": { path: "/account/orders/[id]", nextjs: "app/account/orders/[id]/page.tsx", hydrogen: "app/routes/account.orders.$id.tsx", query: "CustomerPage", variables: { customerAccessToken: { from: "session", name: "customerAccessToken" } }, readiness: "ai_assisted" },
-  "customers/register": { path: "/account/register", nextjs: "app/account/register/page.tsx", hydrogen: "app/routes/account.register.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Rebuild with the customerCreate mutation" },
-  "customers/reset_password": { path: "/account/reset", nextjs: "app/account/reset/page.tsx", hydrogen: "app/routes/account.reset.tsx", query: null, variables: {}, readiness: "ai_assisted", note: "Rebuild with the customerReset mutation" },
-  index: { path: "/", nextjs: "app/page.tsx", hydrogen: "app/routes/_index.tsx", query: "IndexPage", variables: {}, readiness: "auto_mapped" },
-  "list-collections": { path: "/collections", nextjs: "app/collections/page.tsx", hydrogen: "app/routes/collections._index.tsx", query: "CollectionsPage", variables: {}, readiness: "auto_mapped" },
-  page: { path: "/pages/[handle]", nextjs: "app/pages/[handle]/page.tsx", hydrogen: "app/routes/pages.$handle.tsx", query: "PagePage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
-  product: { path: "/products/[handle]", nextjs: "app/products/[handle]/page.tsx", hydrogen: "app/routes/products.$handle.tsx", query: "ProductPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
-  search: { path: "/search", nextjs: "app/search/page.tsx", hydrogen: "app/routes/search.tsx", query: "SearchPage", variables: { query: { from: "search", name: "q" } }, readiness: "auto_mapped" },
+  "404": { path: "*", nextjs: "app/not-found.tsx", hydrogen: "app/routes/$.tsx", astro: "src/pages/404.astro", query: null, variables: {}, readiness: "auto_mapped" },
+  article: { path: "/blogs/[blog]/[handle]", nextjs: "app/blogs/[blog]/[handle]/page.tsx", hydrogen: "app/routes/blogs.$blog.$handle.tsx", astro: "src/pages/blogs/[blog]/[handle].astro", query: "ArticlePage", variables: { blog: param("blog"), handle: param("handle") }, readiness: "auto_mapped" },
+  blog: { path: "/blogs/[handle]", nextjs: "app/blogs/[handle]/page.tsx", hydrogen: "app/routes/blogs.$handle._index.tsx", astro: "src/pages/blogs/[handle].astro", query: "BlogPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
+  cart: { path: "/cart", nextjs: "app/cart/page.tsx", hydrogen: "app/routes/cart.tsx", astro: "src/pages/cart.astro", query: "CartPage", variables: { id: { from: "session", name: "cartId" } }, readiness: "auto_mapped", note: "Load the cart with the id your storefront stores after cartCreate" },
+  collection: { path: "/collections/[handle]", nextjs: "app/collections/[handle]/page.tsx", hydrogen: "app/routes/collections.$handle.tsx", astro: "src/pages/collections/[handle].astro", query: "CollectionPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
+  "customers/account": { path: "/account", nextjs: "app/account/page.tsx", hydrogen: "app/routes/account._index.tsx", astro: "src/pages/account/index.astro", query: null, customerAccountQuery: "CustomerAccountPage", variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (OIDC + PKCE sign-in and POST /:shopId/account/customer/api/${API_VERSION}/graphql) with the customer query and customerUpdate mutation` },
+  "customers/activate_account": { path: "/account/activate", nextjs: "app/account/activate/page.tsx", hydrogen: "app/routes/account.activate.tsx", astro: "src/pages/account/activate.astro", query: null, variables: {}, readiness: "ai_assisted", note: "Archway uses passwordless OIDC + PKCE sign-in via the Customer Account API instead of Storefront account activation" },
+  "customers/addresses": { path: "/account/addresses", nextjs: "app/account/addresses/page.tsx", hydrogen: "app/routes/account.addresses.tsx", astro: "src/pages/account/addresses.astro", query: null, customerAccountQuery: "CustomerAddressesPage", variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (POST /:shopId/account/customer/api/${API_VERSION}/graphql) with customer { addresses } and customerAddressCreate, customerAddressUpdate, and customerAddressDelete mutations` },
+  "customers/login": { path: "/account/login", nextjs: "app/account/login/page.tsx", hydrogen: "app/routes/account.login.tsx", astro: "src/pages/account/login.astro", query: null, variables: {}, readiness: "ai_assisted", note: "Use the Customer Account API OIDC + PKCE sign-in flow (discover endpoints from /.well-known/openid-configuration and /.well-known/customer-account-api)" },
+  "customers/order": { path: "/account/orders/[id]", nextjs: "app/account/orders/[id]/page.tsx", hydrogen: "app/routes/account.orders.$id.tsx", astro: "src/pages/account/orders/[id].astro", query: null, customerAccountQuery: "CustomerOrderPage", variables: {}, readiness: "ai_assisted", note: `Use the Customer Account API (POST /:shopId/account/customer/api/${API_VERSION}/graphql) with the order(id:) query` },
+  "customers/register": { path: "/account/register", nextjs: "app/account/register/page.tsx", hydrogen: "app/routes/account.register.tsx", astro: "src/pages/account/register.astro", query: null, variables: {}, readiness: "ai_assisted", note: "Archway provisions accounts during passwordless Customer Account API OIDC + PKCE sign-in; update profile fields with customerUpdate" },
+  "customers/reset_password": { path: "/account/reset", nextjs: "app/account/reset/page.tsx", hydrogen: "app/routes/account.reset.tsx", astro: "src/pages/account/reset.astro", query: null, variables: {}, readiness: "ai_assisted", note: "Archway uses passwordless Customer Account API OIDC + PKCE sign-in (email code verification), so no password reset flow is needed" },
+  index: { path: "/", nextjs: "app/page.tsx", hydrogen: "app/routes/_index.tsx", astro: "src/pages/index.astro", query: "IndexPage", variables: {}, readiness: "auto_mapped" },
+  "list-collections": { path: "/collections", nextjs: "app/collections/page.tsx", hydrogen: "app/routes/collections._index.tsx", astro: "src/pages/collections/index.astro", query: "CollectionsPage", variables: {}, readiness: "auto_mapped" },
+  page: { path: "/pages/[handle]", nextjs: "app/pages/[handle]/page.tsx", hydrogen: "app/routes/pages.$handle.tsx", astro: "src/pages/pages/[handle].astro", query: "PagePage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
+  product: { path: "/products/[handle]", nextjs: "app/products/[handle]/page.tsx", hydrogen: "app/routes/products.$handle.tsx", astro: "src/pages/products/[handle].astro", query: "ProductPage", variables: { handle: param("handle") }, readiness: "auto_mapped" },
+  search: { path: "/search", nextjs: "app/search/page.tsx", hydrogen: "app/routes/search.tsx", astro: "src/pages/search.astro", query: "SearchPage", variables: { query: { from: "search", name: "q" } }, readiness: "auto_mapped" },
 };
 
 // ---- Sections ----------------------------------------------------------------------------------------------------------------------------
@@ -159,6 +171,7 @@ export type RoutePlan = {
   path: string | null;
   file: string | null;
   query: string | null;
+  customerAccountQuery: string | null;
   sections: SectionInstance[];
   objects: string[];
   readiness: Readiness;
@@ -181,6 +194,7 @@ export type ThemePlan = {
   snippets: SnippetPlan[];
   layouts: LayoutPlan[];
   queries: Record<string, string>;
+  customerAccountQueries: Record<string, string>;
   manualReview: ManualItem[];
   diagnostics: Diagnostic[];
 };
@@ -462,7 +476,9 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     }
     if (!archwaySection) {
       readiness = worst(readiness, "ai_assisted");
-      reasons.push("No matching Archway section definition: convert the markup to a React component");
+      reasons.push(options.target === "astro"
+        ? "No matching Archway section definition: convert the markup to an Astro component"
+        : "No matching Archway section definition: convert the markup to a React component");
     }
     const unmapped = settings.filter((s) => !s.archwayType).map((s) => s.id);
     if (unmapped.length) {
@@ -534,7 +550,8 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     if (primary) primaryFiles.add(target);
     routes.push({
       template, slug, type, format, source: { path: file.path, line: 1 }, alternate, path: spec?.path ?? null, file: primary ? target : null,
-      query: spec?.query ?? null, sections: sections.filter((s) => s.type !== "apps" && !s.type.startsWith("shopify://apps/")),
+      query: spec?.query ?? null, customerAccountQuery: spec?.customerAccountQuery ?? null,
+      sections: sections.filter((s) => s.type !== "apps" && !s.type.startsWith("shopify://apps/")),
       objects: analysis?.objects.map((o) => o.path) ?? [], readiness, reasons: [...new Set(reasons)],
     });
   }
@@ -567,6 +584,7 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
 
   const tokens = designTokens(files, diagnostics);
   const usedQueries = [...new Set(routes.flatMap((r) => (r.query ? [r.query] : [])))].sort(cmp);
+  const usedCustomerAccountQueries = [...new Set(routes.flatMap((r) => (r.customerAccountQuery ? [r.customerAccountQuery] : [])))].sort(cmp);
   const sections = [...sectionByType.values()].sort((a, b) => cmp(a.type, b.type));
   routes.sort((a, b) => cmp(a.template, b.template));
   const counted = [...routes, ...sections];
@@ -591,6 +609,7 @@ export function buildPlan(scan: ThemeScan, options: PlanOptions): ThemePlan {
     checkoutThemeHints: checkoutHints(tokens),
     routes, sections, snippets, layouts,
     queries: Object.fromEntries(usedQueries.map((q) => [q, STOREFRONT_QUERIES[q]!])),
+    customerAccountQueries: Object.fromEntries(usedCustomerAccountQueries.map((q) => [q, CUSTOMER_ACCOUNT_QUERIES[q]!])),
     manualReview: sortedManual,
     diagnostics,
   };

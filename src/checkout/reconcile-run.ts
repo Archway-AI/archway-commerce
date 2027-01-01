@@ -6,6 +6,7 @@ import { and, eq, gte, inArray, like, lte, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { checkouts, disputes, orderEdits, orders, paymentTransactions, refunds } from "../db/schema.ts";
 import { taggedFor } from "./environment.ts";
+import { sumMinor } from "../money/money.ts";
 import { chargeIsOurs } from "./orders.ts";
 import { reconcile } from "./reconcile.ts";
 import type { Difference, OrderRecord, StripeChargeRecord, StripeDisputeRecord, StripeInvoiceRecord, StripeRefundRecord, StripeSessionRecord } from "./reconcile.ts";
@@ -108,7 +109,7 @@ export async function loadOrderRecords(db: Db, orgId: string, rows: (typeof orde
   const ids = rows.map((o) => o.id);
   const refundRows = ids.length ? await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), inArray(refunds.orderId, ids))) : [];
   const gifts = ids.length ? await db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId),
-    inArray(paymentTransactions.orderId, ids), eq(paymentTransactions.provider, "gift_card"), eq(paymentTransactions.status, "succeeded"))) : [];
+    inArray(paymentTransactions.orderId, ids), inArray(paymentTransactions.provider, ["gift_card", "store_credit"]), eq(paymentTransactions.status, "succeeded"))) : [];
   const disputeRows = ids.length ? await db.select().from(disputes).where(and(eq(disputes.orgId, orgId), inArray(disputes.orderId, ids))) : [];
   const dispTx = ids.length ? await db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), inArray(paymentTransactions.orderId, ids), eq(paymentTransactions.kind, "dispute"), eq(paymentTransactions.status, "succeeded"))) : [];
   // What each order's edits collected (all of it is in captured_minor), and the part paid through Stripe, by payment intent.
@@ -118,11 +119,14 @@ export async function loadOrderRecords(db: Db, orgId: string, rows: (typeof orde
     .from(paymentTransactions).where(and(eq(paymentTransactions.orgId, orgId), inArray(paymentTransactions.orderId, ids), eq(paymentTransactions.kind, "sale"),
       eq(paymentTransactions.provider, "stripe"), eq(paymentTransactions.status, "succeeded"), like(paymentTransactions.providerPaymentId, "pi\\_%")))
     .groupBy(paymentTransactions.orderId, paymentTransactions.providerPaymentId) : [];
-  const snapshots = ids.length ? await db.select({ id: checkouts.id, gift: checkouts.giftCardMinor }).from(checkouts).where(and(eq(checkouts.orgId, orgId),
-    inArray(checkouts.id, rows.flatMap((o) => (o.checkoutId ? [o.checkoutId] : []))))) : [];
-  return rows.map((o) => ({
+  const checkoutIds = rows.flatMap((o) => (o.checkoutId ? [o.checkoutId] : []));
+  const snapshots = checkoutIds.length ? await db.select({ id: checkouts.id, gift: checkouts.giftCardMinor, storeCredit: checkouts.storeCreditMinor }).from(checkouts).where(and(eq(checkouts.orgId, orgId),
+    inArray(checkouts.id, checkoutIds))) : [];
+  return rows.map((o) => {
+    const snap = snapshots.find((c) => c.id === o.checkoutId);
+    return {
       inWindow: inWindow(o), invoiceId: o.stripeInvoiceId, number: o.number, stripeSessionId: o.stripeCheckoutSessionId, paymentIntent: o.stripePaymentIntentId, currency: o.currency, totalMinor: o.totalMinor,
-      giftApplied: snapshots.find((c) => c.id === o.checkoutId)?.gift, giftCaptured: gifts.filter((t) => t.orderId === o.id && t.kind === "sale").reduce((sum, t) => sum + t.amountMinor, 0n),
+      giftApplied: snap ? sumMinor([snap.gift, snap.storeCredit]) : undefined, giftCaptured: gifts.filter((t) => t.orderId === o.id && t.kind === "sale").reduce((sum, t) => sum + t.amountMinor, 0n),
       stripeAmountTotalMinor: o.stripeAmountTotalMinor ?? 0n, capturedMinor: o.capturedMinor, refundedMinor: o.refundedMinor - gifts.filter((t) => t.orderId === o.id && t.kind === "refund").reduce((sum, t) => sum + t.amountMinor, 0n), attentionReason: o.attentionReason,
       disputes: disputeRows.filter((r) => r.orderId === o.id && r.stripeDisputeId !== null).map((r) => ({ stripeDisputeId: r.stripeDisputeId!, status: r.status, outcome: r.outcome, amountMinor: r.amountMinor })),
       disputeLossMinor: dispTx.filter((t) => t.orderId === o.id).reduce((sum, t) => sum + t.amountMinor, 0n),
@@ -130,5 +134,6 @@ export async function loadOrderRecords(db: Db, orgId: string, rows: (typeof orde
       // An exchange balance paid (db/0719) is, like an edit's payment, in capturedMinor and never on the order's own session.
       editPaidMinor: BigInt(editPaid.find((e) => e.orderId === o.id)?.paid ?? 0) + o.exchangePaidMinor,
       editPayments: stripeSales.filter((t) => t.orderId === o.id && t.paymentIntent !== o.stripePaymentIntentId).map((t) => ({ paymentIntent: t.paymentIntent, paidMinor: BigInt(t.paid) })),
-    }));
+    };
+  });
 }

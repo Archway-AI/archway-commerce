@@ -16,8 +16,8 @@ import type { Queryable, Tx } from "../db/client.ts";
 import { checkoutSettings, outbox, shops } from "../db/schema.ts";
 import type { Params } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
-import { hostAllowed, urlPolicyFor } from "../notifications/urls.ts";
-import type { UrlPolicy } from "../notifications/urls.ts";
+import { hostAllowed, urlPolicyFor } from "../notifications/url-policy.ts";
+import type { UrlPolicy } from "../notifications/url-policy.ts";
 
 /** The deployment's own addresses, which count as the shop's (urlPolicyFor). */
 export type ShopUrls = { publicUrl?: string; storefrontUrl?: string };

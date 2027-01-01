@@ -6,8 +6,8 @@
 //   cancel      what has not been received goes back to the origin's on hand and leaves the destination's incoming (movement_canceled).
 // Stock in transit is therefore counted once, as incoming at the destination. Every move is a ledger row; each change queues `inventory_transfers/<verb>`.
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
-import { userError, WriteError } from "../admin/input.ts";
+import { and, asc, desc, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
+import { UserError, userError, WriteError } from "../admin/input.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { inventoryShipments, inventoryTransferLines, inventoryTransfers, outbox, shops } from "../db/schema.ts";
 import { requireVersion } from "../admin/catalog.ts";
@@ -270,18 +270,45 @@ export async function deleteTransfer(tx: Tx, orgId: string, id: string, expected
   return { deletedInventoryTransferId: id, userErrors: [] };
 }
 
-export async function readTransfers(db: Db, orgId: string, filter: { id?: string; status?: string; limit: number }) {
+function decodeTransferCursor(cursor: string): number {
+  if (!/^[1-9]\d{0,9}$/.test(cursor)) {
+    throw new UserError(400, "after must be a cursor from pageInfo.nextCursor", { field: "after" });
+  }
+  const n = Number(cursor);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 2_147_483_647) {
+    throw new UserError(400, "after must be a cursor from pageInfo.nextCursor", { field: "after" });
+  }
+  return n;
+}
+
+export async function readTransfers(db: Db, orgId: string, filter: { id?: string; status?: string; after?: string; limit?: number }) {
   const ready = filter.status?.toUpperCase() === "READY_TO_SHIP";
   const status = ready ? "draft" : filter.status ? (Object.entries(STATUS).find(([, v]) => v === filter.status?.toUpperCase())?.[0] as Transfer["status"] | undefined) : undefined;
   if (filter.status && !status) throw new WriteError(400, "status must be one of DRAFT, READY_TO_SHIP, IN_TRANSIT, IN_PROGRESS, TRANSFERRED, CANCELED");
+  const after = filter.after !== undefined ? decodeTransferCursor(filter.after) : undefined;
+  const limit = filter.limit !== undefined && Number.isFinite(filter.limit) ? Math.min(Math.max(Math.trunc(filter.limit), 1), 250) : 50;
   const rows = await db.select().from(inventoryTransfers).where(and(
-    eq(inventoryTransfers.orgId, orgId), filter.id ? eq(inventoryTransfers.id, filter.id) : undefined, status ? eq(inventoryTransfers.status, status) : undefined,
+    eq(inventoryTransfers.orgId, orgId),
+    filter.id ? eq(inventoryTransfers.id, filter.id) : undefined,
+    status ? eq(inventoryTransfers.status, status) : undefined,
     status !== "draft" ? undefined : ready ? sql`${inventoryTransfers.readyAt} is not null` : sql`${inventoryTransfers.readyAt} is null`,
-  )).orderBy(desc(inventoryTransfers.number)).limit(Math.min(Math.max(filter.limit, 1), 250));
-  if (!rows.length) return [];
+    after !== undefined ? lt(inventoryTransfers.number, after) : undefined,
+  )).orderBy(desc(inventoryTransfers.number)).limit(limit + 1);
+  const hasNextPage = rows.length > limit;
+  const page = hasNextPage ? rows.slice(0, limit) : rows;
+  const last = page.at(-1);
+  if (!page.length) {
+    return { inventoryTransfers: [], pageInfo: { hasNextPage: false, nextCursor: null } };
+  }
   const allLines = await db.select().from(inventoryTransferLines)
-    .where(and(eq(inventoryTransferLines.orgId, orgId), inArray(inventoryTransferLines.transferId, rows.map((t) => t.id))))
+    .where(and(eq(inventoryTransferLines.orgId, orgId), inArray(inventoryTransferLines.transferId, page.map((t) => t.id))))
     .orderBy(asc(inventoryTransferLines.variantId));
   const byTransfer = Map.groupBy(allLines, (l) => l.transferId);
-  return rows.map((t) => transferView(t, byTransfer.get(t.id) ?? []));
+  return {
+    inventoryTransfers: page.map((t) => transferView(t, byTransfer.get(t.id) ?? [])),
+    pageInfo: {
+      hasNextPage,
+      nextCursor: hasNextPage && last ? String(last.number) : null,
+    },
+  };
 }

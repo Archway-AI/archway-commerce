@@ -233,6 +233,125 @@ describe("inventory operations", () => {
       const violations = await checkInvariants(w.t.pool);
       assert.equal(violations.length, 0, formatViolations(violations));
     });
+
+    test("GET /inventory/transfers paginates with keyset cursor (after, limit), clamps limit, and rejects malformed cursors with 400", async () => {
+      for (let i = 0; i < 4; i++) {
+        const created = await w.api("POST", "/inventory/transfers", {
+          originLocationId: w.shop.locationId,
+          destinationLocationId: annex,
+          lineItems: [{ inventoryItemId: v(), quantity: 1 }],
+          note: `page-${i}`,
+        });
+        assert.equal(created.status, 201, JSON.stringify(created.body));
+      }
+
+      const full = await w.api("GET", "/inventory/transfers");
+      assert.equal(full.status, 200);
+      assert.deepEqual(full.body.pageInfo, { hasNextPage: false, nextCursor: null });
+      const expectedNumbers = full.body.inventoryTransfers.map((tr: { number: number }) => tr.number);
+      assert.ok(expectedNumbers.length >= 4);
+
+      const walked: number[] = [];
+      let after: string | null = null;
+      for (;;) {
+        const path = `/inventory/transfers?limit=2${after ? `&after=${encodeURIComponent(after)}` : ""}`;
+        const page = await w.api("GET", path);
+        assert.equal(page.status, 200, JSON.stringify(page.body));
+        assert.ok(page.body.inventoryTransfers.length <= 2);
+        assert.equal(page.body.pageInfo.hasNextPage, page.body.pageInfo.nextCursor !== null);
+        for (const tr of page.body.inventoryTransfers) walked.push(tr.number);
+        if (!page.body.pageInfo.hasNextPage) break;
+        after = page.body.pageInfo.nextCursor;
+      }
+      assert.deepEqual(walked, expectedNumbers);
+
+      const draft1 = await w.api("GET", "/inventory/transfers?status=DRAFT&limit=2");
+      assert.equal(draft1.status, 200);
+      assert.equal(draft1.body.inventoryTransfers.length, 2);
+      assert.equal(draft1.body.pageInfo.hasNextPage, true);
+      const draft2 = await w.api("GET", `/inventory/transfers?status=DRAFT&limit=2&after=${encodeURIComponent(draft1.body.pageInfo.nextCursor)}`);
+      assert.equal(draft2.status, 200);
+      assert.ok(draft2.body.inventoryTransfers.length >= 2);
+      assert.ok(draft2.body.inventoryTransfers.every((tr: { status: string; number: number }) =>
+        tr.status === "DRAFT" && tr.number < draft1.body.inventoryTransfers[1].number));
+
+      const low = await w.api("GET", "/inventory/transfers?limit=0");
+      assert.equal(low.status, 200);
+      assert.equal(low.body.inventoryTransfers.length, 1);
+      assert.equal(low.body.pageInfo.hasNextPage, true);
+      const high = await w.api("GET", "/inventory/transfers?limit=999");
+      assert.equal(high.status, 200);
+      assert.equal(high.body.inventoryTransfers.length, expectedNumbers.length);
+
+      for (const bad of ["", "abc", "0", "-5", "1.5", "99999999999999"]) {
+        const res = await w.api("GET", `/inventory/transfers?after=${encodeURIComponent(bad)}`);
+        assert.equal(res.status, 400, `expected 400 for cursor ${JSON.stringify(bad)}, got ${res.status}`);
+        assert.equal(res.body.userErrors?.[0]?.code, "INVALID");
+      }
+    });
+  });
+
+  test("GET /inventory/levels paginates with keyset cursor (after, limit), clamps limit, and rejects malformed cursors with 400", async () => {
+    const scarf = await w.product("Scarf", "scarf", { priceMinor: 1200, stock: 5 });
+    const gloves = await w.product("Gloves", "gloves", { priceMinor: 1800, stock: 8 });
+    for (const v of [scarf.variants[0], gloves.variants[0]]) {
+      const act = await w.api("POST", "/inventory/activate", { inventoryItemId: v.id, locationId: annex, quantity: 3 });
+      assert.equal(act.status, 201, JSON.stringify(act.body));
+    }
+
+    const full = await w.api("GET", "/inventory/levels");
+    assert.equal(full.status, 200);
+    assert.deepEqual(full.body.pageInfo, { hasNextPage: false, nextCursor: null });
+    const expectedKeys = full.body.inventoryLevels.map((l: { inventoryItemId: string; locationId: string }) => `${l.inventoryItemId}|${l.locationId}`);
+    assert.ok(expectedKeys.length >= 6, `expected at least 6 levels, got ${expectedKeys.length}`);
+
+    // Walk every page with limit=2 and verify exact order, no overlaps, no gaps.
+    const walked: string[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const path = `/inventory/levels?limit=2${after ? `&after=${encodeURIComponent(after)}` : ""}`;
+      const page = await w.api("GET", path);
+      assert.equal(page.status, 200, JSON.stringify(page.body));
+      assert.ok(page.body.inventoryLevels.length <= 2);
+      assert.equal(page.body.pageInfo.hasNextPage, page.body.pageInfo.nextCursor !== null);
+      for (const l of page.body.inventoryLevels) walked.push(`${l.inventoryItemId}|${l.locationId}`);
+      if (!page.body.pageInfo.hasNextPage) break;
+      after = page.body.pageInfo.nextCursor;
+    }
+    assert.deepEqual(walked, expectedKeys);
+
+    // Filter + cursor pagination works together.
+    const byLoc1 = await w.api("GET", `/inventory/levels?locationId=${annex}&limit=1`);
+    assert.equal(byLoc1.status, 200);
+    assert.equal(byLoc1.body.inventoryLevels.length, 1);
+    assert.equal(byLoc1.body.pageInfo.hasNextPage, true);
+    const byLoc2 = await w.api("GET", `/inventory/levels?locationId=${annex}&limit=1&after=${encodeURIComponent(byLoc1.body.pageInfo.nextCursor)}`);
+    assert.equal(byLoc2.status, 200);
+    assert.equal(byLoc2.body.inventoryLevels.length, 1);
+    assert.notEqual(byLoc2.body.inventoryLevels[0].inventoryItemId, byLoc1.body.inventoryLevels[0].inventoryItemId);
+
+    // Limit clamping: 0 clamps to 1, >500 clamps to 500.
+    const clampedLow = await w.api("GET", "/inventory/levels?limit=0");
+    assert.equal(clampedLow.status, 200);
+    assert.equal(clampedLow.body.inventoryLevels.length, 1);
+    assert.equal(clampedLow.body.pageInfo.hasNextPage, true);
+    const clampedHigh = await w.api("GET", "/inventory/levels?limit=999");
+    assert.equal(clampedHigh.status, 200);
+    assert.equal(clampedHigh.body.inventoryLevels.length, expectedKeys.length);
+
+    // Malformed cursors are rejected cleanly with 400.
+    const badCursors = [
+      "",
+      "not-a-valid-cursor",
+      `${scarf.variants[0].id}|${annex}`,
+      Buffer.from("not-a-uuid|also-bad", "utf8").toString("base64url"),
+      Buffer.from(`${scarf.variants[0].id}|${annex}|extra`, "utf8").toString("base64url"),
+    ];
+    for (const bad of badCursors) {
+      const res = await w.api("GET", `/inventory/levels?after=${encodeURIComponent(bad)}`);
+      assert.equal(res.status, 400, `expected 400 for cursor ${JSON.stringify(bad)}, got ${res.status}`);
+      assert.equal(res.body.userErrors?.[0]?.code, "INVALID");
+    }
   });
 
   test("an agent's request is decided by policy: a transfer is level 2 and runs; deleting one is level 1 and waits for a person", async () => {

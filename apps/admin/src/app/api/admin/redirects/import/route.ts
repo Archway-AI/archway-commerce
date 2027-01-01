@@ -1,3 +1,5 @@
+import { readProxyJson } from "../../../../../lib/request-body.ts";
+import { privateRoute } from "../../../../../lib/private-route.ts";
 import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import { routeSession } from "../../../../../lib/principal.ts";
 import { isSameOriginRequest } from "../../../../../lib/same-origin.ts";
@@ -15,14 +17,15 @@ function validRows(rows: unknown): rows is RedirectImportRow[] {
   return true;
 }
 
-export async function POST(request: Request) {
+export const POST = privateRoute(async (request: Request) => {
   const session = await routeSession();
   if (session instanceof Response) return session;
   if (!isSameOriginRequest(request)) return Response.json({ error: "Cross-site write refused." }, { status: 403 });
 
   const key = request.headers.get("idempotency-key");
-  const body = await request.json().catch(() => null);
-  const rows: unknown = body?.rows;
+  const parsed = await readProxyJson(request);
+  if (parsed instanceof Response) return parsed;
+  const rows = (parsed.body as { rows?: unknown } | null)?.rows;
   if (!key || !/^[a-f0-9-]{36}$/i.test(key) || !validRows(rows)) {
     return Response.json({ error: "Invalid redirect import batch." }, { status: 400 });
   }
@@ -41,4 +44,4 @@ export async function POST(request: Request) {
     };
   }));
   return Response.json({ results });
-}
+});

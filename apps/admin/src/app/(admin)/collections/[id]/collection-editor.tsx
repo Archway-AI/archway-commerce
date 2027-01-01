@@ -273,7 +273,7 @@ export function CollectionEditor({ collection, backHref = "/collections" }: { co
     const trimmed = draft.imageUrl.trim();
     if (!trimmed) return "";
     const stripped = trimmed.replace(/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?=\/)/i, "");
-    return /^\/media\/[\da-f-]{36}\/[\da-f-]{36}\.(?:png|jpg|webp|gif|avif)$/i.test(stripped) ? `/api${stripped}` : trimmed;
+    return /^\/media\/(?:[\da-f-]{36}\/[\da-f-]{36}\.(?:png|jpg|webp|gif|avif)|demo\/[a-z0-9_-]{1,80}\/[a-z0-9_-]+\.(?:svg|jpg|png|webp))$/i.test(stripped) ? `/api${stripped}` : trimmed;
   }, [draft.imageUrl]);
 
   const channelInfo = useMemo(

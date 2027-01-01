@@ -1,0 +1,45 @@
+name: Shopify compatibility
+description: Report a difference between Shopify and Archway Commerce
+labels: [shopify-compat]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: API surface
+      options:
+        - Storefront
+        - Admin
+        - Customer
+        - Webhook
+        - Checkout
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Shopify API version
+      placeholder: "2026-10"
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: Exact query, mutation, or payload
+      description: Include variables and the endpoint or webhook topic. Replace credentials and customer data with sample values.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Shopify behavior
+      description: Include a sanitized Shopify response or link to the relevant documentation.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Archway behavior
+      description: Include the Commerce version or commit and the sanitized response.
+    validations:
+      required: true

@@ -1,4 +1,6 @@
 import type { Metadata } from "next";
+import Link from "next/link";
+import { CopyButton } from "../../../../components/shown-once.tsx";
 import { Globe } from "lucide-react";
 import { LoadError, settingsSession } from "../../../../components/settings-gate.tsx";
 import { EmptyNote, Pill, SectionCard, SettingsFrame } from "../../../../components/settings-screen.tsx";
@@ -9,6 +11,15 @@ import { DomainManager } from "./domain-manager.tsx";
 
 export const metadata: Metadata = { title: "Domains" };
 export const dynamic = "force-dynamic";
+
+function DnsValue({ value, label }: { value: string; label: string }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <code className="select-all">{value}</code>
+      <CopyButton value={value} label={label} />
+    </div>
+  );
+}
 
 export default async function DomainsPage() {
   const gate = await settingsSession("Domains");
@@ -22,7 +33,7 @@ export default async function DomainsPage() {
   return (
     <SettingsFrame title="Domains">
       {domains.length === 0 && !shopDomain ? (
-        <EmptyNote title="No domains yet">Connect a domain you own below, or ask your platform operator to. Once one is connected it shows here.</EmptyNote>
+        <EmptyNote title="No domains yet">Connect a domain you own below. Once one is connected it shows here.</EmptyNote>
       ) : (
         <section aria-label="Domains" className="overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface">
           <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
@@ -82,15 +93,19 @@ export default async function DomainsPage() {
                       {d.challenge && (
                         <tr>
                           <td className="py-2 pr-3 align-top font-mono text-xs">TXT</td>
-                          <td className="break-all py-2 pr-3 align-top font-mono text-xs">{d.challenge.name}</td>
-                          <td className="break-all py-2 align-top font-mono text-xs">{d.challenge.value}</td>
+                          <td className="break-all py-2 pr-3 align-top font-mono text-xs"><DnsValue value={d.challenge.name} label="Copy host" /></td>
+                          <td className="break-all py-2 align-top font-mono text-xs"><DnsValue value={d.challenge.value} label="Copy value" /></td>
                         </tr>
                       )}
                       {d.records.map((r) => (
                         <tr key={`${r.type}-${r.name}`}>
                           <td className="py-2 pr-3 align-top font-mono text-xs">{r.type}</td>
-                          <td className="break-all py-2 pr-3 align-top font-mono text-xs">{r.name}</td>
-                          <td className="break-all py-2 align-top font-mono text-xs">{r.value ?? <span className="font-sans text-muted">Ask your platform operator</span>}</td>
+                          <td className="break-all py-2 pr-3 align-top font-mono text-xs"><DnsValue value={r.name} label="Copy host" /></td>
+                          <td className="break-all py-2 align-top font-mono text-xs">
+                            {r.value ? <DnsValue value={r.value} label="Copy value" /> : (
+                              <span className="font-sans text-muted">Set the engine public URL in <Link className="underline" href="/settings/archway/hosting">Hosting and URLs</Link></span>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

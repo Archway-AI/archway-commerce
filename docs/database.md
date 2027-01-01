@@ -1,12 +1,13 @@
 # Database Architecture
 
-Archway Commerce runs on **PostgreSQL 18** with all tables, views, sequences, constraints, triggers, and helper functions living in schema `base` under the `cm__` module prefix.
+Archway Commerce runs on **PostgreSQL 18** with database objects in schema `base`. Commerce uses the `cm__` prefix for module tables. The shared `base.orgs` table and `base.archway_org_id()` helper sit outside that convention.
 
 ## Namespace and Multi-Tenant Key Architecture
 
-- **Schema & table prefix:** Every Commerce table uses the `base.cm__*` naming convention (core tables from `db/0001_core.sql` onward, installed module tables under `base.cm__mod_<module>_*`, and the migration ledger `base.cm__schema_migrations`).
+- **Schema & table prefix:** Commerce module tables use the `base.cm__*` naming convention (core tables from `db/0001_core.sql` onward, installed module tables under `base.cm__mod_<module>_*`, and the migration ledger `base.cm__schema_migrations`).
 - **Tenant-leading composite keys:** Tenant-scoped tables carry `org_id uuid NOT NULL` as the leading key column in primary keys, unique constraints, and composite foreign keys (`PRIMARY KEY (org_id, id)` and `FOREIGN KEY (org_id, <ref_id>) REFERENCES base.cm__<target> (org_id, id)`). Leading `org_id` guarantees tenant-local index locality and prevents cross-tenant foreign-key references even where PostgreSQL referential integrity checks bypass row-level security.
 - **Explicit non-tenant exceptions (no RLS):**
+  - `base.orgs` — standalone global organization directory owned by the migrator. The runtime login has `SELECT, INSERT, UPDATE, DELETE`.
   - `base.cm__shops` — shop directory used for pre-org authentication, platform listing, and cron enumeration.
   - `base.cm__schema_migrations` — global SHA-256 migration ledger.
   - `base.cm__reconcile_schedule` and `base.cm__shop_cron_schedule` — cross-shop cron rotation tables read and written by unbound dispatchers.
@@ -73,22 +74,35 @@ Because `db/schema.sql` is dumped with `--no-owner --no-privileges` for environm
 | Migrator / owner (`postgres` in Docker Compose; dedicated migrator login in managed Postgres) | Owns schema `base` and all objects; superuser or `BYPASSRLS` | Runs `scripts/db-migrate-remote.ts`, `scripts/db-bootstrap-runtime.ts`, and `db/activation/*.sql` over a direct (`DATABASE_URL_UNPOOLED`) connection |
 | Runtime app role (`commerce_app` in Docker Compose) | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS` | Runs the `app` server, `seed-mockshop.ts`, and `gov-keys.ts` with `ARCHWAY_REQUIRE_TENANT_RLS=1` |
 
-At startup, when `ARCHWAY_REQUIRE_TENANT_RLS=1` (enabled by default in `docker-compose.yml` and `docker-compose.prebuilt.yml`), `assertTenantRlsPosture()` (`src/db/org-scope.ts`) refuses to boot unless `current_user` is `NOSUPERUSER NOBYPASSRLS` and `cm__orders`, `cm__shop_secrets`, `cm__shop_keys`, and `cm__console_bindings` all have `relrowsecurity` and `relforcerowsecurity` enabled.
+At startup, when `ARCHWAY_REQUIRE_TENANT_RLS=1` (enabled by default in `docker-compose.yml` and `docker-compose.prebuilt.yml`), `assertTenantRlsPosture()` (`src/db/org-scope.ts`) refuses to boot unless `current_user` is `NOSUPERUSER NOBYPASSRLS` and both the explicit required tables (`cm__orders`, `cm__shop_secrets`, `cm__shop_keys`, `cm__console_bindings`, and `cm__platform_apps`) and every dynamically discovered `base.cm__*` tenant table with an `org_id uuid` column (excluding the four global exceptions above) have `relrowsecurity` and `relforcerowsecurity` enabled.
 
 ### Runtime Privilege Manifest
 
 `scripts/db-bootstrap-runtime.ts` (invoked automatically by the Compose `db-init` service) and `db/activation/grant_app_role.sql` enforce the following effective grant matrix:
 
-- **Revoked from `PUBLIC`:** `ALL ON DATABASE`, `CREATE ON SCHEMA public`, `ALL ON SCHEMA base`, `ALL ON ALL TABLES IN SCHEMA base`, `ALL ON ALL SEQUENCES IN SCHEMA base`, and `EXECUTE` on all 19 `SECURITY DEFINER` `base.cm_preorg_*` and system functions (`db/activation/revoke_public_lookups.sql`).
-- **Database, schema, and sequences (`commerce_app`):** `CONNECT` on the database, `USAGE` on schema `base`, and `USAGE, SELECT` on all sequences in schema `base`.
-- **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, and `base.cm__finance_balance_transactions_v` (all `security_invoker = true`).
-- **Functions (`commerce_app`):** `EXECUTE` on `base.archway_org_id()`, `base.cm_ledger_total_minor`, `base.cm_count_discount_code_use`, `base.cm_lock_discount_code_uses`, and all 19 `SECURITY DEFINER` pre-org and system lookups listed in `db/activation/grant_app_role.sql`.
+- **Revoked from `PUBLIC`:** `ALL ON DATABASE`, `CREATE ON SCHEMA public`, `ALL ON SCHEMA base`, `ALL ON ALL TABLES IN SCHEMA base`, `ALL ON ALL SEQUENCES IN SCHEMA base`, and `EXECUTE` on all 19 `SECURITY DEFINER` lookups (`16` `base.cm_preorg_*` + `3` system functions: `base.cm_reconcile_shop_order`, `base.cm_gov_outcome_claim`, `base.cm_ops_health`) via `db/activation/revoke_public_lookups.sql`.
+- **Database, schema, and sequences (`commerce_app`):** Bootstrap explicitly revokes `TEMP` from the runtime role on each run. The role has only `CONNECT` on the database, `USAGE` on schema `base`, and `USAGE, SELECT` on all sequences in schema `base`.
+- **Views (`commerce_app`):** `SELECT` on `base.cm__order_money_entries_v`, `base.cm__finance_payouts_v`, `base.cm__finance_balance_transactions_v`, and `base.cm__payment_acceptance_v` (all `security_invoker = true`).
+- **Functions (`commerce_app`):** The runtime role can execute all 88 routines in `base`, including those accessible through `PUBLIC`. It holds 23 direct `EXECUTE` grants on `base.archway_org_id()`, `base.cm_ledger_total_minor`, `base.cm_count_discount_code_use`, `base.cm_lock_discount_code_uses`, and all 19 `SECURITY DEFINER` lookups (`16` `base.cm_preorg_*` + `3` system functions) listed in `db/activation/grant_app_role.sql`.
 - **Tables (`commerce_app`):** `SELECT, INSERT, UPDATE, DELETE` on tenant operational tables, tightened with explicit table-level revocations:
   - **Read-only (`SELECT` only):** `base.cm__schema_migrations`.
   - **Append-only (`SELECT, INSERT` only — `UPDATE, DELETE, TRUNCATE` revoked):** `base.cm__shipping_label_ledger`, `base.cm__order_shipping_lines`, `base.cm__return_dispositions`, `base.cm__reverse_delivery_lines`.
   - **Append + bounded column updates (`DELETE, TRUNCATE` revoked, column-scoped `UPDATE`):** `base.cm__subscription_cycle_batches` (`UPDATE (refused_keys)`), `base.cm__reverse_deliveries` (`UPDATE (tracking_number, tracking_url, tracking_company, label_url, label_created_at, label_updated_at, updated_at, version)`).
   - **No hard delete (`DELETE, TRUNCATE` revoked; soft-delete or tombstone only):** `base.cm__platform_apps`, `base.cm__console_bindings`, `base.cm__shop_keys`, `base.cm__shipping_accounts`, `base.cm__privacy_settings`, `base.cm__store_credit_holds`, `base.cm__digital_download_grants`, `base.cm__payment_customizations`, `base.cm__cart_validations`, `base.cm__delivery_customizations`.
-  - **Replace-only (`SELECT, INSERT, DELETE` — `UPDATE, TRUNCATE` revoked):** `base.cm__cart_transforms`.
+  - **Replace-only (`SELECT, INSERT, DELETE` — `UPDATE, TRUNCATE` revoked):** `base.cm__cart_transforms` and `base.cm__market_catalog_exclusions`.
+
+## Privilege catalog and startup timing
+
+`db/privileges.json` records the PostgreSQL 18 bootstrap catalog after installed loyalty migrations and role setup. It includes owners, ACLs, effective runtime rights, RLS flags, routine paths, column grants, and creator defaults. The installed profile has no global or schema-specific entries in `pg_default_acl`. The reader expands direct grants, including column grants and grant options, and checks effective database, schema, table, column, sequence and routine privileges separately.
+For an existing installation, set `DATABASE_URL` to the exact target including its user. The URL user identifies the expected owner. Set `ARCHWAY_DB_APP_USER` to the configured runtime login (default `commerce_app`). Run `pnpm db:privileges:check`. It validates the baseline before connecting and compares the supplied database in a single repeatable-read, read-only transaction. It requires PG18 and catalog visibility. An audit login can supply the expected owner with `pnpm db:privileges:check --migrator owner_name`.
+
+For a new isolated CI service, set `DATABASE_URL` to the owner URL for an empty database and provide `ARCHWAY_DB_APP_PASSWORD` through the environment. Run `pnpm db:privileges:setup --expect-db commerce_ci --expect-host 127.0.0.1` with the actual database and host, then run the read-only check. Setup runs the runtime bootstrap, including login reconciliation. Use a dedicated service for the configured login.
+
+To regenerate, run `pnpm db:privileges:write` as a PG18 cluster administrator. It reserves a disposable database and role, bootstraps them, verifies the grant matrix and policies against the activation rules and `db/schema.sql`, then removes the fixtures. Review the diff in `db/privileges.json`.
+
+A database-only fresh bootstrap took 13.388 seconds on 2026-12-28, measured with `performance.now()` around `bootstrapRuntimeDatabase` after creating an empty database, including migrations, loyalty, role setup and activation. The checkout was based on `9849096a5a9d76ae3edd39341f7db37e753a9abe` with this change in progress. The machine was an 8-vCPU Linux 6.12 x86_64 workbench running PostgreSQL 18.7 locally. Other database tests ran concurrently. This is one observation, not a full-stack benchmark; it excludes database creation, seed, build, network pulls and service readiness.
+
+A single measured run (`n=1`) of `./scripts/quickstart.sh --prebuilt` on Apple Silicon with `v0.1.0-beta.6` finished in 37.5 s (37.466 s wall clock), pulling cold `linux/arm64` GHCR images against a warm local `postgres:18` cache from an empty database volume through migrations, RLS bootstrap, `mock.shop` seeding, `scripts/runtime-proof.ts`, and owner key minting. Multi-run paired cold and warm distributions remain open; record cache and network state, versions, seed work, failures, and raw paired runs when adding them.
 
 ## Canonical `db/schema.sql` Snapshot
 

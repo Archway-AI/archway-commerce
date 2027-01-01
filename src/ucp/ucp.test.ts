@@ -5,8 +5,8 @@ import { after, before, describe, test } from "node:test";
 import { runFixtures } from "../../conformance/ucp/lib.ts";
 import { adminDepsFromEnv } from "../admin/routes.ts";
 import { FakeStripe, fakeDeps, seedShop, testDatabase } from "../checkout/test-support.ts";
-import { carts, checkouts, inventoryLevels, filterSettings, shops } from "../db/schema.ts";
-import { createHash } from "node:crypto";
+import { carts, checkouts, discountCodes, exchangeRates, inventoryLevels, filterSettings, marketCountries, markets, shops } from "../db/schema.ts";
+import { createHash, randomUUIDv7 } from "node:crypto";
 import { findAbandoned } from "../abandoned/queue.ts";
 import { customerDepsFromEnv } from "../customer/config.ts";
 import { emailDepsFromEnv } from "../email/config.ts";
@@ -329,6 +329,81 @@ describe("UCP over MCP", () => {
     assert.equal((await ping()).status, 429, "callers with no address share one slice");
     assert.equal((await ping("203.0.113.2")).status, 200, "a different address still has its own share");
   }));
+
+  test("create_cart and update_cart omit zero items_discount, emit negative items_discount when discounted, and honor context.address_country without buyer.email", async () => {
+    const variant = (await call("search_catalog", { catalog: { query: "hoodie" } })).out.products[0].variants[0].id;
+    const noDiscount = (await call("create_cart", { cart: { line_items: [{ item: { id: variant }, quantity: 1 }] } })).out;
+    assert.equal(noDiscount.totals.find((x: Json) => x.type === "items_discount"), undefined, "zero cart items_discount must be omitted");
+    assert.equal(noDiscount.line_items[0].totals.find((x: Json) => x.type === "items_discount"), undefined, "zero line items_discount must be omitted");
+
+    const codeId = randomUUIDv7();
+    const gbMarketId = randomUUIDv7();
+    const deMarketId = randomUUIDv7();
+    const gbpRateId = randomUUIDv7();
+    const eurRateId = randomUUIDv7();
+    const [shopRow] = await t.db.select({ currency: shops.currency }).from(shops).where(eq(shops.orgId, orgId));
+    await t.db.insert(discountCodes).values({ orgId, id: codeId, code: "UCP10", kind: "percentage", percentOff: "10.00" });
+    await t.db.insert(markets).values([
+      { orgId, id: gbMarketId, legacyId: 8801n, handle: "ucp-gb", name: "UCP UK", currency: "GBP" },
+      { orgId, id: deMarketId, legacyId: 8802n, handle: "ucp-de", name: "UCP Germany", currency: "EUR" },
+    ]);
+    await t.db.insert(marketCountries).values([
+      { orgId, country: "GB", marketId: gbMarketId },
+      { orgId, country: "DE", marketId: deMarketId },
+    ]);
+    await t.db.insert(exchangeRates).values([
+      { orgId, id: gbpRateId, baseCurrency: shopRow.currency, quoteCurrency: "GBP", rate: "0.55", source: "test", fetchedAt: new Date() },
+      { orgId, id: eurRateId, baseCurrency: shopRow.currency, quoteCurrency: "EUR", rate: "0.65", source: "test", fetchedAt: new Date() },
+    ]);
+    try {
+      const discounted = (await call("create_cart", {
+        cart: { line_items: [{ item: { id: variant }, quantity: 1 }], discounts: { codes: ["UCP10"] } },
+      })).out;
+      const cartDisc = discounted.totals.find((x: Json) => x.type === "items_discount");
+      const lineDisc = discounted.line_items[0].totals.find((x: Json) => x.type === "items_discount");
+      assert.ok(cartDisc && cartDisc.amount < 0, `expected negative cart items_discount, got ${JSON.stringify(discounted.totals)}`);
+      assert.ok(lineDisc && lineDisc.amount < 0, `expected negative line items_discount, got ${JSON.stringify(discounted.line_items[0].totals)}`);
+
+      const gbCart = (await call("create_cart", {
+        cart: { line_items: [{ item: { id: variant }, quantity: 1 }], context: { address_country: "gb" } },
+      })).out;
+      assert.equal(gbCart.currency, "GBP");
+      assert.equal(gbCart.buyer, undefined);
+      const gbToken = /Cart\/([\w-]+)\?/.exec(gbCart.id)![1];
+      const [gbRow] = await t.db.select().from(carts).where(eq(carts.token, gbToken));
+      assert.equal(gbRow.buyerCountry, "GB");
+
+      const deCart = (await call("update_cart", {
+        id: gbCart.id,
+        cart: { line_items: [{ id: gbCart.line_items[0].id, item: { id: variant }, quantity: 1 }], context: { address_country: "de" } },
+      })).out;
+      assert.equal(deCart.currency, "EUR");
+      const [deRow] = await t.db.select().from(carts).where(eq(carts.token, gbToken));
+      assert.equal(deRow.buyerCountry, "DE");
+
+      const withEmail = (await call("create_cart", {
+        cart: { line_items: [{ item: { id: variant }, quantity: 1 }], buyer: { email: "keep@example.com" }, context: { address_country: "GB" } },
+      })).out;
+      assert.equal(withEmail.currency, "GBP");
+      assert.equal(withEmail.buyer.email, "keep@example.com");
+      const movedCountry = (await call("update_cart", {
+        id: withEmail.id,
+        cart: { line_items: [{ id: withEmail.line_items[0].id, item: { id: variant }, quantity: 1 }], context: { address_country: "DE" } },
+      })).out;
+      assert.equal(movedCountry.currency, "EUR");
+      assert.equal(movedCountry.buyer.email, "keep@example.com");
+    } finally {
+      await t.db.update(carts).set({ marketId: null }).where(eq(carts.marketId, gbMarketId));
+      await t.db.update(carts).set({ marketId: null }).where(eq(carts.marketId, deMarketId));
+      await t.db.delete(marketCountries).where(eq(marketCountries.marketId, gbMarketId));
+      await t.db.delete(marketCountries).where(eq(marketCountries.marketId, deMarketId));
+      await t.db.delete(markets).where(eq(markets.id, gbMarketId));
+      await t.db.delete(markets).where(eq(markets.id, deMarketId));
+      await t.db.delete(exchangeRates).where(eq(exchangeRates.id, gbpRateId));
+      await t.db.delete(exchangeRates).where(eq(exchangeRates.id, eurRateId));
+      await t.db.delete(discountCodes).where(eq(discountCodes.id, codeId));
+    }
+  });
 
   // Last: a second shop makes the shop ambiguous for the token-less calls above.
   test("a cart id sent under another shop's storefront token finds nothing", async () => {

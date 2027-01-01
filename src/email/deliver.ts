@@ -24,7 +24,7 @@
 // has no such header, so the retry carries the same Message-ID and may arrive twice. The window is the lease (60 s)
 // plus a crash between the send and the one UPDATE that records it.
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
-import { waitUntil } from "@vercel/functions";
+import { waitUntil } from "../ops/vercel.ts";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { Hono } from "hono";
 import { withReadOnlyOrgTx } from "../db/client.ts";

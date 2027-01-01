@@ -9,7 +9,7 @@ import { shopperFlag } from "../orders/attention.ts";
 import { displayOrderName } from "../orders/name.ts";
 import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
-import type { Db } from "../db/client.ts";
+import { withReadOnlyOrgTx, type Db } from "../db/client.ts";
 import { customers, fulfillmentLines, fulfillments, orderDiscounts, orderLines, orders, refunds } from "../db/schema.ts";
 import { esc, formatMoney, logoHosts, page, summaryHtml } from "../checkout/pages.ts";
 import { downloadsHtml } from "../checkout/thanks-page.ts";
@@ -67,78 +67,79 @@ export function orderStatusRoutes(db: Db, deps: CustomerDeps, limiter = makeLimi
     // The org in the path is a routing hint: the link's signature is checked against that org's order before anything is shown.
     bindOrg(orgId);
 
-    const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.legacyId, legacyId)));
-    // The signature covers the order's expiry and link epoch (L1), so it is checked against the order as it stands: a revoked or lapsed link is a plain "not found".
-    const sig = c.req.query("sig") ?? "";
-    const exp = c.req.query("exp") ?? "";
-    if (!order || !orderStatusLinkValid(deps.secret, order, sig, exp, deps.now())) return await refuse();
-    const [customer] = order.customerId ? await db.select({ redactedAt: customers.redactedAt }).from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, order.customerId))) : [];
-    if (customer?.redactedAt) return await refuse();
-    if (receipt) {
-      const invoices = await invoicesOf(db, orgId, [order.id], false, []);
-      return c.html(invoiceHtml(invoices));
-    }
-    const brand = await shopBrand(db, orgId);
-    const downloads = await buyerLinks(db, order, deps.secret, deps.publicUrl, deps.now());
-    const [lines, shipments, shipmentLines, refundRows, returnRows, discounts] = await Promise.all([
-      db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
-      db.select().from(fulfillments).where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id))).orderBy(asc(fulfillments.createdAt), asc(fulfillments.id)),
-      db.select().from(fulfillmentLines).where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, order.id))),
-      db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order.id), eq(refunds.status, "succeeded"))).orderBy(asc(refunds.createdAt), asc(refunds.id)),
-      listReturns(db, orgId, { orderId: order.id, limit: 50 }),
-      db.select({ code: orderDiscounts.code }).from(orderDiscounts).where(and(eq(orderDiscounts.orgId, orgId), eq(orderDiscounts.orderId, order.id))),
-    ]);
-    // The thumbnails are the products' own images, on the shop's image host: the page's policy names those hosts and the logo's.
-    const images = await loadLineImages(db, orgId, lines);
-    pageHeaders(c, "'self'", [...new Set([...imageHosts(images), ...logoHosts(brand.logoUrl)])]);
-    const cur = order.currency;
-    const fm = (minor: bigint) => esc(formatMoney(minor, cur));
-    const title = new Map(lines.map((l) => [l.id, `${l.productTitle}${l.variantTitle && l.variantTitle !== "Default Title" ? ` (${l.variantTitle})` : ""}`]));
-    const when = (d: Date) => d.toISOString().slice(0, 10);
-    const cancelled = order.status === "cancelled";
-    const canRequestReturn = !cancelled && (order.financialStatus === "paid" || order.financialStatus === "partially_refunded");
-    const grant = new URLSearchParams({ sig, exp });
-    const returnPortalHref = `/orders/status/${orgId}/${order.legacyId}/return?${grant}`;
-    const receiptHref = `/orders/status/${orgId}/${order.legacyId}/receipt?${grant}`;
-    const RETURN_STATUS_LABEL: Record<string, string> = { REQUESTED: "Return requested", OPEN: "Return approved", DECLINED: "Return declined", CLOSED: "Return closed", CANCELED: "Return canceled" };
-    const box = (id: string, heading: string, inner: string, cls = "box") => `<section class="${cls}" aria-labelledby="${id}"><h2 id="${id}">${heading}</h2>${inner}</section>`;
-    const returnsHtml = returnRows.length
-      ? box("returns-h", "Returns &amp; Exchanges", `<ul class="plain-list" data-testid="returns">${returnRows.map((r) => {
-          const itemsText = r.returnLineItems.map((l) => `${l.quantity} × ${esc(l.lineItem?.title ?? "Item")}`).join(", ");
-          const exText = r.exchangeLineItems.length
-            ? ` · Exchange for ${r.exchangeLineItems.map((e) => `${e.quantity} × ${esc(e.title)}${e.variantTitle && e.variantTitle !== "Default Title" ? ` (${esc(e.variantTitle)})` : ""}`).join(", ")}`
-            : "";
-          const pendingPay = r.settlements.find((s) => s.direction === "charge" && s.status === "pending" && s.paymentUrl);
-          const payUrl = pendingPay ? safeUrl(pendingPay.paymentUrl) : null;
-          const declineText = r.decline ? ` · Reason: ${esc(r.decline.reason.replace(/_/g, " ").toLowerCase())}${r.decline.note ? ` (${esc(r.decline.note)})` : ""}` : "";
-          return `<li><strong>${esc(r.name)}</strong> · ${esc(RETURN_STATUS_LABEL[r.status] ?? r.status)} · ${itemsText}${exText}${declineText}${payUrl ? ` · <a href="${esc(payUrl)}" rel="noopener noreferrer">Pay exchange balance (${fm(BigInt(pendingPay!.amountMinor))})</a>` : ""}</li>`;
-        }).join("")}</ul>`)
-      : "";
-    // Each shipment is a card: what it is, what is in it, and its tracking (a link only when the address is http or https). The link is on the
-    // tracking number, or on the carrier's name when the carrier gave no number.
-    const shipmentsHtml = shipments.length === 0 ? "<p>No shipments yet.</p>" : `<ul class="shipment-list" data-testid="shipments">${shipments.map((f) => {
-      const items = shipmentLines.filter((l) => l.fulfillmentId === f.id).map((l) => `${l.quantity} × ${esc(title.get(l.orderLineId) ?? "Item")}`).join(", ");
-      const url = safeUrl(f.trackingUrl);
-      const linked = (text: string) => (url && text ? `<a href="${esc(url)}" rel="noopener noreferrer">${text}</a>` : text);
-      const company = f.trackingCompany ? esc(f.trackingCompany) : "";
-      const track = f.trackingNumber ? [company, linked(esc(f.trackingNumber))].filter(Boolean).join(" ") : linked(company);
-      return `<li class="shipment"><p class="shipment-state"><strong>${esc(f.status === "success" ? "Shipped" : f.status === "cancelled" ? "Cancelled" : "Preparing")}</strong></p>${items ? `<p class="shipment-items">${items}</p>` : ""}${track ? `<p class="tracking">${track}</p>` : ""}</li>`;
-    }).join("")}</ul>`;
-    const shipTo = addressLinesOf(order.shippingAddress);
-    const summary = summaryHtml({
-      currency: cur,
-      lines: lines.map((l) => {
-        const image = l.variantId ? images.get(l.variantId) : undefined;
-        return { title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity, lineMinor: multiplyMinor(linePrice(order, l).unitMinor, BigInt(l.quantity)), imageUrl: image?.url, imageAlt: image?.alt ?? l.productTitle, attributes: l.attributes };
-      }),
-      ...shopperPrices(order), discountMinor: order.discountMinor, discountCodes: discounts.map((d) => d.code), taxMinor: order.taxMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
-    }).replace(' id="order-total" data-total', "");
+    return withReadOnlyOrgTx(db, orgId, async () => {
+      const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.legacyId, legacyId)));
+      // The signature covers the order's expiry and link epoch (L1), so it is checked against the order as it stands: a revoked or lapsed link is a plain "not found".
+      const sig = c.req.query("sig") ?? "";
+      const exp = c.req.query("exp") ?? "";
+      if (!order || !orderStatusLinkValid(deps.secret!, order, sig, exp, deps.now())) return await refuse();
+      const [customer] = order.customerId ? await db.select({ redactedAt: customers.redactedAt }).from(customers).where(and(eq(customers.orgId, orgId), eq(customers.id, order.customerId))) : [];
+      if (customer?.redactedAt) return await refuse();
+      if (receipt) {
+        const invoices = await invoicesOf(db, orgId, [order.id], false, []);
+        return c.html(invoiceHtml(invoices));
+      }
+      const brand = await shopBrand(db, orgId);
+      const downloads = await buyerLinks(db, order, deps.secret!, deps.publicUrl, deps.now());
+      const [lines, shipments, shipmentLines, refundRows, returnRows, discounts] = await Promise.all([
+        db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id))).orderBy(asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id)),
+        db.select().from(fulfillments).where(and(eq(fulfillments.orgId, orgId), eq(fulfillments.orderId, order.id))).orderBy(asc(fulfillments.createdAt), asc(fulfillments.id)),
+        db.select().from(fulfillmentLines).where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, order.id))),
+        db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order.id), eq(refunds.status, "succeeded"))).orderBy(asc(refunds.createdAt), asc(refunds.id)),
+        listReturns(db, orgId, { orderId: order.id, limit: 50 }),
+        db.select({ code: orderDiscounts.code }).from(orderDiscounts).where(and(eq(orderDiscounts.orgId, orgId), eq(orderDiscounts.orderId, order.id))),
+      ]);
+      // The thumbnails are the products' own images, on the shop's image host: the page's policy names those hosts and the logo's.
+      const images = await loadLineImages(db, orgId, lines);
+      pageHeaders(c, "'self'", [...new Set([...imageHosts(images), ...logoHosts(brand.logoUrl)])]);
+      const cur = order.currency;
+      const fm = (minor: bigint) => esc(formatMoney(minor, cur));
+      const title = new Map(lines.map((l) => [l.id, `${l.productTitle}${l.variantTitle && l.variantTitle !== "Default Title" ? ` (${l.variantTitle})` : ""}`]));
+      const when = (d: Date) => d.toISOString().slice(0, 10);
+      const cancelled = order.status === "cancelled";
+      const canRequestReturn = !cancelled && (order.financialStatus === "paid" || order.financialStatus === "partially_refunded");
+      const grant = new URLSearchParams({ sig, exp });
+      const returnPortalHref = `/orders/status/${orgId}/${order.legacyId}/return?${grant}`;
+      const receiptHref = `/orders/status/${orgId}/${order.legacyId}/receipt?${grant}`;
+      const RETURN_STATUS_LABEL: Record<string, string> = { REQUESTED: "Return requested", OPEN: "Return approved", DECLINED: "Return declined", CLOSED: "Return closed", CANCELED: "Return canceled" };
+      const box = (id: string, heading: string, inner: string, cls = "box") => `<section class="${cls}" aria-labelledby="${id}"><h2 id="${id}">${heading}</h2>${inner}</section>`;
+      const returnsHtml = returnRows.length
+        ? box("returns-h", "Returns &amp; Exchanges", `<ul class="plain-list" data-testid="returns">${returnRows.map((r) => {
+            const itemsText = r.returnLineItems.map((l) => `${l.quantity} × ${esc(l.lineItem?.title ?? "Item")}`).join(", ");
+            const exText = r.exchangeLineItems.length
+              ? ` · Exchange for ${r.exchangeLineItems.map((e) => `${e.quantity} × ${esc(e.title)}${e.variantTitle && e.variantTitle !== "Default Title" ? ` (${esc(e.variantTitle)})` : ""}`).join(", ")}`
+              : "";
+            const pendingPay = r.settlements.find((s) => s.direction === "charge" && s.status === "pending" && s.paymentUrl);
+            const payUrl = pendingPay ? safeUrl(pendingPay.paymentUrl) : null;
+            const declineText = r.decline ? ` · Reason: ${esc(r.decline.reason.replace(/_/g, " ").toLowerCase())}${r.decline.note ? ` (${esc(r.decline.note)})` : ""}` : "";
+            return `<li><strong>${esc(r.name)}</strong> · ${esc(RETURN_STATUS_LABEL[r.status] ?? r.status)} · ${itemsText}${exText}${declineText}${payUrl ? ` · <a href="${esc(payUrl)}" rel="noopener noreferrer">Pay exchange balance (${fm(BigInt(pendingPay!.amountMinor))})</a>` : ""}</li>`;
+          }).join("")}</ul>`)
+        : "";
+      // Each shipment is a card: what it is, what is in it, and its tracking (a link only when the address is http or https). The link is on the
+      // tracking number, or on the carrier's name when the carrier gave no number.
+      const shipmentsHtml = shipments.length === 0 ? "<p>No shipments yet.</p>" : `<ul class="shipment-list" data-testid="shipments">${shipments.map((f) => {
+        const items = shipmentLines.filter((l) => l.fulfillmentId === f.id).map((l) => `${l.quantity} × ${esc(title.get(l.orderLineId) ?? "Item")}`).join(", ");
+        const url = safeUrl(f.trackingUrl);
+        const linked = (text: string) => (url && text ? `<a href="${esc(url)}" rel="noopener noreferrer">${text}</a>` : text);
+        const company = f.trackingCompany ? esc(f.trackingCompany) : "";
+        const track = f.trackingNumber ? [company, linked(esc(f.trackingNumber))].filter(Boolean).join(" ") : linked(company);
+        return `<li class="shipment"><p class="shipment-state"><strong>${esc(f.status === "success" ? "Shipped" : f.status === "cancelled" ? "Cancelled" : "Preparing")}</strong></p>${items ? `<p class="shipment-items">${items}</p>` : ""}${track ? `<p class="tracking">${track}</p>` : ""}</li>`;
+      }).join("")}</ul>`;
+      const shipTo = addressLinesOf(order.shippingAddress);
+      const summary = summaryHtml({
+        currency: cur,
+        lines: lines.map((l) => {
+          const image = l.variantId ? images.get(l.variantId) : undefined;
+          return { title: l.productTitle, variantTitle: l.variantTitle, quantity: l.quantity, lineMinor: multiplyMinor(linePrice(order, l).unitMinor, BigInt(l.quantity)), imageUrl: image?.url, imageAlt: image?.alt ?? l.productTitle, attributes: l.attributes };
+        }),
+        ...shopperPrices(order), discountMinor: order.discountMinor, discountCodes: discounts.map((d) => d.code), taxMinor: order.taxMinor, tipMinor: order.tipMinor, totalMinor: order.totalMinor,
+      }).replace(' id="order-total" data-total', "");
 
-    // Laid out as the thank-you page (src/checkout/thanks-page.ts): the order on the left, its summary on the right, folded on a small screen.
-    const blocks = await pageBlocks(db, {
-      orgId, checkoutId: order.checkoutId, orderId: order.id, slots: ["order_status_after_details"],
-    }, deps, deps.secret);
-    const body = `<div class="layout thanks" id="status-root">
+      // Laid out as the thank-you page (src/checkout/thanks-page.ts): the order on the left, its summary on the right, folded on a small screen.
+      const blocks = await pageBlocks(db, {
+        orgId, checkoutId: order.checkoutId, orderId: order.id, slots: ["order_status_after_details"],
+      }, deps, deps.secret);
+      const body = `<div class="layout thanks" id="status-root">
 <main id="main" class="form-col"><div class="thanks-col">
 <header class="thanks-head"><div><p class="eyebrow">Placed ${esc(when(order.placedAt))}</p><h1>Order ${esc(displayOrderName(order))}</h1></div></header>
 ${box("status-h", "Order status", `<dl class="details">
@@ -157,11 +158,12 @@ ${blocks.html.order_status_after_details ?? ""}<div class="thanks-foot">${canReq
 <div class="summary-body"><h2 class="sr-only">Order summary</h2>${summary}</div>
 </aside>
 </div>`;
-    // The shop's checkout theme: the policy pageHeaders set gains the theme logo's origin (its style-src already allows the style element).
-    const theme = await shopThemeRender(db, orgId, deps);
-    const res = await c.html(page(`Order ${displayOrderName(order)}`, body, { ...brand, homeUrl: deps.storefrontUrl, bodyClass: "checkout", head: theme.style + blocks.style }));
-    res.headers.set("Content-Security-Policy", withThemeCsp(res.headers.get("Content-Security-Policy") ?? "", theme, blocks));
-    return res;
+      // The shop's checkout theme: the policy pageHeaders set gains the theme logo's origin (its style-src already allows the style element).
+      const theme = await shopThemeRender(db, orgId, deps);
+      const res = await c.html(page(`Order ${displayOrderName(order)}`, body, { ...brand, homeUrl: deps.storefrontUrl, bodyClass: "checkout", head: theme.style + blocks.style }));
+      res.headers.set("Content-Security-Policy", withThemeCsp(res.headers.get("Content-Security-Policy") ?? "", theme, blocks));
+      return res;
+    });
   });
   return app;
 }

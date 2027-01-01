@@ -3,12 +3,10 @@
 // metaobjects whose fields reference files costs a fixed number of statements, not one per field.
 import { eq } from "drizzle-orm";
 import type { Ctx, ResolverMap } from "../context.ts";
-import { shops, variants } from "../db/schema.ts";
-import * as cm from "../db/schema.ts";
-import { and, inArray, sql } from "drizzle-orm";
+import { shops } from "../db/schema.ts";
 import { gid, iso, parseGid } from "../format.ts";
 import { tickBatch } from "../catalog/loaders.ts";
-import { catalog, listConnection, loadVariantNodes, policyNode } from "../catalog/resolvers.ts";
+import { catalog, listConnection, policyNode, variantNode } from "../catalog/resolvers.ts";
 import * as tr from "../translations/storefront.ts";
 import { translatableMetafieldType } from "../translations/store.ts";
 import type { PageArgs } from "../catalog/resolvers.ts";
@@ -46,9 +44,9 @@ const definitions = (ctx: Ctx) => (state(ctx).defs ??= readMetafieldDefinitions(
 
 // ---- files, metaobjects, reference loading -----------------------------------------------------------
 
-const FILE_TYPE = { image: "MediaImage", generic_file: "GenericFile", video: "Video" } as const;
+export const FILE_TYPE = { image: "MediaImage", generic_file: "GenericFile", video: "Video" } as const;
 
-function fileNode(f: FileRow) {
+export function fileNode(f: FileRow) {
   const type = FILE_TYPE[f.kind];
   const base = { __typename: type, id: gid(type, f.legacyId), alt: f.alt };
   if (f.kind === "image") {
@@ -61,7 +59,7 @@ function fileNode(f: FileRow) {
   return { ...base, mimeType: f.mimeType, originalFileSize: f.sizeBytes == null ? null : Number(f.sizeBytes), url: f.url, previewImage: null };
 }
 
-function metaobjectNode(def: MetaobjectDefinition, row: MetaobjectRow) {
+export function metaobjectNode(def: MetaobjectDefinition, row: MetaobjectRow) {
   return {
     __typename: "Metaobject", id: gid("Metaobject", row.legacyId), handle: row.handle, type: def.type, createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt),
     onlineStoreUrl: null, seo: null, legacyId: String(row.legacyId), displayName: displayName(def, row),
@@ -90,15 +88,33 @@ async function loadReferences(ctx: Ctx, gids: string[]): Promise<Map<string, unk
         return give((id) => byId.get(id));
       }
       case "ProductVariant": {
-        const rows = await ctx.db.select({ id: variants.id, legacyId: variants.legacyId }).from(variants).where(and(eq(variants.orgId, ctx.orgId), inArray(sql`${variants.legacyId}::text`, ids)));
-        const nodes = await loadVariantNodes(ctx, rows.map((r) => r.id));
-        const byLegacy = new Map(rows.map((r, i) => [String(r.legacyId), nodes[i]]));
-        return give((id) => byLegacy.get(id));
+        const owners = await port.productsByVariantLegacyIds(ids);
+        return give((id) => {
+          const p = owners.get(id);
+          const v = p?.variants.find((x) => x.legacyId === id);
+          return p && v ? variantNode(p, v) : undefined;
+        });
       }
-      case "Collection": { const all = await port.collections(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Collection", ...c }; }); }
-      case "Page": { const all = await port.pages(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Page", ...c }; }); }
-      case "Blog": { const all = await port.blogs(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Blog", ...c }; }); }
-      case "Article": { const all = await port.articles(); return give((id) => { const c = all.find((x) => x.legacyId === id); return c && { __typename: "Article", ...c }; }); }
+      case "Collection": {
+        const found = await port.collections({ legacyIds: ids });
+        const byId = new Map(found.map((c) => [c.legacyId, { __typename: "Collection", ...c }]));
+        return give((id) => byId.get(id));
+      }
+      case "Page": {
+        const found = await port.pages({ legacyIds: ids });
+        const byId = new Map(found.map((p) => [p.legacyId, { __typename: "Page", ...p }]));
+        return give((id) => byId.get(id));
+      }
+      case "Blog": {
+        const found = await port.blogs({ legacyIds: ids });
+        const byId = new Map(found.map((b) => [b.legacyId, { __typename: "Blog", ...b }]));
+        return give((id) => byId.get(id));
+      }
+      case "Article": {
+        const found = await port.articles({ legacyIds: ids });
+        const byId = new Map(found.map((a) => [a.legacyId, { __typename: "Article", ...a }]));
+        return give((id) => byId.get(id));
+      }
       case "Metaobject": {
         const found = await readMetaobjects(ctx.db, ctx.orgId, { legacyIds: ids });
         const byLegacy = new Map(found.map((f) => [String(f.row.legacyId), metaobjectNode(f.definition, f.row)]));
@@ -162,17 +178,17 @@ const same = (p: object) => p;
 
 // ---- menus ----------------------------------------------------------------------------------------------------
 
-async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[number]) {
+export async function menuNode(ctx: Ctx, menu: Awaited<ReturnType<typeof readMenus>>[number]) {
   const flat = flatten(menu.items);
   const targets = await menuTargets(ctx.db, ctx.orgId, flat);
   const build = (item: MenuItem): object => {
     const resourceGid = item.resourceId ? (targets.get(`${item.type}:${item.resourceId}`)?.gid ?? null) : null;
     return {
-      id: gid("MenuItem", item.legacyId), title: tr.text(ctx, "menu_item", item.id, "title", item.title), type: item.type, tags: item.tags, resourceId: resourceGid, url: menuItemUrl(item, targets, ctx.orgId),
+      __typename: "MenuItem", id: gid("MenuItem", item.legacyId), title: tr.text(ctx, "menu_item", item.id, "title", item.title), type: item.type, tags: item.tags, resourceId: resourceGid, url: menuItemUrl(item, targets, ctx.orgId),
       items: item.items.map(build), _resource: () => menuResource(ctx, item, resourceGid),
     };
   };
-  return { id: gid("Menu", menu.legacyId), handle: menu.handle, title: tr.text(ctx, "menu", menu.id, "title", menu.title), items: menu.items.map(build), itemsCount: menu.items.length };
+  return { __typename: "Menu", id: gid("Menu", menu.legacyId), handle: menu.handle, title: tr.text(ctx, "menu", menu.id, "title", menu.title), items: menu.items.map(build), itemsCount: menu.items.length };
 }
 
 async function menuResource(ctx: Ctx, item: MenuItem, resourceGid: string | null) {

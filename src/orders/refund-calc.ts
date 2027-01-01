@@ -7,6 +7,7 @@ import { inboundGid, fractionDigits } from "../format.ts";
 import type { LandedCostComponents } from "../landed-cost/port.ts";
 import { allocate } from "../money/allocate.ts";
 import { money, minMinor, maxMinor, negateMinor, positiveMinor, subtractMinor, sumMinor } from "../money/money.ts";
+import type { PaymentProviderId } from "../payments/port.ts";
 
 export class RefundError extends Error {
   readonly status: 400 | 403 | 404 | 409 | 502;
@@ -625,7 +626,7 @@ export type TenderGiftSale = {
 
 export type SuggestedTransaction = {
   kind: "REFUND";
-  gateway: "gift_card" | "store_credit" | "stripe" | "paypal" | "replacement_gift_card";
+  gateway: "gift_card" | "store_credit" | PaymentProviderId | "replacement_gift_card";
   parentTransactionId: string | null;
   giftCardId?: string;
   amountMinor: string;
@@ -637,7 +638,9 @@ export const transactionMinor = (tx: RefundTransactionInput, currency: string, i
   ? parseDecimalMinor(tx.amount, currency, `transactions[${index}].amount`, { allowZero: false })
   : BigInt(tx.amountMinor!);
 
-const GATEWAYS = new Set<string>(["gift_card", "store_credit", "stripe", "paypal", "replacement_gift_card"]);
+const GATEWAYS = new Set<string>([
+  "gift_card", "store_credit", "stripe", "braintree", "paypal", "adyen", "nmi", "authorizenet", "replacement_gift_card",
+]);
 
 /**
  * Checks the transactions that name a tender (Shopify OrderTransactionInput `gateway`, `parentId`) against `plan`, the allocation the refund will
@@ -676,7 +679,7 @@ export function checkRequestedTenders(transactions: RefundTransactionInput[], pl
 export async function computeSuggestedTransactions(
   amountMinor: bigint,
   giftSales: TenderGiftSale[],
-  allocatePayments: (amount: bigint) => Promise<readonly { transactionId: string | null; gateway: "stripe" | "paypal"; amountMinor: bigint; roomMinor: bigint }[]>,
+  allocatePayments: (amount: bigint) => Promise<readonly { transactionId: string | null; gateway: PaymentProviderId; amountMinor: bigint; roomMinor: bigint }[]>,
   storeCredit: { transactionId: string | null; availableMinor: bigint; usable: boolean } | null = null,
 ): Promise<SuggestedTransaction[]> {
   if (amountMinor <= 0n) return [];

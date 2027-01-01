@@ -50,6 +50,7 @@ async function setup(t: TestContext) {
   fake.seedMethod("original", "shopper");
   const opts = { gateway: fake, now: () => now };
   const gateway = braintreeGateway(db, route, credentials, opts);
+  assert.equal(gateway.capabilities.supportsPayoutSync, false);
   async function open(capture: "manual" | "auto" = "auto", consentId?: string) {
     const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }]);
     const checkoutId = randomUUID();

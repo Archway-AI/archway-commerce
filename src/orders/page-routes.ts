@@ -71,8 +71,11 @@ export function orderPageRoutes(db: Db, { now = Date.now }: PageOptions = {}, li
   const perClient = limiter({ name: "sign-in", max: SIGN_IN_FAILURES_PER_CLIENT, windowMs: SIGN_IN_WINDOW_MS, now });
   const refuseForeignPost = (c: Context) => page(c, messagePage("Request refused", "This form can only be sent from this site."), 403);
 
-  /** The person whose cookie this is, looked up again now so that a revoked or expired key ends the session. */
-  const signedIn = (c: Context) => adminSessionPerson(db, getCookie(c, COOKIE), now());
+  /** The person whose cookie this is, looked up again now so that a revoked, expired, or newly scoped key ends the session. */
+  const signedIn = async (c: Context) => {
+    const person = await adminSessionPerson(db, getCookie(c, COOKIE), now());
+    return person && person.permissionMode !== "scoped" ? person : null;
+  };
   const askToSignIn = (c: Context) => {
     const url = new URL(c.req.url);
     const next = safeNext(url.pathname + url.search) ? url.pathname + url.search : "/admin/orders";
@@ -97,7 +100,7 @@ export function orderPageRoutes(db: Db, { now = Date.now }: PageOptions = {}, li
       return page(c, messagePage("Too many attempts", "Too many sign-in attempts failed. Wait a few minutes and try again."), 429);
     }
     const person = await adminSignInPerson(db, given, new URL(c.req.url).hostname, new Date(now()));
-    if (!person) {
+    if (!person || person.permissionMode === "scoped") {
       if (client) await perClient.fail(client);
       return page(c, signInPage(next, "That key was not accepted."), 401);
     }

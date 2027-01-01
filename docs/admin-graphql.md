@@ -1,6 +1,8 @@
 # Shopify Admin GraphQL API subset (`2026-10`)
 
-Archway serves a subset of Shopify's Admin GraphQL API at `POST /admin/api/2026-10/graphql.json`. Only API version `2026-10` is supported; any other version returns HTTP `404` with `extensions.code: "UNSUPPORTED_API_VERSION"`.
+Archway serves a subset of Shopify's Admin GraphQL API at `POST /admin/api/:version/graphql.json` across the rolling `2026-01` to `2026-10` version window (`src/http/api-version.ts`). Every supported version is served with `2026-10` behavior and sets `X-Shopify-API-Version: 2026-10`. Any version outside that window returns HTTP `404` with `extensions.code: "UNSUPPORTED_API_VERSION"`.
+
+For OAuth apps and connectors that verify access tokens immediately after installation, Archway also serves the minimal REST Admin shop probe `GET /admin/api/:version/shop.json` across the same rolling `2026-01` to `2026-10` window (`src/admin-graphql/shop-rest.ts`). It accepts the same `X-Shopify-Access-Token` credentials as Admin GraphQL and returns basic shop metadata (`id`, `name`, `email`, `domain`, `myshopify_domain`, `currency`, `country_code`, `country_name`, `iana_timezone`, `weight_unit`, `taxes_included`, `money_format`, `money_with_currency_format`, `created_at`, `updated_at`).
 
 ## Schema generation
 

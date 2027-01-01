@@ -15,7 +15,8 @@ import { countResult, type CountArgs } from "./connections.ts";
 import { evalSearch, matchDate, matchId, matchText, parseSearchQuery } from "./search.ts";
 import { once } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
-import { runGoverned } from "./mutations.ts";
+import { adminGid, parseTypedGid } from "./gids.ts";
+import { findPriorGovRequest, runGoverned } from "./mutations.ts";
 import { paginate } from "./paging.ts";
 import type { PageArgs } from "./paging.ts";
 import { shopNode } from "./queries.ts";
@@ -135,6 +136,21 @@ export const appQueryResolvers: Record<string, Resolver> = {
   },
 };
 
+const APP_UNINSTALL_ERROR_CODES = new Set([
+  "APP_NOT_FOUND",
+  "APP_NOT_INSTALLED",
+  "USER_PERMISSIONS_INSUFFICIENT",
+  "APP_UNINSTALL_ERROR",
+]);
+
+function appUninstallErrorCode(code: string): string {
+  if (APP_UNINSTALL_ERROR_CODES.has(code)) return code;
+  if (code === "NOT_FOUND") return "APP_NOT_FOUND";
+  if (code === "NOT_INSTALLED") return "APP_NOT_INSTALLED";
+  if (code === "ACCESS_DENIED") return "USER_PERMISSIONS_INSUFFICIENT";
+  return "APP_UNINSTALL_ERROR";
+}
+
 export const appMutationResolvers: Record<string, Resolver> = {
   webhookSubscriptionCreate: async (_p, args: { topic: string; webhookSubscription: SubscriptionInputArgs }, ctx) => {
     const input = args.webhookSubscription;
@@ -188,17 +204,36 @@ export const appMutationResolvers: Record<string, Resolver> = {
     return { webhookSubscription: updated ? subscriptionNode(updated) : null, userErrors: [] };
   },
 
-  webhookSubscriptionDelete: async (_p, { id }: { id: string }, ctx) => {
+  webhookSubscriptionDelete: async (_p, { id, rest }: { id: string; rest?: boolean }, ctx) => {
     const app = ctx.credential.app;
+    const action = app ? "cm.app.webhook_unsubscribe" : "cm.webhook.unsubscribe";
+    const prior = await findPriorGovRequest(ctx, action);
+    if (prior && (!app || prior.installationId === app.installationId)) {
+      const parsed = parseTypedGid(id, "WebhookSubscription");
+      const trimmed = id.trim();
+      const matchesPrior = prior.webhookId === id
+        || prior.deletedId === id
+        || (parsed?.kind === "uuid" && prior.id === parsed.id)
+        || (parsed?.kind === "legacy" && prior.deletedId === adminGid("WebhookSubscription", parsed.legacyId))
+        || (typeof prior.id === "string" && prior.id.toLowerCase() === trimmed.toLowerCase())
+        || (/^\d+$/.test(trimmed) && prior.deletedId === adminGid("WebhookSubscription", trimmed));
+      if (matchesPrior) {
+        const ran = await runGoverned(ctx, action, prior, { field: ["id"] });
+        if (!ran.ok) return { deletedWebhookSubscriptionId: null, userErrors: ran.userErrors };
+        return { deletedWebhookSubscriptionId: (ran.result.body as { deletedWebhookSubscriptionId: string }).deletedWebhookSubscriptionId, userErrors: [] };
+      }
+    }
     const row = await findVisibleSubscription(ctx.db, ctx.orgId, id, app?.installationId);
-    if (!row) {
+    if (!row || (rest && !representable(row, true))) {
       return { deletedWebhookSubscriptionId: null, userErrors: [{ field: ["id"], message: "Webhook subscription does not exist", code: "NOT_FOUND" }] };
     }
-    const ran = app
-      ? await runGoverned(ctx, "cm.app.webhook_unsubscribe", { installationId: app.installationId, id: row.id }, { field: ["id"] })
-      : await runGoverned(ctx, "cm.webhook.unsubscribe", { id: row.id }, { field: ["id"] });
+    const deletedId = adminGid("WebhookSubscription", row.legacyId);
+    const params = app
+      ? { installationId: app.installationId, id: row.id, webhookId: id, deletedId }
+      : { id: row.id, webhookId: id, deletedId };
+    const ran = await runGoverned(ctx, action, params, { field: ["id"] });
     if (!ran.ok) return { deletedWebhookSubscriptionId: null, userErrors: ran.userErrors };
-    return { deletedWebhookSubscriptionId: row ? (ran.result.body as { deletedWebhookSubscriptionId: string }).deletedWebhookSubscriptionId : null, userErrors: [] };
+    return { deletedWebhookSubscriptionId: (ran.result.body as { deletedWebhookSubscriptionId: string }).deletedWebhookSubscriptionId, userErrors: [] };
   },
 
   appUninstall: async (_p, _a, ctx) => {
@@ -206,7 +241,12 @@ export const appMutationResolvers: Record<string, Resolver> = {
     if (!app) throw new GraphQLError("appUninstall is for an app's own access token", { extensions: { code: "ACCESS_DENIED", documentation: "https://shopify.dev/api/usage/access-scopes" } });
     const [row] = await ctx.db.select().from(apps).where(and(eq(apps.orgId, ctx.orgId), eq(apps.id, app.appId)));
     const ran = await runGoverned(ctx, "cm.app.uninstall", { id: app.appId }, { field: [] });
-    if (!ran.ok) return { app: null, userErrors: ran.userErrors };
+    if (!ran.ok) {
+      return {
+        app: null,
+        userErrors: ran.userErrors.map((e) => ({ ...e, code: appUninstallErrorCode(e.code) })),
+      };
+    }
     return { app: row ? { id: appGid(row), apiKey: app.clientId, title: row.title, handle: row.handle, developerName: row.developerName, embedded: false, requestedAccessScopes: scopeNodes(row.requestedScopes), installation: null } : null, userErrors: [] };
   },
 };

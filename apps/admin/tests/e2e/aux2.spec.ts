@@ -87,10 +87,10 @@ test.describe("Admin on real engine data", () => {
     await signIn(page, fx.keys.owner);
     await page.goto("/keys");
     await expect(page.getByTestId("keys-table")).toBeVisible();
-    await page.getByRole("button", { name: "Add users" }).click();
-    const addDialog = page.getByRole("dialog", { name: "Add users" });
+    await page.getByRole("button", { name: "Add API key" }).click();
+    const addDialog = page.getByRole("dialog", { name: "Add API or agent key" });
     await addDialog.getByLabel("Name", { exact: true }).fill("Night shift");
-    await addDialog.getByRole("button", { name: "Add user", exact: true }).click();
+    await addDialog.getByRole("button", { name: "Add key", exact: true }).click();
     const secretBox = page.getByTestId("minted-key");
     await expect(secretBox).toHaveText(/^cmk_[A-Za-z0-9_-]{43}$/);
     const secret = (await secretBox.textContent())!;
@@ -161,8 +161,8 @@ test.describe("Admin on real engine data", () => {
 
     // Bulk delete on the list.
     await page.getByRole("checkbox", { name: "Select Care guide" }).check();
-    page.once("dialog", (d) => void d.accept());
     await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: /Deleted|approval/i })).toBeVisible();
     await expect(page.getByText("Care guide")).toHaveCount(0);
   });

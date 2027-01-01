@@ -10,9 +10,14 @@ Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on
 | `admin` | Merchant admin app | `http://127.0.0.1:3713` |
 | `cron` | Scheduler for the engine's jobs. It uses the engine image. | None |
 
+## Deployment guides
+
+- [Run on a single VPS](../deploy/vps/README.md) with Docker Compose and automatic HTTPS through Caddy.
+- [Deploy with a Render Blueprint](../deploy/render/README.md) and configure tenant isolation on managed PostgreSQL.
+
 ## Run the demo
 
-Follow the [quickstart](../README.md#quickstart-5-minutes) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
+Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
 
 | Compose setting | Purpose |
 | --- | --- |
@@ -22,21 +27,22 @@ Follow the [quickstart](../README.md#quickstart-5-minutes) in a fresh checkout. 
 | `ARCHWAY_REQUIRE_TENANT_RLS` | Startup posture check refusing superuser or `BYPASSRLS` logins and unforced tenant tables. Defaults to `1`. |
 | `ARCHWAY_ADMIN_TOKEN` | Shared bearer token for Admin REST reads. Keep it private. |
 | `ARCHWAY_ADMIN_TOKEN_ORG` | Shop UUID that scopes the shared token. The quickstart uses the seeded demo shop UUID. |
-| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. |
+| `CRON_SECRET` | Bearer secret that the scheduler sends to the engine. Use printable characters without spaces or commas. Outside production, leaving it empty disables the scheduler, which logs `cron.disabled` and exits while the other services keep running. |
 | `ADMIN_SESSION_SECRET` | Secret that encrypts admin sign-in cookies. Sign-in fails without it. Changing it signs everyone out. |
 | `COMMERCE_PORT` | Host port for the engine, published on loopback. It defaults to `4318`. Set it in `.env` if that port is busy. |
 | `ADMIN_PORT` | Host port for the admin app, published on loopback. It defaults to `3713`. |
 
-The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images use `node:26-bookworm-slim` and install the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
+The quickstart runs `docker compose exec -T app node scripts/runtime-proof.ts` after startup. If you change `POSTGRES_APP_USER`, pass the expected login to the proof with `docker compose exec -T -e ARCHWAY_DB_APP_USER=your_login app node scripts/runtime-proof.ts`.
+
+The [engine](../Dockerfile) and [admin](../apps/admin/Dockerfile) images build on `node:26-bookworm-slim`, run on `node:26-alpine`, and install the pnpm version pinned in `packageManager` in `package.json`. [Compose](../docker-compose.yml) uses `postgres:18`. The image tags track updates within those versions. Pin image digests in your deployment if you need repeatable builds.
 
 ### Add the new services to an existing `.env`
 
-An `.env` from an earlier quickstart needs `POSTGRES_APP_PASSWORD`, `CRON_SECRET`, and `ADMIN_SESSION_SECRET`. Add any missing values once, rebuild, run `db-init` (which applies new migrations, activates forced tenant RLS, and provisions `commerce_app`), and start the stack.
+An `.env` from an earlier quickstart needs `POSTGRES_APP_PASSWORD`, `CRON_SECRET`, and `ADMIN_SESSION_SECRET`. Add any missing values once, rebuild the images, and start the stack so `db-init` runs once to apply new migrations, activate forced tenant RLS, and provision `commerce_app`.
 
 ```sh
 printf 'POSTGRES_APP_PASSWORD=%s\nCRON_SECRET=%s\nADMIN_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" >> .env
-docker compose build
-docker compose run --rm --no-deps db-init
+docker compose build app admin
 docker compose up -d --wait
 ```
 
@@ -45,6 +51,24 @@ docker compose up -d --wait
 `db-init` runs [`scripts/db-bootstrap-runtime.ts`](../scripts/db-bootstrap-runtime.ts) automatically before `app` starts (and on every upgrade). It connects as the owner role (`postgres`) to apply core and installed module migrations through the SHA-256 ledger, forces tenant row-level security (`db/activation/tenant_rls.sql`), provisions or reconciles the `NOSUPERUSER NOBYPASSRLS` runtime login (`commerce_app`), grants runtime privileges (`db/activation/grant_app_role.sql`), and revokes `PUBLIC` access (`db/activation/revoke_public_lookups.sql`). The `app` container never receives `POSTGRES_PASSWORD` and boots with `ARCHWAY_REQUIRE_TENANT_RLS=1`. See the [migration runner details](migrations.md#apply-migrations) and [Database Architecture](database.md).
 
 Run the seed only on a demo database. Rerunning it can overwrite demo catalog edits. For an offline seed, pass `MOCKSHOP_SNAPSHOT` as an environment variable to the seed container and mount a saved snapshot file at that path. The [test guide](testing.md#template-databases) describes the same snapshot setting.
+
+## Check the engine
+
+The engine serves three endpoints that need no key and read no shop data.
+
+| Endpoint | Answer |
+| --- | --- |
+| `GET /` | A discovery document listing the API version and the paths of `/health`, `/ready`, Storefront GraphQL, Admin GraphQL, the admin API, the UCP profile, the Customer Accounts MCP and the playground. A browser gets the same list as an HTML page. |
+| `GET /ready` | `200 {"ok":true}` when the engine can query PostgreSQL, `503 {"ok":false}` when it cannot. Point load balancer and orchestrator readiness probes here and keep `/health` for liveness. |
+| `GET /playground` | A GraphQL explorer for the Storefront and Admin APIs. It is on outside production. With `NODE_ENV=production` it answers `404` unless `ARCHWAY_ENABLE_PLAYGROUND=1`. |
+
+```sh
+api_url="http://127.0.0.1:${COMMERCE_PORT:-4318}"
+curl -fsS "$api_url/"
+curl -fsS "$api_url/ready"
+```
+
+`./scripts/quickstart.sh` checks `/health` and `/ready` before it prints its banner. `pnpm doctor` checks both, plus the admin app's `/api/health`.
 
 ## Query the Storefront API
 
@@ -69,9 +93,11 @@ Each call logs one JSON line with `route`, `status`, `durationMs` and `ok`. `sta
 docker compose logs --tail 20 cron
 ```
 
-On the demo shop, two routes report `503` every minute until you configure them through a Compose override. `/internal/webhooks/deliver` needs `ARCHWAY_WEBHOOK_KEY`. `/internal/outbox/deliver` needs `ARCHWAY_STOREFRONT_WEBHOOK_URL` and `SHOPIFY_WEBHOOK_SECRET`. The other jobs still run.
+When `CRON_SECRET` is empty and `NODE_ENV` is not `production`, the scheduler logs `cron.disabled` once and exits with status `0`. Compose leaves it stopped, and the engine and admin app keep running. A production scheduler refuses to start without `CRON_SECRET`, and so does a live engine. `--once` always needs it.
 
-To run every job now, use the command below. It exits with status 1 if any call fails, including those two.
+On the demo shop, if `ARCHWAY_WEBHOOK_KEY` or `ARCHWAY_STOREFRONT_WEBHOOK_URL` + `SHOPIFY_WEBHOOK_SECRET` are unset, the scheduler logs `/internal/webhooks/deliver` and `/internal/outbox/deliver` at `info` level with `"skipped": "not_configured"` and `"ok": true` while the remaining jobs run normally. Real 503 failures on those or any other routes still log at `error` level and fail `--once`.
+
+To run every job now, use the command below. It exits with status `0` once all configured jobs succeed:
 
 ```sh
 docker compose exec cron node scripts/docker-cron.ts --once
@@ -81,48 +107,64 @@ Run one scheduler for each deployment.
 
 ## Deployment settings
 
-PostgreSQL is reachable only on the Compose network. The engine and admin app listen on the host's loopback interface. To serve traffic beyond the host, put a TLS reverse proxy in front of them and block public requests to the engine's `/internal/*` routes. Set `ADMIN_COOKIE_INSECURE=0` in `.env` when the proxy serves the admin app over HTTPS, so that its cookies are sent only over HTTPS. Pass the original `Host` header to the admin app and set `X-Forwarded-Proto`, which its same-origin checks read. Use a Compose override to pass deployment settings to the `app` service. The project's `.env` supplies Compose interpolation values. The base Compose file passes only the variables declared on each service.
+PostgreSQL is reachable only on the Compose network. The engine and admin app listen on the host's loopback interface. For production self-hosted deployments, start from [`deploy/self-hosted/docker-compose.prod.yml`](../deploy/self-hosted/docker-compose.prod.yml) and put a TLS reverse proxy in front of `app` and `admin`, blocking public requests to the engine's `/internal/*` routes.
+
+- Set `ARCHWAY_ENV=production` and `NODE_ENV=production` on production deployments.
+- Set `ADMIN_COOKIE_INSECURE=0` in `.env` when the proxy serves the admin app over HTTPS, so that its cookies are sent only over HTTPS.
+- Set `TRUST_PROXY=true` (or `TRUST_PROXY=1`) when running behind a trusted reverse proxy, and configure your proxy to overwrite `X-Real-IP` with the client IP (`proxy_set_header X-Real-IP $remote_addr;`) so public rate limits and audit checks count the real client rather than the proxy socket. Never trust client-supplied `X-Real-IP` without your proxy stripping or overwriting it. If requests pass through multiple trusted reverse proxies that append to `X-Forwarded-For` (such as a CDN in front of Nginx or Caddy) instead of setting `X-Real-IP`, set `TRUST_PROXY_HOPS` to the exact number of trusted proxy hops (`1` to `16`, default `1`) so the engine selects the client IP from the right of `X-Forwarded-For` and ignores client-supplied entries on the left.
+- Pass the original `Host` header to the admin app and set `X-Forwarded-Proto`, which its same-origin checks read.
+- Configure durable object storage (`ARCHWAY_MEDIA_STORAGE=s3`, `cloudinary`, or `vercel_blob`, or a shop's own `media.storage` setting; see [media storage](media.md)). When `NODE_ENV=production` or `ARCHWAY_ENV=production` (or any non-workstation deployment), `checkMediaStorage` (`src/ops/deployment.ts`) refuses local disk uploads with HTTP `503`. The `media-data:/app/.data` volume in `docker-compose.yml` is for local and demo quickstarts only (`ARCHWAY_ENV=local`).
+
+Use a Compose override or `deploy/self-hosted/docker-compose.prod.yml` to pass deployment settings to the `app` service. The project's `.env` supplies Compose interpolation values. The base Compose file passes only the variables declared on each service.
+
+**Quickstart `.env` secrets vs. multi-shop production settings:** At runtime (`createShopApp`), the engine loads shop-scoped settings and credentials (payment providers, tax, fraud, shipping, `webhooks.signingKey`, `customer.secret`, URLs, and email transport) from per-shop database rows in `cm__shop_settings` and encrypted `cm__shop_secrets`, sealed under `ARCHWAY_SECRETS_KEY`. It does not fall back to `process.env` for shop credentials. Deployment-wide environment variables govern host-level services (`ARCHWAY_SECRETS_KEY`, `CRON_SECRET`, `ARCHWAY_WEBHOOK_KEY` for platform apps, `ARCHWAY_ALLOW_LIVE_PAYMENTS`, `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS`, and default deployment media storage `ARCHWAY_MEDIA_STORAGE`). In the local Docker quickstart, `scripts/seed-mockshop.ts` seeds unset demo shop URLs (`urls.publicUrl`, `urls.storefrontUrl`, `urls.storefrontOrigin`) into `cm__shop_settings` and seals unset `webhooks.signingKey` (from `ARCHWAY_WEBHOOK_KEY`) and `customer.secret` (from `ARCHWAY_CUSTOMER_SECRET`) into `cm__shop_secrets` when `ARCHWAY_SECRETS_KEY` is set, without overwriting existing values on reruns. In multi-shop production, configure every shop's settings and secrets through Admin (**Settings**) or via `PATCH /admin/v1/orgs/{orgId}/settings` and `POST /admin/v1/orgs/{orgId}/settings/secrets` (see [multi-shop settings and secrets](multi-shop.md#settings-and-secrets)).
 
 | Engine setting | Purpose |
 | --- | --- |
-| `ARCHWAY_ENV` | Deployment name, such as `local`, `preview`, or `production`. The engine uses it to choose deployment behavior and tag Stripe objects. A local Compose run defaults to `local`. |
+| `ARCHWAY_ENV` | Deployment name, such as `local`, `preview`, or `production`. The engine uses it to choose deployment behavior and tag Stripe objects. Set `ARCHWAY_ENV=production` in production; a local Compose run defaults to `local`. |
+| `NODE_ENV` | Set `NODE_ENV=production` in production deployments alongside `ARCHWAY_ENV=production`. |
+| `TRUST_PROXY` | Set `TRUST_PROXY=true` (or `1`) only when the engine sits behind a trusted reverse proxy that overwrites `X-Real-IP` or appends to `X-Forwarded-For`. |
+| `TRUST_PROXY_HOPS` | Number of trusted proxy hops (`1` to `16`, default `1`) used with `TRUST_PROXY=true` when resolving the client IP from the right of `X-Forwarded-For`. |
 | `ARCHWAY_SECRETS_KEY` | Deployment key for encrypting per-shop secrets. Use a base64-encoded 32-byte key or a keyring for rotation. Share it across engine instances and jobs. |
-| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. |
+| `ARCHWAY_WEBHOOK_KEY` | 32-byte hex key used to encrypt outbound app webhook secrets and enable OAuth/GitHub apps. |
+| `ARCHWAY_CUSTOMER_SECRET` | 32-byte hex secret signing Customer Account tokens, order status links, and digital download links. |
+| `CRON_SECRET` | Shared bearer secret for scheduled job endpoints. The Compose scheduler sends it in the `Authorization` header. Required on a live deployment. A non-production stack may leave it empty to turn scheduling off. |
+| `ARCHWAY_ENABLE_PLAYGROUND` | Set to `1` to serve `GET /playground` with `NODE_ENV=production`. Any other value leaves it off in production. Outside production the playground is always on. Both `docker-compose.yml` and `docker-compose.prebuilt.yml` forward this variable from `.env` to `app`. |
 | `EMAIL_PROVIDER`, `EMAIL_FROM` | Email transport and sender. The default provider, `log`, sends nothing. `resend` and `smtp` also need the credentials listed in [`.env.example`](../.env.example), passed through a Compose override. |
 | `ARCHWAY_PUBLIC_URL` | Public origin for the engine. Use an address that shoppers can reach. It defaults to the loopback address. |
 | `ARCHWAY_STOREFRONT_URL`, `STOREFRONT_ORIGIN` | Public storefront URL and allowed storefront origin. Set them for the storefront that calls the engine. |
+| `ARCHWAY_MEDIA_STORAGE` | Durable object storage backend (`s3`, `cloudinary`, or `vercel_blob`) required for uploads in production (`NODE_ENV=production` or `ARCHWAY_ENV=production`). Local disk (`local`) is allowed only on local quickstart and workstation runs (`docs/media.md`). |
 | `DATABASE_URL` | Connection for the engine's runtime database role. |
 | `DATABASE_URL_UNPOOLED` | Direct connection for the migration role. Pass it to the one-off migration command when the runtime uses a separate role or a pooler. |
 
-When the runtime role differs from the migration role, the migration role owns the schema. Grant the runtime role `USAGE` on schema `base`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables, and `USAGE` and `SELECT` on its sequences. A runtime login set up after migrations has no EXECUTE on `base.cm_preorg_console_binding` or `base.cm_preorg_domain_owner`, so calls to those two get SQLSTATE 42501. Run `db/activation/grant_app_role.sql` for it, or grant it `UPDATE` on `base.cm__gov_keys` before you run migrations. The other fourteen lookups stay open to it until `db/activation/revoke_public_lookups.sql` runs.
+When the runtime role differs from the migration role, the migration role owns the schema. Grant the runtime role `USAGE` on schema `base`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables, and `USAGE` and `SELECT` on its sequences. There are **19 `SECURITY DEFINER` lookups** (`16` `base.cm_preorg_*` pre-org lookups plus `3` system functions: `cm_reconcile_shop_order`, `cm_gov_outcome_claim`, and `cm_ops_health`). A runtime login set up after migrations has no `EXECUTE` on the five restricted pre-org lookups (`base.cm_preorg_console_binding`, `base.cm_preorg_domain_owner`, `base.cm_preorg_stripe_connect_account`, `base.cm_preorg_paypal_merchant`, and `base.cm_preorg_shipping_account_org`), so calls to those five get SQLSTATE `42501`. Run `db/activation/grant_app_role.sql` for it (or grant it `UPDATE` on `base.cm__gov_keys` before running migrations). The remaining 14 lookups stay open to `PUBLIC` until `db/activation/revoke_public_lookups.sql` runs.
 
-For tenant row-level security, follow the [runbook](RUNBOOK.md#tenant-row-level-security-not-yet-active) as the migration role before the switch to `NOBYPASSRLS`.
+Forced tenant row-level security is active by default when using `db-init` (see [Database Architecture](database.md)). When bootstrapping a managed PostgreSQL database manually as the migration role before switching `app` to a `NOBYPASSRLS` login:
 
 1. Run `db/activation/tenant_rls.sql` after the core and loyalty migrations.
-2. Run `db/activation/grant_app_role.sql` for every login the app and its jobs use, old and new, in any order. PUBLIC keeps EXECUTE on the other fourteen lookups during this step. `cm_preorg_console_binding` and `cm_preorg_domain_owner` already need a direct grant.
-3. After every grant succeeds, run `db/activation/revoke_public_lookups.sql` once, last. A login without a direct or inherited grant now gets SQLSTATE 42501 on credential lookups.
+2. Run `db/activation/grant_app_role.sql` for every login the app and its jobs use, old and new, in any order. This grants `EXECUTE` on `base.archway_org_id()`, helper functions, and all 19 `SECURITY DEFINER` lookups (`16` `cm_preorg_*` + `3` system). `PUBLIC` keeps `EXECUTE` on the 14 originally-public lookups during this step; the five restricted pre-org lookups already require a direct grant.
+3. After every grant succeeds, run `db/activation/revoke_public_lookups.sql` once, last. This revokes `EXECUTE` from `PUBLIC` on all 19 `SECURITY DEFINER` lookups; a login without a direct or inherited grant now gets SQLSTATE `42501` on credential lookups.
 
-To disable tenant row-level security and restore EXECUTE on fourteen lookups (all but `cm_preorg_console_binding` and `cm_preorg_domain_owner`) to PUBLIC, run `db/activation/rollback_tenant_rls.sql`.
+To disable tenant row-level security and restore `EXECUTE` on the 14 originally-public lookups (keeping the five restricted pre-org lookups closed to `PUBLIC`), run `db/activation/rollback_tenant_rls.sql`.
 
 Live deployments require `ARCHWAY_SECRETS_KEY` and `CRON_SECRET` at startup. Keep both in your deployment secret store. See [shop provisioning and secret rotation](multi-shop.md) for the other settings.
 
 ## Published images
 
-Each `v*` release tag publishes `linux/amd64` images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.6` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
+Release tags from `v0.1.0-beta.6` onward publish multi-arch (`linux/amd64` and `linux/arm64`) images to `ghcr.io/archway-ai/archway-commerce` and `ghcr.io/archway-ai/archway-commerce-admin`. Images carry the version without its `v`, such as `0.1.0-beta.6` or `1.2.3`, and `sha-<commit>`. `latest` follows non-prerelease tags and skips prereleases.
 
 ### Run with prebuilt images (GHCR)
 
-To run the stack without building from source, use [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart-5-minutes). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
+To run the stack without building from source, use `./scripts/quickstart.sh --prebuilt` or [`docker-compose.prebuilt.yml`](../docker-compose.prebuilt.yml) after creating `.env` from the [quickstart](../README.md#quickstart). Optionally set `ARCHWAY_IMAGE_TAG` in `.env` to pin a specific release tag or digest.
 
 ```sh
-docker compose -f docker-compose.prebuilt.yml pull app admin
-docker compose -f docker-compose.prebuilt.yml up -d --wait db
-docker compose -f docker-compose.prebuilt.yml run --rm --no-deps db-init
-docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node scripts/seed-mockshop.ts
-docker compose -f docker-compose.prebuilt.yml run --rm --no-deps app node scripts/gov-keys.ts create \
+docker compose -f docker-compose.prebuilt.yml pull
+docker compose -f docker-compose.prebuilt.yml up -d --wait
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/seed-mockshop.ts
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
+docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/gov-keys.ts create \
   --org 00000000-0000-4000-8000-000000000001 \
   --kind person --role owner --display "Demo Owner"
-docker compose -f docker-compose.prebuilt.yml up -d --wait
 ```
 
 The default [`docker-compose.yml`](../docker-compose.yml) builds from your local checkout and does not pull these images.
@@ -133,7 +175,7 @@ The default [`docker-compose.yml`](../docker-compose.yml) builds from your local
 docker compose down
 ```
 
-The `postgres-data` volume retains the database across stops and container replacements. For a demo you intend to delete, `docker compose down --volumes` also deletes that database.
+The `postgres-data` volume retains the database, and `media-data:/app/.data` retains locally uploaded media for local and demo quickstarts across stops and container replacements. For a demo you intend to delete, `docker compose down --volumes` also deletes those volumes.
 
 ## Storefront catalog cache
 

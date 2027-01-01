@@ -71,4 +71,12 @@ describe("strict input validation", () => {
     expectUnknownField(() => parseHoldBody({ resolution: "released", note: "ok", extra: 1 }), ["extra"]);
     expectUnknownField(() => cancelInput({ reason: "other", restock: true, extra: 1 }), ["extra"]);
   });
+
+  test("assertKnownKeys ignores explicit null and undefined on unknown keys while rejecting non-null unknown values", () => {
+    assert.equal(productInput({ title: "Tee", unusedNull: null, unusedUndef: undefined }).title, "Tee");
+    assert.equal(collectionInput({ title: "Summer", ruleSet: null, redirectNewHandle: undefined }).title, "Summer");
+    assert.equal(customerInput({ email: "a@b.com", bogusNull: null, bogusUndef: undefined }).email, "a@b.com");
+    expectUnknownField(() => collectionInput({ title: "Summer", ruleSet: { appliedDisjunctively: false } }), ["ruleSet"]);
+    expectUnknownField(() => customerInput({ email: "a@b.com", bogusValue: 123 }), ["bogusValue"]);
+  });
 });

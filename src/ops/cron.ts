@@ -61,26 +61,32 @@ export function cronRoutes(db: Db, deps: CheckoutDeps, secret: string | undefine
   // closure (see src/checkout/sweep.ts). `paid` lists sessions that are paid but have no order yet; `unresolved` counts checkouts whose
   // Stripe state could not be established this run (their holds stay); `closed` counts marked checkouts whose session is now over.
   app.on(["GET", "POST"], "/internal/cron/sweep-checkouts", async (c) => {
-    // Agent payments first: a charge whose answer was lost gets its order (or its stock back) before the due pass looks at its checkout.
-    const agentPayments = await reconcileAgentPayments(db, deps);
     const deadline = c.env?.[shopCronDeadline];
+    const hasBudget = () => deadline === undefined || Date.now() < deadline;
+    // Agent payments first: a charge whose answer was lost gets its order (or its stock back) before the due pass looks at its checkout.
+    const agentPayments = hasBudget()
+      ? await reconcileAgentPayments(db, deps)
+      : { settled: 0, released: 0, waiting: 0, purged: 0 };
     const budgetMs = deadline === undefined ? undefined : Math.max(0, Math.min(8_000, deadline - Date.now()));
     const { released, closed, paid, unresolved } = await sweepExpiredCheckouts(db, { stripe: deps.stripe, paymentsShop: deps.paymentsShop, budgetMs });
     const failures: unknown[] = [];
     const recordFailure = (error: unknown) => { failures.push(error); };
-    if (deps.paymentsShop) await sweepAuthorizations(db, deps.paymentsShop, { checkout: deps, stripe: deps.stripe, deadline }).catch(recordFailure);
-    if (deps.paymentsShop) await sweepLandedCost(db, deps.paymentsShop, deadline).catch(recordFailure);
+    if (deps.paymentsShop && hasBudget()) await sweepAuthorizations(db, deps.paymentsShop, { checkout: deps, stripe: deps.stripe, deadline }).catch(recordFailure);
+    if (deps.paymentsShop && hasBudget()) await sweepLandedCost(db, deps.paymentsShop, deadline).catch(recordFailure);
     // One-click post-purchase accepts whose request died between the reserve and the settle: closed from what Stripe holds for them.
-    if (deps.paymentsShop) await sweepPostPurchaseOffers(db, deps.paymentsShop, deps).catch(recordFailure);
+    if (deps.paymentsShop && hasBudget()) await sweepPostPurchaseOffers(db, deps.paymentsShop, deps).catch(recordFailure);
     // Pre-order balances that are due: charged off session with the card the checkout saved, or left with a payment link (src/orders/deferred-balance.ts).
-    if (deps.paymentsShop && deps.stripe) await runDuePaymentSchedules(db, { stripe: deps.stripe, pay: deps }, deps.paymentsShop).catch(recordFailure);
-    if (deps.paymentsShop && deps.registry) {
+    if (deps.paymentsShop && deps.stripe && hasBudget()) {
+      await runDuePaymentSchedules(db, { stripe: deps.stripe, pay: deps }, deps.paymentsShop, new Date(), 50, deadline).catch(recordFailure);
+    }
+    if (deps.paymentsShop && deps.registry && hasBudget()) {
       const until = deadline ?? Date.now() + 50_000;
       const gateways = await deps.scheduledRegistry?.(db, deps.paymentsShop) ?? deps.registry(deps.paymentsShop);
       for (const gateway of gateways.values()) {
+        if (Date.now() >= until) break;
         if (isBraintreeGateway(gateway)) await pollBraintreeTransactions(db, gateway, deps.paymentsShop, new Date(), until).catch(recordFailure);
       }
-      if ([...gateways.values()].some(g => g.capabilities.supportsVaultMit)) {
+      if (Date.now() < until && [...gateways.values()].some(g => g.capabilities.supportsVaultMit)) {
         await runDueMitCycles(db, deps.paymentsShop, gateways, new Date(), deps.tax, until).catch(recordFailure);
       }
       for (const gateway of gateways.values()) {

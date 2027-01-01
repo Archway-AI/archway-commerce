@@ -86,27 +86,6 @@ export function StatusBadge({ label, tone = "neutral" }: { label: string; tone?:
   );
 }
 
-export function ComingSoonBanner({
-  area,
-  missingApi,
-  detail,
-}: {
-  area: string;
-  missingApi: string;
-  detail?: string | undefined;
-}) {
-  return (
-    <div role="status" className="banner banner-warn mb-6">
-      <p className="font-medium text-fg">Coming soon — {area}</p>
-      <p className="mt-0.5 text-xs text-muted">
-        Engine endpoint <code className="font-mono text-fg">{missingApi}</code> is not yet available on{" "}
-        <code className="font-mono">/admin/v1</code>.{" "}
-        {detail ?? "This view is shown read-only until the engine exposes it."}
-      </p>
-    </div>
-  );
-}
-
 export function EmptyState({
   title,
   description,
@@ -216,24 +195,6 @@ export function subscriptionTone(status: string): BadgeTone {
     default:
       return "neutral";
   }
-}
-
-/** One component for every screen the engine cannot serve yet, so switching a screen on later is one line. */
-export function PlaceholderPage({
-  title,
-  description,
-  missing,
-}: {
-  title: string;
-  description: string;
-  missing: string;
-}) {
-  return (
-    <div>
-      <PageHeader title={title} description={description} />
-      <EmptyState title={`${title} is not available yet`} description={missing} />
-    </div>
-  );
 }
 
 export function fulfillmentTone(status: string): BadgeTone {

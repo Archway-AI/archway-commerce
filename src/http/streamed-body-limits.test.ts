@@ -61,7 +61,7 @@ describe("chunked bodies over the cap", () => {
   };
 
   test("the checkout page's consent form", async () => {
-    const r = await send("/checkouts/cn/any-cart-token", {});
+    const r = await send("/checkouts/cn/any-cart-token", { origin: "http://localhost" });
     assert.equal(r.status, 413);
     assert.ok(r.pulled <= AGENT, `read ${r.pulled} bytes`);
   });

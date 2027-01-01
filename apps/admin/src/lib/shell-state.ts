@@ -5,6 +5,6 @@ export function storeSwitcherAction(role: Role, via?: Principal["via"], switcher
     return { label: "Switch store in Console", href: switcherUrl };
   }
   return role === "owner"
-    ? { label: "Organization & stores", href: "/settings/organization" }
-    : { label: "Switch store key", href: "/sign-in" };
+    ? { label: "General settings", href: "/settings/general" }
+    : { label: "Switch store key", href: "/sign-in?switch=1" };
 }

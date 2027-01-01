@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { listConformanceFixtures } from "../conformance/lib/oracle.ts";
+import { listConformanceFixtures, resolveOracleDir } from "../conformance/lib/oracle.ts";
 import { and, eq, getTableColumns, getTableName, sql } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import { sanitizeHtml } from "../src/admin/sanitize.ts";
@@ -18,6 +18,9 @@ import type { Tx } from "../src/db/client.ts";
 import { withOrg } from "../src/db/org-scope.ts";
 import * as cm from "../src/db/schema.ts";
 import { shopCurrency } from "../src/shop/currency.ts";
+import { sealSecret, sealSecretWithDek } from "../src/shop/secrets.ts";
+import { ignoredReason, settingsFromEnv, storedSettings } from "../src/shop/settings.ts";
+import { activeShopDek, ensureActiveShopDek, lockShopDeks } from "../src/shop/shop-keys.ts";
 import { loadMapping, storedImageUrl } from "./lib/cloudinary-map.ts";
 import { fetchSnapshot } from "./lib/mockshop.ts";
 import type { Img, MockProduct, MockVariant, Money, Snapshot } from "./lib/mockshop.ts";
@@ -30,8 +33,9 @@ const FLAT_SHIPPING_MINOR = 500; // the demo shop's one flat shipping rate (5.00
 const POLICY_KINDS = ["privacy", "refund", "shipping", "terms_of_service", "terms_of_sale", "subscription", "contact", "legal_notice"];
 const FIXTURES = new URL("../conformance/fixtures/", import.meta.url);
 
+const ENV_SETTINGS = settingsFromEnv(process.env);
 const IMAGES = loadMapping();
-const imageUrl = (sourceUrl: string) => storedImageUrl(IMAGES, sourceUrl);
+const imageUrl = (sourceUrl: string) => storedImageUrl(IMAGES, sourceUrl, ENV_SETTINGS.urls.publicUrl);
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error("Set DATABASE_URL (e.g. postgres://postgres:dev@127.0.0.1:54417/commerce_seed)");
@@ -270,7 +274,7 @@ function buildRows(snap: Snapshot, notes: string[]): Rows {
 
   const byHandle = new Map(products.map((p) => [p.handle, productUuid.get(p.id)!]));
   const recordedRecommendations = readRecordedRecommendations();
-  if (recordedRecommendations.length === 0) {
+  if (recordedRecommendations.length === 0 && (resolveOracleDir() || process.env.DEBUG)) {
     notes.push("no productRecommendations fixtures present (set ARCHWAY_ORACLE_DIR to seed recorded recommendations)");
   }
   for (const rec of recordedRecommendations) {
@@ -342,6 +346,75 @@ async function dropRowsNotIn(tx: Tx, table: PgTable, rows: Row[], key: string[])
 // Full-text document for cm__products.search: the catalog write path fills it, the database does not.
 const SEARCH_DOCUMENT = `to_tsvector('simple', title || ' ' || description || ' ' || vendor || ' ' || product_type || ' ' || array_to_string(tags, ' '))`;
 
+function validEnvUrl(name: string, raw: string | undefined): string | null {
+  const value = raw?.trim();
+  if (!value || ignoredReason(name, value) !== null) return null;
+  const parsed = URL.parse(value);
+  if (!parsed || parsed.username || parsed.password) return null;
+  return value;
+}
+
+async function seedShopEnvConfig(tx: Tx) {
+  const urlDefaults: Record<string, string> = {};
+  for (const [name, raw] of [
+    ["urls.publicUrl", ENV_SETTINGS.urls.publicUrl],
+    ["urls.storefrontUrl", ENV_SETTINGS.urls.storefrontUrl],
+    ["urls.storefrontOrigin", ENV_SETTINGS.urls.storefrontOrigin],
+  ] as const) {
+    const valid = validEnvUrl(name, raw);
+    if (valid) urlDefaults[name] = valid;
+  }
+
+  if (Object.keys(urlDefaults).length > 0) {
+    const [existingRow] = await tx.select({ settings: cm.shopSettingsRows.settings })
+      .from(cm.shopSettingsRows).where(eq(cm.shopSettingsRows.orgId, ORG_ID));
+    const current = storedSettings(existingRow?.settings);
+    const next: Record<string, string> = { ...(current as Record<string, string>) };
+    let changed = false;
+    for (const [key, value] of Object.entries(urlDefaults)) {
+      if (current[key] === undefined) {
+        next[key] = value;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await tx.insert(cm.shopSettingsRows).values({ orgId: ORG_ID, settings: next })
+        .onConflictDoUpdate({ target: cm.shopSettingsRows.orgId, set: { settings: next } });
+    }
+  }
+
+  const secretCandidates: Array<readonly [string, string]> = [];
+  for (const [name, raw] of [
+    ["webhooks.signingKey", ENV_SETTINGS.webhooks.signingKey],
+    ["customer.secret", ENV_SETTINGS.customer.secret],
+  ] as const) {
+    const value = raw?.trim();
+    if (value && !value.includes("\0") && value.length <= 32_768) secretCandidates.push([name, value]);
+  }
+
+  if (process.env.ARCHWAY_SECRETS_KEY?.trim() && secretCandidates.length > 0) {
+    const existingSecrets = new Set(
+      (await tx.select({ name: cm.shopSecrets.name }).from(cm.shopSecrets).where(eq(cm.shopSecrets.orgId, ORG_ID)))
+        .map((row) => row.name),
+    );
+    const missing = secretCandidates.filter(([name]) => !existingSecrets.has(name));
+    if (missing.length > 0) {
+      await lockShopDeks(tx, ORG_ID);
+      const dek = process.env.ARCHWAY_SHOP_DEK_ENABLED === "true"
+        ? await ensureActiveShopDek(tx, ORG_ID)
+        : await activeShopDek(tx, ORG_ID);
+      for (const [name, value] of missing) {
+        const sealed = dek
+          ? sealSecretWithDek(ORG_ID, name, value, `seed:${name}`, dek)
+          : sealSecret(ORG_ID, name, value, `seed:${name}`);
+        await tx.insert(cm.shopSecrets)
+          .values({ orgId: ORG_ID, name, keyId: sealed.keyId, ciphertext: sealed.ciphertext })
+          .onConflictDoNothing({ target: [cm.shopSecrets.orgId, cm.shopSecrets.name] });
+      }
+    }
+  }
+}
+
 async function seed(snap: Snapshot, r: Rows) {
   await db.transaction(async (tx) => {
     await tx.insert(cm.orgs).values({ id: ORG_ID, name: "Archway Demo" })
@@ -350,6 +423,7 @@ async function seed(snap: Snapshot, r: Rows) {
     await upsert(tx, cm.shops, [{
       org_id: ORG_ID, name: snap.shop.name, currency: shopCurrency(snap.shop.currencyCode, "currency"), country: snap.shop.countryCode, storefront_token_sha256: tokenHash, flat_shipping_minor: FLAT_SHIPPING_MINOR,
     }], ["org_id"]);
+    await seedShopEnvConfig(tx);
     const [shop] = await tx.select({ nextLegacyId: cm.shopCounters.nextLegacyId }).from(cm.shopCounters).where(eq(cm.shopCounters.orgId, ORG_ID));
     if (shop.nextLegacyId <= r.maxLegacyId) throw new Error(`next_legacy_id ${shop.nextLegacyId} is not above the imported id ${r.maxLegacyId}`);
 

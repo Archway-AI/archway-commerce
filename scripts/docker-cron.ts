@@ -1,8 +1,8 @@
 // The scheduler of the self-hosted Compose stack (docs/self-hosting.md). It calls each cron route of vercel.json when its schedule is due, in UTC
 // as Vercel Cron does, so that file stays the only list of jobs.
 // Usage: node scripts/docker-cron.ts           run until SIGTERM or SIGINT
-//        node scripts/docker-cron.ts --once    call every route once now, whatever its schedule; exit 1 unless every call answers 2xx
-// Env: CRON_SECRET (required), COMMERCE_API_URL (default http://app:4318), CRON_TIMEOUT_MS (default 55000, held to 1000..240000).
+//        node scripts/docker-cron.ts --once    call every route once now, whatever its schedule; exit 1 unless every call succeeds (optional delivery 503 not_configured is skipped as ok)
+// Env: CRON_SECRET (required in production or with --once), COMMERCE_API_URL (default http://app:4318), CRON_TIMEOUT_MS (default 55000, held to 1000..240000).
 // The log holds routes, statuses and durations. It never holds the secret, a response body or an error's text, which can quote either.
 import { readFileSync } from "node:fs";
 
@@ -28,8 +28,31 @@ export type CronSchedule = {
 };
 export type CronRoute = { readonly path: string; readonly schedule: CronSchedule };
 export type CronConfig = { readonly apiUrl: string; readonly secret: string; readonly timeoutMs: number };
-export type CronResult = { route: string; status: number | null; durationMs: number; ok: boolean };
+export type CronResult = { route: string; status: number | null; durationMs: number; ok: boolean; skipped?: "not_configured" };
 export type CronLog = (level: "info" | "warn" | "error", entry: Record<string, unknown>) => void;
+
+const UNCONFIGURED_DELIVERY_ERRORS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "/internal/webhooks/deliver": new Set(["Set ARCHWAY_WEBHOOK_KEY", "not_configured"]),
+  "/internal/outbox/deliver": new Set(["Set ARCHWAY_STOREFRONT_WEBHOOK_URL and SHOPIFY_WEBHOOK_SECRET", "not_configured"]),
+};
+const MAX_INSPECTED_ERROR_BYTES = 4096;
+
+/** Recognizes the engine's explicit unconfigured 503 response on optional delivery routes without ever logging response text. */
+function isUnconfiguredDelivery(route: string, status: number, body: ArrayBuffer): boolean {
+  if (status !== 503 || body.byteLength === 0 || body.byteLength > MAX_INSPECTED_ERROR_BYTES) return false;
+  const expectedErrors = UNCONFIGURED_DELIVERY_ERRORS[route];
+  if (!expectedErrors) return false;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.error === "string" && expectedErrors.has(record.error)) return true;
+    if (typeof record.code === "string" && record.code.toLowerCase() === "not_configured") return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function parseField(field: string, min: number, max: number): Set<number> {
   const values = new Set<number>();
@@ -115,6 +138,7 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
     const started = performance.now();
     let status: number | null = null;
     let ok = false;
+    let skipped: "not_configured" | undefined;
     try {
       const response = await fetch(config.apiUrl + route, {
         method: "POST",
@@ -125,12 +149,19 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
       });
       status = response.status;
       // The job counts as running until its whole answer is in.
-      await response.arrayBuffer();
-      ok = response.ok;
+      const body = await response.arrayBuffer();
+      if (response.ok) {
+        ok = true;
+      } else if (isUnconfiguredDelivery(route, status, body)) {
+        ok = true;
+        skipped = "not_configured";
+      }
     } catch {
       // A refused connection, a timeout or a shutdown. The result line below reports it as not ok.
     }
-    const result = { route, status, durationMs: Math.round(performance.now() - started), ok };
+    const result: CronResult = skipped
+      ? { route, status, skipped, durationMs: Math.round(performance.now() - started), ok }
+      : { route, status, durationMs: Math.round(performance.now() - started), ok };
     log(ok ? "info" : "error", result);
     return result;
   }
@@ -177,11 +208,16 @@ export function createCronScheduler(config: CronConfig, routes: readonly CronRou
 
 async function main(args: readonly string[]): Promise<void> {
   if (args.some((arg) => arg !== "--once")) throw new Error("Usage: node scripts/docker-cron.ts [--once]");
+  const once = args.includes("--once");
+  if (!once && process.env.NODE_ENV !== "production" && !process.env.CRON_SECRET) {
+    writeLog("info", { event: "cron.disabled", message: "CRON_SECRET is unset; cron runner disabled in non-production" });
+    return;
+  }
   const config = readCronConfig(process.env);
   const routes = parseCronRoutes(readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
   const scheduler = createCronScheduler(config, routes);
 
-  if (args.includes("--once")) {
+  if (once) {
     const results = await scheduler.runAll();
     process.exitCode = results.every(({ ok }) => ok) ? 0 : 1;
     return;

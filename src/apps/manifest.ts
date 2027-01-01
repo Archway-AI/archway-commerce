@@ -9,7 +9,6 @@ import { parseType } from "../content/values.ts";
 import { EVENT_CATALOGUE } from "../events/catalogue.ts";
 import { isPublicAddress, isPublicHost } from "../events/egress.ts";
 import { functionMetadata, type FunctionUiInput } from "../functions/ui.ts";
-import { CART_TRANSFORM_TARGET } from "../functions/targets.ts";
 import { isScopeHandle } from "./scopes.ts";
 
 export const APP_MANIFEST_SCHEMA = "archway.app.v1" as const;
@@ -19,8 +18,12 @@ export const STORE_SCOPES = ["required", "optional"] as const;
 export const COMMERCE_FUNCTION_TARGETS = [
   "cart.lines.discounts.generate.run",
   "cart.delivery-options.discounts.generate.run",
+  "cart.transform.run",
+  "cart.validations.generate.run",
   "purchase.delivery-customization.run",
+  "cart.delivery-options.transform.run",
   "purchase.payment-customization.run",
+  "cart.payment-methods.transform.run",
 ] as const;
 export const DISCOUNT_CLASSES = ["PRODUCT", "ORDER", "SHIPPING"] as const;
 export const ESTATE_HOSTS = [
@@ -185,11 +188,18 @@ const VALID_OWNER_TYPES = new Set<string>(OWNER_TYPES);
 
 export function assertSafeRelativePath(relPath: string): string {
   const normalized = relPath.trim();
-  if (!normalized || normalized.startsWith("/") || normalized.startsWith("\\") || normalized.includes("\\")) {
+  if (
+    !normalized ||
+    normalized.startsWith("/") ||
+    normalized.startsWith("\\") ||
+    normalized.includes("\\") ||
+    normalized.includes("?") ||
+    normalized.includes("#")
+  ) {
     throw new Error(`Invalid relative asset path "${relPath}": must be a clean repo-relative path`);
   }
   const parts = normalized.split("/");
-  if (parts.some((p) => !p || p === "." || p === ".." || /[\u0000-\u001f]/.test(p))) {
+  if (parts.some((p) => !p || p === "." || p === ".." || /[\u0000-\u001f]/.test(p) || /%2e|%2f|%5c/i.test(p))) {
     throw new Error(`Invalid relative asset path "${relPath}": path traversal or control characters rejected`);
   }
   return parts.join("/");
@@ -643,9 +653,7 @@ function validateCommerceExtension(
         } catch (e) {
           errors.push(`extends.commerce.functions[${i}].${(e as Error).message}`);
         }
-        if (f.target === CART_TRANSFORM_TARGET) {
-          errors.push(`extends.commerce.functions[${i}].target cart.transform.run requires a standalone deployment. Install the app with write_cart_transforms, deploy at POST /admin/v1/orgs/:orgId/functions with appId, then call cartTransformCreate.`);
-        } else if (!COMMERCE_FUNCTION_TARGETS.some(target => target === f.target)) {
+        if (!COMMERCE_FUNCTION_TARGETS.some(target => target === f.target)) {
           errors.push(`extends.commerce.functions[${i}].target must be a supported Commerce function target`);
         }
         if (f.discountClasses !== undefined) {
@@ -705,6 +713,16 @@ function validateCommerceExtension(
         }
         if (typeof px.sha256 !== "string" || !SHA256_RE.test(px.sha256)) {
           errors.push(`extends.commerce.pixels[${i}].sha256 must be a 64-hex SHA-256 digest`);
+        }
+        if (px.allowedDomains !== undefined) {
+          if (!Array.isArray(px.allowedDomains) || px.allowedDomains.some((d) => typeof d !== "string" || !d.trim())) {
+            errors.push(`extends.commerce.pixels[${i}].allowedDomains must be an array of host strings`);
+          }
+        }
+        if (px.cookieNames !== undefined) {
+          if (!Array.isArray(px.cookieNames) || px.cookieNames.some((c) => typeof c !== "string" || !c.trim())) {
+            errors.push(`extends.commerce.pixels[${i}].cookieNames must be an array of cookie name strings`);
+          }
         }
       }
     }
@@ -775,6 +793,13 @@ function validateGenericHostExtension(host: string, spec: Record<string, unknown
   }
 }
 
+function normalizeHostEntry(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = URL.parse(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+  return parsed ? parsed.host.toLowerCase() : trimmed.toLowerCase();
+}
+
 export function collectOutboundHosts(manifest: ArchwayAppManifest): string[] {
   const hosts = new Set<string>();
   const add = (u?: string) => {
@@ -789,6 +814,12 @@ export function collectOutboundHosts(manifest: ArchwayAppManifest): string[] {
   add(manifest.extends.commerce?.oauth?.complianceUrls?.customersDataRequest);
   add(manifest.extends.commerce?.oauth?.complianceUrls?.customersRedact);
   add(manifest.extends.commerce?.oauth?.complianceUrls?.shopRedact);
+  for (const px of manifest.extends.commerce?.pixels ?? []) {
+    for (const domain of px.allowedDomains ?? []) {
+      const normalized = normalizeHostEntry(domain);
+      if (normalized) hosts.add(normalized);
+    }
+  }
   add(manifest.extends.agent?.mcpUrl);
   return [...hosts].sort();
 }
@@ -843,6 +874,79 @@ export function planCommerceInstall(manifest: ArchwayAppManifest, pinnedSha: str
   };
 }
 
+/** SHA-256 content digests for manifest-referenced artifacts that do not declare their own inline sha256. */
+export type ResolvedArtifactDigests = {
+  functionInputQueries: Record<string, string>;
+  checkoutBlocks: Record<string, string>;
+};
+
+export const RESOLVED_DIGESTS_KEY = "_resolvedDigests" as const;
+
+/** Key-order-independent JSON serializer used for deterministic configuration & artifact digesting. */
+export function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** Deterministic SHA-256 digest of all resolved artifact digests (checkout blocks + function input queries). */
+export function artifactDigestsHash(digests: ResolvedArtifactDigests): string {
+  return createHash("sha256").update(stableJson(digests), "utf8").digest("hex");
+}
+
+/** Extracts the clean ArchwayAppManifest and optional persisted ResolvedArtifactDigests from stored sourceManifest JSONB. */
+export function extractStoredManifest(raw: Record<string, unknown>): {
+  manifest: ArchwayAppManifest;
+  digests?: ResolvedArtifactDigests;
+} {
+  const { [RESOLVED_DIGESTS_KEY]: rawDigests, ...rest } = raw;
+  let digests: ResolvedArtifactDigests | undefined;
+  if (
+    isObj(rawDigests) &&
+    isObj(rawDigests.functionInputQueries) &&
+    isObj(rawDigests.checkoutBlocks)
+  ) {
+    const functionInputQueries: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawDigests.functionInputQueries)) {
+      if (typeof v === "string") functionInputQueries[k] = v;
+    }
+    const checkoutBlocks: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawDigests.checkoutBlocks)) {
+      if (typeof v === "string") checkoutBlocks[k] = v;
+    }
+    digests = { functionInputQueries, checkoutBlocks };
+  }
+  return { manifest: rest as unknown as ArchwayAppManifest, digests };
+}
+
+function normalizedDiscountClasses(classes?: readonly string[]): string {
+  return [...new Set(classes ?? [])].sort().join(",");
+}
+
+function normalizedPixelDomains(domains?: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const d of domains ?? []) {
+    const normalized = normalizeHostEntry(d);
+    if (normalized) out.add(normalized);
+  }
+  return out;
+}
+
+function normalizedCookieNames(names?: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const c of names ?? []) {
+    const trimmed = c.trim();
+    if (trimmed) out.add(trimmed);
+  }
+  return out;
+}
+
 export type UpgradeDiff = {
   fromVersion: string;
   toVersion: string;
@@ -861,8 +965,8 @@ export type UpgradeDiff = {
 };
 
 export function diffUpgrade(
-  current: { manifest: ArchwayAppManifest; pinnedSha: string | null },
-  candidate: { manifest: ArchwayAppManifest; pinnedSha: string | null },
+  current: { manifest: ArchwayAppManifest; pinnedSha: string | null; digests?: ResolvedArtifactDigests },
+  candidate: { manifest: ArchwayAppManifest; pinnedSha: string | null; digests?: ResolvedArtifactDigests },
 ): UpgradeDiff {
   const oldC = current.manifest.extends.commerce;
   const newC = candidate.manifest.extends.commerce;
@@ -881,20 +985,60 @@ export function diffUpgrade(
     .map((w) => w.topic)
     .sort();
 
-  const oldWasm = new Map((oldC?.functions ?? []).map((f) => [f.handle, f.sha256.toLowerCase()]));
+  const oldFunctions = new Map((oldC?.functions ?? []).map((f) => [f.handle, f]));
   const addedOrChangedWasm = (newC?.functions ?? [])
-    .filter((f) => oldWasm.get(f.handle) !== f.sha256.toLowerCase())
+    .filter((f) => {
+      const prev = oldFunctions.get(f.handle);
+      if (!prev) return true;
+      if (prev.sha256.toLowerCase() !== f.sha256.toLowerCase()) return true;
+      if (prev.inputQuery !== f.inputQuery) return true;
+      if (prev.target !== f.target) return true;
+      if ((prev.exportName?.trim() || "_start") !== (f.exportName?.trim() || "_start")) return true;
+      if (normalizedDiscountClasses(prev.discountClasses) !== normalizedDiscountClasses(f.discountClasses)) return true;
+      if (stableJson(prev.defaultConfiguration ?? null) !== stableJson(f.defaultConfiguration ?? null)) return true;
+      if (candidate.digests) {
+        const nextQueryDigest = candidate.digests.functionInputQueries[f.handle];
+        if (nextQueryDigest !== undefined && current.digests?.functionInputQueries[f.handle] !== nextQueryDigest) {
+          return true;
+        }
+      }
+      return false;
+    })
     .map((f) => f.handle)
     .sort();
 
-  const oldPixels = new Map((oldC?.pixels ?? []).map((p) => [p.handle, p.sha256.toLowerCase()]));
+  const oldPixels = new Map((oldC?.pixels ?? []).map((p) => [p.handle, p]));
   const addedOrChangedPixels = (newC?.pixels ?? [])
-    .filter((p) => oldPixels.get(p.handle) !== p.sha256.toLowerCase())
+    .filter((p) => {
+      const prev = oldPixels.get(p.handle);
+      if (!prev) return true;
+      if (prev.sha256.toLowerCase() !== p.sha256.toLowerCase()) return true;
+      const prevDomains = normalizedPixelDomains(prev.allowedDomains);
+      for (const domain of normalizedPixelDomains(p.allowedDomains)) {
+        if (!prevDomains.has(domain)) return true;
+      }
+      const prevCookies = normalizedCookieNames(prev.cookieNames);
+      for (const cookie of normalizedCookieNames(p.cookieNames)) {
+        if (!prevCookies.has(cookie)) return true;
+      }
+      return false;
+    })
     .map((p) => p.handle)
     .sort();
 
   const oldBlocks = new Set(oldC?.checkoutBlocks ?? []);
-  const addedCheckoutBlocks = (newC?.checkoutBlocks ?? []).filter((b) => !oldBlocks.has(b)).sort();
+  const addedCheckoutBlocks = (newC?.checkoutBlocks ?? [])
+    .filter((b) => {
+      if (!oldBlocks.has(b)) return true;
+      if (candidate.digests) {
+        const nextBlockDigest = candidate.digests.checkoutBlocks[b];
+        if (nextBlockDigest !== undefined && current.digests?.checkoutBlocks[b] !== nextBlockDigest) {
+          return true;
+        }
+      }
+      return false;
+    })
+    .sort();
 
   const oldMf = new Set((oldC?.metafields ?? []).map((m) => `${m.ownerType}:${m.key}`));
   const addedMetafields = (newC?.metafields ?? [])

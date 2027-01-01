@@ -91,9 +91,13 @@ it.each([
 it("answers 401 to a person who is not signed in, or was signed out, and asks nobody", async () => {
   const session = newSession();
   const token = sealConsoleToken(TOKEN, unsealSession(session)!);
-  expect((await ask(undefined, token)).status).toBe(401);
+  const unauthed = await ask(undefined, token);
+  expect(unauthed.status).toBe(401);
+  expect(unauthed.headers.get("cache-control")).toBe("private, no-store");
   live = false;
-  expect((await ask(session, token)).status).toBe(401);
+  const ended = await ask(session, token);
+  expect(ended.status).toBe(401);
+  expect(ended.headers.get("cache-control")).toBe("private, no-store");
   expect(consoleCalls).toEqual([]);
 });
 

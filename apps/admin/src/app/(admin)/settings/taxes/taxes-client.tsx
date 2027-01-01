@@ -47,6 +47,12 @@ type OriginFormState = {
   postalCode: string;
 };
 
+export type TaxMarketSummary = {
+  name: string;
+  enabled?: boolean;
+  priceInclusions?: { taxPricingStrategy?: string };
+};
+
 type Props = {
   initialTaxMode: "none" | "stripe_tax";
   configured: boolean;
@@ -57,6 +63,8 @@ type Props = {
   initialNexus?: UsNexusResponse | null;
   initialOverrides?: TaxOverrideRecord[];
   collections?: { id: string; title: string }[];
+  markets?: TaxMarketSummary[];
+  experimentalAdaptersEnabled?: boolean;
   loadError: string | null;
 };
 
@@ -171,7 +179,13 @@ function DutiesLink() {
   );
 }
 
-export function TaxProviderBanner({ provider }: { provider: "avalara" | "anrok" }) {
+export function TaxProviderBanner({
+  provider,
+  experimentalAdaptersEnabled = false,
+}: {
+  provider: "avalara" | "anrok";
+  experimentalAdaptersEnabled?: boolean;
+}) {
   const names = { avalara: "Avalara", anrok: "Anrok" };
   return (
     <div role="status" className="banner banner-info">
@@ -179,9 +193,45 @@ export function TaxProviderBanner({ provider }: { provider: "avalara" | "anrok" 
       <Link href="/settings/archway/payment-provider" className="text-sm text-fg underline underline-offset-4">
         Manage credentials and test the connection
       </Link>
-      <DutiesLink />
+      {experimentalAdaptersEnabled && <DutiesLink />}
     </div>
   );
+}
+
+function summarizeMarketTaxInclusion(markets: readonly TaxMarketSummary[]): {
+  label: string;
+  tone: "success" | "info" | "neutral";
+  description: string;
+} {
+  if (markets.length === 0) {
+    return {
+      label: "Configured per market",
+      tone: "neutral",
+      description: "Whether product prices include tax is configured per market.",
+    };
+  }
+  const inclusiveCount = markets.filter(
+    (m) => m.priceInclusions?.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE",
+  ).length;
+  if (inclusiveCount === markets.length) {
+    return {
+      label: "Prices include tax",
+      tone: "success",
+      description: "All markets include tax in product prices. Tax-inclusive pricing is configured per market.",
+    };
+  }
+  if (inclusiveCount > 0) {
+    return {
+      label: `${inclusiveCount} of ${markets.length} markets include tax`,
+      tone: "info",
+      description: "Tax-inclusive pricing is configured per market. Review or change each market in Markets.",
+    };
+  }
+  return {
+    label: "Tax added at checkout",
+    tone: "neutral",
+    description: "Current markets add tax at checkout. Tax-inclusive pricing is configured per market.",
+  };
 }
 
 export function TaxesAndDutiesClient({
@@ -194,9 +244,12 @@ export function TaxesAndDutiesClient({
   initialNexus = null,
   initialOverrides = [],
   collections = [],
+  markets = [],
+  experimentalAdaptersEnabled = false,
   loadError,
 }: Props) {
   const router = useRouter();
+  const marketTaxSummary = summarizeMarketTaxInclusion(markets);
 
   const [taxMode, setTaxMode] = useState<"none" | "stripe_tax">(initialTaxMode);
   const [togglingTax, setTogglingTax] = useState(false);
@@ -663,7 +716,7 @@ export function TaxesAndDutiesClient({
       }
     >
     <div className="space-y-6">
-      <DutiesLink />
+      {experimentalAdaptersEnabled && <DutiesLink />}
       {/* Contextual save bar */}
       {originDirty && (
         <div
@@ -1260,14 +1313,21 @@ export function TaxesAndDutiesClient({
       {/* Section 4: Global tax settings */}
       <Card title="Global tax settings">
         <div className="divide-y divide-line">
-          <div className="pb-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-sm font-medium text-fg">Include tax in prices</p>
-              <StatusBadge label="All prices exclude tax" tone="neutral" />
+          <div className="flex flex-col gap-3 pb-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-sm font-medium text-fg">Include tax in prices</p>
+                <StatusBadge label={marketTaxSummary.label} tone={marketTaxSummary.tone} />
+              </div>
+              <p className="mt-1 text-xs text-muted">{marketTaxSummary.description}</p>
             </div>
-            <p className="mt-1 text-xs text-muted">
-              Taxes are calculated on top of product prices and shipping rates at checkout. Tax-inclusive pricing is not currently enabled for this store.
-            </p>
+            <Link
+              href="/markets"
+              className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-3 min-h-8 py-1 text-xs font-medium text-fg hover:bg-hover"
+            >
+              Manage markets
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
           </div>
 
           <div className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">

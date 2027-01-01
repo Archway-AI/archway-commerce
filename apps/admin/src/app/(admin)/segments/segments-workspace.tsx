@@ -1,5 +1,6 @@
 "use client";
 
+import { ConfirmDialog } from "../../../components/ui/dialog.tsx";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -139,6 +140,7 @@ export function SegmentsWorkspace({ segments, initialSelectedId, shopCurrency }:
   shopCurrency: string;
 }) {
   const router = useRouter();
+  const [deleting, setDeleting] = useState<CustomerSegment | null>(null);
   const [listSearch, setListSearch] = useState("");
   const [editor, setEditor] = useState<Editor | null>(() => {
     const selected = segments.find((s) => s.id === initialSelectedId);
@@ -186,6 +188,21 @@ export function SegmentsWorkspace({ segments, initialSelectedId, shopCurrency }:
 
   return (
     <div className="min-w-0 space-y-4">
+      {deleting && (
+        <ConfirmDialog
+          open
+          onOpenChange={() => setDeleting(null)}
+          title={`Delete “${deleting.name}”?`}
+          description="This removes the segment for everyone in this store."
+          confirmLabel="Delete segment"
+          danger
+          busy={saving}
+          onConfirm={async () => {
+            await persist({ kind: "delete", before: deleting });
+            setDeleting(null);
+          }}
+        />
+      )}
       {banner && (
         <div role={banner.tone === "err" ? "alert" : "status"} data-testid="segments-banner" className={banner.tone === "err" ? "banner banner-err" : banner.tone === "ok" ? "banner banner-ok" : "banner banner-info"}>
           {banner.text}
@@ -307,11 +324,7 @@ export function SegmentsWorkspace({ segments, initialSelectedId, shopCurrency }:
                               size="sm"
                               aria-label={`Delete ${seg.name}`}
                               disabled={saving}
-                              onClick={() => {
-                                if (window.confirm(`Delete "${seg.name}" for everyone in this store?`)) {
-                                  void persist({ kind: "delete", before: seg });
-                                }
-                              }}
+                              onClick={() => setDeleting(seg)}
                             >
                               <Trash2 className="size-3.5" aria-hidden />
                             </Button>

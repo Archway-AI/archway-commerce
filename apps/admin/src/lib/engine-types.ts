@@ -173,6 +173,30 @@ export type OrderDetailResponse = {
   timeline?: { at: string; kind: string; title: string; detail: string }[];
 };
 
+/** One-click post-purchase offer attempt on an order (GET /orders/:id/post-purchase-offers). */
+export type PostPurchaseOfferStatus = "pending" | "charged" | "requires_action" | "failed" | "expired";
+export type PostPurchaseOfferView = {
+  id: string;
+  orderId: string;
+  checkoutId: string | null;
+  blockId: string;
+  variantId: string;
+  quantity: number;
+  idempotencyKey: string;
+  unitMinor: string;
+  taxMinor: string;
+  totalMinor: string;
+  currency: string;
+  status: PostPurchaseOfferStatus;
+  provider: string;
+  providerPaymentId: string | null;
+  orderLineId: string | null;
+  editId: string | null;
+  errorCode: string | null;
+  createdAt: string;
+  completedAt: string | null;
+};
+
 /** One instalment still to take on an order placed with a deposit (GET /orders/:idOrNumber/payment-schedules). */
 export type PaymentScheduleView = {
   id: string;
@@ -406,6 +430,7 @@ export type ShippingZoneView = {
   countries: string[];
   regions: string[];
   active: boolean;
+  profileId?: string | null;
   rates: ShippingRateView[];
 };
 
@@ -673,10 +698,44 @@ export type ProductSummary = {
   tags?: string[];
   imageUrl?: string | null;
   /** GET /products lists each product with its variants (price in minor units, as text). */
-  variants?: { id: string; title?: string; sku?: string | null; priceMinor?: string | number; currency?: string; version?: number; onHand?: number | null; committed?: number | null; reserved?: number | null; available?: number | null }[];
+  variants?: { id: string; legacyId?: string; title?: string; sku?: string | null; priceMinor?: string | number; currency?: string; version?: number; onHand?: number | null; committed?: number | null; reserved?: number | null; available?: number | null }[];
   version: number;
 };
 export type ProductListResponse = { products: ProductSummary[]; pageInfo: PageInfo };
+
+/** Fixed bundle component variant (GET /bundles and GET /bundles/:productId). */
+export type BundleComponentView = {
+  productVariantId: string;
+  productVariantLegacyId: number;
+  productId: string;
+  title: string;
+  sku: string | null;
+  quantity: number;
+};
+
+export type BundleVariantView = {
+  id: string;
+  legacyId: number;
+  title: string;
+  priceMinor: number;
+  requiresComponents: true;
+  availableQuantity: number;
+  components: BundleComponentView[];
+};
+
+export type BundleView = {
+  product: {
+    id: string;
+    legacyId: number;
+    handle: string;
+    title: string;
+    status: string;
+    version: number;
+  };
+  variants: BundleVariantView[];
+};
+
+export type BundleListResponse = { bundles: BundleView[] };
 
 /** GET /keys (owners only): the directory of keys. A key's secret is never in it. */
 export type KeyRecord = {
@@ -803,10 +862,12 @@ export type VariantLocationLevel = {
 /** GET /products/:id (unwrapped). Modelled like the list shapes above: only id and title are relied on. */
 export type VariantDetail = {
   id: string;
+  legacyId?: string;
   title?: string;
   selectedOptions?: { name: string; value: string }[];
   sku?: string | null;
   priceMinor?: string | number;
+  currency?: string;
   compareAtMinor?: string | number | null;
   costMinor?: string | number | null;
   onHand?: number | null;
@@ -816,6 +877,7 @@ export type VariantDetail = {
   available?: number | null;
   inventoryLevels?: VariantLocationLevel[];
   barcode?: string | null;
+  taxable?: boolean;
   inventoryTracked?: boolean;
   requiresShipping?: boolean;
   location?: string | null;
@@ -843,12 +905,14 @@ export type ProductOptionDetail = {
   position: number;
   values: { id: string; name: string; position: number }[];
 };
-export type ProductDetail = ProductSummary & {
+export type ProductDetail = Omit<ProductSummary, "variants"> & {
   description?: string | null;
   descriptionHtml?: string | null;
   categoryId?: string | null;
   seoTitle?: string | null;
   seoDescription?: string | null;
+  isGiftCard?: boolean;
+  taxCode?: string | null;
   media?: ProductMediaItem[];
   options?: ProductOptionDetail[];
   collections?: { id: string; title: string }[];
@@ -862,6 +926,7 @@ export type ShopSettingsView = {
   ianaTimezone: string | null;
   currencyCode: string;
   countryCode: string;
+  address?: { countryCode?: string | null } | null;
   brand: { slogan: string | null; shortDescription: string | null };
   version: number;
 };
@@ -1583,6 +1648,7 @@ export type AppSourceView = {
   ref: string | null;
   pinnedSha: string | null;
   manifestSha256: string | null;
+  artifactSha256?: string | null;
   version: string | null;
   syncedAt: string | null;
 };
@@ -1647,6 +1713,7 @@ export type AppSourceInspectResponse = {
   };
   pinnedSha: string | null;
   manifestSha256: string;
+  artifactSha256?: string;
   manifest: {
     schema: string;
     slug: string;
@@ -1719,6 +1786,18 @@ export type AppWriteResponse = {
   clientSecret?: string;
   accessToken?: string;
   created?: boolean;
+};
+
+export type StorefrontTokenStatusResponse = {
+  configured: boolean;
+  endpointUrl: string | null;
+  apiVersion: string;
+};
+
+export type StorefrontTokenRotateResponse = {
+  token?: string;
+  endpointUrl: string | null;
+  apiVersion: string;
 };
 
 export type AbandonedCheckoutRecoveryStatus = "not_recovered" | "recovered";

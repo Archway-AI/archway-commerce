@@ -66,3 +66,34 @@ describe("purchase order money", () => {
     expect(minorToInput(1234, "USD")).toBe("12.34");
   });
 });
+
+describe("market fixed-price dialog currency exponent", () => {
+  it("formats zero-decimal and two-decimal fixed prices via minorToInput without hardcoding / 100", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = readFileSync(
+      path.resolve(import.meta.dirname, "../../src/app/(admin)/markets/market-catalog-dialog.tsx"),
+      "utf8",
+    );
+    expect(src).toContain("minorToInput(");
+    expect(src).not.toContain("/ 100");
+    expect(minorToInput("1500", "JPY")).toBe("1500");
+    expect(minorToInput("1500", "USD")).toBe("15.00");
+  });
+});
+
+describe("order edit shipping fee currency exponent", () => {
+  it("formats staged shipping fee prices via minorToInput without hardcoding / 100", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const src = readFileSync(
+      path.resolve(import.meta.dirname, "../../src/app/(admin)/orders/[id]/edit/edit-order.tsx"),
+      "utf8",
+    );
+    expect(src).toContain("minorToInput(s.priceMinor, currency)");
+    expect(src).not.toContain("/ 100");
+    expect(minorToInput("850", "JPY")).toBe("850");
+    expect(minorToInput("850", "KRW")).toBe("850");
+    expect(minorToInput("850", "USD")).toBe("8.50");
+  });
+});

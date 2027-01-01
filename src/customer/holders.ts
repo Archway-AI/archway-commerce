@@ -53,6 +53,8 @@ const holdersAt = prepared<[orgId: string, emails: string[]], { id: string | nul
   select distinct base.cm_email_holder_at($1::uuid, e, clock_timestamp()) as id from unnest($2::text[]) e`);
 const shareCustomers = prepared<[orgId: string, ids: string[]], { id: string }>("customers_key_share", sql`
   select id from base.cm__customers where org_id = $1 and id = any($2::uuid[]) order by id for key share`);
+const lockCustomersExclusive = prepared<[orgId: string, ids: string[]], { id: string }>("customers_for_update", sql`
+  select id from base.cm__customers where org_id = $1 and id = any($2::uuid[]) order by id for update`);
 
 /** The customers who hold these addresses now, by the function the stamp trigger uses (`cm_email_holder_at` at the moment of the write). */
 async function holdersOfAddresses(tx: Tx, orgId: string, emails: string[]): Promise<string[]> {
@@ -61,23 +63,47 @@ async function holdersOfAddresses(tx: Tx, orgId: string, emails: string[]): Prom
   return rows.flatMap((r) => (r.id ? [r.id] : []));
 }
 
+export type CustomerLockTarget = string | { id: string; exclusive?: boolean };
+
+function normalizeTargets(rows: CustomerLockTarget[]): { ids: string[]; exclusive: boolean } {
+  let exclusive = false;
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (typeof row === "string") ids.add(row);
+    else {
+      ids.add(row.id);
+      if (row.exclusive) exclusive = true;
+    }
+  }
+  return { ids: [...ids].sort(), exclusive };
+}
+
 /**
- * Takes the rows of the customers `resolve` names, shared (FOR KEY SHARE), in id order, then resolves again: the set must not have grown while the rows were taken (an address that changed hands in
- * between). If it did, the writer refuses with a conflict and nothing is written: taking the new customer now would be out of id order. A customer that does not exist is skipped.
+ * Takes the rows of the customers `resolve` names, in id order (FOR KEY SHARE by default, or FOR UPDATE when `opts.exclusive` or any target asks for it),
+ * then resolves again: the set must not have grown or upgraded from shared to exclusive while the rows were taken (an address that changed hands or a
+ * concurrent store-credit hold in between). If it did, the writer refuses with a conflict and nothing is written: taking the new customer or upgrading
+ * now would be out of id order. A customer that does not exist is skipped.
  */
-export async function lockCustomersOf(tx: Tx, orgId: string, resolve: () => Promise<string[]>): Promise<string[]> {
-  const first = [...new Set(await resolve())].sort();
-  if (!first.length) return [];
+export async function lockCustomersOf(
+  tx: Tx,
+  orgId: string,
+  resolve: () => Promise<CustomerLockTarget[]>,
+  opts?: { exclusive?: boolean },
+): Promise<string[]> {
+  const first = normalizeTargets(await resolve());
+  if (!first.ids.length) return [];
+  const exclusive = Boolean(opts?.exclusive || first.exclusive);
   try {
-    await shareCustomers(tx, orgId, first);
+    if (exclusive) await lockCustomersExclusive(tx, orgId, first.ids);
+    else await shareCustomers(tx, orgId, first.ids);
   } catch (error) {
     if (lockWaitFailed(error)) throw new HoldersBusy();
     throw error;
   }
-  const taken = new Set(first);
-  const second = [...new Set(await resolve())];
-  if (second.some((id) => !taken.has(id))) throw new AddressChangedHands();
-  return first;
+  const taken = new Set(first.ids);
+  const second = normalizeTargets(await resolve());
+  if (second.ids.some((id) => !taken.has(id)) || (second.exclusive && !exclusive)) throw new AddressChangedHands();
+  return first.ids;
 }
 
 /** The customers a draft or cart write must hold: the ones it names by id, and whoever holds each address it writes. */

@@ -88,6 +88,13 @@ describe("every route finds its shop in one place", () => {
     assert.ok("capability" in classOf("GET", "/orders/status/:orgId/:legacyId{[0-9]{1,18}}/receipt")!);
   });
 
+  test("discovery, readiness, and playground routes are shopless", () => {
+    for (const path of ["/", "/health", "/ready", "/playground"]) {
+      assert.ok(declared().some(route => route.method === "GET" && route.path === path), `missing GET ${path}`);
+      assert.ok("shopless" in classOf("GET", path)!, `GET ${path} must be shopless`);
+    }
+  });
+
   test("payment authorization and landed cost gate actions resolve through the staff key", () => {
     for (const action of ["capture", "void", "landed-cost/waive", "landed-cost/recommit"]) {
       const path = `/admin/v1/orgs/:orgId/orders/:orderId/${action}`;

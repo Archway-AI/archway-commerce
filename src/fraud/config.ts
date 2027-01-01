@@ -1,3 +1,4 @@
+import { areExperimentalAdaptersEnabled, isExperimentalProvider } from "../payments/experimental.ts";
 import type { ShopSettings } from "../shop/settings.ts";
 import { preAuthDeadline, type PreAuthPolicy } from "./gate.ts";
 import { noFraudFraudProvider } from "./nofraud-adapter.ts";
@@ -46,6 +47,7 @@ export type FraudAccount = { provider: ActiveFraudProviderId; live: boolean };
  * Null when the shop has no credentials for the provider: the evaluation stays queued and gating, never silently approved.
  */
 export function fraudPortFor(settings: ProviderSettings, account: FraudAccount, opts: { transport?: Transport; env?: NodeJS.ProcessEnv } = {}): FraudProviderPort | null {
+  if (isExperimentalProvider(account.provider) && !areExperimentalAdaptersEnabled(opts.env)) return null;
   const group = account.provider === "signifyd" ? settings.signifyd : settings.nofraud;
   const environment = group?.environment;
   if (!group?.apiKey || (environment !== "sandbox" && environment !== "production")) return null;

@@ -23,6 +23,7 @@ import {
 } from "../checkout/test-support.ts";
 import type { Shop } from "../checkout/test-support.ts";
 import {
+  apps,
   carts,
   checkouts,
   collectionProducts,
@@ -1310,6 +1311,64 @@ describe("Shopify-compatible Wasm discount functions end-to-end", () => {
       });
 
       await assertZeroInvariants();
+    });
+  });
+
+  describe("7. Governed DELETE /functions/:functionId for standalone Wasm functions", () => {
+    test("deletes standalone functions with optional version check, requires approval for agents, and refuses app-owned functions with 409 APP_OWNED_FUNCTION", async () => {
+      const fn = await installAndEnable({ handle: "deletable-standalone" });
+      assert.equal(fn.enabled, true);
+
+      const stale = await adminCall("DELETE", `/functions/${fn.id}?expectedVersion=1`, ownerKey);
+      assert.equal(stale.status, 409, JSON.stringify(stale.json));
+
+      const agentPending = await adminCall("DELETE", `/functions/${fn.id}`, agentKey);
+      assert.equal(agentPending.status, 202, JSON.stringify(agentPending.json));
+      assert.equal((await adminCall("GET", `/functions/${fn.id}`, staffKey)).status, 200);
+
+      const deleted = await adminCall("DELETE", `/functions/${fn.id}?expectedVersion=${fn.version}`, ownerKey);
+      assert.equal(deleted.status, 200, JSON.stringify(deleted.json));
+      assert.deepEqual(deleted.json, { deletedFunctionId: fn.id, userErrors: [] });
+      assert.equal((await adminCall("GET", `/functions/${fn.id}`, staffKey)).status, 404);
+      assert.equal((await adminCall("DELETE", `/functions/${fn.id}`, ownerKey)).status, 404);
+
+      const events = await t.db
+        .select()
+        .from(outbox)
+        .where(and(eq(outbox.orgId, shop.orgId), eq(outbox.topic, "functions/update")))
+        .orderBy(asc(outbox.createdAt), asc(outbox.id));
+      const last = events.at(-1)?.payload as Json | undefined;
+      assert.equal(last?.id, fn.id);
+      assert.equal(last?.enabled, false);
+
+      const fn2 = await installAndEnable({ handle: "deletable-no-version" });
+      const deletedNoVersion = await adminCall("DELETE", `/functions/${fn2.id}`, ownerKey);
+      assert.equal(deletedNoVersion.status, 200, JSON.stringify(deletedNoVersion.json));
+      assert.equal(deletedNoVersion.json.deletedFunctionId, fn2.id);
+
+      const owningAppId = randomUUIDv7();
+      await t.db.insert(apps).values({
+        orgId: shop.orgId,
+        id: owningAppId,
+        legacyId: 777001n,
+        kind: "custom",
+        title: "Owning App",
+        handle: "owning-app-" + randomUUIDv7().slice(-6),
+        clientId: "cid_" + randomUUIDv7().slice(-12),
+        requestedScopes: [],
+        redirectUrls: [],
+        createdBy: "owner",
+      });
+      const appOwned = await installAndEnable({ handle: "app-owned-fn" });
+      await t.db
+        .update(shopFunctions)
+        .set({ appId: owningAppId })
+        .where(and(eq(shopFunctions.orgId, shop.orgId), eq(shopFunctions.id, appOwned.id)));
+
+      const refused = await adminCall("DELETE", `/functions/${appOwned.id}`, ownerKey);
+      assert.equal(refused.status, 409, JSON.stringify(refused.json));
+      assert.equal(refused.json.userErrors[0].code, "APP_OWNED_FUNCTION");
+      assert.equal((await adminCall("GET", `/functions/${appOwned.id}`, staffKey)).status, 200);
     });
   });
 });

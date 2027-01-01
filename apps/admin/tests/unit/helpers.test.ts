@@ -104,7 +104,7 @@ describe("role-filtered shell nav, commands, and breadcrumbs", () => {
     const main = navForRole("owner")[0]!;
     const kids = (label: string) => main.items.find((i) => i.label === label)?.children?.map((c) => c.label);
     expect(kids("Orders")).toEqual(["Drafts", "Abandoned checkouts", "Returns", "Payments check"]);
-    expect(kids("Products")).toEqual(["Collections", "Inventory", "Gift cards", "Subscriptions"]);
+    expect(kids("Products")).toEqual(["Collections", "Inventory", "Gift cards", "Subscriptions", "Bundles"]);
     expect(kids("Customers")).toEqual(["Segments"]);
     expect(kids("Content")).toEqual(["Pages", "Blog posts", "Landing pages", "Menus", "Metaobjects", "Files", "URL redirects"]);
     expect(kids("Analytics")).toEqual(["Reports"]);
@@ -288,6 +288,10 @@ describe("analytics helpers: date presets, comparison, interval, and formatting"
   const fixedNow = new Date("2026-12-07T15:00:00Z");
 
   it("resolves preset and custom date ranges cleanly", () => {
+    const midnight = new Date("2026-03-09T01:00:00Z");
+    expect(resolveDateRange({ preset: "7d" }, midnight, "America/Chicago")).toEqual({
+      preset: "7d", from: "2026-03-02", to: "2026-03-08",
+    });
     expect(resolveDateRange({}, fixedNow)).toEqual({ preset: "30d", from: "2026-11-08", to: "2026-12-07" });
     expect(resolveDateRange({ preset: "7d" }, fixedNow)).toEqual({ preset: "7d", from: "2026-12-01", to: "2026-12-07" });
     expect(resolveDateRange({ preset: "today" }, fixedNow)).toEqual({ preset: "today", from: "2026-12-07", to: "2026-12-07" });

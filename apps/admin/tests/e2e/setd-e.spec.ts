@@ -90,12 +90,12 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     });
   }
 
-  test("Users and permissions: tabs, columns, and the add-user modal shows the key once", async ({ page }) => {
+  test("API keys show the new secret only once", async ({ page }) => {
     await signIn(page, loadFixture().keys.owner);
     await page.goto("/keys");
-    await expect(page.getByRole("heading", { name: "Users and permissions", level: 1 })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "API and agent keys", level: 1 })).toBeVisible();
     await expect(page.getByRole("tab")).toHaveText(["All", "Active", "Agents"]);
-    await expect(page.getByRole("columnheader")).toHaveText(["User", "Status", "Role", "Actions"]);
+    await expect(page.getByRole("columnheader")).toHaveText(["Key", "Status", "Role", "Actions"]);
     await expect(page.getByTestId("key-row").filter({ hasText: "Olive Owner" })).toContainText("Owner");
     // The signed-in owner cannot revoke themselves, and the old always-open mint card and signed-in card are gone.
     await expect(page.getByRole("button", { name: "More actions for Olive Owner" })).toHaveCount(0);
@@ -107,17 +107,17 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     await page.getByRole("tab", { name: "All" }).click();
 
     // Cancel closes the modal without adding anything.
-    await page.getByRole("button", { name: "Add users" }).click();
-    let dialog = page.getByRole("dialog", { name: "Add users" });
+    await page.getByRole("button", { name: "Add API key" }).click();
+    let dialog = page.getByRole("dialog", { name: "Add API or agent key" });
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
 
     const name = `Settings E ${Date.now()}`;
-    await page.getByRole("button", { name: "Add users" }).click();
-    dialog = page.getByRole("dialog", { name: "Add users" });
+    await page.getByRole("button", { name: "Add API key" }).click();
+    dialog = page.getByRole("dialog", { name: "Add API or agent key" });
     await dialog.getByLabel("Name", { exact: true }).fill(name);
-    await dialog.getByRole("button", { name: "Add user", exact: true }).click();
+    await dialog.getByRole("button", { name: "Add key", exact: true }).click();
     const key = dialog.getByTestId("minted-key");
     await expect(key).toHaveText(/^cmk_[A-Za-z0-9_-]{43}$/);
     const secret = (await key.textContent())!;
@@ -164,7 +164,7 @@ test.describe("Users, billing, approvals and Archway Commerce", () => {
     for (const url of ["/keys", "/settings/plan", "/settings/billing", "/settings/payouts", "/settings/partner-billing"]) {
       await page.goto(url);
       await expect(page.getByRole("alert").filter({ hasText: "Owner access required" })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Add users" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Add API key" })).toHaveCount(0);
     }
 
     await signIn(page, fx.keys.agent);

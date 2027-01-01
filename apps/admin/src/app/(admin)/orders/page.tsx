@@ -69,7 +69,6 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
           {o.customerName ?? (o.email || "No customer")}
         </span>
       ),
-      fulfillBy: "",
       channel: o.channel ? (
         <span className="block max-w-[160px] truncate whitespace-nowrap" title={o.channel}>
           {o.channel}
@@ -83,7 +82,6 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
           {formatInt(o.itemCount ?? o.lineCount)} {(o.itemCount ?? o.lineCount) === 1 ? "item" : "items"}
         </span>
       ),
-      deliveryStatus: "",
       delivery: o.shippingMethodTitle ? (
         <span className="block max-w-[180px] truncate whitespace-nowrap" title={o.shippingMethodTitle}>
           {o.shippingMethodTitle}
@@ -108,8 +106,6 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
     { label: "Items ordered", value: summary ? formatInt(summary.itemsOrdered) : "No data", empty: !summary, spark: perDay((d) => d.items) },
     { label: "Returns", value: summary ? formatInt(summary.returnsCount) : "No data", empty: !summary },
     { label: "Orders fulfilled", value: summary ? formatInt(summary.fulfilledCount) : "No data", empty: !summary, spark: perDay((d) => d.fulfilled) },
-    { label: "Orders delivered", value: "No data", empty: true },
-    { label: "Order to fulfillment time", value: "No data", empty: true },
   ];
 
   const { prevHref, nextHref } = pageHrefs("/orders", params, res.ok ? res.data.pageInfo.nextCursor : null);
@@ -138,13 +134,11 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
           { key: "order", label: "Order", sortable: true },
           { key: "date", label: "Date", sortable: true },
           { key: "customer", label: "Customer", sortable: true },
-          { key: "fulfillBy", label: "Fulfill by" },
           { key: "channel", label: "Channel" },
           { key: "total", label: "Total", align: "right", sortable: true },
           { key: "payment", label: "Payment status" },
           { key: "fulfillment", label: "Fulfillment status" },
           { key: "items", label: "Items" },
-          { key: "deliveryStatus", label: "Delivery status" },
           { key: "delivery", label: "Delivery method" },
           { key: "tags", label: "Tags" },
         ]}

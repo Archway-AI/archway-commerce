@@ -67,6 +67,7 @@ const NOT_COVERED: Partial<Record<keyof typeof ACTIONS, string>> = {
   "cm.shop.domain_remove": "the platform credential replays removal in shop/domain-lifecycle.test.ts",
   "cm.shop.domain_set": "requires the platform credential; replay is tested in shop/persistence.test.ts",
   "cm.shop.secret_set": "needs an encryption keyring; replay across rotation is tested in shop/persistence.test.ts",
+  "cm.shop.rotate_storefront_token": "returns a one-time storefront token (never stored); replay omits token by design, proven in shop/storefront-token.test.ts",
   "cm.payment.refund": "needs a Stripe port the admin app is built without (503); replay proven in governance/http.test.ts and returns/returns.test.ts",
   "cm.checkout.recover": "reads Stripe sessions; replay proven in ops/recovery.test.ts",
   "cm.reconcile.dismiss": "needs a Payments check finding, which only a run over Stripe's lists makes; the same request id replays to the same answer and one dismissal, proven in reconcile/payments-check.test.ts",
@@ -633,6 +634,12 @@ describe("concurrency, retries and bad requests", () => {
       action: "cm.function.disable",
       family: "functions",
       req: () => ({ method: "POST", path: `/functions/${s.fn.id}/disable`, body: { expectedVersion: s.fn.version } }),
+      after: (r) => { s.fn = r; },
+    },
+    {
+      action: "cm.function.delete",
+      family: "functions",
+      req: () => ({ method: "DELETE", path: `/functions/${s.fn.id}?expectedVersion=${s.fn.version}` }),
     },
     // notifications
     { action: "cm.notification.update", family: "notifications", req: () => ({ method: "PATCH", path: "/notifications/order_confirmation", body: { subject: `Order {{ name }} ${uniq("ntf")}` } }) },
@@ -710,13 +717,14 @@ describe("concurrency, retries and bad requests", () => {
   test("payment routing writes replay their receipts and conflict on a fresh key", async () => {
     const path = "/payments/routing-rules";
     const { orgId } = w.shop;
-    const target = async (paymentProvider: "braintree" | "adyen") => {
-      const account = await registerPaymentAccount(w.t.db, orgId, { paymentProvider, merchantRef: randomUUID(), live: false, accepting: true });
-      const merchant = await registerMerchantAccount(w.t.db, orgId, { providerAccountId: account.id, externalRef: randomUUID() });
+    const target = async (paymentProvider: "braintree" | "paypal") => {
+      const ref = randomUUID();
+      const account = await registerPaymentAccount(w.t.db, orgId, { paymentProvider, merchantRef: ref, live: false, accepting: true });
+      const merchant = await registerMerchantAccount(w.t.db, orgId, { providerAccountId: account.id, externalRef: ref });
       return { paymentProvider, providerAccountId: account.id, merchantAccountId: merchant.id };
     };
     const primary = await target("braintree");
-    const fallback = await target("adyen");
+    const fallback = await target("paypal");
     const body = { priority: 2, name: "USD checkout", currency: "USD", minTotalMinor: "9007199254740993", onInactiveTarget: "refuse", ...primary, fallbacks: [fallback] };
     const staff = await createKey(w.t.db, { orgId, kind: "person", role: "staff", display: "Routing staff" });
     const agent = await createKey(w.t.db, { orgId, kind: "agent", onBehalfOf: staff.id, display: "Routing agent" });

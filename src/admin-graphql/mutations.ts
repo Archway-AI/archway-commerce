@@ -2,17 +2,21 @@
 // Every mutation delegates to an EXISTING governed action (no second write path).
 // Pending approvals return Shopify-shaped userErrors with code PENDING_APPROVAL plus extensions.governance and x-governance-request.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
-import { userError, WriteError } from "../admin/input.ts";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { userError, variantInput, WriteError } from "../admin/input.ts";
+import { optionEditSnapshot } from "../admin/option-edits.ts";
+import { productMediaRows } from "../admin/variant-batches.ts";
 import { ordersCutoff } from "../apps/guard.ts";
 import { actionNeedsAll, satisfies } from "../apps/scopes.ts";
 import { NOT_CONTRACT_OWNER, NOT_GROUP_OWNER, ownsSellingPlanGroup, ownsSubscriptionTarget } from "../subscriptions/ownership.ts";
 import { categoryIdOf } from "../catalog/taxonomy.ts";
 import { pgError } from "../checkout/db-errors.ts";
+import { definitionKey, governedMetafieldParams, readMetafieldDefinitions } from "../content/data.ts";
+import { normalizeValue } from "../content/values.ts";
 import { canonicalJson, paramsDigest } from "../governance/canonical.ts";
 import {
   collections, customers, fulfillmentOrders, govRequests,
-  locations, orders, products, variants,
+  locations, metafields, orders, products, urlRedirects, variants,
 } from "../db/schema.ts";
 import { iso } from "../format.ts";
 import type { ActionName } from "../governance/actions.ts";
@@ -27,13 +31,13 @@ import { activationInput, inventoryItemInput, ADJUST_REASONS, QUANTITY_NAMES } f
 import { manualAmount } from "../orders/manual-payment.ts";
 import { RefundError, checkRefund, parseStoredRefundParams, refuseReplacementCard, suggestRefund, unrefundedShipping } from "../orders/refund.ts";
 import type { RefundLineItemInput } from "../orders/refund.ts";
-import { lineStates } from "../orders/state.ts";
+import { defaultLocationId, lineStates } from "../orders/state.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { adminGid, parseAdminGid, parseMoneyToMinor, parseTypedGid, slugifyHandle, weightToGrams } from "./gids.ts";
 import {
   customerNode, findCollectionByGid, findCustomerByGid, findInventoryItemByGid, findLocationByGid,
   findOrderByGid, findProductByGid, inventoryItemNode, inventoryLevelNode, loadFulfillmentNode, loadShopRow, locationNode,
-  findRefundNode, orderNode, productNode, shopNode, variantNode,
+  findRefundNode, MEDIA_TYPENAME, orderNode, productNode, shopNode, variantNode,
 } from "./queries.ts";
 import { minorAsNumber, sumMinor } from "../money/money.ts";
 
@@ -42,6 +46,7 @@ export type GenericUserError = { field: string[] | null; message: string; code: 
 const VARIANT_BULK_CODES = new Set([
   "INVALID_INPUT", "PRODUCT_DOES_NOT_EXIST", "PRODUCT_VARIANT_ID_MISSING", "PRODUCT_VARIANT_DOES_NOT_EXIST",
   "MUST_BE_FOR_THIS_PRODUCT", "NEGATIVE_PRICE_VALUE", "BLANK", "TOO_LONG", "INVALID_VALUE",
+  "NO_INVENTORY_QUANTITIES_ON_VARIANTS_UPDATE", "BLANK_BARCODE_VALUE", "TOO_MANY_BARCODES", "INVALID_BARCODE_TYPE",
   "PENDING_APPROVAL", "GOVERNANCE_DENIED",
 ]);
 
@@ -239,6 +244,311 @@ const mediaBody = (m: { originalSource: string; alt?: string | null; mediaConten
   originalSource: m.originalSource, ...(m.alt != null ? { alt: m.alt } : {}), ...(m.mediaContentType === "IMAGE" ? {} : { kind: m.mediaContentType.toLowerCase() }),
 });
 
+const PRODUCT_CREATE_UNSUPPORTED = [
+  "giftCard", "requiresSellingPlan", "templateSuffix", "giftCardTemplateSuffix", "combinedListingRole", "claimOwnership",
+] as const;
+
+const PRODUCT_UPDATE_UNSUPPORTED = [
+  "requiresSellingPlan", "templateSuffix", "giftCardTemplateSuffix", "deleteConflictingConstrainedMetafields",
+] as const;
+
+const UNSUPPORTED_VARIANT_BULK_FIELDS = [
+  "optionValues", "metafields", "inventoryQuantities", "quantityAdjustments",
+  "taxCode", "mediaSrc", "unitPriceMeasurement", "showUnitPrice", "requiresComponents", "published",
+] as const;
+
+function isNonDefaultValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false || value === "") return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.values(value as Record<string, unknown>).some(isNonDefaultValue);
+  return true;
+}
+
+function unsupportedProductErrors(
+  mutationName: "productCreate" | "productUpdate",
+  input: Record<string, unknown>,
+  keys: readonly string[],
+): GenericUserError[] {
+  const out: GenericUserError[] = [];
+  for (const key of keys) {
+    if (isNonDefaultValue(input[key])) {
+      out.push({
+        field: ["product", key],
+        message: `${mutationName} does not support ${key}`,
+        code: "INVALID",
+      });
+    }
+  }
+  return out;
+}
+
+type OptionCreateArg = {
+  name?: string | null;
+  position?: number | null;
+  values?: { name?: string | null; linkedMetafieldValue?: string | null }[] | null;
+  linkedMetafield?: unknown;
+};
+
+type NormalizedProductOption = { name: string; position?: number; values: { name: string }[] };
+
+function prepareProductOptions(raw: unknown): { options: NormalizedProductOption[]; errors: GenericUserError[] } {
+  if (raw === undefined || raw === null) return { options: [], errors: [] };
+  if (!Array.isArray(raw)) {
+    return { options: [], errors: [{ field: ["product", "productOptions"], message: "productOptions must be a list", code: "INVALID" }] };
+  }
+  if (raw.length === 0) return { options: [], errors: [] };
+  const list = raw as OptionCreateArg[];
+  const errors: GenericUserError[] = [];
+  if (list.length > 3) {
+    errors.push({ field: ["product", "productOptions"], message: "A product may have at most three options.", code: "OPTIONS_OVER_LIMIT" });
+  }
+  const hasPos = list.some((o) => o.position != null);
+  const missingPos = list.some((o) => o.position == null);
+  if (hasPos && missingPos) {
+    errors.push({ field: ["product", "productOptions"], message: "Supply positions for all new options or omit them all.", code: "OPTION_POSITION_MISSING" });
+  }
+  const seenNames = new Set<string>();
+  const seenPositions = new Set<number>();
+  const normalized: NormalizedProductOption[] = [];
+
+  for (const [i, opt] of list.entries()) {
+    const base = ["product", "productOptions", String(i)];
+    if (opt.linkedMetafield != null) {
+      errors.push({ field: [...base, "linkedMetafield"], message: "Linked metafield options are not supported", code: "INVALID" });
+    }
+    const name = typeof opt.name === "string" ? opt.name.trim() : "";
+    if (!name) {
+      errors.push({ field: [...base, "name"], message: "Option name is required.", code: "INVALID_NAME" });
+    } else if (name.length > 255) {
+      errors.push({ field: [...base, "name"], message: "Option names may be at most 255 characters.", code: "OPTION_NAME_TOO_LONG" });
+    } else {
+      const lower = name.toLowerCase();
+      if (seenNames.has(lower)) {
+        errors.push({ field: [...base, "name"], message: "Option already exists.", code: "OPTION_ALREADY_EXISTS" });
+      }
+      seenNames.add(lower);
+    }
+
+    if (opt.position != null) {
+      if (!Number.isSafeInteger(opt.position) || opt.position < 1 || opt.position > list.length || seenPositions.has(opt.position)) {
+        errors.push({ field: [...base, "position"], message: "Use distinct sequential option positions starting at 1.", code: "POSITION_OUT_OF_BOUNDS" });
+      } else {
+        seenPositions.add(opt.position);
+      }
+    }
+
+    const rawValues = opt.values ?? [];
+    if (!rawValues.length) {
+      errors.push({ field: [...base, "values"], message: "Supply values for this option.", code: "OPTION_VALUES_MISSING" });
+      continue;
+    }
+    if (rawValues.length > 2048) {
+      errors.push({ field: [...base, "values"], message: "Too many option values.", code: "OPTION_VALUES_OVER_LIMIT" });
+      continue;
+    }
+    const seenVals = new Set<string>();
+    const values: { name: string }[] = [];
+    for (const [j, val] of rawValues.entries()) {
+      const vBase = [...base, "values", String(j)];
+      if (val.linkedMetafieldValue != null) {
+        errors.push({ field: [...vBase, "linkedMetafieldValue"], message: "Linked metafield option values are not supported", code: "INVALID" });
+      }
+      const vName = typeof val.name === "string" ? val.name.trim() : "";
+      if (!vName) {
+        errors.push({ field: [...vBase, "name"], message: "Option value name is required.", code: "INVALID_NAME" });
+      } else if (vName.length > 255) {
+        errors.push({ field: [...vBase, "name"], message: "Option value names may be at most 255 characters.", code: "OPTION_VALUE_NAME_TOO_LONG" });
+      } else {
+        const lower = vName.toLowerCase();
+        if (seenVals.has(lower)) {
+          errors.push({ field: [...vBase, "name"], message: "Option values must be distinct.", code: "DUPLICATED_OPTION_VALUE" });
+        }
+        seenVals.add(lower);
+        values.push({ name: vName });
+      }
+    }
+    normalized.push({ name, ...(opt.position != null ? { position: opt.position } : {}), values });
+  }
+  return { options: errors.length ? [] : normalized, errors };
+}
+
+type ProductMetafieldInput = {
+  id?: string | null;
+  namespace?: string | null;
+  key?: string | null;
+  value?: string | null;
+  type?: string | null;
+};
+
+type PreparedProductMetafield = {
+  ownerType: "PRODUCT";
+  namespace: string;
+  key: string;
+  value: string;
+  type?: string;
+};
+
+const PLACEHOLDER_OWNER_ID = "00000000-0000-0000-0000-000000000000";
+
+function prefixProductField(errors: GenericUserError[], replaceRoot?: [string, string]): GenericUserError[] {
+  return errors.map((e) => {
+    if (!e.field?.length) return e;
+    const mapped = replaceRoot && e.field[0] === replaceRoot[0] ? [replaceRoot[1], ...e.field.slice(1)] : e.field;
+    return { ...e, field: mapped[0] === "product" ? mapped : ["product", ...mapped] };
+  });
+}
+
+async function prepareProductMetafields(
+  ctx: AdminGraphqlCtx,
+  raw: unknown,
+  productId: string | null,
+): Promise<{ entries: PreparedProductMetafield[]; errors: GenericUserError[] }> {
+  if (raw === undefined || raw === null) return { entries: [], errors: [] };
+  if (!Array.isArray(raw)) {
+    return { entries: [], errors: [{ field: ["product", "metafields"], message: "metafields must be a list", code: "INVALID" }] };
+  }
+  if (raw.length === 0) return { entries: [], errors: [] };
+  if (raw.length > 25) {
+    return { entries: [], errors: [{ field: ["product", "metafields"], message: "Provide at most 25 metafields", code: "INVALID" }] };
+  }
+  const inputs = raw as ProductMetafieldInput[];
+  const errors: GenericUserError[] = [];
+  const entries: PreparedProductMetafield[] = [];
+  const seen = new Set<string>();
+
+  const legacyIds: bigint[] = [];
+  const uuids: string[] = [];
+  const parsedIds = new Map<number, ReturnType<typeof parseTypedGid>>();
+  if (productId) {
+    for (const [i, item] of inputs.entries()) {
+      if (item.id == null) continue;
+      const parsed = parseTypedGid(item.id, "Metafield");
+      parsedIds.set(i, parsed);
+      if (parsed?.kind === "legacy") legacyIds.push(parsed.legacyId);
+      else if (parsed?.kind === "uuid") uuids.push(parsed.id);
+    }
+  }
+  const existingByLegacy = new Map<bigint, typeof metafields.$inferSelect>();
+  const existingByUuid = new Map<string, typeof metafields.$inferSelect>();
+  if (productId && (legacyIds.length || uuids.length)) {
+    const conds = [
+      legacyIds.length ? inArray(metafields.legacyId, legacyIds) : undefined,
+      uuids.length ? inArray(metafields.id, uuids) : undefined,
+    ].filter((c): c is NonNullable<typeof c> => Boolean(c));
+    const existingRows = await ctx.db.select().from(metafields).where(and(
+      eq(metafields.orgId, ctx.orgId),
+      eq(metafields.ownerType, "PRODUCT"),
+      eq(metafields.ownerId, productId),
+      conds.length === 1 ? conds[0] : or(...conds),
+    ));
+    for (const row of existingRows) {
+      existingByLegacy.set(row.legacyId, row);
+      existingByUuid.set(row.id, row);
+    }
+  }
+
+  for (const [i, item] of inputs.entries()) {
+    const base = ["product", "metafields", String(i)];
+    let namespace = item.namespace ?? undefined;
+    let key = item.key ?? undefined;
+    let type = item.type ?? undefined;
+
+    if (item.id != null) {
+      if (!productId) {
+        errors.push({ field: [...base, "id"], message: "Metafield id cannot be specified when creating a product", code: "INVALID" });
+        continue;
+      }
+      const parsed = parsedIds.get(i);
+      if (!parsed) {
+        errors.push({ field: [...base, "id"], message: "Invalid metafield id", code: "INVALID" });
+        continue;
+      }
+      const existing = parsed.kind === "legacy" ? existingByLegacy.get(parsed.legacyId) : existingByUuid.get(parsed.id);
+      if (!existing) {
+        errors.push({ field: [...base, "id"], message: "Metafield not found on this product", code: "NOT_FOUND" });
+        continue;
+      }
+      if (namespace !== undefined && namespace !== existing.namespace) {
+        errors.push({ field: [...base, "namespace"], message: "Metafield namespace cannot be changed", code: "INVALID" });
+        continue;
+      }
+      if (key !== undefined && key !== existing.key) {
+        errors.push({ field: [...base, "key"], message: "Metafield key cannot be changed", code: "INVALID" });
+        continue;
+      }
+      namespace = existing.namespace;
+      key = existing.key;
+      if (type === undefined) type = existing.type;
+    }
+
+    const trimmedNamespace = namespace?.trim();
+    if (!trimmedNamespace) {
+      errors.push({ field: [...base, "namespace"], message: "An explicit namespace is required", code: "BLANK" });
+      continue;
+    }
+    const trimmedKey = key?.trim();
+    if (!trimmedKey) {
+      errors.push({ field: [...base, "key"], message: "Metafield key is required", code: "BLANK" });
+      continue;
+    }
+    if (item.value == null) {
+      errors.push({ field: [...base, "value"], message: "Metafield value is required", code: "BLANK" });
+      continue;
+    }
+    const dedupe = `${trimmedNamespace}|${trimmedKey}`;
+    if (seen.has(dedupe)) {
+      errors.push({ field: base, message: "The same metafield appears twice", code: "INVALID" });
+      continue;
+    }
+    seen.add(dedupe);
+    entries.push({ ownerType: "PRODUCT", namespace: trimmedNamespace, key: trimmedKey, value: item.value, ...(type !== undefined ? { type } : {}) });
+  }
+
+  if (errors.length) return { entries: [], errors };
+
+  try {
+    governedMetafieldParams(ctx.orgId, {
+      metafields: entries.map((e) => ({ ...e, ownerId: productId ?? PLACEHOLDER_OWNER_ID })),
+    });
+  } catch (error) {
+    const mapped = mapWriteError(error, ["product", "metafields"]);
+    if (!mapped) throw error;
+    return { entries: [], errors: prefixProductField(mapped) };
+  }
+
+  const defs = await readMetafieldDefinitions(ctx.db, ctx.orgId, entries);
+  for (const [i, entry] of entries.entries()) {
+    const base = ["product", "metafields", String(i)];
+    const def = defs.get(definitionKey(entry.ownerType, entry.namespace, entry.key));
+    const effectiveType = def?.type ?? entry.type;
+    if (!effectiveType) {
+      errors.push({ field: [...base, "type"], message: `type is required when no definition exists for ${entry.namespace}.${entry.key}`, code: "BLANK" });
+      continue;
+    }
+    if (def && entry.type && entry.type !== def.type) {
+      errors.push({ field: [...base, "type"], message: `type must be ${def.type} (the definition's type)`, code: "INVALID_TYPE" });
+      continue;
+    }
+    try {
+      normalizeValue(effectiveType, entry.value);
+    } catch (error) {
+      const mapped = mapWriteError(error, [...base, "value"]);
+      if (!mapped) throw error;
+      errors.push(...mapped.map((err) => ({ ...err, field: [...base, "value"] })));
+    }
+  }
+  return { entries: errors.length ? [] : entries, errors };
+}
+
+function findProductMediaByGid(rows: Awaited<ReturnType<typeof productMediaRows>>, gid: string) {
+  const parsed = parseAdminGid(gid);
+  if (!parsed) return null;
+  const key = parseTypedGid(gid, parsed.type);
+  if (!key) return null;
+  const row = rows.find((item) => (key.kind === "legacy" ? item.legacyId === key.legacyId : item.id === key.id));
+  return row && MEDIA_TYPENAME[row.kind] === parsed.type ? row : null;
+}
+
 function mergeTags(current: readonly string[], incoming: readonly string[], mode: "add" | "remove"): string[] {
   const cleaned = incoming.map((t) => t.trim()).filter(Boolean);
   if (mode === "remove") {
@@ -255,6 +565,38 @@ function mergeTags(current: readonly string[], incoming: readonly string[], mode
     }
   }
   return out;
+}
+
+async function syncProductCollections(
+  ctx: AdminGraphqlCtx,
+  productId: string,
+  rawIds: unknown,
+  add: boolean,
+  errors: GenericUserError[],
+): Promise<void> {
+  const gids = Array.isArray(rawIds) ? rawIds as string[] : [];
+  const fieldName = add ? "collectionsToJoin" : "collectionsToLeave";
+  const prefix = add ? "join" : "leave";
+  const seen = new Set<string>();
+  for (const [i, colGid] of gids.entries()) {
+    const col = await findCollectionByGid(ctx, colGid);
+    if (!col) {
+      errors.push({ field: ["product", fieldName, String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" });
+      continue;
+    }
+    if (seen.has(col.id)) continue;
+    seen.add(col.id);
+    const keySuffix = `${prefix}:${i}`;
+    const prior = await findPriorGovRequest(ctx, "cm.collection.update", keySuffix);
+    const replay = prior && prior.id === col.id && prior.productId === productId && prior.add === add;
+    const params: Params = replay ? prior : { id: col.id, productId, expectedVersion: col.version, add };
+    const cRes = await runGoverned(ctx, "cm.collection.update", params, {
+      field: ["product", fieldName, String(i)],
+      keySuffix,
+    });
+    if (!cRes.ok) errors.push(...cRes.userErrors);
+    else ctx.memo.clear();
+  }
 }
 
 // ---- Mutation resolvers ---------------------------------------------------------------------
@@ -471,13 +813,27 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
   productCreate: async (_p, args: { product?: Record<string, unknown> | null; media?: { originalSource: string; alt?: string | null; mediaContentType: string }[] | null }, ctx) => {
     const shop = await shopNode(ctx);
     const input = args.product ?? {};
+    const unsupported = unsupportedProductErrors("productCreate", input, PRODUCT_CREATE_UNSUPPORTED);
+    if (unsupported.length) return { product: null, shop, userErrors: unsupported };
+
     const title = typeof input.title === "string" ? input.title.trim() : "";
     if (!title) {
       return { product: null, shop, userErrors: [{ field: ["product", "title"], message: "Title can't be blank", code: "BLANK" }] };
     }
     const { body, error } = mapProductBody(input);
     if (error) return { product: null, shop, userErrors: [error] };
+
+    const { options: normalizedOptions, errors: optionErrors } = prepareProductOptions(input.productOptions);
+    if (optionErrors.length) return { product: null, shop, userErrors: optionErrors };
+
+    const { entries: preparedMetafields, errors: metafieldErrors } = await prepareProductMetafields(ctx, input.metafields, null);
+    if (metafieldErrors.length) return { product: null, shop, userErrors: metafieldErrors };
+
     body.title = title;
+    // Always seed the standalone default variant (Shopify always creates a default variant on productCreate;
+    // when productOptions is provided, cm.product_options.edit replaces its synthetic Title option and binds
+    // the initial variant to each option's first value).
+    body.variants = [{ priceMinor: 0 }];
     const prior = await findPriorGovRequest(ctx, "cm.product.create");
     const priorBody = prior?.body as Record<string, unknown> | undefined;
     if (!body.handle) {
@@ -487,8 +843,34 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
     const ran = await runGoverned(ctx, "cm.product.create", { body }, { field: ["product"] });
     if (!ran.ok) return { product: null, shop, userErrors: ran.userErrors };
-    const created = shownBody(ran.result) as { id: string };
+    const created = shownBody(ran.result) as { id: string; version?: number };
     const errors: GenericUserError[] = [];
+
+    if (normalizedOptions.length > 0) {
+      const optBody: Params = { operation: "create", options: normalizedOptions };
+      const priorOpt = await findPriorGovRequest(ctx, "cm.product_options.edit", "options");
+      const replayOpt = priorOpt && priorOpt.productId === created.id && canonicalJson((priorOpt.body ?? {}) as Params) === canonicalJson(optBody);
+      try {
+        let optParams: Params;
+        if (replayOpt) {
+          optParams = priorOpt;
+        } else {
+          const [prodRow] = await ctx.db.select({ version: products.version }).from(products)
+            .where(and(eq(products.orgId, ctx.orgId), eq(products.id, created.id)));
+          const snapshot = await optionEditSnapshot(ctx.db, ctx.orgId, created.id, optBody);
+          optParams = { productId: created.id, expectedVersion: prodRow?.version ?? created.version ?? 1, snapshot, body: optBody };
+        }
+        const optRes = await runGoverned(ctx, "cm.product_options.edit", optParams, {
+          field: ["product", "productOptions"],
+          keySuffix: "options",
+        });
+        if (!optRes.ok) errors.push(...prefixProductField(optRes.userErrors, ["options", "productOptions"]));
+      } catch (err) {
+        const mapped = mapWriteError(err, ["product", "productOptions"]);
+        if (!mapped) throw err;
+        errors.push(...prefixProductField(mapped, ["options", "productOptions"]));
+      }
+    }
 
     if (args.media?.length) {
       const mRes = await runGoverned(ctx, "cm.product_media.set", {
@@ -498,17 +880,17 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (!mRes.ok) errors.push(...mRes.userErrors);
     }
 
-    const toJoin = Array.isArray(input.collectionsToJoin) ? input.collectionsToJoin as string[] : [];
-    for (const [i, colGid] of toJoin.entries()) {
-      const col = await findCollectionByGid(ctx, colGid);
-      if (!col) {
-        errors.push({ field: ["product", "collectionsToJoin", String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" });
-        continue;
-      }
-      const cRes = await runGoverned(ctx, "cm.collection.update", {
-        id: col.id, productId: created.id, expectedVersion: col.version, add: true,
-      }, { field: ["product", "collectionsToJoin", String(i)], keySuffix: `join:${i}` });
-      if (!cRes.ok) errors.push(...cRes.userErrors);
+    await syncProductCollections(ctx, created.id, input.collectionsToJoin, true, errors);
+
+    if (preparedMetafields.length > 0) {
+      const { body: mfBody } = governedMetafieldParams(ctx.orgId, {
+        metafields: preparedMetafields.map((entry) => ({ ...entry, ownerId: created.id })),
+      });
+      const mfRes = await runGoverned(ctx, "cm.metafield.set", { body: mfBody }, {
+        field: ["product", "metafields"],
+        keySuffix: "metafields",
+      });
+      if (!mfRes.ok) errors.push(...prefixProductField(mfRes.userErrors));
     }
 
     ctx.memo.clear();
@@ -537,8 +919,16 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       return { product: null, userErrors: [{ field: ["product", "id"], message: "Product does not exist", code: "NOT_FOUND" }] };
     }
 
+    const unsupported = unsupportedProductErrors("productUpdate", input, PRODUCT_UPDATE_UNSUPPORTED);
+    if (unsupported.length) return { product: null, userErrors: unsupported };
+
     const { body, error } = mapProductBody(input);
     if (error) return { product: null, userErrors: [error] };
+
+    const { entries: preparedMetafields, errors: metafieldErrors } = await prepareProductMetafields(ctx, input.metafields, current.id);
+    if (metafieldErrors.length) return { product: null, userErrors: metafieldErrors };
+
+    const oldHandle = current.handle;
     const errors: GenericUserError[] = [];
 
     if (Object.keys(body).length > 0) {
@@ -549,6 +939,36 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (!ran.ok) return { product: null, userErrors: ran.userErrors };
     }
 
+    if (input.redirectNewHandle === true) {
+      const priorRedir = await findPriorGovRequest(ctx, "cm.redirect.create", "redirect");
+      const newHandle = typeof body.handle === "string" ? body.handle : oldHandle;
+      if (priorRedir) {
+        const rRes = await runGoverned(ctx, "cm.redirect.create", priorRedir, {
+          field: ["product", "redirectNewHandle"],
+          keySuffix: "redirect",
+        });
+        if (!rRes.ok && !rRes.userErrors.every((e) => e.code === "CONFLICT")) {
+          errors.push(...rRes.userErrors);
+        }
+      } else if (newHandle.toLowerCase() !== oldHandle.toLowerCase()) {
+        const oldPath = `/products/${oldHandle}`;
+        const newPath = `/products/${newHandle}`;
+        const [existingRedirect] = await ctx.db.select({ id: urlRedirects.id })
+          .from(urlRedirects)
+          .where(and(eq(urlRedirects.orgId, ctx.orgId), sql`lower(${urlRedirects.path}) = lower(${oldPath})`))
+          .limit(1);
+        if (!existingRedirect) {
+          const rRes = await runGoverned(ctx, "cm.redirect.create", { body: { path: oldPath, target: newPath } }, {
+            field: ["product", "redirectNewHandle"],
+            keySuffix: "redirect",
+          });
+          if (!rRes.ok && !rRes.userErrors.every((e) => e.code === "CONFLICT")) {
+            errors.push(...rRes.userErrors);
+          }
+        }
+      }
+    }
+
     if (args.media?.length) {
       const mRes = await runGoverned(ctx, "cm.product_media.set", {
         id: current.id,
@@ -557,19 +977,18 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       if (!mRes.ok) errors.push(...mRes.userErrors);
     }
 
-    const joinIds = Array.isArray(input.collectionsToJoin) ? input.collectionsToJoin as string[] : [];
-    for (const [i, colGid] of joinIds.entries()) {
-      const col = await findCollectionByGid(ctx, colGid);
-      if (!col) { errors.push({ field: ["product", "collectionsToJoin", String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" }); continue; }
-      const cRes = await runGoverned(ctx, "cm.collection.update", { id: col.id, productId: current.id, expectedVersion: col.version, add: true }, { field: ["product", "collectionsToJoin", String(i)], keySuffix: `join:${i}` });
-      if (!cRes.ok) errors.push(...cRes.userErrors);
-    }
-    const leaveIds = Array.isArray(input.collectionsToLeave) ? input.collectionsToLeave as string[] : [];
-    for (const [i, colGid] of leaveIds.entries()) {
-      const col = await findCollectionByGid(ctx, colGid);
-      if (!col) { errors.push({ field: ["product", "collectionsToLeave", String(i)], message: `Collection ${colGid} not found`, code: "NOT_FOUND" }); continue; }
-      const cRes = await runGoverned(ctx, "cm.collection.update", { id: col.id, productId: current.id, expectedVersion: col.version, add: false }, { field: ["product", "collectionsToLeave", String(i)], keySuffix: `leave:${i}` });
-      if (!cRes.ok) errors.push(...cRes.userErrors);
+    await syncProductCollections(ctx, current.id, input.collectionsToJoin, true, errors);
+    await syncProductCollections(ctx, current.id, input.collectionsToLeave, false, errors);
+
+    if (preparedMetafields.length > 0) {
+      const { body: mfBody } = governedMetafieldParams(ctx.orgId, {
+        metafields: preparedMetafields.map((entry) => ({ ...entry, ownerId: current.id })),
+      });
+      const mfRes = await runGoverned(ctx, "cm.metafield.set", { body: mfBody }, {
+        field: ["product", "metafields"],
+        keySuffix: "metafields",
+      });
+      if (!mfRes.ok) errors.push(...prefixProductField(mfRes.userErrors));
     }
 
     ctx.memo.clear();
@@ -582,6 +1001,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     args: {
       productId: string;
       variants: Record<string, unknown>[];
+      media?: unknown[] | null;
       allowPartialUpdates?: boolean | null;
     },
     ctx,
@@ -595,10 +1015,21 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       };
     }
 
+    if (args.media?.length) {
+      return {
+        product: productNode(ctx, product),
+        productVariants: null,
+        userErrors: [{ field: ["media"], message: "Upload product media separately", code: "INVALID_INPUT" }],
+      };
+    }
+
     const currency = (await loadShopRow(ctx))?.currency.trim() ?? "USD";
     const allOrgVariants = await ctx.db.select().from(variants).where(eq(variants.orgId, ctx.orgId));
     const byLegacy = new Map(allOrgVariants.map((v) => [v.legacyId, v]));
     const byUuid = new Map(allOrgVariants.map((v) => [v.id, v]));
+    const mediaRows = (args.variants ?? []).some((item) => item.mediaId != null)
+      ? await productMediaRows(ctx.db, ctx.orgId, product.id)
+      : [];
 
     type Planned = { index: number; row: typeof variants.$inferSelect; action: "cm.price.set" | "cm.variant.update"; params: Params; field: string[] };
     const planned: Planned[] = [];
@@ -629,35 +1060,148 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
 
       const body: Record<string, unknown> = {};
       let bad = false;
+
+      for (const key of UNSUPPORTED_VARIANT_BULK_FIELDS) {
+        const present = key === "published" ? item[key] !== undefined && item[key] !== null : isNonDefaultValue(item[key]);
+        if (present) {
+          errors.push({
+            field: [...baseField, key],
+            message: `productVariantsBulkUpdate does not support ${key}`,
+            code: key === "inventoryQuantities" ? "NO_INVENTORY_QUANTITIES_ON_VARIANTS_UPDATE" : "INVALID_INPUT",
+          });
+          bad = true;
+        }
+      }
+
+      const variantCurrency = row.currency.trim() || currency;
       if (item.price !== undefined && item.price !== null) {
-        const minor = parseMoneyToMinor(item.price, row.currency.trim() || currency);
-        if (minor === null) { errors.push({ field: [...baseField, "price"], message: "Price must be a valid decimal money amount", code: "INVALID_VALUE" }); bad = true; }
+        const minor = parseMoneyToMinor(item.price, variantCurrency);
+        if (minor === null || minor > BigInt(Number.MAX_SAFE_INTEGER)) { errors.push({ field: [...baseField, "price"], message: "Price must be a valid decimal money amount", code: "INVALID_VALUE" }); bad = true; }
         else if (minor < 0n) { errors.push({ field: [...baseField, "price"], message: "Price cannot be negative", code: "NEGATIVE_PRICE_VALUE" }); bad = true; }
-        else body.priceMinor = Number(minor);
+        else body.priceMinor = minorAsNumber(minor);
       }
       if (item.compareAtPrice !== undefined) {
         if (item.compareAtPrice === null) body.compareAtMinor = null;
         else {
-          const minor = parseMoneyToMinor(item.compareAtPrice, row.currency.trim() || currency);
-          if (minor === null) { errors.push({ field: [...baseField, "compareAtPrice"], message: "Compare-at price must be a valid decimal money amount", code: "INVALID_VALUE" }); bad = true; }
+          const minor = parseMoneyToMinor(item.compareAtPrice, variantCurrency);
+          if (minor === null || minor > BigInt(Number.MAX_SAFE_INTEGER)) { errors.push({ field: [...baseField, "compareAtPrice"], message: "Compare-at price must be a valid decimal money amount", code: "INVALID_VALUE" }); bad = true; }
           else if (minor < 0n) { errors.push({ field: [...baseField, "compareAtPrice"], message: "Compare-at price cannot be negative", code: "NEGATIVE_PRICE_VALUE" }); bad = true; }
-          else body.compareAtMinor = Number(minor);
+          else body.compareAtMinor = minorAsNumber(minor);
         }
       }
       if (item.taxable !== undefined && item.taxable !== null) body.taxable = item.taxable;
       if (item.inventoryPolicy !== undefined && item.inventoryPolicy !== null) body.inventoryPolicy = String(item.inventoryPolicy).toLowerCase();
-      if (Array.isArray(item.barcodes) && item.barcodes.length > 0) {
-        const first = item.barcodes[0] as { value?: string };
-        if (typeof first?.value === "string") body.barcode = first.value;
+
+      if (item.mediaId !== undefined) {
+        if (item.mediaId === null) {
+          body.mediaId = null;
+        } else {
+          const asset = typeof item.mediaId === "string" ? findProductMediaByGid(mediaRows, item.mediaId) : null;
+          if (!asset) {
+            errors.push({ field: [...baseField, "mediaId"], message: "Media must belong to this product", code: "MUST_BE_FOR_THIS_PRODUCT" });
+            bad = true;
+          } else {
+            body.mediaId = asset.id;
+          }
+        }
       }
+
+      if (item.barcodes !== undefined && item.barcodes !== null) {
+        if (!Array.isArray(item.barcodes)) {
+          errors.push({ field: [...baseField, "barcodes"], message: "barcodes must be a list", code: "INVALID_INPUT" });
+          bad = true;
+        } else if (item.barcodes.length === 0) {
+          body.barcode = null;
+        } else if (item.barcodes.length > 1) {
+          errors.push({ field: [...baseField, "barcodes"], message: "Only one barcode is supported per variant", code: "TOO_MANY_BARCODES" });
+          bad = true;
+        } else {
+          const first = item.barcodes[0] as { value?: unknown; type?: unknown };
+          if (first?.type != null) {
+            errors.push({ field: [...baseField, "barcodes", "0", "type"], message: "Typed barcodes are not supported; omit type", code: "INVALID_BARCODE_TYPE" });
+            bad = true;
+          } else if (typeof first?.value !== "string" || !first.value.trim()) {
+            errors.push({ field: [...baseField, "barcodes", "0", "value"], message: "Barcode cannot be blank", code: "BLANK_BARCODE_VALUE" });
+            bad = true;
+          } else {
+            body.barcode = first.value;
+          }
+        }
+      }
+
       if (item.inventoryItem && typeof item.inventoryItem === "object") {
         const inv = item.inventoryItem as Record<string, unknown>;
+        const invField = [...baseField, "inventoryItem"];
         if (inv.sku !== undefined) body.sku = inv.sku;
         if (inv.tracked !== undefined && inv.tracked !== null) body.inventoryTracked = inv.tracked;
         if (inv.requiresShipping !== undefined && inv.requiresShipping !== null) body.requiresShipping = inv.requiresShipping;
-        const meas = inv.measurement as { weight?: { value?: number; unit?: string } | null } | null | undefined;
-        if (meas?.weight && typeof meas.weight.value === "number" && typeof meas.weight.unit === "string") {
-          body.weightGrams = weightToGrams(meas.weight.value, meas.weight.unit);
+        if (inv.cost !== undefined) {
+          if (inv.cost === null) {
+            body.costMinor = null;
+          } else {
+            const cost = parseMoneyToMinor(inv.cost, variantCurrency);
+            if (cost === null || cost > BigInt(Number.MAX_SAFE_INTEGER)) {
+              errors.push({ field: [...invField, "cost"], message: "Cost must be a nonnegative amount in the shop currency", code: "INVALID_VALUE" });
+              bad = true;
+            } else if (cost < 0n) {
+              errors.push({ field: [...invField, "cost"], message: "Cost cannot be negative", code: "NEGATIVE_PRICE_VALUE" });
+              bad = true;
+            } else {
+              body.costMinor = minorAsNumber(cost);
+            }
+          }
+        }
+        if (inv.countryCodeOfOrigin !== undefined) body.countryOfOrigin = inv.countryCodeOfOrigin;
+        if (inv.provinceCodeOfOrigin !== undefined) body.provinceOfOrigin = inv.provinceCodeOfOrigin;
+        if (inv.harmonizedSystemCode !== undefined || inv.countryHarmonizedSystemCodes !== undefined) {
+          try {
+            Object.assign(body, customsCodes(inv, invField));
+          } catch (err) {
+            const mapped = mapWriteError(err, invField, VARIANT_BULK_CODES, "INVALID_INPUT");
+            if (!mapped) throw err;
+            errors.push(...mapped);
+            bad = true;
+          }
+        }
+        if (inv.measurement !== undefined && inv.measurement !== null) {
+          const meas = inv.measurement as { weight?: { value?: unknown; unit?: unknown } | null; shippingPackageId?: unknown };
+          if (meas.shippingPackageId !== undefined && meas.shippingPackageId !== null) {
+            errors.push({
+              field: [...invField, "measurement", "shippingPackageId"],
+              message: "shippingPackageId is not supported on productVariantsBulkUpdate",
+              code: "INVALID_INPUT",
+            });
+            bad = true;
+          } else if (meas.weight === null) {
+            body.weightGrams = null;
+          } else if (meas.weight !== undefined) {
+            if (typeof meas.weight.value !== "number" || !Number.isFinite(meas.weight.value)) {
+              errors.push({ field: [...invField, "measurement", "weight"], message: "Weight must be a finite number", code: "INVALID_VALUE" });
+              bad = true;
+            } else if (meas.weight.value < 0) {
+              errors.push({ field: [...invField, "measurement", "weight"], message: "Weight cannot be negative", code: "INVALID_VALUE" });
+              bad = true;
+            } else if (typeof meas.weight.unit === "string") {
+              body.weightGrams = weightToGrams(meas.weight.value, meas.weight.unit);
+            } else {
+              errors.push({ field: [...invField, "measurement", "weight", "unit"], message: "Weight unit is required", code: "INVALID_VALUE" });
+              bad = true;
+            }
+          } else {
+            errors.push({ field: [...invField, "measurement"], message: "Specify a weight or clear it with weight: null", code: "INVALID_INPUT" });
+            bad = true;
+          }
+        }
+      }
+
+      if (!bad) {
+        try {
+          variantInput(body, { prefix: baseField.join(".") });
+        } catch (err) {
+          const mapped = mapWriteError(err, baseField, VARIANT_BULK_CODES, "INVALID_INPUT");
+          if (!mapped) throw err;
+          errors.push(...mapped);
+          bad = true;
         }
       }
       if (bad) continue;
@@ -866,7 +1410,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     if (!order) {
       return { order: null, userErrors: [{ field: ["input", "id"], message: "Order not found", code: "NOT_FOUND" }] };
     }
-    const unsupported = Object.keys(input).filter((key) => !["id", "note", "tags", "shippingAddress"].includes(key));
+    const unsupported = Object.keys(input).filter((key) => !["id", "note", "tags", "shippingAddress"].includes(key) && input[key] != null);
     if (unsupported.length) {
       return { order: null, userErrors: unsupported.map((key) => ({
         field: ["input", key], message: `orderUpdate does not support ${key}.`, code: "INVALID",
@@ -1083,6 +1627,7 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       fulfillment: {
         trackingInfo?: { company?: string | null; number?: string | null; url?: string | null; numbers?: string[] | null; urls?: string[] | null } | null;
         notifyCustomer?: boolean | null;
+        originAddress?: Record<string, unknown> | null;
         lineItemsByFulfillmentOrder: {
           fulfillmentOrderId: string;
           fulfillmentOrderLineItems?: { id: string; quantity: number }[] | null;
@@ -1091,6 +1636,45 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
     },
     ctx,
   ) => {
+    const inputErrors: GenericUserError[] = [];
+    if (args.fulfillment?.originAddress != null) {
+      inputErrors.push({
+        field: ["fulfillment", "originAddress"],
+        message: "fulfillmentCreate does not support originAddress",
+        code: "INVALID",
+      });
+    }
+    const tracking = args.fulfillment?.trackingInfo;
+    if (Array.isArray(tracking?.numbers) && tracking.numbers.length > 1) {
+      inputErrors.push({
+        field: ["fulfillment", "trackingInfo", "numbers"],
+        message: "Only one tracking number is supported per fulfillment",
+        code: "INVALID",
+      });
+    } else if (tracking?.number != null && Array.isArray(tracking?.numbers) && tracking.numbers.length === 1 && tracking.numbers[0] !== tracking.number) {
+      inputErrors.push({
+        field: ["fulfillment", "trackingInfo", "numbers"],
+        message: "Specify only one tracking number across number and numbers",
+        code: "INVALID",
+      });
+    }
+    if (Array.isArray(tracking?.urls) && tracking.urls.length > 1) {
+      inputErrors.push({
+        field: ["fulfillment", "trackingInfo", "urls"],
+        message: "Only one tracking URL is supported per fulfillment",
+        code: "INVALID",
+      });
+    } else if (tracking?.url != null && Array.isArray(tracking?.urls) && tracking.urls.length === 1 && tracking.urls[0] !== tracking.url) {
+      inputErrors.push({
+        field: ["fulfillment", "trackingInfo", "urls"],
+        message: "Specify only one tracking URL across url and urls",
+        code: "INVALID",
+      });
+    }
+    if (inputErrors.length) {
+      return { fulfillment: null, userErrors: inputErrors };
+    }
+
     const groups = args.fulfillment?.lineItemsByFulfillmentOrder ?? [];
     if (!groups.length) {
       return { fulfillment: null, userErrors: [{ field: ["fulfillment", "lineItemsByFulfillmentOrder"], message: "At least one fulfillment order is required", code: "INVALID" }] };
@@ -1108,11 +1692,12 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       const foCond = parsedFo.kind === "legacy" ? eq(fulfillmentOrders.legacyId, parsedFo.legacyId) : eq(fulfillmentOrders.id, parsedFo.id);
       const [fo] = await ctx.db.select().from(fulfillmentOrders).where(and(eq(fulfillmentOrders.orgId, ctx.orgId), foCond));
       let orderId: string | null = fo?.orderId ?? null;
-      if (fo) targetLocationId ??= fo.locationId;
+      let groupLocationId: string | undefined = fo?.locationId;
       if (!orderId && parsedFo.kind === "legacy") {
         // Untouched orders expose a synthetic open FulfillmentOrder keyed by the order's legacyId.
         const [ord] = await ctx.db.select({ id: orders.id }).from(orders).where(and(eq(orders.orgId, ctx.orgId), eq(orders.legacyId, parsedFo.legacyId)));
         orderId = ord?.id ?? null;
+        if (orderId) groupLocationId = await defaultLocationId(ctx.db, ctx.orgId).catch(() => undefined);
       }
       if (orderId) {
         // An app without read_all_orders does not reach orders older than 60 days, here either.
@@ -1129,6 +1714,10 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
         return { fulfillment: null, userErrors: [{ field: ["fulfillment", "lineItemsByFulfillmentOrder", String(gi)], message: "All fulfillment orders in one fulfillmentCreate call must belong to the same order", code: "INVALID" }] };
       }
       targetOrderId = orderId;
+      if (targetLocationId !== undefined && groupLocationId !== undefined && targetLocationId !== groupLocationId) {
+        return { fulfillment: null, userErrors: [{ field: ["fulfillment", "lineItemsByFulfillmentOrder", String(gi)], message: "All fulfillment orders in one fulfillmentCreate call must belong to the same location", code: "INVALID" }] };
+      }
+      targetLocationId ??= groupLocationId;
 
       if (Array.isArray(g.fulfillmentOrderLineItems) && g.fulfillmentOrderLineItems.length === 0) {
         return {
@@ -1150,7 +1739,6 @@ export const mutationResolvers: Record<string, (parent: unknown, args: any, ctx:
       }
     }
 
-    const tracking = args.fulfillment.trackingInfo;
     const trackingNumber = tracking?.number ?? tracking?.numbers?.[0] ?? undefined;
     const trackingUrl = tracking?.url ?? tracking?.urls?.[0] ?? undefined;
     const body: Record<string, unknown> = {
@@ -1200,10 +1788,12 @@ async function mutateTags(ctx: AdminGraphqlCtx, rawId: string, tags: string[], m
   if (parsed.type === "Product") {
     const product = await findProductByGid(ctx, rawId);
     if (!product) return { node: null, userErrors: [{ field: ["id"], message: "Product not found", code: "NOT_FOUND" }] };
-    const nextTags = mergeTags(product.tags, tags, mode);
+    const graphqlDigest = paramsDigest({ resourceId: product.id, mode, tags });
     const prior = await findPriorGovRequest(ctx, "cm.product.update");
-    const replay = prior && prior.id === product.id && canonicalJson((prior.body ?? {}) as Params) === canonicalJson({ tags: nextTags } as Params);
-    const ran = await runGoverned(ctx, "cm.product.update", replay ? prior : { id: product.id, expectedVersion: product.version, body: { tags: nextTags } }, { field: ["tags"] });
+    const params = prior?.graphqlDigest === graphqlDigest
+      ? prior
+      : { id: product.id, expectedVersion: product.version, body: { tags: mergeTags(product.tags, tags, mode) }, graphqlDigest };
+    const ran = await runGoverned(ctx, "cm.product.update", params, { field: ["tags"] });
     if (!ran.ok) return { node: null, userErrors: ran.userErrors };
     ctx.memo.clear();
     const [fresh] = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), eq(products.id, product.id)));
@@ -1213,10 +1803,12 @@ async function mutateTags(ctx: AdminGraphqlCtx, rawId: string, tags: string[], m
   if (parsed.type === "Customer") {
     const customer = await findCustomerByGid(ctx, rawId);
     if (!customer || customer.redactedAt) return { node: null, userErrors: [{ field: ["id"], message: "Customer not found", code: "NOT_FOUND" }] };
-    const nextTags = mergeTags(customer.tags, tags, mode);
+    const graphqlDigest = paramsDigest({ resourceId: customer.id, mode, tags });
     const prior = await findPriorGovRequest(ctx, "cm.customer.update");
-    const replay = prior && prior.id === customer.id && canonicalJson((prior.body ?? {}) as Params) === canonicalJson({ tags: nextTags } as Params);
-    const ran = await runGoverned(ctx, "cm.customer.update", replay ? prior : { id: customer.id, expectedVersion: customer.version, body: { tags: nextTags } }, { field: ["tags"] });
+    const params = prior?.graphqlDigest === graphqlDigest
+      ? prior
+      : { id: customer.id, expectedVersion: customer.version, body: { tags: mergeTags(customer.tags, tags, mode) }, graphqlDigest };
+    const ran = await runGoverned(ctx, "cm.customer.update", params, { field: ["tags"] });
     if (!ran.ok) return { node: null, userErrors: ran.userErrors };
     ctx.memo.clear();
     const [fresh] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), eq(customers.id, customer.id)));

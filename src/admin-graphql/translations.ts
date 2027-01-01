@@ -1,8 +1,9 @@
 import { eq } from "drizzle-orm";
-import { GraphQLError, isEnumType } from "graphql";
+import { GraphQLError } from "graphql";
 import { articles, collections, menus, pages, products, shopPolicies } from "../db/schema.ts";
 import { tickBatch } from "../catalog/loaders.ts";
-import { loadStorefrontSchema } from "../schema.ts";
+import { languageName } from "../intl/display-names.ts";
+import { storefrontEnumValues } from "../storefront-schema.ts";
 import { canonicalLocale, primaryLocale, readSources, translationsByResource, type TranslatableResourceType } from "../translations/store.ts";
 import { adminGid, legacyIdFromString, parseAdminGid } from "./gids.ts";
 import { ADMIN_MAX_PAGE_SIZE, checkInputSize, connection, paginate, paginateInSql, type PageArgs } from "./paging.ts";
@@ -13,18 +14,15 @@ import { once, type AdminGraphqlCtx } from "./context.ts";
 
 type Resolvers = Record<string, (parent: unknown, args: any, ctx: AdminGraphqlCtx) => unknown>;
 
-const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
 let available: { isoCode: string; name: string }[] | undefined;
 
 function availableLocales() {
   if (available) return available;
-  const languages = loadStorefrontSchema().getType("LanguageCode");
-  if (!isEnumType(languages)) throw new Error("Storefront schema is missing LanguageCode");
   // Markets store base language codes. A regional tag would lose its region on write.
-  available = languages.getValues().flatMap(({ name, deprecationReason }) => {
+  available = [...storefrontEnumValues("LanguageCode", { includeDeprecated: false })].flatMap((name) => {
     const isoCode = canonicalLocale(name);
-    if (deprecationReason != null || isoCode !== name.toLowerCase()) return [];
-    return [{ isoCode, name: languageNames.of(isoCode) ?? isoCode }];
+    if (isoCode !== name.toLowerCase()) return [];
+    return [{ isoCode, name: languageName(isoCode) ?? isoCode }];
   });
   return available;
 }

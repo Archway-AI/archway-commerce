@@ -1,5 +1,7 @@
 # Contribute to Archway Commerce
 
+Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md). For setup questions and help, see [SUPPORT.md](SUPPORT.md). To try the engine before you change it, run the [quickstart](README.md#quickstart).
+
 ## Set up and run tests
 
 Use the Node.js version in [`.nvmrc`](.nvmrc) and pnpm. Install the locked dependencies from the repository root.
@@ -19,6 +21,16 @@ pnpm typecheck
 
 Use `TEST_CONCURRENCY` to limit how many files run in parallel. See the [test runner guide](docs/testing.md) for filters, offline seed data, and database setup.
 
+Run the guardrails before you open a pull request. CI runs the same checks.
+
+```sh
+pnpm check:guardrails
+```
+
+They cover migration lock safety, `SECURITY DEFINER` grants, environment variable classification, raw request origins, money arithmetic and OSS hygiene. A failure names the rule and the file.
+
+With a local stack running, `pnpm doctor` checks Node, `.env`, the engine's `/health` and `/ready`, and the admin app. Run it first when a local test or the admin app cannot reach the engine.
+
 ## Change money code
 
 Keep amounts in integer minor units and do arithmetic on them with the helpers in `src/money/`. `node scripts/check-money-arithmetic.ts` rejects new arithmetic outside that module; when your change removes a finding, run it with `--update` to lower the baseline.
@@ -31,18 +43,20 @@ Run `node scripts/check-migration-order.ts <base-ref>` with your target branch o
 
 ## Run the admin app
 
-Start the engine and seed the demo shop with the [quickstart](README.md#five-minute-quickstart). In a second terminal at the repository root, use the same engine port as in the quickstart.
+Start the engine and seed the demo shop with the [quickstart](README.md#quickstart). The root `pnpm install --frozen-lockfile` command already installs the admin workspace dependencies.
+
+The Docker Compose `admin` service binds `127.0.0.1:3713` by default. To avoid a port collision, either stop the Docker `admin` service first (`docker compose stop admin`) and run `pnpm dev` on port `3713`, or run `next dev` directly on port `3714` alongside Docker (`apps/admin/package.json`'s `dev` script fixes `--port 3713`).
+
+In a second terminal at the repository root, use the same engine port as in the quickstart:
 
 ```sh
-cd apps
-cd admin
-pnpm install --frozen-lockfile
-COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_COOKIE_INSECURE=1 pnpm dev --hostname 127.0.0.1
+cd apps/admin
+COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_BASE_URL=http://127.0.0.1:3714 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm exec next dev --hostname 127.0.0.1 --port 3714
 ```
 
-Open `http://127.0.0.1:3713/sign-in`. Enter the demo Admin token from the root `.env` in **Staff key**. Choose **Using a shared admin token? Specify Org ID** and enter `ARCHWAY_ADMIN_TOKEN_ORG` from the same file. This token is for read-only use. Use a shop-scoped person key for write flows. `ADMIN_COOKIE_INSECURE=1` is for local HTTP. An HTTPS deployment uses secure cookies and its own `ADMIN_SESSION_SECRET`.
+Open `http://127.0.0.1:3714/sign-in` (or `http://127.0.0.1:3713/sign-in` if you stopped Docker `admin` and omitted `--port 3714`). Sign in with the `cmk_...` owner key minted by the [quickstart](README.md#quickstart) so read and write flows both work. (`ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and is useful only for read-only inspection via **Using a shared admin token? Specify Org ID**.) `ADMIN_COOKIE_INSECURE=1` is for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.
 
-From the same directory, run `pnpm run typecheck`, `pnpm run lint`, and `pnpm test` for changes to the admin app.
+From `apps/admin`, run `pnpm run typecheck`, `pnpm run lint`, and `pnpm test` for changes to the admin app.
 
 ## Check files intended for redistribution
 
@@ -63,7 +77,7 @@ pnpm check:cleanroom --require-gitleaks --ref <commit>
 
 The gate checks `HEAD` unless you pass `--ref`, and it ignores uncommitted changes. For a release, install [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 and pass `--require-gitleaks`. Without the flag, a machine that has no gitleaks reports the secret scan as `skipped`. CI scans every pull request for secrets with the same version.
 
-Review [data provenance](docs/data-provenance.md#before-redistributing-these-files) for files with unknown licenses. Admin screenshots stay under `apps/admin`. `run-e2e.sh` and `run-e2e-loop1.sh` write to `apps/admin/test-results/shots` by default, and `E2E_SHOTS_DIR` overrides it. The other `run-e2e-*.sh` scripts default to `apps/admin/shots`, and a spec that writes to a folder of its own names it in the spec. The tools that record Shopify events are in the private `archway-commerce-oracle` repository.
+Review [data provenance](docs/data-provenance.md) for the schema and conformance fixture inventory (zero `UNKNOWN`-license artifacts remain in this repository). Admin screenshots stay under `apps/admin`. `run-e2e.sh` and `run-e2e-loop1.sh` write to `apps/admin/test-results/shots` by default, and `E2E_SHOTS_DIR` overrides it. The other `run-e2e-*.sh` scripts default to `apps/admin/shots`, and a spec that writes to a folder of its own names it in the spec. The tools that record Shopify events are in the private `archway-commerce-oracle` repository.
 
 ## Submit a change
 

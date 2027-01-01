@@ -2,6 +2,7 @@
 // checkout without an order goes through here: the `expired` webhook, the sweeper, a new attempt on the same
 // cart, and a failed Stripe call. The open -> expired UPDATE is the guard, so a second call changes nothing.
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { prepared } from "../db/prepared.ts";
 import { routeColumns } from "../payments/events.ts";
 import { countCodeUse } from "../cart/store.ts";
 import { finishTender } from "../giftcards/tender.ts";
@@ -30,6 +31,45 @@ export function attemptMatchesCheckout(attempt: CheckoutRoute, checkout: Checkou
   return (!attempt.paymentProvider && !attempt.providerAccountId && !attempt.merchantAccountId) || sameRoute(attempt, checkout);
 }
 
+// Global lock order (src/customer/holders.ts): lock any store-credit customer row FOR UPDATE before
+// locking the cart and checkout rows so finishStoreCreditTender never acquires customers while holding
+// carts, checkouts, discount codes, or inventory levels. Materializing `cust` and cross-joining its
+// count forces PG18 to execute the inner customer LockRows strictly before the outer cart LockRows,
+// without adding an extra SQL round trip to non-store-credit releases.
+const lockReleaseCart = prepared<[orgId: string, checkoutId: string], { id: string }>("lock_release_cart", sql`
+  with chk as materialized (
+    select co.org_id, co.cart_id, co.store_credit_customer_id
+    from base.cm__checkouts co
+    where co.org_id = $1 and co.id = $2
+  ),
+  ids as materialized (
+    select id from (
+      select chk.store_credit_customer_id as id from chk where chk.store_credit_customer_id is not null
+      union
+      select ca.verified_customer_id as id
+      from chk
+      join base.cm__carts ca on ca.org_id = chk.org_id and ca.id = chk.cart_id
+      where ca.use_store_credit and ca.verified_customer_id is not null
+      union
+      select h.customer_id as id
+      from base.cm__store_credit_holds h
+      where h.org_id = $1 and h.checkout_id = $2 and h.status = 'pending'
+    ) u
+    order by id
+  ),
+  cust as materialized (
+    select cu.id
+    from ids
+    join base.cm__customers cu on cu.org_id = $1 and cu.id = ids.id
+    order by cu.id
+    for update of cu
+  )
+  select c.id
+  from chk
+  cross join (select count(*) from cust) _locked
+  join base.cm__carts c on c.org_id = chk.org_id and c.id = chk.cart_id
+  for update of c`);
+
 /**
  * Returns true when this call ended the checkout, false when it was no longer open.
  *
@@ -45,12 +85,10 @@ export function attemptMatchesCheckout(attempt: CheckoutRoute, checkout: Checkou
  * An Adyen checkout whose authorisation is recorded (provider_payment_id) holds its stock until Adyen ends that authorisation: only the verified
  * CANCELLATION of that PSP reference passes it as `terminalPaymentId` and releases; CAPTURE places the order. Nobody else may release it.
  *
- * Lock order is the cart row, then the checkout row, the same as `prepare` in start.ts; the opposite order deadlocks with it.
+ * Lock order is any store-credit customer row (FOR UPDATE), then the cart row, then the checkout row, matching src/customer/holders.ts and `prepare` in start.ts; the opposite order deadlocks with them.
  */
 export async function releaseCheckout(tx: Tx, orgId: string, checkoutId: string, expect?: { stripeSessionId: string | null; route?: CheckoutRoute; paypalRefused?: boolean }, finalAttempt?: Extract<AgentPaymentStatus, "declined" | "canceled" | "abandoned">, terminalPaymentId?: string): Promise<boolean> {
-  const [cart] = await tx.select({ id: carts.id }).from(carts).where(and(eq(carts.orgId, orgId),
-    eq(carts.id, tx.select({ id: checkouts.cartId }).from(checkouts)
-      .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId)))))).for("update");
+  const [cart] = await lockReleaseCart(tx, orgId, checkoutId);
   if (!cart) return false;
   const [locked] = await tx.select({ ...checkoutSession, version: checkouts.version, providerPaymentId: checkouts.providerPaymentId }).from(checkouts)
     .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, checkoutId), eq(checkouts.status, "open"))).for("update");

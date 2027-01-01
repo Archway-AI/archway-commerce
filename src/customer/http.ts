@@ -36,13 +36,50 @@ export function trustedProxy(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /**
- * The caller's address, or undefined (then nothing is counted per address: a shared key would let strangers lock each other out). Behind a trusted
- * proxy it is the address the proxy reports; anywhere else it is the socket's own address and the forwarded headers are not believed.
+ * Number of trusted reverse-proxy hops that append to x-forwarded-for (positive integer 1..16, default 1).
+ * Counting from the right prevents clients from spoofing rate limits by prepending forged leftmost entries.
  */
-export function clientOf(c: Context, trust: boolean = trustedProxy()): string | undefined {
+export function trustedProxyHops(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TRUST_PROXY_HOPS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return 1;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 1 && n <= 16 ? n : 1;
+}
+
+/**
+ * Whether `x-real-ip` is authoritatively overwritten by the platform edge (Vercel with `TRUST_PROXY` unset).
+ * When `TRUST_PROXY` is explicitly enabled, right-to-left `x-forwarded-for` is preferred over `x-real-ip`.
+ */
+export function preferRealIpHeader(env: NodeJS.ProcessEnv = process.env): boolean {
+  const set = env.TRUST_PROXY?.trim().toLowerCase();
+  if (set === "true" || set === "1" || set === "false" || set === "0") return false;
+  return Boolean(env.VERCEL);
+}
+
+/**
+ * The caller's address, or undefined (then nothing is counted per address: a shared key would let strangers lock each other out).
+ * Behind an explicit trusted proxy (`TRUST_PROXY=true|1`), counts `hops` entries from the right of `x-forwarded-for` and only falls back
+ * to `x-real-ip` when `x-forwarded-for` is absent. On Vercel (with `TRUST_PROXY` unset), prefers `x-real-ip` overwritten by the edge.
+ * Anywhere else it is the socket's own address and forwarded headers are not believed.
+ */
+export function clientOf(
+  c: Context,
+  trust: boolean = trustedProxy(),
+  hops: number = trustedProxyHops(),
+  preferRealIp: boolean = preferRealIpHeader(),
+): string | undefined {
   if (trust) {
-    const reported = c.req.header("x-real-ip")?.trim() || c.req.header("x-forwarded-for")?.split(",")[0].trim();
-    return reported || undefined; // the socket is then the proxy itself, shared by every caller: never a key
+    const realIp = c.req.header("x-real-ip")?.trim() || undefined;
+    const forwarded = c.req.header("x-forwarded-for");
+    const hopCount = Number.isInteger(hops) && hops >= 1 && hops <= 16 ? hops : 1;
+    const forwardedIp = (() => {
+      if (!forwarded) return undefined;
+      const entries = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
+      return entries.length ? entries[Math.max(0, entries.length - hopCount)] : undefined;
+    })();
+    if (preferRealIp) return realIp ?? forwardedIp;
+    if (forwarded !== undefined) return forwardedIp;
+    return realIp;
   }
   const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
   return socket || undefined;

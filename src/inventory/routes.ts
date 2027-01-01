@@ -19,10 +19,15 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   const optionalVersion = (body: Record<string, unknown>, c: Parameters<typeof version>[0]) =>
     body.expectedVersion === undefined && c.req.query("expectedVersion") === undefined ? {} : { expectedVersion: version(c, body) };
 
-  app.get(`${org}/inventory/levels`, read(async (db, orgId, c) => readLevels(db, orgId, {
-    variantId: c.req.query("inventoryItemId") ? uuid(c.req.query("inventoryItemId"), "inventoryItemId") : undefined,
-    locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined,
-  })));
+  app.get(`${org}/inventory/levels`, read(async (db, orgId, c) => {
+    const rawLimit = c.req.query("limit");
+    return readLevels(db, orgId, {
+      variantId: c.req.query("inventoryItemId") ? uuid(c.req.query("inventoryItemId"), "inventoryItemId") : undefined,
+      locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined,
+      after: c.req.query("after"),
+      limit: rawLimit !== undefined && rawLimit.trim() !== "" ? Number(rawLimit) : undefined,
+    });
+  }));
   app.get(`${org}/inventory/adjustments`, read(async (db, orgId, c) => readAdjustments(db, orgId, {
     variantId: c.req.query("inventoryItemId") ? uuid(c.req.query("inventoryItemId"), "inventoryItemId") : undefined,
     locationId: c.req.query("locationId") ? uuid(c.req.query("locationId"), "locationId") : undefined,
@@ -58,9 +63,16 @@ export function registerInventoryRoutes(app: Hono, kit: AdminKit): void {
   }));
 
   // Transfers
-  app.get(`${org}/inventory/transfers`, read(async (db, orgId, c) => ({ inventoryTransfers: await readTransfers(db, orgId, { status: c.req.query("status"), limit: Number(c.req.query("limit") ?? 50) || 50 }) })));
+  app.get(`${org}/inventory/transfers`, read(async (db, orgId, c) => {
+    const rawLimit = c.req.query("limit");
+    return readTransfers(db, orgId, {
+      status: c.req.query("status"),
+      after: c.req.query("after"),
+      limit: rawLimit !== undefined && rawLimit.trim() !== "" ? Number(rawLimit) : undefined,
+    });
+  }));
   app.get(`${org}/inventory/transfers/:transferId`, read(async (db, orgId, c) => {
-    const [t] = await readTransfers(db, orgId, { id: id(c, "transferId"), limit: 1 });
+    const { inventoryTransfers: [t] } = await readTransfers(db, orgId, { id: id(c, "transferId"), limit: 1 });
     if (!t) throw new WriteError(404, "Transfer not found");
     return { inventoryTransfer: t };
   }));

@@ -32,8 +32,19 @@ export type CloudinaryMapping = {
   fromFile?: boolean;
 };
 
-/** Where a demo image without a hosted asset points. */
-export function placeholderImageUrl(folder: string, slug: string, ext = "jpg"): string {
+function demoPublicBaseUrl(publicUrl?: string | null): string | null {
+  const raw = publicUrl?.trim();
+  if (!raw) return null;
+  const parsed = URL.parse(raw);
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  return raw.replace(/\/+$/, "");
+}
+
+export function placeholderImageUrl(folder: string, slug: string, ext = "jpg", publicUrl?: string | null): string {
+  const base = demoPublicBaseUrl(publicUrl);
+  if (base) return `${base}/media/demo/${folder}/${slug}.svg`;
   return `https://media.archway.example/demo/${folder}/${slug}.${ext}`;
 }
 
@@ -67,13 +78,13 @@ export function loadMapping(): CloudinaryMapping {
 
 // Source URL -> the URL the database stores: the hosted asset, or, when there is no mapping, a placeholder named by a hash of the source URL.
 // A mapping that does not list the image is stale, so that throws. The source URL itself is never stored.
-export function storedImageUrl(mapping: CloudinaryMapping, sourceUrl: string): string {
+export function storedImageUrl(mapping: CloudinaryMapping, sourceUrl: string, publicUrl?: string | null): string {
   const entry = mapping.images[sourceUrl];
   if (entry) return entry.deliveryUrl;
   if (mapping.fromFile || Object.keys(mapping.images).length > 0) throw new Error(`No hosted image mapping for ${sourceUrl} in ${mapping.root}`);
   const slug = createHash("sha256").update(sourceUrl).digest("hex").slice(0, 16);
   const ext = /\.(jpg|png|webp)(?:[?#]|$)/i.exec(sourceUrl)?.[1].toLowerCase();
-  return placeholderImageUrl("catalog", slug, ext);
+  return placeholderImageUrl("catalog", slug, ext, publicUrl);
 }
 
 // Stored URL -> source URL, for the conformance harness only.

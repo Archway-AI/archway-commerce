@@ -25,7 +25,7 @@ describe("marketing consent at checkout", () => {
   const begin = () => beginCheckout(app, shop, stripe, [{ variant: shop.A, quantity: 1 }]);
   const attributesOf = async (id: string) => (await t.db.select({ a: checkouts.attributes }).from(checkouts).where(and(eq(checkouts.orgId, shop.orgId), eq(checkouts.id, id))))[0].a;
   const cartAttributes = async (id: string, orgId = shop.orgId) => (await t.db.select({ a: carts.attributes }).from(carts).where(and(eq(carts.orgId, orgId), eq(carts.id, id))))[0].a;
-  const post = (token: string, body: unknown) => app.request(`/checkouts/cn/${token}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const post = (token: string, body: unknown) => app.request(`/checkouts/cn/${token}`, { method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: JSON.stringify(body) });
 
   test("Contact carries the checkbox: unchecked, optional, in the page's own HTML", async () => {
     const c = await begin();
@@ -161,6 +161,32 @@ describe("marketing consent at checkout", () => {
     const { customer } = await pay(c, "no@example.com");
     assert.equal(customer.acceptsMarketing, false);
     assert.deepEqual(await t.db.select().from(customerConsents).where(and(eq(customerConsents.orgId, shop.orgId), eq(customerConsents.customerId, customer.id))), []);
+  });
+
+  test("missing, cross-site, null, or downgraded Origin is refused (403) and non-JSON Content-Type is refused (415)", async () => {
+    const c = await begin();
+    for (const badOrigin of ["", "null", "https://evil.example", "http://localhost.evil.example"]) {
+      const res = await app.request(`/checkouts/cn/${c.cart.token}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(badOrigin ? { origin: badOrigin } : {}) },
+        body: JSON.stringify({ sessionId: c.sessionId, acceptsMarketing: true }),
+      });
+      assert.equal(res.status, 403, badOrigin || "(missing origin)");
+      assert.equal(res.headers.get("cache-control"), "no-store");
+    }
+    const downgraded = await app.request(`/checkouts/cn/${c.cart.token}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost", "x-forwarded-proto": "https" },
+      body: JSON.stringify({ sessionId: c.sessionId, acceptsMarketing: true }),
+    });
+    assert.equal(downgraded.status, 403);
+    const nonJson = await app.request(`/checkouts/cn/${c.cart.token}`, {
+      method: "POST",
+      headers: { "content-type": "text/plain", origin: "http://localhost" },
+      body: JSON.stringify({ sessionId: c.sessionId, acceptsMarketing: true }),
+    });
+    assert.equal(nonJson.status, 415);
+    assert.deepEqual((await attributesOf(c.checkout.id)).filter((a) => a.key === KEY), [], "refused requests mutate nothing");
   });
 
   test("an unchecked box is silence, not an unsubscribe: a later order with the box left alone keeps the earlier yes", async () => {

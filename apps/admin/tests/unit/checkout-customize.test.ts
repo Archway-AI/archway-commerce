@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { moveBlock, type CheckoutBlock } from "../../src/app/(admin)/settings/checkout/theme/checkout-blocks.ts";
+import { allowedSlotsForBlock, moveBlock, newContent, upsellOfferModes, type CheckoutBlock } from "../../src/app/(admin)/settings/checkout/theme/checkout-blocks.ts";
 import { Preview } from "../../src/app/(admin)/settings/checkout/theme/checkout-preview.tsx";
 import { asValues, contrastIssue, themeBody } from "../../src/app/(admin)/settings/checkout/theme/theme-model.ts";
 import { proxyPathProblem } from "../../src/lib/proxy-prefixes.ts";
@@ -95,4 +95,29 @@ it("keeps checkout blocks on the people-only GET and PUT routes", () => {
   }
   expect(proxyPathProblem(["checkout-blocks"], "PATCH", "owner")?.status).toBe(403);
   expect(proxyPathProblem(["checkout-blocks", "other"], "GET", "owner")?.status).toBe(403);
+});
+
+it("supports upsell_offer mode selection and restricts one_click_order_amend to thank_you_after_details", () => {
+  expect(Object.keys(upsellOfferModes)).toEqual(["new_checkout", "one_click_order_amend"]);
+  const created = newContent("upsell_offer");
+  expect(created).toMatchObject({ type: "upsell_offer", mode: "new_checkout" });
+
+  const linkOffer: CheckoutBlock = {
+    id: "offer-link", enabled: true, slot: "after_order_summary", order: 0,
+    type: "upsell_offer", heading: "Add a filter pack", variantIds: ["1"], ctaLabel: "Add", mode: "new_checkout",
+  };
+  expect(allowedSlotsForBlock(linkOffer)).toEqual([
+    "before_express_checkout",
+    "after_order_summary",
+    "before_pay_button",
+    "thank_you_after_details",
+  ]);
+
+  const oneClickOffer: CheckoutBlock = {
+    ...linkOffer,
+    id: "offer-1click",
+    slot: "thank_you_after_details",
+    mode: "one_click_order_amend",
+  };
+  expect(allowedSlotsForBlock(oneClickOffer)).toEqual(["thank_you_after_details"]);
 });

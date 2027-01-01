@@ -6,10 +6,10 @@ import { and, eq } from "drizzle-orm";
 import { shopServerTimingEnabled } from "../ops/server-timing.ts";
 import { recordOrderCommit } from "./order-timing.ts";
 import { withTx } from "../db/client.ts";
-import { lockFailure, lockHolders } from "../customer/holders.ts";
+import { lockFailure } from "../customer/holders.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { checkouts } from "../db/schema.ts";
-import { ensureOrder } from "./orders.ts";
+import { ensureOrder, lockCartOf, lockCheckoutCustomers } from "./orders.ts";
 import type { SessionLike } from "./orders.ts";
 import { releaseCheckout } from "./release.ts";
 import { CheckoutRefused } from "./start.ts";
@@ -44,8 +44,9 @@ export async function placeFreeOrderInTx(tx: Tx, c: Created) {
     } : {}),
     metadata: { org_id: c.orgId, checkout_id: c.checkoutId },
   };
-  // The buyer's row before the checkout's (the lock order, src/customer/holders.ts): an erasure of the buyer holds it and then updates the checkouts of their carts.
-  await lockHolders(tx, c.orgId, { emails: [c.buyerEmail] });
+  // Lock customers (FOR UPDATE for store credit, FOR KEY SHARE otherwise) then cart before checkouts (src/customer/holders.ts).
+  await lockCheckoutCustomers(tx, c.orgId, c.checkoutId, c.buyerEmail);
+  await lockCartOf(tx, c.orgId, c.checkoutId);
   // The address goes where a paid session's would: ensureOrder reads a checkout's own delivery address when it priced shipping.
   await tx.update(checkouts).set({ stripeSessionId: sessionId, giftDeliveryAddress: address }).where(and(eq(checkouts.orgId, c.orgId), eq(checkouts.id, c.checkoutId), eq(checkouts.status, "open")));
   const made = await ensureOrder(tx, { orgId: c.orgId, eventId: sessionId, now: new Date() }, session, { livemode: false });

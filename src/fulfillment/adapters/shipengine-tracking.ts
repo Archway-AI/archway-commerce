@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from "node:crypto";
 import type { ShipmentStatus } from "../../db/schema.ts";
 import type { CarrierEvent, CarrierTrackOptions, CarrierTrackingPort } from "../carrier-port.ts";
 import { detectCarrier, normalizeNumber, type CarrierKey } from "../carriers.ts";
@@ -79,8 +80,47 @@ export class ShipEngineTracking implements CarrierTrackingPort {
   }
 }
 
-export function verifyShipEngineWebhook(rawBody: string | Uint8Array, headers: Headers, secret: string) {
-  // Until native ShipEngine RSA-SHA256 verification lands, deliveries must pass through an HMAC signing relay.
+const MAX_WEBHOOK_TIMESTAMP_SKEW_MS = 5 * 60_000;
+
+function parseShipEngineTimestamp(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d{9,11}$/.test(trimmed)) return Number(trimmed) * 1000;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function verifyShipEngineWebhook(
+  rawBody: string | Uint8Array,
+  headers: Headers,
+  secret: string,
+  now: number = Date.now(),
+): boolean {
+  const trimmedSecret = secret.trim();
+  if (!trimmedSecret) return false;
+  if (trimmedSecret.startsWith("-----BEGIN")) {
+    const sigHeader = (headers.get("x-shipengine-rsa-sha256-signature") ?? headers.get("x-shipengine-signature"))?.trim();
+    if (!sigHeader || !/^[A-Za-z0-9+/]+={0,2}$/.test(sigHeader)) return false;
+    const rawBytes = typeof rawBody === "string"
+      ? Buffer.from(rawBody, "utf8")
+      : Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+    const timestampHeader = headers.get("x-shipengine-timestamp");
+    let signedPayload: Buffer = rawBytes;
+    if (timestampHeader !== null) {
+      const tsMs = parseShipEngineTimestamp(timestampHeader);
+      if (tsMs === null || Math.abs(now - tsMs) > MAX_WEBHOOK_TIMESTAMP_SKEW_MS) return false;
+      signedPayload = Buffer.concat([Buffer.from(`${timestampHeader.trim()}.`, "utf8"), rawBytes]);
+    }
+    try {
+      const publicKey = createPublicKey(trimmedSecret);
+      if (publicKey.type !== "public" || publicKey.asymmetricKeyType !== "rsa") return false;
+      const sigBytes = Buffer.from(sigHeader, "base64");
+      if (sigBytes.length === 0) return false;
+      return verify("RSA-SHA256", signedPayload, publicKey, sigBytes);
+    } catch {
+      return false;
+    }
+  }
   const signature = headers.get("x-archway-shipping-signature");
   return validHmac(rawBody, signature?.replace(/^sha256=/, ""), secret);
 }

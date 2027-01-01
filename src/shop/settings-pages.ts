@@ -10,7 +10,9 @@ import { readServerDestinations } from "../collect/pixels-admin.ts";
 import type { Db } from "../db/client.ts";
 import { agentCheckouts, shops, shopSecrets, shopSettingsRows, ucpPlatforms } from "../db/schema.ts";
 import { emailDepsFromEnv, requireReady } from "../email/config.ts";
+import { API_VERSION } from "../http/api-version.ts";
 import { isLocalDeployment } from "../ops/deployment.ts";
+import { areExperimentalAdaptersEnabled, isExperimentalProvider } from "../payments/experimental.ts";
 import { mediaStorageStatus } from "../storage/config.ts";
 import { DESTINATION_FIELDS, secretDestination } from "./admin.ts";
 import { braintreeWallet, PAYMENT_NAMES, primaryProvider, providerReadiness, taxReadiness } from "./payments-admin.ts";
@@ -65,26 +67,35 @@ const STATUS: Partial<Record<string, (db: Db, orgId: string, s: ShopSettings, en
     const url = URL.parse(publicUrl);
     // URL.search and URL.hash hide empty delimiters, which still swallow an appended path.
     const base = url && !url.username && !url.password && !/[?#]/.test(publicUrl) ? publicUrl : undefined;
+    const experimental = areExperimentalAdaptersEnabled(env);
     const ready = providerReadiness(s, env);
     // Presence and mode of each provider, and the routing new checkouts follow: never a key, a merchant account, a client key or a prefix.
-    const providers = Object.fromEntries(Object.entries(ready).map(([id, r]) => [id, { configured: r.configured, mode: r.configured ? (r.live ? "live" : "test") : null, livePaymentsAllowed: r.livePaymentsAllowed, usable: r.usable, problems: r.problems }]));
-    return {
-      mode: providers.stripe.mode, livePaymentsAllowed: ready.stripe.livePaymentsAllowed,
-      routing: { primary: primaryProvider(s), wallet: braintreeWallet(s) ? "braintree" : "none" },
-      landedCostProvider: active.landedCostProvider ?? "none",
-      fraudProvider: active.fraudProvider ?? "none",
-      webhooks: {
+    const providers = Object.fromEntries(
+      Object.entries(ready)
+        .filter(([id]) => experimental || !isExperimentalProvider(id))
+        .map(([id, r]) => [id, { configured: r.configured, mode: r.configured ? (r.live ? "live" : "test") : null, livePaymentsAllowed: r.livePaymentsAllowed, usable: r.usable, problems: r.problems }]),
+    );
+    const webhooks = {
+      stripe: urlOf(base, "/webhooks/stripe/" + orgId),
+      braintree: urlOf(base, "/webhooks/payments/braintree/" + orgId),
+      paypal: urlOf(base, "/webhooks/paypal/" + orgId),
+      ...(experimental ? {
         signifyd: urlOf(base, "/webhooks/fraud/signifyd/" + orgId),
         nofraud: urlOf(base, "/webhooks/fraud/nofraud/" + orgId),
-        stripe: urlOf(base, "/webhooks/stripe/" + orgId),
-        braintree: urlOf(base, "/webhooks/payments/braintree/" + orgId),
         nmi: urlOf(base, "/webhooks/payments/nmi/" + orgId),
-        paypal: urlOf(base, "/webhooks/paypal/" + orgId),
         authorizenet: urlOf(base, "/webhooks/payments/authorizenet/" + orgId),
         adyen: urlOf(base, "/webhooks/payments/adyen/" + orgId),
-      },
+      } : {}),
+    };
+    return {
+      experimentalAdaptersEnabled: experimental,
+      mode: providers.stripe.mode, livePaymentsAllowed: ready.stripe.livePaymentsAllowed,
+      routing: { primary: primaryProvider(s), wallet: braintreeWallet(s) ? "braintree" : "none" },
+      landedCostProvider: experimental ? (active.landedCostProvider ?? "none") : "none",
+      fraudProvider: experimental ? (active.fraudProvider ?? "none") : "none",
+      webhooks,
       tax: taxReadiness(s, env),
-      taxProviders: { avalara: taxReadiness(s, env, "avalara"), anrok: taxReadiness(s, env, "anrok") },
+      taxProviders: experimental ? { avalara: taxReadiness(s, env, "avalara"), anrok: taxReadiness(s, env, "anrok") } : {},
       providers,
     };
   },
@@ -110,7 +121,8 @@ const STATUS: Partial<Record<string, (db: Db, orgId: string, s: ShopSettings, en
   "api-access": (_db, _orgId, s) => ({
     endpoints: {
       adminApi: urlOf(s.urls.publicUrl, "/admin/v1"),
-      adminGraphql: urlOf(s.urls.publicUrl, "/admin/api/2026-10/graphql.json"),
+      adminGraphql: urlOf(s.urls.publicUrl, `/admin/api/${API_VERSION}/graphql.json`),
+      storefrontGraphql: urlOf(s.urls.publicUrl, `/api/${API_VERSION}/graphql.json`),
       customerAccountMcp: urlOf(s.urls.publicUrl, "/customer/api/mcp"),
       ucpMcp: urlOf(s.urls.publicUrl, "/api/ucp/mcp"),
     },
@@ -161,5 +173,5 @@ export async function readSettingsPage(db: Db, orgId: string, id: string, env: N
 
 export function registerSettingsPages(app: Hono, kit: AdminKit): void {
   app.get(`${kit.org}/settings-pages`, kit.read(async () => settingsIndex()));
-  app.get(`${kit.org}/settings-pages/:page`, kit.read((db, orgId, c) => readSettingsPage(db, orgId, c.req.param("page") ?? "")));
+  app.get(`${kit.org}/settings-pages/:page`, kit.read((db, orgId, c) => readSettingsPage(db, orgId, c.req.param("page") ?? "", kit.connectEnv)));
 }

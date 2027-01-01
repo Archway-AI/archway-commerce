@@ -16,6 +16,7 @@ import { checkoutPaymentReadiness, paymentRoutesSql, paymentRulesSql, type Check
 import type { CheckoutCandidate } from "../checkout/routing.ts";
 import type { Hono } from "hono";
 import type { AdminKit } from "../admin/kit.ts";
+import { areExperimentalAdaptersEnabled, experimentalAdapterMessage, isExperimentalProvider } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed } from "../payments/port.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 import { isLiveStripeKey, paymentsFromSettings } from "./payments.ts";
@@ -39,6 +40,10 @@ export function providerReadiness(s: ShopSettings, env: NodeJS.ProcessEnv): Reco
   const of = (provider: ConsoleProvider, configured: boolean, live: boolean, problems: string[]): ProviderReadiness => {
     const livePaymentsAllowed = isLivePaymentsAllowed(provider, env);
     if (configured && live && !livePaymentsAllowed) problems.push("Live payments are off for this deployment.");
+    if (isExperimentalProvider(provider) && !areExperimentalAdaptersEnabled(env)) {
+      if (configured) problems.push(experimentalAdapterMessage(provider));
+      return { configured, live, livePaymentsAllowed, usable: false, problems };
+    }
     return { configured, live, livePaymentsAllowed, usable: configured && problems.length === 0, problems };
   };
   const credentials = (id: "paypal" | "nmi" | "authorizenet" | "zonos" | "signifyd" | "nofraud", keys: (string | undefined)[]) => {
@@ -102,6 +107,9 @@ export function taxReadiness(s: ShopSettings, env: NodeJS.ProcessEnv, provider =
     // Both are settings choices, but neither has a checkout adapter in shop/payments.ts.
     return { provider, configured: false, mode: null, liveAllowed, usable: false, problems: ["This tax engine is unavailable at checkout."] };
   }
+  if (!areExperimentalAdaptersEnabled(env)) {
+    return { provider, configured: false, mode: null, liveAllowed, usable: false, problems: [experimentalAdapterMessage(provider)] };
+  }
 
   const { environment } = s[provider];
   const mode = environment === "production" ? "live" : environment === "sandbox" ? "test" : null;
@@ -119,6 +127,7 @@ export function taxReadiness(s: ShopSettings, env: NodeJS.ProcessEnv, provider =
 }
 
 const GIFT_CARDS = { id: "gift_cards", name: "Gift cards", enabled: true, detail: "Always available at checkout." };
+const GIFT_CARDS_STRIPE_REQUIRED = { id: "gift_cards", name: "Gift cards", enabled: false, detail: "Checkout gift cards require Stripe as the primary provider." };
 const MANUAL = { id: "manual", name: "Manual payments", enabled: true, detail: "Staff can mark a draft order as paid." };
 const walletMethods = (enabled: boolean) => [
   { id: "paypal", name: "PayPal", enabled, detail: "Through Braintree." },
@@ -252,6 +261,7 @@ export function buildPaymentsView(input: {
     primaryProvider: routeState.primaryProvider,
     routes: routeState.routes,
     rules: routeState.rules,
+    taxMode: settings.commerce.taxMode,
   });
   const method = settings.payments.captureMethod;
   const capture = {
@@ -297,6 +307,7 @@ export function buildPaymentsView(input: {
     const wallet = settings.payments.walletProvider === "braintree" ? walletMethods(ready.braintree.usable) : [];
     return {
       ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
+      experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
       provider: {
         name: "Stripe",
         connected,
@@ -335,7 +346,9 @@ export function buildPaymentsView(input: {
   const problems = [...r.problems];
   if (r.configured && r.usable && !usable) {
     const hasBanner = primary === "paypal" && Boolean(paypalConnect?.banner);
-    if ((!checkout.routeOk || !checkout.configured) && !hasBanner) {
+    if (checkout.taxBlocked) {
+      problems.push(`${PAYMENT_NAMES[primary]} checkout is unavailable while automatic tax is enabled. Switch to Stripe or set tax calculation to none.`);
+    } else if ((!checkout.routeOk || !checkout.configured) && !hasBanner) {
       problems.push(`No active ${PAYMENT_NAMES[primary]} payment account is registered for checkout.`);
     } else if (problems.length === 0) {
       problems.push(`${PAYMENT_NAMES[primary]} is not ready to accept payments at checkout.`);
@@ -349,11 +362,12 @@ export function buildPaymentsView(input: {
     ? [{ id: "paypal", name: "PayPal, Venmo and Pay in 4", enabled: usable, detail: "PayPal shows eligible options for each buyer and order." }]
     : primary === "braintree"
     ? [{ id: "braintree", name: "Cards through Braintree", enabled: usable,
-      detail: `3D Secure 2 policy is ${settings.braintree.threeDSecure ?? "off"}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Cards requiring 3D Secure 2 stay unavailable until V-W4-3DS1 verifies live sandbox linkage.` }, ...walletMethods(usable)]
+      detail: `3D Secure 2 policy is ${settings.braintree.threeDSecure ?? "off"}. ARCHWAY_3DS_CHALLENGE_ORIGIN is ${valid ? "valid" : "missing or invalid"}. Braintree 3D Secure 2 is unavailable in this release; use Stripe for European/UK SCA cards.` }, ...walletMethods(usable)]
     : primary !== "adyen" ? [{ id: primary, name: "Cards through " + PAYMENT_NAMES[primary], enabled: usable, detail: "Cards requiring 3D Secure are unavailable." }]
     : [{ id: "adyen", name: "Cards and local methods through Adyen", enabled: usable, detail: "Adyen shows the methods your Adyen account turns on for each market." }];
   return {
     ...(connect && { connect }), ...(paypalConnect && { paypalConnect }),
+    experimentalAdaptersEnabled: areExperimentalAdaptersEnabled(env),
     provider: {
       id: primary,
       name: PAYMENT_NAMES[primary],
@@ -364,7 +378,7 @@ export function buildPaymentsView(input: {
       /** What the merchant must fix, in plain words; never a credential or account number. */
       problems: [...new Set(problems)],
     },
-    methods: [...methods, GIFT_CARDS, MANUAL],
+    methods: [...methods, GIFT_CARDS_STRIPE_REQUIRED, MANUAL],
     capture,
   };
 }

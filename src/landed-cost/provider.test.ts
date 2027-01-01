@@ -46,16 +46,18 @@ test("an active account binds one sealed credential and explicit environment, in
   const { ref: _ref, ...sealed } = sealSecret(orgId, "zonos.apiToken", token, randomUUID());
   await withOrg(orgId, async () => {
     await db.insert(shopSecrets).values({ orgId, ...sealed });
-    const patch = (settings: Record<string, unknown>) => db.transaction(tx => applySettings(tx, orgId, settings));
+    const experimentalEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
+    const patch = (settings: Record<string, unknown>) => db.transaction(tx => applySettings(tx, orgId, settings, experimentalEnv));
     await patch({ zonos: { accountNumber: "123", environment: "sandbox" }, landedCost: { provider: "zonos" } });
     const [account] = await db.select().from(landedCostAccounts).where(eq(landedCostAccounts.orgId, orgId));
     const readShop = async () => (await db.select().from(shops).where(eq(shops.orgId, orgId)))[0];
     assert.equal((await readShop()).landedCostAccountId, account.id);
     assert.equal(account.accountRef, zonosAccountRef(token));
-    const resolve = (live: boolean) => getLandedCostPort(db, orgId, live, account.accountRef);
+    const resolve = (live: boolean) => getLandedCostPort(db, orgId, live, account.accountRef, experimentalEnv);
+    await assert.rejects(getLandedCostPort(db, orgId, false, account.accountRef, {}), /ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS/);
     assert.equal((await resolve(false)).live, false);
     await assert.rejects(resolve(true), /configuration/);
-    await assert.rejects(getLandedCostPort(db, orgId, false, "wrong-account"), /mismatch/);
+    await assert.rejects(getLandedCostPort(db, orgId, false, "wrong-account", experimentalEnv), /mismatch/);
     const settings = await currentShopSettings(db, orgId);
     for (const environment of [undefined, "production"]) {
       await assert.rejects(withShopSettings(orgId, { ...settings, zonos: { ...settings.zonos, environment } }, () => resolve(false)), /configuration/);
@@ -76,7 +78,7 @@ test("enablement refuses legacy merchant holds under either reserved prefix", as
   const [fo] = await db.select().from(fulfillmentOrders).where(eq(fulfillmentOrders.orderId, order.id));
   const hold = { orgId, id: randomUUID(), legacyId: 1n, orderId: order.id, fulfillmentOrderId: fo.id, reason: "other" as const, heldBy: "merchant" };
   await db.insert(fulfillmentHolds).values({ ...hold, handle: "  Landed_COST:legacy" });
-  const enable = () => db.transaction(tx => applySettings(tx, orgId, { landedCost: { provider: "zonos" } }));
+  const enable = () => db.transaction(tx => applySettings(tx, orgId, { landedCost: { provider: "zonos" } }, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" }));
   await assert.rejects(enable(), { status: 409, code: "GATE_HANDLE_CONFLICT" });
   await db.update(fulfillmentHolds).set({ handle: "\tFraud:legacy" }).where(eq(fulfillmentHolds.id, hold.id));
   await assert.rejects(enable(), { status: 409, code: "GATE_HANDLE_CONFLICT" });

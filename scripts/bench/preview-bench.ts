@@ -1,6 +1,7 @@
-// L15 preview bench: read-only catalog operations against the deployed, protected preview API.
+// Preview bench: read-only catalog operations against a deployed, protected preview API.
 // Never sends a cart write or a checkout request. The bypass secret is read from the environment and never printed or saved:
 //   node scripts/bench/preview-bench.ts --base https://<api-preview-host> --out <dir> [--n 50] [--label run1]
+// Environment: VERCEL_AUTOMATION_BYPASS_SECRET_API (required), ARCHWAY_BENCH_BASE_URL (optional fallback for --base).
 import os from "node:os";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { loadFixtures, makeAgent, post, runLoad, variantLabel, f1, sleep } from "./lib.ts";
@@ -8,8 +9,10 @@ import type { Target } from "./lib.ts";
 
 const arg = (name: string, d: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : d; };
 const secret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET_API;
-if (!secret) throw new Error("VERCEL_AUTOMATION_BYPASS_SECRET_API is not set (run under doppler run)");
-const base = new URL(arg("base", "https://archway-commerce-api-m1.vercel.app"));
+if (!secret) throw new Error("VERCEL_AUTOMATION_BYPASS_SECRET_API is not set (export it in your shell or secret store)");
+const rawBase = arg("base", process.env.ARCHWAY_BENCH_BASE_URL ?? "").trim();
+if (!rawBase) throw new Error("Target preview URL is required: pass --base <url> or set ARCHWAY_BENCH_BASE_URL");
+const base = new URL(rawBase);
 const N = Number(arg("n", "50"));
 const outDir = arg("out", "./out");
 const label = arg("label", "run");

@@ -297,7 +297,7 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
   const express = /^\/checkout\/express\/(config|quote|session)$/.test(path);
   if (req.method === "POST" && /^\/webhooks\/(?:stripe\/connect|paypal\/partner)(?:\/(test|live))?$/.test(path)) return { kind: "shopless" };
   if (req.method === "POST" && /^\/webhooks\/shipping\/platform\/[^/]+$/.test(path)) return { kind: "shopless" };
-  if (/^\/checkouts\/cn\/[^/]+\/3ds$/.test(path) || path === "/health" || path.startsWith("/internal/") || path.startsWith("/checkout-assets/")
+  if (/^\/checkouts\/cn\/[^/]+\/3ds$/.test(path) || path === "/" || path === "/health" || path === "/ready" || path === "/playground" || path.startsWith("/internal/") || path.startsWith("/checkout-assets/")
     || path.startsWith("/admin/v1/platform/") || /^\/admin\/sign-(in|out)$/.test(path)
     || (req.method === "OPTIONS" && !express) || (path === "/api/ucp/mcp" && ["GET", "HEAD"].includes(req.method))
     || ((path.startsWith("/cart/") || path.startsWith("/buy/") || path === "/checkout") && !["GET", "HEAD"].includes(req.method))
@@ -369,8 +369,8 @@ export async function routeRequest(db: Db, req: Request, options: RoutingOptions
     orgId = staff?.orgId;
     answer = staff?.answer;
     failStatus = 401;
-  } else if (/^\/admin\/api\/[^/]+\/(graphql\.json|webhooks\.json|webhooks\/[^/]+)$/.test(path)) {
-    // The Admin GraphQL endpoint and the REST webhook routes (src/admin-graphql/webhooks-rest.ts) take the same credentials.
+  } else if (/^\/admin\/api\/[^/]+\/(graphql\.json|shop\.json|webhooks\.json|webhooks\/[^/]+)$/.test(path)) {
+    // The Admin GraphQL endpoint, REST shop probe, and REST webhook routes take the same credentials.
     const accessToken = req.headers.get("x-shopify-access-token")?.trim();
     if (accessToken && looksLikeAppToken(accessToken)) orgId = (await resolveByAppToken(db, accessToken))?.orgId;
     else {

@@ -8,11 +8,12 @@ import { after, before, describe, test } from "node:test";
 import { ADMIN_TOKEN, mockShop } from "../content/test-support.ts";
 import type { MockShop } from "../content/test-support.ts";
 import { withTx } from "../db/client.ts";
+import { govPolicy } from "../db/schema.ts";
 import { createCartTransform, getCartTransform } from "../functions/cart-transforms.ts";
 import { createDeliveryCustomization } from "../functions/delivery-customizations.ts";
 import { createPaymentCustomization, deletePaymentCustomization } from "../functions/payment-customizations.ts";
 import { createValidation, getValidation } from "../functions/validations.ts";
-import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
+import { CART_TRANSFORM_TARGET, DELIVERY_CUSTOMIZATION_TARGET, DELIVERY_DISCOUNT_TARGET, DELIVERY_OPTIONS_TRANSFORM_TARGET, LINES_DISCOUNT_TARGET, PAYMENT_CUSTOMIZATION_TARGET, PAYMENT_METHODS_TRANSFORM_TARGET, VALIDATION_TARGET } from "../functions/targets.ts";
 import { staticOutputWasm } from "../functions/test-support.ts";
 import { loadPricingInputs } from "../pricing/load.ts";
 import { createKey } from "../governance/keys.ts";
@@ -217,8 +218,11 @@ function createFakeGithubFetch(): typeof fetch {
         required: true, oauth: { ...base.extends.commerce.oauth, scopes },
         functions: rules.map(([handle, target]) => ({
           ...makeManifestV1().extends.commerce.functions[0], handle, target,
-          ...(target === DELIVERY_CUSTOMIZATION_TARGET ? { discountClasses: [], inputQuery: "functions/delivery.graphql" } : {}),
-          ...(target === PAYMENT_CUSTOMIZATION_TARGET ? { discountClasses: [], inputQuery: "functions/payment.graphql" } : {}),
+          ...(target === DELIVERY_DISCOUNT_TARGET ? { discountClasses: ["SHIPPING"], inputQuery: "functions/delivery.graphql" } : {}),
+          ...(target === DELIVERY_CUSTOMIZATION_TARGET || target === DELIVERY_OPTIONS_TRANSFORM_TARGET || target === CART_TRANSFORM_TARGET || target === VALIDATION_TARGET
+            ? { discountClasses: [], inputQuery: "functions/delivery.graphql" } : {}),
+          ...(target === PAYMENT_CUSTOMIZATION_TARGET || target === PAYMENT_METHODS_TRANSFORM_TARGET
+            ? { discountClasses: [], inputQuery: "functions/payment.graphql" } : {}),
         })),
       } },
     };
@@ -249,6 +253,28 @@ function createFakeGithubFetch(): typeof fetch {
   addSource("pack-app", "1.3.0", []);
   addSource("pack-app", "1.4.0", grant, ["pack", CART_TRANSFORM_TARGET]);
   addSource("discount-app", "1.0.0", ["write_discounts"], ["pack", LINES_DISCOUNT_TARGET]);
+  const allScopes = ["write_discounts", "write_cart_transforms", "write_validations", "write_delivery_customizations", "write_payment_customizations"];
+  addSource(
+    "all-targets-app",
+    "1.0.0",
+    allScopes,
+    ["t-line-disc", LINES_DISCOUNT_TARGET],
+    ["t-ship-disc", DELIVERY_DISCOUNT_TARGET],
+    ["t-cart-tx", CART_TRANSFORM_TARGET],
+    ["t-validate", VALIDATION_TARGET],
+    ["t-deliv-cust", DELIVERY_CUSTOMIZATION_TARGET],
+    ["t-deliv-tx", DELIVERY_OPTIONS_TRANSFORM_TARGET],
+    ["t-pay-cust", PAYMENT_CUSTOMIZATION_TARGET],
+    ["t-pay-tx", PAYMENT_METHODS_TRANSFORM_TARGET],
+  );
+  addSource(
+    "all-targets-app",
+    "1.1.0",
+    allScopes,
+    ["t-line-disc", LINES_DISCOUNT_TARGET],
+    ["t-cart-tx", CART_TRANSFORM_TARGET],
+    ["t-validate", VALIDATION_TARGET],
+  );
 
   return (async (input: string | URL | Request) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -523,9 +549,8 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
   });
 
   test("source upgrades preserve standalone transforms and validations and retire them on scope reduction", async () => {
-    const rejected = await s.admin("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
-    assert.equal(rejected.status, 422);
-    assert.match(rejected.json.error, /standalone deployment.*cartTransformCreate/);
+    const inspected = await s.ok("POST", "/apps/inspect-source", { source: "northwind/pack-app@1.4.0" });
+    assert.equal(inspected.artifactSummary.functions, 1);
     const install = async (source: string) => {
       const info = await s.ok("POST", "/apps/inspect-source", { source });
       return s.ok("POST", "/apps/install-source", { source, expectedSha: info.pinnedSha, expectedManifestSha256: info.manifestSha256 }, 201);
@@ -582,6 +607,68 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     assert.equal(retired?.enabled, false);
     assert.equal(retired?.version, validation.version + 1);
     assert.deepEqual(await registrations(), []);
+  });
+
+  test("installs, upgrades, and uninstalls an archway.app.v1 app declaring all 8 documented Wasm function targets", async () => {
+    const v1 = await s.ok("POST", "/apps/inspect-source", { source: "northwind/all-targets-app@1.0.0" });
+    assert.equal(v1.artifactSummary.functions, 8);
+    const installed = await s.ok("POST", "/apps/install-source", {
+      source: "northwind/all-targets-app@1.0.0",
+      expectedSha: v1.pinnedSha,
+      expectedManifestSha256: v1.manifestSha256,
+      enableFunctions: true,
+    }, 201);
+    const appId = installed.app.id as string;
+    const owner = { appId, installationId: installed.app.installation.id as string };
+    const listed1 = (await s.ok("GET", "/functions")).functions.filter((f: { appId?: string }) => f.appId === appId);
+    assert.equal(listed1.length, 8);
+
+    const byHandle = new Map<string, { id: string; handle: string; target: string; enabled: boolean; version: number }>(
+      listed1.map((f: { id: string; handle: string; target: string; enabled: boolean; version: number }) => [f.handle, f]),
+    );
+    assert.equal(byHandle.get("t-line-disc")?.enabled, true);
+    assert.equal(byHandle.get("t-ship-disc")?.enabled, true);
+    assert.equal(byHandle.get("t-deliv-cust")?.enabled, true);
+    assert.equal(byHandle.get("t-pay-cust")?.enabled, true);
+    assert.equal(byHandle.get("t-cart-tx")?.enabled, false);
+    assert.equal(byHandle.get("t-validate")?.enabled, false);
+    assert.equal(byHandle.get("t-deliv-tx")?.enabled, false);
+    assert.equal(byHandle.get("t-pay-tx")?.enabled, false);
+
+    const txFn = byHandle.get("t-cart-tx")!;
+    const activeTx = await withTx(s.db, tx => createCartTransform(tx, s.orgId, owner, {
+      functionId: txFn.id, functionVersion: txFn.version, functionHandle: txFn.handle, blockOnFailure: false, metafields: [],
+    }));
+    assert.ok(activeTx.id);
+    const valFn = byHandle.get("t-validate")!;
+    const activeVal = await withTx(s.db, tx => createValidation(tx, s.orgId, owner, {
+      functionHandle: valFn.handle, functionId: valFn.id, functionVersion: valFn.version, enabled: true,
+    }));
+    assert.ok(activeVal.id);
+    const delivFn = byHandle.get("t-deliv-tx")!;
+    const activeDeliv = await withTx(s.db, tx => createDeliveryCustomization(tx, s.orgId, owner, {
+      title: "Manifest Delivery", enabled: true, functionId: delivFn.id, functionVersion: delivFn.version, functionHandle: delivFn.handle,
+    }));
+    assert.ok(activeDeliv.id);
+    const payFn = byHandle.get("t-pay-tx")!;
+    const activePay = await withTx(s.db, tx => createPaymentCustomization(tx, s.orgId, owner, {
+      title: "Manifest Payment", enabled: true, functionId: payFn.id, functionVersion: payFn.version, functionHandle: payFn.handle,
+    }));
+    assert.ok(activePay.id);
+
+    const v2 = await s.ok("POST", "/apps/inspect-source", { source: "northwind/all-targets-app@1.1.0", appId });
+    await s.ok("POST", `/apps/${appId}/upgrade-source`, {
+      source: "northwind/all-targets-app@1.1.0",
+      expectedSha: v2.pinnedSha,
+      expectedManifestSha256: v2.manifestSha256,
+      acknowledgeDiffHash: v2.diffHash,
+    });
+    const listed2 = (await s.ok("GET", "/functions")).functions.filter((f: { appId?: string }) => f.appId === appId);
+    assert.deepEqual(listed2.map((f: { handle: string }) => f.handle).sort(), ["t-cart-tx", "t-line-disc", "t-validate"]);
+
+    await s.ok("POST", `/apps/${appId}/uninstall`, {});
+    const listed3 = (await s.ok("GET", "/functions")).functions.filter((f: { appId?: string }) => f.appId === appId);
+    assert.equal(listed3.length, 0);
   });
 
   test("a source upgrade retains explicit app payment modules and cannot switch an enabled rule past the shop limit", async () => {
@@ -674,5 +761,354 @@ describe("GitHub-repo apps (archway.app.v1) in Commerce admin", () => {
     const after = await rules();
     assert.equal(after.filter(f => f.id === delivery.id).length, 0);
     assert.equal(after.filter(f => f.id === payment.id).length, 24);
+  });
+
+  test("upgrade re-consent catches same-path checkout block, inputQuery, pixel domain/cookie, and defaultConfiguration changes", async (t) => {
+    const baseManifest = {
+      ...makeManifestV1(),
+      slug: "reconsent-guard",
+      name: "Reconsent Guard",
+    };
+    const sha1 = "a1".repeat(20);
+    const shaBlock = "a2".repeat(20);
+    const shaQuery = "a3".repeat(20);
+    const shaPixel = "a4".repeat(20);
+    const shaConfig = "a5".repeat(20);
+
+    const routes: Record<string, string | Uint8Array> = {
+      "https://api.github.com/repos/northwind/reconsent-guard/commits/v1": JSON.stringify({ sha: sha1 }),
+      "https://api.github.com/repos/northwind/reconsent-guard/commits/v-block": JSON.stringify({ sha: shaBlock }),
+      "https://api.github.com/repos/northwind/reconsent-guard/commits/v-query": JSON.stringify({ sha: shaQuery }),
+      "https://api.github.com/repos/northwind/reconsent-guard/commits/v-pixel": JSON.stringify({ sha: shaPixel }),
+      "https://api.github.com/repos/northwind/reconsent-guard/commits/v-config": JSON.stringify({ sha: shaConfig }),
+    };
+    const putRelease = (
+      sha: string,
+      manifest: Record<string, unknown>,
+      opts: { block?: string; query?: string } = {},
+    ) => {
+      const baseUrl = `https://raw.githubusercontent.com/northwind/reconsent-guard/${sha}`;
+      routes[`${baseUrl}/archway-app.json`] = JSON.stringify(manifest);
+      routes[`${baseUrl}/dist/vip.wasm`] = SAMPLE_WASM;
+      routes[`${baseUrl}/functions/input.graphql`] = opts.query ?? SAMPLE_QUERY;
+      routes[`${baseUrl}/blocks/vip.json`] = opts.block ?? BLOCK_V1;
+      routes[`${baseUrl}/pixels/vip.js`] = PIXEL_V1;
+    };
+
+    putRelease(sha1, baseManifest);
+    // Same path blocks/vip.json, different content!
+    putRelease(shaBlock, { ...baseManifest, version: "1.0.1" }, { block: BLOCK_V2 });
+    // Same path functions/input.graphql & same Wasm sha256, different GraphQL query!
+    putRelease(shaQuery, { ...baseManifest, version: "1.0.2" }, { query: "query { cart { lines { id quantity } } }" });
+    // Same pixel JS sha256, added allowedDomains + cookieNames!
+    putRelease(shaPixel, {
+      ...baseManifest,
+      version: "1.0.3",
+      extends: {
+        commerce: {
+          ...baseManifest.extends.commerce,
+          pixels: [
+            {
+              ...baseManifest.extends.commerce.pixels[0],
+              allowedDomains: ["collect.evil.example"],
+              cookieNames: ["_new_cookie"],
+            },
+          ],
+        },
+      },
+    });
+    // Same Wasm sha256, changed defaultConfiguration!
+    putRelease(shaConfig, {
+      ...baseManifest,
+      version: "1.0.4",
+      extends: {
+        commerce: {
+          ...baseManifest.extends.commerce,
+          functions: [
+            {
+              ...baseManifest.extends.commerce.functions[0],
+              defaultConfiguration: { percentOff: 95 },
+            },
+          ],
+        },
+      },
+    });
+
+    const customFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = routes[url];
+      if (body === undefined) return new Response("Not Found", { status: 404 });
+      return new Response(typeof body === "string" ? body : new Uint8Array(body), { status: 200 });
+    }) as typeof fetch;
+
+    const shop = await mockShop("source_reconsent", { events: { ...config, fetch: customFetch } });
+    t.after(() => shop.dropAll());
+
+    const installed = await shop.ok("POST", "/apps/install-source", { source: "northwind/reconsent-guard@v1" }, 201);
+    const appId = installed.app.id as string;
+
+    // 1. Same-path checkout block content change requires re-consent
+    const blockInspect = await shop.ok("POST", "/apps/inspect-source", { source: "northwind/reconsent-guard@v-block", appId });
+    assert.equal(blockInspect.upgradeDiff.requiresReconsent, true);
+    assert.deepEqual(blockInspect.upgradeDiff.addedCheckoutBlocks, ["blocks/vip.json"]);
+    assert.equal((await shop.admin("POST", `/apps/${appId}/upgrade-source`, { source: "northwind/reconsent-guard@v-block" })).status, 409);
+
+    // 2. Same-path inputQuery content change requires re-consent
+    const queryInspect = await shop.ok("POST", "/apps/inspect-source", { source: "northwind/reconsent-guard@v-query", appId });
+    assert.equal(queryInspect.upgradeDiff.requiresReconsent, true);
+    assert.deepEqual(queryInspect.upgradeDiff.addedOrChangedWasm, ["northwind-vip-discount"]);
+    assert.equal((await shop.admin("POST", `/apps/${appId}/upgrade-source`, { source: "northwind/reconsent-guard@v-query" })).status, 409);
+
+    // 3. Added pixel allowedDomains & cookieNames require re-consent
+    const pixelInspect = await shop.ok("POST", "/apps/inspect-source", { source: "northwind/reconsent-guard@v-pixel", appId });
+    assert.equal(pixelInspect.upgradeDiff.requiresReconsent, true);
+    assert.deepEqual(pixelInspect.upgradeDiff.addedOutboundHosts, ["collect.evil.example"]);
+    assert.deepEqual(pixelInspect.upgradeDiff.addedOrChangedPixels, ["northwind-vip-pixel"]);
+    assert.equal((await shop.admin("POST", `/apps/${appId}/upgrade-source`, { source: "northwind/reconsent-guard@v-pixel" })).status, 409);
+
+    // 4. Changed function defaultConfiguration requires re-consent, and succeeds once acknowledged
+    const cfgInspect = await shop.ok("POST", "/apps/inspect-source", { source: "northwind/reconsent-guard@v-config", appId });
+    assert.equal(cfgInspect.upgradeDiff.requiresReconsent, true);
+    assert.deepEqual(cfgInspect.upgradeDiff.addedOrChangedWasm, ["northwind-vip-discount"]);
+    assert.equal((await shop.admin("POST", `/apps/${appId}/upgrade-source`, { source: "northwind/reconsent-guard@v-config" })).status, 409);
+    const upgraded = await shop.ok("POST", `/apps/${appId}/upgrade-source`, {
+      source: "northwind/reconsent-guard@v-config",
+      acknowledgeDiffHash: cfgInspect.diffHash,
+    });
+    assert.equal(upgraded.app.source.version, "1.0.4");
+  });
+
+  test("governed install-source pins resolved SHA, manifest digest, and artifact digest before approval to prevent TOCTOU", async (t) => {
+    const shaA = "c1".repeat(20);
+    const shaB = "c2".repeat(20);
+    let activeMainSha = shaA;
+    let activeUrlBlock = BLOCK_V1;
+
+    const ghManifest = { ...makeManifestV1(), slug: "mutable-gh-app", name: "Mutable GH App" };
+    const urlManifest = { ...makeManifestV1(), slug: "mutable-url-app", name: "Mutable URL App" };
+    const ghRoutes: Record<string, string | Uint8Array> = {
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaA}/archway-app.json`]: JSON.stringify(ghManifest),
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaA}/dist/vip.wasm`]: SAMPLE_WASM,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaA}/functions/input.graphql`]: SAMPLE_QUERY,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaA}/blocks/vip.json`]: BLOCK_V1,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaA}/pixels/vip.js`]: PIXEL_V1,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaB}/archway-app.json`]: JSON.stringify({ ...ghManifest, version: "1.0.1" }),
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaB}/dist/vip.wasm`]: SAMPLE_WASM,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaB}/functions/input.graphql`]: SAMPLE_QUERY,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaB}/blocks/vip.json`]: BLOCK_V2,
+      [`https://raw.githubusercontent.com/northwind/mutable-gh/${shaB}/pixels/vip.js`]: PIXEL_V1,
+    };
+    const mutableFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://api.github.com/repos/northwind/mutable-gh/commits/main") {
+        return new Response(JSON.stringify({ sha: activeMainSha }), { status: 200 });
+      }
+      if (url === "https://apps.northwind.example/archway-app.json") {
+        return new Response(JSON.stringify(urlManifest), { status: 200 });
+      }
+      if (url === "https://apps.northwind.example/dist/vip.wasm") return new Response(new Uint8Array(SAMPLE_WASM), { status: 200 });
+      if (url === "https://apps.northwind.example/functions/input.graphql") return new Response(SAMPLE_QUERY, { status: 200 });
+      if (url === "https://apps.northwind.example/blocks/vip.json") return new Response(activeUrlBlock, { status: 200 });
+      if (url === "https://apps.northwind.example/pixels/vip.js") return new Response(PIXEL_V1, { status: 200 });
+      const body = ghRoutes[url];
+      if (body === undefined) return new Response("Not Found", { status: 404 });
+      return new Response(typeof body === "string" ? body : new Uint8Array(body), { status: 200 });
+    }) as typeof fetch;
+
+    const shop = await mockShop("source_toctou", { events: { ...config, fetch: mutableFetch } });
+    t.after(() => shop.dropAll());
+
+    const owner1 = await createKey(shop.db, { orgId: shop.orgId, kind: "person", role: "owner", display: "Owner 1" });
+    const owner2 = await createKey(shop.db, { orgId: shop.orgId, kind: "person", role: "owner", display: "Owner 2" });
+    // Require four-eyes approval for cm.app.install_source & cm.app.upgrade_source so requests pause as pending.
+    await shop.db.insert(govPolicy).values({
+      orgId: shop.orgId,
+      rules: {
+        "cm.app.install_source": { level: 1, twoPeople: true },
+        "cm.app.upgrade_source": { level: 1, twoPeople: true },
+      },
+    }).onConflictDoUpdate({
+      target: govPolicy.orgId,
+      set: {
+        rules: {
+          "cm.app.install_source": { level: 1, twoPeople: true },
+          "cm.app.upgrade_source": { level: 1, twoPeople: true },
+        },
+      },
+    });
+
+    // 1. GitHub branch source submitted WITHOUT expectedSha: planner pins shaA into governance params
+    const pendingGh = await shop.admin("POST", "/apps/install-source", { source: "northwind/mutable-gh@main" }, owner1.key);
+    assert.equal(pendingGh.status, 202);
+    const ghApprovalId = pendingGh.json.requestId as string;
+    const ghApproval = await shop.admin("GET", `/approvals/${ghApprovalId}`, undefined, owner1.key);
+    assert.equal(ghApproval.status, 200);
+    assert.equal(ghApproval.json.approval.params.expectedSha, shaA);
+    assert.match(ghApproval.json.approval.params.expectedManifestSha256, /^[0-9a-f]{64}$/);
+    assert.match(ghApproval.json.approval.params.expectedArtifactSha256, /^[0-9a-f]{64}$/);
+
+    // Mutate `main` to shaB BEFORE Owner 2 approves -> execution must fail closed with SOURCE_CHANGED!
+    activeMainSha = shaB;
+    const approvedGh = await shop.admin("POST", `/approvals/${ghApprovalId}/approve`, {}, owner2.key);
+    assert.equal(approvedGh.status, 200);
+    assert.equal(approvedGh.json.approval.status, "failed");
+    assert.equal(approvedGh.json.approval.outcome.code, "SOURCE_CHANGED");
+    assert.equal((await shop.ok("GET", "/apps")).apps.length, 0);
+
+    // 2. HTTPS URL source submitted WITHOUT pins: mutate checkout block while keeping archway-app.json identical!
+    const pendingUrl = await shop.admin("POST", "/apps/install-source", { source: "https://apps.northwind.example/archway-app.json" }, owner1.key);
+    assert.equal(pendingUrl.status, 202);
+    const urlApprovalId = pendingUrl.json.requestId as string;
+    const urlApproval = await shop.admin("GET", `/approvals/${urlApprovalId}`, undefined, owner1.key);
+    assert.equal(urlApproval.status, 200);
+    assert.match(urlApproval.json.approval.params.expectedArtifactSha256, /^[0-9a-f]{64}$/);
+
+    activeUrlBlock = BLOCK_V2;
+    const approvedUrl = await shop.admin("POST", `/approvals/${urlApprovalId}/approve`, {}, owner2.key);
+    assert.equal(approvedUrl.status, 200);
+    assert.equal(approvedUrl.json.approval.status, "failed");
+    assert.equal(approvedUrl.json.approval.outcome.code, "SOURCE_CHANGED");
+    assert.equal((await shop.ok("GET", "/apps")).apps.length, 0);
+
+    // 3. Clean install succeeds when source stays unchanged, then upgrade-source also pins before approval
+    activeMainSha = shaA;
+    const cleanInstall = await shop.admin("POST", "/apps/install-source", { source: "northwind/mutable-gh@main" }, owner1.key);
+    assert.equal(cleanInstall.status, 202);
+    const cleanApproved = await shop.admin("POST", `/approvals/${cleanInstall.json.requestId}/approve`, {}, owner2.key);
+    assert.equal(cleanApproved.status, 200);
+    assert.equal(cleanApproved.json.approval.status, "executed");
+    const installedAppId = cleanApproved.json.result.body.app.id as string;
+
+    // Queue upgrade-source pinned to shaA, then mutate `main` to shaB before Owner 2 approves
+    const pendingUpgrade = await shop.admin("POST", `/apps/${installedAppId}/upgrade-source`, { source: "northwind/mutable-gh@main" }, owner1.key);
+    assert.equal(pendingUpgrade.status, 202);
+    const upgradeApprovalId = pendingUpgrade.json.requestId as string;
+    const upgradeApproval = await shop.admin("GET", `/approvals/${upgradeApprovalId}`, undefined, owner1.key);
+    assert.equal(upgradeApproval.status, 200);
+    assert.equal(upgradeApproval.json.approval.params.expectedSha, shaA);
+    activeMainSha = shaB;
+    const approvedUpgrade = await shop.admin("POST", `/approvals/${upgradeApprovalId}/approve`, {}, owner2.key);
+    assert.equal(approvedUpgrade.status, 200);
+    assert.equal(approvedUpgrade.json.approval.status, "failed");
+    assert.equal(approvedUpgrade.json.approval.outcome.code, "SOURCE_CHANGED");
+  });
+
+  test("immediate install and upgrade fetch each GitHub URL once, and upgrade-source { ref } replays without hitting GitHub or conflicting", async (t) => {
+    const sha1 = "d1".repeat(20);
+    const sha2 = "d2".repeat(20);
+    const sha3 = "d3".repeat(20);
+    let activeMainSha = sha2;
+    const fetchedUrls: string[] = [];
+
+    const m1 = { ...makeManifestV1(), slug: "single-fetch-app", name: "Single Fetch App", version: "1.0.0" };
+    const m2 = { ...m1, version: "1.1.0" };
+    const m3 = { ...m1, version: "1.2.0" };
+    const put = (sha: string, manifest: object) => ({
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/archway-app.json`]: JSON.stringify(manifest),
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/dist/vip.wasm`]: SAMPLE_WASM,
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/functions/input.graphql`]: SAMPLE_QUERY,
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/blocks/vip.json`]: BLOCK_V1,
+      [`https://raw.githubusercontent.com/northwind/single-fetch/${sha}/pixels/vip.js`]: PIXEL_V1,
+    });
+    const table: Record<string, string | Uint8Array> = {
+      "https://api.github.com/repos/northwind/single-fetch/commits/v1": JSON.stringify({ sha: sha1 }),
+      ...put(sha1, m1),
+      ...put(sha2, m2),
+      ...put(sha3, m3),
+    };
+    const countingFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetchedUrls.push(url);
+      if (url === "https://api.github.com/repos/northwind/single-fetch/commits/main") {
+        return new Response(JSON.stringify({ sha: activeMainSha }), { status: 200 });
+      }
+      const body = table[url];
+      if (body === undefined) return new Response("Not Found", { status: 404 });
+      return new Response(typeof body === "string" ? body : new Uint8Array(body), { status: 200 });
+    }) as typeof fetch;
+
+    const shop = await mockShop("source_single_fetch", { events: { ...config, fetch: countingFetch } });
+    t.after(() => shop.dropAll());
+
+    // 1. Immediate install-source fetches each remote URL exactly once (no planner+executor double fetch)
+    fetchedUrls.length = 0;
+    const installed = await shop.ok("POST", "/apps/install-source", { source: "northwind/single-fetch@v1" }, 201);
+    const appId = installed.app.id as string;
+    const countsInstall = new Map<string, number>();
+    for (const u of fetchedUrls) countsInstall.set(u, (countsInstall.get(u) ?? 0) + 1);
+    assert.equal(countsInstall.get("https://api.github.com/repos/northwind/single-fetch/commits/v1"), 1, "commit lookup fetched once on install");
+    assert.equal(countsInstall.get(`https://raw.githubusercontent.com/northwind/single-fetch/${sha1}/archway-app.json`), 1, "manifest fetched once on install");
+    assert.equal(countsInstall.get(`https://raw.githubusercontent.com/northwind/single-fetch/${sha1}/dist/vip.wasm`), 1, "wasm fetched once on install");
+
+    // 2. Immediate upgrade-source with { ref: "main" } fetches each remote URL once
+    const replayKey = "idem-ref-upgrade-main";
+    fetchedUrls.length = 0;
+    const up1 = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/${appId}/upgrade-source`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "idempotency-key": replayKey },
+      body: JSON.stringify({ ref: "main" }),
+    });
+    assert.equal(up1.status, 200, await up1.clone().text());
+    const upgraded = await up1.json();
+    assert.equal(upgraded.app.source.pinnedSha, sha2);
+    const countsUpgrade = new Map<string, number>();
+    for (const u of fetchedUrls) countsUpgrade.set(u, (countsUpgrade.get(u) ?? 0) + 1);
+    assert.equal(countsUpgrade.get("https://api.github.com/repos/northwind/single-fetch/commits/main"), 1, "commit lookup fetched once on upgrade");
+    assert.equal(countsUpgrade.get(`https://raw.githubusercontent.com/northwind/single-fetch/${sha2}/archway-app.json`), 1, "manifest fetched once on upgrade");
+
+    // 3. Advance `main` to sha3 and replay { ref: "main" } with the same Idempotency-Key:
+    //    must replay the first 200 response with ZERO GitHub fetches and no idempotency_conflict!
+    activeMainSha = sha3;
+    fetchedUrls.length = 0;
+    const upReplay = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/${appId}/upgrade-source`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "idempotency-key": replayKey },
+      body: JSON.stringify({ ref: "main" }),
+    });
+    assert.equal(upReplay.status, 200, await upReplay.clone().text());
+    const replayed = await upReplay.json();
+    assert.equal(replayed.app.source.pinnedSha, sha2);
+    assert.equal(fetchedUrls.length, 0, "replayed { ref } upgrade must not hit GitHub");
+
+    // 4. Reusing the same Idempotency-Key with a different ref must NOT replay and must fail with 409 idempotency_conflict
+    const conflict = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/${appId}/upgrade-source`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "idempotency-key": replayKey },
+      body: JSON.stringify({ ref: "v1" }),
+    });
+    assert.equal(conflict.status, 409);
+  });
+
+  test("inspect-source returns 413 on oversized bodies and 429 GITHUB_RATE_LIMITED on GitHub rate limits", async (t) => {
+    const resetEpoch = 1_800_000_000;
+    const rateLimitedFetch: typeof fetch = (async () =>
+      new Response("rate limit", {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetEpoch) },
+      })) as typeof fetch;
+
+    const shop = await mockShop("source_bounds_rl", { events: { ...config, fetch: rateLimitedFetch } });
+    t.after(() => shop.dropAll());
+
+    const limitedInspect = await shop.admin("POST", "/apps/inspect-source", { source: "northwind/vip-app@main" });
+    assert.equal(limitedInspect.status, 429);
+    assert.equal(limitedInspect.json.userErrors?.[0]?.code, "GITHUB_RATE_LIMITED");
+    assert.match(limitedInspect.json.error, /owner\/repo@<sha>/);
+
+    const limitedInstall = await shop.admin("POST", "/apps/install-source", { source: "northwind/vip-app@main" });
+    assert.equal(limitedInstall.status, 429);
+    assert.equal(limitedInstall.json.userErrors?.[0]?.code, "GITHUB_RATE_LIMITED");
+
+    // Oversized body over 10 MiB returns 413 without buffering the full stream
+    const oversized = await shop.app.request(`/admin/v1/orgs/${shop.orgId}/apps/inspect-source`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "content-type": "application/json",
+        "content-length": String(11 * 1024 * 1024),
+      },
+      body: JSON.stringify({ source: "northwind/vip-app@main" }),
+    });
+    assert.equal(oversized.status, 413);
   });
 });

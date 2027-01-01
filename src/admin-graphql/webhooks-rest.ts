@@ -9,13 +9,15 @@ import { resolveTopic, shopifyTopicName } from "../events/shopify/topics.ts";
 import { WEBHOOK_API_VERSION } from "../events/webhooks.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { unsupportedVersion } from "../http/api-version.ts";
-import { appMutationResolvers, appQueryResolvers, mayReadDestination } from "./apps.ts";
 import { createAdminGraphqlCtx } from "./context.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
 import { ADMIN_GRAPHQL_UNAUTHORIZED, authenticate, SCOPED_STAFF_REFUSAL } from "./routes.ts";
 import { readBoundedText } from "../http/body.ts";
 import { MAX_ADMIN_BODY_BYTES } from "../http/query-budget.ts";
 import type { AdminGraphqlDeps } from "./routes.ts";
+
+let appsModulePromise: Promise<typeof import("./apps.ts")> | undefined;
+const loadApps = () => (appsModulePromise ??= import("./apps.ts"));
 
 type Json = Record<string, any>;
 /** Calls a webhook resolver directly; it answers the GraphQL object that the REST shape is rendered from. */
@@ -74,6 +76,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   const one = (c: Context) => c.req.param("id")!.replace(/\.json$/, "");
   const notFound = (c: Context) => c.json({ errors: "Not Found" }, 404);
   const listed = async (ctx: AdminGraphqlCtx, c: Context): Promise<Json[]> => {
+    const { appQueryResolvers } = await loadApps();
     const topic = c.req.query("topic");
     const address = c.req.query("address");
     const page = await call(appQueryResolvers.webhookSubscriptions, { rest: true, first: 250, topics: topic ? [topic] : undefined, uri: address }, ctx);
@@ -81,6 +84,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   };
 
   app.get("/admin/api/:version/webhooks.json", handle(async (ctx, c) => {
+    const { mayReadDestination } = await loadApps();
     let nodes = await listed(ctx, c);
     const sinceId = Number(c.req.query("since_id") ?? 0);
     if (sinceId) nodes = nodes.filter((n) => Number(n.legacyResourceId) > sinceId);
@@ -91,6 +95,7 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   app.get("/admin/api/:version/webhooks/count.json", handle(async (ctx, c) => c.json({ count: (await listed(ctx, c)).length })));
 
   app.post("/admin/api/:version/webhooks.json", handle(async (ctx, c) => {
+    const { appMutationResolvers } = await loadApps();
     const input = await body(c);
     if (input === "too large") return c.json({ errors: "Request body too large" }, 413);
     if (!input) return c.json({ errors: { webhook: "Required parameter missing or invalid" } }, 400);
@@ -102,11 +107,13 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   }));
 
   app.get("/admin/api/:version/webhooks/:id", handle(async (ctx, c) => {
+    const { appQueryResolvers, mayReadDestination } = await loadApps();
     const node = await call(appQueryResolvers.webhookSubscription, { rest: true, id: one(c) }, ctx);
     return node ? c.json({ webhook: restWebhook(node, mayReadDestination(ctx), ctx.canReadPii) }) : notFound(c);
   }));
 
   app.put("/admin/api/:version/webhooks/:id", handle(async (ctx, c) => {
+    const { appMutationResolvers, appQueryResolvers, mayReadDestination } = await loadApps();
     const input = await body(c);
     if (input === "too large") return c.json({ errors: "Request body too large" }, 413);
     if (!input) return c.json({ errors: { webhook: "Required parameter missing or invalid" } }, 400);
@@ -123,10 +130,12 @@ export function webhookRestRoutes(db: Db, deps: Pick<AdminGraphqlDeps, "shared" 
   }));
 
   app.delete("/admin/api/:version/webhooks/:id", handle(async (ctx, c) => {
-    const current = await call(appQueryResolvers.webhookSubscription, { rest: true, id: one(c) }, ctx);
-    if (!current) return notFound(c);
-    const out = await call(appMutationResolvers.webhookSubscriptionDelete, { id: one(c) }, ctx);
-    if (out.userErrors.length) return c.json(unprocessable(out.userErrors), 422);
+    const { appMutationResolvers } = await loadApps();
+    const out = await call(appMutationResolvers.webhookSubscriptionDelete, { rest: true, id: one(c) }, ctx);
+    if (out.userErrors.length) {
+      if (out.userErrors.some((e: { code?: string }) => e.code === "NOT_FOUND")) return notFound(c);
+      return c.json(unprocessable(out.userErrors), 422);
+    }
     return c.json({});
   }));
 

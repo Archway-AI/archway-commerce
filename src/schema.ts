@@ -2,6 +2,7 @@
 import { loadStorefrontSchema } from "./storefront-schema.ts";
 export { loadStorefrontSchema, storefrontCountryCodes } from "./storefront-schema.ts";
 import { MAX_LIST_VALUES, countListValues, limitRootLookups } from "./http/query-budget.ts";
+import { rejectUnsupportedRoots } from "./http/unsupported-roots.ts";
 import { isObjectType } from "graphql";
 import type { GraphQLSchema } from "graphql";
 import { cartResolvers } from "./cart/resolvers.ts";
@@ -36,6 +37,7 @@ export function storefrontResolvers(): ResolverMap {
 export async function buildSchema(): Promise<GraphQLSchema> {
   const schema = loadStorefrontSchema();
   attachResolvers(schema, storefrontResolvers());
+  rejectUnsupportedRoots(schema);
   countListValues(schema, MAX_LIST_VALUES.storefront);
   limitRootLookups(schema);
   return schema;

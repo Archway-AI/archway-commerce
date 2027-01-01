@@ -111,15 +111,23 @@ export const MAX_ACTIVE_WORKERS = 4;
 export const MAX_QUEUED_CALLS = 32;
 /** Queue room past one shop's share that only other shops can take, so a shop that fills its share cannot make theirs HOST_BUSY. */
 export const QUEUE_ROOM_FOR_OTHER_SHOPS = MAX_QUEUED_CALLS;
+export const DEFAULT_QUEUE_WAIT_TIMEOUT_MS = 10_000;
 const idleWorkers: Worker[] = [];
+type Waiter = { shop: string | undefined; timer: ReturnType<typeof setTimeout>; take: (worker: Worker) => void };
 /** Queued calls in arrival order, whatever their shop: no queued call has more than MAX_QUEUED_CALLS + QUEUE_ROOM_FOR_OTHER_SHOPS - 1 ahead. */
-const waiting: { shop: string | undefined; take: (worker: Worker) => void }[] = [];
+const waiting: Waiter[] = [];
 const queuedPerShop = new Map<string | undefined, number>();
 let activeWorkers = 0;
 let peakActiveWorkers = 0;
 let nextCallId = 1;
 
 export const functionHostStats = () => ({ active: activeWorkers, queued: waiting.length, peakActive: peakActiveWorkers });
+
+function decrementShopQueue(shop: string | undefined): void {
+  const left = (queuedPerShop.get(shop) ?? 0) - 1;
+  if (left <= 0) queuedPerShop.delete(shop);
+  else queuedPerShop.set(shop, left);
+}
 
 function startWorker(): Worker {
   activeWorkers++;
@@ -132,25 +140,42 @@ function startWorker(): Worker {
   return new Worker(WORKER_URL, { workerData: { hostModule: getHostModule() } });
 }
 
-/**
- * A worker now, one when a running call ends, or null when the shop has its share of the queue or the queue is full. A queued call
- * waits with no timer of its own: the queue is bounded and every call ahead of it ends at its own hard timeout.
- */
-function acquireWorker(shop: string | undefined): Worker | Promise<Worker> | null {
-  if (activeWorkers < MAX_ACTIVE_WORKERS) return startWorker();
+type AcquireResult =
+  | { kind: "worker"; worker: Worker }
+  | { kind: "busy" }
+  | { kind: "queued"; wait: Promise<Worker | null> };
+
+function acquireWorker(shop: string | undefined, queueWaitTimeoutMs: number): AcquireResult {
+  if (activeWorkers < MAX_ACTIVE_WORKERS) return { kind: "worker", worker: startWorker() };
   const queued = queuedPerShop.get(shop) ?? 0;
-  if (queued >= MAX_QUEUED_CALLS || waiting.length >= MAX_QUEUED_CALLS + QUEUE_ROOM_FOR_OTHER_SHOPS) return null;
+  if (queued >= MAX_QUEUED_CALLS || waiting.length >= MAX_QUEUED_CALLS + QUEUE_ROOM_FOR_OTHER_SHOPS) return { kind: "busy" };
   queuedPerShop.set(shop, queued + 1);
-  return new Promise<Worker>((take) => waiting.push({ shop, take }));
+  const wait = new Promise<Worker | null>((resolve) => {
+    const entry: Waiter = {
+      shop,
+      timer: setTimeout(() => {
+        const idx = waiting.indexOf(entry);
+        if (idx === -1) return;
+        waiting.splice(idx, 1);
+        decrementShopQueue(shop);
+        resolve(null);
+      }, queueWaitTimeoutMs),
+      take: (worker: Worker) => {
+        clearTimeout(entry.timer);
+        resolve(worker);
+      },
+    };
+    waiting.push(entry);
+  });
+  return { kind: "queued", wait };
 }
 
 /** The oldest queued call, whatever its shop. */
 function nextWaiter(): ((worker: Worker) => void) | undefined {
   const next = waiting.shift();
   if (!next) return undefined;
-  const left = queuedPerShop.get(next.shop)! - 1;
-  if (left === 0) queuedPerShop.delete(next.shop);
-  else queuedPerShop.set(next.shop, left);
+  clearTimeout(next.timer);
+  decrementShopQueue(next.shop);
   return next.take;
 }
 
@@ -188,6 +213,8 @@ export type ExecuteOptions = Partial<ExecutionLimits> & {
   lineCount?: number;
   /** The shop the call runs for: it may have at most MAX_QUEUED_CALLS queued. */
   shopId?: string;
+  /** Maximum milliseconds to wait in the worker queue before returning TIMEOUT. Default DEFAULT_QUEUE_WAIT_TIMEOUT_MS. */
+  queueWaitTimeoutMs?: number;
 };
 
 /** Executes a Shopify Function Wasm module with fuel, memory, stack, I/O, and hard wall-clock limits. */
@@ -198,6 +225,9 @@ export async function executeFunction(
 ): Promise<HostExecutionResult> {
   const limits = limitsForCart(opts.lineCount ?? 1, opts);
   const timeoutMs = Math.max(1, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const queueWaitTimeoutMs = opts.queueWaitTimeoutMs !== undefined && Number.isFinite(opts.queueWaitTimeoutMs)
+    ? Math.max(1, Math.trunc(opts.queueWaitTimeoutMs))
+    : DEFAULT_QUEUE_WAIT_TIMEOUT_MS;
   const startedAt = performance.now();
 
   if (Buffer.byteLength(inputJson, "utf8") > limits.maxInputBytes) {
@@ -225,8 +255,8 @@ export async function executeFunction(
     maxModuleBytes: limits.maxModuleBytes,
   });
 
-  const acquired = acquireWorker(opts.shopId);
-  if (acquired === null) {
+  const acquired = acquireWorker(opts.shopId, queueWaitTimeoutMs);
+  if (acquired.kind === "busy") {
     return {
       status: "error",
       errorCode: "HOST_BUSY",
@@ -238,7 +268,20 @@ export async function executeFunction(
       durationMs: Math.round(performance.now() - startedAt),
     };
   }
-  return runOnWorker(await acquired, wasm, configJson, limits, timeoutMs, startedAt);
+  const worker = acquired.kind === "worker" ? acquired.worker : await acquired.wait;
+  if (worker === null) {
+    return {
+      status: "error",
+      errorCode: "TIMEOUT",
+      message: `Function exceeded queue wait timeout of ${queueWaitTimeoutMs} ms`,
+      stderr: "",
+      instructions: 0,
+      fuelLimit: limits.instructionLimit,
+      memoryBytes: 0,
+      durationMs: Math.round(performance.now() - startedAt),
+    };
+  }
+  return runOnWorker(worker, wasm, configJson, limits, timeoutMs, startedAt);
 }
 
 /** Runs one call on `worker` under the hard timeout; every way it ends frees the worker's slot once. */

@@ -11,8 +11,10 @@
 // Behavior is the one checkout/routes.ts had before the split; the existing checkout tests run unchanged through it.
 import { parseShipmentRates } from "../cart/delivery-groups.ts";
 import { startPayPal, resumePayPal } from "./paypal.ts";
-import { startHostedCard } from "./hosted-card.ts";
-import { startBraintree, resumeBraintree } from "./braintree.ts";
+import { hostedGateway, startHostedCard } from "./hosted-card.ts";
+import { checkoutGateway, resumeBraintree, settleBraintreeCheckout, startBraintree } from "./braintree.ts";
+import { settleGatewayCheckout } from "../payments/gateway-settlement.ts";
+import { withOrg } from "../db/org-scope.ts";
 import { settlementTax } from "../tax/operations.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { allColumns, packRow, unpackRow } from "../db/packed-rows.ts";
@@ -23,7 +25,7 @@ import { recordOrderCommit } from "./order-timing.ts";
 import { withTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { preallocateCheckoutOrderCounters, withPreallocatedOrder } from "../db/shop-counters.ts";
-import { agentPaymentAttempts, carts, checkouts, customers, orderDiscounts, orderLines, orders, refunds } from "../db/schema.ts";
+import { agentPaymentAttempts, carts, checkouts, customers, orderDiscounts, orderLines, orders, providerOperations, refunds } from "../db/schema.ts";
 import { STATUS_LINK_TTL_MS } from "../customer/crypto.ts";
 import type { AgentPaymentStatus, AgentSource } from "../db/schema.ts";
 import { LIVE_ATTEMPT_STATUSES } from "./attempts.ts";
@@ -50,7 +52,7 @@ import { paymentAnswer } from "./status-reconcile.ts";
 import type { PaymentAnswer, ReconcileOutcome, StatusReconciler } from "./status-reconcile.ts";
 import type { PendingKind } from "./thanks-page.ts";
 import { checkoutProviderModes, isCheckoutPaymentConfigured } from "./payment-readiness.ts";
-import { CheckoutRefused, PAID_CART_MESSAGE, prepareCheckout, finishStripe } from "./start.ts";
+import { CheckoutNotConfigured, CheckoutRefused, PAID_CART_MESSAGE, completeZeroDueCheckout, prepareCheckout, finishStripe } from "./start.ts";
 import { isCheckoutHandle, resumeAdyen, startAdyen } from "./adyen.ts";
 import { placeFreeOrder } from "./free.ts";
 import type { CheckoutClient } from "./checkout-page.ts";
@@ -72,8 +74,8 @@ export type SessionOutcome =
   | { kind: "redirect"; url: string; checkout?: Created }
   /** The payment form: `clientSecret` is for the form only (never a URL, never a log); `sessionId` lets the page confirm the order in place. */
   | { kind: "payment"; clientSecret: string; sessionData?: string; clientToken?: string; sessionId: string; checkout: Created; /** A non-Stripe page's client (src/checkout/adyen.ts). */ client?: CheckoutClient }
-  /** The cart's last Stripe session is already paid; its order comes from the webhook. */
-  | (Extract<StartResult, { kind: "paid" }> & { checkout?: Created });
+  /** The cart's last session is already paid; its order comes from the webhook or synchronous settlement. */
+  | (Extract<StartResult, { kind: "paid" }> & { checkout?: Created; checkoutHandle?: string });
 
 /**
  * `browserCompleted`: whether the request comes from the browser that completed the cart's checkout (its cookie, done-cookie.ts). The link of a
@@ -83,16 +85,31 @@ export type SessionOutcome =
  * `adyenHandle`: the page's URL is Adyen's return address (src/checkout/adyen.ts adyenReturnUrl), which carries the checkout's handle and never
  * the cart's key: the same open Adyen checkout is shown again, proved by the token and that handle.
  */
-export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean }): Promise<SessionOutcome> {
+export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: unknown; express?: PrepareOptions["express"]; token: string; key: string | undefined; shippingRate?: string; shippingRates?: string; adyenHandle?: string; walletReturn?: string; requestOrigin?: string; browserCompleted?: (cart: { orgId: string; cartId: string }) => boolean; allowZeroDueWithoutProvider?: boolean }): Promise<SessionOutcome> {
   const { stripe } = deps;
   const adyen = deps.adyen?.(deps.paymentsShop ?? "");
   const hostedCard = deps.hostedCard;
   try {
     if (adyen && input.adyenHandle) return await resumeAdyen(db, deps, adyen, input.token, input.adyenHandle);
     if (!input.key) return { kind: "refused", reason: "invalid_link", message: "This checkout link is not valid." };
-    if (input.walletReturn && deps.paypalPrimary) return await resumePayPal(db, deps, input.token, input.key, input.walletReturn);
-    if (input.walletReturn) return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
-    if (!isCheckoutPaymentConfigured(deps, adyen)) return { kind: "not_configured" };
+    if (input.walletReturn) {
+      const provider = await walletReturnProvider(db, deps, input.token, input.key, input.walletReturn);
+      if (provider === "paypal") return await resumePayPal(db, deps, input.token, input.key, input.walletReturn);
+      if (provider === "braintree") return await resumeBraintree(db, deps, input.token, input.key, input.walletReturn, input.requestOrigin);
+      throw new CheckoutRefused("payments_unavailable", "Payment is unavailable. Please try again later.");
+    }
+    if (!isCheckoutPaymentConfigured(deps, adyen)) {
+      if (!input.allowZeroDueWithoutProvider) return { kind: "not_configured" };
+      const prepared = await prepareCheckout(db, deps, input.token, input.key, {
+        shipmentRates: parseShipmentRates(input.shippingRates),
+        pickOnPage: deps.checkoutUi !== "hosted",
+        zeroDueOnly: true,
+      });
+      if (prepared.kind === "created" && prepared.checkout.mode === "payment") {
+        return await completeZeroDueCheckout(db, deps, prepared.checkout);
+      }
+      return { kind: "not_configured" };
+    }
     const prepared = await prepareCheckout(db, deps, input.token, input.key, {
       tip: input.tip, express: input.express, shipmentRates: parseShipmentRates(input.shippingRates), pickOnPage: deps.checkoutUi !== "hosted",
       braintreeSCA: (deps.braintreeThreeDSecure ?? "off") !== "off",
@@ -110,50 +127,63 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
       if (checkout.adyenRoute && adyen) return await startAdyen(db, deps, adyen, checkout, input.token);
       if (checkout.braintreeRoute) return await startBraintree(db, deps, checkout, input.token, input.requestOrigin);
       if (checkout.hostedCardRoute) return await startHostedCard(db, deps, checkout, input.token);
-    } else if (deps.paypalPrimary || deps.adyenPrimary || deps.hostedCardPrimary) {
+    } else if (deps.paypalPrimary || deps.adyenPrimary || deps.hostedCardPrimary || deps.braintreePrimary) {
       throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
-    } else if (deps.braintreePrimary) {
-      return { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE };
     }
     if (!stripe) throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
     const result = prepared.kind === "paid" ? prepared : await finishStripe(db, { ...deps, stripe }, prepared.checkout);
     if (result.kind === "redirect") return { kind: "redirect", url: result.url, ...(input.express && prepared.kind === "created" && { checkout: prepared.checkout }) };
     if (result.kind === "page") return { kind: "payment", clientSecret: result.clientSecret, sessionId: result.sessionId, checkout: result.checkout };
-    if ("free" in result && result.free) return result;
+    if ("free" in result && result.free) return input.express && prepared.kind === "created" ? { ...result, checkout: prepared.checkout } : result;
     // Stripe says an earlier session of this cart is paid, before its webhook made the order. As once the cart is completed: the receipt only in
     // the browser that paid, the paid card for anyone else. Not `free`: no confirmation is sent.
     const cart = await cartOfLink(db, deps, input.token, input.key);
     if (!cart || !input.browserCompleted?.(cart)) return { kind: "refused", reason: "cart_completed", message: PAID_CART_MESSAGE, ...(cart && { orgId: cart.orgId }) };
     return { kind: "paid", sessionId: result.sessionId };
   } catch (error) {
+    if (error instanceof CheckoutNotConfigured) return { kind: "not_configured" };
     if (!(error instanceof CheckoutRefused)) throw error;
     const cart = input.key ? await cartOfLink(db, deps, input.token, input.key) : undefined;
     // The link of a paid cart goes to its order's thank-you page in the browser that paid, as a link of the same cart did while it was being paid.
     // Never `free`: the confirmation of a free order was sent when it was placed.
     const paid = error.reason === "cart_completed" && cart && input.browserCompleted?.(cart) ? await paidSessionOf(db, deps, cart) : null;
-    if (paid) return { kind: "paid", sessionId: paid };
+    if (paid) return { kind: "paid", ...paid };
     return { kind: "refused", reason: error.reason, message: error.message, ...(error.validationErrors && { validationErrors: error.validationErrors }), ...(cart && { orgId: cart.orgId }) };
   }
 }
 
 const PAID_CART_CANDIDATES = 5;
+const HANDLE_PROVIDERS = ["braintree", "adyen", "nmi", "authorizenet", "paypal"] as const;
 /**
- * The receipt key of a paid cart's order: its session id, when the thank-you page shows that order by it (resolveSession: inside the status-link
- * window, its customer not erased, a browser checkout, this server's payments shop). Null otherwise, and then the session id is never told.
- * The order is the one the cart's own checkout made (a Checkout Session's `cs_` id, or `free_` for nothing to pay); a subscription's renewal orders
- * hang on later checkouts of the same cart under `invoice:` ids, which are no receipt key.
+ * The receipt key of a paid cart's order: its session id (for Stripe/free) or checkout handle (for handle-keyed providers like PayPal and
+ * Braintree), when the thank-you page shows that order by it (resolveSession: inside the status-link window, its customer not erased, a browser
+ * checkout, this server's payments shop). Null otherwise, and then no receipt key is told.
+ * The order is the one the cart's own checkout made (`cs_`, `free_`, or a handle-keyed provider checkout); a subscription's renewal orders hang on
+ * later checkouts of the same cart under `invoice:` ids, which are no receipt key.
  * A cart whose payment failed is paid again from a new checkout, so it can have several orders: the newest one the page shows is the receipt (an
- * order cancelled by a failed payment is not_completed there). Each is looked up in the database only (resolveSession asks Stripe for no order it
- * finds), and only the newest few.
+ * order cancelled by a failed payment is not_completed there). Each is looked up in the database only (resolveSession asks no provider for an
+ * order it finds), and only the newest few.
  */
-async function paidSessionOf(db: Db, deps: CheckoutDeps, cart: { orgId: string; cartId: string }): Promise<string | null> {
-  const candidates = await db.select({ sessionId: orders.stripeCheckoutSessionId }).from(orders)
+async function paidSessionOf(db: Db, deps: CheckoutDeps, cart: { orgId: string; cartId: string }): Promise<{ sessionId: string; checkoutHandle?: string } | null> {
+  const candidates = await db.select({
+    sessionId: orders.stripeCheckoutSessionId,
+    checkoutHandle: checkouts.checkoutHandle,
+    paymentProvider: checkouts.paymentProvider,
+  }).from(orders)
     .innerJoin(checkouts, and(eq(checkouts.orgId, orders.orgId), eq(checkouts.id, orders.checkoutId)))
     .where(and(eq(orders.orgId, cart.orgId), eq(checkouts.cartId, cart.cartId),
-      or(sql`starts_with(${orders.stripeCheckoutSessionId}, 'cs_')`, sql`starts_with(${orders.stripeCheckoutSessionId}, 'free_')`)))
+      or(
+        sql`starts_with(${orders.stripeCheckoutSessionId}, 'cs_')`,
+        sql`starts_with(${orders.stripeCheckoutSessionId}, 'free_')`,
+        and(inArray(checkouts.paymentProvider, HANDLE_PROVIDERS), sql`${checkouts.checkoutHandle} is not null`),
+      )))
     .orderBy(desc(orders.placedAt), desc(orders.id)).limit(PAID_CART_CANDIDATES);
-  for (const { sessionId } of candidates) {
-    if (sessionId && (await resolveSession(db, deps, sessionId)).kind === "order") return sessionId;
+  for (const { sessionId, checkoutHandle, paymentProvider } of candidates) {
+    if (sessionId && (sessionId.startsWith("cs_") || isFreeSession(sessionId))) {
+      if ((await resolveSession(db, deps, sessionId)).kind === "order") return { sessionId };
+    } else if (paymentProvider && HANDLE_PROVIDERS.includes(paymentProvider as (typeof HANDLE_PROVIDERS)[number]) && checkoutHandle) {
+      if ((await resolveSession(db, deps, { checkoutHandle })).kind === "order") return { sessionId: checkoutHandle, checkoutHandle };
+    }
   }
   return null;
 }
@@ -167,6 +197,29 @@ async function cartOfLink(db: Db, deps: Pick<CheckoutDeps, "paymentsShop">, toke
     .where(and(eq(carts.token, token), eq(carts.keySha256, createHash("sha256").update(key).digest("hex")))).limit(2);
   const found = rows.length === 1 ? rows[0] : rows.find((row) => row.orgId === deps.paymentsShop);
   return found && servesShop(deps.paymentsShop, found.orgId) ? { orgId: found.orgId, cartId: found.id } : undefined;
+}
+
+async function walletReturnProvider(
+  db: Db,
+  deps: Pick<CheckoutDeps, "paymentsShop">,
+  token: string,
+  key: string,
+  handle: string,
+): Promise<"paypal" | "braintree" | null> {
+  const keyHash = createHash("sha256").update(key).digest("hex");
+  const rows = await db.select({ orgId: carts.orgId, provider: checkouts.paymentProvider }).from(checkouts)
+    .innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
+    .where(and(
+      eq(carts.token, token),
+      eq(carts.keySha256, keyHash),
+      eq(checkouts.checkoutHandle, handle),
+      deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
+      inArray(checkouts.paymentProvider, ["paypal", "braintree"]),
+    ))
+    .limit(2);
+  const found = rows.length === 1 ? rows[0] : rows.find((row) => row.orgId === deps.paymentsShop);
+  if (!found || !servesShop(deps.paymentsShop, found.orgId)) return null;
+  return found.provider === "paypal" || found.provider === "braintree" ? found.provider : null;
 }
 
 async function paymentState(deps: CheckoutDeps, sessionId: string): Promise<PaymentAnswer> {
@@ -200,6 +253,139 @@ export type SessionState =
  * `{ checkoutHandle }`: an Adyen checkout's receipt key, its random 32-byte handle (the key its return address carries, src/checkout/adyen.ts).
  * It opens the order once the signed webhook has made it, under the same window and erasure rules as a session id; before that it opens nothing.
  */
+type HandleCheckout = {
+  orgId: string;
+  id: string;
+  paymentProvider: (typeof checkouts.$inferSelect)["paymentProvider"];
+  providerAccountId: string | null;
+  merchantAccountId: string | null;
+  providerSessionId: string | null;
+  providerPaymentId: string | null;
+  currency: string;
+  version: number;
+  status: (typeof checkouts.$inferSelect)["status"];
+  expiresAt: Date;
+};
+
+const inflightHandleStatus = new Map<string, Promise<PaymentAnswer | "order">>();
+
+async function handlePaymentState(db: Db, deps: CheckoutDeps, checkout: HandleCheckout, reconcile: StatusReconciler | undefined): Promise<PaymentAnswer | "order"> {
+  const provider = checkout.paymentProvider;
+  if (provider !== "braintree" && provider !== "paypal") return "processing";
+  const now = new Date();
+  if (checkout.version <= 1 && !checkout.providerPaymentId) {
+    return checkout.expiresAt <= now ? "not_completed" : "open";
+  }
+  if (!reconcile) return "processing";
+  const key = `${checkout.orgId}:${checkout.id}`;
+  const running = inflightHandleStatus.get(key);
+  if (running) return running;
+  const work = checkHandleProvider(db, deps, checkout, now).finally(() => { inflightHandleStatus.delete(key); });
+  inflightHandleStatus.set(key, work);
+  return work;
+}
+
+async function checkHandleProvider(db: Db, deps: CheckoutDeps, checkout: HandleCheckout, now: Date): Promise<PaymentAnswer | "order"> {
+  const call = { timeoutMs: CLOSE_BUDGET_MS, retries: 0 as const };
+  try {
+    return await withOrg(checkout.orgId, async () => {
+      const opKey = checkout.paymentProvider === "braintree" ? `bt_confirm_${checkout.id}` : `paypal_confirm_${checkout.id}`;
+      const [op] = checkout.providerAccountId && checkout.merchantAccountId
+        ? await db.select({ state: providerOperations.state, remoteId: providerOperations.remoteId })
+            .from(providerOperations)
+            .where(and(
+              eq(providerOperations.orgId, checkout.orgId),
+              eq(providerOperations.paymentProvider, checkout.paymentProvider!),
+              eq(providerOperations.providerAccountId, checkout.providerAccountId),
+              eq(providerOperations.merchantAccountId, checkout.merchantAccountId),
+              eq(providerOperations.operationKey, opKey),
+            )).limit(1)
+        : [];
+      if (op?.state === "refused" && !checkout.providerPaymentId) {
+        await withTx(db, tx => releaseCheckout(tx, checkout.orgId, checkout.id, {
+          stripeSessionId: checkout.providerSessionId,
+          route: checkout,
+          paypalRefused: checkout.paymentProvider === "paypal",
+        }), { orgId: checkout.orgId }).catch(() => {});
+        return "not_completed";
+      }
+
+      if (checkout.paymentProvider === "braintree") {
+        const gateway = await checkoutGateway(db, deps, checkout);
+        if (!gateway) return op ? "processing" : (checkout.expiresAt <= now ? "not_completed" : "unknown");
+        const paymentId = checkout.providerPaymentId ?? op?.remoteId ?? null;
+        const found = paymentId
+          ? await gateway.inspect(paymentId, call).then(r => r.ok ? ({ ok: true as const, value: r.value.payment }) : r)
+          : await gateway.findOperation(opKey, call);
+        if (!found.ok) return "unknown";
+        const payment = found.value && "state" in found.value ? found.value : null;
+        if (!payment) {
+          if (op?.state === "sent" || op?.state === "unknown") return "processing";
+          return checkout.expiresAt <= now ? "not_completed" : "open";
+        }
+        if (payment.state === "paid" || payment.state === "authorized") {
+          await settleBraintreeCheckout(db, gateway.route, payment, now);
+          return "order";
+        }
+        if (payment.state === "declined" || payment.state === "voided" || payment.state === "expired") {
+          const released = await withTx(db, tx => releaseCheckout(tx, checkout.orgId, checkout.id, {
+            stripeSessionId: checkout.providerSessionId,
+            route: checkout,
+          }), { orgId: checkout.orgId }).catch(() => false);
+          if (!released && payment.paymentId) await settleBraintreeCheckout(db, gateway.route, payment, now).catch(() => {});
+          return "not_completed";
+        }
+        return payment.state === "processing" ? "processing" : "unknown";
+      }
+
+      const gateway = await hostedGateway(db, deps, checkout);
+      if (!gateway) return op ? "processing" : (checkout.expiresAt <= now ? "not_completed" : "unknown");
+      let payment = null;
+      const found = await gateway.findOperation(opKey, call);
+      if (found.ok && found.value && "state" in found.value) {
+        payment = found.value;
+      } else if (checkout.providerSessionId) {
+        const status = await gateway.retrieveSessionStatus(checkout.providerSessionId, call);
+        if (!status.ok) return "unknown";
+        payment = status.value;
+      } else if (!found.ok) {
+        return "unknown";
+      }
+      if (!payment) {
+        if (op?.state === "sent" || op?.state === "unknown") return "processing";
+        return checkout.expiresAt <= now ? "not_completed" : "open";
+      }
+      if (payment.paymentId && (payment.state === "paid" || payment.state === "authorized")) {
+        await settleGatewayCheckout(db, gateway.route, payment, now);
+        return "order";
+      }
+      if (payment.state === "declined" || payment.state === "voided" || payment.state === "expired") {
+        if (payment.paymentId) {
+          await settleGatewayCheckout(db, gateway.route, payment, now).catch(() => {});
+        } else {
+          await withTx(db, tx => releaseCheckout(tx, checkout.orgId, checkout.id, {
+            stripeSessionId: checkout.providerSessionId,
+            route: checkout,
+            paypalRefused: true,
+          }), { orgId: checkout.orgId }).catch(() => {});
+        }
+        return "not_completed";
+      }
+      if (payment.state === "processing") return "processing";
+      if (payment.state === "open" || payment.state === "action") {
+        return checkout.expiresAt <= now ? "not_completed" : "open";
+      }
+      return "unknown";
+    });
+  } catch (error) {
+    logger.warn("checkout.thanks.handle_reconcile_failed", {
+      orgId: checkout.orgId, checkoutId: checkout.id, provider: checkout.paymentProvider,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+    return "unknown";
+  }
+}
+
 export async function resolveSession(db: Db, deps: CheckoutDeps, key: string | { checkoutHandle: string }, reconcile?: StatusReconciler, forPage = false): Promise<SessionState> {
   const handle = typeof key === "string" ? null : key.checkoutHandle;
   const sessionId = typeof key === "string" ? key : "";
@@ -207,8 +393,14 @@ export async function resolveSession(db: Db, deps: CheckoutDeps, key: string | {
   // A direct (agent) order's key is its payment reference, which Stripe and other systems hold: it opens nothing.
   if (handle !== null ? !isCheckoutHandle(handle) : !sessionId.startsWith("cs_") && !isFreeSession(sessionId)) return { kind: "unknown_session" };
   // cm__checkouts.stripe_session_id and checkout_handle are each unique across orgs, and unguessable, so either finds the order.
-  const candidates = await db.select({ orgId: checkouts.orgId, id: checkouts.id, paymentProvider: checkouts.paymentProvider, cartId: checkouts.cartId, status: checkouts.status, lines: checkouts.lines, agentSource: checkouts.agentSource, expiresAt: checkouts.expiresAt }).from(checkouts)
-    .where(and(handle !== null ? and(eq(checkouts.checkoutHandle, handle), inArray(checkouts.paymentProvider, ["braintree", "adyen", "nmi", "authorizenet", "paypal"])) : eq(checkouts.stripeSessionId, sessionId),
+  const candidates = await db.select({
+    orgId: checkouts.orgId, id: checkouts.id, paymentProvider: checkouts.paymentProvider,
+    providerAccountId: checkouts.providerAccountId, merchantAccountId: checkouts.merchantAccountId,
+    providerSessionId: checkouts.providerSessionId, providerPaymentId: checkouts.providerPaymentId,
+    currency: checkouts.currency, version: checkouts.version,
+    cartId: checkouts.cartId, status: checkouts.status, lines: checkouts.lines, agentSource: checkouts.agentSource, expiresAt: checkouts.expiresAt,
+  }).from(checkouts)
+    .where(and(handle !== null ? and(eq(checkouts.checkoutHandle, handle), inArray(checkouts.paymentProvider, HANDLE_PROVIDERS)) : eq(checkouts.stripeSessionId, sessionId),
       deps.paymentsShop ? eq(checkouts.orgId, deps.paymentsShop) : undefined)).limit(2);
   const checkout = candidates.length === 1 ? candidates[0] : undefined;
   // An agent's order is reached by its signed status link; the checkout's own id, which `free_` carries, is not a key the buyer or the agent was given.
@@ -225,13 +417,13 @@ export async function resolveSession(db: Db, deps: CheckoutDeps, key: string | {
     return row?.order;
   };
   let order = await orderOf();
-  // An Adyen checkout has no session to ask: its order comes from the signed webhook only, so until then its handle opens nothing.
-  if (!order && handle !== null && checkout.paymentProvider === "adyen") return checkout.status === "expired" ? { kind: "not_completed", ...owner } : { kind: "unknown_session" };
   if (!order) {
     const fallback: ReconcileOutcome = checkout.status === "open" && sessionId.startsWith("cs_") && reconcile ? await reconcile.check(checkout, sessionId) : { kind: "skip" };
     const state = checkout.status === "expired" ? "not_completed"
       : fallback.kind === "answer" ? fallback.answer
-      : fallback.kind === "order" ? "order" : handle ? "processing" : await paymentState(deps, sessionId);
+      : fallback.kind === "order" ? "order"
+      : handle ? await handlePaymentState(db, deps, checkout, reconcile)
+      : await paymentState(deps, sessionId);
     const pending = (pending: PendingKind): SessionState => ({ kind: "pending", ...owner, pending, lines: checkout.lines as PendingLine[] });
     if (state !== "order" && state !== "open" && state !== "not_completed") return pending(state);
 

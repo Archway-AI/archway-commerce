@@ -62,7 +62,7 @@ function firstPaint(pathname: string, { role = "owner", ...over }: Partial<Admin
     consoleSession: null,
     accountName: "Sam Staff",
     storeName: "Archway Goods",
-    storeAction: { label: "Organization & stores", href: "/settings/organization" },
+    storeAction: { label: "General settings", href: "/settings/general" },
     nav: navForRole(role),
     signOutAction: "/sign-out",
     children: null,
@@ -91,7 +91,7 @@ describe("the shared menu", () => {
 
   test("lists the open entry's pages, counts open orders and keeps settings last", () => {
     expect(entries(firstPaint("/collections", { openOrdersCount: 5 }))).toEqual([
-      "Home", "Orders 5", "Products", "Collections", "Inventory", "Gift cards", "Subscriptions",
+      "Home", "Orders 5", "Products", "Collections", "Inventory", "Gift cards", "Subscriptions", "Bundles",
       "Customers", "Marketing", "Discounts", "Content", "Markets", "Finance", "Analytics", "Store settings",
     ]);
   });

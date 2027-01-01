@@ -89,11 +89,16 @@ async function Taxes({ session }: { session: SessionData }) {
       </SectionCard>
 
       {markets.length > 0 && (
-        <SectionCard title="Additional configuration" description="Whether prices include tax is set for each market. It cannot be changed here yet.">
+        <SectionCard
+          title="Additional configuration"
+          description="Tax-inclusive pricing is configured per market."
+          actions={<Link href="/markets" className={secondaryButton}>Manage markets</Link>}
+        >
           <SummaryList>
             {markets.map((m) => (
               <SummaryRow key={m.name} label={m.name}
-                value={m.priceInclusions?.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE" ? "Prices include tax" : "Tax is added at checkout"} />
+                value={m.priceInclusions?.taxPricingStrategy === "INCLUDES_TAXES_IN_PRICE" ? "Prices include tax" : "Tax is added at checkout"}
+                href="/markets" />
             ))}
           </SummaryList>
         </SectionCard>
@@ -109,12 +114,7 @@ async function StorefrontFilters({ session }: { session: SessionData }) {
   return (
     <FilterEditsProvider digest={res.data.digest}>
       <SettingsFrame title="Storefront filters" actions={filters.length > 0 ? <AddDefaultFilters /> : undefined}>
-        {filters.length > 0 ? <FilterList filters={filters} /> : (
-          <SectionCard id="filters" title="Collection and search filters" description="Choose which filters shoppers see on collection and search pages, and in what order.">
-            <EmptyState title="No filters yet" description="Add the default filters (availability, price, type, vendor, tag) to let shoppers narrow collection and search pages."
-              action={<AddDefaultFilters primary />} />
-          </SectionCard>
-        )}
+        <FilterList filters={filters} emptyAction={<AddDefaultFilters primary />} />
       </SettingsFrame>
     </FilterEditsProvider>
   );

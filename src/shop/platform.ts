@@ -13,6 +13,7 @@ import { governed } from "../governance/run.ts";
 import { runtimeFor } from "../governance/runtime.ts";
 import { standaloneGovernance } from "../governance/standalone.ts";
 import { hasBearer } from "../http/bearer.ts";
+import { readBoundedText } from "../http/body.ts";
 import { usageHandler } from "./usage.ts";
 import { domainHost, domainInput, PLATFORM_ORG, shopInput } from "./executors.ts";
 import { registerPlatformAppRoutes } from "../apps/platform.ts";
@@ -26,6 +27,10 @@ export type PlatformRouteOptions = {
   /** Where ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX is read (a new shop's permanent domain). Default: process.env. */
   env?: Record<string, string | undefined>;
 };
+
+const MAX_PLATFORM_BODY_BYTES = 256 * 1024;
+const DEFAULT_SHOPS_LIMIT = 100;
+const MAX_SHOPS_LIMIT = 200;
 
 export function platformShopRoutes(db: Db, key = process.env.ARCHWAY_PLATFORM_ADMIN_KEY, gov: Governance = standaloneGovernance(db), options: PlatformRouteOptions = {}) {
   const app = new Hono();
@@ -42,7 +47,8 @@ export function platformShopRoutes(db: Db, key = process.env.ARCHWAY_PLATFORM_AD
   const kit = {
     write: (plan: Plan) => async (c: Context) => {
       try {
-        const text = await c.req.text();
+        const text = await readBoundedText(c.req.raw, MAX_PLATFORM_BODY_BYTES);
+        if (text === null) throw new WriteError(413, `Request body exceeds ${MAX_PLATFORM_BODY_BYTES} bytes`);
         let json: unknown = {};
         if (text) {
           try { json = JSON.parse(text); } catch { throw new UserError(400, "Invalid JSON body"); }
@@ -57,7 +63,15 @@ export function platformShopRoutes(db: Db, key = process.env.ARCHWAY_PLATFORM_AD
     },
   };
   app.get("/admin/v1/platform/usage", usageHandler(db));
-  app.get(path, async c => c.json({ shops: await db.select({ orgId: shops.orgId, handle: shops.handle, name: shops.name, myshopifyDomain: shops.myshopifyDomain, disabledAt: shops.disabledAt }).from(shops).orderBy(asc(shops.orgId)) }));
+  app.get(path, async (c) => {
+    const rawLimit = c.req.query("limit");
+    const parsedLimit = rawLimit ? Number(rawLimit) : DEFAULT_SHOPS_LIMIT;
+    const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 ? Math.min(parsedLimit, MAX_SHOPS_LIMIT) : DEFAULT_SHOPS_LIMIT;
+    return c.json({
+      shops: await db.select({ orgId: shops.orgId, handle: shops.handle, name: shops.name, myshopifyDomain: shops.myshopifyDomain, disabledAt: shops.disabledAt })
+        .from(shops).orderBy(asc(shops.orgId)).limit(limit),
+    });
+  });
   app.post(path, kit.write(async (_orgId, body) => ({ action: "cm.shop.create", params: shopInput(body, env) })));
   app.post(path + "/:orgId/disable", kit.write(async (_orgId, _body, c) => ({ action: "cm.shop.disable", params: { orgId: uuid(c.req.param("orgId"), "orgId") } })));
   app.post(path + "/:orgId/domains", kit.write(async (_orgId, body, c) => ({ action: "cm.shop.domain_set", params: { orgId: uuid(c.req.param("orgId"), "orgId"), ...domainInput(body, env) } })));

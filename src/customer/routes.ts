@@ -12,9 +12,9 @@ import { orderStatusRoutes } from "./status.ts";
 export function customerRoutes(db: Db, deps: CustomerDeps, limiter = makeLimiter): Hono {
   const app = new Hono();
   app.route("/", oauthRoutes(db, deps, limiter));
-  app.route("/", customerAccountRoutes(db, deps));
+  app.route("/", customerAccountRoutes(db, deps, limiter));
   app.route("/", orderStatusRoutes(db, deps, limiter));
-  app.route("/", returnPortalRoutes(db, deps));
+  app.route("/", returnPortalRoutes(db, deps, limiter));
   app.route("/", accountPortalRoutes(db, deps, limiter));
   return app;
 }

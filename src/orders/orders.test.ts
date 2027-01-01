@@ -19,6 +19,9 @@ import type { PersonKey } from "../governance/keys.ts";
 import { mailingAddress } from "./address.ts";
 import { orderWorld } from "./test-support.ts";
 import type { OrderWorld } from "./test-support.ts";
+import { restrictedTestDatabase, trackClientOverlaps, withPgQuerySpy } from "../db/rls-test-support.ts";
+import { MAX_ADMIN_BODY_BYTES } from "../http/query-budget.ts";
+import { oversizedPost } from "../http/test-support.ts";
 
 const TOKEN = "orders-admin-token-for-tests";
 /** A person's key for each shop (H3: the shared admin token is bound to one shop and never signs in to the page). */
@@ -558,5 +561,116 @@ describe("orders API imported filter", () => {
     assert.deepEqual(new Set(pagedImp.map((o) => o.number)), impNumbers);
     assert.equal(pagedImp.some((o) => ownNumbers.has(o.number)), false);
     assert.deepEqual(pagedImp.map((o) => o.itemCount).sort((a, b) => a - b), [1, 2, 3]);
+  });
+
+  test("enforces bounded request bodies (413) on orders, governance, importer, and gift-card JSON endpoints", async () => {
+    const orgId = mixed.shop.orgId;
+    const owner = await createKey(mixed.db, { orgId, kind: "person", role: "owner", display: "Bounds Owner" });
+    const auth = { authorization: `Bearer ${owner.key}` };
+    const paths = [
+      `/admin/v1/orgs/${orgId}/orders/1001/hold`,
+      `/admin/v1/orgs/${orgId}/orders/1001/refunds/suggest`,
+      `/admin/v1/orgs/${orgId}/orders/1001/refunds`,
+      `/admin/v1/orgs/${orgId}/approvals/00000000-0000-4000-8000-000000000001/approve`,
+      `/admin/v1/orgs/${orgId}/approvals/00000000-0000-4000-8000-000000000001/reject`,
+      `/admin/v1/orgs/${orgId}/imports/records/preview`,
+      `/admin/v1/orgs/${orgId}/imports/resolve-metafields`,
+      `/admin/v1/orgs/${orgId}/gift-cards/balance`,
+    ];
+    for (const path of paths) {
+      const { req, canceled } = oversizedPost(path, MAX_ADMIN_BODY_BYTES, "application/json", auth);
+      const res = await mixed.app.request(req);
+      assert.equal(res.status, 413, `${path} must reject oversized body with 413`);
+      assert.ok(canceled(), `${path} must cancel stream past cap`);
+      assert.equal(res.headers.get("cache-control"), "no-store", `${path} must set Cache-Control: no-store`);
+    }
+  });
+
+  test("GET /orders/:idOrNumber shares a read-only transaction under forced tenant RLS without exhausting the pool", async (ctx) => {
+    const { admin, app: restricted } = await restrictedTestDatabase(ctx, "ord_ro_tx");
+    const rShop = await seedShop(admin.db, { stockB: 3 });
+    const rStripe = new FakeStripe();
+    const rDeps = fakeDeps(rStripe);
+    const setupApp = new Hono();
+    setupApp.route("/", checkoutRoutes(admin.db, rDeps));
+    setupApp.route("/", webhookRoutes(admin.db, rDeps));
+    const c = await beginCheckout(setupApp, rShop, rStripe, [{ variant: rShop.B, quantity: 1 }], [], "rotx@example.com");
+    const ev = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: c.checkout.id, orgId: rShop.orgId, sessionId: c.sessionId, amountTotal: Number(c.checkout.totalMinor), paymentStatus: "paid", email: "rotx@example.com", paymentIntent: "pi_rotx_1",
+    }));
+    assert.equal((await deliver(setupApp, rShop.orgId, ev)).status, 200);
+    const owner = await createKey(admin.db, { orgId: rShop.orgId, kind: "person", role: "owner", display: "RO Owner" });
+
+    const rApp = new Hono();
+    rApp.route("/", adminRoutes(restricted.db, {}));
+
+    let acquires = 0;
+    const onAcquire = () => { acquires++; };
+    restricted.pool.on("acquire", onAcquire);
+    try {
+      const detail = await rApp.request(`/admin/v1/orgs/${rShop.orgId}/orders/1001`, {
+        headers: { authorization: `Bearer ${owner.key}` },
+      });
+      assert.equal(detail.status, 200);
+      assert.equal(detail.headers.get("cache-control"), "no-store");
+      const json = (await detail.json()) as { order: { number: number }; lines: unknown[] };
+      assert.equal(json.order.number, 1001);
+      assert.equal(json.lines.length, 1);
+      // Auth check (1) + read-only transaction(s) for getOrder's 15 parallel queries: far below 15 independent pool acquisitions.
+      assert.ok(acquires <= 4, `expected getOrder to share a read-only transaction (<= 4 pool acquires), got ${acquires}`);
+    } finally {
+      restricted.pool.off("acquire", onAcquire);
+    }
+
+    const { overlaps } = await trackClientOverlaps(async () => {
+      for (const suffix of [
+        "/orders/1001/fulfillments?includeEvents=true",
+        "/orders/1001/fulfillment-orders",
+        "/orders/1001/packing-slip",
+        "/orders/1001/edits",
+        "/orders/1001/edit-sessions",
+        "/orders/1001/risk",
+        "/orders/1001/post-purchase-offers",
+        "/orders/1001/comments",
+      ]) {
+        const res = await rApp.request(`/admin/v1/orgs/${rShop.orgId}${suffix}`, {
+          headers: { authorization: `Bearer ${owner.key}` },
+        });
+        assert.equal(res.status, 200, suffix);
+      }
+    });
+    assert.equal(overlaps, 0);
+  });
+
+  test("GET /orders/:idOrNumber/fulfillments?includeEvents=true batch-loads events in 1 query and matches /fulfillments/:id/events", async () => {
+    const order = await mixed.place([{ variant: mixed.shop.B, quantity: 2 }]);
+    const lineId = (await mixed.t.pool.query("select id from base.cm__order_lines where org_id = $1 and order_id = $2", [mixed.shop.orgId, order.id])).rows[0].id as string;
+    const f1 = await mixed.ok("POST", `/orders/${order.number}/fulfillments`, { lines: [{ orderLineId: lineId, quantity: 1 }], trackingNumber: "TRK-EV-1" }, 201);
+    const f2 = await mixed.ok("POST", `/orders/${order.number}/fulfillments`, { lines: [{ orderLineId: lineId, quantity: 1 }], trackingNumber: "TRK-EV-2" }, 201);
+    const f1Id = f1.fulfillment.id as string;
+    const f2Id = f2.fulfillment.id as string;
+    await mixed.ok("POST", `/fulfillments/${f1Id}/events`, { status: "IN_TRANSIT", message: "Departed hub", happenedAt: "2026-12-01T10:00:00.000Z" }, 201);
+    await mixed.ok("POST", `/fulfillments/${f1Id}/events`, { status: "OUT_FOR_DELIVERY", message: "On vehicle", happenedAt: "2026-12-02T09:00:00.000Z" }, 201);
+
+    const plain = await mixed.ok("GET", `/orders/${order.number}/fulfillments`, undefined);
+    assert.equal(plain.fulfillments.length, 2);
+    assert.equal("events" in plain.fulfillments[0], false);
+    const explicitFalse = await mixed.ok("GET", `/orders/${order.number}/fulfillments?includeEvents=false`, undefined);
+    assert.equal("events" in explicitFalse.fulfillments[0], false);
+    assert.equal((await mixed.admin("GET", `/orders/${order.number}/fulfillments?includeEvents=maybe`)).status, 400);
+
+    let eventQueries = 0;
+    const withEvents = (await withPgQuerySpy(
+      (text) => { if (/\bcm__fulfillment_events\b/i.test(text)) eventQueries++; },
+      () => mixed.ok("GET", `/orders/${order.number}/fulfillments?includeEvents=true`, undefined),
+    )) as { fulfillments: { id: string; events: unknown[] }[] };
+    assert.equal(eventQueries, 1, `expected 1 batched fulfillment_events query, got ${eventQueries}`);
+
+    const directF1Events = (await mixed.ok("GET", `/fulfillments/${f1Id}/events`, undefined)).events;
+    const row1 = withEvents.fulfillments.find((f) => f.id === f1Id)!;
+    const row2 = withEvents.fulfillments.find((f) => f.id === f2Id)!;
+    assert.deepEqual(row1.events, directF1Events);
+    assert.equal(row1.events.length, 2);
+    assert.deepEqual(row2.events, []);
   });
 });

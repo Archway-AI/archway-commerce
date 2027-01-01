@@ -155,19 +155,20 @@ export async function actorForKey(db: Db, orgId: string, key: string, now = new 
   return (await accessForKey(db, orgId, key, now))?.actor ?? null;
 }
 
-export type PersonKey = { orgId: string; id: string; principalId: string; keySha256: string; display: string; role: "owner" | "staff" };
+export type PersonKey = { orgId: string; id: string; principalId: string; keySha256: string; display: string; role: "owner" | "staff"; permissionMode: PermissionMode };
 
 const asPerson = (row: typeof govKeys.$inferSelect | undefined, now: Date): PersonKey | null =>
   row && row.kind === "person" && (row.role === "owner" || row.role === "staff") && active(row, now)
-    ? { orgId: row.orgId, id: row.id, keySha256: row.keySha256, display: row.display, role: row.role, principalId: row.principalId } : null;
+    ? { orgId: row.orgId, id: row.id, keySha256: row.keySha256, display: row.display, role: row.role, principalId: row.principalId, permissionMode: row.permissionMode } : null;
 
-/** The active owner or staff key a browser typed in to sign in to the orders pages: its org is the key's own. Agent keys never sign in. */
+/** The active owner or unscoped staff key a browser typed in to sign in to the orders pages: its org is the key's own. Agent keys and scoped staff keys never sign in. */
 export async function personForSignIn(db: Db, key: string, now = new Date()): Promise<PersonKey | null> {
   if (!looksLikeKey(key)) return null;
   const orgId = await govKeyOrg(db, hashKey(key));
   if (!orgId) return null;
   const [row] = await withOrg(orgId, () => db.select().from(govKeys).where(and(eq(govKeys.orgId, orgId), eq(govKeys.keySha256, hashKey(key)))));
-  return asPerson(row, now);
+  const person = asPerson(row, now);
+  return person && person.permissionMode !== "scoped" ? person : null;
 }
 
 /** The same key again, by id, for a session cookie: a revoked, expired or rotated-away key ends the session at once. */

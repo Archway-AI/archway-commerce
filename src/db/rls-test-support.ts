@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import type { TestContext } from "node:test";
-import type pg from "pg";
+import pg from "pg";
 import { testDatabase } from "../checkout/test-support.ts";
 import { appRoleGrant } from "./app-role-grant.ts";
 import { createDb } from "./client.ts";
@@ -80,4 +80,83 @@ export async function restrictedTestDatabase(
   const admin = await testDatabase(tag, { seeded: opts.seeded });
   const { role, roleDb } = await makeAppRole(t, admin, { grantAll: true, max: opts.max ?? 5 });
   return { admin, app: roleDb, role };
+}
+
+const queryTextOf = (first: unknown): string =>
+  typeof first === "string"
+    ? first
+    : first && typeof first === "object" && "text" in first && typeof (first as { text?: unknown }).text === "string"
+      ? (first as { text: string }).text
+      : "";
+
+/** Temporarily spies on `pg.Client.prototype.query` for the duration of `run`, passing each query's SQL text and client. */
+export async function withPgQuerySpy<T>(
+  onQuery: (text: string, client: pg.Client) => void,
+  run: () => T | PromiseLike<T>,
+): Promise<T> {
+  const original = pg.Client.prototype.query;
+  pg.Client.prototype.query = new Proxy(original, {
+    apply(query, client: pg.Client, args: unknown[]) {
+      onQuery(queryTextOf(args[0]), client);
+      return Reflect.apply(query, client, args);
+    },
+  });
+  try {
+    return await run();
+  } finally {
+    pg.Client.prototype.query = original;
+  }
+}
+
+export type ClientOverlapStats = { overlaps: number; warnings: number; readOnlyBegins: number };
+
+/** Runs `run` while counting overlapping queries on any single `pg.Client`, pg overlap deprecation warnings, and `BEGIN READ ONLY` calls. */
+export async function trackClientOverlaps<T>(
+  run: (stats: Readonly<ClientOverlapStats>) => T | PromiseLike<T>,
+): Promise<{ result: T; overlaps: number; warnings: number; readOnlyBegins: number }> {
+  const active = new WeakMap<pg.Client, number>();
+  const stats: ClientOverlapStats = { overlaps: 0, warnings: 0, readOnlyBegins: 0 };
+  const onWarning = (err: Error) => {
+    if (err.name === "DeprecationWarning" && err.message.includes("Calling client.query()")) stats.warnings++;
+  };
+  process.on("warning", onWarning);
+  const original = pg.Client.prototype.query;
+  pg.Client.prototype.query = new Proxy(original, {
+    apply(query, client: pg.Client, args: unknown[]) {
+      if (/^\s*begin\s+read\s+only\b/i.test(queryTextOf(args[0]))) stats.readOnlyBegins++;
+      const pending = active.get(client) ?? 0;
+      if (pending) stats.overlaps++;
+      active.set(client, pending + 1);
+      let finished = false;
+      const done = () => {
+        if (!finished) {
+          finished = true;
+          active.set(client, active.get(client)! - 1);
+        }
+      };
+      const cb = args.at(-1);
+      if (typeof cb === "function") {
+        args[args.length - 1] = (...vals: unknown[]) => {
+          done();
+          return (cb as (...v: unknown[]) => unknown)(...vals);
+        };
+      }
+      try {
+        const res = Reflect.apply(query, client, args);
+        if (res instanceof Promise) res.then(done, done);
+        return res;
+      } catch (err) {
+        done();
+        throw err;
+      }
+    },
+  });
+  try {
+    const result = await run(stats);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return { result, ...stats };
+  } finally {
+    pg.Client.prototype.query = original;
+    process.off("warning", onWarning);
+  }
 }

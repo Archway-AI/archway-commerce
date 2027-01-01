@@ -4,6 +4,7 @@
 import { and, eq } from "drizzle-orm";
 import { govRequests, orders } from "../db/schema.ts";
 import { Hono } from "hono";
+import { withReadOnlyOrgTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { uuid, WriteError } from "../admin/input.ts";
 import { credentialOf } from "../governance/auth.ts";
@@ -11,6 +12,7 @@ import { mayReadPersonalData } from "../governance/pii.ts";
 import { priorByKey } from "../governance/ledger.ts";
 import { actorFor, governedRoute, idempotencyKeyOf, respond } from "../governance/http.ts";
 import { respondError } from "../http/errors.ts";
+import { MAX_ADMIN_BODY_BYTES, readBounded } from "../http/query-budget.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import type { GovRuntime } from "../governance/run.ts";
 import { HoldError, orderRefMatch, parseHoldBody } from "./holds.ts";
@@ -42,9 +44,10 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
     try {
       const orgId = orgOf(c.req.param("orgId"));
       const q = (name: string) => c.req.query(name);
-      const result = await listOrders(db, orgId, {
+      const filters = {
         ...orderListFilters(q, mayReadPersonalData(credentialOf(c))), limit: parseLimit(q("limit")), cursor: q("cursor"),
-      });
+      };
+      const result = await withReadOnlyOrgTx(db, orgId, () => listOrders(db, orgId, filters));
       return c.json({ orders: result.orders, pageInfo: { hasNextPage: result.nextCursor !== null, nextCursor: result.nextCursor } });
     } catch (error) {
       const refused = respondError(c, error);
@@ -63,12 +66,12 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
       };
       const fields = q("fields")?.trim();
       if (fields === "open_unfulfilled") {
-        return c.json(await countOpenUnfulfilledOrders(db, orgId, opts));
+        return c.json(await withReadOnlyOrgTx(db, orgId, () => countOpenUnfulfilledOrders(db, orgId, opts)));
       }
       if (fields) {
         throw new OrderQueryError(400, "fields must be open_unfulfilled");
       }
-      return c.json(await summarizeOrders(db, orgId, opts));
+      return c.json(await withReadOnlyOrgTx(db, orgId, () => summarizeOrders(db, orgId, opts)));
     } catch (error) {
       if (error instanceof OrderQueryError) return c.json({ error: error.message }, error.status);
       throw error;
@@ -77,7 +80,9 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
 
   app.get("/admin/v1/orgs/:orgId/orders/:idOrNumber", async (c) => {
     try {
-      return c.json(await getOrder(db, orgOf(c.req.param("orgId")), c.req.param("idOrNumber"), { includeLineImages: true }));
+      const orgId = orgOf(c.req.param("orgId"));
+      const ref = c.req.param("idOrNumber");
+      return c.json(await withReadOnlyOrgTx(db, orgId, () => getOrder(db, orgId, ref, { includeLineImages: true })));
     } catch (error) {
       const refused = respondError(c, error);
       if (refused) return refused;
@@ -91,8 +96,10 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
     try {
       const orgId = orgOf(c.req.param("orgId") ?? "");
       const actor = { ...actorFor(rt, c), orgId };
+      const rawText = await readBounded(c.req.raw, MAX_ADMIN_BODY_BYTES);
+      if (rawText === null) throw new WriteError(413, `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`);
       let body: unknown;
-      try { body = await c.req.json(); } catch { throw new HoldError(400, "the body must be JSON"); }
+      try { body = JSON.parse(rawText); } catch { throw new HoldError(400, "the body must be JSON"); }
       const parsed = parseHoldBody(body);
       const typed = c.req.param("idOrNumber") ?? "";
       const [prior] = c.req.header("idempotency-key") ? await db.select({ params: govRequests.params }).from(govRequests).where(and(
@@ -125,7 +132,8 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
   app.post("/admin/v1/orgs/:orgId/orders/:idOrNumber/refunds/suggest", async (c) => {
     try {
       const orgId = orgOf(c.req.param("orgId") ?? "");
-      const rawText = await c.req.text();
+      const rawText = await readBounded(c.req.raw, MAX_ADMIN_BODY_BYTES);
+      if (rawText === null) throw new WriteError(413, `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`);
       let body: unknown = {};
       if (rawText.trim()) {
         try { body = JSON.parse(rawText); } catch { throw new RefundError(400, "the body must be JSON"); }
@@ -146,8 +154,10 @@ export function orderApiRoutes(db: Db, rt: GovRuntime): Hono {
     try {
       const orgId = orgOf(c.req.param("orgId") ?? "");
       const actor = { ...actorFor(rt, c), orgId };
+      const rawText = await readBounded(c.req.raw, MAX_ADMIN_BODY_BYTES);
+      if (rawText === null) throw new WriteError(413, `the request body is too large (the limit is ${MAX_ADMIN_BODY_BYTES} bytes)`);
       let body: unknown;
-      try { body = await c.req.json(); } catch { throw new RefundError(400, "the body must be JSON"); }
+      try { body = JSON.parse(rawText); } catch { throw new RefundError(400, "the body must be JSON"); }
       const parsed = parseRefundBody(body);
       const idOrNumber = c.req.param("idOrNumber") ?? "";
       const idempotencyKey = idempotencyKeyOf(c);

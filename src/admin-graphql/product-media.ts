@@ -27,13 +27,13 @@ export const productMediaMutationResolvers = {
         return { id: product.id, expectedVersion: product.version, media, body: { moves } };
       });
       const ran = await runGoverned(ctx, action, params, { field, allowedCodes: codes });
-      if (!ran.ok) return { job: null, mediaUserErrors: ran.userErrors };
+      if (!ran.ok) return { job: null, mediaUserErrors: ran.userErrors, userErrors: ran.userErrors };
       ctx.memo.clear();
-      return { job: completedJob(ran.request.id), mediaUserErrors: [] };
+      return { job: completedJob(ran.request.id), mediaUserErrors: [], userErrors: [] };
     } catch (error) {
       const mediaUserErrors = mapWriteError(error, field, codes);
       if (!mediaUserErrors) throw error;
-      return { job: null, mediaUserErrors };
+      return { job: null, mediaUserErrors, userErrors: mediaUserErrors };
     }
   },
 };

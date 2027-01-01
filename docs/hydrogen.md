@@ -1,10 +1,10 @@
 # Connect a Hydrogen storefront
 
-Hydrogen is Shopify's storefront framework. It can use the Archway Commerce Storefront GraphQL API at `POST /api/2026-10/graphql.json`. Use a Hydrogen version that targets Storefront API `2026-10`. The verification runner uses the upstream `templates/react-router` template.
+Hydrogen is Shopify's storefront framework. It connects to the Archway Commerce Storefront GraphQL API at `POST /api/:version/graphql.json` across the rolling `2026-01` to `2026-10` version window (canonical `2026-10`, returning `X-Shopify-API-Version: 2026-10`). The verification runner uses the upstream `templates/react-router` template targeting `2026-10`.
 
 ## Configure Hydrogen
 
-1. Start Commerce and seed the demo shop with the [quickstart](../README.md#five-minute-quickstart).
+1. Start Commerce and seed the demo shop with the [quickstart](../README.md#quickstart).
 2. In an installed Hydrogen app, set `PUBLIC_STORE_DOMAIN` in `.env` to the Commerce origin, including the scheme and any port. Set `PRIVATE_STOREFRONT_API_TOKEN` to the shop's Storefront token. These are the demo values.
 
    ```dotenv
@@ -24,7 +24,7 @@ For a deployed storefront, give the engine its public `ARCHWAY_PUBLIC_URL`. Set 
 
 ## Verify the connection
 
-Install Node.js 26, pnpm, Git, and Chromium. The runner uses `/usr/bin/chromium` by default. Set `CHROMIUM_PATH` if Chromium is elsewhere. The runner needs network access to fetch Hydrogen and install dependencies. It sets the two Hydrogen environment variables itself and uses a local proxy to record Storefront requests.
+Install Node.js 26, pnpm, and Git. The runner uses `CHROMIUM_PATH` when set, detects common system Chromium or Chrome paths otherwise, and falls back to Playwright's installed Chromium. The runner needs network access to fetch Hydrogen and install dependencies. It sets the two Hydrogen environment variables itself and uses a local proxy to record Storefront requests.
 
 From the Commerce repository root, run the browser tests against the seeded engine from the quickstart. The ref below pins Hydrogen to the revision in the recorded baseline.
 
@@ -50,4 +50,4 @@ The runner prints a report and exits successfully when all six browser checks pa
 
 ## Known gaps
 
-The runner checks the Checkout link up to the point where it appears. Payment completion and customer account flows are outside its coverage. The engine supports one Storefront API version. The template's tokenless `consentManagement` request to `/api/unstable/graphql.json` is unsupported, so the runner currently reports FAIL and exits 1 even when all six browser checks pass. The recorded result does not cover the template's Shopify consent scripts.
+The runner checks the Checkout link up to the point where it appears. Payment completion and customer account flows are outside its coverage. Archway serves the rolling `2026-01` to `2026-10` Storefront API window (canonical `2026-10`) and includes a narrow, read-only, tokenless `consentManagement` shim on `POST /api/unstable/graphql.json` (`src/server.ts`) so unmodified Hydrogen's `<ShopifyScripts>` consent probe succeeds. Other `unstable` operations still return HTTP `404` `UNSUPPORTED_API_VERSION`, and the runner does not verify third-party Shopify consent scripts loaded from Shopify's CDN.

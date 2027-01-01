@@ -13,10 +13,22 @@ on:
       - docker-compose.prebuilt.yml
       - .dockerignore
       - db/activation/**
+      - db/privileges.json
+      - scripts/db-privileges-snapshot.ts
+      - scripts/lib/privilege-*.ts
+      - src/markets/catalog.ts
+      - src/payments/routing-admin.ts
+      - scripts/db-bootstrap-runtime.test.ts
+      - scripts/runtime-proof.ts
+      - scripts/runtime-callers.ts
+      - scripts/lib/runtime-mockshop.json
+      - src/db/client.ts
       - scripts/db-bootstrap-runtime.ts
       - scripts/docker-cron.ts
       - scripts/gov-keys.ts
+      - scripts/quickstart.sh
       - scripts/seed-mockshop.ts
+      - examples/tour.ts
       - src/db/app-role-grant.ts
       - src/db/org-scope.ts
       - vercel.json
@@ -43,7 +55,7 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   compose:
@@ -54,14 +66,28 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
       - name: Generate credentials for this run
         run: |
-          for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET; do
-            value=$(openssl rand -hex 32)
-            echo "::add-mask::$value"
-            echo "$name=$value" >> "$GITHUB_ENV"
-          done
-          echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+          (
+            umask 077
+            : > .env
+            for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET ARCHWAY_WEBHOOK_KEY ARCHWAY_CUSTOMER_SECRET; do
+              value=$(openssl rand -hex 32)
+              echo "::add-mask::$value"
+              echo "$name=$value" >> "$GITHUB_ENV"
+              printf '%s=%s\n' "$name" "$value" >> .env
+            done
+            secrets_key=$(openssl rand -base64 32)
+            echo "::add-mask::$secrets_key"
+            echo "ARCHWAY_SECRETS_KEY=$secrets_key" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_SECRETS_KEY=%s\n' "$secrets_key" >> .env
+            echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' >> .env
+          )
 
       - name: Validate the Compose files
         run: |
@@ -104,33 +130,35 @@ jobs:
           # Tenant-scoped read through the engine running as commerce_app (ARCHWAY_REQUIRE_TENANT_RLS=1).
           curl -fsS -H "Authorization: Bearer $ARCHWAY_ADMIN_TOKEN" \
             "http://127.0.0.1:4318/admin/v1/orgs/$ARCHWAY_ADMIN_TOKEN_ORG/products?limit=1" | jq -e '.products | length == 1'
-          # Negative check directly as commerce_app without app.org_id: 0 rows visible and insert rejected (42501).
-          unscoped=$(docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -U commerce_app -d commerce -c "select count(*) from base.cm__products")
-          test "$unscoped" = "0"
-          ! docker compose exec -T -e PGPASSWORD="$POSTGRES_APP_PASSWORD" db psql -XAt -v ON_ERROR_STOP=1 -U commerce_app -d commerce -c \
-            "insert into base.cm__products (org_id, id, legacy_id, handle, title) values ('$ARCHWAY_ADMIN_TOKEN_ORG', gen_random_uuid(), 999999, 'rls-probe', 'Probe')"
 
-      - name: Sign in with a new demo owner key
+      - name: Verify committed product writes and isolation through the running app login
+        timeout-minutes: 2
+        run: docker compose exec -T app node scripts/runtime-proof.ts
+
+      - name: Sign in with a new demo owner key and run strict checkout tour
         run: |
           set -o pipefail
-          docker compose run --rm --no-deps -T app node scripts/gov-keys.ts create \
+          owner_key=$(docker compose run --rm --no-deps -T app node scripts/gov-keys.ts create \
             --org "$ARCHWAY_ADMIN_TOKEN_ORG" --kind person --role owner --display "Demo Owner" |
-            awk '$1 == "key" { print $2 }' |
-            jq -Rs '{key: rtrimstr("\n")}' |
+            awk '$1 == "key" { print $2 }')
+          test -n "$owner_key"
+          echo "::add-mask::$owner_key"
+          printf '%s' "$owner_key" |
+            jq -Rs '{key: .}' |
             curl -fsS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3713' \
               --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
+          ARCHWAY_OWNER_KEY="$owner_key" ARCHWAY_API_URL="http://127.0.0.1:4318" ADMIN_BASE_URL="http://127.0.0.1:3713" \
+            node examples/tour.ts --strict
 
       - name: Check the scheduler
         run: |
-          # The demo has no webhook signing key or storefront receiver. Check the
-          # complete schedule and require both missing integrations to report 503.
-          status=0
-          docker compose exec -T cron node scripts/docker-cron.ts --once > "$RUNNER_TEMP/routes.jsonl" 2>&1 || status=$?
-          test "$status" = 1
+          # The generated quickstart .env sets ARCHWAY_WEBHOOK_KEY, so /internal/webhooks/deliver returns 200.
+          # Only /internal/outbox/deliver has no storefront receiver configured and is skipped cleanly.
+          docker compose exec -T cron node scripts/docker-cron.ts --once > "$RUNNER_TEMP/routes.jsonl" 2>&1
           jq -es --slurpfile config vercel.json '
             (map(.route) | sort) == ($config[0].crons | map(.path) | sort) and
-            all(.[]; if .route == "/internal/webhooks/deliver" or .route == "/internal/outbox/deliver"
-              then .status == 503 and .ok == false
+            all(.[]; if .route == "/internal/outbox/deliver"
+              then .status == 503 and .ok == true and .skipped == "not_configured"
               else .ok == true and .status >= 200 and .status < 300 end)
           ' "$RUNNER_TEMP/routes.jsonl"
 

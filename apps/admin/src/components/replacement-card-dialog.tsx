@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import Link from "next/link";
 import type { OnceValue } from "../lib/shown-once.ts";
+import { Dialog, DialogContent, DialogTitle } from "./ui/dialog.tsx";
 import { ShownOnce } from "./shown-once.tsx";
 
 export type ReplacementCard = { code: OnceValue } | { cardId: string };
@@ -21,9 +22,16 @@ export function ReplacementCardDialog({ card, onDone }: { card: ReplacementCard;
   }, [code]);
 
   return (
-    <div role="dialog" aria-modal="true" aria-labelledby="replacement-card-title" data-testid="refund-replacement-card" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-      <div className="w-full max-w-md space-y-3 rounded-[var(--radius-lg)] bg-surface p-5 text-left shadow-lg">
-        <h2 id="replacement-card-title" className="text-base font-semibold text-fg">Replacement gift card</h2>
+    <Dialog open onOpenChange={(open) => { if (!open && !code) onDone(); }}>
+      <DialogContent
+        showClose={false}
+        aria-describedby={undefined}
+        data-testid="refund-replacement-card"
+        className="space-y-3 p-5 text-left"
+        onEscapeKeyDown={(event) => { if (code) event.preventDefault(); }}
+        onInteractOutside={(event) => { if (code) event.preventDefault(); }}
+      >
+        <DialogTitle className="text-base">Replacement gift card</DialogTitle>
         {code ? (
           <ShownOnce label={code.label} value={code.value} warning={code.warning} codeTestId="replacement-gift-card-code" copyLabel="Copy code" />
         ) : (
@@ -35,7 +43,7 @@ export function ReplacementCardDialog({ card, onDone }: { card: ReplacementCard;
         <div className="flex justify-end">
           <button type="button" onClick={onDone} className="rounded-[var(--radius-sm)] bg-fg px-4 min-h-8 py-1 text-sm font-medium text-bg">{code ? "I have copied it" : "Done"}</button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

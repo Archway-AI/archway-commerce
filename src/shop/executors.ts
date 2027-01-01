@@ -17,6 +17,7 @@ import { shopCurrency } from "./currency.ts";
 import { destroyShopDeks, rotateShopDek } from "./shop-keys.ts";
 import { detailFields, detailsDigest, detailsInput, detailsVersion, recipientsDigest, requireRecipientDigest, withRecipientsDigest } from "./details.ts";
 import { ignoredReason } from "./settings.ts";
+import { rotateStorefrontToken } from "./storefront-token.ts";
 
 import { PLATFORM_ORG } from "./platform-org.ts";
 
@@ -119,7 +120,8 @@ function hostedDefaultOrigin(domain: string, env: Record<string, string | undefi
   return origin;
 }
 
-export function shopExecutors(write: Write, env: Record<string, string | undefined> = process.env): Executors {
+export function shopExecutors(write: Write, domainEnv?: Record<string, string | undefined>): Executors {
+  const env = domainEnv ?? process.env;
   return {
     "cm.shop.details_update": write(200, async (tx, orgId, params) => {
       const patch = detailsInput(object(params.body, "body"));
@@ -148,16 +150,21 @@ export function shopExecutors(write: Write, env: Record<string, string | undefin
       return { shop: withRecipientsDigest(orgId, shop) };
     }),
     "cm.shop.settings_update": write(200, async (tx, orgId, p) => {
-      const changed = await applySettings(tx, orgId, object(p.settings, "settings"));
+      const changed = await applySettings(tx, orgId, object(p.settings, "settings"), domainEnv);
       await queue(tx, orgId, "shop/update", changed);
       return changed;
     }),
     "cm.shop.secret_set": write(200, async (tx, orgId, p) => {
-      const { secret, updated } = await applySecret(tx, orgId, p);
+      const { secret, updated } = await applySecret(tx, orgId, p, domainEnv);
       if (updated) await queue(tx, orgId, "shop/update", updated);
       await queue(tx, orgId, "shop/secret_set", secret);
       return secret;
     }),
+    "cm.shop.rotate_storefront_token": write(
+      200,
+      (tx, orgId) => rotateStorefrontToken(tx, orgId, domainEnv),
+      ({ token, endpointUrl, apiVersion }) => ({ body: { endpointUrl, apiVersion }, once: { token } }),
+    ),
     "cm.shop.create": async (ctx, p) => {
       requirePlatform(ctx);
       const { db } = ctx;

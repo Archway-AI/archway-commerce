@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { IndexTable, type IndexRow } from "../../../../components/index-table.tsx";
-import { FinanceError, NoFinanceAccess, ConnectStripe, StaleNotice, TRANSACTION_COLUMNS, transactionCells } from "../../../../components/finance.tsx";
+import { FinanceError, NoFinanceAccess, ConnectPaymentProvider, StaleNotice, TRANSACTION_COLUMNS, transactionCells } from "../../../../components/finance.tsx";
 import { Page } from "../../../../components/page.tsx";
 import type { FinanceTransactionListResponse } from "../../../../lib/engine-types.ts";
 import { TRANSACTION_TYPES, transactionTypeLabel } from "../../../../lib/finance.ts";
@@ -27,7 +27,7 @@ export default async function TransactionsPage({ searchParams }: { searchParams:
 
   if (read.kind === "forbidden") return <Page title="Transactions" breadcrumb={PAYOUTS}><NoFinanceAccess /></Page>;
   if (read.kind !== "ok") return <Page title="Transactions" breadcrumb={PAYOUTS}><FinanceError what="transactions" /></Page>;
-  if (read.data.configured === false) return <Page title="Transactions" breadcrumb={PAYOUTS}><ConnectStripe /></Page>;
+  if (read.data.configured === false) return <Page title="Transactions" breadcrumb={PAYOUTS}><ConnectPaymentProvider /></Page>;
 
   const rows: IndexRow[] = read.data.transactions.map((t) => ({ id: t.id, label: `${transactionTypeLabel(t.type)} ${t.associatedOrder?.name ?? ""}`.trim(), cells: transactionCells(t, timeZone) }));
   const { prevHref, nextHref } = pageHrefs("/finance/transactions", params, read.data.nextCursor);

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ChevronLeft, ChevronRight, Download, ListFilter, Search } from "lucide-react";
-import { ConnectStripe, FinanceError, NoFinanceAccess, StaleNotice, TransactionsTable } from "../../../../components/finance.tsx";
+import { ConnectPaymentProvider, FinanceError, NoFinanceAccess, StaleNotice, TransactionsTable } from "../../../../components/finance.tsx";
 import { BUTTON_SECONDARY, Page } from "../../../../components/page.tsx";
 import { StatusBadge } from "../../../../components/ui.tsx";
 import type { FinancePayout, FinancePayoutDetailResponse, FinancePayoutListResponse, FinanceSummaryResponse, FinanceTransaction, FinanceTransactionListResponse } from "../../../../lib/engine-types.ts";
@@ -51,7 +51,7 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
   if (failed === "forbidden") return frame(<NoFinanceAccess />);
   if (failed === "notfound") notFound();
   if (failed === "error" || list.kind !== "ok" || summary.kind !== "ok") return frame(<FinanceError what="payouts" />);
-  if (!summary.data.configured || list.data.configured === false) return frame(<ConnectStripe />);
+  if (!summary.data.configured || list.data.configured === false) return frame(<ConnectPaymentProvider />);
 
   const payouts = list.data.payouts;
   const stale = list.data.stale || summary.data.stale;
@@ -128,7 +128,7 @@ export async function PayoutsSplitView({ params, selectedId }: { params: Record<
               <span>Pending</span>
               <span className="tabular-nums">{formatMoneyV2(pendingTotal)}</span>
             </Link>
-            {payouts.length === 0 && <p className="border-t border-line px-3 py-6 text-center text-xs text-muted">{filtered ? "No payouts match these filters." : "Payouts will show here once Stripe sends the first one."}</p>}
+            {payouts.length === 0 && <p className="border-t border-line px-3 py-6 text-center text-xs text-muted">{filtered ? "No payouts match these filters." : "Payouts will show here once your payment provider sends the first one."}</p>}
             {weeks.map((w) => {
               const dayGroups = groupByLocalDay(w.items, (p) => p.arrivalDate, timeZone);
               return (

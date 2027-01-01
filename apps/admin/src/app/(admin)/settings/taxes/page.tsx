@@ -8,8 +8,9 @@ import type {
   TaxRegistrationsListResponse,
   UsNexusResponse,
 } from "../../../../lib/engine-types.ts";
+import type { PaymentsView } from "../../../../lib/settings-types.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
-import { TaxesAndDutiesClient, TaxProviderBanner } from "./taxes-client.tsx";
+import { TaxesAndDutiesClient, TaxProviderBanner, type TaxMarketSummary } from "./taxes-client.tsx";
 
 export const metadata: Metadata = { title: "Taxes and duties" };
 export const dynamic = "force-dynamic";
@@ -27,22 +28,27 @@ export default async function TaxesAndDutiesPage() {
     );
   }
 
-  const taxRes = await engineOrgFetch<TaxModeResponse>(session, "/tax");
+  const [taxRes, paymentsRes] = await Promise.all([
+    engineOrgFetch<TaxModeResponse>(session, "/tax"),
+    engineOrgFetch<PaymentsView>(session, "/payments"),
+  ]);
+  const experimentalAdaptersEnabled = paymentsRes.ok && paymentsRes.data.experimentalAdaptersEnabled === true;
   const active = taxRes.ok ? taxRes.data.activeTaxProvider : null;
   if (active === "avalara" || active === "anrok") {
     return (
       <Page title="Taxes and duties">
-        <TaxProviderBanner provider={active} />
+        <TaxProviderBanner provider={active} experimentalAdaptersEnabled={experimentalAdaptersEnabled} />
       </Page>
     );
   }
 
-  const [regsRes, originRes, nexusRes, overridesRes, collectionsRes] = await Promise.all([
+  const [regsRes, originRes, nexusRes, overridesRes, collectionsRes, marketsRes] = await Promise.all([
     engineOrgFetch<TaxRegistrationsListResponse>(session, "/tax/registrations?status=all"),
     engineOrgFetch<TaxOriginResponse>(session, "/tax/origin"),
     engineOrgFetch<UsNexusResponse>(session, "/tax/nexus"),
     engineOrgFetch<TaxOverridesResponse>(session, "/tax/overrides"),
     engineOrgFetch<{ collections: { id: string; title: string }[] }>(session, "/collections?first=100"),
+    engineOrgFetch<{ markets: TaxMarketSummary[] }>(session, "/markets?first=50"),
   ]);
 
   const taxMode = taxRes.ok ? taxRes.data.taxMode : "none";
@@ -56,6 +62,7 @@ export default async function TaxesAndDutiesPage() {
   const nexus = nexusRes.ok ? nexusRes.data : null;
   const overrides = overridesRes.ok ? overridesRes.data.overrides : [];
   const collections = collectionsRes.ok ? collectionsRes.data.collections : [];
+  const markets = marketsRes.ok && Array.isArray(marketsRes.data.markets) ? marketsRes.data.markets : [];
 
   const loadError =
     !taxRes.ok || !regsRes.ok || !originRes.ok
@@ -73,6 +80,8 @@ export default async function TaxesAndDutiesPage() {
       initialNexus={nexus}
       initialOverrides={overrides}
       collections={collections}
+      markets={markets}
+      experimentalAdaptersEnabled={experimentalAdaptersEnabled}
       loadError={loadError}
     />
   );

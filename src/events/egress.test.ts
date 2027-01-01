@@ -103,6 +103,84 @@ describe("pinnedFetch", () => {
     assert.equal(res.status, 302);
     server.close();
   });
+
+  test("aborts a slow-drip tarpit server within timeoutMs", async () => {
+    const timers: NodeJS.Timeout[] = [];
+    let closed = false;
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.write("x");
+      const iv = setInterval(() => {
+        if (!res.destroyed) res.write("x");
+      }, 20);
+      timers.push(iv);
+      res.on("close", () => {
+        closed = true;
+        clearInterval(iv);
+      });
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const f = pinnedFetch({ allowInsecure: true, timeoutMs: 120, maxResponseBytes: 65_536, resolve: answers("127.0.0.1") });
+      const started = performance.now();
+      await assert.rejects(f(`http://receiver.test:${port}/drip`, { method: "GET" }));
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 1_000, `expected slow-drip request to abort near 120ms, took ${elapsed.toFixed(1)}ms`);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(closed, true, "server connection closed after abort");
+    } finally {
+      for (const iv of timers) clearInterval(iv);
+      server.close();
+    }
+  });
+
+  test("destroys request and rejects cleanly when response exceeds maxResponseBytes", async () => {
+    let closed = false;
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.on("close", () => { closed = true; });
+      const chunk = Buffer.alloc(4096, 0x61);
+      for (let i = 0; i < 16; i += 1) {
+        if (res.destroyed) break;
+        res.write(chunk);
+      }
+      if (!res.destroyed) res.end();
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const f = pinnedFetch({ allowInsecure: true, timeoutMs: 2_000, maxResponseBytes: 4096, resolve: answers("127.0.0.1") });
+      await assert.rejects(f(`http://receiver.test:${port}/big`, { method: "GET" }), /Response too large/);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(closed, true, "server connection closed on overflow");
+    } finally {
+      server.close();
+    }
+  });
+
+  test("combines caller AbortSignal with wall-clock timeoutMs", async () => {
+    let serverRes: import("node:http").ServerResponse | undefined;
+    const server = createServer((_req, res) => {
+      serverRes = res;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.write("waiting...");
+    });
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const controller = new AbortController();
+      const f = pinnedFetch({ allowInsecure: true, timeoutMs: 5_000, resolve: answers("127.0.0.1") });
+      setTimeout(() => controller.abort(new Error("caller canceled")), 40);
+      const started = performance.now();
+      await assert.rejects(f(`http://receiver.test:${port}/hang`, { method: "GET", signal: controller.signal }), /caller canceled|abort/i);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 1_000, `expected caller abort well before 5s timeout, took ${elapsed.toFixed(1)}ms`);
+    } finally {
+      serverRes?.destroy();
+      server.close();
+    }
+  });
 });
 
 describe("the live configuration", () => {

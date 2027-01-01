@@ -1,4 +1,4 @@
-import braintree from "braintree";
+import type braintree from "braintree";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import type { Attachment } from "./evidence.ts";
 import { Agent } from "node:https";
 import type { CallOptions } from "../checkout/stripe.ts";
+import { displayNames } from "../intl/display-names.ts";
 import { isFastlaneRoot } from "../shop/fastlane-domains.ts";
 import { isVenmoProfileId } from "../shop/venmo-profile.ts";
 import type { Failure, Result } from "./port.ts";
@@ -67,25 +68,32 @@ export type PaymentMethodNonce = {
   threeDSecureInfo?: ThreeDSecureInfo;
 };
 
-const issuerCodes = new Map<string, string>();
-const regions = new Intl.DisplayNames(["en"], { type: "region" });
-for (const [code, alpha3] of Object.entries({
+const SCA_ALPHA3 = {
   AT: "AUT", BE: "BEL", BG: "BGR", HR: "HRV", CY: "CYP", CZ: "CZE", DK: "DNK", EE: "EST", FI: "FIN", FR: "FRA",
   DE: "DEU", GR: "GRC", HU: "HUN", IE: "IRL", IT: "ITA", LV: "LVA", LT: "LTU", LU: "LUX", MT: "MLT", NL: "NLD",
   PL: "POL", PT: "PRT", RO: "ROU", SK: "SVK", SI: "SVN", ES: "ESP", SE: "SWE", IS: "ISL", LI: "LIE", NO: "NOR", GB: "GBR",
-})) {
-  issuerCodes.set(code, code);
-  issuerCodes.set(alpha3, code);
-  issuerCodes.set(regions.of(code)!.toUpperCase(), code);
+} as const;
+let issuerCodesCache: Map<string, string> | undefined;
+function issuerCodes(): Map<string, string> {
+  if (issuerCodesCache) return issuerCodesCache;
+  const map = new Map<string, string>();
+  const regions = displayNames("region");
+  for (const [code, alpha3] of Object.entries(SCA_ALPHA3)) {
+    map.set(code, code);
+    map.set(alpha3, code);
+    map.set(regions.of(code)!.toUpperCase(), code);
+  }
+  map.set("CZECH REPUBLIC", "CZ");
+  map.set("UK", "GB");
+  issuerCodesCache = map;
+  return map;
 }
-issuerCodes.set("CZECH REPUBLIC", "CZ");
-issuerCodes.set("UK", "GB");
-export const scaCountries: ReadonlySet<string> = new Set(issuerCodes.values());
+export const scaCountries: ReadonlySet<string> = new Set(Object.keys(SCA_ALPHA3));
 
 export function issuerCountry(card: PaymentMethodNonce) {
   for (const raw of [card.details.countryOfIssuance, card.binData?.countryOfIssuance]) {
     if (typeof raw !== "string") continue;
-    const code = issuerCodes.get(raw.trim().toUpperCase());
+    const code = issuerCodes().get(raw.trim().toUpperCase());
     if (code) return code;
   }
 }
@@ -187,10 +195,19 @@ export function rejectProvider(code: Extract<Failure, { kind: "provider" }>["cod
   throw new BraintreeFailure({ kind: "provider", code, unknown });
 }
 
-export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: AbortSignal) {
+type BraintreeSdk = typeof import("braintree");
+let braintreeModule: Promise<BraintreeSdk> | undefined;
+function loadBraintree(): Promise<BraintreeSdk> {
+  return braintreeModule ??= import("braintree").then((m) => ((m as { default?: BraintreeSdk }).default ?? m) as BraintreeSdk);
+}
+
+async function createSdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: AbortSignal): Promise<braintree.BraintreeGateway> {
   if (!["sandbox", "production"].includes(c.environment)) rejectProvider("configuration");
-  const gateway = new braintree.BraintreeGateway({
-    environment: c.environment === "sandbox" ? braintree.Environment.Sandbox : braintree.Environment.Production,
+  signal?.throwIfAborted();
+  const bt = await loadBraintree();
+  signal?.throwIfAborted();
+  const gateway = new bt.BraintreeGateway({
+    environment: c.environment === "sandbox" ? bt.Environment.Sandbox : bt.Environment.Production,
     merchantId: c.merchantId,
     privateKey: c.privateKey,
     publicKey: c.publicKey,
@@ -203,6 +220,24 @@ export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: 
     gateway.config.customHttpAgent = agent;
   }
   return gateway;
+}
+
+export type LazyBraintreeSdk = Pick<braintree.BraintreeGateway, "webhookNotification" | "settlementBatchSummary">;
+
+export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: AbortSignal): LazyBraintreeSdk {
+  if (!["sandbox", "production"].includes(c.environment)) rejectProvider("configuration");
+  signal?.throwIfAborted();
+  let gatewayPromise: Promise<braintree.BraintreeGateway> | undefined;
+  const getGateway = () => gatewayPromise ??= createSdkGateway(c, timeoutMs, signal);
+  return {
+    webhookNotification: {
+      parse: async (signature: string, payload: string) => (await getGateway()).webhookNotification.parse(signature, payload),
+    },
+    settlementBatchSummary: {
+      generate: async (request: { settlementDate: string; groupByCustomField?: string }) =>
+        (await getGateway()).settlementBatchSummary.generate(request),
+    },
+  } as LazyBraintreeSdk;
 }
 
 function project(row: braintree.Transaction): Transaction {
@@ -232,15 +267,16 @@ function normalized(result: { success: boolean; transaction?: braintree.Transact
 }
 
 export function transport(c: BraintreeCredentials, ms: number, signal: AbortSignal): BraintreeGateway {
-  // @types/braintree omits documentUpload and incorrectly unwraps dispute.find.
-  const sdk = sdkGateway(c, ms, signal);
-  const { clientToken, transaction, paymentMethodNonce } = sdk;
-  const { dispute, documentUpload } = sdk as unknown as {
+  if (!["sandbox", "production"].includes(c.environment)) rejectProvider("configuration");
+  signal.throwIfAborted();
+  let sdkPromise: Promise<braintree.BraintreeGateway> | undefined;
+  const getSdk = () => sdkPromise ??= createSdkGateway(c, ms, signal);
+  const getExtras = async () => (await getSdk()) as unknown as {
     dispute: BraintreeGateway["dispute"];
     documentUpload: { create(p: { kind: string; file: Readable & { path: string } }): Promise<UploadResult> };
   };
   async function findNonce(nonce: string) {
-    const row = await paymentMethodNonce.find(nonce);
+    const row = await (await getSdk()).paymentMethodNonce.find(nonce);
     if (!row.type || (row.nonce && row.nonce !== nonce)) rejectProvider("malformed");
     const { bin, lastTwo } = row.details ?? {};
     const country = row.details && "countryOfIssuance" in row.details ? row.details.countryOfIssuance : undefined;
@@ -253,7 +289,12 @@ export function transport(c: BraintreeCredentials, ms: number, signal: AbortSign
   }
   return {
     environment: c.environment,
-    dispute,
+    dispute: {
+      find: async (id) => (await getExtras()).dispute.find(id),
+      addTextEvidence: async (id, request) => (await getExtras()).dispute.addTextEvidence(id, request),
+      addFileEvidence: async (id, request) => (await getExtras()).dispute.addFileEvidence(id, request),
+      finalize: async (id) => (await getExtras()).dispute.finalize(id),
+    },
     documentUpload: {
       async create({ kind, file }) {
         // The Node SDK reopens stream.path and infers the MIME type from its extension.
@@ -262,7 +303,7 @@ export function transport(c: BraintreeCredentials, ms: number, signal: AbortSign
           const path = join(directory, evidenceFilename(file));
           await writeFile(path, file.bytes, { mode: 0o600, signal });
           signal.throwIfAborted();
-          return await documentUpload.create({ kind, file: Object.assign(Readable.from(file.bytes), { path }) });
+          return await (await getExtras()).documentUpload.create({ kind, file: Object.assign(Readable.from(file.bytes), { path }) });
         } finally {
           await rm(directory, { recursive: true, force: true });
         }
@@ -273,7 +314,7 @@ export function transport(c: BraintreeCredentials, ms: number, signal: AbortSign
     paymentMethodNonce: { find: findNonce },
     clientToken: {
       async generate(p) {
-        const result = await clientToken.generate(p);
+        const result = await (await getSdk()).clientToken.generate(p);
         if (!result.success || typeof result.clientToken !== "string") rejectProvider("configuration");
         return { clientToken: result.clientToken };
       },
@@ -281,14 +322,15 @@ export function transport(c: BraintreeCredentials, ms: number, signal: AbortSign
     transaction: {
       // Braintree Vault manages network linkage. The SDK only accepts previousNetworkTransactionId
       // under externalVault, which would incorrectly describe a Braintree-vaulted token.
-      sale: ({ networkTransactionId: _, ...sale }) => transaction.sale(sale).then(normalized),
-      submitForSettlement: (id, amount) => transaction.submitForSettlement(id, amount).then(normalized),
-      void: (id) => transaction.void(id).then(normalized),
-      refund: (id, amount) => transaction.refund(id, amount).then(normalized),
-      find: (id) => transaction.find(id).then(project),
+      sale: async ({ networkTransactionId: _, ...sale }) => normalized(await (await getSdk()).transaction.sale(sale)),
+      submitForSettlement: async (id, amount) => normalized(await (await getSdk()).transaction.submitForSettlement(id, amount)),
+      void: async (id) => normalized(await (await getSdk()).transaction.void(id)),
+      refund: async (id, amount) => normalized(await (await getSdk()).transaction.refund(id, amount)),
+      find: async (id) => project(await (await getSdk()).transaction.find(id)),
       async search(orderId, merchantAccountId) {
+        const sdk = await getSdk();
         const rows: Transaction[] = [];
-        const stream = transaction.search((search) => {
+        const stream = sdk.transaction.search((search) => {
           search.orderId().is(orderId);
           search.merchantAccountId().is(merchantAccountId);
           search.type().is("sale");

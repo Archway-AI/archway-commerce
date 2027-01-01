@@ -1,7 +1,9 @@
 // GET /feeds/:platform/products.csv|json|jsonl — what Merchant Center, Commerce Manager, and ACP agents fetch. The shop is named by its storefront access token, in the
 // X-Shopify-Storefront-Access-Token header or the `token` query parameter (a scheduled fetch cannot always set headers). The feed holds only what the
 // Storefront API already shows anyone (the same visibility rule, and availability as in stock / limited / out of stock, never a quantity), which is why the storefront token, not an admin credential, opens it.
+import { createHash } from "node:crypto";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
+import { matchesIfNoneMatch } from "../http/compression.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
 import { Hono } from "hono";
 import { resolveByStorefrontToken } from "../shop/resolve.ts";
@@ -31,14 +33,36 @@ export function feedRoutes(db: Db, url: string | (() => string), limiter = makeL
     c.header("Cache-Control", "private, max-age=300");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Content-Type-Options", "nosniff");
+    c.header("Vary", "Accept-Encoding");
+
+    let body: string;
+    let contentType: string;
     if (platform === "acp" && (ext === "jsonl" || ext === "json")) {
       const feed = await acpFeedProducts(db, orgId, storefrontUrl);
-      if (ext === "jsonl") return c.body(toAcpJsonl(feed.products), 200, { "content-type": "application/x-ndjson; charset=utf-8" });
-      return c.body(JSON.stringify(feed), 200, { "content-type": "application/json; charset=utf-8" });
+      if (ext === "jsonl") {
+        body = toAcpJsonl(feed.products);
+        contentType = "application/x-ndjson; charset=utf-8";
+      } else {
+        body = JSON.stringify(feed);
+        contentType = "application/json; charset=utf-8";
+      }
+    } else {
+      const rows = await feedRows(db, orgId, { storefrontUrl, platform: platform as Platform });
+      if (ext === "json") {
+        body = toJson(rows);
+        contentType = "application/json; charset=utf-8";
+      } else {
+        body = toCsv(rows, platform as Platform);
+        contentType = "text/csv; charset=utf-8";
+      }
     }
-    const rows = await feedRows(db, orgId, { storefrontUrl, platform: platform as Platform });
-    if (ext === "json") return c.body(toJson(rows), 200, { "content-type": "application/json; charset=utf-8" });
-    return c.body(toCsv(rows, platform as Platform), 200, { "content-type": "text/csv; charset=utf-8" });
+
+    const etag = `"${createHash("sha256").update(body, "utf8").digest("hex").slice(0, 32)}"`;
+    c.header("ETag", etag);
+    if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
+      return c.body(null, 304);
+    }
+    return c.body(body, 200, { "content-type": contentType });
   });
   return app;
 }

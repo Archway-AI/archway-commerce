@@ -14,6 +14,7 @@ import { personOnly, requirePerson } from "../governance/person-only.ts";
 import { principalIdOf } from "../governance/port.ts";
 import type { Executors } from "../governance/run.ts";
 import { acceptanceRateBps, effectiveFeeBps } from "../money/acceptance.ts";
+import { assertExperimentalProviderAllowed, effectiveExperimentalEnv, withExperimentalEnv } from "./experimental.ts";
 import { invalidatePaymentRoutes } from "./events.ts";
 import type { PaymentProviderId } from "./port.ts";
 
@@ -99,49 +100,64 @@ function activeTargets(db: Queryable, orgId: string) {
     .orderBy(merchants.paymentProvider, merchants.externalRef);
 }
 
-export const routingExecutors: Executors = {
-  "cm.payments.create_routing_rule": personOnly("create a payment routing rule", async ({ db, orgId, requester }, params) => {
-    const { alternatives, ...rule } = readRule(params.body);
-    const id = randomUUIDv7();
-    try {
-      await withTx(db, async tx => {
-        const active = await activeTargets(tx, orgId);
-        const modes = [rule, ...alternatives].map(target => {
-          const mid = active.find(t => t.merchantAccountId === target.merchantAccountId);
-          if (!mid || mid.paymentProvider !== target.paymentProvider || mid.providerAccountId !== target.providerAccountId) {
-            throw new UserError(409, "Choose an active merchant account accepting payments for this shop");
-          }
-          return mid.live;
+function assertRoutingTargetsAllowed(
+  rule: { paymentProvider: PaymentProviderId; alternatives: readonly { paymentProvider: PaymentProviderId }[] },
+  env?: NodeJS.ProcessEnv,
+) {
+  assertExperimentalProviderAllowed(rule.paymentProvider, "paymentProvider", env);
+  rule.alternatives.forEach((alt, i) =>
+    assertExperimentalProviderAllowed(alt.paymentProvider, `fallbacks[${i}].paymentProvider`, env),
+  );
+}
+
+export function routingExecutorsFor(env?: NodeJS.ProcessEnv): Executors {
+  return {
+    "cm.payments.create_routing_rule": personOnly("create a payment routing rule", async ({ db, orgId, requester }, params) => {
+      const { alternatives, ...rule } = readRule(params.body);
+      assertRoutingTargetsAllowed({ paymentProvider: rule.paymentProvider, alternatives }, effectiveExperimentalEnv(env));
+      const id = randomUUIDv7();
+      try {
+        await withTx(db, async tx => {
+          const active = await activeTargets(tx, orgId);
+          const modes = [rule, ...alternatives].map(target => {
+            const mid = active.find(t => t.merchantAccountId === target.merchantAccountId);
+            if (!mid || mid.paymentProvider !== target.paymentProvider || mid.providerAccountId !== target.providerAccountId) {
+              throw new UserError(409, "Choose an active merchant account accepting payments for this shop");
+            }
+            return mid.live;
+          });
+          if (new Set(modes).size > 1) throw new UserError(400, "All routing targets must be in the same mode");
+          await tx.insert(rules).values({ orgId, id, ...rule, createdBy: principalIdOf(requester) });
+          if (alternatives.length) await tx.insert(fallbacks).values(alternatives.map(target => ({ orgId, ruleId: id, ...target })));
         });
-        if (new Set(modes).size > 1) throw new UserError(400, "All routing targets must be in the same mode");
-        await tx.insert(rules).values({ orgId, id, ...rule, createdBy: principalIdOf(requester) });
-        if (alternatives.length) await tx.insert(fallbacks).values(alternatives.map(target => ({ orgId, ruleId: id, ...target })));
-      });
-    } catch (error) {
-      const pg = pgError(error);
-      if (pg?.constraint === "cm__payment_routing_rules_priority_ux") throw new UserError(409, "This priority is already in use", { field: "priority" });
-      if (pg?.code === CHECK_VIOLATION && (
-        pg.constraint === "cm_payment_routing_rules_cap" || pg.constraint === "cm__payment_routing_rules_cap" ||
-        ("message" in pg && typeof pg.message === "string" && /\b(?:50 active|max 50) routing rules\b/i.test(pg.message))
-      )) {
-        throw new UserError(409, "A shop can have at most 50 active routing rules");
+      } catch (error) {
+        const pg = pgError(error);
+        if (pg?.constraint === "cm__payment_routing_rules_priority_ux") throw new UserError(409, "This priority is already in use", { field: "priority" });
+        if (pg?.code === CHECK_VIOLATION && (
+          pg.constraint === "cm_payment_routing_rules_cap" || pg.constraint === "cm__payment_routing_rules_cap" ||
+          ("message" in pg && typeof pg.message === "string" && /\b(?:50 active|max 50) routing rules\b/i.test(pg.message))
+        )) {
+          throw new UserError(409, "A shop can have at most 50 active routing rules");
+        }
+        throw error;
       }
-      throw error;
-    }
-    invalidatePaymentRoutes(orgId);
-    return { status: 201, body: { id } };
-  }),
-  "cm.payments.retire_routing_rule": personOnly("retire a payment routing rule", async ({ db, orgId }, params) => {
-    const id = uuid(params.ruleId, "ruleId");
-    await withTx(db, async tx => {
-      const [retired] = await tx.update(rules).set({ retiredAt: sql`now()` })
-        .where(and(eq(rules.orgId, orgId), eq(rules.id, id), isNull(rules.retiredAt))).returning({ id: rules.id });
-      if (!retired) throw new UserError(409, "No active routing rule with this ID");
-    });
-    invalidatePaymentRoutes(orgId);
-    return { status: 200, body: { id } };
-  }),
-};
+      invalidatePaymentRoutes(orgId);
+      return { status: 201, body: { id } };
+    }),
+    "cm.payments.retire_routing_rule": personOnly("retire a payment routing rule", async ({ db, orgId }, params) => {
+      const id = uuid(params.ruleId, "ruleId");
+      await withTx(db, async tx => {
+        const [retired] = await tx.update(rules).set({ retiredAt: sql`now()` })
+          .where(and(eq(rules.orgId, orgId), eq(rules.id, id), isNull(rules.retiredAt))).returning({ id: rules.id });
+        if (!retired) throw new UserError(409, "No active routing rule with this ID");
+      });
+      invalidatePaymentRoutes(orgId);
+      return { status: 200, body: { id } };
+    }),
+  };
+}
+
+export const routingExecutors: Executors = routingExecutorsFor();
 
 function pageNumber(raw: string | undefined, field: string, min: number, max: number, fallback: number) {
   if (raw === undefined) return fallback;
@@ -152,11 +168,15 @@ function pageNumber(raw: string | undefined, field: string, min: number, max: nu
 
 export function registerRoutingRoutes(app: Hono, kit: AdminKit) {
   const path = `${kit.org}/payments/routing-rules`;
-  app.post(path, kit.write("cm.payments.create_routing_rule", async (_orgId, body, c) => {
-    requirePerson(credentialOf(c).actor, "create a payment routing rule");
-    readRule(body);
-    return { body };
-  }));
+  app.post(
+    path,
+    (_c, next) => withExperimentalEnv(kit.connectEnv, next),
+    kit.write("cm.payments.create_routing_rule", async (_orgId, body, c) => {
+      requirePerson(credentialOf(c).actor, "create a payment routing rule");
+      assertRoutingTargetsAllowed(readRule(body), kit.connectEnv);
+      return { body };
+    }),
+  );
   app.post(`${path}/:ruleId/retire`, kit.write("cm.payments.retire_routing_rule", async (_orgId, body, c) => {
     requirePerson(credentialOf(c).actor, "retire a payment routing rule");
     assertKnownKeys(body, []);

@@ -5,7 +5,7 @@ import { FulfillmentOrderCards } from "./fulfillment-orders.tsx";
 
 /**
  * The fulfilment cards of an order: one per location that ships part of it, with its holds, shipments and tracking.
- * Reuses fulfillmentOrders, fulfillments, and locations already loaded by OrderDetailPage when passed (saving 3 redundant engine requests).
+ * Reuse embedded shipments when their histories are complete, including empty histories.
  */
 export async function FulfillmentSection({
   session,
@@ -22,13 +22,14 @@ export async function FulfillmentSection({
   initialFulfillments?: FulfillmentView[] | undefined;
   initialLocations?: LocationOption[] | undefined;
 }) {
+  const needsEvents = !initialFulfillments || initialFulfillments.some((f) => f.status !== "cancelled" && f.events === undefined);
   const [fosRes, fulfillmentsRes, locationsRes, servicesRes] = await Promise.all([
     initialFulfillmentOrders !== undefined
       ? Promise.resolve({ ok: true as const, status: 200, data: { fulfillmentOrders: initialFulfillmentOrders } })
       : engineOrgFetch<{ fulfillmentOrders: FulfillmentOrderView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillment-orders`),
-    initialFulfillments !== undefined
-      ? Promise.resolve({ ok: true as const, status: 200, data: { fulfillments: initialFulfillments } })
-      : engineOrgFetch<{ fulfillments: FulfillmentView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillments`),
+    needsEvents
+      ? engineOrgFetch<{ fulfillments: FulfillmentView[] }>(session, `/orders/${encodeURIComponent(orderId)}/fulfillments?includeEvents=true`)
+      : null,
     initialLocations !== undefined
       ? Promise.resolve({ ok: true as const, status: 200, data: { locations: initialLocations } })
       : engineOrgFetch<{ locations: LocationOption[] }>(session, "/locations"),
@@ -41,9 +42,11 @@ export async function FulfillmentSection({
       </div>
     );
   }
-  const fulfillments = fulfillmentsRes.ok ? fulfillmentsRes.data.fulfillments.filter((f) => f.status !== "cancelled") : [];
+  const shipments = fulfillmentsRes?.ok ? fulfillmentsRes.data.fulfillments : initialFulfillments ?? [];
+  const fulfillments = shipments.filter((f) => f.status !== "cancelled");
   const withEvents = await Promise.all(
     fulfillments.map(async (f) => {
+      if (f.events !== undefined) return f;
       const res = await engineOrgFetch<{ events: ShipmentEventView[] }>(session, `/fulfillments/${encodeURIComponent(f.id)}/events`);
       return { ...f, events: res.ok ? res.data.events : [] };
     }),

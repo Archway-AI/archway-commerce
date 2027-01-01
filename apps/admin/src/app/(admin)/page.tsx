@@ -1,5 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { Suspense } from "react";
+import { CardSkeleton } from "../../components/card-skeleton.tsx";
+import type { SessionData } from "../../lib/session.ts";
 import { HomeSetupCollapsedPill, HomeSetupGuide } from "../../components/home-setup-guide.tsx";
 import { Page } from "../../components/page.tsx";
 import { Card, EmptyState, StatCard, StatusBadge, approvalTone, financialTone } from "../../components/ui.tsx";
@@ -67,19 +70,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
     totalOrdersCount,
     forceInspect: forceInspectSetup,
   });
-  const guideReads = guideMode === "expanded" ? setupGuideReads(principal.role, principal.scopes) : { products: false, payments: false };
-  const [productsRes, paymentsRes] = await Promise.all([
-    guideReads.products ? engineOrgFetch<ProductListResponse>(session, "/products?first=1&status=active") : Promise.resolve(null),
-    guideReads.payments ? engineOrgFetch<PaymentsView>(session, "/payments") : Promise.resolve(null),
-  ]);
-  const setupGuide = guideMode === "expanded"
-    ? buildSetupGuide({
-        role: principal.role,
-        scopes: principal.scopes,
-        activeProductsCount: productsRes?.ok ? productsRes.data.products.length : null,
-        payments: paymentsRes?.ok ? paymentsRes.data : null,
-      })
-    : null;
+  const failedRead = [overviewRes, recentRes, approvalsRes, metricsRes].find((result) => !result.ok);
   const homeHref = (opts: { rangeKey?: keyof typeof HOME_RANGES; setup?: boolean }) => {
     const q = new URLSearchParams();
     const r = opts.rangeKey ?? range.key;
@@ -107,18 +98,16 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         )}
       </div>
 
-      {(!overviewRes.ok || !approvalsRes.ok) && (
+      {failedRead && (
         <div role="alert" className="banner banner-err mb-6">
-          Could not load some dashboard metrics from the engine: {!overviewRes.ok ? overviewRes.error : !approvalsRes.ok ? approvalsRes.error : ""}
+          Could not load some dashboard data: {failedRead.error}
         </div>
       )}
 
-      {setupGuide?.visible && (
-        <HomeSetupGuide
-          guide={setupGuide}
-          forceInspect={forceInspectSetup}
-          dismissHref={homeHref({ setup: false })}
-        />
+      {guideMode === "expanded" && (
+        <Suspense fallback={<CardSkeleton label="Loading setup guide" />}>
+          <SetupGuide session={session} forceInspect={forceInspectSetup} dismissHref={homeHref({ setup: false })} />
+        </Suspense>
       )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -178,7 +167,9 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
             </Link>
           }
         >
-          {recentOrders.length === 0 ? (
+          {!recentRes.ok ? (
+            <p className="text-sm text-muted">Recent orders are unavailable. Refresh to try again.</p>
+          ) : recentOrders.length === 0 ? (
             <EmptyState
               title="No orders yet"
               description="Completed checkouts will appear here automatically."
@@ -213,4 +204,20 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
       </div>
     </Page>
   );
+}
+
+async function SetupGuide({ session, forceInspect, dismissHref }: { session: SessionData; forceInspect: boolean; dismissHref: string }) {
+  const { role, scopes } = session.principal;
+  const reads = setupGuideReads(role, scopes);
+  const [productsRes, paymentsRes] = await Promise.all([
+    reads.products ? engineOrgFetch<ProductListResponse>(session, "/products?first=1&status=active") : null,
+    reads.payments ? engineOrgFetch<PaymentsView>(session, "/payments") : null,
+  ]);
+  const guide = buildSetupGuide({
+    role,
+    scopes,
+    activeProductsCount: productsRes?.ok ? productsRes.data.products.length : null,
+    payments: paymentsRes?.ok ? paymentsRes.data : null,
+  });
+  return guide.visible ? <HomeSetupGuide guide={guide} forceInspect={forceInspect} dismissHref={dismissHref} /> : null;
 }

@@ -8,7 +8,7 @@ import { createApp as createOAuthApp } from "../apps/store.ts";
 import { withTx } from "../db/client.ts";
 import { createApp } from "../server.ts";
 import { FakeStripe, fakeDeps, seedShop, testDatabase } from "../checkout/test-support.ts";
-import { createKey, personForSignIn, revokeKey } from "../governance/keys.ts";
+import { createKey, personById, personForSignIn, revokeKey, ROLE_PRESETS } from "../governance/keys.ts";
 import { MAX_LIVE_SIGN_OUTS_PER_ACTOR } from "../governance/session-revocations.ts";
 import type { PersonKey } from "../governance/keys.ts";
 import { orderPageRoutes } from "./page-routes.ts";
@@ -312,4 +312,37 @@ test("a staff sign-in cannot issue a cookie for another domain or a disabled sho
   const disabled = await signIn(staff.key);
   assert.equal(disabled.status, 401);
   assert.deepEqual(cookies(disabled), []);
+});
+
+test("a scoped staff key (catalog_manager) cannot sign in or read /admin/orders, and downgrading an active staff key to scoped ends its session", async () => {
+  const { signIn, app, clock } = setup();
+  const catalog = await createKey(t.db, {
+    orgId: ORG,
+    kind: "person",
+    role: "staff",
+    display: "Catalog Manager",
+    access: { permissionMode: "scoped", scopes: ROLE_PRESETS.catalog_manager.scopes },
+  });
+  assert.equal(await personForSignIn(t.db, catalog.key), null);
+  const res = await signIn(catalog.key);
+  assert.equal(res.status, 401);
+  assert.deepEqual(cookies(res), []);
+
+  const catalogPerson = (await personById(t.db, ORG, catalog.id))!;
+  assert.equal(catalogPerson.permissionMode, "scoped");
+  const forgedCookie = `${COOKIE}=${sessionValue(catalogPerson, clock.now)}`;
+  assert.equal((await app.request("/admin/orders", { headers: { cookie: forgedCookie } })).status, 401);
+  assert.equal((await app.request("/admin/orders/1001", { headers: { cookie: forgedCookie } })).status, 401);
+
+  const downgraded = await createKey(t.db, { orgId: ORG, kind: "person", role: "staff", display: "Downgraded Staff" });
+  const signedInRes = await signIn(downgraded.key);
+  assert.equal(signedInRes.status, 303);
+  const activeCookie = cookies(signedInRes)[0].split(";")[0];
+  assert.equal((await app.request("/admin/orders", { headers: { cookie: activeCookie } })).status, 200);
+  await t.pool.query(
+    "update base.cm__gov_keys set permission_mode = 'scoped', scopes = array['read_products'] where org_id = $1 and id = $2",
+    [ORG, downgraded.id],
+  );
+  assert.equal((await app.request("/admin/orders", { headers: { cookie: activeCookie } })).status, 401);
+  assert.equal((await app.request("/admin/orders/1001", { headers: { cookie: activeCookie } })).status, 401);
 });

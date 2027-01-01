@@ -54,6 +54,7 @@ test("Signifyd approval leaves the Zonos hold in place until the DDP commit allo
   const sig = new FakeSignifyd();
   sig.script.set(order.checkoutId!, "ACCEPT");
   await drainFraudWork(db, orgId, {
+    env: { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" },
     portFor: () => signifydFraudProvider({ apiKey: sig.apiKey, environment: "sandbox", transport: sig.transport }),
   });
   await check(["landed_cost:zonos"], 0);

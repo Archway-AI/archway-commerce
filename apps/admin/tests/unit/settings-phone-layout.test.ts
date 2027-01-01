@@ -90,7 +90,7 @@ function renderTree() {
       consoleSession: null,
       accountName: "Sam Staff",
       storeName: "Fieldwork Goods",
-      storeAction: { label: "Organization & stores", href: "/settings/organization" },
+      storeAction: { label: "General settings", href: "/settings/general" },
       nav: navForRole("owner"),
       signOutAction: "/api/auth/sign-out",
     } as never,

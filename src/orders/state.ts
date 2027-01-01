@@ -62,27 +62,39 @@ export async function lineStates(db: Queryable, orgId: string, orderId: string):
   return (await lineStatesWithReturns(db, orgId, orderId)).states;
 }
 
-// A pending inspection occupies its unit immediately. A final decision replaces
-// that pending quantity, including when warehouse staff add it to stock. The
-// stock counter includes all restocks, even ones predating the disposition log.
-export async function lineInspections(db: Queryable, orgId: string, orderId: string) {
+async function lineInspectionsByOrderIds(db: Queryable, orgId: string, orderIds: readonly string[]) {
+  if (!orderIds.length) return [];
   const nonRestocked = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.dispositionType} <> 'RESTOCKED')`;
   const resolved = sql`sum(${returnDispositions.quantity}) filter (where ${returnDispositions.resolvesDispositionId} is not null)`;
   return db.select({
-    id: returnLines.id, returnId: returnLines.returnId, orderLineId: returnLines.orderLineId,
+    id: returnLines.id, orderId: returnLines.orderId, returnId: returnLines.returnId, orderLineId: returnLines.orderLineId,
     fulfillmentId: returnLines.fulfillmentId, received: returnLines.receivedQuantity, expected: returnLines.quantity,
     quantity: sql<number>`(${returnLines.restockedQuantity} + coalesce(${nonRestocked}, 0) - coalesce(${resolved}, 0))::int`,
   }).from(returnLines).leftJoin(returnDispositions, and(
     eq(returnDispositions.orgId, returnLines.orgId), eq(returnDispositions.returnLineItemId, returnLines.id),
-  )).where(and(eq(returnLines.orgId, orgId), eq(returnLines.orderId, orderId)))
+  )).where(and(eq(returnLines.orgId, orgId), inArray(returnLines.orderId, [...orderIds])))
     .groupBy(returnLines.orgId, returnLines.id);
 }
 
-export async function lineStatesWithReturns(db: Queryable, orgId: string, orderId: string) {
-  const lines = await db.select(orderLineColumns).from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, orderId))).orderBy(asc(orderLines.shopifyLinePosition), asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
-  const done = await db.select({ orderLineId: fulfillmentLines.orderLineId, quantity: sql<number>`sum(${fulfillmentLines.quantity})::int` }).from(fulfillmentLines)
+// A pending inspection occupies its unit immediately. A final decision replaces
+// that pending quantity, including when warehouse staff add it to stock. The
+// stock counter includes all restocks, even ones predating the disposition log.
+export async function lineInspections(db: Queryable, orgId: string, orderId: string) {
+  return (await lineInspectionsByOrderIds(db, orgId, [orderId])).map(({ orderId: _orderId, ...row }) => row);
+}
+
+export async function lineStatesByOrderIds(db: Queryable, orgId: string, orderIds: readonly string[]) {
+  const uniqueIds = [...new Set(orderIds)];
+  const out = new Map<string, { states: LineState[]; disposed: Awaited<ReturnType<typeof lineInspections>> }>();
+  if (!uniqueIds.length) return out;
+  const lines = await db.select(orderLineColumns).from(orderLines)
+    .where(and(eq(orderLines.orgId, orgId), inArray(orderLines.orderId, uniqueIds)))
+    .orderBy(asc(orderLines.shopifyLinePosition), asc(orderLines.productTitle), asc(orderLines.variantTitle), asc(orderLines.id));
+  if (!lines.length) return out;
+  const done = await db.select({ orderLineId: fulfillmentLines.orderLineId, quantity: sql<number>`sum(${fulfillmentLines.quantity})::int` })
+    .from(fulfillmentLines)
     .innerJoin(fulfillments, and(eq(fulfillments.orgId, fulfillmentLines.orgId), eq(fulfillments.id, fulfillmentLines.fulfillmentId)))
-    .where(and(eq(fulfillmentLines.orgId, orgId), eq(fulfillmentLines.orderId, orderId), inArray(fulfillments.status, [...ACTIVE_FULFILLMENT])))
+    .where(and(eq(fulfillmentLines.orgId, orgId), inArray(fulfillmentLines.orderId, uniqueIds), inArray(fulfillments.status, [...ACTIVE_FULFILLMENT])))
     .groupBy(fulfillmentLines.orderLineId);
   // A bank reversal releases money, but stock that was already moved stays moved.
   const applied = sql`exists (select 1 from ${refundPlans} where ${refundPlans.orgId} = ${refundLines.orgId}
@@ -96,16 +108,22 @@ export async function lineStatesWithReturns(db: Queryable, orgId: string, orderI
     refunded: sql<number>`coalesce(sum(${refundLines.quantity}) filter (where ${refunds.status} <> 'failed'), 0)::int`,
   }).from(refundLines)
     .innerJoin(refunds, and(eq(refunds.orgId, refundLines.orgId), eq(refunds.id, refundLines.refundId)))
-    .where(and(eq(refundLines.orgId, orgId), eq(refundLines.orderId, orderId),
+    .where(and(eq(refundLines.orgId, orgId), inArray(refundLines.orderId, uniqueIds),
       inArray(refundLines.restockType, ["CANCEL", "RETURN", "NO_RESTOCK"]),
       sql`(${refunds.status} <> 'failed' or (${refundLines.restockType} <> 'NO_RESTOCK' and ${applied}))`))
     .groupBy(refundLines.orderLineId);
-  const disposed = await lineInspections(db, orgId, orderId);
+  const disposedRows = await lineInspectionsByOrderIds(db, orgId, uniqueIds);
   const byLine = new Map(done.map((d) => [d.orderLineId, d.quantity]));
   const claimsByLine = new Map(claims.map((c) => [c.orderLineId, c]));
   const disposedByLine = new Map<string, number>();
-  for (const row of disposed) disposedByLine.set(row.orderLineId, (disposedByLine.get(row.orderLineId) ?? 0) + row.quantity);
-  const states: LineState[] = lines.map((line) => {
+  const disposedByOrder = new Map<string, Awaited<ReturnType<typeof lineInspections>>>();
+  for (const { orderId, ...row } of disposedRows) {
+    disposedByLine.set(row.orderLineId, (disposedByLine.get(row.orderLineId) ?? 0) + row.quantity);
+    let list = disposedByOrder.get(orderId);
+    if (!list) disposedByOrder.set(orderId, (list = []));
+    list.push(row);
+  }
+  for (const line of lines) {
     const ordered = orderedQuantity(line);
     const fulfilled = byLine.get(line.id) ?? 0;
     const claim = claimsByLine.get(line.id);
@@ -119,13 +137,20 @@ export async function lineStatesWithReturns(db: Queryable, orgId: string, orderI
     const remaining = Math.max(0, ordered - fulfilled - cancelledByRefund);
     const nonFulfillableQuantity = Math.min(Math.max(0, ordered - fulfilled), cancelledByRefund);
     const refundableQuantity = Math.max(0, ordered - refunded);
-    return {
+    const orderId = line.orderId ?? (uniqueIds.length === 1 ? uniqueIds[0] : line.orderId);
+    let entry = out.get(orderId);
+    if (!entry) out.set(orderId, (entry = { states: [], disposed: disposedByOrder.get(orderId) ?? [] }));
+    entry.states.push({
       line, ordered, fulfilled, cancelledByRefund, confirmedCancelled,
       returnedByRefund, noRestockRefunded, refunded, currentQuantity,
       returnable, remaining, nonFulfillableQuantity, refundableQuantity,
-    };
-  });
-  return { states, disposed };
+    });
+  }
+  return out;
+}
+
+export async function lineStatesWithReturns(db: Queryable, orgId: string, orderId: string) {
+  return (await lineStatesByOrderIds(db, orgId, [orderId])).get(orderId) ?? { states: [], disposed: [] };
 }
 
 export async function defaultLocationId(db: Queryable, orgId: string): Promise<string> {

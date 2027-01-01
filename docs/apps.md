@@ -44,11 +44,11 @@ Governed actions an app triggers record the app installation as the actor and, f
 
 ## Supported scopes
 
-The registry lists 184 handles from the access scope index and the [2026-10 purchase order reference](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/inventoryPurchaseOrders). Each has one of three support levels.
+The registry (`src/apps/scopes.ts`) lists 184 handles from the Shopify access scope index and the [2026-10 purchase order reference](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/inventoryPurchaseOrders). Each handle has one of three support levels.
 
-- **api** covers 62 handles. These include the read and write pairs for `products`, `orders`, `order_edits`, `returns`, `customers`, `inventory`, `inventory_transfers`, `inventory_shipments`, `inventory_shipments_received_items`, `markets`, `publications`, `channels` (publication aliases), `locations`, `discounts`, `fulfillments`, `content`, `draft_orders`, `gift_cards`, `legal_policies`, `online_store_navigation`, `online_store_pages`, the three `*_fulfillment_orders` families, `locales`, `metaobject_definitions`, `metaobjects`, `translations`, `own_subscription_contracts` and `purchase_options`, plus `read_all_orders` and `read_inventory_purchase_orders`. A write grant includes read access. The available mutations still depend on the [Admin subset](admin-graphql.md).
-- **webhooks** covers 2 handles for `shipping`. They open the webhook topics of the resource. No GraphQL field checks them yet.
-- **recorded** covers 120 handles, including two retired `price_rules` scopes that new requests cannot use. Developers can declare the remaining handles and merchants can grant them. They appear in `accessScopes` and grant no Admin GraphQL access. Storefront (`unauthenticated_*`) and Customer Account (`customer_*`) scopes belong to this group. Those APIs use their own credentials.
+- **api** covers 81 handles. These include the read and write pairs for `assigned_fulfillment_orders`, `merchant_managed_fulfillment_orders`, `third_party_fulfillment_orders`, `cart_transforms`, `content`, `customers`, `delivery_customizations`, `discounts`, `draft_orders`, `files`, `fulfillments`, `gift_cards`, `inventory`, `inventory_shipments`, `inventory_shipments_received_items`, `inventory_transfers`, `legal_policies`, `locales`, `locations`, `markets`, `metaobject_definitions`, `metaobjects`, `online_store_navigation`, `order_edits`, `orders`, `own_subscription_contracts`, `payment_customizations`, `payment_terms`, `pixels`, `products`, `publications`, `returns`, `shipping`, `translations`, `validations`, and `purchase_options`, plus `read_all_orders`, `read_market_metafields`, `read_customer_payment_methods`, `read_inventory_purchase_orders`, `read_online_store_pages`, `write_online_store_pages`, `read_customer_events`, `read_channels`, and `write_channels`. A write grant includes read access. Available mutations depend on the [Admin subset](admin-graphql.md).
+- **webhooks** covers 0 handles (`read_shipping` and `write_shipping` are now enforced at the `api` level as well).
+- **recorded** covers 103 handles: 74 Admin handles (including 2 retired `price_rules` scopes that new requests cannot use), 13 Storefront (`unauthenticated_*`) handles, and 16 Customer Account (`customer_*`) handles. Developers can declare non-retired handles and merchants can grant them so they appear in `accessScopes`, but they grant zero Admin GraphQL access. Storefront and Customer Account APIs use their own credentials.
 
 `GET /admin/v1/orgs/:orgId/scopes` lists every handle with its support. The admin shows the same list.
 
@@ -64,7 +64,7 @@ Shopify sends `shop/redact` 48 hours after an uninstall (and `customers/redact` 
 
 Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
 
-1. **App tokens work on the Admin GraphQL endpoint, the webhook routes of the REST Admin API (`/admin/api/2026-10/webhooks.json`, `webhooks/count.json`, `webhooks/{id}.json`), `access_scopes.json` and `api_permissions/current.json`.** The rest of Shopify's REST Admin routes are not provided (`/admin/v1/*` is Archway's own API). Reason: Archway has no REST Admin surface to enforce scopes on; the webhook routes are the same subscriptions as the GraphQL ones.
+1. **App tokens work on the Admin GraphQL endpoint (`POST /admin/api/:version/graphql.json`), the minimal shop probe (`GET /admin/api/:version/shop.json`), the webhook routes of the REST Admin API (`/admin/api/:version/webhooks.json`, `webhooks/count.json`, `webhooks/{id}.json`), `access_scopes.json`, and `api_permissions/current.json`, across the rolling `2026-01` to `2026-10` version window (canonical `2026-10`, returning `X-Shopify-API-Version: 2026-10`).** The rest of Shopify's REST Admin routes are not provided (`/admin/v1/*` is Archway's own API). Reason: Archway provides no legacy REST Admin resource surface beyond the shop probe and webhook routes, which map to the same subscriptions as GraphQL.
 2. **`read_marketplace_orders` does not open orders.** Only `read_orders` does. Archway has no marketplace orders.
 3. **`read_customers` gates personal data** (name, email, phone, addresses of a customer and of an order). Shopify gates this by the Protected customer data review, which Archway does not have. The compliance webhooks are the exception: `customers/data_request` carries the customer's email and phone to the address the app named, whatever scopes the app holds, because the shop made the request for that app.
 4. **`Location` opens with `read_locations` or `read_inventory`**, because inventory levels name their location.
@@ -81,7 +81,7 @@ Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
 
 - the shop setting `urls.shopDomain` as a `*.myshopify.com` name and the secret `webhooks.signingKey`;
 - `hostScheme: "http"` and the library's fetch rewritten to the local server (`setAbstractFetchFunc`), because the library always calls `https://<shop>/admin/...`;
-- `apiVersion: ApiVersion.October26` (`2026-10`, the only version Archway answers).
+- `apiVersion: ApiVersion.October26` (`2026-10`, canonical within Archway's rolling `2026-01` to `2026-10` compatibility window in `src/http/api-version.ts`; every supported version is served with `2026-10` behavior and returns `X-Shopify-API-Version: 2026-10`).
 
 ## Departures added after review
 
@@ -96,12 +96,7 @@ Each has a test; the first four are also in `conformance/admin-graphql/run.ts`.
 
 ## Governed actions an app may run
 
-Every write an app makes runs through governance, and `runGoverned` (src/admin-graphql/mutations.ts) first checks `actionNeeds` (src/apps/scopes.ts):
-the Shopify scope that covers the action's area, any one of a list. An area or action the table marks `null` is refused to apps whatever they hold:
-the shop's settings and money setup, keys, imports, agent platforms, saved views, metafields (whose scope depends on the owner resource) and the shop's
-own webhooks. MQ6's actions map to `write_markets` (markets and exchange rates), `write_order_edits` (staged edits and one-step edits), `write_orders`
-(risk, bulk archive), `write_content` or `write_online_store_pages` (articles, blogs, pages, previews) and `write_products` (options, bulk status).
-An app changes only the subscription contracts it owns (next section).
+Every write an app makes runs through governance, and `runGoverned` (`src/admin-graphql/mutations.ts`) first checks `actionNeeds` (`src/apps/scopes.ts`) for the Shopify scope that covers the action's area. An area or action the table marks `null` is refused to apps regardless of granted scopes: shop settings and money setup, keys, imports, agent platforms, saved views, metafields (whose scope depends on the owner resource), and the shop's own webhooks. Market, order edit, order risk/archive, content, and product catalog actions map to `write_markets` (markets and exchange rates), `write_order_edits` (staged edits and one-step edits), `write_orders` (risk, bulk archive), `write_content` or `write_online_store_pages` (articles, blogs, pages, previews), and `write_products` (options, bulk status). An app changes only the subscription contracts it owns (next section).
 
 ### Subscription contracts an app owns (db/0807)
 
@@ -113,7 +108,7 @@ Selling plan groups, subscription contracts and subscription drafts each have an
 - **Reads.** `read_own_subscription_contracts` scopes every Admin GraphQL subscription read (`subscriptionContracts`, `subscriptionContract`, `Customer.subscriptionContracts`, `CustomerPaymentMethod.subscriptionContracts`, `subscriptionBillingAttempts`, `subscriptionBillingAttempt`, `subscriptionBillingCycles`, `subscriptionBillingCycle`, and `subscriptionDraft`) strictly to contracts and drafts the calling app owns. Shop-owned and other apps' contracts return `null` on direct lookup and are omitted from connections and cursors. A draft whose contract is reassigned away from the app is no longer readable by that app. Person and admin credentials still read every contract in the shop.
 - **Ids that name nothing.** A contract or draft id that names no row is treated like another app's row: refused with `INVALID` before anything is submitted.
 
-### Selling plan groups in the Admin GraphQL API (SUB-APP-OWNERSHIP2)
+### Selling plan groups in the Admin GraphQL API
 
 A subscription app makes and manages its selling plan groups with Shopify's operations. Each mutation runs one governed action (`cm.selling_plan_group.create`, `.update` or `.delete`), so the shop's policy applies. By default these actions are level 1: an app's request waits for a person to approve it, and the group is still the app's once it runs.
 
@@ -131,37 +126,48 @@ A subscription app makes and manages its selling plan groups with Shopify's oper
 - **What a group holds.** A group has a name, option names, plans, and the products and variants it is offered on. The `merchantCode` field is answered with the name; a `merchantCode` input is refused with `INVALID`, since Archway does not store one. A plan bills and delivers on one recurring interval, which must be the same for both. It has at most one fixed pricing policy: `PERCENTAGE` (a whole percentage), `FIXED_AMOUNT` or `PRICE`, in the shop's currency. Archway refuses, rather than drops, what it cannot store. That includes a group `description`, `position` or `merchantCode`, a plan `position` (plans keep the order they are given in), fixed billing or delivery, anchors, minimum and maximum cycles, a delivery cutoff, recurring pricing policies, plan metafields and inventory policies, and a category other than `SUBSCRIPTION`. `sellingPlansToUpdate` and `sellingPlansToDelete` name plans by id. Plans the input does not name are kept. An input the action would refuse (a name or label over 255 characters, more than 3 options or 31 plans, option values that do not match the group's options, two plans with the same name or option values, an interval count over 365, a percentage outside 0 to 100) is refused at once with its `userErrors`, and no approval request is stored.
 - **Not in the subset.** `SellingPlanGroup.description`, `position`, `summary` and `translations`; `SellingPlan` metafields, inventory policy and translations.
 
-`cm.tags.bulk_update` needs the scope of the resource it tags. src/apps/mq7a-scopes-topics.test.ts pins the table against every governed action.
+`cm.tags.bulk_update` needs the scope of the resource it tags. Automated scope tests verify the scope mapping against every governed action.
 
 ## GitHub-repo apps (`archway.app.v1`)
 
-In addition to Shopify OAuth apps, a shop owner can install, upgrade, and uninstall apps directly from a GitHub repository or HTTPS manifest URL — with no centralized marketplace or partner review required (`db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-resolver.ts`, `src/apps/source-install.ts`).
+In addition to Shopify OAuth apps, a shop owner can install, upgrade, and uninstall apps directly from a GitHub repository or HTTPS manifest URL, with no centralized marketplace or partner review required (`db/0900_github_source_apps.sql`, `src/apps/manifest.ts`, `src/apps/source-resolver.ts`, `src/apps/source-install.ts`).
 
 ### Supported source specifiers
 
 | Form | Example |
 | --- | --- |
-| GitHub shorthand | `Archway-AI/archway-growth-kit@main#examples/app-starters/function` |
-| Explicit `github:` prefix | `github:owner/repo@v1.0.0#apps/my-app` |
+| GitHub shorthand (`owner/repo[/subpath][@ref]`) | `Archway-AI/archway-growth-kit/examples/app-starters/function@main` |
+| Explicit `github:` prefix | `github:owner/repo/apps/my-app@v1.0.0` |
 | GitHub web URL (repo root or monorepo subpath) | `https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function` |
-| Direct manifest URL | `https://example.com/apps/my-app/archway.app.json` (HTTPS required outside dev) |
+| Direct manifest URL | `https://example.com/apps/my-app/archway-app.json` (HTTPS required outside dev) |
 
-GitHub sources resolve the requested branch or tag to its exact 40-character commit SHA before downloading `archway.app.json` and any referenced Wasm or pixel assets, preventing mid-install ref drift.
+GitHub sources resolve the requested branch or tag to its exact 40-character commit SHA before downloading `archway-app.json` and any referenced Wasm or pixel assets, preventing mid-install ref drift.
 
-### Manifest contract (`archway.app.json`)
+### Manifest contract (`archway-app.json`)
 
-An app declares `schema: "archway.app.v1"`, `slug`, `name`, `version`, an optional `console` surface (`group`, `storeScope`, `studioUrl`, `redirectUris`, `allowedRoles`), and one or more host extension entries under `extensions`.
+An app declares `schema: "archway.app.v1"`, `slug`, `name`, `version`, `description`, `developer`, an optional `console` surface (`group`, `storeScope`, `studioUrl`, `redirectUris`, `allowedRoles`), and one or more host extension entries under `extends`.
 
-Under `extensions.commerce`, an app can bundle:
+Under `extends.commerce`, an app can bundle:
 
 - **`oauth`**: `appUrl`, `redirectUrls`, `complianceUrls`, and Shopify-compatible `scopes`.
 - **`webhooks`**: `{ topic, path }` subscriptions registered for the app.
-- **`functions`**: WASI preview1 Wasm modules across all four supported targets (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `purchase.delivery-customization.run`, `purchase.payment-customization.run`), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`.
+- **`functions`**: WASI preview1 Wasm modules across all 8 target IDs in `src/functions/targets.ts` (`cart.lines.discounts.generate.run`, `cart.delivery-options.discounts.generate.run`, `cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, `purchase.delivery-customization.run`, `cart.payment-methods.transform.run`, and `purchase.payment-customization.run`, where the two `purchase.*` entries are legacy aliases), each pinned with a verified `sha256` digest, `inputQuery`, and optional `defaultConfiguration`. The 4 app-bound targets (`cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`) start disabled until registered.
 - **`checkoutBlocks`**: checkout UI block manifests registered for the shop.
-- **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`.
+- **`pixels`**: sandboxed browser pixel source files, each verified against its declared `sha256` digest, `allowedDomains`, and `cookieNames`. See [docs/custom-pixels.md](custom-pixels.md) for the checkout sandbox contract and storefront pre-checkout bridge.
 - **`metafields`**: metafield definitions (`ownerType`, `key`, `type`, `name`, `storefrontAccess`).
 
 Cross-estate manifests can also declare optional or required capabilities for `subscriptions`, `convert`, `campaigns`, `reviews`, `helpdesk`, `connections`, `attribution`, `flows`, `action-ledger`, and `agent` (MCP URL + skills).
+
+### Inspect from the command line
+
+`pnpm archway app inspect` calls `POST /apps/inspect-source` and prints the pinned commit, whether the app is installable, its outbound hosts, resources, blockers and warnings. Nothing is installed. It reads the owner key from `--token`, `ARCHWAY_OWNER_KEY`, `ARCHWAY_ADMIN_KEY`, or `ARCHWAY_ADMIN_TOKEN`. `--api-url` defaults to `ARCHWAY_API_URL` or `http://127.0.0.1:4318`, and `--org-id` defaults to `ARCHWAY_ORG_ID`, `ARCHWAY_ADMIN_TOKEN_ORG`, or the demo shop (`00000000-0000-4000-8000-000000000001`). Add `--json` for the raw plan.
+
+```sh
+ARCHWAY_OWNER_KEY=<cmk_...> pnpm archway app inspect \
+  https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters/function \
+  --api-url http://127.0.0.1:4318 \
+  --org-id 00000000-0000-4000-8000-000000000001
+```
 
 ### Install, upgrade, and uninstall routes
 
@@ -176,12 +182,11 @@ All four routes live under `/admin/v1/orgs/:orgId` and require a real shop owner
 
 ### Scaffold and local shadow sync
 
-Use [`@archwayai/app-cli`](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli) and the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
+Run [`@archwayai/app-cli`](https://www.npmjs.com/package/@archwayai/app-cli) directly from npm ([source](https://github.com/Archway-AI/archway-growth-kit/tree/main/packages/app-cli)) alongside the public starters in [`Archway-AI/archway-growth-kit/examples/app-starters`](https://github.com/Archway-AI/archway-growth-kit/tree/main/examples/app-starters):
 
 ```sh
-# From a clone of Archway-AI/archway-growth-kit (or `npx @archwayai/app-cli` once published on npm)
-pnpm --filter @archwayai/app-cli exec archway-app init my-app --template function
-pnpm --filter @archwayai/app-cli exec archway-app validate ./my-app
-pnpm --filter @archwayai/app-cli exec archway-app plan ./my-app
+npx @archwayai/app-cli init my-archway-app --template function
+npx @archwayai/app-cli validate ./my-archway-app
+npx @archwayai/app-cli plan ./my-archway-app
 ```
 

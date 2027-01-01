@@ -313,8 +313,12 @@ export function oauthRoutes(db: Db, deps: CustomerDeps, limiter = makeLimiter): 
     const client = await resolveByOAuthClient(db, clientId);
     const authenticated = client && (client.clientSecretSha256 === null || (secret !== undefined && safeEqual(sha256(secret), client.clientSecretSha256)));
     if (!client || !authenticated) {
+      const wait = await clientRetryAfter(c, failures);
+      if (wait) return throttled(c, wait);
       return c.json({ error: "invalid_client" }, 401, { "Cache-Control": "no-store", Pragma: "no-cache", "WWW-Authenticate": 'Basic realm="customer-account"' });
     }
+    const wait = await clientRetryAfter(c, client.clientSecretSha256 === null ? publicClients : confidential, `${client.orgId}:${client.id}`);
+    if (wait) return throttled(c, wait);
     if (c.req.param("shopId") !== shopNumber(client.orgId)) return oauthError(c, 400, "invalid_request", "this client belongs to another shop number");
     if (!form.token) return oauthError(c, 400, "invalid_request", "token is required");
     await withTx(db, async (tx) => {

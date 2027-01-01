@@ -11,6 +11,7 @@ import type { BraintreeCredentials } from "../payments/braintree-sdk.ts";
 import { and, eq } from "drizzle-orm";
 import { paymentAccounts as accounts, paymentMerchantAccounts as merchants } from "../db/schema.ts";
 import type { Db } from "../db/client.ts";
+import { areExperimentalAdaptersEnabled, isExperimentalProvider } from "../payments/experimental.ts";
 import { isLivePaymentsAllowed, type Route, type PaymentGatewayPort } from "../payments/port.ts";
 import { adyenGateway, type AdyenGatewayOptions } from "../payments/adyen-adapter.ts";
 import { fakeStripeOrigin } from "../checkout/fake-stripe-lock.ts";
@@ -53,6 +54,7 @@ export type AdyenShopConfig = Readonly<{
  * valid live endpoint prefix and only where live payments are allowed. Anything partial or mixed is no account at all (undefined).
  */
 export function adyenConfig(settings: ShopSettings, env: NodeJS.ProcessEnv = process.env): AdyenShopConfig | undefined {
+  if (!areExperimentalAdaptersEnabled(env)) return undefined;
   const { merchantAccount, clientKey, apiKey, hmacKey, environment, livePrefix } = settings.adyen;
   if (!merchantAccount || !clientKey || !apiKey || !hmacKey || (environment !== "test" && environment !== "live")) return undefined;
   const live = environment === "live";
@@ -62,6 +64,7 @@ export function adyenConfig(settings: ShopSettings, env: NodeJS.ProcessEnv = pro
 }
 
 function accountMode(provider: "nmi" | "authorizenet", settings: ShopSettings, env: NodeJS.ProcessEnv) {
+  if (!areExperimentalAdaptersEnabled(env)) return;
   const { environment } = settings[provider];
   if (environment !== "sandbox" && environment !== "production") return;
   const live = environment === "production";
@@ -191,6 +194,7 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
   }
   const scoped = client && routes.some(row => row.authMode === "connect_standard") && !byokOnly
     ? { ...client.stripe, forRoute } : client?.stripe;
+  const experimental = areExperimentalAdaptersEnabled(env);
   const adyen = adyenConfig(settings, env);
   const nmi = nmiConfig(settings, env);
   const authorizenet = authorizeNetConfig(settings, env);
@@ -199,6 +203,7 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
     if (id === "none") return noneTaxProvider;
     if (id === "stripe_tax") return stripeTax;
     if (id !== "avalara" && id !== "anrok") return undefined;
+    if (!experimental) return undefined;
     const { environment } = settings[id];
     if (environment !== "sandbox" && environment !== "production") return undefined;
     if (environment === "production" && env.ARCHWAY_ALLOW_LIVE_PAYMENTS !== "1") return undefined;
@@ -216,6 +221,14 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
   };
   const selected = settings.tax.provider ?? "stripe_tax";
   const tax = taxFor(selected);
+  const makeAdyenGateway = adyen && ((db: Db, route: Route, opts?: AdyenGatewayOptions) => {
+    if (route.live !== adyen.live) throw new Error("Adyen route is in the other mode");
+    const origin = [settings.urls.checkoutUrl, settings.urls.storefrontUrl, settings.urls.publicUrl]
+      .map((u) => { const p = u?.trim() ? URL.parse(u.trim()) : null; return p && (p.protocol === "https:" || (!adyen.live && p.protocol === "http:")) ? p.origin : null; })
+      .find((o): o is string => Boolean(o));
+    return adyenGateway(db, route, { apiKey: adyen.apiKey, merchantAccount: adyen.merchantAccount, environment: adyen.live ? "live" : "test",
+      livePrefix: adyen.livePrefix }, { env, ...(origin ? { mitReturnUrl: `${origin}/checkout/adyen/return` } : {}), ...opts });
+  });
   return {
     hasPayPalAccounts: sellers.length > 0,
     paypal: sdk,
@@ -254,10 +267,10 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
       const { db, route, currency } = binding;
       if (requestedOrgId !== route.orgId) throw new Error("Gateway belongs to a different shop");
       const bound = [...gateways];
-      switch (route.paymentProvider) {
+      if (!isExperimentalProvider(route.paymentProvider) || experimental) switch (route.paymentProvider) {
         case "paypal": {
           const keys = providerFactory.forRoute(route);
-          if (keys) bound.push(createPayPalGateway({ ...route, paymentProvider: "paypal" }, new PayPalClient(keys)));
+          if (keys) bound.push(createPayPalGateway({ ...route, paymentProvider: "paypal" }, new PayPalClient(keys), { db }));
           break;
         }
         case "stripe":
@@ -265,6 +278,9 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
           break;
         case "braintree":
           if (credentials) bound.push(braintreeGateway(db, route, credentials, { env }));
+          break;
+        case "adyen":
+          if (makeAdyenGateway && adyen && route.live === adyen.live) bound.push(makeAdyenGateway(db, route));
           break;
         case "nmi":
           if (nmi && route.live === nmi.live) bound.push(nmiGateway(db, route, { securityKey: nmi.securityKey,
@@ -279,14 +295,7 @@ export function paymentsFromSettings(settings: ShopSettings, env: NodeJS.Process
       return paymentGatewayRegistry(requestedOrgId, bound, env);
     },
     adyen,
-    adyenGateway: adyen && ((db, route, opts) => {
-      if (route.live !== adyen.live) throw new Error("Adyen route is in the other mode");
-      const origin = [settings.urls.checkoutUrl, settings.urls.storefrontUrl, settings.urls.publicUrl]
-        .map((u) => { const p = u?.trim() ? URL.parse(u.trim()) : null; return p && (p.protocol === "https:" || (!adyen.live && p.protocol === "http:")) ? p.origin : null; })
-        .find((o): o is string => Boolean(o));
-      return adyenGateway(db, route, { apiKey: adyen.apiKey, merchantAccount: adyen.merchantAccount, environment: adyen.live ? "live" : "test",
-        livePrefix: adyen.livePrefix }, { env, ...(origin ? { mitReturnUrl: `${origin}/checkout/adyen/return` } : {}), ...opts });
-    }),
+    adyenGateway: makeAdyenGateway,
     stripe: scoped,
     stripeAccount,
     taxStatus: selected === "stripe_tax" ? client?.taxStatus : undefined,

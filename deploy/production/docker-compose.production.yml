@@ -1,7 +1,8 @@
 # Production Docker Compose stack for Archway Commerce (engine, merchant admin, and cron scheduler).
 #
-# Pulls immutable SHA-tagged images built by `.github/workflows/docker-publish.yml`.
-# Connects to external PostgreSQL 18 using a least-privilege NOBYPASSRLS runtime role with FORCE RLS.
+# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.6`, or `sha-<short>`)
+# built by `.github/workflows/docker-publish.yml`. Pin `COMMERCE_IMAGE_TAG` (or `ARCHWAY_IMAGE_TAG`, as in
+# `docker-compose.prebuilt.yml`). Connects to external PostgreSQL 18 using a least-privilege NOBYPASSRLS runtime role with FORCE RLS.
 # Pre-deploy migrations live in `deploy/production/docker-compose.migrate.yml` so runtime secret
 # stores never hold schema-owner credentials.
 #
@@ -12,7 +13,7 @@ name: archway-commerce-prod
 
 services:
   app:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}
+    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
     restart: unless-stopped
     stop_grace_period: 30s
     security_opt:
@@ -23,15 +24,18 @@ services:
     cpus: 1.00
     environment:
       NODE_ENV: production
+      ARCHWAY_ENV: production
       PORT: "4318"
       TRUST_PROXY: ${TRUST_PROXY:-1}
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-}
       DATABASE_URL: ${DATABASE_URL:?required least-privilege runtime DATABASE_URL}
+      ARCHWAY_REQUIRE_TENANT_RLS: "1"
       DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-16}
       ARCHWAY_PG_PGBOUNCER_TRANSACTION: ${ARCHWAY_PG_PGBOUNCER_TRANSACTION:-}
       ARCHWAY_PUBLIC_URL: ${ARCHWAY_PUBLIC_URL:?required canonical HTTPS ARCHWAY_PUBLIC_URL}
       ARCHWAY_STOREFRONT_URL: ${ARCHWAY_STOREFRONT_URL:-}
       STOREFRONT_ORIGIN: ${STOREFRONT_ORIGIN:-}
-      ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: ${ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX:-myarchway.shop}
+      ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX: ${ARCHWAY_CANONICAL_SHOP_DOMAIN_SUFFIX:-myshopify.com}
       ARCHWAY_RESERVED_DOMAIN_SUFFIXES: ${ARCHWAY_RESERVED_DOMAIN_SUFFIXES:-}
       ARCHWAY_SECRETS_KEY: ${ARCHWAY_SECRETS_KEY:?required 32-byte base64 ARCHWAY_SECRETS_KEY}
       ARCHWAY_CUSTOMER_SECRET: ${ARCHWAY_CUSTOMER_SECRET:-}
@@ -41,6 +45,7 @@ services:
       CRON_SECRET: ${CRON_SECRET:?required printable CRON_SECRET}
       ARCHWAY_STOREFRONT_CACHE: ${ARCHWAY_STOREFRONT_CACHE:-1}
       ARCHWAY_ALLOW_LIVE_PAYMENTS: ${ARCHWAY_ALLOW_LIVE_PAYMENTS:-0}
+      ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: ${ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS:-0}
       ARCHWAY_TLS_ASK_TOKEN: ${ARCHWAY_TLS_ASK_TOKEN:-}
       ARCHWAY_MEDIA_ORIGINS: ${ARCHWAY_MEDIA_ORIGINS:-}
       ARCHWAY_MEDIA_STORAGE: ${ARCHWAY_MEDIA_STORAGE:-}
@@ -71,22 +76,36 @@ services:
       ARCHWAY_3DS_GRANT_SECRET: ${ARCHWAY_3DS_GRANT_SECRET:-}
       ARCHWAY_STRIPE_CONNECT_ENABLED: ${ARCHWAY_STRIPE_CONNECT_ENABLED:-}
       STRIPE_CONNECT_REDIRECT_URI: ${STRIPE_CONNECT_REDIRECT_URI:-}
+      STRIPE_CONNECT_APPLE_PAY_DOMAIN_ASSOCIATION: ${STRIPE_CONNECT_APPLE_PAY_DOMAIN_ASSOCIATION:-}
+      STRIPE_CONNECT_WEBHOOK_SECRET: ${STRIPE_CONNECT_WEBHOOK_SECRET:-}
       STRIPE_CONNECT_TEST_CLIENT_ID: ${STRIPE_CONNECT_TEST_CLIENT_ID:-}
       STRIPE_CONNECT_TEST_WEBHOOK_SECRET: ${STRIPE_CONNECT_TEST_WEBHOOK_SECRET:-}
       STRIPE_PLATFORM_TEST_PUBLISHABLE_KEY: ${STRIPE_PLATFORM_TEST_PUBLISHABLE_KEY:-}
       STRIPE_PLATFORM_TEST_SECRET_KEY: ${STRIPE_PLATFORM_TEST_SECRET_KEY:-}
+      STRIPE_CONNECT_LIVE_CLIENT_ID: ${STRIPE_CONNECT_LIVE_CLIENT_ID:-}
+      STRIPE_CONNECT_LIVE_WEBHOOK_SECRET: ${STRIPE_CONNECT_LIVE_WEBHOOK_SECRET:-}
+      STRIPE_PLATFORM_LIVE_PUBLISHABLE_KEY: ${STRIPE_PLATFORM_LIVE_PUBLISHABLE_KEY:-}
+      STRIPE_PLATFORM_LIVE_SECRET_KEY: ${STRIPE_PLATFORM_LIVE_SECRET_KEY:-}
       ARCHWAY_PAYPAL_PARTNER_ENABLED: ${ARCHWAY_PAYPAL_PARTNER_ENABLED:-}
       PAYPAL_PARTNER_BN_CODE: ${PAYPAL_PARTNER_BN_CODE:-}
       PAYPAL_PARTNER_REDIRECT_URI: ${PAYPAL_PARTNER_REDIRECT_URI:-}
+      PAYPAL_PARTNER_TEST_CLIENT_ID: ${PAYPAL_PARTNER_TEST_CLIENT_ID:-}
+      PAYPAL_PARTNER_TEST_CLIENT_SECRET: ${PAYPAL_PARTNER_TEST_CLIENT_SECRET:-}
+      PAYPAL_PARTNER_MERCHANT_ID_TEST: ${PAYPAL_PARTNER_MERCHANT_ID_TEST:-}
+      PAYPAL_PARTNER_WEBHOOK_ID_TEST: ${PAYPAL_PARTNER_WEBHOOK_ID_TEST:-}
+      PAYPAL_PARTNER_LIVE_CLIENT_ID: ${PAYPAL_PARTNER_LIVE_CLIENT_ID:-}
+      PAYPAL_PARTNER_LIVE_CLIENT_SECRET: ${PAYPAL_PARTNER_LIVE_CLIENT_SECRET:-}
+      PAYPAL_PARTNER_MERCHANT_ID_LIVE: ${PAYPAL_PARTNER_MERCHANT_ID_LIVE:-}
+      PAYPAL_PARTNER_WEBHOOK_ID_LIVE: ${PAYPAL_PARTNER_WEBHOOK_ID_LIVE:-}
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-log}
       EMAIL_FROM: ${EMAIL_FROM:-}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-}
-      SMTP_SECURITY: ${SMTP_SECURITY:-}
+      SMTP_SECURITY: ${SMTP_SECURITY:-${SMTP_SECURE:-}}
       SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-${SMTP_PASS:-}}
       ARCHWAY_CONSOLE_OIDC_ENABLED: ${ARCHWAY_CONSOLE_OIDC_ENABLED:-false}
       ARCHWAY_CONSOLE_OIDC_ISSUER: ${ARCHWAY_CONSOLE_OIDC_ISSUER:-}
       ARCHWAY_CONSOLE_OIDC_AUDIENCE: ${ARCHWAY_CONSOLE_OIDC_AUDIENCE:-}
@@ -101,7 +120,7 @@ services:
       - commerce_internal
 
   admin:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}-admin:${COMMERCE_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}
+    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}-admin:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
     depends_on:
       app:
         condition: service_healthy
@@ -115,6 +134,8 @@ services:
     cpus: 0.75
     environment:
       NODE_ENV: production
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-}
       NEXT_TELEMETRY_DISABLED: "1"
       HOSTNAME: "0.0.0.0"
       PORT: "3713"
@@ -138,7 +159,7 @@ services:
       - commerce_internal
 
   cron:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}
+    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
     command: ["node", "scripts/docker-cron.ts"]
     depends_on:
       app:
@@ -153,6 +174,7 @@ services:
     cpus: 0.25
     environment:
       NODE_ENV: production
+      ARCHWAY_ENV: production
       COMMERCE_API_URL: http://app:4318
       CRON_SECRET: ${CRON_SECRET:?required printable CRON_SECRET}
       CRON_TIMEOUT_MS: ${CRON_TIMEOUT_MS:-55000}

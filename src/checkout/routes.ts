@@ -1,6 +1,6 @@
 // Shopper-facing routes: the cart's checkout URL and the Stripe success page.
 import { buyerLinks } from "../digital/store.ts";
-import { braintreeMethods, customizedMethods } from "./payment-methods.ts";
+import { braintreeMethods, customizedMethods, type CheckoutPaymentMethod } from "./payment-methods.ts";
 import { expressCheckout } from "./express.ts";
 import { linePrice, shopperPrices } from "../orders/imported-refunds.ts";
 import { clientRetryAfter, throttled } from "../http/client-limit.ts";
@@ -33,8 +33,8 @@ import { validDeviceData } from "../payments/braintree-sdk.ts";
 import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { logoHosts, notCompletedPage, paidCartPage, refusalPage, unknownSessionPage } from "./pages.ts";
 import type { Brand } from "./pages.ts";
-import { ASSET_PATH, ASSETS, CHECKOUT_MODULE_LINKS, HASHED, isCurrentHash, PIXEL_RUNTIME, providerAdapterUrl, STRIPE_ENTRY } from "./asset-names.ts";
-import type { AssetName, HashedAsset, PaymentProviderId } from "./asset-names.ts";
+import { ASSET_PATH, CHECKOUT_MODULE_LINKS, compressedAsset, PIXEL_RUNTIME, providerAdapterUrl } from "./asset-names.ts";
+import type { PaymentProviderId } from "./asset-names.ts";
 import { adyenCheckoutPurchase } from "../payments/adyen-adapter.ts";
 import { adyenGatewayFor, adyenReturnUrl, adyenRouteOf, confirmAdyen, isCheckoutHandle, type AdyenReturn } from "./adyen.ts";
 import { fakeStripeRoutes } from "./fake-stripe-routes.ts";
@@ -81,6 +81,13 @@ const ADYEN_RETURN_BODY_BYTES = 16 * 1024;
 const REDIRECT_RESULT = /^[\x21-\x7e]{1,12000}$/;
 const SESSION_RESULT = /^[\x21-\x7e]{1,4096}$/;
 
+export function notConfiguredMessage(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.NODE_ENV !== "production" && env.ARCHWAY_ENV === "local") {
+    return "Checkout is not configured on this server. Add Stripe, PayPal, or Braintree test credentials in Merchant Admin under Settings -> Payments, or apply demo gift card DEMO-GIFT-CARD-2026 on a cart under $100 to test a $0 order.";
+  }
+  return "Checkout is not configured on this server.";
+}
+
 /** A Stripe checkout page's payment client: its mode from its publishable key, its grant on its own path, its adapter from the closed registry. */
 export function stripeClient(token: string, publishableKey: string): CheckoutClient {
   return {
@@ -96,6 +103,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   app.route("/", fakeStripeRoutes(deps));
   const limiter = opts.limiter ?? makeLimiter;
   const discounts = limiter({ name: "checkout-discount", max: 30, windowMs: 5 * 60_000 });
+  const consentLimit = limiter({ name: "checkout-consent", max: 60, windowMs: 60_000 });
+  const paymentLimit = limiter({ name: "checkout-payment", max: 60, windowMs: 60_000 });
+  const tipLimit = limiter({ name: "checkout-tip", max: 60, windowMs: 60_000 });
+  const thanksLimit = limiter({ name: "checkout-thanks", max: 60, windowMs: 60_000 });
+  const statusLimit = limiter({ name: "checkout-status", max: 120, windowMs: 60_000 });
   const express = expressCheckout(db, deps, {
     quote: limiter({ name: "checkout-express-quote", max: 60, windowMs: 60_000 }),
     session: limiter({ name: "checkout-express-session", max: 20, windowMs: 60_000 }),
@@ -106,20 +118,26 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   app.post("/checkout/express/quote", c => express.handle(c, "quote"));
   app.post("/checkout/express/session", c => express.handle(c, "session"));
   const reconciler = new StatusReconciler(db, deps, email, opts.reconcile, opts.events);
+  const paypalFunding = (currency: string, paymentMethods: readonly CheckoutPaymentMethod[] | null | undefined) => {
+    const wallets = deps.paypalWallets;
+    const offered = (["paypal", "venmo"] as const).filter(method =>
+      (method !== "venmo" || currency === "USD") && (!wallets?.length || wallets.includes(method)));
+    return customizedMethods(offered, paymentMethods, true, "ACCELERATED_CHECKOUT")
+      .flatMap(method => method === "paypal" ? ["paypal", "paylater"] : ["venmo"]);
+  };
 
   // Current content hashes from asset-names.ts are cached for good. The plain names keep the short
   // cache they had. A hash this release did not make (a page from another release, mid-deploy) gets today's bytes with the short cache, so nothing
   // stale is cached for good. providers/ holds only the adapters the closed registry names; any other name there is a 404.
   app.get(`${ASSET_PATH}/:file{(?:providers/stripe|providers/braintree|providers/braintree-3ds|providers/adyen|providers/paypal|providers/nmi|providers/authorizenet|hosted-card|express-embed|tip|checkout|analytics|fields|thanks|pending|order-status|pixels)(?:\\.[0-9a-f]+)?\\.(?:js|css)}`, (c) => {
     const file = c.req.param("file");
-    const hashed = /^(.+)\.[0-9a-f]{12}\.(js|css)$/.exec(file);
-    const plain = hashed ? `${hashed[1]}.${hashed[2]}` : file;
-    if (hashed && !HASHED.includes(plain as HashedAsset)) return c.notFound();
-    const asset = file === STRIPE_ENTRY.file ? STRIPE_ENTRY : (ASSETS as Record<string, (typeof ASSETS)[AssetName]>)[plain];
+    const asset = compressedAsset(file, c.req.header("accept-encoding"));
     if (!asset) return c.notFound();
-    if (plain === "express-embed.js") c.header("Access-Control-Allow-Origin", "*");
-    c.header("Content-Type", asset.type);
-    c.header("Cache-Control", asset === STRIPE_ENTRY || (hashed && isCurrentHash(plain as HashedAsset, file)) ? "public, max-age=31536000, immutable" : "public, max-age=300");
+    if (asset.plain === "express-embed.js") c.header("Access-Control-Allow-Origin", "*");
+    c.header("Content-Type", asset.contentType);
+    c.header("Cache-Control", asset.cacheControl);
+    c.header("Vary", "Accept-Encoding");
+    if (asset.encoding) c.header("Content-Encoding", asset.encoding);
     c.header("X-Content-Type-Options", "nosniff");
     return c.body(asset.body);
   });
@@ -159,6 +177,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   // it must belong to this cart.
   app.post("/checkouts/cn/:token", async (c) => {
     c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, consentLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
+    if (!isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
+    if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
     const text = await readBoundedText(c.req.raw, PAGE_FORM_BODY_BYTES);
     if (text === null) return c.json({ error: "Request body too large" }, 413);
     const body = parseJson(text) as { sessionId?: unknown; acceptsMarketing?: unknown; phone?: unknown } | null;
@@ -192,6 +215,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   async function paymentRequest(c: Context, confirm: boolean, start = false) {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, paymentLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     if (!isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
     if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
     // Allow JSON escaping of the collector payload only on confirmation.
@@ -217,11 +242,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       if (!confirm) {
         if (Object.keys(body).some(k => !["key", "sessionId", "revision"].includes(k))) return c.json({ error: "Invalid grant request" }, 400);
         const { clientId, live, merchantId } = deps.paypal;
-        const wallets = deps.paypalWallets;
-        const offered = (["paypal", "venmo"] as const).filter(method =>
-          (method !== "venmo" || checkout.currency === "USD") && (!wallets?.length || wallets.includes(method)));
-        const funding = customizedMethods(offered, checkout.paymentSelection?.paymentMethods, true, "ACCELERATED_CHECKOUT")
-          .flatMap(method => method === "paypal" ? ["paypal", "paylater"] : ["venmo"]);
+        const funding = paypalFunding(checkout.currency, checkout.paymentSelection?.paymentMethods);
         return c.json({ provider: "paypal", revision, live, clientId, merchantId, currency: checkout.currency, funding,
           intent: checkout.captureMethod === "automatic" ? "capture" : "authorize" });
       }
@@ -229,8 +250,10 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
           body.orderID !== sessionId || typeof body.email !== "string" || body.email.length > 254 || !isEmail(body.email))
         return c.json({ error: "Invalid payment submission" }, 400);
       const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), sessionId)
-        .catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
-      return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+        .catch(error => error?.reason === "landed_cost_unavailable" ? "stale" : "pending");
+      if (state === "pending") return c.json({ state });
+      if (state === "refused") return c.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, 402);
+      return c.json({ error: "Checkout no longer active" }, 409);
     }
     if (owned.provider === "nmi" || owned.provider === "authorizenet") {
       const { checkout, provider } = owned;
@@ -249,8 +272,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       const token = hostedCredential(provider, body);
       if (!token || typeof body.email !== "string" || body.email.length > 254 || !isEmail(body.email))
         return c.json({ error: "Invalid payment submission" }, 400);
-      const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), token).catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
-      return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+      const state = await confirmHostedCard(db, gateway, checkout, body.email.trim(), token)
+        .catch(error => error?.reason === "landed_cost_unavailable" ? "stale" : "pending");
+      if (state === "pending") return c.json({ state });
+      if (state === "refused") return c.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, 402);
+      return c.json({ error: "Checkout no longer active" }, 409);
     }
     if (confirm && owned.landedCostMode === "ddp" && (owned.provider === "stripe" || owned.provider === "adyen")) {
       const ready = await withTx(db, tx => verifyPrePaymentLandedCost(tx, owned.orgId, owned.id), { orgId: owned.orgId })
@@ -289,8 +315,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const instrument = await verifyInstrument(gateway, checkout, cards, origin, deps.threeDSecureSecret, body.nonce, body)
           .catch(() => undefined);
         if (!instrument) return c.json({ error: "Payment verification failed" }, 409);
-        const state = await confirmBraintree(db, gateway, checkout, body.email.trim(), body.nonce, body.deviceData, instrument).catch(error => error?.reason === "landed_cost_unavailable" ? "refused" : "pending");
-        return state === "pending" ? c.json({ state }) : c.json({ error: "Payment could not be confirmed" }, 409);
+        const state = await confirmBraintree(db, gateway, checkout, body.email.trim(), body.nonce, body.deviceData, instrument)
+          .catch(error => error?.reason === "landed_cost_unavailable" ? "stale" : "pending");
+        if (state === "pending") return c.json({ state });
+        if (state === "refused") return c.json({ code: "payment_declined", error: "Your payment was declined. Try another payment method." }, 402);
+        return c.json({ error: "Checkout no longer active" }, 409);
       }
       const domains = cards.required || !methods.includes("card") ? undefined : await fastlaneDomainsFor(db, checkout.orgId, deps);
       const result = await gateway.clientToken({ sessionId, timeoutMs: GRANT_TIMEOUT_MS, retries: 0, domains });
@@ -299,6 +328,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       if (!current || current.checkout.id !== checkout.id || current.checkout.providerPaymentId || current.checkout.closeRequestedAt ||
           current.checkout.expiresAt <= new Date() || revisionOf(current.checkout) !== revision) return c.json({ error: "Checkout no longer active" }, 409);
       return c.json({ provider: "braintree", clientToken: result.value.clientToken, merchantAccountId: gateway.merchantAccountId, revision,
+        intent: checkout.captureMethod === "automatic" ? "capture" : "authorize",
         ...(domains || body.fastlane === true ? { fastlane: !!domains } : {}),
         ...(methods.includes("venmo") ? { venmo: venmoClientOptions(checkout, result.value.storeInVaultOnSuccess, gateway.venmoProfileId) } : {}) });
     }
@@ -379,6 +409,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
   app.post("/checkouts/cn/:token/adyen-confirm", async (c) => {
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, paymentLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     if (!isAllowedBrowserOrigin(c.req.raw, [deps.checkoutOrigin])) return c.json({ error: "Forbidden" }, 403);
     if ((c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return c.json({ error: "Send JSON" }, 415);
     const text = await readBoundedText(c.req.raw, ADYEN_RETURN_BODY_BYTES);
@@ -464,6 +496,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     }
     let tip: unknown;
     if (c.req.method === "POST") {
+      const wait = await clientRetryAfter(c, tipLimit, deps.paymentsShop);
+      if (wait) return throttled(c, wait);
       // Browsers may send a null Origin on a no-referrer form navigation.
       const sameOriginForm = c.req.header("Origin") === "null" && c.req.header("Sec-Fetch-Site") === "same-origin"
         && c.req.header("Sec-Fetch-Mode") === "navigate";
@@ -486,12 +520,13 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       requestOrigin: requestPublicOrigin(c.req.raw),
       adyenHandle: c.req.query("h") || undefined,
       browserCompleted: (cart) => checkoutDone(c, deps.statusLinkSecret, cart),
+      allowZeroDueWithoutProvider: c.req.method === "GET",
     });
     switch (outcome.kind) {
       case "not_configured": {
         const brand = await requestBrand(c);
         c.header("Content-Security-Policy", plainCsp(brand));
-        return c.html(refusalPage("Checkout is not configured on this server.", deps.storefrontUrl, brand, deps.cartUrl), 503);
+        return c.html(refusalPage(notConfiguredMessage(), deps.storefrontUrl, brand, deps.cartUrl), 503);
       }
       case "refused": {
         const brand = outcome.orgId ? await shopBrand(db, outcome.orgId) : await requestBrand(c);
@@ -518,12 +553,14 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const client = outcome.client ?? stripeClient(c.req.param("token") ?? "", deps.stripePublishableKey!);
         const addressAutocomplete = client.provider === "stripe" && deps.addressAutocomplete;
         const fraudDevice = checkoutFraudDevice(outcome.checkout, { enabled: deps.fraudDevice?.(orgId), live: client.live, key: deps.statusLinkSecret });
-        const paypalVenmo = client.methods?.some(m => m === "paypal" || m === "venmo");
+        const paypalVenmo = client.provider === "paypal"
+          ? paypalFunding(outcome.checkout.currency, outcome.checkout.paymentMethods).includes("venmo")
+          : client.methods?.some(m => m === "paypal" || m === "venmo");
         const fastlane = client.methods?.includes("fastlane");
         const csp = withThemeCsp(checkoutCsp(context.images, { provider: client.provider, live: client.live,
           tipping: outcome.checkout.tipping?.tippingEnabled, fraudDevice, fastlane, paypalVenmo, challengeOrigin: client.threeDSecure?.challengeOrigin, cspNonce: client.cspNonce, expressWallets: client.expressWallets,
           addressAutocomplete: hasAddressElement(outcome.checkout, addressAutocomplete), logoUrl: context.logoUrl }), theme, blocks,
-          origin => checkoutImageAllowed(origin, client.provider, client.provider === "braintree" && (fastlane || paypalVenmo)));
+          origin => checkoutImageAllowed(origin, client.provider, (client.provider === "braintree" && (fastlane || paypalVenmo)) || (client.provider === "paypal" && paypalVenmo)));
         c.header("Content-Security-Policy", pixels ? withPixelFrames(csp) : csp);
         if (client.provider !== "stripe") c.header("Link", CHECKOUT_MODULE_LINKS, { append: true });
         return c.html(checkoutPage({ checkout: outcome.checkout, clientSecret: outcome.clientSecret, sessionId: outcome.sessionId, stripeAccount: client.provider === "stripe" ? deps.stripeAccount : undefined, publishableKey: client.provider === "stripe" ? deps.stripePublishableKey! : "", fakeStripe: client.provider === "stripe" && !!deps.fakeStripeOrigin, storefrontUrl: deps.storefrontUrl, cartUrl: outcome.checkout.cancelUrl ?? deps.cartUrl, context, assumeConsent: deps.assumeConsent, consentMode: deps.consentMode, countries: allowedCountries(outcome.checkout), acceptsMarketing: marketingChoice(outcome.checkout.attributes), emailMarketingEnabled: read.privacy?.checkoutEmailMarketingEnabled ?? true, addressAutocomplete, theme, blocks, pixels, client, fraudDevice }));
@@ -533,7 +570,13 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         if (outcome.commitMs !== undefined) appendServerTiming(c, "order-commit", outcome.commitMs);
         if (outcome.free && email) void deliverEmailsInBackground(db, email);
         if (outcome.free && opts.events) deliverWebhooksInBackground(db, opts.events, outcome.orgId ?? outcome.checkout?.orgId ?? routedShopOf(c.env)?.orgId);
-        return c.redirect(outcome.successUrl ?? outcome.checkout?.successUrl ?? thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId)), 303);
+        return c.redirect(
+          outcome.successUrl ?? outcome.checkout?.successUrl ??
+            (outcome.checkoutHandle
+              ? `${deps.checkoutOrigin}/orders/thanks?checkout_handle=${encodeURIComponent(outcome.checkoutHandle)}`
+              : thanksLink(deps.checkoutOrigin, encodeURIComponent(outcome.sessionId))),
+          303,
+        );
     }
   }
 
@@ -541,6 +584,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     c.header("Cache-Control", "no-store");
     // The session id in this URL is the only key to the order page, so no link on it may pass it on as a referrer.
     c.header("Referrer-Policy", "no-referrer");
+    const wait = await clientRetryAfter(c, thanksLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     const sessionId = c.req.query("session_id");
     // An Adyen checkout's receipt key is its handle (src/checkout/adyen.ts adyenThanksUrl); never both keys at once.
     const handle = c.req.query("checkout_handle");
@@ -591,8 +636,10 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         const pixels = analytics ? pagePixelsFrom(order.orgId, read.pixels, { name: state.shopName ?? "", currencyCode: order.currency }) : null;
         const csp = withThemeCsp(thanksCsp(images, { script: Boolean(analytics || blocks.interactive), connect: Boolean(analytics || blocks.interactive), logoUrl: state.logoUrl }), theme, blocks); // connect: the analytics beacon (collect.ts)
         c.header("Content-Security-Policy", pixels ? withPixelFrames(csp) : csp);
-        const paymentMethod = (!order.paymentProvider || order.paymentProvider === "stripe") && order.capturedMinor > 0n ? await orderPaymentMethod(db, deps.stripe, order) : null;
+        const paymentMethod = order.capturedMinor > 0n || (order.paymentProvider && order.paymentProvider !== "stripe" && order.authorizedMinor > 0n)
+          ? await orderPaymentMethod(db, deps.stripe, order) : null;
         const giftCards = read.giftPayments;
+        const storeCreditMinor = read.storeCreditPaidMinor;
         // A card's full code shows for a day after it was issued, then only its last characters: the page needs no sign-in, and a code is money.
         // A held order shows none: its cards are void until a person releases the hold (src/giftcards/products.ts).
         const purchasedGiftCards = order.holdReason !== null ? [] : read.boughtCards
@@ -605,6 +652,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
         return c.html(thanksPage({
           ...order,
           ...shopperPrices(order),
+          storeCreditMinor,
           purchasedGiftCards,
           downloads: await buyerLinks(db, order, deps.statusLinkSecret, deps.publicUrl),
           refundPending: state.refundPending,
@@ -635,6 +683,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     c.header("Cache-Control", "no-store");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Content-Type-Options", "nosniff");
+    const wait = await clientRetryAfter(c, statusLimit, deps.paymentsShop);
+    if (wait) return throttled(c, wait);
     const sessionId = c.req.query("session_id");
     const handle = c.req.query("checkout_handle");
     const key = handle === undefined ? sessionId : sessionId === undefined ? { checkoutHandle: handle } : undefined;

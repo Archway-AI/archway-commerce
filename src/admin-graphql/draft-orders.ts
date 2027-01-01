@@ -400,6 +400,7 @@ export const draftOrderMutationResolvers = {
   draftOrderBulkRemoveTags: draftBatch("removeTags"),
   draftOrderBulkDelete: draftBatch("delete"),
   draftOrderCalculate: calculate,
+  draftOrderComplete: complete,
   draftOrderCreateFromOrder: mutation("cm.draft_order.create"),
   draftOrderDuplicate: mutation("cm.draft_order.create"),
   draftOrderInvoicePreview: invoicePreview,
@@ -407,6 +408,40 @@ export const draftOrderMutationResolvers = {
   draftOrderUpdate: mutation("cm.draft_order.update"),
   draftOrderDelete: mutation("cm.draft_order.delete"),
 };
+
+async function complete(_parent: unknown, { id, paymentPending }: { id: string; paymentPending?: boolean | null }, ctx: AdminGraphqlCtx) {
+  const field = ["id"];
+  try {
+    const pending = paymentPending ?? false;
+    const graphqlDigest = paramsDigest({ id, paymentPending: pending });
+    const prior = await findPriorGovRequest(ctx, "cm.draft_order.complete");
+    let params: Params;
+    if (prior?.graphqlDigest === graphqlDigest) {
+      params = prior;
+    } else {
+      const draft = await findDraft(ctx, id);
+      if (!draft) throw new UserError(404, "Draft order not found.", { field: "id" });
+      params = {
+        graphqlDigest,
+        id: draft.id,
+        expectedVersion: draft.version,
+        totalMinor: minorAsNumber(draft.totalMinor),
+        currency: draft.currency,
+        paymentPending: pending,
+      };
+    }
+    const ran = await runGoverned(ctx, "cm.draft_order.complete", params, { field });
+    if (!ran.ok) return { draftOrder: null, userErrors: ran.userErrors };
+    ctx.memo.clear();
+    const saved = shownBody(ran.result) as { draftOrder: { id: string } };
+    const draftOrder = await resolveDraftOrderNode(ctx, gid("DraftOrder", saved.draftOrder.id));
+    return { draftOrder, userErrors: [] };
+  } catch (error) {
+    const userErrors = mapWriteError(error, field);
+    if (!userErrors) throw error;
+    return { draftOrder: null, userErrors };
+  }
+}
 
 function requireDraftAccess(ctx: AdminGraphqlCtx) {
   if (!ctx.canReadPii) throw new UserError(403, "Customer data access is required.", { field: "id" });

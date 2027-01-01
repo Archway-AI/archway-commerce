@@ -3,17 +3,22 @@
 // fake Stripe and signed webhook events; the scripts are run against a small stand-in for the browser.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { randomUUIDv7 } from "node:crypto";
+import { randomUUID, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import { eq } from "drizzle-orm";
-import { inventoryLevels, media, products, shopPolicies } from "../db/schema.ts";
+import { and, eq } from "drizzle-orm";
+import { writeCart } from "../cart/cart.ts";
+import { postEntryIn } from "../customer/store-credit.ts";
+import { issueTokens } from "../customer/store.ts";
+import { withTx } from "../db/client.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { carts, checkouts, customerAccountClients, customers, inventoryLevels, media, orders, products, shopPolicies, storeCreditHolds } from "../db/schema.ts";
 import type { EmailDeps } from "../email/config.ts";
 import { shopContactAddress, wouldSendTo } from "../email/config.ts";
 import { setLogSink } from "../ops/log.ts";
 import { FakeStripe, beginCheckout, chargeObject, deliver, fakeDeps, seedShop, sessionObject, stripeEvent, testApp, testDatabase } from "./test-support.ts";
 import type { Shop } from "./test-support.ts";
 import { describePaymentMethod } from "./payment-method.ts";
-import { GAVE_UP, PENDING, thanksPage } from "./thanks-page.ts";
+import { GAVE_UP, PENDING, thanksLead, thanksPage } from "./thanks-page.ts";
 import type { ThanksOrder } from "./thanks-page.ts";
 import { mailingAddress } from "../orders/address.ts";
 
@@ -296,6 +301,60 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
       assert.ok(!/thanks\.js|data-analytics/.test(html), "no completion event for an order still waiting for its payment");
       assert.ok(!/script-src/.test(res.headers.get("content-security-policy") ?? ""));
     });
+
+    test("derives store credit from succeeded payment transactions so a released hold shows the real card charge", async () => {
+      let scLegacy = 900_000n;
+      const openWithStoreCredit = async (email: string) => {
+        const customerId = randomUUIDv7();
+        const clientId = `thanks-sc-${randomUUID()}`;
+        await withTx(t.db, async (tx) => {
+          await tx.insert(customers).values({ orgId: shop.orgId, id: customerId, legacyId: ++scLegacy, email, firstName: "Ada", lastName: "Lovelace" });
+          await postEntryIn(tx, shop.orgId, customerId, "credit", { creditAmount: { amount: "15.00", currencyCode: "CAD" } }, randomUUID(), "CAD");
+          await tx.insert(customerAccountClients).values({ orgId: shop.orgId, id: randomUUIDv7(), clientId, redirectUris: ["https://store.example.test/callback"] });
+        }, { orgId: shop.orgId });
+        const tokens = await withTx(t.db, (tx) => issueTokens(tx, shop.orgId, customerId, clientId, new Date(), "openid email customer-account-api:full", randomUUID()), { orgId: shop.orgId });
+        const made = await writeCart(shop.ctx, {
+          kind: "create",
+          input: {
+            lines: [{ merchandiseId: shop.B.gid, quantity: 2 }],
+            buyerIdentity: { email, countryCode: "CA", customerAccessToken: tokens.accessToken, deliveryAddressPreferences: [{ deliveryAddress: { country: "CA", address1: "12 Old St", city: "Ottawa", province: "ON", zip: "K1A 0B1" } }] },
+          },
+        });
+        assert.ok(made.cart);
+        await t.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, shop.orgId), eq(carts.id, made.cart.cart.id)));
+        const res = await withOrg(shop.orgId, () => app.request(`/checkout/${made.cart!.credentials.token}?key=${made.cart!.credentials.key}`));
+        assert.equal(res.status, 200);
+        const [checkout] = await t.db.select().from(checkouts).where(and(eq(checkouts.orgId, shop.orgId), eq(checkouts.cartId, made.cart.cart.id), eq(checkouts.status, "open")));
+        assert.equal(checkout.storeCreditMinor, 1500n);
+        assert.equal(checkout.totalMinor, 2500n);
+        return { checkout, sessionId: checkout.stripeSessionId! };
+      };
+
+      const released = await openWithStoreCredit("thanks-sc-released@example.test");
+      await t.db.update(storeCreditHolds).set({ status: "released", closedAt: new Date() })
+        .where(and(eq(storeCreditHolds.orgId, shop.orgId), eq(storeCreditHolds.checkoutId, released.checkout.id)));
+      const piReleased = "pi_thanks_sc_released";
+      assert.equal((await deliver(app, shop.orgId, stripeEvent("checkout.session.completed", sessionObject({
+        checkoutId: released.checkout.id, orgId: shop.orgId, sessionId: released.sessionId, amountTotal: 1000, paymentIntent: piReleased, email: "thanks-sc-released@example.test",
+      })))).status, 200);
+      assert.equal((await deliver(app, shop.orgId, charge(card, { paymentIntent: piReleased }))).status, 200);
+      const [releasedOrder] = await t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.checkoutId, released.checkout.id)));
+      assert.equal(releasedOrder.storeCreditMinor, 1500n);
+      assert.equal(releasedOrder.capturedMinor, 1000n);
+      const releasedHtml = (await thanks(released.sessionId)).html;
+      assert.match(releasedHtml, /Visa ending in 4242 &middot; CA\$10\.00/);
+      assert.doesNotMatch(releasedHtml, /Store credit &middot;/);
+      assert.doesNotMatch(releasedHtml, /-CA\$|&minus;CA\$5\.00/);
+
+      const committed = await openWithStoreCredit("thanks-sc-committed@example.test");
+      const piCommitted = "pi_thanks_sc_committed";
+      assert.equal((await deliver(app, shop.orgId, stripeEvent("checkout.session.completed", sessionObject({
+        checkoutId: committed.checkout.id, orgId: shop.orgId, sessionId: committed.sessionId, amountTotal: 1000, paymentIntent: piCommitted, email: "thanks-sc-committed@example.test",
+      })))).status, 200);
+      assert.equal((await deliver(app, shop.orgId, charge(card, { paymentIntent: piCommitted }))).status, 200);
+      const committedHtml = (await thanks(committed.sessionId)).html;
+      assert.match(committedHtml, /Store credit &middot; CA\$15\.00<br>Visa ending in 4242 &middot; CA\$10\.00/);
+    });
   });
 
   describe("thanksPage", () => {
@@ -333,6 +392,29 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
       assert.equal(title(order({ status: "cancelled" })), "Your order was cancelled");
       assert.equal(title(order({ refundedMinor: 1000n, financialStatus: "refunded" })), "Your order was refunded");
       assert.equal(title(order({ capturedMinor: 0n, financialStatus: "authorized" })), "Your order is received");
+    });
+
+    test("zero-capture cancelled order tells the shopper they were not charged, not that a $0.00 refund failed", () => {
+      const zeroCancelled = order({ status: "cancelled", financialStatus: "voided", capturedMinor: 0n, refundedMinor: 0n });
+      const lead = thanksLead(zeroCancelled);
+      assert.equal(lead, 'Order <strong id="order-number">#1008</strong> was cancelled. You have not been charged.');
+      assert.doesNotMatch(lead, /refund did not go through|\$0\.00/);
+      assert.ok(render(zeroCancelled).includes(`<p class="lead">${lead}</p>`));
+
+      const capturedCancelled = order({ status: "cancelled", capturedMinor: 1000n, refundedMinor: 0n });
+      assert.match(thanksLead(capturedCancelled), /Your payment of CA\$10\.00 has not been returned: the refund did not go through/);
+    });
+
+    test("store credit payment tender is shown only when money was actually captured", () => {
+      const uncaptured = render(order({ status: "cancelled", financialStatus: "voided", capturedMinor: 0n, storeCreditMinor: 500n }));
+      assert.doesNotMatch(uncaptured, /<dt>Payment method<\/dt>/);
+      assert.doesNotMatch(uncaptured, /Store credit &middot;/);
+
+      const pending = render(order({ status: "open", financialStatus: "pending", capturedMinor: 0n, storeCreditMinor: 500n }));
+      assert.doesNotMatch(pending, /Store credit &middot;/);
+
+      const captured = render(order({ status: "open", financialStatus: "paid", capturedMinor: 1000n, storeCreditMinor: 500n }));
+      assert.match(captured, /<dt>Payment method<\/dt><dd>Store credit &middot; CA\$5\.00<br>CA\$5\.00<\/dd>/);
     });
   });
 });

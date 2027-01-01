@@ -16,6 +16,11 @@ const ALLOWED: [string, string[]][] = [
   ["POST", ["markets"]],
   ["PATCH", ["markets", id]],
   ["DELETE", ["markets", id]],
+  ["GET", ["markets", id, "catalog"]],
+  ["PUT", ["markets", id, "catalog"]],
+  ["GET", ["markets", id, "prices"]],
+  ["PUT", ["markets", id, "prices"]],
+  ["POST", ["markets", id, "prices", "delete"]],
 ];
 
 const REFUSED: [string, string[]][] = [
@@ -24,8 +29,9 @@ const REFUSED: [string, string[]][] = [
   ["GET", ["locations", id, "local-delivery"]],
   ["GET", ["markets"]],
   ["GET", ["markets", id]],
-  ["PUT", ["markets", id, "prices"]],
-  ["POST", ["markets", id, "prices", "delete"]],
+  ["DELETE", ["markets", id, "prices"]],
+  ["POST", ["markets", "fake", "prices", "delete"]],
+  ["GET", ["markets", "fake", "catalog"]],
   // The allowed shapes with another method, another id or a longer path.
   ["DELETE", ["locations", id]],
   ["PUT", ["locations", id, "make-default"]],

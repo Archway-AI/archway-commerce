@@ -7,6 +7,7 @@ import { useState, type FormEvent } from "react";
 import { GovernedFeedback, callAdminApi, type ActionFeedback } from "../../../components/governed-notice.tsx";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../components/page.tsx";
 import { Row, SectionCard, SettingsFrame } from "../../../components/settings-screen.tsx";
+import { CopyButton } from "../../../components/shown-once.tsx";
 import { StatusBadge } from "../../../components/ui.tsx";
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../../../components/ui/dialog.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../../components/ui/dropdown-menu.tsx";
@@ -251,7 +252,7 @@ export function StaffManager({
   return (
     <SettingsFrame
       title="Users and permissions"
-      subtitle="Manage store owners, staff roles, and invitations for this store."
+      subtitle="Manage store owners, staff roles, and access keys for this store."
       actions={
         <button type="button" onClick={openInvite} data-archway-action="cm.key.mint" className={BUTTON_PRIMARY}>
           Add staff
@@ -325,7 +326,15 @@ export function StaffManager({
             <>
               <div role="alert" className="mx-4 mt-4 banner banner-warn" data-testid="minted-secret">
                 <p className="font-medium">Copy the sign-in key for &ldquo;{secret.display}&rdquo; now. It is shown once.</p>
-                <p className="mt-1 break-all font-mono text-xs" data-testid="minted-key">{secret.key}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <code
+                    className="min-w-0 flex-1 break-all rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-fg select-all"
+                    data-testid="minted-key"
+                  >
+                    {secret.key}
+                  </code>
+                  <CopyButton value={secret.key} label="Copy" />
+                </div>
               </div>
               <DialogFooter>
                 <button type="button" className={BUTTON_PRIMARY} onClick={closeInvite}>I have copied it</button>

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,8 @@ import { introspectionToZeroProseSdl } from "./generate-hydrogen-schemas.ts";
 import {
   BLOCKED_PRIVATE_TOKEN_HASHES,
   checkOssHygiene,
+  checkRepository,
+  MTIME_SLACK_MS,
   emptyAllowLists,
   extractIdentifierTokens,
   findSchemaDescriptions,
@@ -21,6 +25,7 @@ import {
   parseAllowList,
   readTrackedFiles,
   type RepoFile,
+  scanBlockedTokens,
 } from "./oss-hygiene.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -334,6 +339,51 @@ describe("oss hygiene guard: synthetic self-tests", () => {
     }
   });
 
+  test("finds the same tokens as matching the text with every escape rewritten to a space", () => {
+    // The spans of the text, plus the spans of a copy with each escape replaced by a space; each span alone yields its own tokens.
+    const reference = (text: string) => {
+      const span = /[a-z0-9]+(?:[._-][a-z0-9]+)*/gi;
+      const spans = new Set([...(text.match(span) ?? []), ...(text.replace(/%[0-9a-f]{2}|\\(?:u[0-9a-f]{4}|x[0-9a-f]{2}|[bfnrtv])/gi, " ").match(span) ?? [])]);
+      return new Set([...spans].flatMap((s) => [...extractIdentifierTokens(s)]));
+    };
+    const fixed = [
+      "%2F%2Fname", "%2f.name-x", "a%2Fb%2", "\\\\nname", "\\u00e9Name\\x2fhost", "\\tab\\n\\r\\v.x", "%2F-%2F_", "x%41%42y", "end\\",
+      "\\u12g4word", "%zzname", "foo%2Fbar.baz%2Fqux-quux_Corge",
+    ];
+    for (const text of fixed) assert.deepEqual([...extractIdentifierTokens(text)].sort(), [...reference(text)].sort(), text);
+    // Deterministic pseudo-random strings over the characters that matter.
+    const alphabet = "aZb09._-%\\nutxF2f /";
+    let seed = 7;
+    const rand = (n: number) => (seed = (seed * 1103515245 + 12345) % 2 ** 31) % n;
+    for (let i = 0; i < 2000; i++) {
+      const text = Array.from({ length: 1 + rand(24) }, () => alphabet[rand(alphabet.length)]).join("");
+      assert.deepEqual([...extractIdentifierTokens(text)].sort(), [...reference(text)].sort(), JSON.stringify(text));
+    }
+  });
+
+  test("a scan on worker threads reports what the check finds on its own", async () => {
+    const blocked = ["synthetic-private-cloud", "examplebrand", "xq7cloud9"];
+    const blockedTokenHashes = new Set(blocked.map(hashIdentifierToken));
+    const files: RepoFile[] = [
+      ...CLEAN_FILES,
+      { path: "docs/a.md", text: "fine\nsee https%3A%2F%2Fsynthetic-private-cloud%2Fx\n" },
+      { path: "src/b.ts", text: 'const a = "line\\nxq7cloud9";\n' },
+      { path: "src/c.ts", text: "sendExampleBrandEmail();\n" },
+      { path: "src/d.ts", text: "synthetic-private private-cloud\n" },
+      { path: "db/0001_x.sql", text: "-- synthetic-private-cloud\n" },
+      { path: "src/admin-graphql/schema.graphql", text: '"""prose"""\ntype Query { a: Int }\n' },
+      { path: "assets/logo.png" },
+    ];
+    const alone = checkOssHygiene(files, emptyAllowLists(), { blockedTokenHashes });
+    assert.deepEqual(alone.map((v) => `${v.rule} ${v.path}`), [
+      "oracle-leak docs/a.md", "oracle-leak src/b.ts", "oracle-leak src/c.ts", "schema-description src/admin-graphql/schema.graphql",
+    ]);
+    for (const workers of [1, 3]) {
+      const blockedTokenScan = await scanBlockedTokens(files, blockedTokenHashes, { workers, minParallelBytes: 0 });
+      assert.deepEqual(checkOssHygiene(files, emptyAllowLists(), { blockedTokenHashes, blockedTokenScan }), alone, `workers=${workers}`);
+    }
+  });
+
   test("a blocked token does not match a longer word, a part of itself or another separator", () => {
     const blockedTokenHashes = new Set(["ab12cd-9", "synthetic-private-cloud"].map(hashIdentifierToken));
     const text = "ab12cd ab12cd-90 xab12cd-9 synthetic-private private-cloud synthetic.private.cloud";
@@ -407,6 +457,26 @@ describe("oss hygiene guard: synthetic self-tests", () => {
       { path: "scripts/sql/check.sql", text: "-- SECFIX2: the chain's check\nSELECT 1;\n" },
     ];
     assert.deepEqual(checkOssHygiene(files, emptyAllowLists(), { skipSelf: false }), []);
+  });
+
+  test("rejects private preview URLs, internal storefront repo names, doppler run, and Codex review tags in public files", () => {
+    const files: RepoFile[] = [
+      { path: ".github/scripts/example.sh", text: 'URL="https://archway-commerce-api-m1.vercel.app"\n' },
+      { path: "conformance/COVERAGE.md", text: "See Archway-AI/archway-shop for operations.\n" },
+      { path: "scripts/bench/example.ts", text: 'throw new Error("run under doppler run");\n' },
+      { path: "docs/guide.md", text: "Run `doppler run -p proj -c dev -- node src/server.ts`.\n" },
+      { path: "docs/edge-cases.md", text: "Verified in (Codex review #4).\n" },
+      { path: ".github/workflows/example.yml", text: "# Fixed after Codex review\n" },
+    ];
+    const violations = checkOssHygiene([...CLEAN_FILES, ...files], emptyAllowLists(), { skipSelf: false });
+    assert.deepEqual(
+      violations.map((v) => [v.rule, v.path]),
+      files.map((f) => ["internal-tag", f.path]),
+    );
+    assert.match(violations.find((v) => v.path === ".github/scripts/example.sh")?.detail ?? "", /archway-commerce-api-m1\.vercel\.app \(line 1\)/);
+    assert.match(violations.find((v) => v.path === "conformance/COVERAGE.md")?.detail ?? "", /Archway-AI\/archway-shop \(line 1\)/);
+    assert.match(violations.find((v) => v.path === "scripts/bench/example.ts")?.detail ?? "", /doppler run \(line 1\)/);
+    assert.match(violations.find((v) => v.path === "docs/edge-cases.md")?.detail ?? "", /Codex review tag \(line 1\)/);
   });
 
   test("parseAllowList requires a reason for each entry and rejects duplicates", () => {
@@ -528,5 +598,104 @@ describe("oss hygiene guard: repository state", () => {
     const output = pruneIntrospection(seeded);
     assert.deepEqual(findSchemaDescriptions(output), []);
     assert.deepEqual(findSdlProse(introspectionToSdl(output.data)), []);
+  });
+});
+
+describe("oss hygiene guard: per-file cache", () => {
+  const blockedTokenHashes = new Set([hashIdentifierToken("synthetic-private-cloud")]);
+  const ALLOW_FILES = ["allow-tgz.txt", "allow-missing-license.txt", "allow-coupling-strings.txt", "allow-local-paths.txt"];
+
+  /** A git checkout with every file older than the slack, so the first run may cache them. */
+  function fixture(files: Record<string, string>) {
+    const root = mkdtempSync(join(tmpdir(), "oss-hygiene-cache-"));
+    const allowDir = join(root, "allow");
+    mkdirSync(allowDir);
+    for (const name of ALLOW_FILES) writeFileSync(join(allowDir, name), "");
+    const old = new Date(Date.now() - 60_000);
+    const write = (path: string, text: string, when: Date | null = old) => {
+      mkdirSync(join(root, path, ".."), { recursive: true });
+      writeFileSync(join(root, path), text);
+      if (when) utimesSync(join(root, path), when, when);
+    };
+    for (const [path, text] of Object.entries(files)) write(path, text);
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    writeFileSync(join(root, ".git/info/exclude"), "/allow/\n/node_modules/\n");
+    const add = () => execFileSync("git", ["add", "-A"], { cwd: root });
+    add();
+    // ctime moves on every write, so the runs start after the slack has passed for it too.
+    const run = (options: { noCache?: boolean; now?: number } = {}) =>
+      checkRepository(root, { blockedTokenHashes, allowDir, workers: 1, noCache: options.noCache, now: () => options.now ?? Date.now() + MTIME_SLACK_MS + 1000 });
+    return { root, write, add, run, [Symbol.dispose]: () => rmSync(root, { recursive: true, force: true }) };
+  }
+
+  const summary = (violations: { rule: string; path: string }[]) => violations.map((v) => `${v.rule} ${v.path}`);
+
+  test("a warm run reads no file and reports what a cold run and checkOssHygiene report", async () => {
+    using repo = fixture({
+      "README.md": "# fine\n",
+      "src/a.ts": "const x = 1;\n",
+      "src/b.ts": 'const host = "synthetic-private-cloud";\n',
+      "src/c.ts": 'import "@archway-ai/shell";\n',
+      "scripts/sql/tagged.sql": "-- CODEXREV kept\n",
+      "db/0001_x.sql": "select 1;\n-- CODEXREV kept\n",
+      "src/d.ts": "// CODEXREV note\n",
+      "package.json": "{}\n",
+    });
+    const cold = await repo.run();
+    const expected = ["oracle-leak src/b.ts", "coupling-string src/c.ts", "internal-tag src/d.ts", "missing-license package.json"];
+    assert.deepEqual(summary(cold.violations).sort(), [...expected].sort());
+    assert.deepEqual(cold.violations, checkOssHygiene(readTrackedFiles(repo.root), emptyAllowLists(), { skipSelf: true, blockedTokenHashes }));
+    assert.equal(cold.read, 8);
+    const warm = await repo.run();
+    assert.equal(warm.read, 0);
+    assert.deepEqual(warm.violations, cold.violations);
+  });
+
+  test("an edited file and a new file are read again and checked", async () => {
+    using repo = fixture({ "src/a.ts": "const x = 1;\n", "src/b.ts": "const y = 2;\n" });
+    assert.deepEqual((await repo.run()).violations, []);
+    repo.write("src/a.ts", 'const x = "synthetic-private-cloud";\n');
+    repo.write("src/new.ts", 'const p = "/Users/someone/x";\n');
+    repo.add();
+    const edited = await repo.run();
+    assert.equal(edited.read, 2);
+    assert.deepEqual(summary(edited.violations), ["oracle-leak src/a.ts", "local-path src/new.ts"]);
+    const warm = await repo.run();
+    assert.equal(warm.read, 0);
+    assert.deepEqual(warm.violations, edited.violations);
+  });
+
+  test("an edit that keeps the size and the mtime is still read again", async () => {
+    using repo = fixture({ "src/a.ts": 'const a = "fine-private-words";\n' });
+    await repo.run();
+    repo.write("src/a.ts", 'const a = "synthetic-private-cloud";\n'.slice(0, 'const a = "fine-private-words";\n'.length));
+    const rerun = await repo.run({ now: Date.now() + MTIME_SLACK_MS + 1000 });
+    assert.equal(rerun.read, 1);
+  });
+
+  test("noCache reads every file even when the cache matches", async () => {
+    using repo = fixture({ "src/a.ts": "const x = 1;\n", "src/b.ts": "const y = 2;\n" });
+    await repo.run();
+    assert.equal((await repo.run()).read, 0);
+    assert.equal((await repo.run({ noCache: true })).read, 2);
+  });
+
+  test("files changed within the slack of the start are not cached", async () => {
+    using repo = fixture({ "src/a.ts": "const x = 1;\n" });
+    repo.write("src/fresh.ts", "const y = 2;\n", null);
+    repo.add();
+    const now = Date.now();
+    assert.equal((await repo.run({ now })).read, 2);
+    // src/a.ts has an old mtime but was just written, so its ctime is fresh too.
+    assert.equal((await repo.run({ now })).read, 2);
+    assert.equal((await repo.run()).read, 2);
+    assert.equal((await repo.run()).read, 0);
+  });
+
+  test("the worker module loads nothing but Node built-ins", () => {
+    const source = readFileSync(join(REPO_ROOT, "scripts/oss-hygiene-worker.ts"), "utf8");
+    const specifiers = [...source.matchAll(/^import\b[^"']*["']([^"']+)["']/gm)].map((m) => m[1]);
+    assert.ok(specifiers.length > 0);
+    assert.deepEqual(specifiers.filter((s) => !s.startsWith("node:")), []);
   });
 });

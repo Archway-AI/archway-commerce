@@ -3,7 +3,7 @@
 // requests without a body) and get 409 when the row has moved on.
 import type { Context } from "hono";
 import { Hono } from "hono";
-import type { Db } from "../db/client.ts";
+import { withReadOnlyOrgTx, type Db } from "../db/client.ts";
 import { authenticate, credentialOf } from "../governance/auth.ts";
 import { personalDataGuard } from "../governance/pii.ts";
 import { staffScopeGuard } from "../governance/staff-scopes.ts";
@@ -56,6 +56,8 @@ import { registerEmailTriggerRoutes } from "../email/triggers.ts";
 import { registerShopAdminRoutes } from "../shop/admin.ts";
 import { registerSettingsReads } from "../shop/settings-reads.ts";
 import { makeLimiter } from "../orders/rate-limit.ts";
+import { clientOf } from "../customer/http.ts";
+import { clientRetryAfter, throttled } from "../http/client-limit.ts";
 import { registerSegmentRoutes } from "../customer/segments-routes.ts";
 import { registerCustomReportRoutes } from "../reports/custom-routes.ts";
 import { registerCustomerAdminRoutes } from "../customer/admin.ts";
@@ -184,10 +186,32 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
   const localStorage = mediaStorageFor({}, {});
   const storage = () => deps.mediaStorage ?? localStorage;
   const checkoutConfig = deps.checkout ?? deps.evidenceCheckout;
-  const rt = deps.runtime ?? runtimeFor(db, standaloneGovernance(db), { outbox: deps.outbox, email, events: deps.events, taxRegistrations: deps.taxRegistrations, rateOptions: deps.rateOptions, checkout: checkoutConfig as import("../checkout/config.ts").CheckoutDeps | undefined });
+  const rt = deps.runtime ?? runtimeFor(db, standaloneGovernance(db), { outbox: deps.outbox, email, events: deps.events, domainEnv: deps.connect?.env, taxRegistrations: deps.taxRegistrations, rateOptions: deps.rateOptions, checkout: checkoutConfig as import("../checkout/config.ts").CheckoutDeps | undefined });
 
   // Serve locally-stored media bytes publicly (outside /admin/v1/* auth, with strict nosniff + CSP headers).
   registerMediaServeRoute(app, storage, scoped);
+
+  app.use("/admin/v1/*", async (c, next) => {
+    await next();
+    const existing = c.res.headers.get("Cache-Control");
+    if (!existing || !/\bno-store\b/i.test(existing)) {
+      c.res.headers.set("Cache-Control", "no-store");
+    }
+  });
+
+  const meAuthFailures = limiter({ name: "admin-me-auth-fail", max: 30, windowMs: 60_000 });
+  app.use("/admin/v1/me", async (c, next) => {
+    const client = clientOf(c);
+    if (client) {
+      const wait = await meAuthFailures.retryAfterSeconds(client);
+      if (wait > 0) return throttled(c, wait);
+    }
+    await next();
+    if (c.res.status === 401 && client) {
+      const wait = await clientRetryAfter(c, meAuthFailures);
+      if (wait > 0) c.res = throttled(c, wait);
+    }
+  });
 
   // Who is asking: a person's or an agent's key, or the shared admin token (see governance/auth.ts). Nothing below runs without one.
   app.use("/admin/v1/*", authenticate(db, {
@@ -220,11 +244,13 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
     // `name` is the organization's own name (the orgs table); `shopName` is the store's name. An organization holds one shop, and the two are often
     // different ("Harbor Group" owns "Harbor Goods"). Read the store's name from `shopName`.
     let org: { id: string; name: string; shopName?: string; currency: string | null; timezone: string } | null = null;
+    let expiresAt: Date | null = null;
     if (orgId) {
-      const [[shop], [orgRow]] = await Promise.all([
+      const [[shop], [orgRow], expiry] = await withReadOnlyOrgTx(db, orgId, () => Promise.all([
         db.select({ name: shops.name, currency: shops.currency, timezone: shops.ianaTimezone }).from(shops).where(eq(shops.orgId, orgId)),
         db.select({ name: orgs.name }).from(orgs).where(eq(orgs.id, orgId)),
-      ]);
+        sharedToken ? Promise.resolve(null) : keyExpiry(orgId, actor.id),
+      ]));
       if (shop || orgRow) {
         org = {
           id: orgId,
@@ -234,6 +260,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
           timezone: shop?.timezone ?? "UTC",
         };
       }
+      expiresAt = expiry;
     }
     return c.json({
       id: actor.id,
@@ -249,7 +276,7 @@ export function adminRoutes(db: Db, deps: AdminDeps, email?: EmailDeps, limiter 
       // What the key was granted (customer_pii, finance, and a scoped staff key's resource scopes): the admin shows the Finance pages to a staff key that holds `finance`.
       scopes: [...scopes],
       // When the key stops working (null: never), so a session made from it can end then. The shared token has no expiry.
-      expiresAt: sharedToken ? null : (await keyExpiry(orgId, actor.id))?.toISOString() ?? null,
+      expiresAt: expiresAt?.toISOString() ?? null,
     });
   });
 

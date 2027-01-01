@@ -1,16 +1,20 @@
 # Functions
 
-Archway runs Shopify-compatible Wasm functions inside a sandboxed host. It runs four targets:
+Archway runs Shopify-compatible Wasm functions inside a sandboxed host. It supports **8 targets across 5 APIs**:
 
 | Target | `apiType` | Discount classes | What it changes |
 |---|---|---|---|
 | `cart.lines.discounts.generate.run` | `discounts` | `PRODUCT`, `ORDER` | Line and order subtotal discounts |
 | `cart.delivery-options.discounts.generate.run` | `discounts` | `SHIPPING` | Delivery option rates |
-| `purchase.delivery-customization.run` | `delivery_customization` | none | Which delivery options are offered, their titles and order |
-| `purchase.payment-customization.run` | `payment_customization` | none | Which payment methods are offered, their names and order |
+| `cart.transform.run` | `cart_transform` | none | Expand, merge, or update cart lines (`cartTransformCreate` / `cartTransformDelete`) |
+| `cart.validations.generate.run` | `validation` | none | Cart and checkout validation errors (`validationCreate` / `validationUpdate`) |
+| `purchase.delivery-customization.run` | `delivery_customization` | none | Hide, rename, or reorder offered delivery options (standalone / source apps) |
+| `cart.delivery-options.transform.run` | `delivery_customization` | none | Hide, rename, or reorder delivery options via app registrations (`deliveryCustomizationCreate`) |
+| `purchase.payment-customization.run` | `payment_customization` | none | Hide, rename, or reorder offered payment methods (standalone / source apps) |
+| `cart.payment-methods.transform.run` | `payment_customization` | none | Hide, rename, or reorder payment methods via app registrations (`paymentCustomizationCreate`) |
 
-`src/functions/targets.ts` holds this table, and `cm__functions_target_ck` (`db/0886_functions_expanded_targets.sql`) enforces it in the database.
-`host.wasm` is target-agnostic: every target is a WASI preview1 guest that reads JSON on stdin and writes JSON on stdout, so no target needed a host change.
+`src/functions/targets.ts` holds this table, and `cm__functions_target_ck` (`db/0886_functions_expanded_targets.sql`, extended in `db/0933`–`db/0937`) enforces it in the database.
+`host.wasm` is target-agnostic: every target is a WASI preview1 guest that reads JSON on stdin and writes JSON on stdout, so adding targets required no host ABI change.
 
 ## Host architecture
 
@@ -55,21 +59,26 @@ The line target is `cart.lines.discounts.generate.run` (`apiType = "discounts"`,
 
 ### GraphQL input schema
 
-`src/functions/input.ts` validates each function's single query operation at install time against its target's schema, and executes it against the cart snapshot before invoking Wasm. The targets share every type and differ in their root `Query`:
+`src/functions/input.ts` validates each function's single query operation at install time against its target's schema, and executes it against the cart snapshot before invoking Wasm. All 8 targets (`src/functions/targets.ts`) share the core input types and differ in their root type (`Query` or `Input`) and root fields:
 
-| Target | Root fields |
-|---|---|
-| `cart.lines.discounts.generate.run` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
-| `cart.delivery-options.discounts.generate.run` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
-| `purchase.delivery-customization.run` | `cart`, `deliveryCustomization`, `shop`, `presentmentCurrencyRate` |
-| `purchase.payment-customization.run` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
+| Target | Root type | Root fields |
+|---|---|---|
+| `cart.lines.discounts.generate.run` | `Query` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
+| `cart.delivery-options.discounts.generate.run` | `Query` | `cart`, `discount`, `shop`, `presentmentCurrencyRate`, `enteredDiscountCodes` |
+| `cart.transform.run` | `Query` | `cart`, `cartTransform`, `shop`, `presentmentCurrencyRate` |
+| `cart.validations.generate.run` | `Input` | `cart`, `buyerJourney`, `localization`, `validation`, `shop`, `presentmentCurrencyRate` |
+| `purchase.delivery-customization.run` | `Query` | `cart`, `deliveryCustomization`, `shop`, `presentmentCurrencyRate` |
+| `cart.delivery-options.transform.run` | `Input` | `cart`, `deliveryCustomization`, `localization`, `shop`, `presentmentCurrencyRate` |
+| `purchase.payment-customization.run` | `Query` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
+| `cart.payment-methods.transform.run` | `Query` | `cart`, `paymentCustomization`, `paymentMethods`, `shop`, `presentmentCurrencyRate` |
 
-- `cart` exposes `lines` (`id`, `quantity`, `cost`, `merchandise`, `attribute`), `deliveryGroups`, `cost` (`subtotalAmount`, `totalAmount`), `buyerIdentity` (`email`, `isAuthenticated`, `customer`), and `attribute`.
-- `deliveryGroups` holds the cart's one group when something ships and a rate is offered: `id` (`gid://shopify/CartDeliveryGroup/<cart token>`), `deliveryAddress` (`address1`, `address2`, `city`, `provinceCode`, `countryCode`, `zip`, `company`, `phone`), `deliveryOptions` and `selectedDeliveryOption`. Each `CartDeliveryOption` has `handle` (the rate id), `title`, `code`, `deliveryMethodType` (`SHIPPING`, `PICK_UP` or `LOCAL`) and `cost` (the rate before discounts).
-- For a payment customization, `cart.cost.totalAmount` is the checkout total (items, shipping and tax after discounts). For the other targets it is the subtotal before discounts.
-- `merchandise` resolves the `ProductVariant` union member (`id`, `title`, `sku`, `product` with `id`, `title`, `handle`, `vendor`, `productType`, `inCollection`, `inCollections`, `inAnyCollection`, `hasAnyTag`, `hasTags`).
-- `discount`, `deliveryCustomization` and `paymentCustomization` expose `metafield(namespace, key)` backed by the function's stored JSON `configuration`. `discount` also exposes `discountClasses`.
-- `paymentMethods` lists the checkout's payment methods as `PaymentCustomizationPaymentMethod` (`id`, `name`). See "Payment customization" below.
+- `cart` exposes `lines` (`id`, `quantity`, `cost`, `merchandise`, `attribute`), `deliveryGroups`, `cost` (`subtotalAmount`, `totalAmount`, plus `totalTaxAmount` on `cart.validations.generate.run`, `cart.delivery-options.transform.run`, and `cart.payment-methods.transform.run`), `buyerIdentity` (`email`, `isAuthenticated`, `customer`, plus `phone` on transform and validation targets), `attribute`, `billingAddress` (transform and validation targets), and `metafield(namespace, key)` (`cart.validations.generate.run` and `cart.delivery-options.transform.run`).
+- `deliveryGroups` holds the cart's one group when something ships and a rate is offered: `id` (`gid://shopify/CartDeliveryGroup/<cart token>`), `deliveryAddress` (`address1`, `address2`, `city`, `provinceCode`, `countryCode`, `zip`, `company`, `phone`, plus `firstName` and `lastName` on validation and delivery-options transform targets), `deliveryOptions`, `selectedDeliveryOption`, and (on `cart.delivery-options.transform.run`) `cartLines` and `groupType`. Each `CartDeliveryOption` has `handle` (the rate id), `title`, `code`, `deliveryMethodType` (`SHIPPING`, `PICK_UP` or `LOCAL`) and `cost` (the rate before discounts).
+- For payment customization targets, `cart.cost.totalAmount` is the checkout total (items, shipping and tax after discounts). For the other targets it is the subtotal before discounts.
+- `merchandise` resolves the `ProductVariant` union member (`id`, `title`, `sku`, `product` with `id`, `title`, `handle`, `vendor`, `productType`, `inCollection`, `inCollections`, `inAnyCollection`, `hasAnyTag`, `hasTags`, plus `requiresShipping`, `weight`, `weightUnit`, `isGiftCard`, and `sellingPlanAllocation` on transform and validation targets).
+- `discount`, `deliveryCustomization`, `paymentCustomization`, `cartTransform`, and `validation` expose `metafield(namespace, key)`. Standalone and manifest targets read from the function's stored JSON `configuration`; app-registered targets (`cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run`, `cart.payment-methods.transform.run`) resolve registration metafields. `discount` also exposes `discountClasses`.
+- `buyerJourney` (`cart.validations.generate.run`) exposes `step` (`CART_INTERACTION`, `CHECKOUT_INTERACTION`, or `CHECKOUT_COMPLETION`). `localization` (`cart.validations.generate.run` and `cart.delivery-options.transform.run`) exposes `language { isoCode }` and `country { isoCode }`.
+- `paymentMethods` lists the checkout's payment methods as `PaymentCustomizationPaymentMethod` (`id`, `name`, plus `placements` on `cart.payment-methods.transform.run`). See "Payment customization" below.
 - `shop` exposes `localTime.date`.
 
 ### Output validation
@@ -119,6 +128,7 @@ The function competes in the combination pool below as a `shipping` class discou
 `paymentMethods` is the catalogue in `src/checkout/payment-methods.ts`: `card` (Credit card), `paypal`, `venmo`, `apple_pay` and `google_pay`. Each `id` is `gid://shopify/PaymentCustomizationPaymentMethod/<key>`. The result is kept on the prepared checkout as `paymentMethods`.
 
 - The Braintree page offers its methods (card, PayPal, Venmo) in the function's order, without the hidden ones. Fastlane is offered only while the card is.
+- The PayPal-primary checkout applies payment customizations to its funding options (`paypal` and `venmo`) using the persisted checkout `paymentSelection`.
 - The Adyen page offers its express wallets (Apple Pay, Google Pay, PayPal) in the function's order, without the hidden ones.
 - A `hide` applies across every placement: `placements` is validated but does not narrow it.
 - A `rename` is recorded in the result and the function's run output, but the Braintree and Adyen pages render each method by its key, so the custom label is not shown there.
@@ -180,7 +190,7 @@ Shopify has no `functions/update` webhook topic. Its `discounts/update` payload 
 Archway makes these deliberate departures from Shopify's full Functions platform.
 
 1. Guest modules use the WASI preview1 stdin and stdout JSON protocol (matching Rust `wasm32-wasip1` and Javy-compiled Shopify functions) rather than Shopify's newer `shopify_function_wasm_api` custom hostcall ABI.
-2. The cart transform, fulfillment constraint, order routing and validation targets are not supported.
-3. A delivery customization `move` reorders the options shown but does not change the default option, which is the cheapest. A payment customization sees a fixed catalogue of methods, not only those the checkout's provider offers. A Stripe hosted page and a PayPal-primary checkout choose their own methods and ignore payment customizations. An Adyen page loaded again for an open checkout offers its wallets without the customization, because the result is not stored on the checkout row.
+2. Cart transforms (`cart.transform.run`) and cart & checkout validations (`cart.validations.generate.run`) are supported alongside discounts, delivery customizations, and payment customizations. Fulfillment constraint and order routing targets are not supported.
+3. A delivery customization `move` reorders the options shown but does not change the default option, which is the cheapest. A payment customization sees a fixed catalogue of methods, not only those the checkout's provider offers. PayPal-primary checkout applies payment customizations to its funding options (`paypal` and `venmo`), while Stripe hosted checkout (`CHECKOUT_UI=hosted`) chooses its own methods on Stripe's hosted page and ignores payment customizations.
 4. With custom shipping profiles, a delivery customization hide and a delivery option discount apply to the shop's own rate ids, not to the combined options the profiles build.
-5. Management endpoints are exposed under `/admin/v1/orgs/:orgId/functions` ahead of sprint C3's Admin GraphQL server, where Shopify's Admin GraphQL mutations and queries will wrap the same storage and executors.
+5. Management is exposed via Admin REST (`/admin/v1/orgs/:orgId/functions`), the Merchant Admin UI (**Settings → Apps → Functions**), and Shopify-compatible Admin GraphQL queries and mutations backed by the same storage and governed executors.

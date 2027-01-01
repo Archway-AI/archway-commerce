@@ -3,6 +3,7 @@
 // fetches `archway-app.json` + declared Commerce artifacts with strict byte caps and zero silent redirects,
 // verifies SHA-256 integrity of every binary/script, and validates every Wasm module, checkout block, and pixel.
 import { createHash } from "node:crypto";
+import { WriteError } from "../admin/input.ts";
 import { parseCheckoutBlocks, type CheckoutBlock } from "../checkout/blocks.ts";
 import { EgressRefused, pinnedFetch, type Resolver } from "../events/egress.ts";
 import { installFunctionInput, type InstallFunctionInput } from "../functions/admin-input.ts";
@@ -24,13 +25,34 @@ export const MAX_PIXEL_BYTES = 64 * 1024;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
 export class SourceFetchError extends Error {
-  readonly status: 400 | 409 | 422 | 502;
+  readonly status: 400 | 409 | 422 | 429 | 502;
   readonly code: string;
-  constructor(status: 400 | 409 | 422 | 502, message: string, code = "SOURCE_ERROR") {
+  constructor(status: 400 | 409 | 422 | 429 | 502, message: string, code = "SOURCE_ERROR") {
     super(message);
     this.status = status;
     this.code = code;
   }
+}
+
+function errorDetail(error: unknown): string {
+  if (error instanceof WriteError && error.userErrors?.length) {
+    return error.userErrors.map((entry) => entry.message).join("; ");
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+function rateLimitResetIso(headers: Headers): string | null {
+  const reset = headers.get("x-ratelimit-reset")?.trim();
+  if (reset && /^\d+$/.test(reset)) {
+    const epoch = Number(reset);
+    if (Number.isFinite(epoch) && epoch > 0) return new Date(epoch * 1000).toISOString();
+  }
+  const retryAfter = headers.get("retry-after")?.trim();
+  if (retryAfter && /^\d+$/.test(retryAfter)) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) return new Date(Date.now() + seconds * 1000).toISOString();
+  }
+  return null;
 }
 
 export type ResolvedPixelArtifact = {
@@ -103,6 +125,16 @@ async function fetchBoundedBytes(
     throw new SourceFetchError(422, `Unexpected redirect (${response.status}) fetching ${url}`, "SOURCE_REDIRECT_BLOCKED");
   }
   if (!response.ok) {
+    const isRateLimited = response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0");
+    if (isRateLimited) {
+      const resetIso = rateLimitResetIso(response.headers);
+      const resetDetail = resetIso ? ` (resets at ${resetIso})` : "";
+      throw new SourceFetchError(
+        429,
+        `GitHub API rate limit exceeded${resetDetail}. Pin a 40-char commit SHA (owner/repo@<sha>) to bypass GitHub commit lookup.`,
+        "GITHUB_RATE_LIMITED",
+      );
+    }
     throw new SourceFetchError(
       response.status === 404 ? 422 : 502,
       `Source returned HTTP ${response.status} for ${url}`,
@@ -177,7 +209,14 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
       } catch (error) {
         lastError = error;
         const isNotFound = error instanceof SourceFetchError && error.code === "SOURCE_NOT_FOUND";
-        if (!isNotFound || i === candidates.length - 1) throw error;
+        if (!isNotFound) throw error;
+        if (i === candidates.length - 1) {
+          throw new SourceFetchError(
+            422,
+            `GitHub repository "${parsed.repoFullName}" or ref "${parsed.ref}" not found (repository may be private, missing, or the ref does not exist).`,
+            "SOURCE_NOT_FOUND",
+          );
+        }
       }
     }
     if (!pinnedSha || activeSource.kind !== "github") {
@@ -188,7 +227,24 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
     manifestUrl = parsed.manifestUrl;
   }
 
-  const manifestBuf = await fetchBoundedBytes(manifestUrl, MAX_MANIFEST_BYTES, opts, { accept: "application/json" });
+  let manifestBuf: Buffer;
+  try {
+    manifestBuf = await fetchBoundedBytes(manifestUrl, MAX_MANIFEST_BYTES, opts, { accept: "application/json" });
+  } catch (error) {
+    if (error instanceof SourceFetchError && error.code === "SOURCE_NOT_FOUND") {
+      const location = activeSource.kind === "github"
+        ? activeSource.subpath
+          ? `${activeSource.subpath}/archway-app.json`
+          : "archway-app.json"
+        : manifestUrl;
+      throw new SourceFetchError(
+        422,
+        `archway-app.json not found at ${location}${activeSource.kind === "github" ? ` in ${activeSource.repoFullName}@${pinnedSha}` : ""}.`,
+        "MANIFEST_NOT_FOUND",
+      );
+    }
+    throw error;
+  }
   const manifestSha256 = sha256Hex(manifestBuf);
 
   let rawManifest: unknown;
@@ -238,12 +294,12 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
           inputQuery: queryBuf.toString("utf8"),
           wasmBase64: wasmBuf.toString("base64"),
           wasmSha256: actualSha,
-        });
+        }, { allowDeferredAppId: true });
         functions.push(validated);
       } catch (error) {
         throw new SourceFetchError(
           422,
-          `Function "${fnSpec.handle}" failed validation: ${(error as Error).message}`,
+          `Function "${fnSpec.handle}" failed validation: ${errorDetail(error)}`,
           "FUNCTION_INVALID",
         );
       }
@@ -264,7 +320,7 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
       } catch (error) {
         throw new SourceFetchError(
           422,
-          `Checkout block "${blockPath}" failed validation: ${(error as Error).message}`,
+          `Checkout block "${blockPath}" failed validation: ${errorDetail(error)}`,
           "CHECKOUT_BLOCK_INVALID",
         );
       }
@@ -293,7 +349,7 @@ export async function resolveAppSource(sourceInput: string, opts: ResolveAppSour
       } catch (error) {
         throw new SourceFetchError(
           422,
-          `Pixel "${pxSpec.handle}" failed validation: ${(error as Error).message}`,
+          `Pixel "${pxSpec.handle}" failed validation: ${errorDetail(error)}`,
           "PIXEL_INVALID",
         );
       }

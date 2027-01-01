@@ -3,8 +3,8 @@
 // Two adapters share one contract (registrations.test.ts runs it against both):
 //   stripeTaxRegistrations(secretKey)  calls /v1/tax/registrations and /v1/tax/settings through stripe-node
 //   StubTaxRegistrations               in-memory stateful stub for tests and local runs
-import Stripe from "stripe";
-import { type CallOptions, stripeOptions, type StripePortOptions } from "../checkout/stripe.ts";
+import type Stripe from "stripe";
+import { type CallOptions, loadStripe, stripeOptions, type StripePortOptions } from "../checkout/stripe.ts";
 
 export type OriginAddress = {
   line1: string | null;
@@ -190,9 +190,9 @@ function redactSecret(message: string, secretKey: string): string {
   return secretKey ? message.replaceAll(secretKey, "[redacted]") : message;
 }
 
-function mapStripeError(error: unknown, secretKey: string): TaxRegistrationError {
+function mapStripeError(error: unknown, secretKey: string, StripeCtor?: typeof import("stripe")["default"]): TaxRegistrationError {
   if (error instanceof TaxRegistrationError) return error;
-  if (error instanceof Stripe.errors.StripeError) {
+  if (StripeCtor && error instanceof StripeCtor.errors.StripeError) {
     const message = redactSecret(error.message || "Stripe tax request failed", secretKey);
     const code = error.code;
     if (code === "resource_missing" || error.statusCode === 404) {
@@ -201,7 +201,7 @@ function mapStripeError(error: unknown, secretKey: string): TaxRegistrationError
     if (error.statusCode === 409) {
       return new TaxRegistrationError(409, message, code);
     }
-    if (error instanceof Stripe.errors.StripeInvalidRequestError || error.statusCode === 400) {
+    if (error instanceof StripeCtor.errors.StripeInvalidRequestError || error.statusCode === 400) {
       return new TaxRegistrationError(400, message, code);
     }
     return new TaxRegistrationError(502, message, code);
@@ -218,21 +218,26 @@ export function stripeTaxRegistrations(
   overrides: StripePortOptions = {},
 ): TaxRegistrationPort {
   const { config, scope } = stripeOptions(overrides);
-  const stripe = new Stripe(secretKey, config);
+  let loadedCtor: typeof import("stripe")["default"] | undefined;
+  let client: Promise<Stripe> | undefined;
+  const getStripe = () => client ??= loadStripe().then((StripeCtor) => {
+    loadedCtor = StripeCtor;
+    return new StripeCtor(secretKey, config);
+  });
   const request = (options?: CallOptions, idempotencyKey?: string) => ({
     ...scope,
     ...(options && { timeout: options.timeoutMs, maxNetworkRetries: options.retries }),
     ...(idempotencyKey && { idempotencyKey }),
   });
-  const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const wrap = async <T>(fn: (stripe: Stripe) => Promise<T>): Promise<T> => {
     try {
-      return await fn();
+      return await fn(await getStripe());
     } catch (error) {
-      throw mapStripeError(error, secretKey);
+      throw mapStripeError(error, secretKey, loadedCtor);
     }
   };
   return {
-    listRegistrations: (filter, options) => wrap(async () => {
+    listRegistrations: (filter, options) => wrap(async (stripe) => {
       const list = await stripe.tax.registrations.list({
         limit: LIMIT,
         ...(filter?.status ? { status: filter.status } : {}),
@@ -242,21 +247,23 @@ export function stripeTaxRegistrations(
         hasMore: list.has_more,
       };
     }),
-    addRegistration: (input, idempotencyKey, options) => wrap(async () => {
+    addRegistration: async (input, idempotencyKey, options) => {
       const country = input.country.trim().toUpperCase();
       const countryOptions = buildCountryOptions(input) as unknown as Stripe.Tax.RegistrationCreateParams.CountryOptions;
-      const created = await stripe.tax.registrations.create(
-        {
-          country,
-          country_options: countryOptions,
-          active_from: input.activeFrom ?? "now",
-          ...(input.expiresAt !== undefined ? { expires_at: input.expiresAt } : {}),
-        },
-        request(options, idempotencyKey),
-      );
-      return toRegistrationRecord(created);
-    }),
-    expireRegistration: (id, expiresAt, idempotencyKey, options) => wrap(async () => {
+      return wrap(async (stripe) => {
+        const created = await stripe.tax.registrations.create(
+          {
+            country,
+            country_options: countryOptions,
+            active_from: input.activeFrom ?? "now",
+            ...(input.expiresAt !== undefined ? { expires_at: input.expiresAt } : {}),
+          },
+          request(options, idempotencyKey),
+        );
+        return toRegistrationRecord(created);
+      });
+    },
+    expireRegistration: (id, expiresAt, idempotencyKey, options) => wrap(async (stripe) => {
       const updated = await stripe.tax.registrations.update(
         id,
         { expires_at: expiresAt ?? "now" },
@@ -264,8 +271,8 @@ export function stripeTaxRegistrations(
       );
       return toRegistrationRecord(updated);
     }),
-    getOrigin: () => wrap(async () => toOriginSettings(await stripe.tax.settings.retrieve({}, request()))),
-    setOrigin: (input, idempotencyKey) => wrap(async () => {
+    getOrigin: () => wrap(async (stripe) => toOriginSettings(await stripe.tax.settings.retrieve({}, request()))),
+    setOrigin: (input, idempotencyKey) => wrap(async (stripe) => {
       const country = input.country.trim().toUpperCase();
       const address: Stripe.AddressParam = { country };
       if (input.line1 !== undefined) address.line1 = input.line1;

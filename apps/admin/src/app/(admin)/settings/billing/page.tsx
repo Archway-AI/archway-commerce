@@ -22,7 +22,7 @@ export default async function BillingPage() {
         <SummaryList>
           <SummaryRow label="Orders" value={countText(usage.last30Days.orders.count, "order")} />
           <SummaryRow label="Sales" value={moneyMapText(usage.last30Days.orders.gmvMinorByCurrency)} />
-          <SummaryRow label="Stripe processing fees" value={processingFees.byCurrency.length ? processingFees.byCurrency.map((f) => formatMoney(f.recentFeeMinor, f.currency)).join(", ") : "None yet"} href="/finance" />
+          <SummaryRow label="Payment processing fees" value={processingFees.byCurrency.length ? processingFees.byCurrency.map((f) => formatMoney(f.recentFeeMinor, f.currency)).join(", ") : "None yet"} href="/finance" />
           <SummaryRow label="Shipping labels billed" value={moneyMapText(shipping.labels.billedMinor)} href="/settings/shipping" />
         </SummaryList>
       </SectionCard>
@@ -30,7 +30,7 @@ export default async function BillingPage() {
         <SummaryList>
           <SummaryRow label="Orders" value={countText(usage.allTime.orders.count, "order")} />
           <SummaryRow label="Sales" value={moneyMapText(usage.allTime.orders.gmvMinorByCurrency)} />
-          <SummaryRow label="Stripe processing fees" value={processingFees.byCurrency.length ? processingFees.byCurrency.map((f) => `${formatMoney(f.feeMinor, f.currency)} on ${countText(f.transactions, "payment")}`).join(", ") : "None yet"} />
+          <SummaryRow label="Payment processing fees" value={processingFees.byCurrency.length ? processingFees.byCurrency.map((f) => `${formatMoney(f.feeMinor, f.currency)} on ${countText(f.transactions, "payment")}`).join(", ") : "None yet"} />
         </SummaryList>
         <p className="mt-3 text-xs text-muted">Payouts, balances and each fee are in <Link href="/finance" className="underline underline-offset-4">Finance</Link>.</p>
       </SectionCard>

@@ -5,6 +5,9 @@
   "license": "Apache-2.0",
   "type": "module",
   "description": "Archway Commerce's MCP server for agents: its tools are generated from the engine's operator manifest at start-up",
+  "repository": { "type": "git", "url": "https://github.com/Archway-AI/archway-commerce.git", "directory": "packages/mcp" },
+  "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/packages/mcp#readme",
+  "bugs": { "url": "https://github.com/Archway-AI/archway-commerce/issues" },
   "engines": { "node": ">=26" },
   "bin": { "archway-commerce-mcp": "./src/cli.ts" },
   "scripts": {

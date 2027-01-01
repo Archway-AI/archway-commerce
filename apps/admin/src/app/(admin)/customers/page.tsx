@@ -82,6 +82,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
       ]}
     >
       <IndexTable
+        key={params.orders ?? ""}
         resource="customers"
         staffId={session.principal.id}
         columns={[
@@ -101,7 +102,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
         params={params}
         views={views}
         availableTags={[...new Set(items.flatMap((c) => c.tags ?? []))]}
-        selectAllConfig={{
+        selectAllConfig={params.orders ? undefined : {
           listPath: "/customers",
           responseKey: "customers",
           query: {

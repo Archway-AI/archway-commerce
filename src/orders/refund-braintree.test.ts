@@ -1,0 +1,549 @@
+import assert from "node:assert/strict";
+import { randomUUID, randomUUIDv7 } from "node:crypto";
+import { test } from "node:test";
+import { and, eq } from "drizzle-orm";
+import { checkoutDepsFor } from "../checkout/config.ts";
+import { newCart, seedShop, testDatabase } from "../checkout/test-support.ts";
+import { withTx } from "../db/client.ts";
+import { withOrg } from "../db/org-scope.ts";
+import {
+  giftCards, inventoryLevels, orderGiftCards, orderLines, orders, outbox, paymentTransactions,
+  products, providerOperations, refundPlans, refunds, shops, variants,
+} from "../db/schema.ts";
+import { issueGiftCard } from "../giftcards/store.ts";
+import { postGiftEntry } from "../giftcards/tender.ts";
+import { seedKey, testKey } from "../governance/test-support.ts";
+import { replayScheduledShops } from "../ops/stripe-replay-worker.ts";
+import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
+import { braintreeGateway } from "../payments/braintree-adapter.ts";
+import { pollBraintreeTransactions } from "../payments/braintree-poller.ts";
+import { settleDirectRefund } from "../payments/braintree-settlement.ts";
+import { FakeBraintree } from "../payments/fake-braintree.ts";
+import { FakePayPal } from "../payments/fake-paypal.ts";
+import { createPayPalGateway } from "../payments/paypal-adapter.ts";
+import { PayPalClient } from "../payments/paypal-client.ts";
+import { createApp } from "../server.ts";
+import { paymentsFromSettings } from "../shop/payments.ts";
+import { settingsFromEnv, withShopSettings } from "../shop/settings.ts";
+import { checkRequestedTenders } from "./refund-calc.ts";
+import { applyPendingRestockInTx } from "./refund-restock.ts";
+
+async function braintreeOrderFixture(t: test.TestContext, name: string) {
+  const { db, drop } = await testDatabase(name);
+  t.after(drop);
+  const shop = await seedShop(db, { stockA: 10, stockB: 10 });
+  const { orgId } = shop;
+  const credentials = {
+    merchantId: "bt_refund_merchant",
+    merchantAccountId: "bt_refund_cad",
+    privateKey: "bt_refund_private",
+    publicKey: "bt_refund_public",
+    environment: "sandbox" as const,
+  };
+  const account = await registerPaymentAccount(db, orgId, {
+    paymentProvider: "braintree", merchantRef: credentials.merchantId, live: false, accepting: true,
+  });
+  const child = await registerMerchantAccount(db, orgId, {
+    providerAccountId: account.id, externalRef: credentials.merchantAccountId, currency: "CAD", isDefault: true,
+  });
+  await db.update(shops)
+    .set({ defaultPaymentProvider: "braintree", defaultPaymentAccountId: account.id })
+    .where(eq(shops.orgId, orgId));
+  const route = { paymentProvider: "braintree" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakeBraintree(credentials.merchantAccountId, "CAD");
+  const gateway = braintreeGateway(db, route, credentials, { gateway: fake });
+  const settings = { ...settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "braintree" }), braintree: credentials };
+  const payments = paymentsFromSettings(settings, {}, [gateway], orgId);
+  const deps = { ...checkoutDepsFor({}, settings, payments), paymentsShop: orgId };
+  const app = await createApp(db, deps);
+  const ownerKey = testKey("bt-refund-owner");
+  await seedKey(db, orgId, ownerKey);
+
+  async function placeOrder(settleInBraintree: boolean, items: { variant: { gid: string }; quantity: number }[] = [{ variant: shop.A, quantity: 1 }, { variant: shop.B, quantity: 1 }]) {
+    const cart = await newCart(shop, items, [], "buyer@example.org",
+      { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });
+    const path = `/checkouts/cn/${cart.token}`;
+    const pageRes = await app.request(`${path}?key=${cart.key}`);
+    const page = await pageRes.text();
+    assert.equal(pageRes.status, 200, page.slice(0, 400));
+    const attr = (field: string) => new RegExp(`data-${field}="([^"]+)"`).exec(page)![1];
+    const body = { key: cart.key, sessionId: attr("session-id"), revision: attr("revision") };
+    const confirmRes = await app.request(`${path}/confirm`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost" },
+      body: JSON.stringify({ ...body, email: "buyer@example.org", nonce: fake.nonce("card") }),
+    });
+    assert.equal(confirmRes.status, 200, await confirmRes.text());
+    const tx = [...fake.transactions.values()].at(-1)!;
+    if (settleInBraintree) fake.settle(tx.id);
+    const [order] = await db.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.providerPaymentId, tx.id)));
+    assert.ok(order, "Braintree order should be placed");
+    assert.equal(order.paymentProvider, "braintree");
+    assert.equal(order.financialStatus, "paid");
+    return { order, tx };
+  }
+
+  async function postRefund(orderId: string, body: Record<string, unknown>, idempotencyKey = randomUUID()) {
+    const res = await app.request(`/admin/v1/orgs/${orgId}/orders/${orderId}/refunds`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerKey}`,
+        "content-type": "application/json",
+        "idempotency-key": idempotencyKey,
+      },
+      body: JSON.stringify(body),
+    });
+    return {
+      status: res.status,
+      json: await res.json() as { refund: { status: string; id: string }; allocation?: { tender: string; amountMinor: string }[]; error?: string },
+    };
+  }
+
+  async function deliverCreditSettlement(creditId: string) {
+    const credit = fake.transactions.get(creditId)!;
+    assert.ok(credit, `missing credit transaction ${creditId}`);
+    fake.settle(creditId);
+    const xml = `<notification><timestamp type="datetime">${new Date().toISOString()}</timestamp><kind>transaction_settled</kind>
+      <subject><transaction><id>${credit.id}</id><type>credit</type><refunded-transaction-id>${credit.refundedTransactionId}</refunded-transaction-id>
+      <merchant-account-id>${credentials.merchantAccountId}</merchant-account-id>
+      <currency-iso-code>${credit.currencyIsoCode}</currency-iso-code><amount>${credit.amount}</amount></transaction></subject></notification>`;
+    const res = await withOrg(orgId, () => withShopSettings(orgId, settings, () =>
+      app.request(`/webhooks/payments/braintree/${orgId}`, {
+        method: "POST",
+        body: new URLSearchParams(fake.signWebhook(xml, credentials.publicKey, credentials.privateKey)),
+      })));
+    assert.equal(res.status, 200);
+    assert.equal((await replayScheduledShops(db)).processed, 1);
+  }
+
+  return { db, shop, orgId, route, fake, gateway, app, ownerKey, placeOrder, postRefund, deliverCreditSettlement };
+}
+
+test("governed refunds on Braintree orders: full sync refund, partial refunds, idempotent retry and settlement", async (t) => {
+  const { db, orgId, fake, placeOrder, postRefund, deliverCreditSettlement } = await braintreeOrderFixture(t, "refund_bt");
+
+  // 1. Full refund on an unsettled (submitted_for_settlement) Braintree sale -> voided synchronously to "succeeded".
+  const { order: unsettledOrder, tx: unsettledTx } = await placeOrder(false);
+  const fullKey = randomUUID();
+  const full = await postRefund(unsettledOrder.id, { amountMinor: Number(unsettledOrder.capturedMinor), reason: "Customer cancelled" }, fullKey);
+  assert.equal(full.status, 201, JSON.stringify(full.json));
+  assert.equal(full.json.refund.status, "succeeded");
+  assert.equal(full.json.refund.id, unsettledTx.id);
+  assert.deepEqual(full.json.allocation, [{ tender: "braintree", amountMinor: String(unsettledOrder.capturedMinor) }]);
+
+  const [refundedFull] = await db.select().from(orders).where(eq(orders.id, unsettledOrder.id));
+  assert.equal(refundedFull.financialStatus, "refunded");
+  assert.equal(refundedFull.refundedMinor, unsettledOrder.capturedMinor);
+  const fullTxRows = await db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orderId, unsettledOrder.id), eq(paymentTransactions.kind, "refund")));
+  assert.deepEqual(fullTxRows.map(r => [r.provider, r.status, r.amountMinor]), [["braintree", "succeeded", unsettledOrder.capturedMinor]]);
+
+  // Idempotent retry on full refund returns the exact same 201 without creating another Braintree operation.
+  const fullRetry = await postRefund(unsettledOrder.id, { amountMinor: Number(unsettledOrder.capturedMinor), reason: "Customer cancelled" }, fullKey);
+  assert.equal(fullRetry.status, 201);
+  assert.deepEqual(fullRetry.json, full.json);
+
+  // 2. Settled Braintree sale: partial refund -> idempotent retry -> second partial refund -> over-refund 409 -> webhook settlements.
+  const { order: settledOrder, tx: settledTx } = await placeOrder(true);
+  const total = Number(settledOrder.capturedMinor);
+  const part1 = 1000;
+  const part2 = total - part1;
+  assert.ok(part2 > 0);
+
+  const key1 = randomUUID();
+  const first = await postRefund(settledOrder.id, { amountMinor: part1, reason: "Partial refund 1" }, key1);
+  assert.equal(first.status, 201, JSON.stringify(first.json));
+  assert.equal(first.json.refund.status, "pending");
+  assert.ok(first.json.refund.id && first.json.refund.id !== settledTx.id);
+  assert.deepEqual(first.json.allocation, [{ tender: "braintree", amountMinor: String(part1) }]);
+
+  const creditsAfterFirst = () => [...fake.transactions.values()].filter(tx => tx.refundedTransactionId === settledTx.id);
+  assert.equal(creditsAfterFirst().length, 1);
+
+  // Idempotent retry with the same key returns identical result and issues NO second Braintree refund.
+  const retry1 = await postRefund(settledOrder.id, { amountMinor: part1, reason: "Partial refund 1" }, key1);
+  assert.equal(retry1.status, 201);
+  assert.deepEqual(retry1.json, first.json);
+  assert.equal(creditsAfterFirst().length, 1);
+
+  // Second partial refund for the exact remaining balance succeeds.
+  const key2 = randomUUID();
+  const second = await postRefund(settledOrder.id, { amountMinor: part2, reason: "Partial refund 2" }, key2);
+  assert.equal(second.status, 201, JSON.stringify(second.json));
+  assert.equal(second.json.refund.status, "pending");
+  assert.notEqual(second.json.refund.id, first.json.refund.id);
+  assert.deepEqual(second.json.allocation, [{ tender: "braintree", amountMinor: String(part2) }]);
+  assert.equal(creditsAfterFirst().length, 2);
+
+  // Attempting to refund 1 more minor unit is rejected with 409 because pending refunds already claim the full captured balance.
+  const over = await postRefund(settledOrder.id, { amountMinor: 1, reason: "Over refund" });
+  assert.equal(over.status, 409, JSON.stringify(over.json));
+  assert.equal(creditsAfterFirst().length, 2);
+
+  // Verify cm__provider_operations persisted both refund operations idempotently and cm__refunds bound providerRefundId.
+  const opRows = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.paymentProvider, "braintree"), eq(providerOperations.operation, "refund")));
+  assert.equal(opRows.length, 3, "full void refund + 2 partial credit refunds recorded in cm__provider_operations");
+  assert.ok(opRows.every(op => op.state === "confirmed" && Boolean(op.remoteId)));
+
+  const refundRows = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, settledOrder.id)));
+  assert.equal(refundRows.length, 2);
+  assert.deepEqual(new Set(refundRows.map(r => r.providerRefundId)), new Set([first.json.refund.id, second.json.refund.id]));
+
+  // Settle credit 1 via Braintree webhook -> partially_refunded; settle credit 2 -> refunded.
+  await deliverCreditSettlement(first.json.refund.id);
+  const [afterFirstSettle] = await db.select().from(orders).where(eq(orders.id, settledOrder.id));
+  assert.equal(afterFirstSettle.financialStatus, "partially_refunded");
+  assert.equal(afterFirstSettle.refundedMinor, BigInt(part1));
+
+  await deliverCreditSettlement(second.json.refund.id);
+  const [afterSecondSettle] = await db.select().from(orders).where(eq(orders.id, settledOrder.id));
+  assert.equal(afterSecondSettle.financialStatus, "refunded");
+  assert.equal(afterSecondSettle.refundedMinor, settledOrder.capturedMinor);
+});
+
+test("suggestedTransactions echo works for Braintree and checkRequestedTenders accepts all direct gateways", async (t) => {
+  const { db, app, orgId, ownerKey, placeOrder, postRefund } = await braintreeOrderFixture(t, "refund_bt_echo");
+  const { order } = await placeOrder(false);
+  const lines = await db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id)));
+
+  const suggestRes = await app.request(`/admin/v1/orgs/${orgId}/orders/${order.id}/refunds/suggest`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${ownerKey}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      refundLineItems: lines.map(l => ({ lineItemId: l.id, quantity: l.quantity, restockType: "NO_RESTOCK" })),
+      shipping: { fullRefund: true },
+    }),
+  });
+  const suggestText = await suggestRes.text();
+  assert.equal(suggestRes.status, 200, suggestText);
+  const suggested = JSON.parse(suggestText) as {
+    suggestedRefund: { suggestedTransactions: { gateway: string; parentTransactionId: string | null; amountMinor: string }[] };
+  };
+  const txs = suggested.suggestedRefund.suggestedTransactions;
+  assert.equal(txs.length, 1);
+  assert.equal(txs[0].gateway, "braintree");
+
+  // Echoing suggestedTransactions directly back into POST /refunds must succeed (201), never 400.
+  const echoed = await postRefund(order.id, {
+    refundLineItems: lines.map(l => ({ lineItemId: l.id, quantity: l.quantity, restockType: "NO_RESTOCK" })),
+    shipping: { fullRefund: true },
+    transactions: txs.map(tx => ({
+      gateway: tx.gateway,
+      parentId: tx.parentTransactionId ?? undefined,
+      amountMinor: Number(tx.amountMinor),
+    })),
+    note: "Echo suggested transactions",
+  });
+  assert.equal(echoed.status, 201, JSON.stringify(echoed.json));
+  assert.equal(echoed.json.refund.status, "succeeded");
+
+  // Direct checkRequestedTenders accepts braintree, adyen, nmi, authorizenet and rejects unknown gateways.
+  for (const gw of ["braintree", "adyen", "nmi", "authorizenet"] as const) {
+    assert.doesNotThrow(() => checkRequestedTenders(
+      [{ gateway: gw, amountMinor: 500 }],
+      [{ kind: "REFUND", gateway: gw, parentTransactionId: null, amountMinor: "500", maximumRefundableMinor: "500" }],
+      "CAD",
+    ));
+  }
+  assert.throws(() => checkRequestedTenders(
+    [{ gateway: "bogus", amountMinor: 500 }],
+    [{ kind: "REFUND", gateway: "braintree", parentTransactionId: null, amountMinor: "500", maximumRefundableMinor: "500" }],
+    "CAD",
+  ), /must be one of/);
+});
+
+test("Braintree poller settles submitted refunds without webhook, executes restock, disables refunded product cards, and handles settlement_declined", async (t) => {
+  const { db, shop, orgId, route, fake, gateway, placeOrder, postRefund } = await braintreeOrderFixture(t, "refund_bt_poll");
+
+  // Create a dedicated gift-card product so shop.A stays a normal tracked physical item for CANCEL restock testing.
+  const gcProductId = randomUUIDv7();
+  const gcVariantId = randomUUIDv7();
+  await db.insert(products).values({ orgId, id: gcProductId, legacyId: 200n, handle: "gc", title: "Gift Card", isGiftCard: true });
+  await db.insert(variants).values({
+    orgId, id: gcVariantId, legacyId: 201n, productId: gcProductId, title: "CAD 10",
+    position: 1, priceMinor: 1000n, currency: "CAD", inventoryTracked: false, requiresShipping: false,
+  });
+  const gcVariant = { id: gcVariantId, gid: "gid://shopify/ProductVariant/201" };
+  const mixedItems = [{ variant: shop.A, quantity: 1 }, { variant: gcVariant, quantity: 1 }];
+
+  // 1. Immediate sync void refund on unsettled Braintree order disables refunded gift-card product immediately.
+  const { order: syncOrder } = await placeOrder(false, mixedItems);
+  const [syncIssued] = await db.select().from(orderGiftCards).where(and(eq(orderGiftCards.orgId, orgId), eq(orderGiftCards.orderId, syncOrder.id)));
+  assert.ok(syncIssued, "gift-card product should be issued on paid Braintree order");
+  const syncRefund = await postRefund(syncOrder.id, { amountMinor: Number(syncOrder.capturedMinor), note: "Immediate void" });
+  assert.equal(syncRefund.status, 201, JSON.stringify(syncRefund.json));
+  assert.equal(syncRefund.json.refund.status, "succeeded");
+  const [disabledAfterSync] = await db.select().from(giftCards).where(eq(giftCards.id, syncIssued.giftCardId));
+  assert.equal(disabledAfterSync.status, "disabled", "immediate gateway refund must disable refunded gift-card product");
+
+  // 2. Settled Braintree order -> partial line refund with CANCEL restock -> pending until poller settles credit.
+  const { order: settledOrder } = await placeOrder(true, mixedItems);
+  const lines = await db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, settledOrder.id)));
+  const lineA = lines.find(l => l.variantId === shop.A.id)!;
+  const lineGc = lines.find(l => l.variantId === gcVariant.id)!;
+  assert.ok(lineA && lineGc);
+  const [asyncIssued] = await db.select().from(orderGiftCards).where(and(eq(orderGiftCards.orgId, orgId), eq(orderGiftCards.orderId, settledOrder.id)));
+  assert.ok(asyncIssued);
+
+  const [levelABefore] = await db.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, shop.A.id)));
+  const committedBefore = levelABefore.committed;
+
+  const refundKey1 = randomUUID();
+  const pendingRes = await postRefund(settledOrder.id, {
+    refundLineItems: [
+      { lineItemId: lineA.id, quantity: 1, restockType: "CANCEL" },
+      { lineItemId: lineGc.id, quantity: 1, restockType: "NO_RESTOCK" },
+    ],
+  }, refundKey1);
+  assert.equal(pendingRes.status, 201, JSON.stringify(pendingRes.json));
+  assert.equal(pendingRes.json.refund.status, "pending");
+  const creditId = pendingRes.json.refund.id as string;
+
+  // nextDueAt must be populated on the Braintree refund op so the poller picks it up.
+  const [opBefore] = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operation, "refund"), eq(providerOperations.remoteId, creditId)));
+  assert.ok(opBefore.nextDueAt, "Braintree refund operation must schedule nextDueAt for polling");
+
+  // findOperation("refund") reports "pending" while submitted_for_settlement.
+  const pendingLookup = await gateway.findOperation(opBefore.operationKey, { timeoutMs: 2000, retries: 0 });
+  assert.equal(pendingLookup.ok, true);
+  assert.ok(pendingLookup.ok && pendingLookup.value && "status" in pendingLookup.value && pendingLookup.value.status === "pending");
+
+  // Settle in FakeBraintree WITHOUT delivering any webhook; poller must settle, restock, disable gift-card product, and clear nextDueAt.
+  fake.settle(creditId);
+  const polled = await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
+  assert.ok(polled >= 1);
+
+  const [afterPollOrder] = await db.select().from(orders).where(eq(orders.id, settledOrder.id));
+  assert.ok(afterPollOrder.refundedMinor > 0n);
+  const [levelAAfter] = await db.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, shop.A.id)));
+  assert.equal(levelAAfter.committed, committedBefore - 1, "poller settlement must release CANCEL-restock committed stock");
+  const [disabledAfterPoll] = await db.select().from(giftCards).where(eq(giftCards.id, asyncIssued.giftCardId));
+  assert.equal(disabledAfterPoll.status, "disabled", "poller settlement must disable refunded gift-card product");
+  const [opAfter] = await db.select().from(providerOperations).where(eq(providerOperations.operationKey, opBefore.operationKey));
+  assert.equal(opAfter.nextDueAt, null, "poller must clear nextDueAt once refund settles");
+
+  // 3. Broadened unbound-reservation guard: a Braintree webhook cannot create a duplicate cm__refunds row while a pending reservation has providerRefundId=null.
+  const { order: guardOrder, tx: guardTx } = await placeOrder(true);
+  await db.insert(refunds).values({
+    orgId, id: randomUUID(), orderId: guardOrder.id, amountMinor: 500n, status: "pending",
+    paymentProvider: "braintree", providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
+    providerPaymentId: guardTx.id, providerRefundId: null, createdAt: new Date(),
+  });
+  await assert.rejects(
+    withTx(db, tx => settleDirectRefund(tx, {
+      kind: "refund", route, version: 1, eventId: randomUUID(), occurredAt: new Date().toISOString(),
+      providerPaymentId: guardTx.id, providerRefundId: "bt_credit_race",
+      refund: { id: "bt_credit_race", paymentId: guardTx.id, amount: { minor: 500n, currency: "CAD" }, status: "succeeded" },
+    }, new Date()), { orgId }),
+    /awaiting request binding/,
+  );
+
+  // 4. Settlement-declined refund on CANCEL-restock line marks refund failed, flags order attention, and refreshes fulfillment state.
+  const { order: declinedOrder } = await placeOrder(true);
+  const decLines = await db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, declinedOrder.id)));
+  const decLineA = decLines.find(l => l.variantId === shop.A.id)!;
+  const decRes = await postRefund(declinedOrder.id, {
+    refundLineItems: [{ lineItemId: decLineA.id, quantity: 1, restockType: "CANCEL" }],
+  });
+  assert.equal(decRes.status, 201, JSON.stringify(decRes.json));
+  const decCreditId = decRes.json.refund.id as string;
+  fake.transactions.get(decCreditId)!.status = "settlement_declined";
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
+  const [decRefundRow] = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.providerRefundId, decCreditId)));
+  assert.equal(decRefundRow.status, "failed");
+  const [decOrderAfter] = await db.select().from(orders).where(eq(orders.id, declinedOrder.id));
+  assert.match(decOrderAfter.attentionReason ?? "", /settlement declined/);
+});
+
+test("applyPendingRestockInTx waits for all non-Stripe payment-gateway legs before restocking", async (t) => {
+  const { db, shop, orgId, route, placeOrder } = await braintreeOrderFixture(t, "refund_bt_multileg");
+  const { order, tx } = await placeOrder(true);
+  const [lineA] = await db.select().from(orderLines).where(and(eq(orderLines.orgId, orgId), eq(orderLines.orderId, order.id), eq(orderLines.variantId, shop.A.id)));
+  const [levelBefore] = await db.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, shop.A.id)));
+
+  const leg1Id = randomUUID();
+  const leg2Id = randomUUID();
+  await db.insert(refunds).values([
+    {
+      orgId, id: leg1Id, orderId: order.id, amountMinor: 500n, status: "succeeded",
+      paymentProvider: "braintree", providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
+      providerPaymentId: tx.id, providerRefundId: "bt_leg_1", createdAt: new Date(),
+    },
+    {
+      orgId, id: leg2Id, orderId: order.id, amountMinor: 500n, status: "pending",
+      paymentProvider: "braintree", providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
+      providerPaymentId: tx.id, providerRefundId: "bt_leg_2", createdAt: new Date(),
+    },
+  ]);
+  await db.insert(refundPlans).values({
+    orgId, requestId: leg1Id, orderId: order.id, committedMinor: 0n, stripeMinor: 1000n,
+    paymentProvider: "braintree", providerAccountId: route.accountId, merchantAccountId: route.merchantAccountId,
+    providerMinor: 1000n,
+    result: { allocation: [{ tender: "braintree", amountMinor: "500" }, { tender: "braintree", amountMinor: "500", refundId: leg2Id }] },
+    restocked: false,
+    restockPlan: [{ orderLineId: lineA.id, quantity: 1, restockType: "CANCEL", locationId: null }],
+  });
+
+  // Leg 1 succeeded while leg 2 is still pending -> MUST NOT restock yet!
+  await withTx(db, async txx => {
+    const [locked] = await txx.select().from(orders).where(eq(orders.id, order.id)).for("update");
+    await applyPendingRestockInTx(txx, orgId, locked, leg1Id, new Date());
+  }, { orgId });
+  const [planMid] = await db.select().from(refundPlans).where(eq(refundPlans.requestId, leg1Id));
+  assert.equal(planMid.restocked, false, "multi-leg braintree refund must not restock while leg 2 is pending");
+  const [levelMid] = await db.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, shop.A.id)));
+  assert.equal(levelMid.committed, levelBefore.committed);
+
+  // Now leg 2 settles to succeeded -> restock executes!
+  await db.update(refunds).set({ status: "succeeded" }).where(eq(refunds.id, leg2Id));
+  await withTx(db, async txx => {
+    const [locked] = await txx.select().from(orders).where(eq(orders.id, order.id)).for("update");
+    await applyPendingRestockInTx(txx, orgId, locked, leg2Id, new Date());
+  }, { orgId });
+  const [planDone] = await db.select().from(refundPlans).where(eq(refundPlans.requestId, leg1Id));
+  assert.equal(planDone.restocked, true);
+  const [levelAfter] = await db.select().from(inventoryLevels).where(and(eq(inventoryLevels.orgId, orgId), eq(inventoryLevels.variantId, shop.A.id)));
+  assert.equal(levelAfter.committed, levelBefore.committed - 1);
+});
+
+test("PayPal governed refunds: 429 stays retryable, findOperation reconciles >5h retries, and declined split refunds queue refunds/create for gift-card share", async (t) => {
+  const { db, drop } = await testDatabase("refund_pp_resilience");
+  t.after(drop);
+  const shop = await seedShop(db);
+  const { orgId } = shop;
+  const account = await registerPaymentAccount(db, orgId, {
+    paymentProvider: "paypal", merchantRef: "PP_REFUND_SELLER", live: false, accepting: true,
+  });
+  const child = await registerMerchantAccount(db, orgId, {
+    providerAccountId: account.id, externalRef: "PP_REFUND_SELLER", currency: "CAD", isDefault: true,
+  });
+  await db.update(shops)
+    .set({ defaultPaymentProvider: "paypal", defaultPaymentAccountId: account.id })
+    .where(eq(shops.orgId, orgId));
+  const route = { paymentProvider: "paypal" as const, orgId, accountId: account.id, merchantAccountId: child.id, live: false };
+  const fake = new FakePayPal(Date.now);
+  const gateway = createPayPalGateway(
+    route,
+    new PayPalClient({ clientId: "platform", clientSecret: "test-only", fetch: fake.fetch, now: Date.now }),
+    { db, now: Date.now },
+  );
+  const settings = settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "paypal" });
+  const payments = paymentsFromSettings(settings, {}, [gateway], orgId);
+  const deps = { ...checkoutDepsFor({}, settings, payments), paymentsShop: orgId };
+  const app = await createApp(db, deps);
+  const ownerKey = testKey("pp-refund-owner");
+  await seedKey(db, orgId, ownerKey);
+
+  async function placePayPalOrder(withGiftCardMinor = 0n) {
+    const cart = await newCart(shop, [{ variant: shop.A, quantity: 1 }], [], "buyer@example.org",
+      { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" });
+    const session = await gateway.createSession({
+      key: `pp-sess-${randomUUID()}`, checkoutId: randomUUID(), snapshotId: "s", method: "paypal",
+      capture: "auto", amount: { currency: "CAD", minor: 2500n - withGiftCardMinor }, returnUrl: "https://shop.example/return",
+    }, { timeoutMs: 2000, retries: 0 });
+    assert.ok(session.ok);
+    fake.approve(session.value.id);
+    const paid = await gateway.confirm({ key: `pp-conf-${randomUUID()}`, sessionId: session.value.id, token: session.value.id }, { timeoutMs: 2000, retries: 0 });
+    assert.ok(paid.ok && paid.value.paymentId && paid.value.chargeId);
+    const orderId = randomUUID();
+    const orderNum = Math.floor(Math.random() * 900_000) + 1000;
+    const now = new Date();
+    await db.insert(orders).values({
+      orgId, id: orderId, legacyId: BigInt(orderNum), number: orderNum, displayName: `#${orderNum}`, status: "open",
+      financialStatus: "paid", fulfillmentStatus: "unfulfilled", currency: "CAD",
+      subtotalMinor: 2500n, discountMinor: 0n, shippingMinor: 0n, taxMinor: 0n, totalMinor: 2500n,
+      capturedMinor: 2500n, refundedMinor: 0n,
+      paymentProvider: "paypal", providerAccountId: account.id, merchantAccountId: child.id,
+      providerSessionId: session.value.id, providerPaymentId: paid.value.paymentId, providerChargeId: paid.value.chargeId,
+      providerAmountTotalMinor: 2500n - withGiftCardMinor, email: "buyer@example.org", placedAt: now, createdAt: now, updatedAt: now,
+    });
+    await db.insert(paymentTransactions).values({
+      orgId, id: randomUUID(), orderId, provider: "paypal", providerAccountId: account.id, merchantAccountId: child.id,
+      providerPaymentId: paid.value.paymentId, providerChargeId: paid.value.chargeId, providerObjectId: paid.value.paymentId,
+      kind: "sale", status: "succeeded", amountMinor: 2500n - withGiftCardMinor, currency: "CAD", providerCurrency: "CAD",
+      providerEventId: `sale:${orderId}`, createdAt: now,
+    });
+    if (withGiftCardMinor > 0n) {
+      const issued = await withTx(db, async tx => {
+        const res = await issueGiftCard(tx, orgId, {
+          initialMinor: Number(withGiftCardMinor), currency: "CAD", codeSha256: null, lastCharacters: "1234", expiresAt: null, note: "test",
+        }, "admin", randomUUID());
+        await postGiftEntry(tx, res.card, "pending", -withGiftCardMinor, "checkout", orderId);
+        return res;
+      }, { orgId });
+      await db.insert(paymentTransactions).values({
+        orgId, id: randomUUID(), orderId, provider: "gift_card", giftCardId: issued.card.id,
+        kind: "sale", status: "succeeded", amountMinor: withGiftCardMinor, currency: "CAD",
+        stripeObjectId: issued.card.id, providerEventId: `gc:${orderId}`, createdAt: now,
+      });
+    }
+    return { orderId, captureId: paid.value.chargeId, cartId: cart.id };
+  }
+
+  async function postRefund(orderId: string, body: Record<string, unknown>, idempotencyKey = randomUUID()) {
+    const res = await app.request(`/admin/v1/orgs/${orgId}/orders/${orderId}/refunds`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ownerKey}`, "content-type": "application/json", "idempotency-key": idempotencyKey },
+      body: JSON.stringify(body),
+    });
+    return {
+      status: res.status,
+      json: await res.json() as { refund: { status: string; id: string }; allocation?: { tender: string; amountMinor: string }[]; error?: string },
+    };
+  }
+
+  // 1. PayPal HTTP 429 (retryable, outcome: "unsent") must return 502 and stay retryable — NOT permanently 409 failed!
+  const { orderId: rateOrderId } = await placePayPalOrder();
+  const rateKey = randomUUID();
+  fake.fault("429", /\/refund$/);
+  const first429 = await postRefund(rateOrderId, { amountMinor: 500, reason: "Rate-limited refund" }, rateKey);
+  assert.equal(first429.status, 502, JSON.stringify(first429.json));
+  const [stillPending] = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, rateOrderId)));
+  assert.equal(stillPending.status, "pending", "HTTP 429 must keep refund row pending, not failed");
+
+  const retried429 = await postRefund(rateOrderId, { amountMinor: 500, reason: "Rate-limited refund" }, rateKey);
+  assert.equal(retried429.status, 201, JSON.stringify(retried429.json));
+  assert.equal(retried429.json.refund.status, "succeeded");
+
+  // 2. Timeout after PayPal created the refund, even >5 hours later -> retry reconciles via findOperation() without double-refunding!
+  const { orderId: timeoutOrderId, captureId: timeoutCapId } = await placePayPalOrder();
+  const timeoutKey = randomUUID();
+  fake.fault("timeout", /\/refund$/);
+  const timedOut = await postRefund(timeoutOrderId, { amountMinor: 700, reason: "Timed out refund" }, timeoutKey);
+  assert.equal(timedOut.status, 502, JSON.stringify(timedOut.json));
+  assert.equal([...fake.refunds.values()].filter(r => r.supplementary_data.related_ids.capture_id === timeoutCapId).length, 1);
+
+  // Age cm__refunds.createdAt past 5 hours so the old guard would have blocked without findOperation().
+  await db.update(refunds).set({ createdAt: new Date(Date.now() - 6 * 3600_000) })
+    .where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, timeoutOrderId)));
+
+  const reconciled = await postRefund(timeoutOrderId, { amountMinor: 700, reason: "Timed out refund" }, timeoutKey);
+  assert.equal(reconciled.status, 201, JSON.stringify(reconciled.json));
+  assert.equal(reconciled.json.refund.status, "succeeded");
+  assert.equal([...fake.refunds.values()].filter(r => r.supplementary_data.related_ids.capture_id === timeoutCapId).length, 1,
+    "reconciliation via findOperation must not create a second remote refund");
+
+  // 3. Split gift-card + PayPal refund where PayPal declines -> queues refunds/create for the gift-card share ONLY.
+  const { orderId: splitOrderId, captureId: splitCapId } = await placePayPalOrder(1000n);
+  // Make PayPal reject the refund with 422 REFUND_AMOUNT_EXCEEDED by draining the capture remotely first.
+  const drained = await gateway.refund({ key: randomUUID(), paymentId: splitCapId, amount: { currency: "CAD", minor: 1500n } }, { timeoutMs: 2000, retries: 0 });
+  assert.ok(drained.ok);
+  await db.delete(outbox).where(eq(outbox.orgId, orgId));
+
+  const declinedSplit = await postRefund(splitOrderId, { amountMinor: 1500, reason: "Split refund decline" });
+  assert.equal(declinedSplit.status, 409, JSON.stringify(declinedSplit.json));
+  assert.match(String(declinedSplit.json.error ?? ""), /PayPal declined/i);
+  const queued = await db.select().from(outbox).where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "refunds/create")));
+  assert.equal(queued.length, 1, "declined split PayPal refund must queue refunds/create for returned gift-card share");
+  assert.equal((queued[0].payload as { amountMinor: string }).amountMinor, "1000", "refunds/create must report only the returned gift-card share");
+
+  // 4. 100%-PayPal refund that declines queues ZERO refunds/create events.
+  const { orderId: pureDeclineOrderId, captureId: pureCapId } = await placePayPalOrder(0n);
+  assert.ok((await gateway.refund({ key: randomUUID(), paymentId: pureCapId, amount: { currency: "CAD", minor: 2500n } }, { timeoutMs: 2000, retries: 0 })).ok);
+  await db.delete(outbox).where(eq(outbox.orgId, orgId));
+  const declinedPure = await postRefund(pureDeclineOrderId, { amountMinor: 500, reason: "Pure decline" });
+  assert.equal(declinedPure.status, 409, JSON.stringify(declinedPure.json));
+  const queuedPure = await db.select().from(outbox).where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "refunds/create")));
+  assert.equal(queuedPure.length, 0, "100% declined gateway refund must not queue refunds/create");
+});

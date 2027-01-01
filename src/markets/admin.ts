@@ -14,6 +14,7 @@ import type { Queryable, Tx } from "../db/client.ts";
 import { paramsDigest } from "../governance/canonical.ts";
 import { carts, checkouts, exchangeRates, marketCountries, marketPrices, markets, metafields, orders, outbox, products, shops, variants } from "../db/schema.ts";
 import { CHECKOUT_CURRENCIES } from "../money/currencies.ts";
+import { displayNames } from "../intl/display-names.ts";
 import { decimal, fractionDigits, gid, parseGid } from "../format.ts";
 import { ROUNDINGS, formatRate, parseRate } from "./convert.ts";
 import type { Rounding } from "./convert.ts";
@@ -43,16 +44,21 @@ export type MarketPatch = {
   exchangeRate?: { rate: string; source: string };
 };
 
-const KNOWN_COUNTRIES = (() => {
-  const names = new Intl.DisplayNames(["en"], { type: "region" });
-  const known = new Set<string>();
-  for (let a = 65; a <= 90; a++) for (let b = 65; b <= 90; b++) {
-    const code = String.fromCharCode(a, b);
-    const name = names.of(code);
-    if (name && name !== code && !/^Unknown/i.test(name)) known.add(code);
+let knownCountriesCache: ReadonlySet<string> | undefined;
+
+function knownCountries(): ReadonlySet<string> {
+  if (!knownCountriesCache) {
+    const names = displayNames("region");
+    const known = new Set<string>();
+    for (let a = 65; a <= 90; a++) for (let b = 65; b <= 90; b++) {
+      const code = String.fromCharCode(a, b);
+      const name = names.of(code);
+      if (name && name !== code && !/^Unknown/i.test(name)) known.add(code);
+    }
+    knownCountriesCache = known;
   }
-  return known;
-})();
+  return knownCountriesCache;
+}
 
 const text = (value: unknown, path: string, max: number): string => {
   if (typeof value !== "string" || !value.trim() || value.length > max || value.includes("\0")) throw bad(path, `${path} must be text of 1 to ${max} characters`);
@@ -70,11 +76,13 @@ export function currencyOf(value: unknown, path: string): string {
 
 export function parseRegions(value: unknown, path = "regions"): string[] {
   if (!Array.isArray(value) || value.length > 250) throw bad(path, `${path} must be a list of up to 250 countries`);
+  if (!value.length) return [];
+  const known = knownCountries();
   const seen = new Set<string>();
   return value.map((entry, i) => {
     const raw = typeof entry === "string" ? entry : (object(entry, `${path}[${i}]`).countryCode as unknown);
     const code = typeof raw === "string" ? raw.trim().toUpperCase() : "";
-    if (!KNOWN_COUNTRIES.has(code)) throw bad(`${path}[${i}].countryCode`, `${String(raw)} is not a country code`);
+    if (!known.has(code)) throw bad(`${path}[${i}].countryCode`, `${String(raw)} is not a country code`);
     if (seen.has(code)) throw bad(`${path}[${i}].countryCode`, `${code} is listed twice`, "TAKEN");
     seen.add(code);
     return code;

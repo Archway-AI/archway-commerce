@@ -11,6 +11,7 @@ import { drainProviderEvents } from "../ops/provider-replay-worker.ts";
 import { paymentGatewayRegistry, type AdyenShopConfig } from "../shop/payments.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "./accounts.ts";
 import { adyenGateway } from "./adyen-adapter.ts";
+import { withExperimentalEnv } from "./experimental.ts";
 import { FakeAdyen } from "./fake-adyen.ts";
 import type { Route } from "./port.ts";
 
@@ -85,9 +86,10 @@ export async function world(t: TestContext, opts: { merchantCurrency?: string } 
   const gateway = adyenGateway(db, route, { apiKey: fake.apiKey, merchantAccount: fake.merchantAccount, environment: "test" }, { testEndpoint: fake.endpoint, singlePartialCapture: true });
   const deps = fakeDeps(new FakeStripe(), { adyen: () => config, registry: (o) => paymentGatewayRegistry(o, [gateway]) });
   const app = testApp(db, deps);
-  const deliver = (body: string, headers: Record<string, string> = {}) => app.request(`/webhooks/payments/adyen/${orgId}`, {
+  const expEnv = { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" };
+  const deliver = (body: string, headers: Record<string, string> = {}) => withExperimentalEnv(expEnv, () => app.request(`/webhooks/payments/adyen/${orgId}`, {
     method: "POST", headers: { "content-type": "application/json", ...headers }, body,
-  });
+  }));
   const events = () => admin.db.select().from(cm.providerEvents).where(and(eq(cm.providerEvents.orgId, orgId), eq(cm.providerEvents.provider, "adyen")));
   const operations = () => admin.db.select().from(cm.providerOperations).where(eq(cm.providerOperations.orgId, orgId));
   return { admin, db, shop, orgId, fake, route, config, gateway, deps, app, deliver, events, operations };
@@ -105,7 +107,7 @@ export async function adyenPrimaryShop(t: TestContext) {
     const [row] = await w.admin.db.select().from(cm.checkouts).where(and(eq(cm.checkouts.orgId, w.orgId), eq(cm.checkouts.cartId, cart.id)));
     return row;
   };
-  const drain = () => drainProviderEvents(w.db, deps, w.orgId);
+  const drain = () => drainProviderEvents(w.db, deps, w.orgId, undefined, undefined, undefined, { ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "1" });
   const backlog = async () => (await withOrg(w.orgId, () => opsHealth(w.db, { orgId: w.orgId }))).stripeEvents;
   return { ...w, deps, app, cart, page, returnPage, checkoutRow, drain, backlog };
 }

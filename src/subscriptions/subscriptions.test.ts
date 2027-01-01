@@ -488,4 +488,36 @@ describe("what a customer does to their subscription", () => {
   test("a customer who is not signed in gets nothing", async () => {
     assert.equal((await gql(LIST, {}, "")).status, 401);
   });
+
+  test("GET /subscription-contracts filters by originOrderRef (order number or UUID)", async () => {
+    const c = await row();
+    const [origin] = await w.t.db.select().from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.id, c.originOrderId!)));
+    assert.ok(origin, "origin order exists");
+    const get = async (path: string) => {
+      const res = await w.admin(path, {}, "GET");
+      return { status: res.status, json: (await res.json()) as Json };
+    };
+
+    const byNumber = await get(`/subscription-contracts?originOrderRef=${origin.number}`);
+    assert.equal(byNumber.status, 200);
+    assert.deepEqual((byNumber.json.contracts as { id: string }[]).map((x) => x.id), [c.id]);
+
+    const byUuid = await get(`/subscription-contracts?originOrderRef=${origin.id}`);
+    assert.equal(byUuid.status, 200);
+    assert.deepEqual((byUuid.json.contracts as { id: string }[]).map((x) => x.id), [c.id]);
+
+    const byMissingNumber = await get("/subscription-contracts?originOrderRef=999999");
+    assert.equal(byMissingNumber.status, 200);
+    assert.deepEqual(byMissingNumber.json.contracts, []);
+
+    const byBadRef = await get("/subscription-contracts?originOrderRef=not-an-order");
+    assert.equal(byBadRef.status, 200);
+    assert.deepEqual(byBadRef.json.contracts, []);
+
+    const mismatched = await get(`/subscription-contracts?originOrderId=${randomUUIDv7()}&originOrderRef=${origin.number}`);
+    assert.equal(mismatched.status, 200);
+    assert.deepEqual(mismatched.json.contracts, []);
+
+    assert.equal((await get("/subscription-contracts?originOrderId=not-a-uuid")).status, 400);
+  });
 });

@@ -172,6 +172,17 @@ describe("CHK-24 disputes and chargebacks", () => {
     await deliverEmails(t.db, deps);
     assert.equal(transport.sent.filter((m) => /dispute/i.test(m.subject)).length, 1, "sent once");
   });
+
+  test("cross-currency dispute formats attention_reason using the dispute row currency rather than order currency", async () => {
+    const order = await paidOrder("pi_d_fx");
+    assert.equal(order.currency, "CAD");
+    // JPY has 0 fractional digits while CAD has 2; 1500 minor units in JPY must format as "1500 JPY", not "15.0 JPY".
+    const res = await send("charge.dispute.created", disputeObject("pi_d_fx", { id: "dp_fx_1", amount: 1500, currency: "jpy" }));
+    assert.equal(res.status, 200);
+    const flagged = await reload(order.id);
+    assert.match(flagged.attentionReason ?? "", /1500\.0 JPY/);
+    assert.doesNotMatch(flagged.attentionReason ?? "", /15\.0 JPY/);
+  });
 });
 
 describe("CHK-24 the reconcile script compares disputes", () => {

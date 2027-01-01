@@ -10,7 +10,7 @@
 // Either way the order records who ended the hold, when and why (hold_resolution, hold_resolved_by, hold_resolved_at, hold_resolution_note).
 // "Who" comes from the authenticated governance key (requester.display); an optional `by` in the body is kept only as a display note.
 import { randomUUIDv7 } from "node:crypto";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
@@ -74,16 +74,23 @@ export function parseHoldBody(body: unknown): { resolution: HoldResolution; by?:
   return parsedBy === undefined ? { resolution: resolution as HoldResolution, note: parsedNote } : { resolution: resolution as HoldResolution, by: parsedBy, note: parsedNote };
 }
 
+export type ParsedOrderRef = { kind: "number"; value: number } | { kind: "legacy"; value: bigint } | { kind: "id"; value: string };
+
+/** Parses what a person types to name an order: its number, its Shopify-era id or its UUID (lowercased). Null when none of those. */
+export function parseOrderRef(ref: string): ParsedOrderRef | null {
+  if (/^\d{1,9}$/.test(ref)) return { kind: "number", value: Number(ref) };
+  if (/^\d{10,18}$/.test(ref)) return { kind: "legacy", value: BigInt(ref) };
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref)) return { kind: "id", value: ref.toLowerCase() };
+  return null;
+}
+
 /** The condition that picks an order by what a person types: its number, its Shopify-era id or its UUID. Undefined when the text is none of those. */
 export function orderRefMatch(ref: string) {
-  const byNumber = /^\d{1,9}$/.test(ref) ? Number(ref) : null;
-  const byLegacy = /^\d{10,18}$/.test(ref) ? BigInt(ref) : null;
-  const byId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref) ? ref : null;
-  return or(
-    byNumber !== null ? eq(orders.number, byNumber) : undefined,
-    byLegacy !== null ? eq(orders.legacyId, byLegacy) : undefined,
-    byId !== null ? eq(orders.id, byId) : undefined,
-  );
+  const parsed = parseOrderRef(ref);
+  if (!parsed) return undefined;
+  return parsed.kind === "number" ? eq(orders.number, parsed.value)
+    : parsed.kind === "legacy" ? eq(orders.legacyId, parsed.value)
+    : eq(orders.id, parsed.value);
 }
 
 export async function resolveHold(db: Db, orgId: string, ref: string, input: { resolution: HoldResolution; by: string; note: string; displayBy?: string | null }, now: Date = new Date()) {

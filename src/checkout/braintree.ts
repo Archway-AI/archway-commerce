@@ -15,7 +15,7 @@ import { fastlaneDomainsFor, type CheckoutDeps } from "./config.ts";
 import { ensureOrder, settlePayment } from "./orders.ts";
 import { braintreeMethods, CHECKOUT_PAYMENT_METHODS } from "./payment-methods.ts";
 import { releaseCheckout } from "./release.ts";
-import { CheckoutRefused, type Created } from "./start.ts";
+import { CheckoutRefused, PAID_CART_MESSAGE, type Created } from "./start.ts";
 import type { CommerceBraintree } from "../payments/braintree-adapter.ts";
 
 const unavailable = () => new CheckoutRefused("payments_unavailable", "Payment is unavailable. Please try again later.");
@@ -42,11 +42,12 @@ export async function checkoutGateway(db: Db, deps: CheckoutDeps, checkout: Pick
  * What the page's Venmo button needs (Braintree JS v3 venmo.create): multi_use only when the checkout vaults the account, because single_use
  * silently stops Braintree from vaulting it; the USD total as purchase context; and the merchant's public Venmo profile, when one is configured.
  */
-export function venmoClientOptions(checkout: { currency: string; totalMinor: bigint | null }, storeInVaultOnSuccess: boolean, profileId?: string) {
-  const { currency, totalMinor } = checkout;
+export function venmoClientOptions(checkout: { currency: string; totalMinor: bigint | null; giftCardMinor?: bigint | null }, storeInVaultOnSuccess: boolean, profileId?: string) {
+  const { currency, totalMinor, giftCardMinor } = checkout;
+  const chargeMinor = totalMinor !== null ? subtractMinor(totalMinor, giftCardMinor ?? 0n) : null;
   return {
     usage: storeInVaultOnSuccess ? ("multi_use" as const) : ("single_use" as const),
-    ...(currency === "USD" && totalMinor !== null && totalMinor > 0n ? { totalAmount: fromMinor(totalMinor, currency) } : {}),
+    ...(currency === "USD" && chargeMinor !== null && chargeMinor > 0n ? { totalAmount: fromMinor(chargeMinor, currency) } : {}),
     ...(profileId ? { profileId } : {}),
   };
 }
@@ -80,11 +81,12 @@ export async function startBraintree(db: Db, deps: CheckoutDeps, checkout: Creat
 
 function paymentPage(token: string, checkout: Created, live: boolean, saved: typeof checkouts.$inferSelect, cards: CardPolicy, fastlane: boolean) {
   const methods = braintreeMethods(checkout.currency, cards.shopCountry, cards.blocked, checkout.paymentMethods);
+  const chargeMinor = subtractMinor(checkout.totalMinor, checkout.giftCardMinor ?? 0n);
   const client: CheckoutClient = {
     provider: "braintree", live, locale: "en", handle: saved.checkoutHandle!,
     grantPath: `/checkouts/cn/${encodeURIComponent(token)}/grant`, adapterSrc: providerAdapterUrl("braintree")!,
     methods,
-    cspNonce: randomBytes(24).toString("base64"), amount: fromMinor(checkout.totalMinor, checkout.currency), revision: revisionOf(saved),
+    cspNonce: randomBytes(24).toString("base64"), amount: fromMinor(chargeMinor, checkout.currency), revision: revisionOf(saved),
   };
   for (const key of methods) {
     const name = checkout.paymentMethods?.find(method => method.key === key)?.name;
@@ -117,23 +119,39 @@ export async function resumeBraintree(db: Db, deps: CheckoutDeps, token: string,
 }
 
 export async function walletCheckout(db: Db, deps: CheckoutDeps, token: string, key: string, handle: string, provider: "paypal" | "braintree") {
+  const keyHash = createHash("sha256").update(key).digest("hex");
   const [found] = await db.select({ saved: checkouts, buyerEmail: carts.buyerEmail, shopCountry: shops.country })
     .from(checkouts).innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
     .innerJoin(shops, eq(shops.orgId, checkouts.orgId))
-    .where(and(eq(carts.token, token), eq(carts.keySha256, createHash("sha256").update(key).digest("hex")),
+    .where(and(eq(carts.token, token), eq(carts.keySha256, keyHash),
       eq(carts.status, "checking_out"), sql`${carts.version} = ${checkouts.cartVersion} + 1`,
       deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
       eq(checkouts.checkoutHandle, handle), eq(checkouts.paymentProvider, provider),
       eq(checkouts.version, 1), eq(checkouts.status, "open"), gt(checkouts.expiresAt, new Date()),
       isNull(checkouts.closeRequestedAt), isNull(checkouts.providerPaymentId)));
   const row = found?.saved;
-  if (!row?.providerSessionId || !row.totalMinor || row.mode !== "payment" || row.taxMode !== "none" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
+  if (!row) {
+    const [completed] = await db.select({ id: checkouts.id }).from(checkouts)
+      .innerJoin(carts, and(eq(carts.orgId, checkouts.orgId), eq(carts.id, checkouts.cartId)))
+      .where(and(eq(carts.token, token), eq(carts.keySha256, keyHash), eq(carts.status, "completed"),
+        deps.paymentsShop ? eq(carts.orgId, deps.paymentsShop) : undefined,
+        eq(checkouts.checkoutHandle, handle), eq(checkouts.paymentProvider, provider)))
+      .limit(1);
+    if (completed) throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
+    throw unavailable();
+  }
+  // PayPal and Braintree wallet checkouts settle a fixed pre-calculated total without Stripe Tax calculation;
+  // refusing taxMode !== "none" preserves Stripe Tax accounting invariants (start.ts fixedPrice / orders.ts).
+  if (row.taxMode !== "none") {
+    throw new CheckoutRefused("unavailable", "This wallet checkout is unavailable when automatic tax calculation is enabled.");
+  }
+  if (!row.providerSessionId || !row.totalMinor || row.mode !== "payment" || (row.captureMethod === "automatic" && row.giftCardMinor !== 0n)) throw unavailable();
   const checkout: Created = {
     landedCostMode: row.landedCostMode, landedCostMinor: landedMinor(row),
     kind: "created", ...row.paymentSelection, giftCardMinor: row.giftCardMinor, captureMethod: row.captureMethod, orgId: row.orgId, cartId: row.cartId, checkoutId: row.id, currency: row.currency, buyerEmail: found.buyerEmail,
     tipMinor: row.tipMinor, subtotalMinor: row.subtotalMinor, discountMinor: row.discountMinor, shippingMinor: row.shippingMinor ?? 0n, totalMinor: row.totalMinor,
     discountCodes: row.discountCodes, shipping: Boolean(row.shippingOptions), offer: row.shippingOptions, shipTo: [],
-    taxMode: row.taxMode, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",
+    taxMode: row.taxMode, taxesIncluded: row.taxesIncluded, mode: row.mode, shopCountry: found.shopCountry, shippingPhone: "DONT_INCLUDE",
     deliveryAddress: row.giftDeliveryAddress, attributes: row.attributes, lines: row.lines as Created["lines"], expiresAt: row.expiresAt,
   };
   return { row, checkout };
@@ -170,10 +188,16 @@ export async function confirmBraintree(db: Db, gateway: CommerceBraintree, check
   if (!claimed) return "stale";
   const result = await gateway.confirm({ key: `bt_confirm_${id}`, sessionId: providerSessionId, token, ...(deviceData && { deviceData }), ...proof },
     { timeoutMs: 9000, retries: 0 });
-  if (!result.ok) return result.error.kind === "retryable" && result.error.outcome === "unknown" ||
-    result.error.kind === "provider" && result.error.unknown ? "pending" : "refused";
+  if (!result.ok) {
+    if ((result.error.kind === "retryable" && result.error.outcome === "unknown") ||
+      (result.error.kind === "provider" && result.error.unknown)) return "pending";
+    await withTx(db, tx => releaseCheckout(tx, checkout.orgId, id, { stripeSessionId: providerSessionId, route: checkout }));
+    return "refused";
+  }
   if (result.value.state === "paid" || result.value.state === "authorized") await settleBraintreeCheckout(db, gateway.route, result.value, new Date());
-  return ["paid", "authorized", "processing"].includes(result.value.state) ? "pending" : "refused";
+  if (["paid", "authorized", "processing"].includes(result.value.state)) return "pending";
+  await withTx(db, tx => releaseCheckout(tx, checkout.orgId, id, { stripeSessionId: providerSessionId, route: checkout }));
+  return "refused";
 }
 
 /** Synchronous confirmation and the poller share this idempotent order transaction. */

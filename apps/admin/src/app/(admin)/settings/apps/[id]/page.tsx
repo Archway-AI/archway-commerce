@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { LoadError } from "../../../../../components/settings-gate.tsx";
 import { Card, StatusBadge } from "../../../../../components/ui.tsx";
 import type { BadgeTone } from "../../../../../components/ui.tsx";
 import {
@@ -13,6 +14,7 @@ import {
   parseTab,
 } from "../../../../../lib/apps.ts";
 import type { AppState, AppTab } from "../../../../../lib/apps.ts";
+import { engineOrgFetch } from "../../../../../lib/engine.ts";
 import type { AppView, ScopeView } from "../../../../../lib/engine-types.ts";
 import { requireServerSession } from "../../../../../lib/principal.ts";
 import { ClientSecretControls, InstallControls, UninstallButton, UpdateAccessButton } from "../app-actions.tsx";
@@ -22,7 +24,9 @@ import { AppSourcePanel } from "../app-source-panel.tsx";
 import { CopyButton } from "../apps-ui.tsx";
 import { SettingsFrame } from "../../../../../components/settings-screen.tsx";
 import { ReadOnlyNotice } from "../apps-header.tsx";
+import type { FunctionsListResponse, ShopFunctionView } from "../functions/functions-model.ts";
 import { loadApp } from "../load.ts";
+import { AppFunctionsPanel } from "./app-functions-panel.tsx";
 
 export const metadata: Metadata = { title: "App" };
 export const dynamic = "force-dynamic";
@@ -64,7 +68,21 @@ function ScopeList({ handles }: { handles: string[] }) {
   );
 }
 
-function Overview({ app, scopes, owner }: { app: AppView; scopes: ScopeView[]; owner: boolean }) {
+function Overview({
+  app,
+  scopes,
+  owner,
+  canManageFunctions,
+  appFunctions,
+  timeZone,
+}: {
+  app: AppView;
+  scopes: ScopeView[];
+  owner: boolean;
+  canManageFunctions: boolean;
+  appFunctions: ShopFunctionView[];
+  timeZone?: string | undefined;
+}) {
   const state = appState(app, scopes);
   const change = accessChange(app, scopes);
   const installation = app.installation;
@@ -113,6 +131,12 @@ function Overview({ app, scopes, owner }: { app: AppView; scopes: ScopeView[]; o
         </div>
       </Card>
 
+      <AppFunctionsPanel
+        functions={appFunctions}
+        canWrite={canManageFunctions}
+        showWhenEmpty={Boolean(app.source) || (app.ownedResources?.functions ?? 0) > 0}
+        timeZone={timeZone}
+      />
       <AppFunctionSettings app={app} owner={owner} />
       <AppSourcePanel app={app} owner={owner} />
 
@@ -210,7 +234,19 @@ export default async function AppDetailPage({
     );
   }
 
-  const { app, scopes } = await loadApp(session, id);
+  const [result, functionsRes] = await Promise.all([
+    loadApp(session, id),
+    engineOrgFetch<FunctionsListResponse>(session, "/functions"),
+  ]);
+  if ("error" in result) {
+    return <SettingsFrame title="App" back={BACK}><LoadError what="App details" /></SettingsFrame>;
+  }
+  const { app, scopes } = result;
+  const appFunctions =
+    functionsRes.ok && Array.isArray(functionsRes.data?.functions)
+      ? functionsRes.data.functions.filter((fn) => fn.appId === app.id)
+      : [];
+  const canManageFunctions = session.principal.role === "owner" || session.principal.role === "staff";
   const badge = STATE_BADGE[appState(app, scopes)];
 
   return (
@@ -239,7 +275,16 @@ export default async function AppDetailPage({
         ))}
       </nav>
 
-      {tab === "overview" && <Overview app={app} scopes={scopes} owner={owner} />}
+      {tab === "overview" && (
+        <Overview
+          app={app}
+          scopes={scopes}
+          owner={owner}
+          canManageFunctions={canManageFunctions}
+          appFunctions={appFunctions}
+          timeZone={session.principal.timezone}
+        />
+      )}
       {tab === "credentials" && <Credentials app={app} owner={owner} />}
       {tab === "configuration" &&
         (owner ? (

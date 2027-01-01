@@ -38,11 +38,14 @@ describe("Archway Shipping card", () => {
     }
   });
 
-  it("offers no enable where the platform does not have it or suspended the shop, and still lets an active one be disabled", () => {
-    expect(render({ ...off, available: false })).toContain("not available on this store");
-    expect(render({ ...off, available: false })).not.toContain("<button");
+  it("offers no enable when managed shipping is disabled or suspended, and still lets an active one be disabled", () => {
+    const unavailable = render({ ...off, available: false });
+    expect(unavailable).toContain("not enabled for this deployment");
+    expect(unavailable).toContain("ARCHWAY_SHIPPING_ENABLED=1");
+    expect(unavailable).not.toContain("<button");
     const suspended = render({ ...on, account: { ...account, status: "suspended" } });
     expect(suspended).toContain("Suspended");
+    expect(suspended).not.toContain("platform operator");
     expect(suspended).not.toContain("<button");
     expect(render({ ...on, available: false })).toContain(">Disable<");
     expect(render(null)).toContain("could not be loaded");

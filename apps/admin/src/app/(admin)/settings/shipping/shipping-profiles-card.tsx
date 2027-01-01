@@ -16,16 +16,28 @@ export function ProfileRow({ profile, canWrite }: { profile: ProfileView; canWri
   return (
     <li className="flex items-start justify-between gap-3 px-3 py-2.5" data-profile={profile.id}>
       <div className="min-w-0 space-y-0.5">
-        <p className="break-words text-sm font-medium text-fg">{profile.name}</p>
+        <p className="break-words text-sm font-medium text-fg">
+          <Link href={`/settings/shipping/profiles/${profile.id}`} className="hover:underline underline-offset-4">
+            {profile.name}
+          </Link>
+        </p>
         <p className="text-xs text-muted">{`${plural(profile.productCount, "product")} · ${plural(profile.zoneCount, "zone")}`}</p>
       </div>
-      {canWrite && (
-        <RowMenu label={`Actions for ${profile.name}`} items={[
-          { label: "Choose products", onSelect: () => setDialog("products") },
-          { label: "Rename profile", onSelect: () => setDialog("rename") },
-          { label: "Delete profile", destructive: true, onSelect: () => setDialog("delete") },
-        ]} />
-      )}
+      <div className="flex shrink-0 items-center gap-2">
+        <Link
+          href={`/settings/shipping/profiles/${profile.id}`}
+          className="text-xs font-medium text-fg underline underline-offset-4 whitespace-nowrap"
+        >
+          Manage zones &amp; rates
+        </Link>
+        {canWrite && (
+          <RowMenu label={`Actions for ${profile.name}`} items={[
+            { label: "Choose products", onSelect: () => setDialog("products") },
+            { label: "Rename profile", onSelect: () => setDialog("rename") },
+            { label: "Delete profile", destructive: true, onSelect: () => setDialog("delete") },
+          ]} />
+        )}
+      </div>
       {dialog === "rename" && <ProfileNameDialog open onOpenChange={close} profile={profile} />}
       {dialog === "products" && <ProfileProductsDialog open onOpenChange={close} profile={profile} />}
       {dialog === "delete" && <DeleteProfileDialog open onOpenChange={close} profile={profile} />}

@@ -20,6 +20,7 @@ import type { EventsConfig } from "../events/webhooks.ts";
 import type { Actor } from "../governance/port.ts";
 import { governed } from "../governance/run.ts";
 import type { GovRuntime } from "../governance/run.ts";
+import { readBoundedText } from "../http/body.ts";
 import { html } from "../http/html.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import { fromThisSite, page } from "../orders/page-routes.ts";
@@ -39,6 +40,7 @@ const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token";
 const OFFLINE = "urn:shopify:params:oauth:token-type:offline-access-token";
 const ONLINE = "urn:shopify:params:oauth:token-type:online-access-token";
+const MAX_OAUTH_BODY_BYTES = 16_384;
 
 const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url");
 
@@ -59,11 +61,11 @@ export function appOauthRoutes(db: Db, deps: AppOauthDeps, limiter = makeLimiter
   /** The keys an app's client secret derives from (a platform app's from the server's own key): undefined when not configured. */
   const secretOf = (found: ResolvedApp) => appClientSecretOf(deps.events ?? {}, found);
 
-  const oauthError = (c: Context, status: 400 | 401 | 403, error: string, description: string) => {
+  const oauthError = (c: Context, status: 400 | 401 | 403 | 413, error: string, description: string) => {
     c.header("Cache-Control", "no-store");
     return c.json({ error, error_description: description }, status);
   };
-  const notice = (c: Context, title: string, message: string, status: 400 | 403 | 404 = 400) =>
+  const notice = (c: Context, title: string, message: string, status: 400 | 403 | 404 | 413 = 400) =>
     page(c, layout(title, html`<h1>${title}</h1><p>${message}</p>`), status);
 
   type Asked = { app: ResolvedApp; scopes: string[]; redirectUri: string; state: string; perUser: boolean; shop: string };
@@ -141,7 +143,10 @@ ${field("client_id", a.app.clientId)}${field("scope", a.scopes.join(","))}${fiel
   });
 
   app.post("/admin/oauth/authorize", async (c) => {
-    const form = new URLSearchParams(Object.entries(await c.req.parseBody().catch(() => ({} as Record<string, unknown>))).map(([k, v]) => [k, String(v)]));
+    const rawText = await readBoundedText(c.req.raw, MAX_OAUTH_BODY_BYTES);
+    if (rawText === null) return notice(c, "Request too large", "The request body is too large.", 413);
+    const type = (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const form = !type || type === "application/x-www-form-urlencoded" ? new URLSearchParams(rawText) : new URLSearchParams();
     // The shop is found from the client id first (every route says how it finds its shop); a foreign post still gets the same 403, whatever the id.
     await resolveByAppClient(db, form.get("client_id"), { host: new URL(c.req.url).hostname, shop: form.get("shop") });
     if (!fromThisSite(c)) return notice(c, "Request refused", "This form can only be sent from this site.", 403);
@@ -164,9 +169,18 @@ ${field("client_id", a.app.clientId)}${field("scope", a.scopes.join(","))}${fiel
 
   // ---- the token ---------------------------------------------------------------------------------------
 
-  async function body(c: Context): Promise<Record<string, string>> {
-    const type = c.req.header("content-type") ?? "";
-    const raw = type.includes("application/json") ? await c.req.json().catch(() => ({})) : await c.req.parseBody().catch(() => ({}));
+  async function body(c: Context): Promise<Record<string, string> | null> {
+    const rawText = await readBoundedText(c.req.raw, MAX_OAUTH_BODY_BYTES);
+    if (rawText === null) return null;
+    const type = (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    let raw: unknown;
+    if (type === "application/json") {
+      try { raw = JSON.parse(rawText); } catch { raw = {}; }
+    } else if (!type || type === "application/x-www-form-urlencoded") {
+      raw = Object.fromEntries(new URLSearchParams(rawText));
+    } else {
+      raw = {};
+    }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     return Object.fromEntries(Object.entries(raw).filter(([k, v]) =>
       typeof v === "string" || (k === "expiring" && (typeof v === "boolean" || typeof v === "number"))
@@ -193,6 +207,7 @@ ${field("client_id", a.app.clientId)}${field("scope", a.scopes.join(","))}${fiel
 
   app.post("/admin/oauth/access_token", async (c) => {
     const b = await body(c);
+    if (b === null) return oauthError(c, 413, "invalid_request", "The request body is too large");
     // A platform app's shared client id is resolved to its installation in the shop the request names; another shop's installation is never reached.
     const found = await resolveByAppClient(db, b.client_id, { host: new URL(c.req.url).hostname, shop: b.shop });
     const secret = found && secretOf(found);

@@ -20,14 +20,13 @@ export function NoFinanceAccess() {
   );
 }
 
-/** No Stripe key for this shop: `configured: false`. */
-export function ConnectStripe() {
+export function ConnectPaymentProvider() {
   return (
-    <div data-testid="finance-connect-stripe" className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-line bg-surface px-6 py-14 text-center">
+    <div data-testid="finance-connect-provider" className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-line bg-surface px-6 py-14 text-center">
       <Landmark className="size-9 text-dim" aria-hidden />
-      <p className="text-sm font-semibold text-fg">Connect Stripe</p>
-      <p className="max-w-sm text-xs text-muted">Connect this shop&rsquo;s Stripe account to see your Stripe balance and payouts here.</p>
-      <Link href="/settings" data-archway-action="finance.connect-stripe" className={`${BUTTON_SECONDARY} mt-2`}>Open settings</Link>
+      <p className="text-sm font-semibold text-fg">Connect a payment provider</p>
+      <p className="max-w-sm text-xs text-muted">Connect a payment provider (Stripe, PayPal, or Braintree) in Payments settings to see balances and payouts here.</p>
+      <Link href="/settings/payments" data-archway-action="finance.connect-provider" className={`${BUTTON_SECONDARY} mt-2`}>Open payment settings</Link>
     </div>
   );
 }
@@ -40,13 +39,12 @@ export function FinanceError({ what }: { what: string }) {
   );
 }
 
-/** Shown when the engine answered from its cache because Stripe failed (`stale: true`). */
 export function StaleNotice({ syncedAt, timeZone }: { syncedAt: string | null | undefined; timeZone: string }) {
   return (
     <div role="status" data-testid="finance-stale" className="banner banner-warn mb-3">
       <p className="font-medium text-fg">Data may be out of date</p>
       <p className="mt-0.5 text-xs text-muted">
-        We couldn&rsquo;t reach Stripe just now. {syncedAt ? `Showing what was last saved on ${formatDateTime(syncedAt, timeZone)}.` : "Showing what was last saved."}
+        We couldn&rsquo;t reach your payment provider just now. {syncedAt ? `Showing what was last saved on ${formatDateTime(syncedAt, timeZone)}.` : "Showing what was last saved."}
       </p>
     </div>
   );

@@ -77,7 +77,6 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "countries",
   "tax-exemptions",
   "reports",
-  "locations",
   "fulfillment-orders",
   "fulfillments",
   "local-delivery",
@@ -90,17 +89,38 @@ export const ALLOWED_PREFIXES: ReadonlySet<string> = new Set([
   "search",
   // Settings > Bulk operations: the run list is read by the server page; Cancel (cm.bulk_operation.cancel) is governed, so the engine decides what an agent key may do.
   "bulk-operations",
+  // Settings > Customer privacy (cookie banner, opt-out page, checkout email consent).
+  "privacy-settings",
+  // Settings > Functions (Wasm extension functions) and product bundles.
+  "functions",
+  "bundles",
   // Settings > Archway Commerce > Agentic commerce (register and revoke an agent platform) and > Data (store backups): owner or staff screens, the engine decides.
   "ucp",
   "backups",
+  "storefront-token",
 ]);
 
-/** Store settings: a person's screens. An agent's key is refused here, as Settings refuses it (SET2's proxy did the same). */
-const PEOPLE_ONLY: ReadonlySet<string> = new Set(["ucp", "backups", "settings", "settings-pages", "checkout-settings", "checkout-theme", "checkout-blocks", "payments", "domains", "customer-events", "custom-pixels", "checkout-links"]);
+/** Store settings: a person's screens. An agent's key is refused here. */
+const PEOPLE_ONLY: ReadonlySet<string> = new Set([
+  "ucp",
+  "backups",
+  "settings",
+  "settings-pages",
+  "checkout-settings",
+  "checkout-theme",
+  "checkout-blocks",
+  "payments",
+  "domains",
+  "customer-events",
+  "custom-pixels",
+  "checkout-links",
+  "privacy-settings",
+  "functions",
+]);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The location and market writes the admin's screens send. Reads are served by the server pages, and every other market write stays with the engine's API. */
+/** The location and market routes the admin's screens send through the proxy. */
 const STORE_SETTINGS_ROUTES: ReadonlySet<string> = new Set([
   "POST locations",
   "PATCH locations/:id",
@@ -112,6 +132,11 @@ const STORE_SETTINGS_ROUTES: ReadonlySet<string> = new Set([
   "POST markets",
   "PATCH markets/:id",
   "DELETE markets/:id",
+  "GET markets/:id/catalog",
+  "PUT markets/:id/catalog",
+  "GET markets/:id/prices",
+  "PUT markets/:id/prices",
+  "POST markets/:id/prices/delete",
 ]);
 
 /** The sales channel routes the admin's screens send: a channel is named by its handle or its id. */
@@ -122,6 +147,8 @@ const CHANNEL_REF = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const UCP_ROUTES: ReadonlySet<string> = new Set(["POST ucp/platforms", "POST ucp/platforms/:id/revoke"]);
 /** The store backup writes the Data screen sends. Snapshots and signed download URLs are read by the server page only, never through this proxy. */
 const BACKUP_ROUTES: ReadonlySet<string> = new Set(["POST backups", "PUT backups/schedule"]);
+/** Storefront token status is read by the server page only; only rotation goes through the browser proxy. */
+const STOREFRONT_TOKEN_ROUTES: ReadonlySet<string> = new Set(["POST storefront-token/rotate"]);
 
 export const isFinanceCsv = (path: readonly string[], method: string): boolean => method === "GET" && path[0] === "finance" && (
   (path.length === 3 && path[1] === "payouts" && path[2] === "export.csv") ||
@@ -156,6 +183,12 @@ export function proxyPathProblem(path: readonly string[] | undefined, method = "
     if (!UCP_ROUTES.has(`${method} ${shape}`)) return { status: 403, error: "This route is not available from the admin app." };
   }
   if (first === "backups" && !BACKUP_ROUTES.has(`${method} ${path.join("/")}`)) return { status: 403, error: "This route is not available from the admin app." };
+  if (first === "storefront-token") {
+    if (role !== "owner") return { status: 403, error: "Only a store owner can manage the Storefront access token." };
+    if (!STOREFRONT_TOKEN_ROUTES.has(`${method} ${path.join("/")}`)) {
+      return { status: 403, error: "This route is not available from the admin app." };
+    }
+  }
   if (role === "agent" && PEOPLE_ONLY.has(first)) return { status: 403, error: "Agent credentials cannot change store settings." };
   if (first === "settings-pages") {
     const read = method === "GET" && path.length <= 2;
