@@ -16,16 +16,24 @@ import {
   clearCoordinatedRefundIntent,
   collectReplacementCards,
   createInFlightCoordinatedIntent,
+  deriveServerRefundRecovery,
   executeCoordinatedRefund,
+  filterOrderRefundApprovals,
   loadCoordinatedRefundIntent,
   lookupOrderRefundStatus,
-  reconcileIntentWithOrderRefunds,
+  prepareCoordinatedIntentForRetry,
+  receiptRefundIds,
+  reconcileIntentWithServerState,
   saveCoordinatedRefundIntent,
   type CoordinatedRefundOutcome,
   type LegReplacementCardReceipt,
+  type OrderApprovalRef,
   type OrderRefundRef,
+  type OrderRefundTxRef,
   type PersistedCoordinatedRefundIntent,
   type RefundLegReceipt,
+  type RefundSettlementLeg,
+  type ServerRefundRecoveryItem,
 } from "../../../../../lib/refund-exec.ts";
 import {
   applyQuoteResponse,
@@ -55,12 +63,30 @@ type Tender = { gateway: string; input: string; maxMinor: number };
 type Delivery = { cards: LegReplacementCardReceipt[]; done: boolean };
 type PendingSingleRefund = {
   refundId: string | null;
+  refundIds: string[];
+  legs?: RefundSettlementLeg[];
   providerStatus: string;
   message: string;
+};
+type ServerSnapshotOverride = {
+  orderId: string;
+  refunds: readonly OrderRefundSummary[];
+  approvals: readonly OrderApprovalRef[];
+  refundTransactions: readonly OrderRefundTxRef[];
 };
 
 function refundKeyPrefix(orderId: string): string {
   return `ui-refund-${orderId}`;
+}
+
+function heldRefundIds(held: Held | null): string[] {
+  if (!held) return [];
+  const raw = held.refundIds?.length
+    ? [...held.refundIds, ...(held.refundId ? [held.refundId] : [])]
+    : held.refundId
+      ? [held.refundId]
+      : [];
+  return [...new Set(raw.filter(Boolean))];
 }
 
 const field = "rounded-[var(--radius-sm)] border border-line-strong bg-surface px-2 py-1.5 text-sm text-fg";
@@ -77,8 +103,45 @@ const RECEIPT_BADGE: Record<RefundLegReceipt["status"], { label: string; tone: B
   pending: { label: "Not started", tone: "neutral" },
 };
 
+function settlementLegTone(status: string): BadgeTone {
+  const normalized = status.trim().toLowerCase();
+  if (normalized === "succeeded" || normalized === "settled" || normalized === "completed") return "success";
+  if (normalized === "failed" || normalized === "canceled" || normalized === "cancelled" || normalized === "declined") return "danger";
+  return "warning";
+}
+
+function serverRecoveryBadge(item: ServerRefundRecoveryItem): { label: string; tone: BadgeTone } {
+  switch (item.kind) {
+    case "pending_approval":
+      if (item.approvalStatus === "approved") return { label: "Approved · awaiting run", tone: "warning" };
+      if (item.approvalStatus === "outcome_unknown") return { label: "Outcome unknown", tone: "warning" };
+      return { label: "Needs approval", tone: "warning" };
+    case "pending_provider":
+      return { label: "Pending at provider", tone: "warning" };
+    case "approval_failed":
+      return { label: `Approval ${item.approvalStatus}`, tone: "danger" };
+    case "settled":
+      return { label: "Settled", tone: "success" };
+  }
+}
+
 function feedbackForCoordinatedOutcome(outcome: CoordinatedRefundOutcome): ActionFeedback | null {
   if (outcome.status === "completed") return null;
+
+  if (outcome.status === "pending_approval") {
+    const waitingLeg = outcome.receipts.find((r) => r.status === "pending_approval");
+    if (waitingLeg?.requestId) {
+      return {
+        kind: "pending",
+        requestId: waitingLeg.requestId,
+        reason: waitingLeg.error ?? "Waiting for approval",
+      };
+    }
+    return {
+      kind: "unknown",
+      message: "A refund step is waiting for owner approval. Check approval status once decided to continue.",
+    };
+  }
 
   if (outcome.status === "pending_provider") {
     const pendingLeg = outcome.receipts.find((r) => r.status === "pending_provider");
@@ -200,6 +263,7 @@ function MultiReplacementCardDialog({
 export function RefundOrder({
   orderId,
   orderNumber,
+  orderLegacyId = null,
   currency,
   email,
   refundableMinor,
@@ -208,12 +272,17 @@ export function RefundOrder({
   itemsFenced = null,
   cancelled = false,
   existingRefunds = [],
+  existingApprovals = [],
+  existingRefundTransactions = [],
 }: {
   itemsFenced?: string | null;
   cancelled?: boolean;
   existingRefunds?: readonly OrderRefundSummary[];
+  existingApprovals?: readonly OrderApprovalRef[];
+  existingRefundTransactions?: readonly OrderRefundTxRef[];
   orderId: string;
   orderNumber: number;
+  orderLegacyId?: string | null;
   currency: string;
   email: string;
   refundableMinor: number;
@@ -245,14 +314,24 @@ export function RefundOrder({
   const [coordinatedBusy, setCoordinatedBusy] = useState(false);
   const [coordinatedRun, setCoordinatedRun] = useState<PersistedCoordinatedRefundIntent | null>(null);
   const [pendingSingleRefund, setPendingSingleRefund] = useState<PendingSingleRefund | null>(null);
+  const [serverSnapshot, setServerSnapshot] = useState<ServerSnapshotOverride | null>(null);
+  const [trackedApprovalIds, setTrackedApprovalIds] = useState<string[]>([]);
+  const [trackedRefundIds, setTrackedRefundIds] = useState<string[]>([]);
+  const [refreshingServer, setRefreshingServer] = useState(false);
   const quoteNonceRef = useRef(0);
   const quoteHadErrorRef = useRef(false);
   const hydratedOrderRef = useRef<string | null>(null);
   const keyPrefix = refundKeyPrefix(orderId);
+
+  const liveRefunds = serverSnapshot?.orderId === orderId ? serverSnapshot.refunds : existingRefunds;
+  const liveApprovals = serverSnapshot?.orderId === orderId ? serverSnapshot.approvals : existingApprovals;
+  const liveRefundTxs = serverSnapshot?.orderId === orderId ? serverSnapshot.refundTransactions : existingRefundTransactions;
+
   const singleOutcomeShown = (held: Held) => {
     if (held.deadEnd === "provider_pending") return true;
-    if (held.refundId) {
-      const liveStatus = lookupOrderRefundStatus(existingRefunds, held.refundId);
+    const ids = heldRefundIds(held);
+    if (ids.length > 0) {
+      const liveStatus = lookupOrderRefundStatus(liveRefunds, ids);
       if (liveStatus === "settled" || liveStatus === "failed") return true;
     }
     try { return ((JSON.parse(held.fingerprint) as { transactions?: { amountMinor: number }[] }).transactions ?? []).reduce((s, t) => s + t.amountMinor, 0) > refundableMinor; } catch { return false; }
@@ -268,8 +347,9 @@ export function RefundOrder({
       hydratedOrderRef.current = orderId;
       const heldKey = refundKeyPrefix(orderId);
       const held = sharedStore.get(heldKey);
-      if (held?.locked && (held.deadEnd === "provider_pending" || held.refundId)) {
-        const liveStatus = held.refundId ? lookupOrderRefundStatus(existingRefunds, held.refundId) : null;
+      const ids = heldRefundIds(held);
+      if (held?.locked && (held.deadEnd === "provider_pending" || ids.length > 0)) {
+        const liveStatus = ids.length > 0 ? lookupOrderRefundStatus(existingRefunds, ids) : null;
         if (liveStatus === "settled") {
           sharedStore.set(heldKey, null);
           setPendingSingleRefund(null);
@@ -282,19 +362,27 @@ export function RefundOrder({
             message: "The payment provider reported that the previous pending refund failed. You can start a new refund.",
           });
         } else if (held.deadEnd === "provider_pending") {
+          const primaryId = held.refundId ?? ids[0] ?? null;
           setPendingSingleRefund({
-            refundId: held.refundId ?? null,
+            refundId: primaryId,
+            refundIds: ids,
             providerStatus: "pending",
-            message: held.refundId
-              ? `Refund ${held.refundId} was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.`
-              : "A previous refund was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.",
+            message: ids.length > 1
+              ? `Refunds ${ids.join(", ")} were submitted to the payment provider and are still pending settlement. Review the order's refunds list or start a new refund after confirming their status.`
+              : primaryId
+                ? `Refund ${primaryId} was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.`
+                : "A previous refund was submitted to the payment provider and is still pending settlement. Review the order's refunds list or start a new refund after confirming its status.",
           });
         }
       }
 
       const restored = loadCoordinatedRefundIntent(orderId);
       if (!restored) return;
-      const reconciled = reconcileIntentWithOrderRefunds(restored, existingRefunds);
+      const reconciled = reconcileIntentWithServerState(restored, {
+        refunds: existingRefunds,
+        approvals: existingApprovals,
+        refundTransactions: existingRefundTransactions,
+      });
       if (reconciled.outcome.status === "completed") {
         clearCoordinatedRefundIntent(orderId);
         const restoredCards = collectReplacementCards(reconciled.outcome.receipts);
@@ -311,11 +399,17 @@ export function RefundOrder({
       setCoordinatedRun(reconciled);
     });
     return () => { live = false; };
-  }, [orderId, existingRefunds, setFeedback]);
+  }, [orderId, existingRefunds, existingApprovals, existingRefundTransactions, setFeedback]);
 
   useEffect(() => {
-    if (!pendingSingleRefund?.refundId) return;
-    const liveStatus = lookupOrderRefundStatus(existingRefunds, pendingSingleRefund.refundId);
+    if (!pendingSingleRefund) return;
+    const ids = pendingSingleRefund.refundIds.length > 0
+      ? pendingSingleRefund.refundIds
+      : pendingSingleRefund.refundId
+        ? [pendingSingleRefund.refundId]
+        : [];
+    if (ids.length === 0) return;
+    const liveStatus = lookupOrderRefundStatus(liveRefunds, ids);
     if (liveStatus !== "settled" && liveStatus !== "failed") return;
     let live = true;
     queueMicrotask(() => {
@@ -332,7 +426,7 @@ export function RefundOrder({
       }
     });
     return () => { live = false; };
-  }, [existingRefunds, keyPrefix, pendingSingleRefund, setFeedback]);
+  }, [liveRefunds, keyPrefix, pendingSingleRefund, setFeedback]);
 
   const picks = cards.flatMap((c) => {
     const locked = restockLock(c.status, cancelled, c.lines) !== null;
@@ -406,8 +500,52 @@ export function RefundOrder({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, orderId, currency, quoteRetry]);
 
+  const coordinatedRequestIds = useMemo(
+    () => new Set((coordinatedRun?.outcome.receipts ?? []).map((r) => r.requestId).filter((id): id is string => Boolean(id))),
+    [coordinatedRun],
+  );
+  const coveredRefundIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of coordinatedRun?.outcome.receipts ?? []) {
+      for (const id of receiptRefundIds(r)) ids.add(id);
+    }
+    if (pendingSingleRefund) {
+      for (const id of pendingSingleRefund.refundIds) ids.add(id);
+      if (pendingSingleRefund.refundId) ids.add(pendingSingleRefund.refundId);
+    }
+    return ids;
+  }, [coordinatedRun, pendingSingleRefund]);
+
+  const serverRecoveryItems = useMemo(
+    () =>
+      deriveServerRefundRecovery({
+        orderId,
+        orderNumber,
+        legacyId: orderLegacyId,
+        refunds: liveRefunds,
+        approvals: liveApprovals,
+        refundTransactions: liveRefundTxs,
+        trackedApprovalIds: new Set(trackedApprovalIds),
+        trackedRefundIds: new Set(trackedRefundIds),
+        excludeRequestIds: coordinatedRequestIds,
+        excludeRefundIds: coveredRefundIds,
+      }),
+    [
+      orderId,
+      orderNumber,
+      orderLegacyId,
+      liveRefunds,
+      liveApprovals,
+      liveRefundTxs,
+      trackedApprovalIds,
+      trackedRefundIds,
+      coordinatedRequestIds,
+      coveredRefundIds,
+    ],
+  );
+
   const coordinatedLocked = coordinatedRun !== null;
-  const isBusy = busy || coordinatedBusy;
+  const isBusy = busy || coordinatedBusy || refreshingServer;
   const quoteFresh = !planError && isQuoteFresh(quote, key);
   const recalculating = !planError && (quote.status === "loading" || quote.key !== key);
   const quoteFailed = !planError && quote.status === "error" && quote.key === key;
@@ -426,13 +564,137 @@ export function RefundOrder({
     splitDispositionError: planError,
   });
 
-  async function checkLiveRefundStatus(refundId: string): Promise<"settled" | "pending_provider" | "failed" | null> {
+  async function fetchLiveOrderSnapshot(): Promise<{
+    refunds: OrderRefundSummary[];
+    refundTransactions: OrderRefundTxRef[];
+  } | null> {
     try {
-      const res = await callAdminApi<{ refunds?: OrderRefundSummary[] }>(`/orders/${orderId}`, { method: "GET" });
+      const res = await callAdminApi<{
+        refunds?: OrderRefundSummary[];
+        paymentTransactions?: OrderRefundTxRef[];
+      }>(`/orders/${orderId}`, { method: "GET" });
       if (!res.ok || !res.data || !Array.isArray(res.data.refunds)) return null;
-      return lookupOrderRefundStatus(res.data.refunds, refundId);
+      const refundTransactions = Array.isArray(res.data.paymentTransactions)
+        ? res.data.paymentTransactions.filter((tx) => tx.kind === "refund")
+        : [];
+      return { refunds: res.data.refunds, refundTransactions };
     } catch {
       return null;
+    }
+  }
+
+  async function checkLiveRefundIdsStatus(refundIds: readonly string[]): Promise<{
+    status: "settled" | "pending_provider" | "failed" | null;
+    refunds?: readonly OrderRefundSummary[];
+  } | null> {
+    const snap = await fetchLiveOrderSnapshot();
+    if (!snap) return null;
+    return {
+      status: lookupOrderRefundStatus(snap.refunds, refundIds),
+      refunds: snap.refunds,
+    };
+  }
+
+  async function checkLiveApprovalStatus(requestId: string): Promise<{
+    approval: OrderApprovalRef | null;
+    refunds?: readonly OrderRefundSummary[];
+    refundTransactions?: readonly OrderRefundTxRef[];
+  } | null> {
+    try {
+      const [approvalRes, orderSnap] = await Promise.all([
+        callAdminApi<{ approval?: OrderApprovalRef }>(`/approvals/${encodeURIComponent(requestId)}`, { method: "GET" }),
+        fetchLiveOrderSnapshot(),
+      ]);
+      if (!approvalRes.ok || !approvalRes.data?.approval) return null;
+      return {
+        approval: approvalRes.data.approval,
+        refunds: orderSnap?.refunds ?? liveRefunds,
+        refundTransactions: orderSnap?.refundTransactions ?? liveRefundTxs,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function refreshServerRecovery() {
+    if (refreshingServer) return;
+    setRefreshingServer(true);
+    try {
+      const currentApprovalIds = new Set(trackedApprovalIds);
+      const currentRefundIds = new Set(trackedRefundIds);
+      for (const item of serverRecoveryItems) {
+        if (item.kind === "pending_approval") currentApprovalIds.add(item.requestId);
+        if (item.kind === "pending_provider") {
+          for (const id of item.refundIds) currentRefundIds.add(id);
+          if (item.requestId) currentApprovalIds.add(item.requestId);
+        }
+      }
+      if (pendingSingleRefund) {
+        for (const id of pendingSingleRefund.refundIds) currentRefundIds.add(id);
+        if (pendingSingleRefund.refundId) currentRefundIds.add(pendingSingleRefund.refundId);
+      }
+      setTrackedApprovalIds([...currentApprovalIds]);
+      setTrackedRefundIds([...currentRefundIds]);
+
+      const [orderSnap, approvalsRes] = await Promise.all([
+        fetchLiveOrderSnapshot(),
+        callAdminApi<{ approvals?: OrderApprovalRef[] }>("/approvals?status=all", { method: "GET" }).catch(() => null),
+      ]);
+
+      const nextRefunds = orderSnap?.refunds ?? liveRefunds;
+      const nextRefundTxs = orderSnap?.refundTransactions ?? liveRefundTxs;
+      let nextApprovals: OrderApprovalRef[] =
+        approvalsRes?.ok && Array.isArray(approvalsRes.data?.approvals)
+          ? filterOrderRefundApprovals(approvalsRes.data.approvals, orderId, orderNumber, orderLegacyId)
+          : [...liveApprovals];
+
+      // Fetch any specifically tracked approval IDs missing from the list response.
+      const missingApprovalIds = [...currentApprovalIds].filter(
+        (id) => !nextApprovals.some((a) => a.id === id),
+      );
+      if (missingApprovalIds.length > 0) {
+        const fetched = await Promise.all(
+          missingApprovalIds.map((id) =>
+            callAdminApi<{ approval?: OrderApprovalRef }>(`/approvals/${encodeURIComponent(id)}`, { method: "GET" }).catch(() => null),
+          ),
+        );
+        const extras = fetched
+          .map((r) => (r?.ok ? r.data?.approval : null))
+          .filter((a): a is OrderApprovalRef => Boolean(a));
+        if (extras.length > 0) {
+          nextApprovals = [...extras, ...nextApprovals];
+        }
+      }
+
+      setServerSnapshot({
+        orderId,
+        refunds: nextRefunds,
+        approvals: nextApprovals,
+        refundTransactions: nextRefundTxs,
+      });
+
+      if (coordinatedRun) {
+        const reconciled = reconcileIntentWithServerState(coordinatedRun, {
+          refunds: nextRefunds,
+          approvals: nextApprovals,
+          refundTransactions: nextRefundTxs,
+        });
+        if (reconciled !== coordinatedRun) {
+          if (reconciled.outcome.status === "completed") {
+            clearCoordinatedRefundIntent(orderId);
+            setCoordinatedRun(null);
+            setFeedback({ kind: "ok", message: "All coordinated refund steps have settled." });
+          } else {
+            saveCoordinatedRefundIntent(reconciled);
+            setCoordinatedRun(reconciled);
+            setFeedback(feedbackForCoordinatedOutcome(reconciled.outcome));
+          }
+        }
+      }
+
+      router.refresh();
+    } finally {
+      setRefreshingServer(false);
     }
   }
 
@@ -443,15 +705,16 @@ export function RefundOrder({
     let priorReceipts: RefundLegReceipt[] | undefined;
 
     if (existingRun) {
-      baseKey = existingRun.baseKey;
-      fingerprint = existingRun.fingerprint;
-      requests = existingRun.requests;
-      priorReceipts = existingRun.outcome.receipts;
+      const prepared = prepareCoordinatedIntentForRetry(existingRun);
+      baseKey = prepared.baseKey;
+      fingerprint = prepared.fingerprint;
+      requests = prepared.requests;
+      priorReceipts = prepared.outcome.receipts;
     } else {
       if (!plan.ok || plan.mode !== "coordinated") return;
       fingerprint = JSON.stringify([plan.legs, amounts, reason.trim(), notify]);
       const stored = coordinatedRun ?? loadCoordinatedRefundIntent(orderId);
-      const reuse = stored && stored.fingerprint === fingerprint ? stored : null;
+      const reuse = stored && stored.fingerprint === fingerprint ? prepareCoordinatedIntentForRetry(stored) : null;
       baseKey = reuse?.baseKey ?? `${keyPrefix}-${crypto.randomUUID()}`;
       requests = reuse?.requests ?? buildCoordinatedRefundRequests({
         baseKey,
@@ -480,7 +743,8 @@ export function RefundOrder({
         baseKey,
         legs: requests,
         ...(priorReceipts ? { priorReceipts } : {}),
-        checkRefundStatus: checkLiveRefundStatus,
+        checkRefundIdsStatus: checkLiveRefundIdsStatus,
+        checkApprovalStatus: checkLiveApprovalStatus,
         onProgress: (progressOutcome) => {
           const snapshot: PersistedCoordinatedRefundIntent = {
             version: 1,
@@ -520,6 +784,7 @@ export function RefundOrder({
       setFeedback(feedbackForCoordinatedOutcome(outcome));
       if (
         outcome.status === "pending_provider" ||
+        outcome.status === "pending_approval" ||
         outcome.status === "partial_failure" ||
         outcome.receipts.some((r) => r.status === "unknown")
       ) {
@@ -563,17 +828,48 @@ export function RefundOrder({
     if (!result) return;
     const classified = classifyRefundAnswer(result.answer);
     const settled = result.outcome.kind === "done" && classified.kind === "settled";
-    if (classified.kind === "pending_provider") {
+    if (classified.kind === "pending_approval" && classified.requestId) {
+      setTrackedApprovalIds((prev) => (prev.includes(classified.requestId) ? prev : [...prev, classified.requestId]));
+      setServerSnapshot({
+        orderId,
+        refunds: liveRefunds,
+        refundTransactions: liveRefundTxs,
+        approvals: [
+          {
+            id: classified.requestId,
+            action: "cm.payment.refund",
+            status: "pending",
+            ...(classified.level !== undefined ? { level: classified.level } : {}),
+            reason: classified.reason,
+            params: {
+              idOrNumber: orderId,
+              amountMinor: totalMinor,
+              ...(body.refundLineItems ? { refundLineItems: body.refundLineItems } : {}),
+            },
+            createdAt: new Date().toISOString(),
+          },
+          ...liveApprovals.filter((a) => a.id !== classified.requestId),
+        ],
+      });
+    } else if (classified.kind === "pending_provider") {
+      const ids = classified.refundIds?.length
+        ? classified.refundIds
+        : classified.refundId
+          ? [classified.refundId]
+          : [];
       const held = sharedStore.get(keyPrefix);
       if (held) {
         sharedStore.set(keyPrefix, {
           ...held,
           deadEnd: "provider_pending",
           ...(classified.refundId ? { refundId: classified.refundId } : {}),
+          ...(ids.length > 0 ? { refundIds: ids } : {}),
         });
       }
       setPendingSingleRefund({
         refundId: classified.refundId,
+        refundIds: ids,
+        ...(classified.legs ? { legs: classified.legs } : {}),
         providerStatus: classified.providerStatus,
         message: classified.message,
       });
@@ -622,6 +918,9 @@ export function RefundOrder({
 
   const firstLeg = coordinatedRun?.outcome.receipts[0];
   const secondLeg = coordinatedRun?.outcome.receipts[1];
+  const hasPendingApprovalLeg = Boolean(
+    coordinatedRun?.outcome.receipts.some((r) => r.status === "pending_approval"),
+  );
   const hasPendingProviderLeg = Boolean(
     coordinatedRun?.outcome.receipts.some((r) => r.status === "pending_provider"),
   );
@@ -665,6 +964,15 @@ export function RefundOrder({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                data-testid="refresh-pending-single-refund"
+                disabled={isBusy}
+                className={primary}
+                onClick={() => void refreshServerRecovery()}
+              >
+                {refreshingServer ? "Checking…" : "Refresh status"}
+              </button>
+              <button
+                type="button"
                 data-testid="start-over-pending-refund"
                 disabled={isBusy}
                 className={button}
@@ -681,11 +989,147 @@ export function RefundOrder({
             </div>
           </div>
           <p className="text-xs text-muted">{pendingSingleRefund.message}</p>
-          {pendingSingleRefund.refundId && (
+          {pendingSingleRefund.refundIds.length > 0 ? (
+            <p className="text-xs text-muted">
+              {pendingSingleRefund.refundIds.length > 1 ? "Refund IDs: " : "Refund ID: "}
+              <code className="font-mono text-fg">{pendingSingleRefund.refundIds.join(", ")}</code>
+            </p>
+          ) : pendingSingleRefund.refundId ? (
             <p className="text-xs text-muted">
               Refund ID: <code className="font-mono text-fg">{pendingSingleRefund.refundId}</code>
             </p>
+          ) : null}
+          {pendingSingleRefund.legs && pendingSingleRefund.legs.length > 1 && (
+            <ul className="space-y-1 rounded-[var(--radius-md)] border border-line bg-bg p-2.5 text-xs">
+              {pendingSingleRefund.legs.map((leg) => (
+                <li key={leg.refundId} className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-fg">
+                    {gatewayLabel(leg.provider)} · <code className="font-mono">{leg.refundId}</code>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="tabular-nums text-fg">{money(leg.amountMinor)}</span>
+                    <StatusBadge label={leg.status} tone={settlementLegTone(leg.status)} />
+                  </span>
+                </li>
+              ))}
+            </ul>
           )}
+        </section>
+      )}
+      {serverRecoveryItems.length > 0 && (
+        <section
+          aria-label="Open server refund activity"
+          data-testid="server-refund-recovery"
+          className="mt-3 space-y-3 rounded-[var(--radius-lg)] border border-line-strong bg-surface p-4 text-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-fg">Open refund activity on server</h2>
+              <p className="text-xs text-muted">
+                Loaded directly from order refunds and approval requests so recovery works across browsers and sessions.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="refresh-server-recovery"
+                disabled={isBusy}
+                className={primary}
+                onClick={() => void refreshServerRecovery()}
+              >
+                {refreshingServer ? "Refreshing…" : "Refresh status"}
+              </button>
+              {serverRecoveryItems.some((item) => item.kind === "pending_provider") && (
+                <Link href="/settings/payments/reconciliation" className={button}>
+                  Payment reconciliation
+                </Link>
+              )}
+              <Link href={`/orders/${orderId}`} className={button}>
+                Back to order
+              </Link>
+            </div>
+          </div>
+          <ol className="divide-y divide-line rounded-[var(--radius-md)] border border-line">
+            {serverRecoveryItems.map((item, idx) => {
+              const badge = serverRecoveryBadge(item);
+              const itemKey =
+                item.kind === "pending_approval" || item.kind === "approval_failed"
+                  ? `${item.kind}-${item.requestId}`
+                  : item.kind === "pending_provider"
+                    ? `${item.kind}-${item.refundId}`
+                    : `${item.kind}-${item.requestId ?? item.refundIds.join(",")}-${idx}`;
+              return (
+                <li
+                  key={itemKey}
+                  data-testid={`server-recovery-item-${item.kind}`}
+                  className="space-y-1.5 px-3 py-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-fg">{item.label}</span>
+                    <div className="flex items-center gap-2">
+                      {item.amountMinor !== null && (
+                        <span className="tabular-nums font-medium text-fg">{money(item.amountMinor)}</span>
+                      )}
+                      <StatusBadge label={badge.label} tone={badge.tone} />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted">
+                    {"requestId" in item && item.requestId && (
+                      <>
+                        <span>Request: <code className="font-mono text-fg">{item.requestId}</code></span>
+                        <Link
+                          href={`/approvals/${encodeURIComponent(item.requestId)}`}
+                          className="font-medium text-fg underline underline-offset-4"
+                        >
+                          View approval request
+                        </Link>
+                      </>
+                    )}
+                    {item.kind === "pending_provider" && (
+                      <span>
+                        {item.refundIds.length > 1 ? "Refund IDs: " : "Refund ID: "}
+                        <code className="font-mono text-fg">{item.refundIds.join(", ")}</code>
+                      </span>
+                    )}
+                    {item.kind === "settled" && item.refundIds.length > 0 && (
+                      <span>
+                        Refund IDs: <code className="font-mono text-fg">{item.refundIds.join(", ")}</code>
+                      </span>
+                    )}
+                  </div>
+                  {item.kind === "pending_approval" && (
+                    <p className="text-warning">{item.reason}</p>
+                  )}
+                  {item.kind === "pending_provider" && (
+                    <>
+                      <p className="text-warning">{item.message}</p>
+                      {item.legs.length > 1 && (
+                        <ul className="space-y-1 rounded-[var(--radius-sm)] border border-line bg-bg p-2">
+                          {item.legs.map((leg) => (
+                            <li key={leg.refundId} className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-fg">
+                                {gatewayLabel(leg.provider)} · <code className="font-mono">{leg.refundId}</code>
+                              </span>
+                              <span className="flex items-center gap-2">
+                                <span className="tabular-nums text-fg">{money(leg.amountMinor)}</span>
+                                <StatusBadge label={leg.status} tone={settlementLegTone(leg.status)} />
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                  {item.kind === "approval_failed" && (
+                    <p className="text-danger">{item.message}</p>
+                  )}
+                  {item.kind === "settled" && (
+                    <p className="text-success">{item.message}</p>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
         </section>
       )}
       {coordinatedRun && (
@@ -702,6 +1146,17 @@ export function RefundOrder({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {hasPendingApprovalLeg && (
+                <button
+                  type="button"
+                  data-testid="check-pending-approval"
+                  disabled={isBusy}
+                  className={primary}
+                  onClick={() => void runCoordinated(coordinatedRun)}
+                >
+                  {isBusy ? "Checking…" : "Check approval status & continue"}
+                </button>
+              )}
               {hasPendingProviderLeg && (
                 <button
                   type="button"
@@ -771,6 +1226,7 @@ export function RefundOrder({
           <ol className="divide-y divide-line rounded-[var(--radius-md)] border border-line">
             {coordinatedRun.outcome.receipts.map((receipt) => {
               const badge = RECEIPT_BADGE[receipt.status];
+              const allIds = receiptRefundIds(receipt);
               return (
                 <li key={receipt.legId} data-testid={`refund-leg-receipt-${receipt.legId}`} className="space-y-1 px-3 py-2.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -782,8 +1238,24 @@ export function RefundOrder({
                   </div>
                   <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-muted">
                     <span>Key: <code className="font-mono text-fg">{receipt.idempotencyKey}</code></span>
-                    {receipt.refundId && <span>Refund ID: <code className="font-mono text-fg">{receipt.refundId}</code></span>}
-                    {receipt.requestId && <span>Request: <code className="font-mono text-fg">{receipt.requestId}</code></span>}
+                    {allIds.length > 1 ? (
+                      <span>Refund IDs: <code className="font-mono text-fg">{allIds.join(", ")}</code></span>
+                    ) : receipt.refundId ? (
+                      <span>Refund ID: <code className="font-mono text-fg">{receipt.refundId}</code></span>
+                    ) : null}
+                    {receipt.requestId && (
+                      <>
+                        <span>Request: <code className="font-mono text-fg">{receipt.requestId}</code></span>
+                        {receipt.status === "pending_approval" && (
+                          <Link
+                            href={`/approvals/${encodeURIComponent(receipt.requestId)}`}
+                            className="font-medium text-fg underline underline-offset-4"
+                          >
+                            View approval request
+                          </Link>
+                        )}
+                      </>
+                    )}
                     {receipt.replacementCard?.code && <span>Replacement gift card issued</span>}
                     {!receipt.replacementCard?.code && receipt.replacementCard?.cardId && (
                       <Link
@@ -794,6 +1266,21 @@ export function RefundOrder({
                       </Link>
                     )}
                   </div>
+                  {receipt.settlementLegs && receipt.settlementLegs.length > 1 && (
+                    <ul className="mt-1 space-y-1 rounded-[var(--radius-sm)] border border-line bg-bg p-2">
+                      {receipt.settlementLegs.map((leg) => (
+                        <li key={leg.refundId} className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-fg">
+                            {gatewayLabel(leg.provider)} · <code className="font-mono">{leg.refundId}</code>
+                          </span>
+                          <span className="flex items-center gap-2">
+                            <span className="tabular-nums text-fg">{money(leg.amountMinor)}</span>
+                            <StatusBadge label={leg.status} tone={settlementLegTone(leg.status)} />
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {receipt.error && (
                     <p className={receipt.status === "failed" ? "text-danger" : "text-warning"}>
                       {receipt.error}

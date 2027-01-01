@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { operatorManifest } from "../../../src/events/manifest.ts";
 import type { Config } from "./config.ts";
 import { engineClient } from "./engine.ts";
-import { buildTools } from "./tools.ts";
+import { buildTools, classifyWriteAnswer } from "./tools.ts";
 import type { Tool } from "./tools.ts";
 
 const ORG = "00000000-0000-4000-8000-000000000001";
@@ -211,5 +211,428 @@ describe("MCP write application-response validation", () => {
     const okRes = await explicitOk.run({ ...PRODUCT_UPDATE, idempotencyKey: "prod-ok-2" });
     assert.equal(okRes.isError, undefined);
     assert.equal(parse(okRes).outcome, "applied");
+  });
+
+  test("all four v4 audit malformed refund counterexamples never return applied", async () => {
+    const cases: [string, Record<string, unknown>, "refused" | "uncertain"][] = [
+      ["applied: false", { applied: false }, "refused"],
+      ["refund: null with empty order", { refund: null, order: {} }, "uncertain"],
+      ["nested result.refund.status failed", { result: { refund: { status: "failed" } } }, "refused"],
+      ["top-level status cancelled", { status: "cancelled" }, "refused"],
+      ["top-level status canceled", { status: "canceled" }, "refused"],
+      ["refund: null with populated order", { refund: null, order: { id: "ord_1" } }, "uncertain"],
+      ["ok: true with null refund", { ok: true, refund: null }, "uncertain"],
+      ["order only without refund proof", { order: { id: "ord_1", number: 1042 } }, "uncertain"],
+      ["refund missing id", { refund: { status: "succeeded" } }, "uncertain"],
+      ["deeply nested data refund cancelled", { data: { refundCreate: { refund: { id: "rf_1", status: "cancelled" } } } }, "refused"],
+    ];
+
+    for (const [label, payload, expectedOutcome] of cases) {
+      const tool = toolWith((async () => Response.json(payload, { status: 200 })) as typeof fetch, "cm_payment_refund");
+      const key = `refund-v4-${label.replaceAll(/[^a-z0-9]+/gi, "-")}`;
+      const res = await tool.run({ ...REFUND, idempotencyKey: key });
+      assert.equal(res.isError, true, label);
+      const body = parse(res);
+      assert.notEqual(body.outcome, "applied", label);
+      assert.equal(body.outcome, expectedOutcome, label);
+      assert.equal(body.idempotencyKey, key, label);
+    }
+
+    // Legitimate refund on an already-cancelled order still returns applied when refund itself settled.
+    const cancelledOrderRefund = toolWith((async () =>
+      Response.json(
+        { refund: { id: "rf_ok_cancelled_order", status: "succeeded" }, order: { id: "ord_1", status: "cancelled" } },
+        { status: 201 },
+      )) as typeof fetch, "cm_payment_refund");
+    const okRes = await cancelledOrderRefund.run({ ...REFUND, idempotencyKey: "refund-cancelled-order-ok" });
+    assert.equal(okRes.isError, undefined);
+    assert.equal(parse(okRes).outcome, "applied");
+  });
+
+  test("multi-leg refunds detect partial pending, failed, and null legs and only report applied when all legs settle", async () => {
+    const partialPending = toolWith((async () =>
+      Response.json({
+        refund: { id: "rf_1", status: "succeeded" },
+        legs: [
+          { id: "rf_1", status: "succeeded" },
+          { id: "rf_2", status: "pending" },
+        ],
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    const pendingRes = await partialPending.run({ ...REFUND, idempotencyKey: "refund-multi-pending" });
+    assert.equal(pendingRes.isError, undefined);
+    assert.equal(parse(pendingRes).outcome, "pending");
+
+    const submittedLeg = toolWith((async () =>
+      Response.json({
+        refund: { id: "rf_1", status: "succeeded" },
+        refunds: [
+          { id: "rf_1", status: "succeeded" },
+          { id: "rf_2", status: "submitted_for_settlement" },
+        ],
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    assert.equal(parse(await submittedLeg.run({ ...REFUND, idempotencyKey: "refund-multi-submitted" })).outcome, "pending");
+
+    const failedLeg = toolWith((async () =>
+      Response.json({
+        refund: { id: "rf_1", status: "succeeded" },
+        legs: [
+          { id: "rf_1", status: "succeeded" },
+          { id: "rf_2", status: "failed" },
+        ],
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    const failedRes = await failedLeg.run({ ...REFUND, idempotencyKey: "refund-multi-failed" });
+    assert.equal(failedRes.isError, true);
+    assert.equal(parse(failedRes).outcome, "refused");
+
+    const nullStatusLeg = toolWith((async () =>
+      Response.json({
+        refund: { id: "rf_1", status: "succeeded" },
+        legs: [
+          { id: "rf_1", status: "succeeded" },
+          { id: "rf_2", status: null },
+        ],
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    const uncertainRes = await nullStatusLeg.run({ ...REFUND, idempotencyKey: "refund-multi-null" });
+    assert.equal(uncertainRes.isError, true);
+    assert.equal(parse(uncertainRes).outcome, "uncertain");
+
+    const allSettled = toolWith((async () =>
+      Response.json({
+        refund: { id: "rf_1", status: "succeeded" },
+        legs: [
+          { id: "rf_1", status: "succeeded" },
+          { id: "rf_2", status: "settled" },
+        ],
+      }, { status: 201 })) as typeof fetch, "cm_payment_refund");
+    const settledRes = await allSettled.run({ ...REFUND, idempotencyKey: "refund-multi-ok" });
+    assert.equal(settledRes.isError, undefined);
+    assert.equal(parse(settledRes).outcome, "applied");
+  });
+
+  test("reconciliation resolve requires positive ok=true, resolved=true, resolutionStatus=resolved, and null nextDueAt", () => {
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const classify = (body: unknown, status = 200) =>
+      classifyWriteAnswer(engine, "cm.payment.reconciliation_resolve", { status, body, governanceRequest: null }, "recon-key-1");
+
+    const settled = classify({
+      ok: true,
+      operationId: "op_1",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "COMPLETED",
+      nextDueAt: null,
+    });
+    assert.equal(settled.isError, undefined);
+    assert.equal(parse(settled).outcome, "applied");
+
+    // H2: resolved refund_or_void and mark_failed return state="refused" with resolved=true and must classify as applied.
+    for (const [label, body] of [
+      ["resolved refund_or_void", {
+        ok: true,
+        operationId: "op_2",
+        resolution: "refund_or_void",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "REFUNDED",
+        nextDueAt: null,
+      }],
+      ["resolved mark_failed", {
+        ok: true,
+        operationId: "op_3",
+        resolution: "mark_failed",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "declined",
+        nextDueAt: null,
+      }],
+    ] as const) {
+      const res = classify(body);
+      assert.equal(res.isError, undefined, label);
+      assert.equal(parse(res).outcome, "applied", label);
+    }
+
+    for (const resolutionStatus of [
+      "ownership_bound_pending",
+      "provider_pending",
+      "local_settlement_pending",
+      "checkout_release_pending",
+    ] as const) {
+      const res = classify({
+        ok: true,
+        operationId: "op_1",
+        resolution: "bind_candidate",
+        state: "reconciling",
+        resolutionStatus,
+        resolved: false,
+        providerStatus: "PENDING",
+        nextDueAt: "2026-04-01T10:10:00.000Z",
+      });
+      assert.equal(res.isError, undefined, resolutionStatus);
+      assert.equal(parse(res).outcome, "pending", resolutionStatus);
+    }
+
+    const providerFailed = classify({
+      ok: true,
+      operationId: "op_1",
+      resolution: "bind_candidate",
+      state: "needs_manual_resolution",
+      resolutionStatus: "provider_failed",
+      resolved: false,
+      providerStatus: "FAILED",
+      nextDueAt: null,
+    });
+    assert.equal(providerFailed.isError, true);
+    assert.equal(parse(providerFailed).outcome, "refused");
+
+    const unresolvedRefused = classify({
+      ok: true,
+      operationId: "op_4",
+      resolution: "refund_or_void",
+      state: "refused",
+      resolutionStatus: "provider_failed",
+      resolved: false,
+      providerStatus: "FAILED",
+      nextDueAt: null,
+    });
+    assert.equal(unresolvedRefused.isError, true);
+    assert.equal(parse(unresolvedRefused).outcome, "refused");
+
+    // Missing L1 contract fields (including omitted nextDueAt, providerStatus, resolution, or invalid state) never classify as applied.
+    for (const [label, incomplete] of [
+      ["missing resolutionStatus and resolved", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+      }],
+      ["missing nextDueAt", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+      }],
+      ["missing providerStatus", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        nextDueAt: null,
+      }],
+      ["missing resolution", {
+        ok: true,
+        operationId: "op_1",
+        state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+      ["invalid state", {
+        ok: true,
+        operationId: "op_1",
+        resolution: "confirm",
+        state: "bogus_state",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
+      }],
+    ] as const) {
+      const res = classify(incomplete);
+      assert.equal(res.isError, true, label);
+      assert.notEqual(parse(res).outcome, "applied", label);
+      assert.equal(parse(res).outcome, "uncertain", label);
+    }
+
+    const scheduledNextDue = classify({
+      ok: true,
+      operationId: "op_1",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "COMPLETED",
+      nextDueAt: "2026-04-01T10:15:00.000Z",
+    });
+    assert.equal(parse(scheduledNextDue).outcome, "pending");
+  });
+
+  test("capture, void, and order cancel enforce action-specific positive proof without bare ok:true fallback", () => {
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const runAction = (action: string, body: unknown) =>
+      classifyWriteAnswer(engine, action, { status: 200, body, governanceRequest: null }, `k-${action}`);
+
+    assert.equal(parse(runAction("cm.orders.capture", { order: { id: "ord_1", status: "open", financialStatus: "paid" } })).outcome, "applied");
+    assert.equal(parse(runAction("cm.orders.capture", { order: { id: "ord_1", status: "open", financialStatus: "pending" } })).outcome, "pending");
+    assert.equal(parse(runAction("cm.orders.capture", { order: { id: "ord_1", status: "open", financialStatus: "authorized" } })).outcome, "uncertain");
+    assert.equal(parse(runAction("cm.orders.capture", { capture: null, order: {} })).outcome, "uncertain");
+
+    assert.equal(parse(runAction("cm.orders.void", { order: { id: "ord_1", status: "cancelled", financialStatus: "voided" } })).outcome, "applied");
+    assert.equal(parse(runAction("cm.orders.void", { order: { id: "ord_1", status: "open", financialStatus: "authorized" } })).outcome, "uncertain");
+
+    assert.equal(parse(runAction("cm.order.cancel", { order: { id: "ord_1", status: "cancelled", financialStatus: "voided" } })).outcome, "applied");
+    assert.equal(parse(runAction("cm.order.cancel", { order: null })).outcome, "uncertain");
+    assert.equal(parse(runAction("cm.order.cancel", { order: { id: "ord_1", status: "open" } })).outcome, "uncertain");
+
+    // L1 / R2-M3: bare { ok: true } or { ok: true, order: {} } on financial writes never classifies as applied.
+    for (const action of ["cm.payment.refund", "cm.orders.capture", "cm.orders.void", "cm.order.cancel"] as const) {
+      for (const payload of [{ ok: true }, { ok: true, order: {} }]) {
+        const res = runAction(action, payload);
+        assert.equal(res.isError, true, `${action} ${JSON.stringify(payload)}`);
+        assert.equal(parse(res).outcome, "uncertain", `${action} ${JSON.stringify(payload)}`);
+      }
+    }
+  });
+
+  test("commerce_approval_status reports pending (never applied) when an executed approval yields a pending financial result", async () => {
+    const approvalId = "00000000-0000-4000-8000-000000000123";
+    const baseApproval = {
+      id: approvalId,
+      action: "cm.payment.refund",
+      status: "executed",
+      level: 2,
+      reason: "moves money",
+      approverId: "owner-1",
+      decisionNote: "approved",
+      decidedAt: "2026-04-01T10:00:00.000Z",
+      expiresAt: "2026-04-02T10:00:00.000Z",
+    };
+
+    const pendingCases: [string, Record<string, unknown>][] = [
+      ["nested pending refund in outcome.detail.body", {
+        approval: {
+          ...baseApproval,
+          outcome: { ok: true, detail: { status: 201, body: { refund: { id: "rf_1", status: "pending" }, order: { id: "ord_1" } } } },
+        },
+      }],
+      ["HTTP 202 in outcome.detail", {
+        approval: {
+          ...baseApproval,
+          outcome: { ok: true, detail: { status: 202, body: { status: "processing" } } },
+        },
+      }],
+      ["pending_provider status in outcome", {
+        approval: {
+          ...baseApproval,
+          outcome: { ok: true, status: "pending_provider" },
+        },
+      }],
+      ["resolved: false reconciliation result in outcome", {
+        approval: {
+          ...baseApproval,
+          action: "cm.payment.reconciliation_resolve",
+          outcome: {
+            ok: true,
+            operationId: "op_1",
+            resolution: "bind_candidate",
+            state: "reconciling",
+            resolutionStatus: "ownership_bound_pending",
+            resolved: false,
+            providerStatus: "PENDING",
+            nextDueAt: "2026-04-01T10:15:00.000Z",
+          },
+        },
+      }],
+      ["top-level result with pending refund", {
+        approval: { ...baseApproval, outcome: { ok: true } },
+        result: { status: 201, body: { refund: { id: "rf_2", status: "pending" }, order: { id: "ord_1" } } },
+      }],
+    ];
+
+    for (const [label, responseBody] of pendingCases) {
+      const tool = toolWith((async () => Response.json(responseBody, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const res = await tool.run({ id: approvalId });
+      assert.equal(res.isError, undefined, label);
+      const parsed = parse(res);
+      assert.equal(parsed.outcome, "pending", label);
+      assert.equal(parsed.status, "executed", label);
+      assert.match(String(parsed.next), /pending/i, label);
+    }
+
+    // Refused and uncertain executed approval outcomes never claim applied.
+    for (const [label, responseBody, expected] of [
+      ["nested failed refund", {
+        approval: { ...baseApproval, outcome: { ok: true, detail: { status: 201, body: { refund: { id: "rf_3", status: "failed" } } } } },
+      }, "refused"],
+      ["outcome ok: false", {
+        approval: { ...baseApproval, outcome: { ok: false, error: "declined" } },
+      }, "refused"],
+      ["outcome unknown: true", {
+        approval: { ...baseApproval, outcome: { unknown: true, reason: "timeout" } },
+      }, "uncertain"],
+      ["missing outcome", {
+        approval: { ...baseApproval, outcome: null },
+      }, "uncertain"],
+      ["null refund in detail body", {
+        approval: { ...baseApproval, outcome: { ok: true, detail: { status: 200, body: { refund: null, order: {} } } } },
+      }, "uncertain"],
+    ] as const) {
+      const tool = toolWith((async () => Response.json(responseBody, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const parsed = parse(await tool.run({ id: approvalId }));
+      assert.notEqual(parsed.outcome, "applied", label);
+      assert.equal(parsed.outcome, expected, label);
+    }
+
+    // H3: bare { ok: true } on money-moving approvals never returns applied; non-money actions still do.
+    for (const action of [
+      "cm.payment.refund",
+      "cm.payment.reconciliation_resolve",
+      "cm.orders.capture",
+      "cm.orders.void",
+    ] as const) {
+      const tool = toolWith((async () =>
+        Response.json({ approval: { ...baseApproval, action, outcome: { ok: true } } }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const parsed = parse(await tool.run({ id: approvalId }));
+      assert.equal(parsed.outcome, "uncertain", `bare ok:true on ${action}`);
+      assert.match(String(parsed.next), /inspect/i, `bare ok:true next on ${action}`);
+    }
+
+    const nonMoneyBareOk = toolWith((async () =>
+      Response.json({ approval: { ...baseApproval, action: "cm.price.set", outcome: { ok: true } } }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+    assert.equal(parse(await nonMoneyBareOk.run({ id: approvalId })).outcome, "applied");
+
+    // H3: GET /approvals/:id outcome.summary projection classifies pending, refused, uncertain, and applied accurately.
+    const summaryCases: [string, string, Record<string, unknown>, "applied" | "pending" | "refused" | "uncertain"][] = [
+      ["refund summary pending", "cm.payment.refund", { httpStatus: 201, status: "pending", resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
+      ["refund summary httpStatus 202", "cm.payment.refund", { httpStatus: 202, status: null, resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
+      ["refund summary processing", "cm.payment.refund", { httpStatus: 200, status: "processing", resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
+      ["refund summary succeeded", "cm.payment.refund", { httpStatus: 201, status: "succeeded", resolutionStatus: null, resolved: null, nextDueAt: null }, "applied"],
+      ["refund summary failed", "cm.payment.refund", { httpStatus: 201, status: "failed", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
+      ["refund summary cancelled", "cm.payment.refund", { httpStatus: 200, status: "cancelled", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
+      ["refund summary empty status", "cm.payment.refund", { httpStatus: 200, status: null, resolutionStatus: null, resolved: null, nextDueAt: null }, "uncertain"],
+      ["recon summary confirmed resolved", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "confirmed", resolutionStatus: "resolved", resolved: true, nextDueAt: null }, "applied"],
+      ["recon summary refused resolved (refund_or_void/mark_failed)", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "refused", resolutionStatus: "resolved", resolved: true, nextDueAt: null }, "applied"],
+      ["recon summary ownership_bound_pending", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "reconciling", resolutionStatus: "ownership_bound_pending", resolved: false, nextDueAt: "2026-04-01T10:15:00.000Z" }, "pending"],
+      ["recon summary resolved with nextDueAt", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "confirmed", resolutionStatus: "resolved", resolved: true, nextDueAt: "2026-04-01T10:15:00.000Z" }, "pending"],
+      ["recon summary provider_failed", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "needs_manual_resolution", resolutionStatus: "provider_failed", resolved: false, nextDueAt: null }, "refused"],
+      ["recon summary refused without resolved=true", "cm.payment.reconciliation_resolve", { httpStatus: 200, status: "refused", resolutionStatus: null, resolved: false, nextDueAt: null }, "refused"],
+      ["capture summary paid", "cm.orders.capture", { httpStatus: 200, status: "paid", resolutionStatus: null, resolved: null, nextDueAt: null }, "applied"],
+      ["capture summary pending", "cm.orders.capture", { httpStatus: 200, status: "pending", resolutionStatus: null, resolved: null, nextDueAt: null }, "pending"],
+      ["capture summary declined", "cm.orders.capture", { httpStatus: 200, status: "declined", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
+      ["void summary voided", "cm.orders.void", { httpStatus: 200, status: "voided", resolutionStatus: null, resolved: null, nextDueAt: null }, "applied"],
+      ["void summary failed", "cm.orders.void", { httpStatus: 200, status: "failed", resolutionStatus: null, resolved: null, nextDueAt: null }, "refused"],
+    ];
+    for (const [label, action, summary, expected] of summaryCases) {
+      const tool = toolWith((async () =>
+        Response.json({ approval: { ...baseApproval, action, outcome: { ok: true, summary } } }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const parsed = parse(await tool.run({ id: approvalId }));
+      assert.equal(parsed.outcome, expected, label);
+    }
+
+    // Settled detailed refund still reports applied.
+    const settledDetail = toolWith((async () =>
+      Response.json({
+        approval: { ...baseApproval, outcome: { ok: true, detail: { status: 201, body: { refund: { id: "rf_ok", status: "succeeded" } } } } },
+      }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+    assert.equal(parse(await settledDetail.run({ id: approvalId })).outcome, "applied");
   });
 });

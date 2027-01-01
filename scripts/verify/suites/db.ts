@@ -11,10 +11,21 @@ import { parseArgs } from "node:util";
 import pg from "pg";
 import { checkInvariants, formatViolations } from "../../../src/checkout/invariants.ts";
 import { appRoleGrant, runActivation } from "../../../src/db/app-role-grant.ts";
+import { createDb } from "../../../src/db/client.ts";
+import { withOrg } from "../../../src/db/org-scope.ts";
+import {
+  createPayPalGateway,
+  PAYPAL_AMBIGUOUS_REFUND_ERROR,
+  paypalOperationDigest,
+  paypalRequestSnapshotId,
+  RECONCILED_REFUND_PENDING_ERROR,
+} from "../../../src/payments/paypal-adapter.ts";
+import { PayPalClient } from "../../../src/payments/paypal-client.ts";
+import { encodeOperationId, listPaymentReconciliationItems } from "../../../src/payments/reconciliation-api.ts";
 import { loadCommerceMigrations } from "../../lib/commerce-migrations.ts";
 import { migrate } from "../../lib/migrate.ts";
 import { runtimeProof } from "../../runtime-proof.ts";
-import { checkTarget, createEmptyDatabase, databaseUrl } from "../db-lifecycle.ts";
+import { checkTarget, createEmptyDatabase, databaseUrl, dropDatabases } from "../db-lifecycle.ts";
 import type { RunStep, Suite } from "../run.ts";
 import { migrationOrder, repoTests, resetDatabase } from "./steps.ts";
 
@@ -99,8 +110,24 @@ type DbSnapshot = {
   payments: { count: number; succeededMinor: string; pendingRefundMinor: string };
   refunds: { count: number; pendingMinor: string };
   scheduledPayPalOps: number;
+  legacyReversalOps: number;
   inventory: { onHand: number; committed: number; reserved: number };
   tenants: { orgId: string; products: number }[];
+};
+
+type SeededUpgradeFixture = {
+  orgA: string;
+  orgB: string;
+  orderId: string;
+  opKey: string;
+  paypalAccountId: string;
+  paypalMerchantAccountId: string;
+  paypalMerchantRef: string;
+  legacyReversals: {
+    pending: { parentKey: string; captureId: string; refundId: string; amountMinor: string };
+    succeeded: { parentKey: string; captureId: string; refundId: string; amountMinor: string };
+    ambiguous: { parentKey: string; captureId: string };
+  };
 };
 
 async function captureSnapshot(client: pg.Client, tenantOrgIds: [string, string]): Promise<DbSnapshot> {
@@ -127,6 +154,13 @@ async function captureSnapshot(client: pg.Client, tenantOrgIds: [string, string]
     FROM base.cm__provider_operations
     WHERE payment_provider = 'paypal' AND operation = 'refund' AND next_due_at IS NOT NULL
   `)).rows[0];
+  const legacyOpsRow = (await client.query(`
+    SELECT count(*)::int AS count
+    FROM base.cm__provider_operations
+    WHERE payment_provider = 'paypal'
+      AND operation = 'refund'
+      AND operation_key ~ '^recon_refund_.*_[0-9a-f]{8}$'
+  `)).rows[0];
   const invRow = (await client.query(`
     SELECT coalesce(sum(on_hand), 0)::int AS "onHand",
       coalesce(sum(committed), 0)::int AS committed,
@@ -146,12 +180,13 @@ async function captureSnapshot(client: pg.Client, tenantOrgIds: [string, string]
     payments: paymentRow,
     refunds: refundRow,
     scheduledPayPalOps: opsRow.scheduled,
+    legacyReversalOps: legacyOpsRow.count,
     inventory: invRow,
     tenants: tenantRows,
   };
 }
 
-async function seedPopulatedTenants(client: pg.Client): Promise<{ orgA: string; orgB: string; orderId: string; opKey: string }> {
+async function seedPopulatedTenants(client: pg.Client): Promise<SeededUpgradeFixture> {
   const orgA = randomUUID();
   const orgB = randomUUID();
   const locA = randomUUID();
@@ -162,6 +197,7 @@ async function seedPopulatedTenants(client: pg.Client): Promise<{ orgA: string; 
   const varB = randomUUID();
   const accountId = randomUUID();
   const merchantAccountId = randomUUID();
+  const merchantRef = `pp_upgrade_${orgA.slice(0, 8)}`;
   const orderId = randomUUID();
   const orderLineId = randomUUID();
   const refundId = randomUUID();
@@ -170,6 +206,31 @@ async function seedPopulatedTenants(client: pg.Client): Promise<{ orgA: string; 
   const refundRef = "PP-REF-UPGRADE-1";
   const tokenHashA = createHash("sha256").update(`upgrade-shop-a-${orgA}`).digest("hex");
   const tokenHashB = createHash("sha256").update(`upgrade-shop-b-${orgB}`).digest("hex");
+
+  const ppRoute = {
+    orgId: orgA,
+    paymentProvider: "paypal" as const,
+    accountId,
+    merchantAccountId,
+    live: false,
+  };
+  const legacyPending = {
+    parentKey: `paypal_confirm_${randomUUID()}`,
+    captureId: "PP-CAP-LEGACY-PEND",
+    refundId: "PP-REF-LEGACY-PEND",
+    amountMinor: "1500",
+  };
+  const legacySucceeded = {
+    parentKey: `paypal_confirm_${randomUUID()}`,
+    captureId: "PP-CAP-LEGACY-SUCC",
+    refundId: "PP-REF-LEGACY-SUCC",
+    amountMinor: "1800",
+  };
+  const legacyAmbiguous = {
+    parentKey: `paypal_confirm_${randomUUID()}`,
+    captureId: "PP-CAP-LEGACY-AMB",
+  };
+  const legacyBaseAt = new Date("2026-06-01T12:00:00.000Z");
 
   await client.query("BEGIN");
   try {
@@ -207,7 +268,7 @@ async function seedPopulatedTenants(client: pg.Client): Promise<{ orgA: string; 
     await client.query(
       `INSERT INTO base.cm__payment_accounts (org_id, id, payment_provider, merchant_ref, live, accepting)
        VALUES ($1, $2, 'paypal', $3, false, true)`,
-      [orgA, accountId, `pp_upgrade_${orgA.slice(0, 8)}`],
+      [orgA, accountId, merchantRef],
     );
     await client.query(
       `INSERT INTO base.cm__payment_merchant_accounts (org_id, id, payment_provider, provider_account_id, external_ref, currency, is_default, active)
@@ -274,6 +335,137 @@ async function seedPopulatedTenants(client: pg.Client): Promise<{ orgA: string; 
       [orgA, accountId, merchantAccountId, opKey, refundRef],
     );
 
+    const insertLegacyOp = async (
+      key: string,
+      operation: "confirm" | "refund",
+      reqFacts: Record<string, unknown>,
+      state: "confirmed" | "refused" | "unknown",
+      remoteId: string | null,
+      lastErrorCode: string | null,
+      nextDueAt: Date | null,
+      createdAt: Date,
+    ) => {
+      const reqDigest = paypalOperationDigest(ppRoute, operation, key, reqFacts);
+      await client.query(
+        `INSERT INTO base.cm__payment_snapshots (org_id, id, money, currency, lines, tax, created_at)
+         VALUES ($1, $2, $3::jsonb, 'USD', '[]'::jsonb, '{}'::jsonb, $4)`,
+        [orgA, paypalRequestSnapshotId(reqDigest), JSON.stringify({ operation, ...reqFacts }), createdAt],
+      );
+      await client.query(
+        `INSERT INTO base.cm__provider_operations (
+           org_id, payment_provider, provider_account_id, merchant_account_id,
+           operation_key, operation, request_digest, state, remote_id, last_error_code, next_due_at, created_at, updated_at
+         ) VALUES ($1, 'paypal', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
+        [orgA, accountId, merchantAccountId, key, operation, reqDigest, state, remoteId, lastErrorCode, nextDueAt, createdAt],
+      );
+    };
+
+    // Beta.10 legacy 8-hex reversal fixture 1: failed base attempt + pending legacy 8-hex retry.
+    await insertLegacyOp(
+      legacyPending.parentKey,
+      "confirm",
+      { sessionId: "PP-SESS-LEGACY-PEND" },
+      "unknown",
+      legacyPending.captureId,
+      RECONCILED_REFUND_PENDING_ERROR,
+      legacyBaseAt,
+      legacyBaseAt,
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacyPending.parentKey}`,
+      "refund",
+      { paymentId: legacyPending.captureId, amount: { currency: "USD", minor: legacyPending.amountMinor } },
+      "refused",
+      "PP-REF-LEGACY-PEND-FAIL",
+      "paypal_refund_failed",
+      null,
+      new Date(legacyBaseAt.getTime() + 1_000),
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacyPending.parentKey}_019c1111`,
+      "refund",
+      { paymentId: legacyPending.captureId, amount: { currency: "USD", minor: legacyPending.amountMinor } },
+      "confirmed",
+      legacyPending.refundId,
+      null,
+      null,
+      new Date(legacyBaseAt.getTime() + 2_000),
+    );
+
+    // Beta.10 legacy 8-hex reversal fixture 2: failed base attempt + succeeded legacy 8-hex retry.
+    await insertLegacyOp(
+      legacySucceeded.parentKey,
+      "confirm",
+      { sessionId: "PP-SESS-LEGACY-SUCC" },
+      "unknown",
+      legacySucceeded.captureId,
+      RECONCILED_REFUND_PENDING_ERROR,
+      legacyBaseAt,
+      legacyBaseAt,
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacySucceeded.parentKey}`,
+      "refund",
+      { paymentId: legacySucceeded.captureId, amount: { currency: "USD", minor: legacySucceeded.amountMinor } },
+      "refused",
+      "PP-REF-LEGACY-SUCC-FAIL",
+      "paypal_refund_failed",
+      null,
+      new Date(legacyBaseAt.getTime() + 1_000),
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacySucceeded.parentKey}_019c2222`,
+      "refund",
+      { paymentId: legacySucceeded.captureId, amount: { currency: "USD", minor: legacySucceeded.amountMinor } },
+      "confirmed",
+      legacySucceeded.refundId,
+      null,
+      null,
+      new Date(legacyBaseAt.getTime() + 2_000),
+    );
+
+    // Beta.10 legacy 8-hex reversal fixture 3: failed base attempt + two non-refused legacy 8-hex retries (ambiguous history).
+    await insertLegacyOp(
+      legacyAmbiguous.parentKey,
+      "confirm",
+      { sessionId: "PP-SESS-LEGACY-AMB" },
+      "unknown",
+      legacyAmbiguous.captureId,
+      RECONCILED_REFUND_PENDING_ERROR,
+      legacyBaseAt,
+      legacyBaseAt,
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacyAmbiguous.parentKey}`,
+      "refund",
+      { paymentId: legacyAmbiguous.captureId, amount: { currency: "USD", minor: "1200" } },
+      "refused",
+      "PP-REF-LEGACY-AMB-FAIL",
+      "paypal_refund_failed",
+      null,
+      new Date(legacyBaseAt.getTime() + 1_000),
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacyAmbiguous.parentKey}_019c3333`,
+      "refund",
+      { paymentId: legacyAmbiguous.captureId, amount: { currency: "USD", minor: "1200" } },
+      "unknown",
+      null,
+      null,
+      null,
+      new Date(legacyBaseAt.getTime() + 2_000),
+    );
+    await insertLegacyOp(
+      `recon_refund_${legacyAmbiguous.parentKey}_019c4444`,
+      "refund",
+      { paymentId: legacyAmbiguous.captureId, amount: { currency: "USD", minor: "1200" } },
+      "unknown",
+      null,
+      null,
+      null,
+      new Date(legacyBaseAt.getTime() + 3_000),
+    );
+
     await client.query("SELECT set_config('app.org_id', $1, true)", [orgB]);
     await client.query("INSERT INTO base.orgs (id, name) VALUES ($1, 'Upgrade Tenant B')", [orgB]);
     await client.query(
@@ -307,7 +499,142 @@ async function seedPopulatedTenants(client: pg.Client): Promise<{ orgA: string; 
     await client.query("ROLLBACK");
     throw error;
   }
-  return { orgA, orgB, orderId, opKey };
+  return {
+    orgA,
+    orgB,
+    orderId,
+    opKey,
+    paypalAccountId: accountId,
+    paypalMerchantAccountId: merchantAccountId,
+    paypalMerchantRef: merchantRef,
+    legacyReversals: {
+      pending: legacyPending,
+      succeeded: legacySucceeded,
+      ambiguous: legacyAmbiguous,
+    },
+  };
+}
+
+async function verifyRestoredBeta10LegacyReversalRecovery(
+  restoreUrl: string,
+  seeded: SeededUpgradeFixture,
+): Promise<void> {
+  const { pool, db: restoreDb } = createDb(restoreUrl, 4);
+  const client = new pg.Client({ connectionString: restoreUrl });
+  await client.connect();
+  try {
+    let providerWriteCalls = 0;
+    const controlledFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/oauth2/token") {
+        return Response.json({ access_token: "legacy-upgrade-token", token_type: "Bearer", expires_in: 3600 });
+      }
+      if (req.method === "POST") {
+        providerWriteCalls += 1;
+        return Response.json({ name: "UNEXPECTED_WRITE" }, { status: 500 });
+      }
+      if (url.pathname === `/v2/payments/refunds/${seeded.legacyReversals.pending.refundId}`) {
+        return Response.json({
+          id: seeded.legacyReversals.pending.refundId,
+          status: "PENDING",
+          amount: { currency_code: "USD", value: "15.00" },
+          supplementary_data: { related_ids: { capture_id: seeded.legacyReversals.pending.captureId } },
+        });
+      }
+      if (url.pathname === `/v2/payments/refunds/${seeded.legacyReversals.succeeded.refundId}`) {
+        return Response.json({
+          id: seeded.legacyReversals.succeeded.refundId,
+          status: "COMPLETED",
+          amount: { currency_code: "USD", value: "18.00" },
+          supplementary_data: { related_ids: { capture_id: seeded.legacyReversals.succeeded.captureId } },
+        });
+      }
+      return Response.json({ name: "RESOURCE_NOT_FOUND" }, { status: 404 });
+    };
+
+    const recoveryNow = Date.parse("2026-06-01T12:10:00.000Z");
+    const route = {
+      orgId: seeded.orgA,
+      paymentProvider: "paypal" as const,
+      accountId: seeded.paypalAccountId,
+      merchantAccountId: seeded.paypalMerchantAccountId,
+      live: false,
+    };
+    const gateway = createPayPalGateway(
+      route,
+      new PayPalClient({
+        clientId: "upgrade-test",
+        clientSecret: "upgrade-secret",
+        merchantId: seeded.paypalMerchantRef,
+        fetch: controlledFetch,
+        now: () => recoveryNow,
+      }),
+      { db: restoreDb, now: () => recoveryNow },
+    );
+
+    const callOpts = { timeoutMs: 5_000, retries: 0 } as const;
+    await withOrg(seeded.orgA, async () => {
+      assert.deepEqual(await gateway.findOperation(seeded.legacyReversals.pending.parentKey, callOpts), { ok: true, value: null });
+      assert.deepEqual(await gateway.findOperation(seeded.legacyReversals.succeeded.parentKey, callOpts), { ok: true, value: null });
+      assert.deepEqual(await gateway.findOperation(seeded.legacyReversals.ambiguous.parentKey, callOpts), { ok: true, value: null });
+    });
+
+    assert.equal(providerWriteCalls, 0, "beta.10 legacy reversal recovery must issue zero duplicate provider writes");
+
+    const { rows } = await client.query<{
+      operation_key: string;
+      state: string;
+      last_error_code: string | null;
+      next_due_at: Date | null;
+    }>(
+      `SELECT operation_key, state, last_error_code, next_due_at
+       FROM base.cm__provider_operations
+       WHERE org_id = $1 AND operation_key = ANY($2::text[])`,
+      [seeded.orgA, [
+        seeded.legacyReversals.pending.parentKey,
+        seeded.legacyReversals.succeeded.parentKey,
+        seeded.legacyReversals.ambiguous.parentKey,
+      ]],
+    );
+    const byKey = new Map(rows.map((r) => [r.operation_key, r]));
+
+    const pendingParent = byKey.get(seeded.legacyReversals.pending.parentKey);
+    assert.equal(pendingParent?.state, "unknown");
+    assert.equal(pendingParent?.last_error_code, RECONCILED_REFUND_PENDING_ERROR);
+    assert.ok(pendingParent?.next_due_at instanceof Date, "pending beta.10 legacy retry must stay reconciling");
+
+    const succeededParent = byKey.get(seeded.legacyReversals.succeeded.parentKey);
+    assert.equal(succeededParent?.state, "refused");
+    assert.equal(succeededParent?.last_error_code, "reconciled_refunded");
+    assert.equal(succeededParent?.next_due_at, null, "succeeded beta.10 legacy retry must complete cleanly");
+
+    const ambiguousParent = byKey.get(seeded.legacyReversals.ambiguous.parentKey);
+    assert.equal(ambiguousParent?.state, "unknown");
+    assert.equal(ambiguousParent?.last_error_code, PAYPAL_AMBIGUOUS_REFUND_ERROR);
+    assert.equal(ambiguousParent?.next_due_at, null, "ambiguous beta.10 legacy history must quarantine to manual review");
+
+    const queue = await withOrg(seeded.orgA, () => listPaymentReconciliationItems(restoreDb, seeded.orgA, { provider: "paypal" }));
+    const opIdFor = (operationKey: string) => encodeOperationId({
+      kind: "op",
+      provider: "paypal",
+      providerAccountId: seeded.paypalAccountId,
+      merchantAccountId: seeded.paypalMerchantAccountId,
+      operationKey,
+    });
+    const pendingItem = queue.items.find((i) => i.operationId === opIdFor(seeded.legacyReversals.pending.parentKey));
+    const succeededItem = queue.items.find((i) => i.operationId === opIdFor(seeded.legacyReversals.succeeded.parentKey));
+    const ambiguousItem = queue.items.find((i) => i.operationId === opIdFor(seeded.legacyReversals.ambiguous.parentKey));
+    assert.equal(pendingItem?.state, "reconciling");
+    assert.equal(succeededItem, undefined);
+    assert.equal(ambiguousItem?.state, "needs_manual_resolution");
+
+    const postRecoveryViolations = await checkInvariants(client);
+    assert.equal(postRecoveryViolations.length, 0, `post-recovery invariants failed:\n${formatViolations(postRecoveryViolations)}`);
+  } finally {
+    await client.end().catch(() => {});
+    await pool.end().catch(() => {});
+  }
 }
 
 async function verifyForcedRlsTables(client: pg.Client): Promise<void> {
@@ -431,6 +758,7 @@ export async function runPopulatedUpgradeAndRestore(sourceUrl: string, restoreUr
     assert.equal(sourceViolations.length, 0, `source invariants failed:\n${formatViolations(sourceViolations)}`);
     const sourceSnap = await captureSnapshot(source, [seeded.orgA, seeded.orgB]);
     assert.equal(sourceSnap.scheduledPayPalOps, 1);
+    assert.equal(sourceSnap.legacyReversalOps, 4, "populated beta.10 fixture must seed 4 legacy 8-hex reversal keys");
 
     await createEmptyDatabase(sourceUrl, restoreDbName);
     const serverMajor = parseMajorVersion((await source.query<{ server_version: string }>("SHOW server_version")).rows[0]?.server_version);
@@ -457,8 +785,9 @@ export async function runPopulatedUpgradeAndRestore(sourceUrl: string, restoreUr
     }
 
     await verifyRestoredTenantIsolation(restoreUrl, restoreDbName, seeded.orgA, seeded.orgB);
+    await verifyRestoredBeta10LegacyReversalRecovery(restoreUrl, seeded);
     console.log(
-      `upgrade+restore ok: upgraded ${UPGRADE_MIGRATION} (1 pending PayPal refund scheduled), pg_dump/pg_restore matched source totals, forced RLS + runtime-proof + 0 invariant violations across 2 tenants`,
+      `upgrade+restore ok: upgraded ${UPGRADE_MIGRATION} (1 pending PayPal refund scheduled), pg_dump/pg_restore matched source totals, beta.10 legacy 8-hex reversal recovery verified (0 duplicate writes), forced RLS + runtime-proof + 0 invariant violations across 2 tenants`,
     );
   } finally {
     await source.end().catch(() => {});
@@ -511,18 +840,28 @@ if (import.meta.main) {
     strict: true,
     options: {
       "run-upgrade-restore": { type: "boolean", default: false },
+      "source-db": { type: "string" },
       "restore-db": { type: "string" },
+      cleanup: { type: "boolean", default: false },
     },
   });
   if (!values["run-upgrade-restore"] || !values["restore-db"]) {
-    console.error("usage: node scripts/verify/suites/db.ts --run-upgrade-restore --restore-db <name>");
+    console.error("usage: node scripts/verify/suites/db.ts --run-upgrade-restore [--source-db <name>] --restore-db <name> [--cleanup]");
     process.exit(2);
   }
-  const sourceUrl = process.env.DATABASE_URL;
-  if (!sourceUrl) {
+  const baseUrl = process.env.DATABASE_URL;
+  if (!baseUrl) {
     console.error("Set DATABASE_URL");
     process.exit(2);
   }
-  const restoreUrl = databaseUrl(sourceUrl, values["restore-db"]);
-  await runPopulatedUpgradeAndRestore(sourceUrl, restoreUrl, values["restore-db"]);
+  const sourceUrl = values["source-db"] ? databaseUrl(baseUrl, values["source-db"]) : baseUrl;
+  const restoreUrl = databaseUrl(baseUrl, values["restore-db"]);
+  try {
+    await runPopulatedUpgradeAndRestore(sourceUrl, restoreUrl, values["restore-db"]);
+  } finally {
+    if (values.cleanup) {
+      const sourceDbName = decodeURIComponent(new URL(sourceUrl).pathname.replace(/^\/+/, ""));
+      await dropDatabases(baseUrl, [sourceDbName, values["restore-db"]]).catch(() => {});
+    }
+  }
 }

@@ -153,8 +153,19 @@ export type OrderDetailResponse = {
     reason: string | null;
     stripeRefundId: string | null;
     providerRefundId?: string | null;
+    giftTransactionId?: string | null;
     status: string;
     created: string;
+    refundLineItems?: {
+      lineItemId: string;
+      quantity: number;
+      amountMinor: string;
+      subtotalMinor: string;
+      taxMinor: string;
+      restock: boolean;
+      restockType: "CANCEL" | "RETURN" | "NO_RESTOCK";
+      locationId: string | null;
+    }[];
   }[];
   edits?: OrderEditView[];
   /** The engine's fence (src/orders/fence.ts): the plain refusal for item refunds and returns, and for edits, or null when they are open. */

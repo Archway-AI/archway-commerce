@@ -1,16 +1,24 @@
 import {
   classify,
+  filterOrderRefundApprovals,
   inspectRefundPayload,
+  matchesOrderRefundApproval,
   refusalText,
   sentence,
   unknownText,
   type Answer,
   type OpenTry,
+  type OrderApprovalRef,
+  type OrderApprovalStatus,
+  type RefundSettlementLeg,
   type UnknownWhy,
 } from "./action-outcome.ts";
 import { getHeldScope, onHeldRedact, REFUND_INTENT_STORAGE_PREFIX } from "./held-request.ts";
 import type { CoordinatedRefundLegRequest, RefundBody } from "./refund-form.ts";
 import { extractReplacementGiftCard, replacementGiftCardId, type OnceValue } from "./shown-once.ts";
+
+export { filterOrderRefundApprovals, matchesOrderRefundApproval };
+export type { OrderApprovalRef, OrderApprovalStatus, RefundSettlementLeg };
 
 export type RefundLegStatus =
   | "pending"
@@ -31,7 +39,26 @@ export type OrderRefundRef = {
   id: string;
   stripeRefundId?: string | null;
   providerRefundId?: string | null;
+  giftTransactionId?: string | null;
   status: string;
+  amountMinor?: string;
+  created?: string;
+  refundLineItems?: readonly {
+    lineItemId: string;
+    quantity: number;
+    restockType: "CANCEL" | "RETURN" | "NO_RESTOCK";
+    locationId?: string | null;
+  }[];
+};
+
+export type OrderRefundTxRef = {
+  id: string;
+  provider?: string;
+  kind: string;
+  status: string;
+  amountMinor: string;
+  stripeObjectId?: string | null;
+  providerEventId?: string | null;
 };
 
 export type LegReplacementCardReceipt = {
@@ -47,23 +74,32 @@ export type RefundLegReceipt = {
   status: RefundLegStatus;
   providerStatus?: string | null;
   refundId: string | null;
+  refundIds?: string[];
+  settlementLegs?: RefundSettlementLeg[];
   requestId: string | null;
+  approvalStatus?: OrderApprovalStatus | null;
+  approvalTerminal?: boolean;
   amountMinor: number;
   error: string | null;
   replacementCard: ReplacementCardData | null;
 };
 
 export type CoordinatedRefundOutcome = {
-  status: "completed" | "stopped_at_first_leg" | "partial_failure" | "pending_provider";
+  status:
+    | "completed"
+    | "stopped_at_first_leg"
+    | "partial_failure"
+    | "pending_provider"
+    | "pending_approval";
   baseKey: string;
   receipts: RefundLegReceipt[];
 };
 
 export type RefundAnswerClassification =
-  | { kind: "settled"; refundId: string | null; providerStatus: string | null }
-  | { kind: "pending_provider"; refundId: string | null; providerStatus: string; message: string }
+  | { kind: "settled"; refundId: string | null; providerStatus: string | null; refundIds?: string[]; legs?: RefundSettlementLeg[] }
+  | { kind: "pending_provider"; refundId: string | null; providerStatus: string; message: string; refundIds?: string[]; legs?: RefundSettlementLeg[] }
   | { kind: "pending_approval"; requestId: string; reason: string; level?: number }
-  | { kind: "failed"; refundId: string | null; providerStatus: string | null; message: string }
+  | { kind: "failed"; refundId: string | null; providerStatus: string | null; message: string; refundIds?: string[]; legs?: RefundSettlementLeg[] }
   | { kind: "uncertain"; why: UnknownWhy | "malformed"; refundId: string | null; detail?: string };
 
 export type PersistedCoordinatedRefundIntent = {
@@ -76,8 +112,67 @@ export type PersistedCoordinatedRefundIntent = {
   savedAt: number;
 };
 
+export type ServerRefundRecoveryItem =
+  | {
+      kind: "pending_approval";
+      requestId: string;
+      approvalStatus: "pending" | "approved" | "outcome_unknown";
+      legHint: "return" | "cancel" | "single";
+      label: string;
+      amountMinor: number | null;
+      reason: string;
+      createdAt?: string;
+    }
+  | {
+      kind: "pending_provider";
+      refundId: string;
+      refundIds: string[];
+      requestId: string | null;
+      legHint: "return" | "cancel" | "single";
+      label: string;
+      providerStatus: string;
+      amountMinor: number | null;
+      legs: RefundSettlementLeg[];
+      message: string;
+    }
+  | {
+      kind: "approval_failed";
+      requestId: string;
+      approvalStatus: "rejected" | "expired" | "failed" | "closed";
+      legHint: "return" | "cancel" | "single";
+      label: string;
+      amountMinor: number | null;
+      message: string;
+    }
+  | {
+      kind: "settled";
+      requestId: string | null;
+      refundIds: string[];
+      legHint: "return" | "cancel" | "single";
+      label: string;
+      amountMinor: number | null;
+      message: string;
+    };
+
+export type RefundServerState = {
+  refunds: readonly OrderRefundRef[];
+  approvals?: readonly OrderApprovalRef[];
+  refundTransactions?: readonly OrderRefundTxRef[];
+};
+
 const SETTLED_STATUSES = new Set(["succeeded", "settled", "completed"]);
 const FAILED_STATUSES = new Set(["failed", "canceled", "cancelled", "refused", "declined", "rejected", "voided", "error"]);
+const TERMINAL_APPROVAL_STATUSES = new Set<OrderApprovalStatus>(["rejected", "expired", "failed", "closed"]);
+const VALID_APPROVAL_STATUSES = new Set<OrderApprovalStatus>([
+  "pending",
+  "approved",
+  "rejected",
+  "executed",
+  "failed",
+  "expired",
+  "outcome_unknown",
+  "closed",
+]);
 const VALID_LEG_STATUSES = new Set<RefundLegStatus>([
   "pending",
   "succeeded",
@@ -91,9 +186,113 @@ const VALID_OUTCOME_STATUSES = new Set<CoordinatedRefundOutcome["status"]>([
   "stopped_at_first_leg",
   "partial_failure",
   "pending_provider",
+  "pending_approval",
 ]);
 
 export const COORDINATED_REFUND_INTENT_TTL_MS = 24 * 60 * 60 * 1000;
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const totalLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(totalLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(totalLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + s1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (s0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+/** Matches src/orders/refund.ts `legId(requestId, index)` so approval reconciliation finds later split payment legs. */
+export function derivedRefundLegId(requestId: string, index: number): string {
+  const h = sha256Hex(`${requestId}:leg:${index}`);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+function uniqueNonEmptyStrings(values: readonly (string | null | undefined)[]): string[] {
+  const out: string[] = [];
+  for (const v of values) {
+    if (typeof v === "string" && v.trim() && !out.includes(v.trim())) {
+      out.push(v.trim());
+    }
+  }
+  return out;
+}
+
+export function receiptRefundIds(
+  receipt: Pick<RefundLegReceipt, "refundId" | "refundIds" | "settlementLegs">,
+): string[] {
+  return uniqueNonEmptyStrings([
+    ...(receipt.refundIds ?? []),
+    ...(receipt.settlementLegs?.map((leg) => leg.refundId) ?? []),
+    receipt.refundId,
+  ]);
+}
 
 function extractRefundId(data: unknown): string | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
@@ -179,9 +378,19 @@ function redactReplacementCardForStorage(card: ReplacementCardData | null): Repl
   return Object.keys(safe).length > 0 ? safe : null;
 }
 
-function providerPendingMessage(providerStatus: string, refundId: string | null): string {
+function providerPendingMessage(
+  providerStatus: string,
+  refundId: string | null,
+  refundIds?: readonly string[],
+): string {
   const stateLabel = providerStatus.replace(/_/g, " ");
-  const idPart = refundId ? ` (Refund ID: ${refundId})` : "";
+  const ids = uniqueNonEmptyStrings([...(refundIds ?? []), refundId]);
+  const idPart =
+    ids.length > 1
+      ? ` (Refund IDs: ${ids.join(", ")})`
+      : ids.length === 1
+        ? ` (Refund ID: ${ids[0]})`
+        : "";
   return `Submitted to the payment provider${idPart} and still pending settlement (${stateLabel}). Settlement has not completed yet.`;
 }
 
@@ -189,6 +398,32 @@ function refundFailureMessage(providerStatus: string, rawMessage?: string): stri
   if (rawMessage && rawMessage.trim()) return sentence(rawMessage);
   const label = providerStatus === "failed" ? "failed" : `was ${providerStatus.replace(/_/g, " ")}`;
   return `The payment provider reported that this refund ${label}.`;
+}
+
+function approvalFailureMessage(approval: OrderApprovalRef): string {
+  const note = typeof approval.decisionNote === "string" && approval.decisionNote.trim() ? approval.decisionNote.trim() : null;
+  const outcomeError =
+    approval.outcome && "ok" in approval.outcome && !approval.outcome.ok && approval.outcome.error.trim()
+      ? approval.outcome.error.trim()
+      : null;
+  switch (approval.status) {
+    case "rejected":
+      return note
+        ? `Approval request was rejected: ${sentence(note)} Retry to submit a new request or start over.`
+        : "Approval request was rejected by an approver. Retry to submit a new request or start over.";
+    case "expired":
+      return "Approval request expired before it was approved. Retry to submit a new request or start over.";
+    case "closed":
+      return note
+        ? `Approval request was closed without running: ${sentence(note)} Review the order before retrying.`
+        : "Approval request was closed without running. Review the order before retrying.";
+    case "failed":
+      return outcomeError
+        ? `${sentence(outcomeError)} Review the order before retrying.`
+        : "The approved refund request failed to execute. Review the order before retrying.";
+    default:
+      return "The approval request did not complete. Review the order before retrying.";
+  }
 }
 
 /**
@@ -222,14 +457,22 @@ export function classifyRefundAnswer(
 
     const inspected = inspectRefundPayload(answer.data);
     if (inspected.kind === "settled") {
-      return { kind: "settled", refundId: inspected.refundId, providerStatus: inspected.providerStatus };
+      return {
+        kind: "settled",
+        refundId: inspected.refundId,
+        providerStatus: inspected.providerStatus,
+        ...(inspected.refundIds ? { refundIds: inspected.refundIds } : {}),
+        ...(inspected.legs ? { legs: inspected.legs } : {}),
+      };
     }
     if (inspected.kind === "pending_provider") {
       return {
         kind: "pending_provider",
         refundId: inspected.refundId,
         providerStatus: inspected.providerStatus,
-        message: providerPendingMessage(inspected.providerStatus, inspected.refundId),
+        message: providerPendingMessage(inspected.providerStatus, inspected.refundId, inspected.refundIds),
+        ...(inspected.refundIds ? { refundIds: inspected.refundIds } : {}),
+        ...(inspected.legs ? { legs: inspected.legs } : {}),
       };
     }
     if (inspected.kind === "pending_approval") {
@@ -246,6 +489,8 @@ export function classifyRefundAnswer(
         refundId: inspected.refundId,
         providerStatus: inspected.providerStatus,
         message: refundFailureMessage(inspected.providerStatus, inspected.message),
+        ...(inspected.refundIds ? { refundIds: inspected.refundIds } : {}),
+        ...(inspected.legs ? { legs: inspected.legs } : {}),
       };
     }
 
@@ -370,6 +615,29 @@ function parseReplacementCard(raw: unknown): ReplacementCardData | null {
   };
 }
 
+function parseStoredSettlementLegs(raw: unknown): RefundSettlementLeg[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const legs: RefundSettlementLeg[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.refundId === "string" && rec.refundId.trim() &&
+      typeof rec.provider === "string" && rec.provider.trim() &&
+      typeof rec.status === "string" && rec.status.trim() &&
+      typeof rec.amountMinor === "string" && rec.amountMinor.trim()
+    ) {
+      legs.push({
+        refundId: rec.refundId.trim(),
+        provider: rec.provider.trim(),
+        status: rec.status.trim(),
+        amountMinor: rec.amountMinor.trim(),
+      });
+    }
+  }
+  return legs.length > 0 ? legs : undefined;
+}
+
 function parseLegReceipt(raw: unknown): RefundLegReceipt | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -377,6 +645,16 @@ function parseLegReceipt(raw: unknown): RefundLegReceipt | null {
   if (typeof r.label !== "string" || typeof r.idempotencyKey !== "string" || !r.idempotencyKey) return null;
   if (typeof r.status !== "string" || !VALID_LEG_STATUSES.has(r.status as RefundLegStatus)) return null;
   if (typeof r.amountMinor !== "number" || !Number.isFinite(r.amountMinor)) return null;
+  const refundIds = Array.isArray(r.refundIds)
+    ? uniqueNonEmptyStrings(r.refundIds.filter((v): v is string => typeof v === "string"))
+    : [];
+  const settlementLegs = parseStoredSettlementLegs(r.settlementLegs);
+  const approvalStatus =
+    typeof r.approvalStatus === "string" && VALID_APPROVAL_STATUSES.has(r.approvalStatus as OrderApprovalStatus)
+      ? (r.approvalStatus as OrderApprovalStatus)
+      : r.approvalStatus === null
+        ? null
+        : undefined;
   return {
     legId: r.legId,
     label: r.label,
@@ -384,7 +662,11 @@ function parseLegReceipt(raw: unknown): RefundLegReceipt | null {
     status: r.status as RefundLegStatus,
     ...(typeof r.providerStatus === "string" || r.providerStatus === null ? { providerStatus: r.providerStatus } : {}),
     refundId: typeof r.refundId === "string" && r.refundId ? r.refundId : null,
+    ...(refundIds.length > 0 ? { refundIds } : {}),
+    ...(settlementLegs ? { settlementLegs } : {}),
     requestId: typeof r.requestId === "string" && r.requestId ? r.requestId : null,
+    ...(approvalStatus !== undefined ? { approvalStatus } : {}),
+    ...(typeof r.approvalTerminal === "boolean" ? { approvalTerminal: r.approvalTerminal } : {}),
     amountMinor: r.amountMinor,
     error: typeof r.error === "string" && r.error ? r.error : null,
     replacementCard: parseReplacementCard(r.replacementCard),
@@ -547,58 +829,394 @@ export function matchesOrderRefundId(
   );
 }
 
-export function lookupOrderRefundStatus(
-  orderRefunds: readonly OrderRefundRef[],
-  refundId: string,
-): "settled" | "pending_provider" | "failed" | null {
-  const match = orderRefunds.find((r) => matchesOrderRefundId(r, refundId));
-  if (!match) return null;
-  const normalized = match.status.trim().toLowerCase();
+function classifySingleStatus(status: string): "settled" | "pending_provider" | "failed" {
+  const normalized = status.trim().toLowerCase();
   if (SETTLED_STATUSES.has(normalized)) return "settled";
   if (FAILED_STATUSES.has(normalized)) return "failed";
   return "pending_provider";
 }
 
+/**
+ * Evaluates settlement status across one or ALL underlying refund IDs for a refund.
+ * Fails closed: returns "failed" if ANY leg failed, "pending_provider" if ANY leg is still
+ * pending or missing from `orderRefunds`, and "settled" ONLY when EVERY expected leg settled.
+ */
+export function lookupOrderRefundStatus(
+  orderRefunds: readonly OrderRefundRef[],
+  refundIdOrIds: string | readonly string[],
+): "settled" | "pending_provider" | "failed" | null {
+  const ids = typeof refundIdOrIds === "string"
+    ? uniqueNonEmptyStrings([refundIdOrIds])
+    : uniqueNonEmptyStrings(refundIdOrIds);
+  if (ids.length === 0) return null;
+
+  let foundCount = 0;
+  let missingCount = 0;
+  let anyPending = false;
+  let anyFailed = false;
+
+  for (const id of ids) {
+    const match = orderRefunds.find((r) => matchesOrderRefundId(r, id));
+    if (!match) {
+      missingCount += 1;
+      continue;
+    }
+    foundCount += 1;
+    const state = classifySingleStatus(match.status);
+    if (state === "failed") anyFailed = true;
+    else if (state === "pending_provider") anyPending = true;
+  }
+
+  if (anyFailed) return "failed";
+  if (foundCount === 0) return null;
+  if (anyPending || missingCount > 0) return "pending_provider";
+  return "settled";
+}
+
+function refreshSettlementLegs(
+  legs: readonly RefundSettlementLeg[] | undefined,
+  orderRefunds: readonly OrderRefundRef[],
+): RefundSettlementLeg[] | undefined {
+  if (!legs || legs.length === 0) return legs ? [...legs] : undefined;
+  return legs.map((leg) => {
+    const match = orderRefunds.find((r) => matchesOrderRefundId(r, leg.refundId));
+    if (!match) return leg;
+    return { ...leg, status: match.status };
+  });
+}
+
 function summarizeReceiptsStatus(receipts: readonly RefundLegReceipt[]): CoordinatedRefundOutcome["status"] {
   if (receipts.length > 0 && receipts.every((r) => r.status === "succeeded")) return "completed";
+  if (receipts.some((r) => r.status === "pending_approval")) return "pending_approval";
   if (receipts.some((r) => r.status === "pending_provider")) return "pending_provider";
   const firstNonSucceeded = receipts.findIndex((r) => r.status !== "succeeded");
   return firstNonSucceeded > 0 ? "partial_failure" : "stopped_at_first_leg";
 }
 
-/**
- * Reconciles a persisted coordinated intent against the latest server order refunds (e.g. after reload).
- * Promotes a `pending_provider` leg to `succeeded` or `failed` when the engine's refund record settled.
- */
-export function reconcileIntentWithOrderRefunds(
-  intent: PersistedCoordinatedRefundIntent,
+function inferLegHintFromLineItems(
+  items: readonly { restockType?: string }[] | undefined,
+): "return" | "cancel" | "single" {
+  if (!items || items.length === 0) return "single";
+  const hasReturn = items.some((item) => item.restockType === "RETURN");
+  const hasCancel = items.some((item) => item.restockType === "CANCEL");
+  if (hasReturn && !hasCancel) return "return";
+  if (hasCancel && !hasReturn) return "cancel";
+  return "single";
+}
+
+function labelForLegHint(hint: "return" | "cancel" | "single"): string {
+  if (hint === "return") return "Return fulfilled items";
+  if (hint === "cancel") return "Cancel unfulfilled items";
+  return "Refund";
+}
+
+function inferApprovalAmountMinor(approval: OrderApprovalRef): number | null {
+  const raw = approval.params?.amountMinor;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+  return null;
+}
+
+function inferApprovalLegHint(approval: OrderApprovalRef): "return" | "cancel" | "single" {
+  const rawItems = approval.params?.refundLineItems;
+  if (!Array.isArray(rawItems)) return "single";
+  const items = rawItems.filter(
+    (item): item is { restockType?: string } => Boolean(item && typeof item === "object"),
+  );
+  return inferLegHintFromLineItems(items);
+}
+
+function refundProviderOf(
+  refund: OrderRefundRef,
+  refundTransactions: readonly OrderRefundTxRef[],
+): string {
+  const matchedTx = refundTransactions.find(
+    (tx) =>
+      tx.kind === "refund" &&
+      ((Boolean(refund.giftTransactionId) && tx.id === refund.giftTransactionId) ||
+        tx.stripeObjectId === refund.id ||
+        (refund.stripeRefundId && tx.stripeObjectId === refund.stripeRefundId) ||
+        (refund.providerRefundId && tx.stripeObjectId === refund.providerRefundId)),
+  );
+  if (matchedTx?.provider) return matchedTx.provider;
+  if (refund.stripeRefundId) return "stripe";
+  if (refund.providerRefundId) return "provider";
+  return "refund";
+}
+
+function externalRefundIdOf(refund: OrderRefundRef): string {
+  return refund.providerRefundId ?? refund.stripeRefundId ?? refund.id;
+}
+
+function toSettlementLeg(
+  refund: OrderRefundRef,
+  refundTransactions: readonly OrderRefundTxRef[],
+): RefundSettlementLeg {
+  return {
+    refundId: externalRefundIdOf(refund),
+    provider: refundProviderOf(refund, refundTransactions),
+    status: refund.status,
+    amountMinor: refund.amountMinor ?? "0",
+  };
+}
+
+/** Finds every order refund row belonging to a governance request (provider leg 0, derived split legs, and gift-card/store-credit legs). */
+export function findOrderRefundsForApprovalRequest(
+  requestId: string,
   orderRefunds: readonly OrderRefundRef[],
+  orderRefundTransactions: readonly OrderRefundTxRef[] = [],
+  knownRefundIds: readonly string[] = [],
+): OrderRefundRef[] {
+  if (orderRefunds.length === 0) return [];
+  const candidateIds = new Set<string>([requestId, ...uniqueNonEmptyStrings(knownRefundIds)]);
+  const candidateGiftTxIds = new Set<string>();
+
+  for (const tx of orderRefundTransactions) {
+    if (tx.kind === "refund" && tx.providerEventId === requestId) {
+      if (tx.id) candidateGiftTxIds.add(tx.id);
+      if (tx.stripeObjectId) candidateIds.add(tx.stripeObjectId);
+    }
+  }
+
+  if (orderRefunds.length > 1) {
+    const maxDerived = Math.min(orderRefunds.length, 16);
+    for (let i = 1; i <= maxDerived; i += 1) {
+      candidateIds.add(derivedRefundLegId(requestId, i));
+    }
+  }
+
+  const matched: OrderRefundRef[] = [];
+  for (const row of orderRefunds) {
+    if (row.giftTransactionId && candidateGiftTxIds.has(row.giftTransactionId)) {
+      matched.push(row);
+      continue;
+    }
+    for (const id of candidateIds) {
+      if (matchesOrderRefundId(row, id)) {
+        matched.push(row);
+        break;
+      }
+    }
+  }
+  return matched;
+}
+
+/** Reconciles a single `pending_approval` leg receipt against its authoritative governance request and resulting order refunds. */
+export function reconcileApprovalReceipt(
+  receipt: RefundLegReceipt,
+  approval: OrderApprovalRef,
+  orderRefunds: readonly OrderRefundRef[],
+  orderRefundTransactions: readonly OrderRefundTxRef[] = [],
+): RefundLegReceipt {
+  if (approval.status === "pending") {
+    return {
+      ...receipt,
+      status: "pending_approval",
+      providerStatus: "pending_approval",
+      approvalStatus: "pending",
+      approvalTerminal: false,
+      error: approval.reason || receipt.error || "Waiting for approval",
+    };
+  }
+
+  if (approval.status === "approved") {
+    return {
+      ...receipt,
+      status: "pending_approval",
+      providerStatus: "approved",
+      approvalStatus: "approved",
+      approvalTerminal: false,
+      error: "Approved and waiting to run. Open the approval request to finish execution before continuing.",
+    };
+  }
+
+  if (approval.status === "outcome_unknown") {
+    return {
+      ...receipt,
+      status: "unknown",
+      providerStatus: "outcome_unknown",
+      approvalStatus: "outcome_unknown",
+      approvalTerminal: false,
+      error: "The approved refund ran, but its outcome could not be confirmed. Do not submit a duplicate refund until it settles.",
+    };
+  }
+
+  if (TERMINAL_APPROVAL_STATUSES.has(approval.status)) {
+    return {
+      ...receipt,
+      status: "failed",
+      providerStatus: approval.status,
+      approvalStatus: approval.status,
+      approvalTerminal: true,
+      error: approvalFailureMessage(approval),
+    };
+  }
+
+  // approval.status === "executed": verify the resulting refund row(s) on the order!
+  const matched = findOrderRefundsForApprovalRequest(
+    approval.id,
+    orderRefunds,
+    orderRefundTransactions,
+    receiptRefundIds(receipt),
+  );
+  if (matched.length === 0) {
+    return {
+      ...receipt,
+      status: "pending_provider",
+      providerStatus: "awaiting_order_record",
+      approvalStatus: "executed",
+      approvalTerminal: false,
+      error: "Approval executed, but the resulting refund record has not appeared on the order yet. Refresh status to confirm settlement before continuing.",
+    };
+  }
+
+  const legs = matched.map((row) => toSettlementLeg(row, orderRefundTransactions));
+  const ids = uniqueNonEmptyStrings(legs.map((leg) => leg.refundId));
+  const primaryId = ids[0] ?? receipt.refundId;
+  const aggregate = lookupOrderRefundStatus(matched, ids);
+
+  if (aggregate === "settled") {
+    return {
+      ...receipt,
+      status: "succeeded",
+      providerStatus: "succeeded",
+      refundId: primaryId,
+      ...(ids.length > 0 ? { refundIds: ids } : {}),
+      ...(legs.length > 0 ? { settlementLegs: legs } : {}),
+      approvalStatus: "executed",
+      approvalTerminal: false,
+      error: null,
+    };
+  }
+
+  if (aggregate === "failed") {
+    const failedRow = matched.find((row) => classifySingleStatus(row.status) === "failed");
+    const failedStatus = failedRow?.status.trim().toLowerCase() ?? "failed";
+    return {
+      ...receipt,
+      status: "failed",
+      providerStatus: failedStatus,
+      refundId: primaryId,
+      ...(ids.length > 0 ? { refundIds: ids } : {}),
+      ...(legs.length > 0 ? { settlementLegs: legs } : {}),
+      approvalStatus: "executed",
+      approvalTerminal: true,
+      error: refundFailureMessage(failedStatus),
+    };
+  }
+
+  const pendingRow = matched.find((row) => classifySingleStatus(row.status) === "pending_provider");
+  const pendingStatus = pendingRow?.status.trim().toLowerCase() || "pending";
+  return {
+    ...receipt,
+    status: "pending_provider",
+    providerStatus: pendingStatus,
+    refundId: primaryId,
+    ...(ids.length > 0 ? { refundIds: ids } : {}),
+    ...(legs.length > 0 ? { settlementLegs: legs } : {}),
+    approvalStatus: "executed",
+    approvalTerminal: false,
+    error: providerPendingMessage(pendingStatus, primaryId, ids),
+  };
+}
+
+/**
+ * Reconciles a persisted coordinated intent against authoritative server order refunds AND governance approvals.
+ * Evaluates ALL `refundIds`/`settlementLegs` for `pending_provider` legs and checks governance + resulting order
+ * refunds for `pending_approval` legs.
+ */
+export function reconcileIntentWithServerState(
+  intent: PersistedCoordinatedRefundIntent,
+  server: RefundServerState,
 ): PersistedCoordinatedRefundIntent {
-  if (orderRefunds.length === 0) return intent;
+  const orderRefunds = server.refunds;
+  const orderApprovals = server.approvals ?? [];
+  const refundTxs = server.refundTransactions ?? [];
+  if (orderRefunds.length === 0 && orderApprovals.length === 0) return intent;
+
   let changed = false;
   const receipts = intent.outcome.receipts.map((receipt) => {
-    if (receipt.status !== "pending_provider" || !receipt.refundId) return receipt;
-    const match = orderRefunds.find((r) => matchesOrderRefundId(r, receipt.refundId!));
-    if (!match) return receipt;
-    const normalized = match.status.trim().toLowerCase();
-    if (SETTLED_STATUSES.has(normalized)) {
-      changed = true;
-      return {
-        ...receipt,
-        status: "succeeded" as const,
-        providerStatus: normalized,
-        error: null,
-      };
+    if (receipt.status === "pending_approval" && receipt.requestId) {
+      const approval = orderApprovals.find((a) => a.id === receipt.requestId);
+      if (!approval) return receipt;
+      const next = reconcileApprovalReceipt(receipt, approval, orderRefunds, refundTxs);
+      if (
+        next.status !== receipt.status ||
+        next.providerStatus !== receipt.providerStatus ||
+        next.refundId !== receipt.refundId ||
+        next.error !== receipt.error ||
+        next.approvalStatus !== receipt.approvalStatus ||
+        next.approvalTerminal !== receipt.approvalTerminal ||
+        JSON.stringify(next.refundIds ?? []) !== JSON.stringify(receipt.refundIds ?? [])
+      ) {
+        changed = true;
+        return next;
+      }
+      return receipt;
     }
-    if (FAILED_STATUSES.has(normalized)) {
-      changed = true;
-      return {
-        ...receipt,
-        status: "failed" as const,
-        providerStatus: normalized,
-        error: refundFailureMessage(normalized),
-      };
+
+    if (receipt.status === "pending_provider") {
+      const ids = receiptRefundIds(receipt);
+      if (ids.length === 0 && receipt.requestId && receipt.approvalStatus === "executed") {
+        const approval = orderApprovals.find((a) => a.id === receipt.requestId) ?? {
+          id: receipt.requestId,
+          action: "cm.payment.refund",
+          status: "executed" as const,
+          reason: receipt.error ?? "",
+          params: {},
+        };
+        const next = reconcileApprovalReceipt(receipt, approval, orderRefunds, refundTxs);
+        if (
+          next.status !== receipt.status ||
+          next.providerStatus !== receipt.providerStatus ||
+          next.refundId !== receipt.refundId ||
+          JSON.stringify(next.refundIds ?? []) !== JSON.stringify(receipt.refundIds ?? [])
+        ) {
+          changed = true;
+          return next;
+        }
+        return receipt;
+      }
+      const effectiveIds = ids.length > 0 ? ids : receipt.requestId ? [receipt.requestId] : [];
+      if (effectiveIds.length === 0 || orderRefunds.length === 0) return receipt;
+
+      const aggregate = lookupOrderRefundStatus(orderRefunds, effectiveIds);
+      const nextLegs = refreshSettlementLegs(receipt.settlementLegs, orderRefunds);
+      const legsChanged = JSON.stringify(nextLegs ?? []) !== JSON.stringify(receipt.settlementLegs ?? []);
+
+      if (aggregate === "settled") {
+        changed = true;
+        return {
+          ...receipt,
+          status: "succeeded" as const,
+          providerStatus: "succeeded",
+          ...(nextLegs ? { settlementLegs: nextLegs } : {}),
+          error: null,
+        };
+      }
+      if (aggregate === "failed") {
+        const failedMatch = orderRefunds.find(
+          (r) => effectiveIds.some((id) => matchesOrderRefundId(r, id)) && classifySingleStatus(r.status) === "failed",
+        );
+        const failedStatus = failedMatch?.status.trim().toLowerCase() ?? "failed";
+        changed = true;
+        return {
+          ...receipt,
+          status: "failed" as const,
+          providerStatus: failedStatus,
+          ...(nextLegs ? { settlementLegs: nextLegs } : {}),
+          error: refundFailureMessage(failedStatus),
+        };
+      }
+      if (legsChanged && nextLegs) {
+        changed = true;
+        return {
+          ...receipt,
+          settlementLegs: nextLegs,
+        };
+      }
     }
+
     return receipt;
   });
 
@@ -609,6 +1227,240 @@ export function reconcileIntentWithOrderRefunds(
       ...intent.outcome,
       status: summarizeReceiptsStatus(receipts),
       receipts,
+    },
+    savedAt: Date.now(),
+  };
+}
+
+/**
+ * Reconciles a persisted coordinated intent against the latest server order refunds (e.g. after reload).
+ * Promotes a `pending_provider` leg to `succeeded` ONLY when ALL underlying refund legs settled, or `failed`
+ * if ANY underlying leg failed.
+ */
+export function reconcileIntentWithOrderRefunds(
+  intent: PersistedCoordinatedRefundIntent,
+  orderRefunds: readonly OrderRefundRef[],
+): PersistedCoordinatedRefundIntent {
+  return reconcileIntentWithServerState(intent, { refunds: orderRefunds });
+}
+
+/**
+ * Derives authoritative server-side recovery items directly from order refunds and governance approvals.
+ * Works with ZERO browser sessionStorage (new tab, different browser, expired session).
+ */
+export function deriveServerRefundRecovery(args: {
+  orderId: string;
+  orderNumber: number;
+  legacyId?: string | null;
+  refunds: readonly OrderRefundRef[];
+  approvals?: readonly OrderApprovalRef[];
+  refundTransactions?: readonly OrderRefundTxRef[];
+  trackedApprovalIds?: ReadonlySet<string>;
+  trackedRefundIds?: ReadonlySet<string>;
+  excludeRequestIds?: ReadonlySet<string>;
+  excludeRefundIds?: ReadonlySet<string>;
+}): ServerRefundRecoveryItem[] {
+  const items: ServerRefundRecoveryItem[] = [];
+  const orderApprovals = filterOrderRefundApprovals(
+    args.approvals ?? [],
+    args.orderId,
+    args.orderNumber,
+    args.legacyId,
+  );
+  const refundTxs = args.refundTransactions ?? [];
+  const coveredRefundRows = new Set<string>();
+  const excludeReq = args.excludeRequestIds ?? new Set<string>();
+  const excludeRef = args.excludeRefundIds ?? new Set<string>();
+
+  for (const approval of orderApprovals) {
+    if (excludeReq.has(approval.id)) continue;
+    const legHint = inferApprovalLegHint(approval);
+    const label = labelForLegHint(legHint);
+    const amountMinor = inferApprovalAmountMinor(approval);
+    const tracked = args.trackedApprovalIds?.has(approval.id) ?? false;
+
+    if (approval.status === "pending" || approval.status === "approved" || approval.status === "outcome_unknown") {
+      items.push({
+        kind: "pending_approval",
+        requestId: approval.id,
+        approvalStatus: approval.status,
+        legHint,
+        label,
+        amountMinor,
+        reason:
+          approval.status === "approved"
+            ? "Approved and waiting to execute. Open the approval request to finish execution."
+            : approval.status === "outcome_unknown"
+              ? "The approved refund ran, but its outcome could not be confirmed. Do not submit a duplicate refund until it settles."
+              : approval.reason || "Waiting for owner approval",
+        ...(approval.createdAt ? { createdAt: approval.createdAt } : {}),
+      });
+      continue;
+    }
+
+    if (approval.status === "executed") {
+      const matched = findOrderRefundsForApprovalRequest(approval.id, args.refunds, refundTxs);
+      const legs = matched.map((row) => toSettlementLeg(row, refundTxs));
+      const ids = uniqueNonEmptyStrings(legs.map((l) => l.refundId));
+      const excludedByRefund = ids.length > 0 && ids.every((id) => excludeRef.has(id));
+      if (excludedByRefund) {
+        for (const row of matched) coveredRefundRows.add(row.id);
+        continue;
+      }
+      const aggregate = matched.length > 0 ? lookupOrderRefundStatus(matched, ids) : null;
+      if (aggregate === "pending_provider") {
+        for (const row of matched) coveredRefundRows.add(row.id);
+        const pendingRow = matched.find((row) => classifySingleStatus(row.status) === "pending_provider");
+        const pendingStatus = pendingRow?.status.trim().toLowerCase() || "pending";
+        items.push({
+          kind: "pending_provider",
+          refundId: ids[0] ?? approval.id,
+          refundIds: ids,
+          requestId: approval.id,
+          legHint,
+          label,
+          providerStatus: pendingStatus,
+          amountMinor,
+          legs,
+          message: providerPendingMessage(pendingStatus, ids[0] ?? approval.id, ids),
+        });
+      } else if (aggregate === "settled" && tracked) {
+        for (const row of matched) coveredRefundRows.add(row.id);
+        items.push({
+          kind: "settled",
+          requestId: approval.id,
+          refundIds: ids,
+          legHint,
+          label,
+          amountMinor,
+          message: `${label} approval (${approval.id}) was executed and all refund legs settled.`,
+        });
+      } else if (aggregate === "failed" && tracked) {
+        for (const row of matched) coveredRefundRows.add(row.id);
+        items.push({
+          kind: "approval_failed",
+          requestId: approval.id,
+          approvalStatus: "failed",
+          legHint,
+          label,
+          amountMinor,
+          message: "The approved refund executed, but the payment provider reported that a refund leg failed. Review the order before retrying.",
+        });
+      } else if (matched.length === 0 && tracked) {
+        items.push({
+          kind: "pending_provider",
+          refundId: approval.id,
+          refundIds: [approval.id],
+          requestId: approval.id,
+          legHint,
+          label,
+          providerStatus: "awaiting_order_record",
+          amountMinor,
+          legs: [],
+          message: "Approval executed, but the resulting refund record has not appeared on the order yet. Refresh status to confirm.",
+        });
+      }
+      continue;
+    }
+
+    if (TERMINAL_APPROVAL_STATUSES.has(approval.status) && tracked) {
+      items.push({
+        kind: "approval_failed",
+        requestId: approval.id,
+        approvalStatus: approval.status as "rejected" | "expired" | "failed" | "closed",
+        legHint,
+        label,
+        amountMinor,
+        message: approvalFailureMessage(approval),
+      });
+    }
+  }
+
+  for (const refund of args.refunds) {
+    if (coveredRefundRows.has(refund.id)) continue;
+    const extId = externalRefundIdOf(refund);
+    if (excludeRef.has(refund.id) || excludeRef.has(extId)) continue;
+    const statusKind = classifySingleStatus(refund.status);
+    const legHint = inferLegHintFromLineItems(refund.refundLineItems);
+    const label = labelForLegHint(legHint);
+    const amountMinor = refund.amountMinor && /^\d+$/.test(refund.amountMinor) ? Number(refund.amountMinor) : null;
+    const leg = toSettlementLeg(refund, refundTxs);
+
+    if (statusKind === "pending_provider") {
+      items.push({
+        kind: "pending_provider",
+        refundId: extId,
+        refundIds: [extId],
+        requestId: null,
+        legHint,
+        label,
+        providerStatus: refund.status.trim().toLowerCase() || "pending",
+        amountMinor,
+        legs: [leg],
+        message: providerPendingMessage(refund.status.trim().toLowerCase() || "pending", extId),
+      });
+    } else if (statusKind === "settled" && (args.trackedRefundIds?.has(refund.id) || args.trackedRefundIds?.has(extId))) {
+      items.push({
+        kind: "settled",
+        requestId: null,
+        refundIds: [extId],
+        legHint,
+        label,
+        amountMinor,
+        message: `Refund ${extId} has settled at the payment provider.`,
+      });
+    }
+  }
+
+  return items;
+}
+
+/**
+ * When a coordinated leg failed due to a definitively ended governance approval (`rejected`, `expired`,
+ * `closed`, `failed`), the engine permanently refuses reuse of that leg's idempotency key.
+ * Rotates ONLY that terminally ended leg's key while preserving `baseKey` and all other legs.
+ */
+export function prepareCoordinatedIntentForRetry(
+  intent: PersistedCoordinatedRefundIntent,
+): PersistedCoordinatedRefundIntent {
+  let rotated = false;
+  const nextRequests = intent.requests.map((req, idx) => {
+    const rec = intent.outcome.receipts[idx];
+    if (!rec || rec.status !== "failed" || !rec.approvalTerminal) return req;
+    const match = /:r(\d+)$/.exec(req.idempotencyKey);
+    const nextAttempt = match ? Number(match[1]) + 1 : 1;
+    const baseLegKey = match ? req.idempotencyKey.slice(0, match.index) : req.idempotencyKey;
+    rotated = true;
+    return { ...req, idempotencyKey: `${baseLegKey}:r${nextAttempt}` };
+  });
+  if (!rotated) return intent;
+
+  const nextReceipts: RefundLegReceipt[] = intent.outcome.receipts.map((rec, idx) => {
+    const nextReq = nextRequests[idx]!;
+    if (nextReq.idempotencyKey === rec.idempotencyKey) return rec;
+    const { refundIds: _ids, settlementLegs: _legs, ...base } = rec;
+    void _ids;
+    void _legs;
+    return {
+      ...base,
+      idempotencyKey: nextReq.idempotencyKey,
+      status: "pending" as const,
+      providerStatus: null,
+      refundId: null,
+      requestId: null,
+      approvalStatus: null,
+      approvalTerminal: false,
+      error: null,
+    };
+  });
+
+  return {
+    ...intent,
+    requests: nextRequests,
+    outcome: {
+      ...intent.outcome,
+      status: summarizeReceiptsStatus(nextReceipts),
+      receipts: nextReceipts,
     },
     savedAt: Date.now(),
   };
@@ -630,19 +1482,22 @@ export function createInFlightCoordinatedIntent(args: {
     if (existing?.status === "succeeded") return existing;
     if (!markedInFlight) {
       markedInFlight = true;
+      const keepPaused =
+        existing?.status === "pending_provider" || existing?.status === "pending_approval";
       return {
         legId: leg.legId,
         label: leg.label,
         idempotencyKey: leg.idempotencyKey,
-        status: existing?.status === "pending_provider" ? "pending_provider" : "unknown",
+        status: keepPaused ? existing.status : "unknown",
         providerStatus: existing?.providerStatus ?? null,
         refundId: existing?.refundId ?? null,
+        ...(existing?.refundIds ? { refundIds: existing.refundIds } : {}),
+        ...(existing?.settlementLegs ? { settlementLegs: existing.settlementLegs } : {}),
         requestId: existing?.requestId ?? null,
+        ...(existing?.approvalStatus !== undefined ? { approvalStatus: existing.approvalStatus } : {}),
+        ...(existing?.approvalTerminal !== undefined ? { approvalTerminal: existing.approvalTerminal } : {}),
         amountMinor: leg.amountMinor,
-        error:
-          existing?.status === "pending_provider"
-            ? existing.error
-            : unknownText(leg.label.toLowerCase(), "lost"),
+        error: keepPaused ? existing.error : unknownText(leg.label.toLowerCase(), "lost"),
         replacementCard: existing?.replacementCard ?? null,
       };
     }
@@ -681,6 +1536,15 @@ export async function executeCoordinatedRefund(args: {
   priorReceipts?: readonly RefundLegReceipt[];
   call: (body: RefundBody, idempotencyKey: string) => Promise<Answer>;
   checkRefundStatus?: (refundId: string) => Promise<"settled" | "pending_provider" | "pending" | "failed" | null>;
+  checkRefundIdsStatus?: (refundIds: readonly string[]) => Promise<{
+    status: "settled" | "pending_provider" | "pending" | "failed" | null;
+    refunds?: readonly OrderRefundRef[];
+  } | null>;
+  checkApprovalStatus?: (requestId: string) => Promise<{
+    approval: OrderApprovalRef | null;
+    refunds?: readonly OrderRefundRef[];
+    refundTransactions?: readonly OrderRefundTxRef[];
+  } | null>;
   onProgress?: (outcome: CoordinatedRefundOutcome) => void;
 }): Promise<CoordinatedRefundOutcome> {
   const receipts: RefundLegReceipt[] = args.legs.map((leg) => {
@@ -688,19 +1552,44 @@ export async function executeCoordinatedRefund(args: {
       (r) => r.legId === leg.legId && r.idempotencyKey === leg.idempotencyKey,
     );
     if (existing?.status === "succeeded") return existing;
+    const preservedStatus: RefundLegStatus =
+      existing?.status === "pending_provider" || existing?.status === "pending_approval"
+        ? existing.status
+        : "pending";
     return {
       legId: leg.legId,
       label: leg.label,
       idempotencyKey: leg.idempotencyKey,
-      status: existing?.status === "pending_provider" ? "pending_provider" : "pending",
+      status: preservedStatus,
       ...(existing?.providerStatus !== undefined ? { providerStatus: existing.providerStatus } : {}),
       refundId: existing?.refundId ?? null,
+      ...(existing?.refundIds ? { refundIds: existing.refundIds } : {}),
+      ...(existing?.settlementLegs ? { settlementLegs: existing.settlementLegs } : {}),
       requestId: existing?.requestId ?? null,
+      ...(existing?.approvalStatus !== undefined ? { approvalStatus: existing.approvalStatus } : {}),
+      ...(existing?.approvalTerminal !== undefined ? { approvalTerminal: existing.approvalTerminal } : {}),
       amountMinor: leg.amountMinor,
-      error: existing?.status === "pending_provider" ? existing.error : null,
+      error:
+        preservedStatus === "pending_provider" || preservedStatus === "pending_approval"
+          ? existing?.error ?? null
+          : null,
       replacementCard: existing?.replacementCard ?? null,
     };
   });
+
+  const emitProgressBeforeNextLeg = (idx: number) => {
+    if (idx + 1 >= args.legs.length) return;
+    const snapshot = receipts.map((r, rIdx) =>
+      rIdx === idx + 1
+        ? { ...r, status: "unknown" as const, error: unknownText(r.label.toLowerCase(), "lost") }
+        : r,
+    );
+    args.onProgress?.({
+      status: summarizeReceiptsStatus(snapshot),
+      baseKey: args.baseKey,
+      receipts: snapshot,
+    });
+  };
 
   for (let i = 0; i < args.legs.length; i += 1) {
     const leg = args.legs[i]!;
@@ -711,29 +1600,123 @@ export async function executeCoordinatedRefund(args: {
       (r) => r.legId === leg.legId && r.idempotencyKey === leg.idempotencyKey,
     );
 
+    if (current.status === "pending_approval") {
+      const checked =
+        current.requestId && args.checkApprovalStatus
+          ? await args.checkApprovalStatus(current.requestId).catch(() => null)
+          : null;
+      if (!checked || !checked.approval) {
+        return {
+          status: "pending_approval",
+          baseKey: args.baseKey,
+          receipts,
+        };
+      }
+      const reconciled = reconcileApprovalReceipt(
+        current,
+        checked.approval,
+        checked.refunds ?? [],
+        checked.refundTransactions ?? [],
+      );
+      receipts[i] = reconciled;
+      if (reconciled.status === "succeeded") {
+        emitProgressBeforeNextLeg(i);
+        continue;
+      }
+      if (reconciled.status === "pending_approval") {
+        return {
+          status: "pending_approval",
+          baseKey: args.baseKey,
+          receipts,
+        };
+      }
+      if (reconciled.status === "pending_provider") {
+        return {
+          status: "pending_provider",
+          baseKey: args.baseKey,
+          receipts,
+        };
+      }
+      const anyPriorSucceeded = receipts.slice(0, i).some((r) => r.status === "succeeded");
+      return {
+        status: anyPriorSucceeded ? "partial_failure" : "stopped_at_first_leg",
+        baseKey: args.baseKey,
+        receipts,
+      };
+    }
+
     if (current.status === "pending_provider") {
-      const checked = current.refundId && args.checkRefundStatus
-        ? await args.checkRefundStatus(current.refundId).catch(() => null)
-        : null;
+      const idsToCheck = receiptRefundIds(current);
+      if (idsToCheck.length === 0 && current.requestId && current.approvalStatus === "executed" && args.checkApprovalStatus) {
+        const checked = await args.checkApprovalStatus(current.requestId).catch(() => null);
+        if (checked?.approval) {
+          const reconciled = reconcileApprovalReceipt(
+            current,
+            checked.approval,
+            checked.refunds ?? [],
+            checked.refundTransactions ?? [],
+          );
+          receipts[i] = reconciled;
+          if (reconciled.status === "succeeded") {
+            emitProgressBeforeNextLeg(i);
+            continue;
+          }
+          if (reconciled.status === "pending_provider") {
+            return {
+              status: "pending_provider",
+              baseKey: args.baseKey,
+              receipts,
+            };
+          }
+          const anyPriorSucceeded = receipts.slice(0, i).some((r) => r.status === "succeeded");
+          return {
+            status: anyPriorSucceeded ? "partial_failure" : "stopped_at_first_leg",
+            baseKey: args.baseKey,
+            receipts,
+          };
+        }
+        return {
+          status: "pending_provider",
+          baseKey: args.baseKey,
+          receipts,
+        };
+      }
+      const effectiveIds = idsToCheck.length > 0 ? idsToCheck : current.requestId ? [current.requestId] : [];
+      let checked: "settled" | "pending_provider" | "pending" | "failed" | null = null;
+      let latestOrderRefunds: readonly OrderRefundRef[] | undefined;
+
+      if (effectiveIds.length > 0 && args.checkRefundIdsStatus) {
+        const res = await args.checkRefundIdsStatus(effectiveIds).catch(() => null);
+        checked = res?.status ?? null;
+        latestOrderRefunds = res?.refunds;
+      } else if (effectiveIds.length > 0 && args.checkRefundStatus) {
+        const results = await Promise.all(
+          effectiveIds.map((id) => args.checkRefundStatus!(id).catch(() => null)),
+        );
+        if (results.some((r) => r === "failed")) {
+          checked = "failed";
+        } else if (results.every((r) => r === "settled")) {
+          checked = "settled";
+        } else if (results.some((r) => r === "pending_provider" || r === "pending" || r === "settled")) {
+          checked = "pending_provider";
+        } else {
+          checked = null;
+        }
+      }
+
+      const nextLegs = latestOrderRefunds
+        ? refreshSettlementLegs(current.settlementLegs, latestOrderRefunds)
+        : current.settlementLegs;
+
       if (checked === "settled") {
         receipts[i] = {
           ...current,
           status: "succeeded",
           providerStatus: "succeeded",
+          ...(nextLegs ? { settlementLegs: nextLegs } : {}),
           error: null,
         };
-        if (i + 1 < args.legs.length) {
-          const snapshot = receipts.map((r, idx) =>
-            idx === i + 1
-              ? { ...r, status: "unknown" as const, error: unknownText(r.label.toLowerCase(), "lost") }
-              : r,
-          );
-          args.onProgress?.({
-            status: summarizeReceiptsStatus(snapshot),
-            baseKey: args.baseKey,
-            receipts: snapshot,
-          });
-        }
+        emitProgressBeforeNextLeg(i);
         continue;
       }
       if (checked === "failed") {
@@ -741,6 +1724,7 @@ export async function executeCoordinatedRefund(args: {
           ...current,
           status: "failed",
           providerStatus: "failed",
+          ...(nextLegs ? { settlementLegs: nextLegs } : {}),
           error: refundFailureMessage("failed"),
         };
         const anyPriorSucceeded = receipts.slice(0, i).some((r) => r.status === "succeeded");
@@ -749,6 +1733,9 @@ export async function executeCoordinatedRefund(args: {
           baseKey: args.baseKey,
           receipts,
         };
+      }
+      if (nextLegs) {
+        receipts[i] = { ...current, settlementLegs: nextLegs };
       }
       return {
         status: "pending_provider",
@@ -769,36 +1756,33 @@ export async function executeCoordinatedRefund(args: {
     const replacementCard = mergeCardReceipt(prior?.replacementCard ?? null, extractCardReceipt(answer?.data));
 
     if (classified.kind === "settled") {
+      const mergedIds = uniqueNonEmptyStrings([...(classified.refundIds ?? []), ...(prior?.refundIds ?? [])]);
+      const legsOut = classified.legs ?? prior?.settlementLegs;
       receipts[i] = {
         ...current,
         status: "succeeded",
         providerStatus: classified.providerStatus,
         refundId: classified.refundId ?? prior?.refundId ?? null,
+        ...(mergedIds.length > 0 ? { refundIds: mergedIds } : {}),
+        ...(legsOut ? { settlementLegs: legsOut } : {}),
         requestId: answer?.requestId ?? prior?.requestId ?? null,
         error: null,
         replacementCard,
       };
-      if (i + 1 < args.legs.length) {
-        const snapshot = receipts.map((r, idx) =>
-          idx === i + 1
-            ? { ...r, status: "unknown" as const, error: unknownText(r.label.toLowerCase(), "lost") }
-            : r,
-        );
-        args.onProgress?.({
-          status: summarizeReceiptsStatus(snapshot),
-          baseKey: args.baseKey,
-          receipts: snapshot,
-        });
-      }
+      emitProgressBeforeNextLeg(i);
       continue;
     }
 
     if (classified.kind === "pending_provider") {
+      const mergedIds = uniqueNonEmptyStrings([...(classified.refundIds ?? []), ...(prior?.refundIds ?? [])]);
+      const legsOut = classified.legs ?? prior?.settlementLegs;
       receipts[i] = {
         ...current,
         status: "pending_provider",
         providerStatus: classified.providerStatus,
         refundId: classified.refundId ?? prior?.refundId ?? null,
+        ...(mergedIds.length > 0 ? { refundIds: mergedIds } : {}),
+        ...(legsOut ? { settlementLegs: legsOut } : {}),
         requestId: answer?.requestId ?? prior?.requestId ?? null,
         error: classified.message,
         replacementCard,
@@ -817,15 +1801,28 @@ export async function executeCoordinatedRefund(args: {
         providerStatus: "pending_approval",
         refundId: prior?.refundId ?? null,
         requestId: classified.requestId,
+        approvalStatus: "pending",
+        approvalTerminal: false,
         error: classified.reason,
         replacementCard,
       };
-    } else if (classified.kind === "failed") {
+      return {
+        status: "pending_approval",
+        baseKey: args.baseKey,
+        receipts,
+      };
+    }
+
+    if (classified.kind === "failed") {
+      const mergedIds = uniqueNonEmptyStrings([...(classified.refundIds ?? []), ...(prior?.refundIds ?? [])]);
+      const legsOut = classified.legs ?? prior?.settlementLegs;
       receipts[i] = {
         ...current,
         status: "failed",
         providerStatus: classified.providerStatus,
         refundId: classified.refundId ?? prior?.refundId ?? null,
+        ...(mergedIds.length > 0 ? { refundIds: mergedIds } : {}),
+        ...(legsOut ? { settlementLegs: legsOut } : {}),
         requestId: answer?.requestId ?? prior?.requestId ?? null,
         error: classified.message,
         replacementCard,

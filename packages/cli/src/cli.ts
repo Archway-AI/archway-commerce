@@ -6,15 +6,15 @@ import { parseArgs } from "node:util";
 import { API_VERSION } from "./constants.ts";
 import { formatInspection, inspectSource } from "./app-inspect.ts";
 import { doctor, formatChecks, httpUrl } from "./doctor.ts";
-import { CLIENTS, mcpConfig } from "./mcp-config.ts";
-import type { Client } from "./mcp-config.ts";
+import { CLIENTS, detectMcpRepoRoot, MCP_CONFIG_MODES, mcpConfig } from "./mcp-config.ts";
+import type { Client, McpConfigMode } from "./mcp-config.ts";
 import type { Target } from "./theme/mapper.ts";
 
 const adaptUsage = "Usage: archway shopify adapt [app-dir] --api-base-url|--api-url <url> --org-id <uuid> [--output <path>] [--schema <path>]";
 const themeUsage = "Usage: archway shopify migrate-theme [theme-dir] --target <nextjs|hydrogen|astro> [--out <plan-dir>] [--scaffold <scaffold-dir>] [--api-base-url|--api-url <url>] [--org-id <uuid>]";
 const doctorUsage = "Usage: archway doctor [--api-url <url>] [--admin-url <url>] [--demo] [--json]";
 const inspectUsage = "Usage: archway app inspect <source> [--api-url <url>] [--org-id <uuid>] [--token <key>] [--json]";
-const mcpConfigUsage = "Usage: archway mcp config [--api-url <url>] [--org-id <uuid>] [--toolsets <csv>] [--client claude-code|cursor|claude-desktop|all]";
+const mcpConfigUsage = "Usage: archway mcp config [--api-url <url>] [--org-id <uuid>] [--toolsets <csv>] [--client claude-code|cursor|claude-desktop|all] [--mode auto|repo|binary]";
 const reconciliationListUsage = "Usage: archway payments reconciliation list [--api-url <url>] [--org-id <uuid>] [--token <key>] [--provider <name>] [--state <state>] [--limit <1-200>] [--cursor <token>] [--json]";
 const reconciliationResolveUsage = "Usage: archway payments reconciliation resolve [--api-url <url>] [--org-id <uuid>] [--token <key>] --operation-id <id> --resolution <confirm|refund_or_void|bind_candidate|mark_failed> [--provider-reference-id <id>] --reason <text> [--idempotency-key <key>] [--json]";
 const DEMO_ORG_ID = "00000000-0000-4000-8000-000000000001";
@@ -168,16 +168,22 @@ async function appInspect(argv: string[]) {
 function mcpConfigCommand(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
-    options: { "api-url": { type: "string" }, "org-id": { type: "string" }, toolsets: { type: "string" }, client: { type: "string" }, help: { type: "boolean", short: "h" } },
+    options: {
+      "api-url": { type: "string" }, "org-id": { type: "string" }, toolsets: { type: "string" },
+      client: { type: "string" }, mode: { type: "string" }, help: { type: "boolean", short: "h" },
+    },
   });
   if (values.help) return console.log(mcpConfigUsage);
   const client = values.client ?? "all";
   if (!CLIENTS.includes(client as Client)) throw new Error(`--client must be ${CLIENTS.join(", ")}`);
+  const mode = values.mode ?? "auto";
+  if (!MCP_CONFIG_MODES.includes(mode as McpConfigMode)) throw new Error(`--mode must be ${MCP_CONFIG_MODES.join(", ")}`);
+  const cwd = process.cwd();
   const candidateRoot = fileURLToPath(new URL("../../../", import.meta.url)).replace(/\/$/, "");
-  const repoRoot = existsSync(join(candidateRoot, "packages", "mcp", "src", "cli.ts")) ? candidateRoot : undefined;
+  const repoRoot = detectMcpRepoRoot(cwd) ?? (existsSync(join(candidateRoot, "packages", "mcp", "src", "cli.ts")) ? candidateRoot : undefined);
   console.log(mcpConfig({
     apiUrl: httpUrl(values["api-url"] ?? defaultApiUrl(), "--api-url"), orgId: orgIdOf(values["org-id"] ?? defaultOrgId()), toolsets: values.toolsets ?? "core",
-    client: client as Client, repoRoot, node: process.execPath,
+    client: client as Client, mode: mode as McpConfigMode, cwd, repoRoot, node: process.execPath,
   }));
 }
 

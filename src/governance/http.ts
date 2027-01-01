@@ -82,13 +82,89 @@ function visibleParams({ action, params }: GovRequest) {
   return params;
 }
 
+const SUMMARY_STATUSES: ReadonlySet<string> = new Set([
+  "succeeded",
+  "pending",
+  "failed",
+  "cancelled",
+  "canceled",
+  "declined",
+  "refused",
+  "processing",
+  "reconciling",
+  "needs_manual_resolution",
+  "confirmed",
+]);
+
+const SUMMARY_RESOLUTION_STATUSES: ReadonlySet<string> = new Set([
+  "resolved",
+  "ownership_bound_pending",
+  "provider_pending",
+  "provider_failed",
+  "local_settlement_pending",
+  "checkout_release_pending",
+]);
+
+const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+type OutcomeSummary = {
+  httpStatus?: number;
+  status?: string;
+  resolutionStatus?: string;
+  resolved?: boolean;
+  nextDueAt?: string | null;
+};
+
+function outcomeSummaryOf(detail: unknown): OutcomeSummary | undefined {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return undefined;
+  const d = detail as Record<string, unknown>;
+  const summary: OutcomeSummary = {};
+
+  if (typeof d.status === "number" && Number.isInteger(d.status) && d.status >= 100 && d.status <= 599) {
+    summary.httpStatus = d.status;
+  }
+
+  const body = d.body && typeof d.body === "object" && !Array.isArray(d.body)
+    ? d.body as Record<string, unknown>
+    : undefined;
+  if (body) {
+    const refund = body.refund && typeof body.refund === "object" && !Array.isArray(body.refund)
+      ? body.refund as Record<string, unknown>
+      : undefined;
+    const rawStatus = refund?.status ?? body.status ?? body.state;
+    if (typeof rawStatus === "string" && SUMMARY_STATUSES.has(rawStatus)) {
+      summary.status = rawStatus;
+    }
+    if (typeof body.resolutionStatus === "string" && SUMMARY_RESOLUTION_STATUSES.has(body.resolutionStatus)) {
+      summary.resolutionStatus = body.resolutionStatus;
+    }
+    if (typeof body.resolved === "boolean") {
+      summary.resolved = body.resolved;
+    }
+    if (typeof body.nextDueAt === "string" && SUMMARY_ISO_RE.test(body.nextDueAt)) {
+      summary.nextDueAt = body.nextDueAt;
+    } else if (body.nextDueAt === null && summary.resolutionStatus !== undefined) {
+      summary.nextDueAt = null;
+    }
+  }
+
+  return Object.keys(summary).length > 0 ? summary : undefined;
+}
+
 /** The part of a request a caller may see. */
 export const viewOf = (r: GovRequest) => ({
   id: r.id, action: r.action, status: r.status, level: r.level, reason: r.reason, movesMoney: r.movesMoney, executor: r.executor, approval: r.approval,
   requester: { id: r.requester.id, kind: r.requester.kind, display: r.requester.display, ...(r.requester.onBehalfOf ? { onBehalfOf: r.requester.onBehalfOf } : {}) },
   approverId: r.approverId, decisionNote: r.decisionNote, decidedAt: r.decidedAt?.toISOString() ?? null, params: visibleParams(r),
   // A stored failure is a code and a fixed sentence (a row from before that holds the raw message, which the personal-data guard hides).
-  outcome: r.outcome === null ? null : "ok" in r.outcome && r.outcome.ok ? { ok: true } : r.outcome,
+  outcome: r.outcome === null
+    ? null
+    : "ok" in r.outcome && r.outcome.ok
+      ? (() => {
+        const summary = outcomeSummaryOf(r.outcome.detail);
+        return summary ? { ok: true, summary } : { ok: true };
+      })()
+      : r.outcome,
   createdAt: r.createdAt.toISOString(), expiresAt: r.expiresAt.toISOString(),
 });
 

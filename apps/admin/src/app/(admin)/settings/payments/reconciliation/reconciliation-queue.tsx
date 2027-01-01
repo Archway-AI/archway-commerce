@@ -19,6 +19,7 @@ import {
   KIND_LABELS,
   PROVIDER_LABELS,
   RESOLUTION_OPTIONS,
+  RESOLUTION_STATUS_META,
   SETTLEMENT_STAGE_META,
   STATE_META,
   applyPendingResolutionToItem,
@@ -26,8 +27,10 @@ import {
   decrementReconciliationCounts,
   defaultResolutionFor,
   fetchReconciliationPage,
+  fetchReconciliationQueue,
   filterReconciliationItems,
   formatReconciliationAmount,
+  isResolutionFullyResolved,
   isResolutionStillPending,
   isUnsettledConfirmedItem,
   kindLabel,
@@ -106,7 +109,7 @@ export function ReconciliationQueue({
     items.some(isUnsettledConfirmedItem);
 
   const settledReceipts = useMemo(
-    () => receipts.filter((r) => !isResolutionStillPending(r)),
+    () => receipts.filter(isResolutionFullyResolved),
     [receipts],
   );
   const pendingReceipts = useMemo(
@@ -154,6 +157,36 @@ export function ReconciliationQueue({
     }
   }
 
+  async function refreshQueueFromServer(pendingOp: {
+    operationId: string;
+    resolution: ResolveReconciliationResponse;
+    fallbackItem: ReconciliationItem;
+  }) {
+    const refreshed = await fetchReconciliationQueue();
+    if (!refreshed.ok) return;
+
+    const serverItems = refreshed.data.items.map((item) =>
+      item.operationId === pendingOp.operationId
+        ? {
+            ...item,
+            resolutionStatus: item.resolutionStatus ?? pendingOp.resolution.resolutionStatus,
+            providerStatus: item.providerStatus ?? pendingOp.resolution.providerStatus,
+            nextDueAt: item.nextDueAt ?? pendingOp.resolution.nextDueAt,
+          }
+        : item,
+    );
+    const hasPendingRow = serverItems.some((item) => item.operationId === pendingOp.operationId);
+    const nextItems = hasPendingRow
+      ? serverItems
+      : mergeReconciliationPages(serverItems, [pendingOp.fallbackItem]);
+    setItems(nextItems);
+    setCounts(refreshed.data.counts);
+    setNextCursor(refreshed.data.nextCursor ?? null);
+    if (refreshed.data.workerHealth !== undefined) {
+      setWorkerHealth(refreshed.data.workerHealth);
+    }
+  }
+
   async function handleSubmitResolution(e: FormEvent) {
     e.preventDefault();
     if (!activeItem || submitting) return;
@@ -181,7 +214,18 @@ export function ReconciliationQueue({
         return;
       }
 
-      if (isResolutionStillPending(result.data)) {
+      if (isResolutionFullyResolved(result.data)) {
+        const nextItems = items.filter((it) => it.operationId !== activeItem.operationId);
+        setItems(nextItems);
+        setCounts(
+          nextCursor
+            ? decrementReconciliationCounts(counts, activeItem)
+            : recomputeReconciliationCounts(nextItems),
+        );
+        setReceipts((prev) => [result.data, ...prev]);
+        setActiveItem(null);
+        router.refresh();
+      } else {
         const updatedItem = applyPendingResolutionToItem(activeItem, result.data);
         const nextItems = items.map((it) => (it.operationId === activeItem.operationId ? updatedItem : it));
         setItems(nextItems);
@@ -190,18 +234,15 @@ export function ReconciliationQueue({
             ? transitionReconciliationCounts(counts, activeItem, updatedItem)
             : recomputeReconciliationCounts(nextItems),
         );
-      } else {
-        const nextItems = items.filter((it) => it.operationId !== activeItem.operationId);
-        setItems(nextItems);
-        setCounts(
-          nextCursor
-            ? decrementReconciliationCounts(counts, activeItem)
-            : recomputeReconciliationCounts(nextItems),
-        );
+        setReceipts((prev) => [result.data, ...prev]);
+        setActiveItem(null);
+        await refreshQueueFromServer({
+          operationId: activeItem.operationId,
+          resolution: result.data,
+          fallbackItem: updatedItem,
+        });
+        router.refresh();
       }
-      setReceipts((prev) => [result.data, ...prev]);
-      setActiveItem(null);
-      router.refresh();
     } finally {
       setSubmitting(false);
     }
@@ -274,29 +315,43 @@ export function ReconciliationQueue({
           data-testid="reconciliation-pending-receipts"
           className="banner banner-warn space-y-2"
         >
-          <p className="text-xs font-semibold text-fg">Resolution pending settlement</p>
+          <p className="text-xs font-semibold text-fg">Resolution recorded — operation still open</p>
           <ul className="space-y-1.5 text-xs text-fg">
-            {pendingReceipts.map((r) => (
-              <li key={`${r.operationId}-${r.resolvedAt}`} className="space-y-1">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <code className="font-mono">{r.operationId}</code>
-                  <span>{providerLabel(r.provider)}</span>
-                  <StatusBadge label={r.resolution} tone="warning" />
-                  <span>State: {r.state}</span>
-                  {r.providerReferenceId && (
-                    <span>Ref: <code className="font-mono">{r.providerReferenceId}</code></span>
-                  )}
-                  <span className="text-muted">
-                    by {r.resolvedBy} · {formatDateTime(r.resolvedAt, timeZone)}
-                  </span>
-                </div>
-                <p className="text-xs text-muted">
-                  {r.checkoutReleased === false
-                    ? "The provider reversal succeeded, but checkout release is still pending. This operation remains in the queue until settlement completes."
-                    : "The provider reversal was submitted, but settlement is still pending. This operation remains in the queue until confirmed."}
-                </p>
-              </li>
-            ))}
+            {pendingReceipts.map((r, idx) => {
+              const statusMeta = RESOLUTION_STATUS_META[r.resolutionStatus];
+              return (
+                <li key={`${r.operationId}-${r.resolvedAt ?? idx}`} className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <code className="font-mono">{r.operationId}</code>
+                    {r.provider && <span>{providerLabel(r.provider)}</span>}
+                    <StatusBadge label={statusMeta.label} tone={statusMeta.tone} />
+                    <span>Action: {r.resolution}</span>
+                    <span>State: {r.state}</span>
+                    {r.providerStatus && (
+                      <span data-testid={`reconciliation-receipt-provider-status-${r.operationId}`}>
+                        Provider status: <code className="font-mono">{r.providerStatus}</code>
+                      </span>
+                    )}
+                    {r.nextDueAt && (
+                      <span data-testid={`reconciliation-receipt-next-due-${r.operationId}`}>
+                        Next check: {formatDateTime(r.nextDueAt, timeZone)}
+                      </span>
+                    )}
+                    {r.providerReferenceId && (
+                      <span>Ref: <code className="font-mono">{r.providerReferenceId}</code></span>
+                    )}
+                    {(r.resolvedBy || r.resolvedAt) && (
+                      <span className="text-muted">
+                        {r.resolvedBy ? `by ${r.resolvedBy}` : ""}
+                        {r.resolvedBy && r.resolvedAt ? " · " : ""}
+                        {r.resolvedAt ? formatDateTime(r.resolvedAt, timeZone) : ""}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted">{statusMeta.message}</p>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
@@ -307,20 +362,28 @@ export function ReconciliationQueue({
           data-testid="reconciliation-resolved-receipts"
           className="banner banner-ok space-y-2"
         >
-          <p className="text-xs font-semibold text-fg">Resolution recorded</p>
+          <p className="text-xs font-semibold text-fg">Resolved</p>
           <ul className="space-y-1.5 text-xs text-fg">
-            {settledReceipts.map((r) => (
-              <li key={`${r.operationId}-${r.resolvedAt}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {settledReceipts.map((r, idx) => (
+              <li key={`${r.operationId}-${r.resolvedAt ?? idx}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <code className="font-mono">{r.operationId}</code>
-                <span>{providerLabel(r.provider)}</span>
-                <StatusBadge label={r.resolution} tone="success" />
+                {r.provider && <span>{providerLabel(r.provider)}</span>}
+                <StatusBadge label="Resolved" tone="success" />
+                <span>Action: {r.resolution}</span>
                 <span>State: {r.state}</span>
+                {r.providerStatus && (
+                  <span>Provider status: <code className="font-mono">{r.providerStatus}</code></span>
+                )}
                 {r.providerReferenceId && (
                   <span>Ref: <code className="font-mono">{r.providerReferenceId}</code></span>
                 )}
-                <span className="text-muted">
-                  by {r.resolvedBy} · {formatDateTime(r.resolvedAt, timeZone)}
-                </span>
+                {(r.resolvedBy || r.resolvedAt) && (
+                  <span className="text-muted">
+                    {r.resolvedBy ? `by ${r.resolvedBy}` : ""}
+                    {r.resolvedBy && r.resolvedAt ? " · " : ""}
+                    {r.resolvedAt ? formatDateTime(r.resolvedAt, timeZone) : ""}
+                  </span>
+                )}
               </li>
             ))}
           </ul>
@@ -416,6 +479,7 @@ export function ReconciliationQueue({
                   const stateInfo = STATE_META[item.state] ?? { label: item.state, tone: "neutral" as const };
                   const stage = settlementStageOf(item);
                   const stageInfo = SETTLEMENT_STAGE_META[stage];
+                  const resolutionMeta = item.resolutionStatus ? RESOLUTION_STATUS_META[item.resolutionStatus] : null;
                   const showExtraConfirmedBadge =
                     stage === "provider_confirmed_awaiting_order" && item.state !== "unsettled_confirmed";
                   return (
@@ -453,10 +517,23 @@ export function ReconciliationQueue({
                       <td className="whitespace-nowrap px-4 py-3" data-testid={`reconciliation-stage-${item.operationId}`}>
                         <div className="flex flex-col items-start gap-1">
                           <StatusBadge label={stateInfo.label} tone={stateInfo.tone} />
-                          {showExtraConfirmedBadge && (
+                          {resolutionMeta && item.resolutionStatus !== "resolved" && (
+                            <StatusBadge label={resolutionMeta.label} tone={resolutionMeta.tone} />
+                          )}
+                          {showExtraConfirmedBadge && !resolutionMeta && (
                             <StatusBadge label={stageInfo.label} tone={stageInfo.tone} />
                           )}
                           <span className="text-xs text-muted">{stageInfo.shortLabel}</span>
+                          {item.providerStatus && (
+                            <span className="text-xs text-muted">
+                              Provider: <code className="font-mono text-fg">{item.providerStatus}</code>
+                            </span>
+                          )}
+                          {item.nextDueAt && (
+                            <span className="text-xs text-muted">
+                              Next check: {formatDateTime(item.nextDueAt, timeZone)}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-xs">

@@ -6,6 +6,17 @@ export const RECONCILIATION_PROVIDERS = ["stripe", "braintree", "adyen", "nmi", 
 export type ReconciliationProvider = (typeof RECONCILIATION_PROVIDERS)[number];
 export const RECONCILIATION_STATES = ["reconciling", "needs_manual_resolution", "unknown"] as const;
 export type ReconciliationState = (typeof RECONCILIATION_STATES)[number];
+export const RECONCILIATION_RESULT_STATES = ["confirmed", "refused", "reconciling", "needs_manual_resolution"] as const;
+export type ReconciliationResultState = (typeof RECONCILIATION_RESULT_STATES)[number];
+export const RECONCILIATION_RESOLUTION_STATUSES = [
+  "resolved",
+  "ownership_bound_pending",
+  "provider_pending",
+  "provider_failed",
+  "local_settlement_pending",
+  "checkout_release_pending",
+] as const;
+export type ReconciliationResolutionStatus = (typeof RECONCILIATION_RESOLUTION_STATUSES)[number];
 
 const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,200}$/;
 const MAX_LIST_LIMIT = 200;
@@ -74,27 +85,44 @@ export type ReconciliationListResponse = {
   [key: string]: unknown;
 };
 
-export type ReconciliationResolveResponse = {
-  ok?: boolean;
+export type ReconciliationPendingApprovalResponse = {
+  status: "pending_approval" | "approved";
+  requestId?: string | null;
+  approvalId?: string | null;
   operationId?: string;
   operationKey?: string;
-  provider?: string;
   resolution?: string;
-  state?: string;
-  status?: string;
+  providerReferenceId?: string | null;
+  level?: number | null;
+  reason?: string | null;
+  approvals?: string | null;
+  message?: string | null;
+  [key: string]: unknown;
+};
+
+export type ReconciliationWireResolveResponse = {
+  ok: true;
+  operationId: string;
+  resolution: string;
+  state: ReconciliationResultState;
+  resolutionStatus: ReconciliationResolutionStatus;
+  resolved: boolean;
+  providerStatus: string | null;
+  nextDueAt: string | null;
+  operationKey?: string;
+  provider?: string;
   checkoutReleased?: boolean;
   providerReferenceId?: string | null;
   resolvedBy?: string | null;
   resolvedAt?: string | null;
   requestId?: string | null;
-  approvalId?: string | null;
-  level?: number | null;
-  reason?: string | null;
-  approvals?: string | null;
-  message?: string | null;
   auditId?: string | null;
   [key: string]: unknown;
 };
+
+export type ReconciliationResolveResponse =
+  | ReconciliationWireResolveResponse
+  | ReconciliationPendingApprovalResponse;
 
 export type ListReconciliationOptions = {
   apiUrl: string;
@@ -195,7 +223,82 @@ export async function listReconciliation(o: ListReconciliationOptions): Promise<
   if (!res.ok) throw new Error(scrub(`the engine answered ${res.status}${errorDetail(body)}`, o.token));
   if (Array.isArray(body)) return { items: body as ReconciliationOperation[] };
   if (!isPlainObject(body)) throw new Error(`the engine answered ${res.status} with non-JSON body`);
+  if (body.ok === false) throw new Error(scrub(`the engine rejected the reconciliation list (ok=false)${errorDetail(body)}`, o.token));
   return body as ReconciliationListResponse;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function isPendingApprovalResponse(value: ReconciliationResolveResponse): value is ReconciliationPendingApprovalResponse {
+  return !("resolutionStatus" in value) && (value.status === "pending_approval" || value.status === "approved");
+}
+
+export function parseReconciliationResolveResponse(
+  body: unknown,
+  httpStatus = 200,
+  retryHint?: string,
+): ReconciliationResolveResponse {
+  const suffix = retryHint ? ` ${retryHint}` : "";
+  if (!isPlainObject(body)) {
+    throw new Error(`the engine answered ${httpStatus} with non-JSON body.${suffix}`);
+  }
+  if (body.ok === false) {
+    throw new Error(`the engine rejected the reconciliation resolution (ok=false)${errorDetail(body)}.${suffix}`);
+  }
+  if (httpStatus === 202 || body.status === "pending_approval" || body.status === "approved") {
+    if (body.status !== "pending_approval" && body.status !== "approved") {
+      throw new Error(`the engine answered HTTP ${httpStatus} without a valid approval status.${suffix}`);
+    }
+    const approvalId = nonEmptyString(body.approvalId) ?? nonEmptyString(body.requestId);
+    if (!approvalId) {
+      throw new Error(`the engine answered HTTP ${httpStatus} (${body.status}) without requestId or approvalId.${suffix}`);
+    }
+    return body as ReconciliationPendingApprovalResponse;
+  }
+
+  const missingOrInvalid: string[] = [];
+  if (body.ok !== true) missingOrInvalid.push("ok=true");
+  if (!nonEmptyString(body.operationId)) missingOrInvalid.push("operationId (non-empty string)");
+  if (!nonEmptyString(body.resolution)) missingOrInvalid.push("resolution (non-empty string)");
+  if (typeof body.state !== "string" || !(RECONCILIATION_RESULT_STATES as readonly string[]).includes(body.state)) {
+    missingOrInvalid.push(`state (${RECONCILIATION_RESULT_STATES.join("|")})`);
+  }
+  if (
+    typeof body.resolutionStatus !== "string"
+    || !(RECONCILIATION_RESOLUTION_STATUSES as readonly string[]).includes(body.resolutionStatus)
+  ) {
+    missingOrInvalid.push(`resolutionStatus (${RECONCILIATION_RESOLUTION_STATUSES.join("|")})`);
+  }
+  if (typeof body.resolved !== "boolean") missingOrInvalid.push("resolved (boolean)");
+  if (!("providerStatus" in body) || (body.providerStatus !== null && typeof body.providerStatus !== "string")) {
+    missingOrInvalid.push("providerStatus (string|null)");
+  }
+  if (!("nextDueAt" in body) || (body.nextDueAt !== null && typeof body.nextDueAt !== "string")) {
+    missingOrInvalid.push("nextDueAt (string|null)");
+  }
+  if (missingOrInvalid.length > 0) {
+    throw new Error(
+      `the engine answered HTTP ${httpStatus} with an invalid reconciliation response (expected ${missingOrInvalid.join(", ")}).${suffix}`,
+    );
+  }
+  if (body.resolved === true && body.resolutionStatus !== "resolved") {
+    throw new Error(
+      `the engine answered HTTP ${httpStatus} with contradictory reconciliation state (resolved=true with resolutionStatus=${String(body.resolutionStatus)}).${suffix}`,
+    );
+  }
+  if (body.resolved === false && body.resolutionStatus === "resolved") {
+    throw new Error(
+      `the engine answered HTTP ${httpStatus} with contradictory reconciliation state (resolved=false with resolutionStatus=resolved).${suffix}`,
+    );
+  }
+  if (body.resolved === true && body.nextDueAt !== null) {
+    throw new Error(
+      `the engine answered HTTP ${httpStatus} with contradictory reconciliation state (resolved=true with nextDueAt=${String(body.nextDueAt)}).${suffix}`,
+    );
+  }
+  return body as ReconciliationWireResolveResponse;
 }
 
 export async function resolveReconciliation(
@@ -246,10 +349,12 @@ export async function resolveReconciliation(
     const suffix = res.status >= 500 ? ` ${retryHint}` : "";
     throw new Error(scrub(`the engine answered ${res.status}${errorDetail(body)}${suffix}`, o.token));
   }
-  if (!isPlainObject(body)) {
-    throw new Error(`the engine answered ${res.status} with non-JSON body. ${retryHint}`);
+  try {
+    const parsed = parseReconciliationResolveResponse(body, res.status, retryHint);
+    return { idempotencyKey, httpStatus: res.status, response: parsed };
+  } catch (e) {
+    throw new Error(scrub((e as Error).message, o.token));
   }
-  return { idempotencyKey, httpStatus: res.status, response: body as ReconciliationResolveResponse };
 }
 
 function formatAmount(amountMinor: number | string | null | undefined, currency: string | null | undefined): string | null {
@@ -327,59 +432,63 @@ export function formatReconciliationList(payload: ReconciliationListResponse): s
   return lines.join("\n");
 }
 
+const RESOLUTION_STATUS_HEADINGS: Record<ReconciliationResolutionStatus, (id: string) => string> = {
+  resolved: (id) => `Resolved payment operation ${id}`,
+  ownership_bound_pending: (id) => `Ownership bound for payment operation ${id}: provider settlement pending`,
+  provider_pending: (id) => `Reconciling payment operation ${id}: provider settlement pending`,
+  provider_failed: (id) => `Provider failed for payment operation ${id}: manual follow-up required`,
+  local_settlement_pending: (id) => `Reconciling payment operation ${id}: local settlement pending`,
+  checkout_release_pending: (id) => `Reconciling payment operation ${id}: checkout release pending`,
+};
+
 export function formatReconciliationResolution(
   result: { idempotencyKey: string; httpStatus?: number; response: ReconciliationResolveResponse },
   fallback: { operationId: string; resolution: string; providerReferenceId?: string },
 ): string {
-  const r = result.response;
-  const id = r.operationId ?? r.operationKey ?? fallback.operationId;
-  const resolution = r.resolution ?? fallback.resolution;
-  const state = r.state ?? r.status;
-  const ref = r.providerReferenceId ?? fallback.providerReferenceId;
+  const parsed = parseReconciliationResolveResponse(result.response, result.httpStatus ?? 200);
 
-  if (result.httpStatus === 202 || r.status === "pending_approval") {
-    const approvalId = r.approvalId ?? r.requestId;
+  if (isPendingApprovalResponse(parsed)) {
+    const id = parsed.operationId ?? parsed.operationKey ?? fallback.operationId;
+    const resolution = parsed.resolution ?? fallback.resolution;
+    const approvalId = parsed.approvalId ?? parsed.requestId;
     return [
       `Approval required for payment operation ${id}`,
       ...(approvalId ? [`Approval ID: ${approvalId}`] : []),
       `Resolution: ${resolution}`,
-      ...(r.status ? [`Status: ${r.status}`] : []),
-      ...(r.level !== undefined && r.level !== null ? [`Level: ${r.level}`] : []),
-      ...(r.reason ? [`Reason: ${r.reason}`] : []),
-      ...(r.message ? [`Message: ${r.message}`] : []),
-      ...(r.approvals ? [`Approvals: ${r.approvals}`] : []),
+      `Status: ${parsed.status}`,
+      ...(parsed.level !== undefined && parsed.level !== null ? [`Level: ${parsed.level}`] : []),
+      ...(parsed.reason ? [`Reason: ${parsed.reason}`] : []),
+      ...(parsed.message ? [`Message: ${parsed.message}`] : []),
+      ...(parsed.approvals ? [`Approvals: ${parsed.approvals}`] : []),
       `Idempotency key: ${result.idempotencyKey}`,
     ].join("\n");
   }
 
-  if (r.state === "reconciling" || r.checkoutReleased === false) {
-    const heading = r.checkoutReleased === false
-      ? `Reconciling payment operation ${id}: checkout release pending`
-      : `Reconciling payment operation ${id}: settlement still in progress`;
-    return [
-      heading,
-      `Resolution: ${resolution}`,
-      ...(state ? [`State: ${state}`] : []),
-      ...(r.checkoutReleased === false ? ["Checkout release: pending (manual or worker release still required)"] : []),
-      ...(ref ? [`Provider reference: ${ref}`] : []),
-      ...(r.resolvedBy ? [`Updated by: ${r.resolvedBy}`] : []),
-      ...(r.resolvedAt ? [`Updated at: ${r.resolvedAt}`] : []),
-      `Idempotency key: ${result.idempotencyKey}`,
-      ...(r.auditId ? [`Audit ID: ${r.auditId}`] : []),
-      ...(r.requestId ? [`Request ID: ${r.requestId}`] : []),
-    ].join("\n");
-  }
+  const id = parsed.operationId || parsed.operationKey || fallback.operationId;
+  const resolution = parsed.resolution || fallback.resolution;
+  const ref = parsed.providerReferenceId ?? fallback.providerReferenceId;
+  const isFullyResolved =
+    parsed.resolved === true && parsed.resolutionStatus === "resolved" && parsed.nextDueAt === null;
+  const heading = RESOLUTION_STATUS_HEADINGS[parsed.resolutionStatus](id);
 
+  const actorLabel = isFullyResolved ? "Resolved" : "Updated";
   const lines = [
-    `Resolved payment operation ${id}`,
+    heading,
     `Resolution: ${resolution}`,
-    ...(state ? [`State: ${state}`] : []),
+    `Resolution status: ${parsed.resolutionStatus}`,
+    `Resolved: ${parsed.resolved ? "yes" : "no"}`,
+    `State: ${parsed.state}`,
+    `Provider status: ${parsed.providerStatus ?? "none"}`,
+    `Next due at: ${parsed.nextDueAt ?? "none"}`,
+    ...(parsed.checkoutReleased === false || parsed.resolutionStatus === "checkout_release_pending"
+      ? ["Checkout release: pending (manual or worker release still required)"]
+      : []),
     ...(ref ? [`Provider reference: ${ref}`] : []),
-    ...(r.resolvedBy ? [`Resolved by: ${r.resolvedBy}`] : []),
-    ...(r.resolvedAt ? [`Resolved at: ${r.resolvedAt}`] : []),
+    ...(parsed.resolvedBy ? [`${actorLabel} by: ${parsed.resolvedBy}`] : []),
+    ...(parsed.resolvedAt ? [`${actorLabel} at: ${parsed.resolvedAt}`] : []),
     `Idempotency key: ${result.idempotencyKey}`,
-    ...(r.auditId ? [`Audit ID: ${r.auditId}`] : []),
-    ...(r.requestId ? [`Request ID: ${r.requestId}`] : []),
+    ...(parsed.auditId ? [`Audit ID: ${parsed.auditId}`] : []),
+    ...(parsed.requestId ? [`Request ID: ${parsed.requestId}`] : []),
   ];
   return lines.join("\n");
 }

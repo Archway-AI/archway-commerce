@@ -140,24 +140,46 @@ function unreachable(e: unknown, idempotencyKey?: string): ToolResult {
   });
 }
 
-const FAILED_STATUSES = new Set(["failed", "error", "refused", "rejected", "denied", "expired"]);
-const FINANCIAL_FAILED_STATUSES = new Set([...FAILED_STATUSES, "declined", "canceled", "cancelled"]);
+const FAILED_STATUSES = new Set(["failed", "error", "refused", "rejected", "denied", "expired", "provider_failed"]);
+const CANCELLED_STATUSES = new Set(["cancelled", "canceled"]);
+const DECLINED_STATUSES = new Set(["declined"]);
 const UNCERTAIN_CONFLICT_CODES = new Set(["in_progress", "executed_by_base", "idempotency_conflict"]);
 const PENDING_STATUSES = new Set([
-  "pending", "processing", "queued", "reconciling", "accepted", "in_progress", "submitted", "requires_action", "requires_capture",
+  "pending", "processing", "queued", "reconciling", "accepted", "in_progress", "submitted",
+  "requires_action", "requires_capture", "needs_manual_resolution", "pending_approval",
+  "pending_provider", "ownership_bound_pending", "provider_pending",
+  "local_settlement_pending", "checkout_release_pending", "submitted_for_settlement",
 ]);
 const FINANCIAL_SETTLED_STATUSES = new Set([
   "succeeded", "success", "completed", "confirmed", "paid", "settled", "captured", "voided", "refunded", "ok",
+]);
+const CAPTURE_SETTLED_FINANCIAL_STATUSES = new Set(["paid", "partially_paid", "captured", "settled"]);
+const VOID_SETTLED_FINANCIAL_STATUSES = new Set(["voided", "refunded"]);
+const RECONCILIATION_RESOLVED_STATES = new Set(["confirmed", "refused"]);
+const MONEY_MOVING_APPROVAL_ACTIONS = new Set([
+  "cm.payment.refund",
+  "cm.payment.reconciliation_resolve",
+  "cm.orders.capture",
+  "cm.orders.void",
 ]);
 const SETTLED_STATUSES = new Set([
   ...FINANCIAL_SETTLED_STATUSES, "executed", "applied", "active", "draft", "archived", "open", "closed",
   "cancelled", "canceled", "partially_refunded", "fulfilled", "unfulfilled", "approved", "declined",
 ]);
-const NESTED_ASYNC_KEYS = ["refund", "payment", "transaction", "operation", "job", "transfer"] as const;
-const NESTED_FINANCIAL_KEYS = ["refund", "payment", "transaction"] as const;
+const WRAPPER_KEYS = new Set(["result", "data", "detail", "body", "outcome"]);
+const REFUND_ENTITY_KEYS = new Set(["refund", "refunds", "legs"]);
+const STRICT_FINANCIAL_KEYS = new Set([
+  "refund", "refunds", "legs", "payment", "payments", "transaction", "transactions",
+  "capture", "captures", "void", "voids",
+]);
+const ASYNC_ENTITY_KEYS = new Set([
+  ...STRICT_FINANCIAL_KEYS, "operation", "operations", "job", "jobs", "transfer", "transfers",
+  "settlement", "settlements", "allocation", "allocations", "return", "returns",
+]);
+const ORDER_ENTITY_KEYS = new Set(["order", "orders"]);
 const NON_EMPTY_ID_KEYS = new Set(["id", "requestId", "operationId", "auditId", "deletedId"]);
 const SUCCESS_PAYLOAD_KEYS = new Set([
-  "id", "requestId", "operationId", "auditId", "version", "digest", "deletedId", "deletedIds", "count", "revoked", "revokedCount",
+  "id", "requestId", "operationId", "auditId", "version", "digest", "deletedId", "deletedIds", "count", "revokedCount",
   "data", "result", "order", "orders", "refund", "refunds", "payment", "payments", "transaction", "transactions",
   "product", "products", "variant", "variants", "collection", "collections", "customer", "customers",
   "discount", "discounts", "giftCard", "gift_card", "fulfillment", "fulfillments", "return", "returns",
@@ -169,7 +191,7 @@ const SUCCESS_PAYLOAD_KEYS = new Set([
   "validation", "transform", "customization", "bundle", "asset", "grant", "run", "job", "approval",
   "comment", "tag", "tags", "translations", "entries", "entry", "balance", "credit", "debit",
   "checkout", "checkoutLink", "link", "session", "url", "domain", "key", "keys", "app", "installation",
-  "preference", "report", "plan", "rules", "items", "rows", "nodes", "edges", "changes", "applied",
+  "preference", "report", "plan", "rules", "items", "rows", "nodes", "edges", "changes",
   "code", "codes", "line", "lines", "address", "addresses", "handle", "title",
 ]);
 
@@ -181,20 +203,172 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function hasNestedUserErrors(value: unknown, depth = 0): boolean {
-  if (depth > 8 || value === null || typeof value !== "object") return false;
-  if (Array.isArray(value)) {
-    return value.some((item) => hasNestedUserErrors(item, depth + 1));
-  }
-  const obj = value as Record<string, unknown>;
-  if (Array.isArray(obj.userErrors) && obj.userErrors.length > 0) return true;
-  if (Array.isArray(obj.errors) && obj.errors.length > 0) return true;
-  for (const child of Object.values(obj)) {
-    if (child !== null && typeof child === "object" && hasNestedUserErrors(child, depth + 1)) {
-      return true;
+const isCancelAction = (action: string): boolean => /\.(cancel|transfer_cancel)$/.test(action);
+const isDeclineAction = (action: string): boolean => /\.(decline|reject_request|reject_cancellation_request)$/.test(action);
+const isRefundAction = (action: string): boolean => action === "cm.payment.refund" || /\.refund$/.test(action);
+const isReconciliationResolveAction = (action: string): boolean => action === "cm.payment.reconciliation_resolve";
+const isCaptureAction = (action: string): boolean => action === "cm.orders.capture";
+const isVoidAction = (action: string): boolean => action === "cm.orders.void";
+const isOrderCancelAction = (action: string): boolean => action === "cm.order.cancel";
+const isMoneyMovingApprovalAction = (action: string): boolean =>
+  MONEY_MOVING_APPROVAL_ACTIONS.has(action) || isRefundAction(action);
+
+type ScanContext = "root" | "wrapper" | "financial" | "async" | "order" | "other";
+
+type PayloadScan = {
+  refused: string | null;
+  pending: string | null;
+  uncertain: string | null;
+};
+
+function childContextOf(parent: ScanContext, key: string): ScanContext {
+  if (WRAPPER_KEYS.has(key)) return "wrapper";
+  if (STRICT_FINANCIAL_KEYS.has(key)) return "financial";
+  if (ASYNC_ENTITY_KEYS.has(key)) return "async";
+  if (ORDER_ENTITY_KEYS.has(key)) return "order";
+  // GraphQL / RPC wrappers inside `data` or `result` (e.g. `data.refundCreate`, `result.orderCancel`).
+  if (parent === "wrapper") return "wrapper";
+  return "other";
+}
+
+function scanPayload(root: Record<string, unknown>, action: string): PayloadScan {
+  const out: PayloadScan = { refused: null, pending: null, uncertain: null };
+  const visited = new WeakSet<object>();
+  const cancelAction = isCancelAction(action);
+  const declineAction = isDeclineAction(action);
+  const reconAction = isReconciliationResolveAction(action);
+  const captureOrVoidAction = isCaptureAction(action) || isVoidAction(action);
+
+  const noteRefused = (reason: string) => { if (!out.refused) out.refused = reason; };
+  const notePending = (reason: string) => { if (!out.pending) out.pending = reason; };
+  const noteUncertain = (reason: string) => { if (!out.uncertain) out.uncertain = reason; };
+
+  const inspectStatusValue = (raw: unknown, fieldPath: string, ctx: ScanContext, isResolutionStatus: boolean) => {
+    const value = lowerString(raw);
+    if (!value) return;
+    if (FAILED_STATUSES.has(value)) {
+      noteRefused(`${fieldPath}=${value}`);
+      return;
     }
-  }
-  return false;
+    if (DECLINED_STATUSES.has(value)) {
+      if (ctx === "financial" || !declineAction) noteRefused(`${fieldPath}=${value}`);
+      return;
+    }
+    if (CANCELLED_STATUSES.has(value)) {
+      if (ctx === "financial" || (!cancelAction && ctx !== "order" && ctx !== "other")) {
+        noteRefused(`${fieldPath}=${value}`);
+      }
+      return;
+    }
+    if (PENDING_STATUSES.has(value)) {
+      notePending(`${fieldPath}=${value}`);
+      return;
+    }
+    if (value === "unknown") {
+      noteUncertain(`${fieldPath}=unknown`);
+      return;
+    }
+    if (isResolutionStatus && value !== "resolved") {
+      noteUncertain(`${fieldPath}=${value}`);
+    }
+  };
+
+  const visit = (value: unknown, ctx: ScanContext, path: string, depth: number) => {
+    if (depth > 10 || value === null || typeof value !== "object") return;
+    if (visited.has(value)) return;
+    visited.add(value);
+
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        visit(value[i], ctx, `${path}[${i}]`, depth + 1);
+      }
+      return;
+    }
+
+    const obj = value as Record<string, unknown>;
+    const prefix = path ? `${path}.` : "";
+
+    if (obj.ok === false) noteRefused(`${prefix}ok=false`);
+    if (obj.success === false) noteRefused(`${prefix}success=false`);
+    if (obj.applied === false) noteRefused(`${prefix}applied=false`);
+
+    if (
+      obj.error !== undefined && obj.error !== null && obj.error !== false
+      && (typeof obj.error !== "string" || obj.error.trim().length > 0)
+    ) {
+      noteRefused(`${prefix}error`);
+    }
+    if (Array.isArray(obj.errors) && obj.errors.length > 0) noteRefused(`${prefix}errors`);
+    if (Array.isArray(obj.userErrors) && obj.userErrors.length > 0) noteRefused(`${prefix}userErrors`);
+    if (obj.unknown === true) noteUncertain(`${prefix}unknown=true`);
+
+    // Embedded HTTP response envelope (e.g., approval outcome detail `{ status: 202, body: ... }`).
+    if (typeof obj.status === "number" && (ctx === "wrapper" || "body" in obj)) {
+      if (obj.status === 202) notePending(`${prefix}status=202`);
+      else if (obj.status >= 500 || obj.status === 408) noteUncertain(`${prefix}status=${obj.status}`);
+      else if (obj.status >= 400) noteRefused(`${prefix}status=${obj.status}`);
+    }
+
+    if ("resolutionStatus" in obj) {
+      inspectStatusValue(obj.resolutionStatus, `${prefix}resolutionStatus`, ctx, true);
+    }
+
+    if (ctx === "root" || ctx === "wrapper" || ctx === "financial" || ctx === "async") {
+      inspectStatusValue(obj.status, `${prefix}status`, ctx, false);
+      const isResolvedReconRefused = reconAction
+        && lowerString(obj.state) === "refused"
+        && obj.ok === true
+        && obj.resolved === true
+        && lowerString(obj.resolutionStatus) === "resolved"
+        && obj.nextDueAt === null;
+      if (!isResolvedReconRefused) {
+        inspectStatusValue(obj.state, `${prefix}state`, ctx, false);
+      }
+    } else if (ctx === "order") {
+      const orderStatus = lowerString(obj.status);
+      if (orderStatus && FAILED_STATUSES.has(orderStatus)) noteRefused(`${prefix}status=${orderStatus}`);
+      if (orderStatus === "unknown") noteUncertain(`${prefix}status=unknown`);
+      if (captureOrVoidAction) {
+        inspectStatusValue(obj.financialStatus, `${prefix}financialStatus`, "financial", false);
+      }
+    }
+
+    if (obj.resolved === false) notePending(`${prefix}resolved=false`);
+    if (obj.checkoutReleased === false) notePending(`${prefix}checkoutReleased=false`);
+    if (reconAction && typeof obj.nextDueAt === "string" && obj.nextDueAt.trim().length > 0) {
+      notePending(`${prefix}nextDueAt=${obj.nextDueAt.trim()}`);
+    }
+
+    if (ctx === "financial") {
+      const entityState = lowerString(obj.state);
+      if (entityState && !FINANCIAL_SETTLED_STATUSES.has(entityState) && !FAILED_STATUSES.has(entityState)
+        && !CANCELLED_STATUSES.has(entityState) && !DECLINED_STATUSES.has(entityState) && !PENDING_STATUSES.has(entityState)) {
+        noteUncertain(`${prefix}state=${entityState}`);
+      }
+      if (obj.status === null) {
+        noteUncertain(`${prefix}status=null`);
+      } else {
+        const entityStatus = lowerString(obj.status);
+        if (!entityStatus) {
+          noteUncertain(`${prefix}status=missing`);
+        } else if (
+          !FINANCIAL_SETTLED_STATUSES.has(entityStatus) && !FAILED_STATUSES.has(entityStatus)
+          && !CANCELLED_STATUSES.has(entityStatus) && !DECLINED_STATUSES.has(entityStatus) && !PENDING_STATUSES.has(entityStatus)
+        ) {
+          noteUncertain(`${prefix}status=${entityStatus}`);
+        }
+      }
+    }
+
+    for (const [key, child] of Object.entries(obj)) {
+      if (child !== null && typeof child === "object") {
+        visit(child, childContextOf(ctx, key), path ? `${path}.${key}` : key, depth + 1);
+      }
+    }
+  };
+
+  visit(root, "root", "", 0);
+  return out;
 }
 
 function conflictCodeOf(body: Record<string, unknown>): string | null {
@@ -204,62 +378,170 @@ function conflictCodeOf(body: Record<string, unknown>): string | null {
   return null;
 }
 
-function hasExplicitError(body: Record<string, unknown>, action: string): boolean {
-  if (body.ok === false || body.success === false) return true;
-  if (body.error !== undefined && body.error !== null && body.error !== false && (typeof body.error !== "string" || body.error.trim().length > 0)) {
-    return true;
-  }
-  if (Array.isArray(body.errors) && body.errors.length > 0) return true;
-  if (Array.isArray(body.userErrors) && body.userErrors.length > 0) return true;
-  if (hasNestedUserErrors(body.data) || hasNestedUserErrors(body.result)) return true;
-  const topStatus = lowerString(body.status);
-  const topState = lowerString(body.state);
-  if (topStatus && (FAILED_STATUSES.has(topStatus) || (topStatus === "declined" && !action.endsWith(".decline")))) return true;
-  if (topState && (FAILED_STATUSES.has(topState) || (topState === "declined" && !action.endsWith(".decline")))) return true;
-  for (const key of NESTED_ASYNC_KEYS) {
-    const nested = body[key];
-    if (!isPlainObject(nested)) continue;
-    const nestedStatus = lowerString(nested.status);
-    const nestedState = lowerString(nested.state);
-    if (nestedStatus && FINANCIAL_FAILED_STATUSES.has(nestedStatus)) return true;
-    if (nestedState && FINANCIAL_FAILED_STATUSES.has(nestedState)) return true;
-  }
-  return false;
+function wrapperObjectsOf(root: Record<string, unknown>): Record<string, unknown>[] {
+  const containers: Record<string, unknown>[] = [];
+  const visited = new WeakSet<object>();
+  const walk = (obj: Record<string, unknown>, depth: number) => {
+    if (depth > 4 || visited.has(obj)) return;
+    visited.add(obj);
+    containers.push(obj);
+    for (const key of WRAPPER_KEYS) {
+      const child = obj[key];
+      if (isPlainObject(child)) walk(child, depth + 1);
+    }
+    for (const key of ["data", "result"] as const) {
+      const wrapped = obj[key];
+      if (!isPlainObject(wrapped)) continue;
+      for (const nested of Object.values(wrapped)) {
+        if (isPlainObject(nested)) walk(nested, depth + 1);
+      }
+    }
+  };
+  walk(root, 0);
+  return containers;
 }
 
-function hasPendingSignal(status: number, body: Record<string, unknown>): boolean {
-  if (status === 202) return true;
-  const topStatus = lowerString(body.status);
-  const topState = lowerString(body.state);
-  if (topStatus && PENDING_STATUSES.has(topStatus)) return true;
-  if (topState && (PENDING_STATUSES.has(topState) || topState === "needs_manual_resolution")) return true;
-  for (const key of NESTED_ASYNC_KEYS) {
-    const nested = body[key];
-    if (!isPlainObject(nested)) continue;
-    const nestedStatus = lowerString(nested.status);
-    const nestedState = lowerString(nested.state);
-    if (nestedStatus && (PENDING_STATUSES.has(nestedStatus) || nestedStatus === "needs_manual_resolution")) return true;
-    if (nestedState && (PENDING_STATUSES.has(nestedState) || nestedState === "needs_manual_resolution")) return true;
+function entityIdOf(obj: Record<string, unknown>, extraKeys: readonly string[] = []): string | null {
+  for (const key of ["id", ...extraKeys]) {
+    const id = nonEmptyString(obj[key]);
+    if (id) return id;
   }
-  return false;
+  return null;
 }
 
-function hasUnsettledFinancialStatus(body: Record<string, unknown>): string | null {
-  const topStatus = lowerString(body.status);
-  const topState = lowerString(body.state);
-  if (topStatus === "unknown") return "status=unknown";
-  if (topState === "unknown") return "state=unknown";
-  for (const key of NESTED_FINANCIAL_KEYS) {
-    const nested = body[key];
-    if (!isPlainObject(nested)) continue;
-    const nestedState = lowerString(nested.state);
-    if (nestedState === "unknown") return `${key}.state=unknown`;
-    if (nestedState && !FINANCIAL_SETTLED_STATUSES.has(nestedState)) return `${key}.state=${nestedState}`;
-    if (nested.status === null) return `${key}.status=null`;
-    const nestedStatus = lowerString(nested.status);
-    if (!nestedStatus) return `${key}.status=missing`;
-    if (!FINANCIAL_SETTLED_STATUSES.has(nestedStatus)) return `${key}.status=${nestedStatus}`;
+function checkRefundPositiveProof(body: Record<string, unknown>): string | null {
+  const containers = wrapperObjectsOf(body);
+  const refundEntities: { path: string; entity: Record<string, unknown> }[] = [];
+
+  for (const c of containers) {
+    for (const key of REFUND_ENTITY_KEYS) {
+      if (!(key in c)) continue;
+      const val = c[key];
+      if (val === null || val === undefined) return `${key} is null`;
+      if (Array.isArray(val)) {
+        if (val.length === 0) return `${key} is empty`;
+        for (let i = 0; i < val.length; i++) {
+          const item = val[i];
+          if (!isPlainObject(item)) return `${key}[${i}] is not an object`;
+          refundEntities.push({ path: `${key}[${i}]`, entity: item });
+        }
+      } else if (isPlainObject(val)) {
+        refundEntities.push({ path: key, entity: val });
+      } else {
+        return `${key} is not an object`;
+      }
+    }
   }
+
+  if (refundEntities.length > 0) {
+    for (const { path, entity } of refundEntities) {
+      const id = entityIdOf(entity, ["refundId", "providerRefundId"]);
+      if (!id) return `${path}.id is missing`;
+      const status = lowerString(entity.status);
+      if (!status || !FINANCIAL_SETTLED_STATUSES.has(status)) return `${path}.status=${status ?? "missing"}`;
+    }
+    return null;
+  }
+
+  const topId = entityIdOf(body, ["refundId", "providerRefundId"]);
+  const topStatus = lowerString(body.status);
+  if (topId && topStatus && FINANCIAL_SETTLED_STATUSES.has(topStatus)) return null;
+  return "missing settled refund entity";
+}
+
+function checkReconciliationResolvePositiveProof(body: Record<string, unknown>): string | null {
+  const target = wrapperObjectsOf(body).find((c) => "resolutionStatus" in c || "resolved" in c || "operationId" in c) ?? body;
+  if (target.ok !== true) return "reconciliation response missing ok=true";
+  if (!nonEmptyString(target.operationId)) return "reconciliation response missing operationId";
+  if (!nonEmptyString(target.resolution)) return "reconciliation response missing resolution";
+  const state = lowerString(target.state);
+  if (!state || !RECONCILIATION_RESOLVED_STATES.has(state)) {
+    return `reconciliation state=${state ?? "missing"}`;
+  }
+  if (target.resolved !== true) return "reconciliation response resolved is not true";
+  if (lowerString(target.resolutionStatus) !== "resolved") {
+    return `reconciliation resolutionStatus=${lowerString(target.resolutionStatus) ?? "missing"}`;
+  }
+  if (!("providerStatus" in target) || (target.providerStatus !== null && typeof target.providerStatus !== "string")) {
+    return "reconciliation response missing providerStatus";
+  }
+  if (!("nextDueAt" in target) || target.nextDueAt !== null) {
+    return "reconciliation response nextDueAt must be null";
+  }
+  return null;
+}
+
+function checkCaptureOrVoidPositiveProof(body: Record<string, unknown>, kind: "capture" | "void"): string | null {
+  const containers = wrapperObjectsOf(body);
+  const directKeys = kind === "capture"
+    ? ["capture", "captures", "payment", "payments", "transaction", "transactions"]
+    : ["void", "voids", "payment", "payments", "transaction", "transactions"];
+  const allowedFinancial = kind === "capture" ? CAPTURE_SETTLED_FINANCIAL_STATUSES : VOID_SETTLED_FINANCIAL_STATUSES;
+  const entities: { path: string; entity: Record<string, unknown> }[] = [];
+
+  for (const c of containers) {
+    for (const key of directKeys) {
+      if (!(key in c)) continue;
+      const val = c[key];
+      if (val === null || val === undefined) return `${key} is null`;
+      if (Array.isArray(val)) {
+        if (val.length === 0) return `${key} is empty`;
+        for (let i = 0; i < val.length; i++) {
+          if (!isPlainObject(val[i])) return `${key}[${i}] is not an object`;
+          entities.push({ path: `${key}[${i}]`, entity: val[i] as Record<string, unknown> });
+        }
+      } else if (isPlainObject(val)) {
+        entities.push({ path: key, entity: val });
+      } else {
+        return `${key} is not an object`;
+      }
+    }
+  }
+
+  if (entities.length > 0) {
+    for (const { path, entity } of entities) {
+      const id = entityIdOf(entity, ["paymentId", "transactionId"]);
+      if (!id) return `${path}.id is missing`;
+      const status = lowerString(entity.status);
+      if (!status || !FINANCIAL_SETTLED_STATUSES.has(status)) return `${path}.status=${status ?? "missing"}`;
+    }
+    return null;
+  }
+
+  for (const c of containers) {
+    if (!("order" in c)) continue;
+    if (!isPlainObject(c.order)) return "order is null";
+    if (!entityIdOf(c.order)) return "order.id is missing";
+    const fin = lowerString(c.order.financialStatus);
+    if (!fin || !allowedFinancial.has(fin)) return `order.financialStatus=${fin ?? "missing"}`;
+    return null;
+  }
+
+  return `missing settled ${kind} entity or order financialStatus`;
+}
+
+function checkOrderCancelPositiveProof(body: Record<string, unknown>): string | null {
+  const containers = wrapperObjectsOf(body);
+  for (const c of containers) {
+    if (!("order" in c)) continue;
+    if (!isPlainObject(c.order)) return "order is null";
+    if (!entityIdOf(c.order)) return "order.id is missing";
+    const orderStatus = lowerString(c.order.status);
+    if (orderStatus && CANCELLED_STATUSES.has(orderStatus)) return null;
+    if (nonEmptyString(c.order.cancelledAt)) return null;
+    return `order.status=${orderStatus ?? "missing"}`;
+  }
+  const topStatus = lowerString(body.status);
+  if (topStatus && CANCELLED_STATUSES.has(topStatus)) return null;
+  return "missing cancelled order confirmation";
+}
+
+function checkActionPositiveProof(action: string, body: Record<string, unknown>): string | null {
+  if (isRefundAction(action)) return checkRefundPositiveProof(body);
+  if (isReconciliationResolveAction(action)) return checkReconciliationResolvePositiveProof(body);
+  if (isCaptureAction(action)) return checkCaptureOrVoidPositiveProof(body, "capture");
+  if (isVoidAction(action)) return checkCaptureOrVoidPositiveProof(body, "void");
+  if (isOrderCancelAction(action)) return checkOrderCancelPositiveProof(body);
   return null;
 }
 
@@ -277,7 +559,7 @@ function hasVerifiedSuccessPayload(body: Record<string, unknown>): boolean {
   for (const key of Object.keys(body)) {
     if (!SUCCESS_PAYLOAD_KEYS.has(key)) continue;
     const value = body[key];
-    if (value === undefined || value === null) continue;
+    if (value === undefined || value === null || value === false) continue;
     if (NON_EMPTY_ID_KEYS.has(key) && typeof value === "string" && !value.trim()) continue;
     return true;
   }
@@ -332,7 +614,9 @@ export function classifyWriteAnswer(
   }
 
   const body = a.body;
-  if (hasExplicitError(body, action)) {
+  const scan = scanPayload(body, action);
+
+  if (scan.refused) {
     return failure({ outcome: "refused", action, status: a.status, receipt, idempotencyKey, error: body });
   }
 
@@ -365,7 +649,7 @@ export function classifyWriteAnswer(
     };
   }
 
-  if (hasPendingSignal(a.status, body)) {
+  if (a.status === 202 || scan.pending) {
     return {
       content: text({
         outcome: "pending",
@@ -379,12 +663,20 @@ export function classifyWriteAnswer(
     };
   }
 
-  const unsettled = hasUnsettledFinancialStatus(body);
-  if (unsettled) {
+  if (scan.uncertain) {
     return uncertainWrite(engine, action, idempotencyKey, {
       status: a.status,
       governanceRequest: a.governanceRequest,
-      message: `the engine answered HTTP ${a.status} with unverified status (${unsettled}); the write outcome could not be confirmed.`,
+      message: `the engine answered HTTP ${a.status} with unverified status (${scan.uncertain}); the write outcome could not be confirmed.`,
+    });
+  }
+
+  const missingProof = checkActionPositiveProof(action, body);
+  if (missingProof) {
+    return uncertainWrite(engine, action, idempotencyKey, {
+      status: a.status,
+      governanceRequest: a.governanceRequest,
+      message: `the engine answered HTTP ${a.status} without positive completion proof for ${action} (${missingProof}); the write outcome could not be confirmed.`,
     });
   }
 
@@ -456,6 +748,222 @@ function shopifyProfileTool(preview: () => Promise<EngineAnswer>): Tool {
   };
 }
 
+function classifyOutcomeSummary(
+  action: string,
+  summary: Record<string, unknown>,
+): { outcome: "applied" | "pending" | "refused" | "uncertain"; next?: string } {
+  const httpStatus = typeof summary.httpStatus === "number" ? summary.httpStatus : null;
+  const status = lowerString(summary.status);
+  const state = lowerString(summary.state);
+  const effectiveStatus = status ?? state;
+  const resolutionStatus = lowerString(summary.resolutionStatus);
+  const resolved = typeof summary.resolved === "boolean" ? summary.resolved : null;
+  const hasNextDueAt = summary.nextDueAt !== null && summary.nextDueAt !== undefined;
+  const reconAction = isReconciliationResolveAction(action);
+  const cancelAction = isCancelAction(action);
+  const declineAction = isDeclineAction(action);
+
+  if (httpStatus !== null) {
+    if (httpStatus >= 500 || httpStatus === 408) {
+      return {
+        outcome: "uncertain",
+        next: `The approval is marked executed, but the recorded HTTP status is ${httpStatus}. Inspect the underlying order or payment operation before assuming completion.`,
+      };
+    }
+    if (httpStatus >= 400) {
+      return { outcome: "refused" };
+    }
+  }
+
+  if (resolutionStatus && FAILED_STATUSES.has(resolutionStatus)) {
+    return { outcome: "refused" };
+  }
+
+  const isResolvedReconRefused = reconAction
+    && effectiveStatus === "refused"
+    && resolved === true
+    && (resolutionStatus === null || resolutionStatus === "resolved")
+    && !hasNextDueAt;
+
+  if (effectiveStatus) {
+    if (FAILED_STATUSES.has(effectiveStatus) && !isResolvedReconRefused) {
+      return { outcome: "refused" };
+    }
+    if (DECLINED_STATUSES.has(effectiveStatus) && !declineAction) {
+      return { outcome: "refused" };
+    }
+    if (CANCELLED_STATUSES.has(effectiveStatus) && !cancelAction) {
+      return { outcome: "refused" };
+    }
+  }
+
+  if (
+    httpStatus === 202
+    || resolved === false
+    || hasNextDueAt
+    || (resolutionStatus !== null && resolutionStatus !== "resolved")
+    || (effectiveStatus !== null && PENDING_STATUSES.has(effectiveStatus))
+  ) {
+    return {
+      outcome: "pending",
+      next: "The approved action ran, but settlement or downstream processing is still pending. Inspect the resource or reconciliation queue before assuming completion.",
+    };
+  }
+
+  if (effectiveStatus === "unknown") {
+    return {
+      outcome: "uncertain",
+      next: "The approval is marked executed, but the execution summary reports an unknown status. Inspect the underlying order or payment operation.",
+    };
+  }
+
+  if (reconAction) {
+    const validResolvedState = effectiveStatus === null || RECONCILIATION_RESOLVED_STATES.has(effectiveStatus);
+    if (resolved === true && resolutionStatus === "resolved" && !hasNextDueAt && validResolvedState) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm resolved reconciliation completion. Inspect the underlying payment operation.`,
+    };
+  }
+
+  if (isRefundAction(action)) {
+    if (effectiveStatus && FINANCIAL_SETTLED_STATUSES.has(effectiveStatus)) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a settled refund. Inspect the underlying order and refund.`,
+    };
+  }
+
+  if (isCaptureAction(action)) {
+    if (effectiveStatus && (FINANCIAL_SETTLED_STATUSES.has(effectiveStatus) || CAPTURE_SETTLED_FINANCIAL_STATUSES.has(effectiveStatus))) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a settled capture. Inspect the underlying order.`,
+    };
+  }
+
+  if (isVoidAction(action)) {
+    if (effectiveStatus && (FINANCIAL_SETTLED_STATUSES.has(effectiveStatus) || VOID_SETTLED_FINANCIAL_STATUSES.has(effectiveStatus))) {
+      return { outcome: "applied" };
+    }
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm a settled void. Inspect the underlying order.`,
+    };
+  }
+
+  if (effectiveStatus && !SETTLED_STATUSES.has(effectiveStatus)) {
+    return {
+      outcome: "uncertain",
+      next: `The approval is marked executed, but the execution summary status (${effectiveStatus}) is unverified.`,
+    };
+  }
+  return { outcome: "applied" };
+}
+
+function classifyExecutedApprovalOutcome(
+  action: string,
+  outcome: unknown,
+  topResult: unknown,
+): { outcome: "applied" | "pending" | "refused" | "uncertain"; next?: string } {
+  const candidates = [outcome, topResult].filter(isPlainObject);
+  if (candidates.length === 0) {
+    return {
+      outcome: "uncertain",
+      next: "The approval is marked executed, but the engine returned no execution outcome to verify completion.",
+    };
+  }
+
+  let pendingReason: string | null = null;
+  let uncertainReason: string | null = null;
+  for (const candidate of candidates) {
+    const scan = scanPayload(candidate, action);
+    if (scan.refused) return { outcome: "refused" };
+    if (scan.pending && !pendingReason) pendingReason = scan.pending;
+    if (scan.uncertain && !uncertainReason) uncertainReason = scan.uncertain;
+  }
+
+  const outcomeObj = isPlainObject(outcome) ? outcome : null;
+  const summaryObj = outcomeObj && isPlainObject(outcomeObj.summary) ? outcomeObj.summary : null;
+  const summaryClassification = summaryObj ? classifyOutcomeSummary(action, summaryObj) : null;
+  if (summaryClassification?.outcome === "refused") {
+    return { outcome: "refused" };
+  }
+
+  if (pendingReason || summaryClassification?.outcome === "pending") {
+    return {
+      outcome: "pending",
+      next: summaryClassification?.next ?? "The approved action ran, but settlement or downstream processing is still pending. Inspect the resource or reconciliation queue before assuming completion.",
+    };
+  }
+
+  if (uncertainReason) {
+    return {
+      outcome: "uncertain",
+      next: `The approval is marked executed, but the execution outcome is unverified (${uncertainReason}).`,
+    };
+  }
+
+  const unwrapBody = (value: Record<string, unknown>): Record<string, unknown> => {
+    if (isPlainObject(value.detail)) {
+      return isPlainObject(value.detail.body) ? value.detail.body : value.detail;
+    }
+    if (isPlainObject(value.body)) return value.body;
+    return value;
+  };
+
+  const hasDetailedTopResult = isPlainObject(topResult);
+  const hasDetailedOutcome = outcomeObj !== null && (
+    "detail" in outcomeObj
+    || "body" in outcomeObj
+    || Object.keys(outcomeObj).some((k) => k !== "ok" && k !== "summary")
+  );
+
+  if (hasDetailedTopResult || hasDetailedOutcome) {
+    const detailBody = unwrapBody((hasDetailedTopResult ? topResult : outcomeObj) as Record<string, unknown>);
+    const missingProof = checkActionPositiveProof(action, detailBody);
+    if (missingProof) {
+      return {
+        outcome: "uncertain",
+        next: `The approval is marked executed, but positive completion proof for ${action} is missing (${missingProof}).`,
+      };
+    }
+    if (!hasVerifiedSuccessPayload(detailBody)) {
+      return {
+        outcome: "uncertain",
+        next: "The approval is marked executed, but the execution result lacked a verified success payload.",
+      };
+    }
+    if (summaryClassification?.outcome === "uncertain") {
+      return summaryClassification;
+    }
+    return { outcome: "applied" };
+  }
+
+  if (summaryClassification !== null) {
+    return summaryClassification;
+  }
+
+  if (isMoneyMovingApprovalAction(action)) {
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the engine returned no execution summary or detail. Inspect the underlying order or payment operation before assuming completion.`,
+    };
+  }
+
+  if (outcomeObj?.ok === true) return { outcome: "applied" };
+  return {
+    outcome: "uncertain",
+    next: "The approval is marked executed, but the outcome did not confirm completion.",
+  };
+}
+
 function approvalStatusTool(engine: Engine): Tool {
   const schema: Schema = { type: "object", additionalProperties: false, properties: { id: { type: "string", format: "uuid", description: "The approval id a pending answer gave" } }, required: ["id"] };
   return {
@@ -473,12 +981,34 @@ function approvalStatusTool(engine: Engine): Tool {
         return failure({ outcome: "uncertain", status: a.status, message: "the engine answered HTTP 200 with a malformed approval status body" });
       }
       const v = a.body.approval;
-      const status = String(v.status);
+      const status = nonEmptyString(v.status);
+      if (!status) {
+        return failure({ outcome: "uncertain", status: a.status, message: "the engine answered HTTP 200 with an approval missing status" });
+      }
+      const action = nonEmptyString(v.action) ?? "";
+      const topResult = "result" in a.body ? a.body.result : undefined;
+      let outcome: string;
+      let next: string | undefined;
+      if (status === "executed") {
+        const classified = classifyExecutedApprovalOutcome(action, v.outcome, topResult);
+        outcome = classified.outcome;
+        next = classified.next;
+      } else if (status === "pending") {
+        outcome = "pending_approval";
+      } else if (status === "outcome_unknown") {
+        outcome = "uncertain";
+      } else if (PENDING_STATUSES.has(status.toLowerCase())) {
+        outcome = "pending";
+      } else {
+        outcome = status;
+      }
+      const resultPayload = topResult !== undefined ? topResult : v.outcome;
       return { content: text({
-        outcome: status === "executed" ? "applied" : status === "pending" ? "pending_approval" : status, action: v.action, status,
+        outcome, action: v.action, status,
         receipt: { requestId: v.id, link: engine.link(`/approvals/${v.id}`) },
         approval: { level: v.level, reason: v.reason, approver: v.approverId, decisionNote: v.decisionNote, decidedAt: v.decidedAt, expiresAt: v.expiresAt },
-        ...(v.outcome ? { result: v.outcome } : {}),
+        ...(resultPayload ? { result: resultPayload } : {}),
+        ...(next ? { next } : {}),
       }) };
     },
   };

@@ -293,6 +293,22 @@ describe("variant taxable flag across Stripe Tax checkout, edits, drafts, and re
         }],
       }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
     }
+    const unverifiedAssessment = await withTx(w.db, (tx) => assessOrderTaxSplit(tx, flaggedPending), { orgId });
+    assert.equal(unverifiedAssessment.verified, false);
+
+    for (const r of refRows) {
+      await w.db.update(refunds).set({
+        taxReversalId: `tax_rev_exact_${r.id}`,
+        taxReversalLegs: [{
+          sourceEditId: null,
+          transaction: "tax_sale_manual_commit",
+          reversalId: `tax_rev_exact_${r.id}`,
+          amountMinor: r.amountMinor.toString(),
+          providerBreakdownVerified: true,
+          lines: [{ reference: ordB.taxReference!, amountMinor: Number(r.amountMinor), taxMinor: 0 }],
+        }],
+      }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, r.id)));
+    }
     const reconciled = await withTx(w.db, async (tx) => {
       const [locked] = await tx.select().from(orders).where(and(eq(orders.orgId, orgId), eq(orders.id, order.id))).for("update");
       return reconcileTaxSplitFlag(tx, locked);

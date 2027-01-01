@@ -9,6 +9,8 @@ import { parseConfirmationForm, runReleaseSmoke, type ReleaseSmokeResult } from 
 const SCRIPT = fileURLToPath(new URL("./release-smoke.ts", import.meta.url));
 const TOKEN = "cmk_smoke_token";
 const ORG = "00000000-0000-4000-8000-000000000001";
+const GIFT_CARD_UUID = "00000000-0000-4000-8000-000000000042";
+const GIFT_CARD_GID = "gid://shopify/GiftCard/4200000000001";
 
 type Mode = {
   health?: number;
@@ -41,6 +43,12 @@ type Mode = {
   omitGcTxAmount?: boolean;
   giftCardDebitMinor?: string;
   giftCardDebitCurrency?: string;
+  giftCardSaleCount?: number;
+  initialGiftCardBalance?: string;
+  giftCardIdOverride?: string;
+  actualPurchaseDebit?: string;
+  preRefundExtraDebit?: string;
+  cartReportedBalanceOverride?: string;
   refundAmount?: string;
   refundCurrency?: string;
   refundDelta?: string;
@@ -66,9 +74,11 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
   let url = "";
   let refunded = 0;
   let cartOpen = false;
+  let giftCardReadCountAfterConfirm = 0;
   const orderTotal = Number(mode.orderTotal ?? "20.0");
   const orderCurrency = mode.orderCurrency ?? "CAD";
-  let giftCardBalance = 100 - orderTotal;
+  const catalogCurrency = mode.catalogCurrency ?? orderCurrency;
+  let giftCardBalance = Number(mode.initialGiftCardBalance ?? "100");
   const status = mode.financialStatus === undefined ? "PAID" : mode.financialStatus;
 
   const server = createServer(async (req, res) => {
@@ -114,24 +124,25 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       }
       const gcTx: Record<string, unknown> = {
         provider: "gift_card",
-        giftCardId: "4200000000001",
+        giftCardId: mode.giftCardIdOverride ?? GIFT_CARD_UUID,
         kind: "sale",
       };
       if (!mode.omitGcTxStatus) gcTx.status = mode.gcTxStatus === undefined ? "succeeded" : mode.gcTxStatus;
       if (!mode.omitGcTxAmount) gcTx.amountMinor = mode.giftCardDebitMinor ?? String(Math.round(orderTotal * 100));
       if (!mode.omitGcTxCurrency) gcTx.currency = mode.giftCardDebitCurrency ?? orderCurrency;
+      const saleCount = mode.giftCardSaleCount ?? 1;
       return json(res, 200, {
         order: { id: "ord-101", legacyId: "101", name: "#101" },
-        paymentTransactions: [gcTx],
+        paymentTransactions: Array.from({ length: saleCount }, () => ({ ...gcTx })),
       });
     }
 
     if (path === "/api/2026-10/graphql.json") {
       const { query } = JSON.parse(await body(req)) as { query: string };
       if (query.includes("cartLinesAdd")) cartOpen = true;
-      const catalogCurrency = mode.catalogCurrency ?? orderCurrency;
       const cartGiftCardAmount = mode.cartGiftCardAmount ?? orderTotal.toFixed(2);
       const cartGiftCardCurrency = mode.cartGiftCardCurrency ?? catalogCurrency;
+      const cartBalance = mode.cartReportedBalanceOverride ?? (giftCardBalance - Number(cartGiftCardAmount)).toFixed(2);
       const cart = {
         id: "gid://shopify/Cart/1",
         checkoutUrl: `${url}/checkouts/cn/abc`,
@@ -141,7 +152,7 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
         appliedGiftCards: [{
           lastCharacters: "2026",
           amountUsed: { amount: cartGiftCardAmount, currencyCode: cartGiftCardCurrency },
-          balance: { amount: giftCardBalance.toFixed(2), currencyCode: catalogCurrency },
+          balance: { amount: cartBalance, currencyCode: catalogCurrency },
         }],
       };
       if (query.includes("SmokeCatalog")) {
@@ -170,6 +181,10 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
       const good = req.headers.origin === url && req.headers.cookie === "chk=abc123" && form.get("confirm_token") === "t&1"
         && (req.headers["content-type"] ?? "").startsWith("application/x-www-form-urlencoded");
       if (!good) { res.writeHead(403); return void res.end(); }
+      const purchaseDebit = mode.actualPurchaseDebit !== undefined
+        ? Number(mode.actualPurchaseDebit)
+        : orderTotal * (mode.giftCardSaleCount ?? 1);
+      giftCardBalance -= purchaseDebit;
       res.writeHead(303, { location: "/orders/thanks?session_id=free_1" });
       return void res.end();
     }
@@ -210,12 +225,21 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
         });
       }
       if (query.includes("SmokeGiftCardById")) {
+        const reqId = String(variables?.id ?? "");
+        const knownId = reqId === `gid://shopify/GiftCard/${GIFT_CARD_UUID}` || reqId === GIFT_CARD_GID;
+        if (!knownId) {
+          return json(res, 200, { data: { giftCard: null } });
+        }
+        giftCardReadCountAfterConfirm++;
+        if (giftCardReadCountAfterConfirm === 2 && mode.preRefundExtraDebit !== undefined) {
+          giftCardBalance -= Number(mode.preRefundExtraDebit);
+        }
         return json(res, 200, {
           data: {
             giftCard: {
-              id: String(variables?.id ?? "gid://shopify/GiftCard/4200000000001"),
+              id: GIFT_CARD_GID,
               lastCharacters: "2026",
-              balance: { amount: giftCardBalance.toFixed(2), currencyCode: orderCurrency },
+              balance: { amount: giftCardBalance.toFixed(2), currencyCode: catalogCurrency },
             },
           },
         });
@@ -225,9 +249,9 @@ async function startMock(mode: Mode = {}): Promise<Mock> {
           data: {
             giftCards: {
               nodes: [{
-                id: "gid://shopify/GiftCard/4200000000001",
+                id: GIFT_CARD_GID,
                 lastCharacters: "2026",
-                balance: { amount: giftCardBalance.toFixed(2), currencyCode: orderCurrency },
+                balance: { amount: giftCardBalance.toFixed(2), currencyCode: catalogCurrency },
               }],
             },
           },
@@ -336,6 +360,32 @@ describe("happy path", () => {
     assert.equal(result.financialStatus, "REFUNDED");
     assert.match(byName(result, "refund")!.detail, /refunded 27\.50 CAD, order delta 27\.5, status REFUNDED, gift card \.\.\.2026 restored by 27\.5 CAD/);
   });
+
+  test("post-tour.ts balance (72.50 CAD pre-purchase, 22.50 CAD cart + 5.00 CAD shipping = 27.50 CAD debit -> 45.00 CAD -> 72.50 CAD) resolves UUID giftCardId to legacy GID and passes", async () => {
+    const { result } = await smoke(
+      {
+        initialGiftCardBalance: "72.50",
+        orderTotal: "27.50",
+        orderShipping: "5.00",
+        orderTax: "0.00",
+        orderCurrency: "CAD",
+        cartGiftCardAmount: "22.50",
+        cartGiftCardCurrency: "CAD",
+        giftCardDebitMinor: "2750",
+        giftCardDebitCurrency: "CAD",
+        refundAmount: "27.50",
+        refundCurrency: "CAD",
+      },
+      { withRefund: true, orgId: ORG },
+    );
+    assert.deepEqual(result.checks.filter((c) => !c.ok), []);
+    assert.equal(result.ok, true);
+    assert.equal(result.financialStatus, "REFUNDED");
+    assert.match(
+      byName(result, "refund")!.detail,
+      /refunded 27\.50 CAD, order delta 27\.5, status REFUNDED, gift card \.\.\.2026 restored by 27\.5 CAD \(round-trip 72\.5 -> 45 -> 72\.5 CAD\)/,
+    );
+  });
 });
 
 describe("failures", () => {
@@ -425,6 +475,40 @@ describe("failures", () => {
     assertFailsAt(nullAfterRefund.result, "refund", /displayFinancialStatus=null after full refund, expected REFUNDED/);
   });
 
+  test("v4 audit adversarial #1: two C$20 gift_card sale debits on one C$20 order + one C$20 refund fails hard on duplicate debit", async () => {
+    const duplicate = await smoke(
+      { orderTotal: "20.00", orderCurrency: "CAD", giftCardSaleCount: 2 },
+      { withRefund: true },
+    );
+    assertFailsAt(duplicate.result, "admin-order", /2 gift_card sale transactions, expected exactly 1/);
+  });
+
+  test("v4 audit adversarial #2: single C$20 REST sale but C$40 actual gift card balance drop (leaving C$60 before refund and C$80 after) fails hard on pre-purchase balance mismatch", async () => {
+    const withoutRefund = await smoke(
+      { orderTotal: "20.00", orderCurrency: "CAD", actualPurchaseDebit: "40.00" },
+      { withRefund: false },
+    );
+    assertFailsAt(withoutRefund.result, "admin-order", /gift card balance after purchase is 60 CAD, expected 80 CAD/);
+
+    const withRefund = await smoke(
+      { orderTotal: "20.00", orderCurrency: "CAD", actualPurchaseDebit: "40.00" },
+      { withRefund: true },
+    );
+    assertFailsAt(withRefund.result, "admin-order", /gift card balance after purchase is 60 CAD, expected 80 CAD/);
+
+    const delayedDriftBeforeRefund = await smoke(
+      { orderTotal: "20.00", orderCurrency: "CAD", preRefundExtraDebit: "20.00" },
+      { withRefund: true },
+    );
+    assertFailsAt(delayedDriftBeforeRefund.result, "refund", /gift card balance before refund is 60 CAD, expected 80 CAD/);
+
+    const storefrontBalanceMismatch = await smoke(
+      { orderTotal: "20.00", orderCurrency: "CAD", cartReportedBalanceOverride: "70.00" },
+      { withRefund: false },
+    );
+    assertFailsAt(storefrontBalanceMismatch.result, "checkout-confirm", /pre-purchase gift card balance 100 CAD does not match storefront cart balance \+ applied \(90 CAD\)/);
+  });
+
   test("optional-guard loopholes fail closed: missing cart.cost.totalAmount, omitted paymentTransactions, or missing gcTx fields", async () => {
     const missingTotalAmount = await smoke({ omitCartTotalAmount: true });
     assertFailsAt(missingTotalAmount.result, "cart-gift-card", /lacks cost\.totalAmount/);
@@ -447,6 +531,9 @@ describe("failures", () => {
 
     const missingAmount = await smoke({ omitGcTxAmount: true });
     assertFailsAt(missingAmount.result, "admin-order", /gift_card transaction lacks amountMinor/);
+
+    const unknownGiftCardUuid = await smoke({ giftCardIdOverride: "00000000-0000-4000-8000-000000000099" });
+    assertFailsAt(unknownGiftCardUuid.result, "admin-order", /not readable after purchase/);
   });
 
   test("GET checkoutUrl 503", async () => {

@@ -1837,6 +1837,8 @@ export type RefundTaxLeg = {
   amountMinor: string;
   creditId?: string;
   needsReconciliation?: boolean;
+  providerBreakdownVerified?: boolean;
+  providerTaxMinor?: string;
   /** `ownTaxMinor`: the order's own tax of the units this leg gives back on the line, which `taxMinor` (what Stripe is told to take) may differ from. */
   lines?: { reference: string; amountMinor: number; taxMinor: number; ownTaxMinor?: number }[];
   reversalId?: string;

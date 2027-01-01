@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, like, lte, ne, notInArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { releaseCheckout } from "../checkout/release.ts";
 import type { Db } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
@@ -6,44 +6,67 @@ import { checkouts, orders, providerOperations as ops, refunds, subscriptionCycl
 import { logger } from "../ops/log.ts";
 import { editFlag, withSegment } from "../orders/attention.ts";
 import { mitAttemptKey, settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
-import type { PaymentGatewayPort } from "./port.ts";
+import type { PaymentGatewayPort, Route } from "./port.ts";
 import type { CommerceBraintree } from "./braintree-adapter.ts";
 import { BRAINTREE_AMBIGUOUS_REFUND_ERROR, operationStore, scoped } from "./braintree-operations.ts";
 import { LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, settleDirectRefund } from "./braintree-settlement.ts";
-import { CHECKOUT_RELEASE_FAILED_ERROR, RECONCILED_REFUND_FAILED_ERROR, RECONCILED_REFUND_PENDING_ERROR } from "./paypal-adapter.ts";
+import {
+  analyzeReversalHistory,
+  CHECKOUT_RELEASE_FAILED_ERROR,
+  escapeSqlLike,
+  parseReversalClaimKey,
+  RECONCILED_REFUND_FAILED_ERROR,
+  RECONCILED_REFUND_PENDING_ERROR,
+  RECONCILED_VOID_PENDING_ERROR,
+  REVERSAL_CLAIM_OPERATION,
+  reversalClaimKey,
+} from "./paypal-adapter.ts";
 
 const options = { timeoutMs: 10_000, retries: 1 } as const;
 const interval = 5 * 60_000;
 const escalation = 15 * 60_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function parseReversalRefundAttempt(parentOperationKey: string, operationKey: string): number | null {
-  const base = `recon_refund_${parentOperationKey}`;
-  if (operationKey === base) return 1;
-  if (!operationKey.startsWith(`${base}_`)) return null;
-  const suffix = operationKey.slice(base.length + 1);
-  const match = /^a([1-9]\d*)$/.exec(suffix);
-  return match ? Number(match[1]) : null;
-}
-
 async function finishReconciledBraintreeReversal(
   db: Db,
   orgId: string,
+  route: Route,
   where: ReturnType<typeof and>,
   op: { operationKey: string; remoteId: string | null; facts: { checkoutId?: string } },
   now: Date,
   nextDueAt: Date,
+  opts: { reconciledErrorCode?: string; claimKeysToRetire?: readonly string[] } = {},
 ) {
+  const reconciledErrorCode = opts.reconciledErrorCode ?? "reconciled_refunded";
+  const claimKeysToRetire = [...new Set(opts.claimKeysToRetire ?? [])];
   const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
   const runTx = () => db.transaction(async (tx) => {
-    // Global lock order: orders -> provider_operations -> (customers -> carts ->) checkouts.
+    // Global lock order: orders -> provider_operations sorted by operationKey -> (customers -> carts ->) checkouts.
     const [placedOrder] = op.facts.checkoutId
       ? await tx.select().from(orders)
         .where(and(eq(orders.orgId, orgId), eq(orders.checkoutId, op.facts.checkoutId))).for("update")
       : [];
+    const keysToLock = [op.operationKey, ...claimKeysToRetire].sort();
+    await tx.select({ key: ops.operationKey }).from(ops).where(and(
+      scoped(route, ops),
+      inArray(ops.operationKey, keysToLock),
+    )).orderBy(asc(ops.operationKey)).for("update");
+    if (claimKeysToRetire.length > 0) {
+      await tx.update(ops).set({
+        state: "confirmed",
+        lastErrorCode: null,
+        leaseUntil: null,
+        nextDueAt: null,
+        updatedAt: now,
+      }).where(and(
+        scoped(route, ops),
+        eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+        inArray(ops.operationKey, claimKeysToRetire),
+      ));
+    }
     await tx.update(ops).set({
       state: "refused",
-      lastErrorCode: "reconciled_refunded",
+      lastErrorCode: reconciledErrorCode,
       leaseUntil: null,
       nextDueAt: null,
       updatedAt: now,
@@ -200,29 +223,77 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
         const op = await operationStore(db, route).read(row.operationKey);
         if (!op) continue;
         if (op.operation === "confirm" && op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
-          await finishReconciledBraintreeReversal(db, orgId, where, op, now, nextDueAt);
+          await finishReconciledBraintreeReversal(db, orgId, route, where, op, now, nextDueAt);
           continue;
         }
         if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR) {
+          const refundBase = `recon_refund_${op.operationKey}`;
           const childOps = await db.select().from(ops).where(and(
             scoped(route),
             eq(ops.operation, "refund"),
-            like(ops.operationKey, `recon_refund_${op.operationKey}%`),
+            or(
+              eq(ops.operationKey, refundBase),
+              sql`${ops.operationKey} LIKE ${escapeSqlLike(refundBase) + "\\_%"} ESCAPE '\\'`,
+            ),
           )).orderBy(desc(ops.createdAt));
-          const refundOp = childOps
-            .map((c) => ({ row: c, attempt: parseReversalRefundAttempt(op.operationKey, c.operationKey) }))
-            .filter((entry): entry is { row: typeof childOps[number]; attempt: number } => entry.attempt !== null)
-            .sort((a, b) => b.attempt - a.attempt || b.row.createdAt.getTime() - a.row.createdAt.getTime())[0]?.row;
-          let outcome: "pending" | "succeeded" | "failed" = "pending";
+          const history = analyzeReversalHistory("recon_refund", op.operationKey, childOps);
+          if (history.kind === "ambiguous") {
+            logger.warn("braintree.reconciled_refund_ambiguous", {
+              orgId,
+              provider: "braintree",
+              operationKey: op.operationKey,
+              reason: history.reason,
+              childKeys: history.rows.map((r) => r.operationKey),
+            });
+            await db.update(ops).set({
+              state: "unknown",
+              lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+              nextDueAt: null,
+              updatedAt: now,
+            }).where(where);
+            continue;
+          }
+          const refundOp = history.kind === "latest" ? history.row : undefined;
+          let outcome: "pending" | "succeeded" | "failed" | "ambiguous" = "pending";
           if (refundOp) {
-            const found = await gateway.findOperation(refundOp.operationKey, options);
-            if (found.ok && found.value && "status" in found.value) outcome = found.value.status;
-            else if (!found.ok && (found.error.kind === "decline" || (found.error.kind === "provider" && !found.error.unknown))) {
+            if (refundOp.state === "refused" && !refundOp.remoteId) {
               outcome = "failed";
+            } else {
+              const found = await gateway.findOperation(refundOp.operationKey, options);
+              if (found.ok && found.value && "status" in found.value) {
+                outcome = found.value.status;
+              } else if (!found.ok && found.error.kind === "provider" && found.error.reason === "ambiguous_refund") {
+                outcome = "ambiguous";
+              } else {
+                logger.warn("braintree.reconciled_refund_lookup_uncertain", {
+                  orgId,
+                  provider: "braintree",
+                  operationKey: op.operationKey,
+                  refundOperationKey: refundOp.operationKey,
+                  refundId: refundOp.remoteId ?? null,
+                  reason: found.ok ? "missing" : `${found.error.kind}:${found.error.code}`,
+                });
+              }
             }
           }
           if (outcome === "succeeded") {
-            await finishReconciledBraintreeReversal(db, orgId, where, op, now, nextDueAt);
+            await finishReconciledBraintreeReversal(db, orgId, route, where, op, now, nextDueAt, {
+              reconciledErrorCode: "reconciled_refunded",
+              claimKeysToRetire: refundOp ? [reversalClaimKey(refundOp.operationKey)] : [],
+            });
+          } else if (outcome === "ambiguous") {
+            logger.warn("braintree.reconciled_refund_ambiguous", {
+              orgId,
+              provider: "braintree",
+              operationKey: op.operationKey,
+              refundOperationKey: refundOp?.operationKey ?? null,
+            });
+            await db.update(ops).set({
+              state: "unknown",
+              lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+              nextDueAt: null,
+              updatedAt: now,
+            }).where(where);
           } else if (outcome === "failed") {
             logger.warn("braintree.reconciled_refund_failed", {
               orgId,
@@ -231,12 +302,148 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
               remoteId: op.remoteId,
               refundId: refundOp?.remoteId ?? null,
             });
+            await db.transaction(async (tx) => {
+              const claimKey = refundOp ? reversalClaimKey(refundOp.operationKey) : null;
+              const keysToLock = [
+                op.operationKey,
+                ...(refundOp && refundOp.state !== "refused" ? [refundOp.operationKey] : []),
+                ...(claimKey ? [claimKey] : []),
+              ].sort();
+              await tx.select({ key: ops.operationKey }).from(ops).where(and(
+                scoped(route, ops),
+                inArray(ops.operationKey, keysToLock),
+              )).orderBy(asc(ops.operationKey)).for("update");
+              if (refundOp && refundOp.state !== "refused") {
+                await tx.update(ops).set({
+                  state: "refused",
+                  lastErrorCode: "reconciled_failed",
+                  leaseUntil: null,
+                  nextDueAt: null,
+                  updatedAt: now,
+                }).where(and(scoped(route, ops), eq(ops.operationKey, refundOp.operationKey)));
+              }
+              if (claimKey) {
+                await tx.update(ops).set({
+                  state: "refused",
+                  lastErrorCode: "reconciled_failed",
+                  leaseUntil: null,
+                  nextDueAt: null,
+                  updatedAt: now,
+                }).where(and(
+                  scoped(route, ops),
+                  eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                  eq(ops.operationKey, claimKey),
+                ));
+              }
+              await tx.update(ops).set({
+                state: "unknown",
+                lastErrorCode: RECONCILED_REFUND_FAILED_ERROR,
+                nextDueAt: null,
+                updatedAt: now,
+              }).where(where);
+            });
+          }
+          continue;
+        }
+        if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_VOID_PENDING_ERROR) {
+          const voidBase = `recon_void_${op.operationKey}`;
+          const claimBase = `recon_claim_${voidBase}`;
+          const [childOps, claimOps] = await Promise.all([
+            db.select().from(ops).where(and(
+              scoped(route),
+              eq(ops.operation, "void"),
+              or(
+                eq(ops.operationKey, voidBase),
+                sql`${ops.operationKey} LIKE ${escapeSqlLike(voidBase) + "\\_%"} ESCAPE '\\'`,
+              ),
+            )).orderBy(desc(ops.createdAt)),
+            db.select().from(ops).where(and(
+              scoped(route),
+              eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+              or(
+                eq(ops.operationKey, claimBase),
+                sql`${ops.operationKey} LIKE ${escapeSqlLike(claimBase) + "\\_%"} ESCAPE '\\'`,
+              ),
+            )),
+          ]);
+          const matchedClaimKeys = claimOps
+            .filter((row) => parseReversalClaimKey("recon_void", op.operationKey, row.operationKey) !== null)
+            .map((row) => row.operationKey);
+          const history = analyzeReversalHistory("recon_void", op.operationKey, childOps);
+          if (history.kind === "ambiguous") {
+            logger.warn("braintree.reconciled_void_ambiguous", {
+              orgId,
+              provider: "braintree",
+              operationKey: op.operationKey,
+              reason: history.reason,
+              childKeys: history.rows.map((r) => r.operationKey),
+            });
             await db.update(ops).set({
               state: "unknown",
-              lastErrorCode: RECONCILED_REFUND_FAILED_ERROR,
+              lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
               nextDueAt: null,
               updatedAt: now,
             }).where(where);
+            continue;
+          }
+          const voidOp = history.kind === "latest" ? history.row : undefined;
+          const claimKeysToRetire = [
+            ...new Set([
+              ...matchedClaimKeys,
+              ...(voidOp ? [reversalClaimKey(voidOp.operationKey)] : []),
+            ]),
+          ];
+          let outcome: "pending" | "voided" | "failed" = "pending";
+          if (voidOp) {
+            if (voidOp.state === "confirmed") {
+              outcome = "voided";
+            } else if (voidOp.state === "refused" && !voidOp.remoteId) {
+              outcome = "failed";
+            } else {
+              const found = await gateway.findOperation(voidOp.operationKey, options);
+              if (found.ok && found.value && "state" in found.value && found.value.state === "voided") {
+                outcome = "voided";
+              }
+            }
+          }
+          if (outcome === "pending" && op.remoteId) {
+            const inspected = await gateway.inspect(op.remoteId, options);
+            if (inspected.ok && inspected.value.payment.state === "voided") {
+              outcome = "voided";
+            }
+          }
+          if (outcome === "voided") {
+            await finishReconciledBraintreeReversal(db, orgId, route, where, op, now, nextDueAt, {
+              reconciledErrorCode: "reconciled_voided",
+              claimKeysToRetire,
+            });
+          } else if (outcome === "failed") {
+            await db.transaction(async (tx) => {
+              const keysToLock = [op.operationKey, ...claimKeysToRetire].sort();
+              await tx.select({ key: ops.operationKey }).from(ops).where(and(
+                scoped(route, ops),
+                inArray(ops.operationKey, keysToLock),
+              )).orderBy(asc(ops.operationKey)).for("update");
+              if (claimKeysToRetire.length > 0) {
+                await tx.update(ops).set({
+                  state: "refused",
+                  lastErrorCode: "reconciled_failed",
+                  leaseUntil: null,
+                  nextDueAt: null,
+                  updatedAt: now,
+                }).where(and(
+                  scoped(route, ops),
+                  eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                  inArray(ops.operationKey, claimKeysToRetire),
+                ));
+              }
+              await tx.update(ops).set({
+                state: "unknown",
+                lastErrorCode: RECONCILED_REFUND_FAILED_ERROR,
+                nextDueAt: null,
+                updatedAt: now,
+              }).where(where);
+            });
           }
           continue;
         }
@@ -354,10 +561,30 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
               now,
             );
             if (settled !== "late_credit") {
+              const claimKey = op.operationKey.startsWith("recon_refund_") ? reversalClaimKey(op.operationKey) : null;
+              if (claimKey) {
+                await tx.select({ key: ops.operationKey }).from(ops).where(and(
+                  scoped(route, ops),
+                  inArray(ops.operationKey, [op.operationKey, claimKey].sort()),
+                )).orderBy(asc(ops.operationKey)).for("update");
+              }
               await tx
                 .update(ops)
                 .set({ updatedAt: now, nextDueAt: null, lastErrorCode: refund.status === "failed" ? "declined" : null })
                 .where(and(where, or(isNull(ops.lastErrorCode), ne(ops.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR))));
+              if (claimKey) {
+                await tx.update(ops).set({
+                  state: refund.status === "failed" ? "refused" : "confirmed",
+                  lastErrorCode: refund.status === "failed" ? "reconciled_failed" : null,
+                  leaseUntil: null,
+                  nextDueAt: null,
+                  updatedAt: now,
+                }).where(and(
+                  scoped(route, ops),
+                  eq(ops.operation, REVERSAL_CLAIM_OPERATION),
+                  eq(ops.operationKey, claimKey),
+                ));
+              }
             }
           });
           continue;

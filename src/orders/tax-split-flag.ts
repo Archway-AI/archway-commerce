@@ -74,6 +74,7 @@ async function hasVerifiedProviderPerLineReversals(
       if (!leg.transaction || leg.transaction === NOT_RECORDED) return false;
       if (!leg.reversalId || leg.reversalId === NOT_RECORDED) return false;
       if (leg.needsReconciliation) return false;
+      if ((leg as { providerBreakdownVerified?: boolean }).providerBreakdownVerified !== true) return false;
       if (!leg.lines?.length) return false;
       const legTotal = sumMinor(leg.lines.flatMap((line) => [BigInt(line.amountMinor), BigInt(line.taxMinor)]));
       if (legTotal !== BigInt(leg.amountMinor)) return false;

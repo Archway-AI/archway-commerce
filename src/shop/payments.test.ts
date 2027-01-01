@@ -72,7 +72,7 @@ describe("Stripe is reached only through paymentsFor", () => {
   const ADAPTER_TESTS = [
     "src/checkout/sweep.test.ts", "src/checkout/checkout.test.ts", "src/ops/recovery.test.ts", "src/tax/status.test.ts",
     "src/tax/registrations.test.ts", "src/finance/port.test.ts", "src/checkout/tax-sale.test.ts", "src/returns/historical-tax.test.ts",
-    "src/checkout/stripe-connect.test.ts", "src/subscriptions/card-custody.test.ts",
+    "src/checkout/stripe-connect.test.ts", "src/subscriptions/card-custody.test.ts", "src/tax/stripe-amount-bounds.test.ts",
     "scripts/verify/provider-matrix-harness.ts", "scripts/verify/stripe-sandbox-harness.ts",
   ];
   test("only the adapters construct a Stripe client", () => {
