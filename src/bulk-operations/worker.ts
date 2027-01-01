@@ -23,7 +23,6 @@ import type { DocumentNode, ExecutionResult, GraphQLSchema } from "graphql";
 import type { Context as HonoContext } from "hono";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createAdminGraphqlCtx } from "../admin-graphql/context.ts";
-import { adminFieldResolver, adminGraphqlSchema } from "../admin-graphql/schema.ts";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
@@ -64,6 +63,9 @@ export type BulkBatchResult = { processed: number; completed: number; canceled: 
 export const LEASE_MS = 5 * 60_000;
 export const MAX_BULK_OUTPUT_BYTES = 50 * 1024 * 1024;
 const DEFAULT_PAGE_SIZE = 250;
+
+let schemaModulePromise: Promise<typeof import("../admin-graphql/schema.ts")> | undefined;
+const loadSchemaModule = () => (schemaModulePromise ??= import("../admin-graphql/schema.ts"));
 
 type Json = Record<string, unknown>;
 type Ending = { status: "completed" | "canceled" | "failed"; errorCode?: BulkOperationErrorCode };
@@ -125,6 +127,7 @@ async function runOne(db: Db, deps: BulkWorkerDeps, op: BulkOperationRow, deadli
       const credential = await credentialOf(db, op);
       if (!credential) throw new Stopped({ status: "failed", errorCode: "ACCESS_DENIED" });
       const actor = credential.actor;
+      const { adminFieldResolver, adminGraphqlSchema } = await loadSchemaModule();
       const schema = await adminGraphqlSchema();
       const exec = (document: DocumentNode, variables: Json = {}, idempotencyKey?: string) => {
         const ctx = createAdminGraphqlCtx(db, op.orgId, credential, deps.runtime, bulkHono(credential, idempotencyKey));

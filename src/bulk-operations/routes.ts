@@ -10,7 +10,6 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Hono as HonoApp } from "hono";
 import { assertKnownKeys, object, WriteError } from "../admin/input.ts";
-import { adminGraphqlSchema } from "../admin-graphql/schema.ts";
 import type { AdminKit } from "../admin/kit.ts";
 import { bindOrg, orgScope } from "../db/org-scope.ts";
 import type { Db } from "../db/client.ts";
@@ -33,8 +32,13 @@ import {
   stagedUploadUrl,
 } from "./store.ts";
 import type { BulkSigning } from "./store.ts";
-import { runBulkOperationsBatch } from "./worker.ts";
 import type { BulkBatchResult } from "./worker.ts";
+
+let schemaModulePromise: Promise<typeof import("../admin-graphql/schema.ts")> | undefined;
+const loadAdminGraphqlSchema = async () => (await (schemaModulePromise ??= import("../admin-graphql/schema.ts"))).adminGraphqlSchema();
+
+let workerModulePromise: Promise<typeof import("./worker.ts")> | undefined;
+const loadWorker = () => (workerModulePromise ??= import("./worker.ts"));
 
 export const BULK_CRON_PATH = "/internal/cron/bulk-operations";
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -67,7 +71,7 @@ export function registerBulkOperationAdminRoutes(app: HonoApp, kit: AdminKit, rt
   app.post(`${org}/bulk-operations/queries`, write("cm.bulk_operation.run_query", async (_orgId, body) => {
     assertKnownKeys(body, ["query", "groupObjects"]);
     if (typeof body.query !== "string") throw new WriteError(400, "query is required");
-    const planned = planBulkQuery(await adminGraphqlSchema(), body.query);
+    const planned = planBulkQuery(await loadAdminGraphqlSchema(), body.query);
     if (!planned.ok) throw new WriteError(400, planned.refusal.message, [{ field: ["query"], message: planned.refusal.message, code: planned.refusal.code }]);
     return { body: { query: body.query, groupObjects: body.groupObjects === true } };
   }));
@@ -75,7 +79,7 @@ export function registerBulkOperationAdminRoutes(app: HonoApp, kit: AdminKit, rt
     assertKnownKeys(body, ["mutation", "stagedUploadPath"]);
     if (typeof body.mutation !== "string") throw new WriteError(400, "mutation is required");
     if (typeof body.stagedUploadPath !== "string") throw new WriteError(400, "stagedUploadPath is required");
-    const checked = checkBulkMutation(await adminGraphqlSchema(), body.mutation);
+    const checked = checkBulkMutation(await loadAdminGraphqlSchema(), body.mutation);
     if (!checked.ok) throw new WriteError(400, checked.refusal.message, [{ field: ["mutation"], message: checked.refusal.message, code: checked.refusal.code }]);
     return { body: { mutation: body.mutation, stagedUploadPath: body.stagedUploadPath } };
   }));
@@ -199,6 +203,7 @@ export function bulkOperationCronRoutes(runtime: GovRuntime, storageFor: () => M
     if (!secret) return c.json({ error: "CRON_SECRET is not set" }, 503);
     if (!hasBearer(c.req.header("authorization"), secret)) return c.json({ error: "unauthorized" }, 401);
     c.header("Cache-Control", "no-store");
+    const { runBulkOperationsBatch } = await loadWorker();
     const deps = { runtime, storage: storageFor(), deadline: c.env?.[shopCronDeadline] };
     const onlyOrgId = org();
     if (onlyOrgId) return c.json(await runBulkOperationsBatch(runtime.db, { ...deps, orgId: onlyOrgId }));

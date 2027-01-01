@@ -45,7 +45,6 @@ import { topicEnum } from "./catalogue.ts";
 import { parseFilter, passes } from "./shopify/filter.ts";
 import { pickFields } from "./shopify/fields.ts";
 import { isOrderResourceTopic } from "./shopify/orders.ts";
-import { SAMPLES } from "./shopify/samples.ts";
 import "./shopify/register.ts";
 import { hasRenderer, renderPayload, ResourceGone } from "./shopify/render.ts";
 import type { RenderContext } from "./shopify/render.ts";
@@ -1200,6 +1199,9 @@ async function secretOf(db: Db | Tx, config: EventsConfig, orgId: string, sub: R
 
 const notConfigured = () => new WriteError(409, "Webhook subscriptions need ARCHWAY_WEBHOOK_KEY on this server", [userError([], "Webhook subscriptions are not configured on this server", "NOT_CONFIGURED")]);
 
+let shopifySamplesPromise: Promise<typeof import("./shopify/samples.ts")> | undefined;
+const loadShopifySamples = async () => (await (shopifySamplesPromise ??= import("./shopify/samples.ts"))).SAMPLES;
+
 export type TestNotification = { sent: boolean; status: number | null; error: string | null; topic: string; address: string | null };
 
 /**
@@ -1226,7 +1228,7 @@ export async function sendTestNotification(db: Db, config: EventsConfig, orgId: 
         personalData: sub.personalData,
         redact: (value) => redactPersonal(walkWebhook(value)),
       }))
-    : JSON.stringify(pickFields(SAMPLES[shopifyTopicName(sub.topic)] ?? { id: 0, topic: name, note: "Test notification: this topic has no sample payload" }, sub.includeFields));
+    : JSON.stringify(pickFields((await loadShopifySamples())[shopifyTopicName(sub.topic)] ?? { id: 0, topic: name, note: "Test notification: this topic has no sample payload" }, sub.includeFields));
   const result: TestNotification = { sent: false, status: null, error: null, topic: name, address: sub.callbackUrl };
   try {
     const rawHeaders = isArchwayV1

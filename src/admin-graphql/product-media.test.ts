@@ -112,4 +112,35 @@ describe("product media through Admin GraphQL", () => {
     assert.equal((await s.one("select status from base.cm__gov_requests where org_id = $1 and id = $2", [s.orgId, pending.id])).status, "failed");
     assert.deepEqual((await call(read, { id })).media.nodes, [b, a, c]);
   });
+
+  test("productReorderMedia populates non-nullable userErrors alongside mediaUserErrors on success, validation, and governance paths", async () => {
+    const reorderBoth = `mutation($id:ID!,$moves:[MoveInput!]!){
+      result:productReorderMedia(id:$id,moves:$moves){
+        job { id done }
+        mediaUserErrors { code field message }
+        userErrors { field message }
+      }
+    }`;
+    await s.db.delete(govPolicy);
+    const { id, a, b, c } = await create("dual-errors");
+
+    // Success path: both mediaUserErrors and deprecated userErrors must be non-null empty arrays.
+    const ok = await call(reorderBoth, { id, moves: [{ id: c.id, newPosition: "0" }] });
+    assert.equal(ok.job.done, true);
+    assert.deepEqual(ok.mediaUserErrors, []);
+    assert.deepEqual(ok.userErrors, []);
+
+    // Validation/write error path: both error arrays populated with the same error.
+    const invalid = await call(reorderBoth, { id, moves: [{ id: b.id.replace("MediaImage", "Video"), newPosition: "0" }] });
+    assert.equal(invalid.job, null);
+    assert.equal(invalid.mediaUserErrors[0].code, "MEDIA_DOES_NOT_EXIST_ON_PRODUCT");
+    assert.deepEqual(invalid.userErrors, [{ field: invalid.mediaUserErrors[0].field, message: invalid.mediaUserErrors[0].message }]);
+
+    // Governance error path (pending approval): both error arrays populated without GraphQL nullability errors.
+    await s.db.insert(govPolicy).values({ orgId: s.orgId, rules: { "cm.product_media.set": { level: 1, twoPeople: true } } });
+    const pending = await call(reorderBoth, { id, moves: [{ id: a.id, newPosition: "0" }] });
+    assert.equal(pending.job, null);
+    assert.equal(pending.mediaUserErrors[0].code, "PENDING_APPROVAL");
+    assert.deepEqual(pending.userErrors, [{ field: pending.mediaUserErrors[0].field, message: pending.mediaUserErrors[0].message }]);
+  });
 });

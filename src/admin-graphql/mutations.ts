@@ -1784,10 +1784,12 @@ async function mutateTags(ctx: AdminGraphqlCtx, rawId: string, tags: string[], m
   if (parsed.type === "Product") {
     const product = await findProductByGid(ctx, rawId);
     if (!product) return { node: null, userErrors: [{ field: ["id"], message: "Product not found", code: "NOT_FOUND" }] };
-    const nextTags = mergeTags(product.tags, tags, mode);
+    const graphqlDigest = paramsDigest({ resourceId: product.id, mode, tags });
     const prior = await findPriorGovRequest(ctx, "cm.product.update");
-    const replay = prior && prior.id === product.id && canonicalJson((prior.body ?? {}) as Params) === canonicalJson({ tags: nextTags } as Params);
-    const ran = await runGoverned(ctx, "cm.product.update", replay ? prior : { id: product.id, expectedVersion: product.version, body: { tags: nextTags } }, { field: ["tags"] });
+    const params = prior?.graphqlDigest === graphqlDigest
+      ? prior
+      : { id: product.id, expectedVersion: product.version, body: { tags: mergeTags(product.tags, tags, mode) }, graphqlDigest };
+    const ran = await runGoverned(ctx, "cm.product.update", params, { field: ["tags"] });
     if (!ran.ok) return { node: null, userErrors: ran.userErrors };
     ctx.memo.clear();
     const [fresh] = await ctx.db.select().from(products).where(and(eq(products.orgId, ctx.orgId), eq(products.id, product.id)));
@@ -1797,10 +1799,12 @@ async function mutateTags(ctx: AdminGraphqlCtx, rawId: string, tags: string[], m
   if (parsed.type === "Customer") {
     const customer = await findCustomerByGid(ctx, rawId);
     if (!customer || customer.redactedAt) return { node: null, userErrors: [{ field: ["id"], message: "Customer not found", code: "NOT_FOUND" }] };
-    const nextTags = mergeTags(customer.tags, tags, mode);
+    const graphqlDigest = paramsDigest({ resourceId: customer.id, mode, tags });
     const prior = await findPriorGovRequest(ctx, "cm.customer.update");
-    const replay = prior && prior.id === customer.id && canonicalJson((prior.body ?? {}) as Params) === canonicalJson({ tags: nextTags } as Params);
-    const ran = await runGoverned(ctx, "cm.customer.update", replay ? prior : { id: customer.id, expectedVersion: customer.version, body: { tags: nextTags } }, { field: ["tags"] });
+    const params = prior?.graphqlDigest === graphqlDigest
+      ? prior
+      : { id: customer.id, expectedVersion: customer.version, body: { tags: mergeTags(customer.tags, tags, mode) }, graphqlDigest };
+    const ran = await runGoverned(ctx, "cm.customer.update", params, { field: ["tags"] });
     if (!ran.ok) return { node: null, userErrors: ran.userErrors };
     ctx.memo.clear();
     const [fresh] = await ctx.db.select().from(customers).where(and(eq(customers.orgId, ctx.orgId), eq(customers.id, customer.id)));

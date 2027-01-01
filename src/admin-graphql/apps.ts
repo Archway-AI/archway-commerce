@@ -136,6 +136,21 @@ export const appQueryResolvers: Record<string, Resolver> = {
   },
 };
 
+const APP_UNINSTALL_ERROR_CODES = new Set([
+  "APP_NOT_FOUND",
+  "APP_NOT_INSTALLED",
+  "USER_PERMISSIONS_INSUFFICIENT",
+  "APP_UNINSTALL_ERROR",
+]);
+
+function appUninstallErrorCode(code: string): string {
+  if (APP_UNINSTALL_ERROR_CODES.has(code)) return code;
+  if (code === "NOT_FOUND") return "APP_NOT_FOUND";
+  if (code === "NOT_INSTALLED") return "APP_NOT_INSTALLED";
+  if (code === "ACCESS_DENIED") return "USER_PERMISSIONS_INSUFFICIENT";
+  return "APP_UNINSTALL_ERROR";
+}
+
 export const appMutationResolvers: Record<string, Resolver> = {
   webhookSubscriptionCreate: async (_p, args: { topic: string; webhookSubscription: SubscriptionInputArgs }, ctx) => {
     const input = args.webhookSubscription;
@@ -226,7 +241,12 @@ export const appMutationResolvers: Record<string, Resolver> = {
     if (!app) throw new GraphQLError("appUninstall is for an app's own access token", { extensions: { code: "ACCESS_DENIED", documentation: "https://shopify.dev/api/usage/access-scopes" } });
     const [row] = await ctx.db.select().from(apps).where(and(eq(apps.orgId, ctx.orgId), eq(apps.id, app.appId)));
     const ran = await runGoverned(ctx, "cm.app.uninstall", { id: app.appId }, { field: [] });
-    if (!ran.ok) return { app: null, userErrors: ran.userErrors };
+    if (!ran.ok) {
+      return {
+        app: null,
+        userErrors: ran.userErrors.map((e) => ({ ...e, code: appUninstallErrorCode(e.code) })),
+      };
+    }
     return { app: row ? { id: appGid(row), apiKey: app.clientId, title: row.title, handle: row.handle, developerName: row.developerName, embedded: false, requestedAccessScopes: scopeNodes(row.requestedScopes), installation: null } : null, userErrors: [] };
   },
 };

@@ -81,4 +81,60 @@ describe("REST /admin/api/2026-10/webhooks", () => {
     assert.ok(unknownTopic.json.errors.topic, JSON.stringify(unknownTopic.json));
     assert.equal((await rest("POST", "/webhooks.json", {})).status, 400);
   });
+
+  test("DELETE replays 200 {} with the same Idempotency-Key after deletion, returns 404 without replay, and 422 on key mismatch", async () => {
+    const restWithHeaders = async (method: string, path: string, headers: Record<string, string>, body?: unknown, token: string = ADMIN_TOKEN) => {
+      const res = await s.app.request(`/admin/api/2026-10${path}`, {
+        method,
+        headers: { "x-shopify-access-token": token, "content-type": "application/json", ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: res.status, json: (await res.json()) as Json };
+    };
+
+    const first = await rest("POST", "/webhooks.json", { webhook: { topic: "orders/updated", address: "https://app.example.com/replay-1", format: "json" } });
+    assert.equal(first.status, 201, JSON.stringify(first.json));
+    const firstId = first.json.webhook.id as number;
+
+    const second = await rest("POST", "/webhooks.json", { webhook: { topic: "orders/cancelled", address: "https://app.example.com/replay-2", format: "json" } });
+    assert.equal(second.status, 201, JSON.stringify(second.json));
+    const secondId = second.json.webhook.id as number;
+
+    const key = "rest-webhook-delete-replay-key-1";
+    const del1 = await restWithHeaders("DELETE", `/webhooks/${firstId}.json`, { "idempotency-key": key });
+    assert.equal(del1.status, 200, JSON.stringify(del1.json));
+    assert.deepEqual(del1.json, {});
+
+    // Retrying the same DELETE with the same Idempotency-Key after deletion must replay 200 {}.
+    const delReplay = await restWithHeaders("DELETE", `/webhooks/${firstId}.json`, { "idempotency-key": key });
+    assert.equal(delReplay.status, 200, JSON.stringify(delReplay.json));
+    assert.deepEqual(delReplay.json, {});
+
+    // Deleting the already-deleted webhook without a matching key returns 404.
+    const delFreshKey = await restWithHeaders("DELETE", `/webhooks/${firstId}.json`, { "idempotency-key": "rest-webhook-delete-fresh-key" });
+    assert.equal(delFreshKey.status, 404, JSON.stringify(delFreshKey.json));
+
+    // Reusing the prior Idempotency-Key to delete a different existing webhook is rejected with 422 (idempotency conflict).
+    const delConflict = await restWithHeaders("DELETE", `/webhooks/${secondId}.json`, { "idempotency-key": key });
+    assert.equal(delConflict.status, 422, JSON.stringify(delConflict.json));
+
+    // App-owned webhook DELETE also replays 200 {} with the same Idempotency-Key.
+    const app = await s.ok("POST", "/apps", { title: "Replay App", kind: "custom", scopes: ["read_products"] }, 201);
+    const appToken = (await s.ok("POST", `/apps/${app.app.id}/install`, {})).accessToken as string;
+    const appHook = await restWithHeaders("POST", "/webhooks.json", {}, { webhook: { topic: "products/create", address: "https://app.example.com/app-replay", format: "json" } }, appToken);
+    assert.equal(appHook.status, 201, JSON.stringify(appHook.json));
+    const appHookId = appHook.json.webhook.id as number;
+    const appKey = "rest-app-webhook-delete-replay-key-1";
+
+    const appDel1 = await restWithHeaders("DELETE", `/webhooks/${appHookId}.json`, { "idempotency-key": appKey }, undefined, appToken);
+    assert.equal(appDel1.status, 200, JSON.stringify(appDel1.json));
+    assert.deepEqual(appDel1.json, {});
+
+    const appDelReplay = await restWithHeaders("DELETE", `/webhooks/${appHookId}.json`, { "idempotency-key": appKey }, undefined, appToken);
+    assert.equal(appDelReplay.status, 200, JSON.stringify(appDelReplay.json));
+    assert.deepEqual(appDelReplay.json, {});
+
+    const appDelAfter = await restWithHeaders("DELETE", `/webhooks/${appHookId}.json`, {}, undefined, appToken);
+    assert.equal(appDelAfter.status, 404, JSON.stringify(appDelAfter.json));
+  });
 });
