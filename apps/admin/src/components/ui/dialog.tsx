@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
+import { DialogHeader as SharedDialogHeader, DialogFooter as SharedDialogFooter } from "@archwayai/ui/ui";
 import { X } from "lucide-react";
 import { cn } from "../../lib/cn.ts";
 import { Button } from "./button.tsx";
@@ -16,7 +17,7 @@ export function DialogOverlay({ className, ...props }: React.ComponentProps<type
   return (
     <DialogPrimitive.Overlay
       data-slot="dialog-overlay"
-      className={cn("fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px]", className)}
+      className={cn("fixed inset-0 z-50 bg-dialog-scrim", className)}
       {...props}
     />
   );
@@ -53,7 +54,7 @@ export function DialogContent({
         onOpenAutoFocus={noteOpener}
         onCloseAutoFocus={returnFocus}
         className={cn(
-          "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-lg)] border border-line bg-surface text-fg shadow-xl outline-none max-h-[85vh] overflow-y-auto",
+          "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-[30rem] p-0 wrap-anywhere -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-lg)] border border-line bg-surface text-fg shadow-xl outline-none max-h-[85vh] overflow-y-auto",
           className,
         )}
         {...props}
@@ -62,7 +63,7 @@ export function DialogContent({
         {showClose && (
           <DialogPrimitive.Close
             aria-label="Close"
-            className="absolute right-3 top-2.5 inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg focus-visible:ring-2 focus-visible:ring-focus cursor-pointer"
+            className="absolute right-1.5 top-1.5 inline-flex size-11 sm:right-3 sm:top-3.5 sm:size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg focus-visible:ring-2 focus-visible:ring-focus cursor-pointer"
           >
             <X className="size-4" aria-hidden />
           </DialogPrimitive.Close>
@@ -73,19 +74,29 @@ export function DialogContent({
 }
 
 export function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="dialog-header" className={cn("border-b border-line px-4 py-3 pr-10", className)} {...props} />;
+  return <SharedDialogHeader className={cn("gap-2 px-4 pt-4 pb-0 pr-14 sm:pr-12", className)} {...props} />;
 }
 
 export function DialogTitle({ className, ...props }: React.ComponentProps<typeof DialogPrimitive.Title>) {
-  return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-sm font-semibold text-fg", className)} {...props} />;
+  return <DialogPrimitive.Title data-slot="dialog-title" className={cn("text-lg leading-6 font-semibold text-fg", className)} {...props} />;
 }
 
 export function DialogDescription({ className, ...props }: React.ComponentProps<typeof DialogPrimitive.Description>) {
-  return <DialogPrimitive.Description data-slot="dialog-description" className={cn("mt-1 text-xs text-muted", className)} {...props} />;
+  return <DialogPrimitive.Description data-slot="dialog-description" className={cn("text-sm text-muted", className)} {...props} />;
 }
 
 export function DialogFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="dialog-footer" className={cn("flex justify-end gap-2 border-t border-line px-4 py-3", className)} {...props} />;
+  // Commerce forms pad their own bodies. Reset the shared bleed unless a nested footer cancels its form's padding.
+  return (
+    <SharedDialogFooter
+      className={cn(
+        "mx-0 mt-0 mb-0 px-4 [[data-slot=dialog-header]+&]:mt-4",
+        "max-sm:[&>:is(button,a)]:min-h-11 max-sm:[&>:is(button,a)]:max-w-full max-sm:[&>:is(button,a)]:whitespace-normal",
+        className,
+      )}
+      {...props}
+    />
+  );
 }
 
 export function ConfirmDialog({
@@ -110,11 +121,11 @@ export function ConfirmDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-sm">
-        <DialogHeader>
+        <DialogHeader className="sm:pl-6 sm:pt-6">
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
-        <DialogFooter>
+        <DialogFooter className="sm:px-6">
           <Button type="button" variant="secondary" disabled={busy} onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
