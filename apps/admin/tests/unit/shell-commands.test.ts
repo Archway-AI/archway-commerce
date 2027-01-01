@@ -31,7 +31,7 @@ test.each(["owner", "staff", "agent"] as const)("keeps creation shortcuts availa
     storeName: "Test store", storeAction: null, signOutAction: "/sign-out", children: null,
   };
   renderToStaticMarkup(createElement(AdminShell, props));
-  const search: Search = frame.mock.lastCall![0].search.onSearchApp;
+  const search: Search = frame.mock.lastCall![0].search.groups[0].onSearchApp;
   vi.stubGlobal("document", { querySelector: () => null });
   const signal = new AbortController().signal;
   const expected = ["Create order", "Add product", "Create discount", "Review pending approvals"];
@@ -54,7 +54,7 @@ function storeSearch(consoleSession: string | null, storeAction: AdminShellClien
   renderToStaticMarkup(createElement(AdminShell, props));
   vi.stubGlobal("document", { querySelector: () => null });
   vi.spyOn(commandSearch, "searchLiveRecords").mockResolvedValue([]);
-  return frame.mock.lastCall![0].search.onSearchApp;
+  return frame.mock.lastCall![0].search.groups[0].onSearchApp;
 }
 
 test("Console store switch opens the Account picker and leaves empty search unchanged", async () => {

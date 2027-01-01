@@ -376,7 +376,11 @@ function AdminShellFrame({
           {...(showStore ? { store: {
             kind: "fixed" as const, name: activeConsoleStore?.name ?? storeName, host: activeConsoleStore?.host ?? "archway",
           } } : {})}
-          search={{ label: "Search Commerce", shortcut: "⌘K", onSearchApp: search }}
+          search={{
+            label: "Search Commerce",
+            shortcut: "⌘K",
+            groups: [{ heading: "Commerce search · First 50 each for returns, transfers, pages and posts", onSearchApp: search }],
+          }}
           {...(pendingApprovalsCount !== undefined && pendingApprovalsCount > 0 ? { approvals: { href: PENDING_APPROVALS, count: pendingApprovalsCount } } : {})}
           account={{
             name: resolveAccountDisplayName(accountName),

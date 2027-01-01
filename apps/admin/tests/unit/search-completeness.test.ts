@@ -35,7 +35,7 @@ function palette(respond: (url: string) => Response | Promise<Response>, context
   };
   renderToStaticMarkup(createElement(AdminShell, props));
   vi.stubGlobal("document", { querySelector: () => element });
-  const run: (q: string, signal: AbortSignal) => Promise<Result[]> = frame.mock.lastCall![0].search.onSearchApp;
+  const run: (q: string, signal: AbortSignal) => Promise<Result[]> = frame.mock.lastCall![0].search.groups[0].onSearchApp;
   return { fetch, search: (q: string, signal = new AbortController().signal) => run(q, signal) };
 }
 
@@ -57,7 +57,27 @@ test("a failed read preserves valid rows in order and marks the first match with
   expect(fetch).toHaveBeenCalledWith("/api/admin/gift-cards?q=zzxz&first=5", options);
 });
 
-test("a filtered empty result is definitive, and short queries start no reads", async () => {
+test("explains the first-page limit without adding a result or repeating reads", async () => {
+  const returns = Array.from({ length: 50 }, (_, index) => ({ id: String(index), name: `zzfound ${index}` }));
+  const { fetch, search } = palette(() => Response.json({ ...empty, returns }));
+  const options = frame.mock.lastCall![0].search;
+  expect(options.label).toBe("Search Commerce");
+  expect(options.groups).toHaveLength(1);
+  expect(options.groups[0].heading).toBe("Commerce search · First 50 each for returns, transfers, pages and posts");
+  expect(options.onSearchApp).toBeUndefined();
+  expect(await search("zzabsent")).toEqual([]);
+  expect(fetch).toHaveBeenCalledTimes(9);
+  const matches = await search("zzfound");
+  expect(matches.map(row => row.id)).toEqual(["Returns:0", "Returns:1", "Returns:2", "Returns:3", "Returns:4"]);
+  expect(matches.every(row => !row.hint)).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(14);
+  const paths = fetch.mock.calls.map(([path]) => path);
+  for (const path of ["returns?first=50", "inventory/transfers?limit=50", "pages?first=50", "articles?first=50"]) {
+    expect(paths.filter(url => url === `/api/admin/${path}`)).toHaveLength(1);
+  }
+});
+
+test("a filtered empty result stays empty, and short queries start no reads", async () => {
   const { fetch, search } = palette(() => Response.json({
     ...empty, customers: [{ id: "1", redacted: true }], returns: [{ id: "2", name: "Other" }],
   }));
