@@ -102,7 +102,7 @@ To regenerate, run `pnpm db:privileges:write` as a PG18 cluster administrator. I
 
 A database-only fresh bootstrap took 13.388 seconds on 2026-12-28, measured with `performance.now()` around `bootstrapRuntimeDatabase` after creating an empty database, including migrations, loyalty, role setup and activation. The checkout was based on `9849096a5a9d76ae3edd39341f7db37e753a9abe` with this change in progress. The machine was an 8-vCPU Linux 6.12 x86_64 workbench running PostgreSQL 18.7 locally. Other database tests ran concurrently. This is one observation, not a full-stack benchmark; it excludes database creation, seed, build, network pulls and service readiness.
 
-Docker Compose full-stack cold and warm measurements remain open on a Docker host. Measure from the first build, pull or start through readiness and the tenant proof, using isolated empty volumes and uncached images for cold runs, then stopped services with the same initialized volumes and images for warm runs. Record cache and network state, versions, seed work, failures and raw paired runs. The quickstart has no full-stack timing baseline until these measurements are collected.
+A single measured run (`n=1`) of `./scripts/quickstart.sh --prebuilt` on Apple Silicon with `v0.1.0-beta.6` finished in 37.5 s (37.466 s wall clock), pulling cold `linux/arm64` GHCR images against a warm local `postgres:18` cache from an empty database volume through migrations, RLS bootstrap, `mock.shop` seeding, `scripts/runtime-proof.ts`, and owner key minting. Multi-run paired cold and warm distributions remain open; record cache and network state, versions, seed work, failures, and raw paired runs when adding them.
 
 ## Canonical `db/schema.sql` Snapshot
 
