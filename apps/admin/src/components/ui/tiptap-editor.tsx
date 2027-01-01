@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { Bold, Code2, Italic, Link2, List, ListOrdered, RemoveFormatting, Underline as UnderlineIcon } from "lucide-react";
@@ -97,6 +97,8 @@ export default function TiptapEditor({
     setLinkUrl("");
   }
 
+  const keepEditorFocus = (e: MouseEvent<HTMLButtonElement>) => e.preventDefault();
+
   const tbBtn = (active: boolean) =>
     cn(
       "inline-flex size-7 items-center justify-center rounded-[var(--radius-sm)] text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 cursor-pointer",
@@ -128,6 +130,7 @@ export default function TiptapEditor({
               aria-label="Bold"
               aria-pressed={editor?.isActive("bold") ?? false}
               disabled={sourceMode || !editor}
+              onMouseDown={keepEditorFocus}
               onClick={() => editor?.chain().focus().toggleBold().run()}
               className={tbBtn(editor?.isActive("bold") ?? false)}
             >
@@ -140,6 +143,7 @@ export default function TiptapEditor({
               aria-label="Italic"
               aria-pressed={editor?.isActive("italic") ?? false}
               disabled={sourceMode || !editor}
+              onMouseDown={keepEditorFocus}
               onClick={() => editor?.chain().focus().toggleItalic().run()}
               className={tbBtn(editor?.isActive("italic") ?? false)}
             >
@@ -152,6 +156,7 @@ export default function TiptapEditor({
               aria-label="Underline"
               aria-pressed={editor?.isActive("underline") ?? false}
               disabled={sourceMode || !editor}
+              onMouseDown={keepEditorFocus}
               onClick={() => editor?.chain().focus().toggleUnderline().run()}
               className={tbBtn(editor?.isActive("underline") ?? false)}
             >
@@ -165,6 +170,7 @@ export default function TiptapEditor({
               aria-label="Bullet list"
               aria-pressed={editor?.isActive("bulletList") ?? false}
               disabled={sourceMode || !editor}
+              onMouseDown={keepEditorFocus}
               onClick={() => editor?.chain().focus().toggleBulletList().run()}
               className={tbBtn(editor?.isActive("bulletList") ?? false)}
             >
@@ -177,6 +183,7 @@ export default function TiptapEditor({
               aria-label="Numbered list"
               aria-pressed={editor?.isActive("orderedList") ?? false}
               disabled={sourceMode || !editor}
+              onMouseDown={keepEditorFocus}
               onClick={() => editor?.chain().focus().toggleOrderedList().run()}
               className={tbBtn(editor?.isActive("orderedList") ?? false)}
             >
@@ -245,6 +252,7 @@ export default function TiptapEditor({
               type="button"
               aria-label="Clear formatting"
               disabled={sourceMode || !editor}
+              onMouseDown={keepEditorFocus}
               onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}
               className={tbBtn(false)}
             >

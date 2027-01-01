@@ -32,49 +32,50 @@ test.describe("ADMINPARITY4 Item 11: Orders > Abandoned checkouts", () => {
     expect(seedRes.status(), JSON.stringify(seeded)).toBe(200);
 
     await signIn(page, fx.keys.staff);
+    const main = page.getByRole("main");
     await page.goto("/abandoned-checkouts");
     await expect(page.getByRole("heading", { name: "Abandoned checkouts" })).toBeVisible();
-    await expect(page.getByText(seeded.unpaid.email)).toBeVisible();
-    await expect(page.getByText(seeded.stuck.email)).toBeVisible();
-    await expect(page.getByText(seeded.recovered.email)).toBeVisible();
+    await expect(main.getByText(seeded.unpaid.email)).toBeVisible();
+    await expect(main.getByText(seeded.stuck.email)).toBeVisible();
+    await expect(main.getByText(seeded.recovered.email)).toBeVisible();
     await shots(page, "item11-abandoned-list");
 
     // Filter to Recovered tab: shows recovered fixture with linked order, hides unpaid
-    await page.getByRole("tab", { name: "Recovered", exact: true }).click();
+    await main.getByRole("tab", { name: "Recovered", exact: true }).click();
     await expect(page).toHaveURL(/recovery_status=recovered/);
-    await expect(page.getByText(seeded.recovered.email)).toBeVisible();
-    await expect(page.getByText(`Order #${seeded.recovered.orderNumber}`)).toBeVisible();
-    await expect(page.getByText(seeded.unpaid.email)).toBeHidden();
+    await expect(main.getByText(seeded.recovered.email)).toBeVisible();
+    await expect(main.getByText(`Order #${seeded.recovered.orderNumber}`)).toBeVisible();
+    await expect(main.getByText(seeded.unpaid.email)).toBeHidden();
 
     // Open recovered checkout detail
-    await page.getByRole("link", { name: `#${seeded.recovered.id.slice(-8)}` }).click();
+    await main.getByRole("link", { name: `#${seeded.recovered.id.slice(-8)}` }).click();
     await expect(page).toHaveURL(new RegExp(`/abandoned-checkouts/${seeded.recovered.id}$`));
-    await expect(page.getByText("Recovered after reminder email")).toBeVisible();
-    await expect(page.getByRole("link", { name: "View order" })).toBeVisible();
+    await expect(main.getByText("Recovered after reminder email")).toBeVisible();
+    await expect(main.getByRole("link", { name: "View order" })).toBeVisible();
     await shots(page, "item11-abandoned-detail-recovered");
 
     // Open unpaid incomplete checkout detail and try recovery -> visible conflict error (not paid)
     await page.goto(`/abandoned-checkouts/${seeded.unpaid.id}`);
-    await expect(page.getByText("Not recovered")).toBeVisible();
-    await expect(page.getByTestId("recover-checkout-btn")).toBeVisible();
-    await page.getByTestId("recover-checkout-btn").click();
-    await expect(page.getByTestId("recovery-feedback")).toBeVisible();
-    await expect(page.getByTestId("recovery-feedback")).toHaveAttribute("role", "alert");
+    await expect(main.getByText("Not recovered")).toBeVisible();
+    await expect(main.getByTestId("recover-checkout-btn")).toBeVisible();
+    await main.getByTestId("recover-checkout-btn").click();
+    await expect(main.getByTestId("recovery-feedback")).toBeVisible();
+    await expect(main.getByTestId("recovery-feedback")).toHaveAttribute("role", "alert");
 
     // Open paid-but-webhook-missed checkout detail -> recover creates order with visible success feedback
     await page.goto(`/abandoned-checkouts/${seeded.stuck.id}`);
-    await expect(page.getByText("Not recovered")).toBeVisible();
+    await expect(main.getByText("Not recovered")).toBeVisible();
     await shots(page, "item11-abandoned-detail-incomplete");
-    await page.getByTestId("recover-checkout-btn").click();
-    const feedback = page.getByTestId("recovery-feedback");
+    await main.getByTestId("recover-checkout-btn").click();
+    const feedback = main.getByTestId("recovery-feedback");
     await expect(feedback).toBeVisible();
     await expect(feedback).toContainText(/Recovered paid session and created Order #\d+/);
-    await expect(page.getByRole("link", { name: "View order" })).toBeVisible();
+    await expect(main.getByRole("link", { name: "View order" })).toBeVisible();
     await shots(page, "item11-abandoned-detail-after-recover");
 
     // Reload: status persists as Recovered with no duplicate recovery button
     await page.reload();
-    await expect(page.getByText("Recovered from Stripe payment")).toBeVisible();
-    await expect(page.getByTestId("recover-checkout-btn")).toHaveCount(0);
+    await expect(main.getByText("Recovered from Stripe payment")).toBeVisible();
+    await expect(main.getByTestId("recover-checkout-btn")).toHaveCount(0);
   });
 });

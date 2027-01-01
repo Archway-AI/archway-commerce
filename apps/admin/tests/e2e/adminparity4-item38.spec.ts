@@ -20,7 +20,8 @@ async function shots(page: Page, slug: string) {
 test.describe("ADMINPARITY4 Item 38: Settings > Locations", () => {
   test("verifies Add location validation & offline fixture, large-list search/filters/display options, rejected detail edit, and deactivation confirmation", async ({ page }) => {
     const fx = loadFixture();
-    const locName = "Parity QA - Offline fulfillment - 20261211";
+    const tag = Math.random().toString(36).slice(2, 7);
+    const locName = `Parity QA - Offline fulfillment - ${tag}`;
 
     await signIn(page, fx.keys.owner);
     await page.goto("/settings/locations");
@@ -67,7 +68,7 @@ test.describe("ADMINPARITY4 Item 38: Settings > Locations", () => {
 
     // 4. Large-list discovery: search, fulfillment filter, display options (Status toggle), empty state
     const search = page.getByRole("searchbox", { name: "Search locations" });
-    await search.fill("Offline fulfillment");
+    await search.fill(`Offline fulfillment - ${tag}`);
     await expect(page.getByText(/Showing 1 of/i)).toBeVisible();
     await expect(page.getByRole("link", { name: new RegExp(locName) })).toBeVisible();
     await page.getByRole("button", { name: "Clear location search" }).click();

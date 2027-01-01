@@ -113,23 +113,43 @@ test.describe("Collections and store settings", () => {
     await page.getByRole("menuitem", { name: /^Title/ }).click();
     await expect(page).toHaveURL(/sort=title_desc/);
 
-    const readTitles = async () => page.locator("tbody tr td:nth-child(2) a").allTextContents();
+    const readTitles = async () => page.getByRole("main").locator("tbody tr td:nth-child(2) a").allTextContents();
+    const enginePage1 = await engine(request, fx.keys.owner, fx.orgId, "get", "/collections?first=20&sort=title_desc");
+    expect(enginePage1.status).toBe(200);
+    const expectedPage1 = (enginePage1.json.collections as { title: string }[]).map((c) => c.title);
+    const nextCursor = (enginePage1.json.pageInfo as { nextCursor: string | null } | undefined)?.nextCursor;
+    expect(nextCursor).toBeTruthy();
+
     const page1 = await readTitles();
     expect(page1.length).toBe(20);
     expect(page1[0]).toContain(`Zzz Beacon Past Page One ${tag}`);
-    for (let i = 1; i < page1.length; i++) {
-      expect(page1[i - 1]!.toLowerCase() >= page1[i]!.toLowerCase()).toBe(true);
-    }
+    expect(page1).toEqual(expectedPage1);
 
     await captureModes(page, "02-collections-sorted-21plus");
 
-    // Move to page 2 -> sort=title_desc preserved and continues monotonically
+    // Move to page 2 -> sort=title_desc preserved and matches the engine's exact sorted pagination
     await page.getByRole("link", { name: /Next/i }).click();
     await expect(page).toHaveURL(/sort=title_desc/);
     await expect(page).toHaveURL(/cursor=/);
+    const enginePage2 = await engine(request, fx.keys.owner, fx.orgId, "get", `/collections?first=20&sort=title_desc&after=${encodeURIComponent(nextCursor!)}`);
+    expect(enginePage2.status).toBe(200);
+    const expectedPage2 = (enginePage2.json.collections as { title: string }[]).map((c) => c.title);
+
     const page2 = await readTitles();
     expect(page2.length).toBeGreaterThanOrEqual(2);
-    expect(page1.at(-1)!.toLowerCase() >= page2[0]!.toLowerCase()).toBe(true);
+    expect(page2).toEqual(expectedPage2);
+
+    // Every synthetic collection starts with a distinct uppercase ASCII letter (A..X, Z), so descending order across them is collation-invariant.
+    const syntheticAcrossPages = [...page1, ...page2].filter((t) => t.endsWith(tag));
+    const page2Cursor = (enginePage2.json.pageInfo as { nextCursor: string | null } | undefined)?.nextCursor ?? null;
+    if (page2Cursor === null) {
+      expect(syntheticAcrossPages.length).toBe(22);
+    } else {
+      expect(syntheticAcrossPages.length).toBeGreaterThanOrEqual(20);
+    }
+    for (let i = 1; i < syntheticAcrossPages.length; i++) {
+      expect(syntheticAcrossPages[i - 1]!.charCodeAt(0)).toBeGreaterThan(syntheticAcrossPages[i]!.charCodeAt(0));
+    }
 
     // Status tab (Scheduled) preserves sort
     await page.getByRole("tab", { name: "Scheduled" }).click();
