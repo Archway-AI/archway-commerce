@@ -1,7 +1,7 @@
 "use client";
 
 // Group refund lines by fulfillment status. Staff can refund shipping and add a private reason.
-// POST /orders/:id/refunds/suggest supplies the amounts per payment for the confirmation dialog.
+// POST /orders/:id/refunds/suggest receives the exact restockType and locationId that submission will send.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { GovernedFeedback, callAdminApi } from "../../../../../components/governed-notice.tsx";
@@ -13,9 +13,12 @@ import type { Held } from "../../../../../lib/held-request.ts";
 import { extractReplacementGiftCard, replacementGiftCardId } from "../../../../../lib/shown-once.ts";
 import {
   applyQuoteResponse,
+  buildRefundLineItems,
+  buildSuggestBody,
   canConfirmRefund,
   gatewayLabel,
   isQuoteFresh,
+  maxSelectableForCardLine,
   refundBody,
   refundCards,
   restockLock,
@@ -53,6 +56,13 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
 }) {
   const router = useRouter();
   const cards = useMemo(() => refundCards(lines), [lines]);
+  const splitLineIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of cards) {
+      for (const l of c.lines) counts.set(l.id, (counts.get(l.id) ?? 0) + 1);
+    }
+    return new Set([...counts.entries()].filter(([, count]) => count > 1).map(([id]) => id));
+  }, [cards]);
   const [quantities, setQuantities] = useState<Record<string, number>>({});
   const [restock, setRestock] = useState<Record<CardStatus, boolean>>({ unfulfilled: !cancelled, fulfilled: true });
   const [restockLocationId, setRestockLocationId] = useState("");
@@ -62,7 +72,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   const [notify, setNotify] = useState(true);
   const [suggested, setSuggested] = useState<Suggested["suggestedRefund"] | null>(null);
   const [tenders, setTenders] = useState<Tender[]>([]);
-  const [confirming, setConfirming] = useState(false);
+  const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
   const [quoteRetry, setQuoteRetry] = useState(0);
   const quoteNonceRef = useRef(0);
@@ -74,24 +84,39 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
   const { feedback, setFeedback, startOver, busy, run, refuse, unsettled } = useGovernedAction([{ keyPrefix, subject: "the refund", outcomeShown: tooLarge }]);
   const money = useCallback((minor: string | number) => formatMoney(minor, currency), [currency]);
 
-  const picks = cards.flatMap((c) => c.lines.map((l) => ({ lineId: l.id, quantity: quantities[l.id] ?? 0, status: c.status, restock: restock[c.status] && !restockLock(c.status, cancelled) })));
+  const picks = cards.flatMap((c) => {
+    const locked = restockLock(c.status, cancelled, c.lines) !== null;
+    return c.lines.map((l) => ({
+      lineId: l.id,
+      productTitle: l.productTitle,
+      refundableMax: l.refundableMax,
+      quantity: quantities[l.selectionKey] ?? 0,
+      status: c.status,
+      restock: restock[c.status] && !locked && l.restockableMax > 0,
+    }));
+  });
   const picked = picks.filter((p) => p.quantity > 0);
   const shippingMinor = refundShipping && shippingInput.trim() ? inputToMinor(shippingInput, currency) : 0;
-  const key = JSON.stringify([picked.map((p) => [p.lineId, p.quantity]), refundShipping ? shippingMinor : null]);
+  const builtLines = buildRefundLineItems(picks, restockLocationId);
+  const splitDispositionError = builtLines.ok ? null : builtLines.splitDispositionError;
+  const suggestBody = builtLines.ok
+    ? buildSuggestBody({ items: builtLines.items, shippingMinor: refundShipping ? shippingMinor : null })
+    : null;
+  const key = suggestBody
+    ? JSON.stringify([suggestBody, restock.unfulfilled, restock.fulfilled, restockLocationId])
+    : `conflict:${splitDispositionError}`;
   const [quote, setQuote] = useState<RefundQuoteState>(() => ({ status: "loading", key, nonce: 0 }));
 
-  // Ask the engine what the picked items and shipping come to, and how that splits across the order's payments.
+  // Ask the engine what the picked items, restock dispositions, location and shipping come to.
   // A monotonic nonce plus the serialized selection key ensures stale or out-of-order quotes never enable Confirm.
   useEffect(() => {
     let live = true;
     const nonce = quoteNonceRef.current + 1;
     quoteNonceRef.current = nonce;
-    setQuote({ status: "loading", key, nonce });
-    setConfirming(false);
-    const [items, shipping] = JSON.parse(key) as [[string, number][], number | null];
+    if (!suggestBody) return () => { live = false; };
     callAdminApi<Suggested>(`/orders/${orderId}/refunds/suggest`, {
       method: "POST",
-      body: { refundLineItems: items.map(([lineItemId, quantity]) => ({ lineItemId, quantity, restockType: "NO_RESTOCK" })), ...(shipping !== null ? { shipping: { amountMinor: shipping } } : {}) },
+      body: suggestBody,
     }).then((res) => {
       if (!live || nonce !== quoteNonceRef.current) return;
       const nextState = applyQuoteResponse(
@@ -112,7 +137,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
       const s = res.data!.suggestedRefund;
       setFeedback(null);
       setSuggested(s);
-      if (shipping === null && !shippingInput) setShippingInput(minorToInput(s.shipping.maximumRefundableMinor, currency));
+      if (!refundShipping && !shippingInput) setShippingInput(minorToInput(s.shipping.maximumRefundableMinor, currency));
       setTenders(s.suggestedTransactions.length
         ? s.suggestedTransactions.map((t) => ({ gateway: t.gateway, input: minorToInput(t.amountMinor, currency), maxMinor: Number(t.maximumRefundableMinor) }))
         : [{ gateway: "", input: minorToInput(0, currency), maxMinor: refundableMinor }]);
@@ -123,31 +148,31 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, orderId, currency, quoteRetry]);
 
-  const quoteFresh = isQuoteFresh(quote, key);
-  const recalculating = quote.status === "loading" || quote.key !== key;
-  const quoteFailed = quote.status === "error" && quote.key === key;
+  const quoteFresh = !splitDispositionError && isQuoteFresh(quote, key);
+  const recalculating = !splitDispositionError && (quote.status === "loading" || quote.key !== key);
+  const quoteFailed = !splitDispositionError && quote.status === "error" && quote.key === key;
   const amounts = tenders.map((t) => ({ gateway: t.gateway, amountMinor: t.input.trim() ? inputToMinor(t.input, currency) : 0 }));
   const totalMinor = amounts.reduce((s, t) => s + (Number.isSafeInteger(t.amountMinor) ? t.amountMinor : 0), 0);
   const over = tenders.some((t, i) => (amounts[i]?.amountMinor ?? 0) > t.maxMinor);
   const short = quoteFresh && suggested !== null && Number(suggested.amountMinor) > 0 && totalMinor < Number(suggested.amountMinor);
   const itemCount = picked.reduce((s, p) => s + p.quantity, 0);
-  const canRefund = canConfirmRefund({ busy, totalMinor, over, unsettled, quote, currentKey: key });
+  const canRefund = canConfirmRefund({ busy, totalMinor, over, unsettled, quote, currentKey: key, splitDispositionError });
 
   async function submit() {
-    if (!isQuoteFresh(quote, key)) {
-      setConfirming(false);
+    if (splitDispositionError || !isQuoteFresh(quote, key)) {
+      setConfirmingKey(null);
       return;
     }
     let body;
     try { body = refundBody({ picks, restockLocationId, shippingMinor, reason, notify, transactions: amounts }); } catch (e) {
-      setConfirming(false);
+      setConfirmingKey(null);
       return refuse((e as Error).message);
     }
     const result = await run({
       keyPrefix, fingerprint: JSON.stringify(body), subject: "the refund", noun: "order", ok: null,
-      call: (key) => callAdminApi(`/orders/${orderId}/refunds`, { method: "POST", body, idempotencyKey: key }),
+      call: (idempotencyKey) => callAdminApi(`/orders/${orderId}/refunds`, { method: "POST", body, idempotencyKey }),
     });
-    setConfirming(false);
+    setConfirmingKey(null);
     if (!result) return;
     // A refund that funded a replacement gift card answers with its code once (201, or 409 when another leg failed): show it before anything else.
     const done = result.outcome.kind === "done";
@@ -177,59 +202,70 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
       {itemsFenced && <p role="status" data-testid="items-fenced" className="mt-2 rounded-[var(--radius-md)] border border-line bg-surface p-3 text-sm text-fg">{itemsFenced}</p>}
       <div className="mt-4 grid gap-6 lg:grid-cols-3">
         <div className="space-y-6 lg:col-span-2">
-          {cards.map((card) => (
-            <Card key={card.status} title={CARD_TITLE[card.status]}>
-              <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
-                <table className="w-full border-collapse text-left text-sm">
-                  <thead>
-                    <tr className="border-b border-line text-xs text-muted">
-                      <th className="min-w-40 pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Price</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 text-right">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {card.lines.map((l) => {
-                      const q = quantities[l.id] ?? 0;
-                      return (
-                        <tr key={l.id}>
-                          <td className="py-2.5 pr-4">
-                            <p className="font-medium text-fg">{l.productTitle}</p>
-                            {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
-                            {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
-                          </td>
-                          <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
-                          <td className="py-2.5 pr-4 text-right whitespace-nowrap">
-                            <input
-                              type="number" min={0} max={l.max} value={q} aria-label={`Quantity of ${l.productTitle} to refund`} className={`${field} w-16 text-right`}
-                              onChange={(e) => { const n = Math.trunc(Number(e.target.value)); setQuantities({ ...quantities, [l.id]: Number.isFinite(n) ? Math.min(l.max, Math.max(0, n)) : 0 }); }}
-                            />
-                            <span className="ml-1 text-xs text-muted">/ {l.max}</span>
-                          </td>
-                          <td className="whitespace-nowrap py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              <label className="mt-3 flex items-center gap-2 text-sm text-fg">
-                <input
-                  type="checkbox" checked={restock[card.status] && !restockLock(card.status, cancelled)} disabled={restockLock(card.status, cancelled) !== null}
-                  aria-describedby={restockLock(card.status, cancelled) ? `restock-locked-${card.status}` : undefined}
-                  onChange={(e) => setRestock({ ...restock, [card.status]: e.target.checked })}
-                />
-                Restock items
-              </label>
-              {restockLock(card.status, cancelled) && <p id={`restock-locked-${card.status}`} className="mt-1 text-xs text-muted">{restockLock(card.status, cancelled)}</p>}
-              {card.status === "fulfilled" && restock.fulfilled && locations.length > 0 && (
-                <label className="mt-2 block text-xs text-muted">Restock location
-                  <NativeSelect className={`${field} mt-1 block`} value={restockLocationId} onChange={(e) => setRestockLocationId(e.target.value)}>
-                    <option value="">Default location</option>
-                    {locations.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-                  </NativeSelect>
+          {cards.map((card) => {
+            const cardLock = restockLock(card.status, cancelled, card.lines);
+            return (
+              <Card key={card.status} title={CARD_TITLE[card.status]}>
+                <div className="relative min-w-0 max-w-full overflow-x-auto [contain:inline-size]">
+                  <table className="w-full border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-line text-xs text-muted">
+                        <th className="min-w-40 pb-2 pr-4">Product</th><th className="pb-2 pr-4 text-right">Price</th><th className="pb-2 pr-4 text-right">Quantity</th><th className="pb-2 text-right">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {card.lines.map((l) => {
+                        const q = quantities[l.selectionKey] ?? 0;
+                        const effectiveMax = maxSelectableForCardLine(l, card.status, quantities);
+                        const label = splitLineIds.has(l.id)
+                          ? `Quantity of ${l.productTitle} to refund (${card.status})`
+                          : `Quantity of ${l.productTitle} to refund`;
+                        return (
+                          <tr key={l.selectionKey}>
+                            <td className="py-2.5 pr-4">
+                              <p className="font-medium text-fg">{l.productTitle}</p>
+                              {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
+                              {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
+                            </td>
+                            <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
+                            <td className="py-2.5 pr-4 text-right whitespace-nowrap">
+                              <input
+                                type="number" min={0} max={effectiveMax} value={q} aria-label={label} className={`${field} w-16 text-right`}
+                                onChange={(e) => {
+                                  const n = Math.trunc(Number(e.target.value));
+                                  const clamped = Number.isFinite(n) ? Math.min(effectiveMax, Math.max(0, n)) : 0;
+                                  setQuantities({ ...quantities, [l.selectionKey]: clamped });
+                                }}
+                              />
+                              <span className="ml-1 text-xs text-muted">/ {effectiveMax}</span>
+                            </td>
+                            <td className="whitespace-nowrap py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <label className="mt-3 flex items-center gap-2 text-sm text-fg">
+                  <input
+                    type="checkbox" checked={restock[card.status] && !cardLock} disabled={cardLock !== null}
+                    aria-describedby={cardLock ? `restock-locked-${card.status}` : undefined}
+                    onChange={(e) => setRestock({ ...restock, [card.status]: e.target.checked })}
+                  />
+                  Restock items
                 </label>
-              )}
-            </Card>
-          ))}
+                {cardLock && <p id={`restock-locked-${card.status}`} className="mt-1 text-xs text-muted">{cardLock}</p>}
+                {card.status === "fulfilled" && restock.fulfilled && !cardLock && locations.length > 0 && (
+                  <label className="mt-2 block text-xs text-muted">Restock location
+                    <NativeSelect className={`${field} mt-1 block`} value={restockLocationId} onChange={(e) => setRestockLocationId(e.target.value)}>
+                      <option value="">Default location</option>
+                      {locations.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                    </NativeSelect>
+                  </label>
+                )}
+              </Card>
+            );
+          })}
 
           <Card title="Refund shipping">
             <label className="flex items-center gap-2 text-sm text-fg">
@@ -278,6 +314,11 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                   </label>
                 ))}
               </div>
+              {splitDispositionError && (
+                <div role="alert" data-testid="refund-split-disposition-error" className="rounded-[var(--radius-md)] border border-danger/40 bg-danger/5 px-2.5 py-2 text-xs text-danger">
+                  {splitDispositionError}
+                </div>
+              )}
               {recalculating && (
                 <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-xs text-muted">
                   Recalculating refund quote for the current selection…
@@ -286,7 +327,14 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
               {quoteFailed && (
                 <div role="alert" data-testid="refund-quote-error" className="space-y-1.5 rounded-[var(--radius-md)] border border-danger/40 bg-danger/5 px-2.5 py-2 text-xs text-danger">
                   <p>Refund quote could not be calculated. Confirmation is blocked until the quote updates.</p>
-                  <button type="button" className={button} onClick={() => setQuoteRetry((n) => n + 1)}>
+                  <button
+                    type="button"
+                    className={button}
+                    onClick={() => {
+                      setQuote({ status: "loading", key, nonce: quoteNonceRef.current + 1 });
+                      setQuoteRetry((n) => n + 1);
+                    }}
+                  >
                     Retry quote
                   </button>
                 </div>
@@ -299,7 +347,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                 className={`${primary} w-full`}
                 disabled={!canRefund}
                 data-archway-action="cm.payment.refund"
-                onClick={() => setConfirming(true)}
+                onClick={() => setConfirmingKey(key)}
               >
                 {recalculating ? "Recalculating…" : `Refund ${money(totalMinor)}`}
               </button>
@@ -309,8 +357,8 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
       </div>
 
       <ConfirmDialog
-        open={confirming && quoteFresh}
-        onOpenChange={setConfirming}
+        open={confirmingKey === key && quoteFresh}
+        onOpenChange={(open) => setConfirmingKey(open ? key : null)}
         title="Confirm refund"
         description={`Refund ${money(totalMinor)} to ${tenders.filter((_, i) => (amounts[i]?.amountMinor ?? 0) > 0).map((t) => (t.gateway ? gatewayLabel(t.gateway) : "the original payment")).join(" and ")} for order #${orderNumber}.`}
         confirmLabel={`Refund ${money(totalMinor)}`}
