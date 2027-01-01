@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../../../../../components/page.tsx";
 import { EmptyState, StatCard, StatusBadge } from "../../../../../components/ui.tsx";
@@ -71,6 +71,9 @@ export function ReconciliationQueue({
 }) {
   const router = useRouter();
   const [items, setItems] = useState<ReconciliationItem[]>(initialItems);
+  const itemsRef = useRef<ReconciliationItem[]>(initialItems);
+  itemsRef.current = items;
+  const queueEpochRef = useRef(0);
   const [counts, setCounts] = useState<ReconciliationCounts>(() =>
     normalizeReconciliationCounts(initialItems, initialCounts),
   );
@@ -143,16 +146,19 @@ export function ReconciliationQueue({
   }
 
   async function handleLoadMore() {
-    if (!nextCursor || loadingMore) return;
+    if (!nextCursor || loadingMore || refreshing || submitting) return;
+    const epoch = queueEpochRef.current;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
       const result = await fetchReconciliationPage({ cursor: nextCursor });
+      if (epoch !== queueEpochRef.current) return;
       if (!result.ok) {
         setLoadMoreError(result.error);
         return;
       }
-      const merged = mergeReconciliationPages(items, result.data.items);
+      const merged = mergeReconciliationPages(itemsRef.current, result.data.items);
+      itemsRef.current = merged;
       setItems(merged);
       setCounts(normalizeReconciliationCounts(merged, result.data.counts));
       setNextCursor(result.data.nextCursor ?? null);
@@ -170,6 +176,7 @@ export function ReconciliationQueue({
     nextCursor?: string | null;
     workerHealth?: ReconciliationWorkerHealth | null;
   }) {
+    itemsRef.current = next.items;
     setItems(next.items);
     setCounts(next.counts);
     setNextCursor(next.nextCursor ?? null);
@@ -179,11 +186,13 @@ export function ReconciliationQueue({
   }
 
   async function handleRefreshQueue() {
-    if (refreshing) return;
+    if (refreshing || submitting) return;
+    const epoch = ++queueEpochRef.current;
     setRefreshing(true);
     setRefreshError(null);
     try {
       const refreshed = await fetchReconciliationQueue();
+      if (epoch !== queueEpochRef.current) return;
       if (!refreshed.ok) {
         setRefreshError(refreshed.error);
         return;
@@ -200,8 +209,9 @@ export function ReconciliationQueue({
     resolution: ResolveReconciliationResponse;
     fallbackItem: ReconciliationItem;
   }) {
+    const epoch = ++queueEpochRef.current;
     const refreshed = await fetchReconciliationQueue();
-    if (!refreshed.ok) return;
+    if (epoch !== queueEpochRef.current || !refreshed.ok) return;
     applyQueueSnapshot(reconcileRefreshedQueue(refreshed.data, pendingOp, pendingReceipts));
   }
 
@@ -232,12 +242,14 @@ export function ReconciliationQueue({
         return;
       }
 
+      queueEpochRef.current += 1;
       if (isResolutionFullyResolved(result.data)) {
-        const nextItems = items.filter((it) => it.operationId !== activeItem.operationId);
+        const nextItems = itemsRef.current.filter((it) => it.operationId !== activeItem.operationId);
+        itemsRef.current = nextItems;
         setItems(nextItems);
-        setCounts(
+        setCounts((prev) =>
           nextCursor
-            ? decrementReconciliationCounts(counts, activeItem)
+            ? decrementReconciliationCounts(prev, activeItem)
             : recomputeReconciliationCounts(nextItems),
         );
         setReceipts((prev) => [result.data, ...prev.filter((r) => r.operationId !== result.data.operationId)]);
@@ -245,11 +257,12 @@ export function ReconciliationQueue({
         router.refresh();
       } else {
         const updatedItem = applyPendingResolutionToItem(activeItem, result.data);
-        const nextItems = items.map((it) => (it.operationId === activeItem.operationId ? updatedItem : it));
+        const nextItems = itemsRef.current.map((it) => (it.operationId === activeItem.operationId ? updatedItem : it));
+        itemsRef.current = nextItems;
         setItems(nextItems);
-        setCounts(
+        setCounts((prev) =>
           nextCursor
-            ? transitionReconciliationCounts(counts, activeItem, updatedItem)
+            ? transitionReconciliationCounts(prev, activeItem, updatedItem)
             : recomputeReconciliationCounts(nextItems),
         );
         setReceipts((prev) => [result.data, ...prev.filter((r) => r.operationId !== result.data.operationId)]);
@@ -633,7 +646,7 @@ export function ReconciliationQueue({
             <button
               type="button"
               data-testid="reconciliation-load-more"
-              disabled={loadingMore}
+              disabled={loadingMore || refreshing || submitting}
               onClick={() => void handleLoadMore()}
               className={BUTTON_SECONDARY}
             >

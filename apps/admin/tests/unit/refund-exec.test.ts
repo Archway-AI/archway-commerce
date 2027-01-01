@@ -1659,4 +1659,107 @@ describe("P1-4 authoritative multi-leg approval recovery (>16 legs, missing expe
     expect(recFailPartial.status).toBe("failed");
     expect(recFailPartial.approvalTerminal).toBe(true);
   });
+
+  it("Copilot M5 & M6: strips envelope-only requestId using approval outcome refundIds (without refundPlan) and in executeCoordinatedRefund plan expansion", async () => {
+    const reqId = "apr-envelope-gc-only";
+    const legacyReceipt = {
+      legId: "return" as const,
+      label: "Step 1: Return fulfilled items",
+      idempotencyKey: "refund-env-gc:return",
+      status: "pending_approval" as const,
+      providerStatus: "pending_approval",
+      refundId: reqId,
+      refundIds: [reqId],
+      requestId: reqId,
+      approvalStatus: "pending" as const,
+      approvalTerminal: false,
+      amountMinor: 2500,
+      error: "Waiting for approval",
+      replacementCard: null,
+    };
+    const approvalWithOutcomeLegs: OrderApprovalRef = {
+      id: reqId,
+      action: "cm.payment.refund",
+      status: "executed",
+      reason: "Gift-card only refund",
+      params: { idOrNumber: "ord-env-gc", amountMinor: 2500 },
+      outcome: {
+        ok: true,
+        detail: {
+          status: 201,
+          body: {
+            refund: { id: reqId, status: "succeeded" },
+            refundIds: ["gc_entry_env_1", "repl_rf_env_1"],
+            legs: [
+              { refundId: "gc_entry_env_1", provider: "gift_card", status: "succeeded", amountMinor: "1500" },
+              { refundId: "repl_rf_env_1", provider: "replacement_gift_card", status: "succeeded", amountMinor: "1000" },
+            ],
+          },
+        },
+      },
+    };
+    const orderRefunds = [
+      { id: "gc_entry_env_1", status: "succeeded", amountMinor: "1500" },
+      { id: "repl_rf_env_1", status: "succeeded", amountMinor: "1000" },
+    ];
+    // M5: refundPlans omitted -> outcomeInfo.refundIds excludes nonexistent envelope reqId so settlement succeeds!
+    const reconciled = reconcileApprovalReceipt(legacyReceipt, approvalWithOutcomeLegs, orderRefunds);
+    expect(reconciled.status).toBe("succeeded");
+    expect(reconciled.refundIds).toEqual(["gc_entry_env_1", "repl_rf_env_1"]);
+
+    // M6: executeCoordinatedRefund restoring a legacy envelope-only pending_provider receipt expands against refundPlans
+    // without retaining nonexistent reqId, allowing Step 2 to proceed once both actual legs succeeded!
+    const legs = buildTwoLegRequests("coord-env-gc");
+    const step2Keys: string[] = [];
+    const coordRes = await executeCoordinatedRefund({
+      baseKey: "coord-env-gc",
+      legs,
+      priorReceipts: [
+        {
+          legId: "return",
+          label: legs[0]!.label,
+          idempotencyKey: legs[0]!.idempotencyKey,
+          status: "pending_provider",
+          providerStatus: "pending",
+          refundId: reqId,
+          refundIds: [reqId],
+          requestId: reqId,
+          amountMinor: legs[0]!.amountMinor,
+          error: null,
+          replacementCard: null,
+        },
+      ],
+      checkRefundIdsStatus: async () => ({
+        status: "settled",
+        refunds: orderRefunds,
+        refundPlans: [
+          {
+            requestId: reqId,
+            refundIds: ["gc_entry_env_1", "repl_rf_env_1"],
+            legs: [
+              { refundId: "gc_entry_env_1", provider: "gift_card", status: "succeeded", amountMinor: "1500" },
+              { refundId: "repl_rf_env_1", provider: "replacement_gift_card", status: "succeeded", amountMinor: "1000" },
+            ],
+          },
+        ],
+      }),
+      call: async (_body, idempotencyKey) => {
+        step2Keys.push(idempotencyKey);
+        return {
+          ok: true,
+          status: 201,
+          pending: null,
+          error: null,
+          requestId: "req-step2-done",
+          data: {
+            refund: { id: "rf_step2_done", status: "succeeded" },
+            refundIds: ["rf_step2_done"],
+            legs: [{ refundId: "rf_step2_done", provider: "stripe", status: "succeeded", amountMinor: "1000" }],
+          },
+        };
+      },
+    });
+    expect(coordRes.status).toBe("completed");
+    expect(step2Keys).toEqual([legs[1]!.idempotencyKey]);
+  });
 });

@@ -4262,7 +4262,8 @@ test("PG18: P0-4 manual capture and void reconciliation enforces strict terminal
   })).status, 409);
   assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, voidPaidCase.order.id)))[0].financialStatus, "authorized");
 
-  // mark_failed on order_void when provider is paid SUCCEEDS (capture beat void -> void failed) and retires paired void op!
+  // mark_failed on order_void when provider is paid SUCCEEDS (capture beat void -> void failed),
+  // retires paired void op, AND reconciles the paid capture locally (order becomes paid with capture tx)!
   const voidPaidFailRes = await f.requestRecon(f.shopA.orgId, `/${voidPaidOrderOpId}/resolve`, {
     method: "POST",
     token: f.ownerAKey,
@@ -4275,6 +4276,16 @@ test("PG18: P0-4 manual capture and void reconciliation enforces strict terminal
   assert.equal(voidPaidFailRes.json?.resolved, true);
   assert.equal(voidPaidFailRes.json?.providerStatus, "paid");
   assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, voidPaidProvOp.operationKey)))[0].state, "refused");
+  const [voidPaidOrderAfter] = await f.adminDb.select().from(orders).where(eq(orders.id, voidPaidCase.order.id));
+  assert.equal(voidPaidOrderAfter.financialStatus, "paid");
+  assert.equal(voidPaidOrderAfter.capturedMinor, 2500n);
+  const voidPaidCapTxs = await f.adminDb.select().from(paymentTransactions).where(and(
+    eq(paymentTransactions.orgId, f.shopA.orgId),
+    eq(paymentTransactions.orderId, voidPaidCase.order.id),
+    eq(paymentTransactions.kind, "capture"),
+    eq(paymentTransactions.status, "succeeded"),
+  ));
+  assert.equal(voidPaidCapTxs.length, 1);
 
   // Now real void case: provider transitions to "voided"!
   const [levelBeforeVoid] = await f.adminDb.select().from(inventoryLevels).where(and(
@@ -4580,6 +4591,53 @@ test("PG18: P0-4 manual capture and void reconciliation enforces strict terminal
     merchantAccountId: f.btRoute.merchantAccountId,
     operationKey: failAuthOrderOp.operationKey,
   });
+
+  // Copilot H1: active lease on paired capture op MUST block mark_failed with 409 (neither row retired)!
+  await f.adminDb.update(providerOperations).set({
+    state: "sent",
+    leaseUntil: new Date(Date.now() + 300_000),
+  }).where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, failAuthProvOp.operationKey)));
+  const activeLeaseReject = await f.requestRecon(f.shopA.orgId, `/${failAuthOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing while paired capture lease is live" }),
+  });
+  assert.equal(activeLeaseReject.status, 409, activeLeaseReject.text);
+  assert.match(activeLeaseReject.text, /active lease/i);
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, failAuthOrderOp.operationKey)))[0].state, "unknown");
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, failAuthProvOp.operationKey)))[0].state, "sent");
+
+  // Restore expired lease, then simulate attempt fence bump during provider lookup -> MUST reject 409!
+  await f.adminDb.update(providerOperations).set({
+    state: "unknown",
+    leaseUntil: null,
+  }).where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, failAuthProvOp.operationKey)));
+  const origRetrieve = f.btGateway.retrievePayment.bind(f.btGateway);
+  let bumpedFence = false;
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, {
+    ...f.btGateway,
+    retrievePayment: async (id: string, opts: Parameters<PaymentGatewayPort["retrievePayment"]>[1]) => {
+      const res = await origRetrieve(id, opts);
+      if (!bumpedFence) {
+        bumpedFence = true;
+        await f.adminDb.update(providerOperations).set({ attemptFence: failAuthProvOp.attemptFence + 1 })
+          .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, failAuthProvOp.operationKey)));
+      }
+      return res;
+    },
+  } as unknown as PaymentGatewayPort);
+  const fenceBumpReject = await f.requestRecon(f.shopA.orgId, `/${failAuthOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing after attempt fence moved during lookup" }),
+  });
+  f.registerGatewayOverride(f.btRoute.merchantAccountId, null);
+  assert.equal(fenceBumpReject.status, 409, fenceBumpReject.text);
+  assert.match(fenceBumpReject.text, /attempt changed/i);
+  assert.equal((await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, failAuthOrderOp.operationKey)))[0].state, "unknown");
+
   const markFailAuthRes = await f.requestRecon(f.shopA.orgId, `/${failAuthOpId}/resolve`, {
     method: "POST",
     token: f.ownerAKey,

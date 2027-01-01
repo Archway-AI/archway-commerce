@@ -1127,8 +1127,11 @@ function resolveApprovalRefundSettlement(args: {
     ...(args.refundPlan?.refundIds ?? []),
     ...planLegs.map((leg) => leg.refundId),
   ]);
+  const authoritativeLegIds = planIds.length > 0 ? planIds : outcomeInfo.refundIds;
   const envelopeOnlyRequestId =
-    planIds.length > 0 && !planIds.includes(args.requestId) ? args.requestId : null;
+    authoritativeLegIds.length > 0 && !authoritativeLegIds.includes(args.requestId)
+      ? args.requestId
+      : null;
 
   const declaredExpectedIds = uniqueNonEmptyStrings([
     ...(args.knownRefundIds ?? []),
@@ -1967,8 +1970,15 @@ export async function executeCoordinatedRefund(args: {
               ...plan.refundIds,
               ...(plan.legs?.map((leg) => leg.refundId) ?? []),
             ]);
+            const envelopeOnlyRequestId =
+              planIds.length > 0 && !planIds.includes(current.requestId)
+                ? current.requestId
+                : null;
             const expandedIds = planIds.length > 0
-              ? uniqueNonEmptyStrings([...idsToCheck, ...planIds])
+              ? uniqueNonEmptyStrings([
+                  ...idsToCheck.filter((id) => id !== envelopeOnlyRequestId),
+                  ...planIds,
+                ])
               : effectiveIds;
             checked = lookupOrderRefundStatus(latestOrderRefunds, expandedIds);
           }

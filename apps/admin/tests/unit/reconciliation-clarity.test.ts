@@ -26,6 +26,11 @@ const hooks = vi.hoisted(() => {
       if (!(i in slots)) slots[i] = typeof initial === "function" ? (initial as () => unknown)() : initial;
       return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? (next as (v: unknown) => unknown)(slots[i]) : next; }];
     },
+    useRef(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { current: initial };
+      return slots[i] as { current: unknown };
+    },
   };
 });
 
@@ -34,6 +39,7 @@ vi.mock("react", async (original) => {
   return {
     ...actual,
     useState: (initial: unknown) => (hooks.active ? hooks.useState(initial) : actual.useState(initial)),
+    useRef: (initial: unknown) => (hooks.active ? hooks.useRef(initial) : actual.useRef(initial)),
     useMemo: (make: () => unknown, deps: unknown[]) => (hooks.active ? make() : actual.useMemo(make, deps)),
   };
 });
@@ -806,5 +812,73 @@ describe("Reconciliation queue merchant clarity, worker health, and cursor pagin
     const resolvedBanner = elements(tree).find((el) => el.props["data-testid"] === "reconciliation-resolved-receipts");
     expect(resolvedBanner).toBeDefined();
     expect(elements(resolvedBanner).filter((el) => el.type === "li")).toHaveLength(1);
+  });
+
+  it("Copilot M3: discards stale load-more pagination responses when a queue refresh finishes first", async () => {
+    hooks.active = true;
+    let resolvePage2!: (res: Response) => void;
+    const page2Promise = new Promise<Response>((resolve) => {
+      resolvePage2 = resolve;
+    });
+    const freshItem: ReconciliationItem = {
+      ...UNRESOLVED_OP,
+      operationId: "op-fresh-after-refresh",
+    };
+    const stalePage2Item: ReconciliationItem = {
+      ...UNRESOLVED_OP,
+      operationId: "op-stale-page-2",
+    };
+
+    vi.stubGlobal("fetch", (url: URL | string) => {
+      const s = String(url);
+      if (s.includes("cursor=cursor-page-2")) return page2Promise;
+      return Promise.resolve(
+        Response.json({
+          items: [freshItem],
+          counts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 },
+          nextCursor: null,
+        }),
+      );
+    });
+
+    const render = () => {
+      hooks.begin();
+      return ReconciliationQueue({
+        initialItems: [UNRESOLVED_OP],
+        initialCounts: { total: 2, reconciling: 0, needsManualResolution: 2, unknown: 0 },
+        initialNextCursor: "cursor-page-2",
+        timeZone: "UTC",
+      });
+    };
+
+    let tree = render();
+    const loadMoreBtn = one(tree, (el) => el.props["data-testid"] === "reconciliation-load-more", "load more");
+    const refreshBtn = one(tree, (el) => el.props["data-testid"] === "reconciliation-refresh", "refresh");
+
+    const flush = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    // Start Load More (in flight), then run Refresh to completion first.
+    (loadMoreBtn.onClick as () => void)();
+    (refreshBtn.onClick as () => void)();
+    await flush();
+    tree = render();
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-fresh-after-refresh")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === `reconciliation-row-${UNRESOLVED_OP.operationId}`)).toBe(false);
+
+    // Late page-2 response settles after refresh -> MUST be ignored!
+    resolvePage2(
+      Response.json({
+        items: [stalePage2Item],
+        counts: { total: 2, reconciling: 0, needsManualResolution: 2, unknown: 0 },
+        nextCursor: null,
+      }),
+    );
+    await flush();
+    tree = render();
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-fresh-after-refresh")).toBe(true);
+    expect(elements(tree).some((el) => el.props["data-testid"] === "reconciliation-row-op-stale-page-2")).toBe(false);
+    expect(elements(tree).some((el) => el.props["data-testid"] === `reconciliation-row-${UNRESOLVED_OP.operationId}`)).toBe(false);
   });
 });

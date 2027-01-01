@@ -34,6 +34,11 @@ const hooks = vi.hoisted(() => {
       if (!(i in slots)) slots[i] = typeof initial === "function" ? (initial as () => unknown)() : initial;
       return [slots[i], (next: unknown) => { slots[i] = typeof next === "function" ? (next as (v: unknown) => unknown)(slots[i]) : next; }];
     },
+    useRef(initial: unknown) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = { current: initial };
+      return slots[i] as { current: unknown };
+    },
   };
 });
 
@@ -42,6 +47,7 @@ vi.mock("react", async (original) => {
   return {
     ...actual,
     useState: (initial: unknown) => (hooks.active ? hooks.useState(initial) : actual.useState(initial)),
+    useRef: (initial: unknown) => (hooks.active ? hooks.useRef(initial) : actual.useRef(initial)),
     useMemo: (make: () => unknown, deps: unknown[]) => (hooks.active ? make() : actual.useMemo(make, deps)),
   };
 });
@@ -968,6 +974,38 @@ describe("payment reconciliation helpers", () => {
     );
     expect(reconciled.items.map((i) => i.operationId)).toEqual([pendingItem.operationId]);
     expect(reconciled.counts).toEqual({ total: 1, reconciling: 1, needsManualResolution: 0, unknown: 0 });
+
+    // Copilot M4: when Braintree escalates a reconciling row to needs_manual_resolution,
+    // refresh MUST NOT restore stale provider_pending / nextDueAt metadata from an earlier receipt.
+    const escalatedItem: ReconciliationItem = {
+      ...BRAINTREE_AMBIGUOUS,
+      state: "needs_manual_resolution",
+      reason: "Braintree settlement declined",
+    };
+    const refreshedEscalated = reconcileRefreshedQueue(
+      {
+        items: [escalatedItem],
+        counts: { total: 1, reconciling: 0, needsManualResolution: 1, unknown: 0 },
+        nextCursor: null,
+      },
+      null,
+      [
+        {
+          ok: true,
+          operationId: escalatedItem.operationId,
+          resolution: "confirm",
+          state: "reconciling",
+          resolutionStatus: "provider_pending",
+          resolved: false,
+          providerStatus: "submitted_for_settlement",
+          nextDueAt: "2026-12-20T17:00:00.000Z",
+        },
+      ],
+    );
+    expect(refreshedEscalated.items[0]?.state).toBe("needs_manual_resolution");
+    expect(refreshedEscalated.items[0]?.resolutionStatus).toBeUndefined();
+    expect(refreshedEscalated.items[0]?.providerStatus).toBeUndefined();
+    expect(refreshedEscalated.items[0]?.nextDueAt).toBeUndefined();
   });
 
   it("allows owner and staff reconciliation proxy routes and blocks agent keys", () => {

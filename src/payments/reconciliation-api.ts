@@ -4114,6 +4114,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       let refundAdvisoryScope: string | null = null;
       let discoveredFailedViaFindOp = false;
       let pairedManualOpKeyToRetire: string | null = null;
+      let observedPaymentForManual: Payment | null = null;
 
       if (baseOpSpec.family === "refund") {
         const refIdForCheck = providerReferenceId ?? op.remoteId;
@@ -4300,11 +4301,37 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             `Cannot mark ${op.operation} failed while provider state is ${observedPayment.state}; use refund_or_void or confirm`,
           );
         }
+        if (baseOpSpec.family === "manual_void" && observedPayment.state === "paid") {
+          const targetOrder = manualFailCtx?.order ?? null;
+          if (!targetOrder || targetOrder.captureMethod === "automatic" || !targetOrder.providerPaymentId) {
+            throw new WriteError(
+              409,
+              `Cannot mark ${op.operation} failed as paid without a manual-capture order to reconcile`,
+            );
+          }
+          if (observedPayment.checkoutId && targetOrder.checkoutId && observedPayment.checkoutId !== targetOrder.checkoutId) {
+            throw new WriteError(409, "Provider payment checkout identity does not match order");
+          }
+          if (observedPayment.sessionId && targetOrder.providerSessionId && observedPayment.sessionId !== targetOrder.providerSessionId) {
+            throw new WriteError(409, "Provider payment session identity does not match order");
+          }
+          if (observedPayment.amount.currency !== targetOrder.currency) {
+            throw new WriteError(409, "Provider payment currency does not match order");
+          }
+          if (observedPayment.amount.minor <= 0n || observedPayment.amount.minor > targetOrder.authorizedMinor) {
+            throw new WriteError(409, "Provider payment amount does not match authorized order");
+          }
+        }
+        observedPaymentForManual = observedPayment;
         verifiedProviderStatus = observedPayment.state;
         verifiedRefId = observedPayment.paymentId ?? verifiedRefId;
       }
 
       const refId = verifiedRefId;
+      const isManualAuthFail = baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void";
+      const reconcilePaidVoid = baseOpSpec.family === "manual_void" && verifiedProviderStatus === "paid";
+      let capturedNowAfterPaidVoid = false;
+      let settledOrderAfterPaidVoid: typeof orders.$inferSelect | undefined;
       const body = buildResolveResponse({
         operationId,
         provider: route.paymentProvider,
@@ -4327,9 +4354,61 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             "recon_refund_bind:" + (refundAdvisoryScope ?? refId!),
           ])},0))`);
         }
+        if (isManualAuthFail && manualFailCtx?.order) {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${digest([
+            orgId,
+            route.paymentProvider,
+            route.accountId,
+            route.merchantAccountId,
+            "recon_payment_bind:" + (manualFailCtx.order.providerPaymentId ?? refId ?? manualFailCtx.order.id),
+          ])},0))`);
+        }
         // Global lock order: orders -> refunds -> provider_operations sorted by operationKey.
         let lockedOrd: typeof orders.$inferSelect | undefined;
         let lockedPendingRefund: typeof refunds.$inferSelect | undefined;
+        let lockedManualOrder: typeof orders.$inferSelect | undefined;
+        if (isManualAuthFail && manualFailCtx?.order) {
+          const orderMatchers = [
+            eq(orders.id, manualFailCtx.order.id),
+            ...(reconcilePaidVoid && refId ? [eq(orders.providerPaymentId, refId)] : []),
+            ...(reconcilePaidVoid && observedPaymentForManual?.chargeId
+              ? [eq(orders.providerChargeId, observedPaymentForManual.chargeId)]
+              : []),
+          ];
+          const lockedOrders = await tx.select().from(orders).where(and(
+            eq(orders.orgId, orgId),
+            eq(orders.paymentProvider, route.paymentProvider),
+            eq(orders.providerAccountId, route.accountId),
+            eq(orders.merchantAccountId, route.merchantAccountId),
+            or(...orderMatchers),
+          )).orderBy(asc(orders.id)).for("update");
+          lockedManualOrder = lockedOrders.find((ord) => ord.id === manualFailCtx!.order!.id);
+          if (!lockedManualOrder || !lockedManualOrder.providerPaymentId) {
+            throw new WriteError(409, `Manual-capture order is unavailable for ${op.operation}`);
+          }
+          if (reconcilePaidVoid && refId) {
+            for (const ord of lockedOrders) {
+              if (ord.id !== lockedManualOrder.id && (ord.providerPaymentId === refId || ord.providerChargeId === refId)) {
+                throw new WriteError(409, "Provider payment reference is already owned by another order");
+              }
+            }
+            const foreignTxs = await tx.select({ orderId: paymentTransactions.orderId }).from(paymentTransactions).where(and(
+              eq(paymentTransactions.orgId, orgId),
+              eq(paymentTransactions.provider, route.paymentProvider),
+              eq(paymentTransactions.providerAccountId, route.accountId),
+              eq(paymentTransactions.merchantAccountId, route.merchantAccountId),
+              ne(paymentTransactions.orderId, lockedManualOrder.id),
+              or(
+                eq(paymentTransactions.providerPaymentId, refId),
+                eq(paymentTransactions.providerChargeId, refId),
+                eq(paymentTransactions.providerObjectId, refId),
+              ),
+            )).limit(1);
+            if (foreignTxs.length > 0) {
+              throw new WriteError(409, "Provider payment reference is already claimed by another payment transaction");
+            }
+          }
+        }
         if (op.operation === "refund" && UUID_RE.test(op.operationKey)) {
           const [pendingRefund] = await tx.select({ orderId: refunds.orderId }).from(refunds).where(and(
             eq(refunds.orgId, orgId),
@@ -4358,16 +4437,27 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         const claimKeyToRetire = op.operation === "refund" && op.operationKey.startsWith("recon_refund_")
           ? reversalClaimKey(op.operationKey)
           : null;
+        const dispatchCandidateKey = (op.operation === "order_capture" || op.operation === "order_void") && op.requestDigest
+          ? op.requestDigest
+          : null;
         const keysToLock = [
           ...new Set([
             op.operationKey,
             ...(claimKeyToRetire ? [claimKeyToRetire] : []),
             ...(pairedManualOpKeyToRetire ? [pairedManualOpKeyToRetire] : []),
+            ...(dispatchCandidateKey ? [dispatchCandidateKey] : []),
           ]),
         ].sort();
+        const opLockPredicate = lockedManualOrder
+          ? or(
+              inArray(ops.operationKey, keysToLock),
+              like(ops.operationKey, `order:${lockedManualOrder.id}:%`),
+              ...(reconcilePaidVoid && refId ? [eq(ops.remoteId, refId)] : []),
+            )
+          : inArray(ops.operationKey, keysToLock);
         const lockedOps = await tx.select().from(ops).where(and(
           scopedOpsWhere,
-          inArray(ops.operationKey, keysToLock),
+          opLockPredicate,
         )).orderBy(asc(ops.operationKey)).for("update");
         const preserveExistingRemoteId = (
           route.paymentProvider === "paypal"
@@ -4390,15 +4480,55 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             allowRefusedJustDiscovered: discoveredFailedViaFindOp,
           },
         );
+        const hasActiveLease = (row: typeof ops.$inferSelect) =>
+          row.state === "sent" && row.leaseUntil !== null && row.leaseUntil > resolvedAt;
+        if (isManualAuthFail) {
+          if (lockedOp.attemptFence !== op.attemptFence) {
+            throw new WriteError(409, "Manual authorization operation attempt changed during reconciliation; retry");
+          }
+          if (hasActiveLease(lockedOp)) {
+            throw new WriteError(409, "Manual authorization operation has an active lease; wait for lease expiry before marking failed");
+          }
+          const initialPaired = manualFailCtx?.pairedOp ?? null;
+          if (initialPaired) {
+            const lockedPaired = lockedOps.find((row) => row.operationKey === initialPaired.operationKey);
+            if (!lockedPaired || lockedPaired.attemptFence !== initialPaired.attemptFence) {
+              throw new WriteError(409, "Paired manual authorization operation attempt changed during reconciliation; retry");
+            }
+            if (lockedPaired.state === "confirmed") {
+              throw new WriteError(409, "Paired manual authorization operation is already confirmed");
+            }
+            if (hasActiveLease(lockedPaired)) {
+              throw new WriteError(409, "Paired manual authorization operation has an active lease; wait for lease expiry before marking failed");
+            }
+          } else if (dispatchCandidateKey) {
+            const lateDispatch = lockedOps.find((row) => row.operationKey === dispatchCandidateKey);
+            if (lateDispatch && lateDispatch.state !== "refused") {
+              throw new WriteError(409, "A new manual authorization dispatch appeared during reconciliation; retry");
+            }
+          }
+          if (lockedManualOrder) {
+            const orderPrefix = `order:${lockedManualOrder.id}:`;
+            for (const row of lockedOps) {
+              if (row.operationKey === op.operationKey || row.operationKey === pairedManualOpKeyToRetire) continue;
+              if (row.operationKey.startsWith(orderPrefix) && hasActiveLease(row)) {
+                throw new WriteError(409, "Another manual authorization attempt is currently in progress on this order");
+              }
+              if (
+                baseOpSpec.family === "manual_capture"
+                && verifiedProviderStatus === "authorized"
+                && row.operationKey.startsWith(orderPrefix)
+                && row.operation === "order_capture"
+                && row.state === "confirmed"
+              ) {
+                throw new WriteError(409, "Order capture was confirmed on another operation during reconciliation");
+              }
+            }
+          }
+        }
         if (baseOpSpec.family === "refund" && refId) {
           await assertRefundRefUnclaimedInTx(tx, orgId, route, op.operationKey, refId);
         }
-        await recordAuditSnapshot(tx, auditCurrency, route.paymentProvider, refId, {
-          operationKey: op.operationKey,
-          verifiedProviderStatus,
-          resolutionStatus: body.resolutionStatus,
-          resolved: body.resolved,
-        });
         await tx.update(ops).set({
           state: "refused",
           ...(refId && !lockedOp.remoteId ? { remoteId: refId } : {}),
@@ -4419,6 +4549,55 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             }).where(and(scopedOpsWhere, eq(ops.operationKey, pairedManualOpKeyToRetire)));
           }
         }
+        if (reconcilePaidVoid && lockedManualOrder && observedPaymentForManual) {
+          const wasAuthorized = lockedManualOrder.financialStatus === "authorized";
+          if (wasAuthorized) {
+            await settleManualOperation(
+              tx,
+              lockedManualOrder,
+              lockedManualOrder.providerPaymentId!,
+              "paid",
+              observedPaymentForManual.amount,
+              resolvedAt,
+              observedPaymentForManual.chargeId,
+              undefined,
+              { operationKey: op.operationKey, amountMinor: observedPaymentForManual.amount.minor },
+            );
+          }
+          const [settledOrder] = await tx.select().from(orders).where(and(
+            eq(orders.orgId, orgId),
+            eq(orders.id, lockedManualOrder.id),
+          )).limit(1);
+          const settledTxs = settledOrder
+            ? await tx.select({ id: paymentTransactions.id }).from(paymentTransactions).where(and(
+              eq(paymentTransactions.orgId, orgId),
+              eq(paymentTransactions.orderId, settledOrder.id),
+              eq(paymentTransactions.kind, "capture"),
+              eq(paymentTransactions.status, "succeeded"),
+            )).limit(1)
+            : [];
+          if (!settledOrder || !hasPositiveManualSettlementEvidence("manual_capture", settledOrder, settledTxs.length > 0)) {
+            throw new WriteError(
+              409,
+              `Provider reports paid for ${op.operation}, but local capture settlement did not complete (order financialStatus is ${settledOrder?.financialStatus ?? "missing"})`,
+            );
+          }
+          capturedNowAfterPaidVoid = wasAuthorized;
+          settledOrderAfterPaidVoid = settledOrder;
+        }
+        await recordAuditSnapshot(tx, auditCurrency, route.paymentProvider, refId, {
+          operationKey: op.operationKey,
+          verifiedProviderStatus,
+          resolutionStatus: body.resolutionStatus,
+          resolved: body.resolved,
+          ...(settledOrderAfterPaidVoid
+            ? {
+                orderId: settledOrderAfterPaidVoid.id,
+                orderFinancialStatus: settledOrderAfterPaidVoid.financialStatus,
+                reconciledPaidCapture: true,
+              }
+            : {}),
+        });
         if (claimKeyToRetire) {
           await tx.update(ops).set({
             state: "refused",
@@ -4450,6 +4629,9 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
         await storeExecutionResult(tx, orgId, requestId, { status: 200, body });
       }, { orgId });
+      if (capturedNowAfterPaidVoid && settledOrderAfterPaidVoid) {
+        await recordCaptureSaleTax(db, settledOrderAfterPaidVoid, deps);
+      }
       return { status: 200, body };
     }),
   };

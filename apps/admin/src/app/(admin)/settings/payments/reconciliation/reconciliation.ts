@@ -758,6 +758,11 @@ export function reconcileRefreshedQueue(
   const serverItems = refreshed.items.map((item) => {
     const receipt = receiptByOpId.get(item.operationId);
     if (!receipt) return item;
+    const receiptQueueState: ReconciliationState | null =
+      receipt.state === "reconciling" || receipt.state === "needs_manual_resolution"
+        ? receipt.state
+        : null;
+    if (!receiptQueueState || item.state !== receiptQueueState) return item;
     return {
       ...item,
       resolutionStatus: item.resolutionStatus ?? receipt.resolutionStatus,
