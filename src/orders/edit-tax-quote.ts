@@ -13,8 +13,10 @@ import { minorAsNumber, money, multiplyMinor, negateMinor, shareMinor, subtractM
 export type EditTaxLine = {
   id: string; quantity: number; fromQuantity: number; totalMinor: bigint; fromTotalMinor: bigint;
   fromTaxMinor: bigint; taxReference: string | null; sourceEditId: string | null; taxRecoveryState?: string | null;
-  /** The line's product, whose tax code (db/0883) the quote carries. Null for a custom line. */
+  /** The line's product and variant, whose tax code (db/0883) and taxability the quote carries. Null for a custom line. */
   productId?: string | null;
+  variantId?: string | null;
+  taxable?: boolean;
 };
 
 const roundedShare = (total: bigint, part: bigint, whole: bigint) => whole > 0n ? shareMinor(sumMinor([multiplyMinor(multiplyMinor(total, part), 2n), whole]), 1n, multiplyMinor(whole, 2n)) : 0n;
@@ -49,7 +51,7 @@ export async function quoteEditChanges(db: Queryable, stripe: StripePort | undef
   const increases = lines.filter((line) => line.totalMinor > line.fromTotalMinor).map((line) => {
     const net = subtractMinor(line.totalMinor, line.fromTotalMinor);
     const included = order.taxesIncluded ? roundedShare(line.fromTaxMinor, net, line.fromTotalMinor) : 0n;
-    return { reference: line.id, amountMinor: sumMinor([net, included]), quantity: Math.max(1, line.quantity - line.fromQuantity), productId: line.productId };
+    return { reference: line.id, amountMinor: sumMinor([net, included]), quantity: Math.max(1, line.quantity - line.fromQuantity), productId: line.productId, variantId: line.variantId, taxable: line.taxable };
   });
   const shippingIncrease = shippingDeltaMinor > 0n ? shippingDeltaMinor : 0n;
   const manual = hasManualDraftTax(order) && await shopTaxMode(db, order.orgId) === "none";

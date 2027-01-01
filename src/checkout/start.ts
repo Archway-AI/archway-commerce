@@ -58,7 +58,7 @@ import { logger } from "../ops/log.ts";
 import { CLOSE_BUDGET_MS, closeWithinBudget } from "./close.ts";
 import { activeTaxRoute, type TaxRoute } from "../tax/operations.ts";
 import { addressOf, quoteTax } from "../tax/quote.ts";
-import { taxCodeOf } from "../tax/product-tax-code.ts";
+import { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE, taxCodeOf, taxLineFields } from "../tax/product-tax-code.ts";
 import { STRIPE_CLIENT_CALL } from "./stripe.ts";
 import { CHECK_VIOLATION, pgError } from "./db-errors.ts";
 import { tagMetadata } from "./environment.ts";
@@ -116,7 +116,9 @@ export type SnapshotLine = {
   attributes: Attribute[];
   /** Whether built-in order/line discounts were eligible for this line (`false` when non-discountable). */
   discountable?: boolean;
-  /** The product's provider tax code (db/0883). Absent when the product has none: the provider's default applies. */
+  /** Whether the variant is taxable (`cm__variants.taxable`). Absent on older snapshots (treated as true). */
+  taxable?: boolean;
+  /** The product's provider tax code (db/0883), or `txcd_00000000` when `taxable` is false. Absent when taxable with no product code. */
   taxCode?: string;
   /** For a bundle: the parts one unit is made of (db/0023). Absent for any other line. */
   components?: OrderLineComponent[];
@@ -756,7 +758,8 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       requiresShipping: variant.requiresShipping,
       attributes: line.attributes,
       ...(variant.discountable && (line.discountable ?? true) ? {} : { discountable: false }),
-      ...taxCodeOf(variant.taxCode),
+      taxable: variant.taxable,
+      ...taxCodeOf(effectiveStripeTaxCode({ taxable: variant.taxable, taxCode: variant.taxCode })),
       ...(line.transform?.components ? { components: line.transform.components } : bundled.has(variant.id) ? { components: bundled.get(variant.id) } : {}),
       ...(plan ? deferredPlanOf(plan, inputs.presentment) ?? { sellingPlan: subscriptionPlanOf(plan) } : {}),
       discountsApplying: (variant.isGiftCard || !variant.discountable || !(line.discountable ?? true)) ? []
@@ -1347,7 +1350,9 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
   // Keep discounted lines at their exact net extended price, including indivisible discounts.
   const netLines = usesNetLinePricing(c);
   const deferredSession = !subscription && c.lines.some((l) => l.deferredPlan);
-  const items: Stripe.Checkout.SessionCreateParams.LineItem[] = c.lines.map((l) => ({
+  const items: Stripe.Checkout.SessionCreateParams.LineItem[] = c.lines.map((l) => {
+    const taxCode = stripeTax ? effectiveStripeTaxCode(l) : undefined;
+    return {
       quantity: netLines ? 1 : l.quantity,
       metadata: { cart_line_id: l.lineId },
       price_data: {
@@ -1357,12 +1362,13 @@ export function sessionParams(c: Created, deps: Pick<CheckoutDeps, "checkoutOrig
         ...(stripeTax ? { tax_behavior: taxBehavior } : {}),
         // A line on a selling plan recurs on the plan's schedule; any other line of a subscription session is charged once, on its first invoice.
         ...(subscription && l.sellingPlan ? { recurring: recurringParams(l.sellingPlan) } : {}),
-        product_data: { ...lineProductData(l), ...(stripeTax && l.taxCode ? { tax_code: l.taxCode } : {}) },
+        product_data: { ...lineProductData(l), ...(taxCode ? { tax_code: taxCode } : {}) },
       },
-    }));
+    };
+  });
   if (c.tipMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: minorAsNumber(c.tipMinor),
     ...(stripeTax && { tax_behavior: taxBehavior }),
-    product_data: { name: "Tip", ...(stripeTax && { tax_code: "txcd_00000000" }) } } });
+    product_data: { name: "Tip", ...(stripeTax && { tax_code: NON_TAXABLE_STRIPE_TAX_CODE }) } } });
   if (c.landedCostMinor) items.push({ quantity: 1, price_data: { currency, unit_amount: minorAsNumber(c.landedCostMinor),
     product_data: { name: "Duties and import taxes" } } });
   // Stripe takes shipping_options in payment mode only. A gift card session, and a subscription, charge the quoted shipping as a line of its own; a
@@ -1440,7 +1446,7 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
     const quote = await quoteTax(engine.id, engine, {
       scope: c.checkoutId, currency: c.currency, shippingMinor: c.shippingMinor, address: addressOf(address), exempt: false, inclusive: c.taxesIncluded ?? false,
       lines: c.lines.map(l => ({ reference: l.lineId, quantity: l.quantity,
-        amountMinor: subtractMinor(multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)), BigInt(l.discountMinor)), ...taxCodeOf(l.taxCode) })),
+        amountMinor: subtractMinor(multiplyMinor(BigInt(l.unitMinor), BigInt(l.quantity)), BigInt(l.discountMinor)), ...taxLineFields(l) })),
     }, engine.id === "stripe_tax" ? { ...STRIPE_CLIENT_CALL, retries: 0 } : STRIPE_CLIENT_CALL,
     `tax-lines-${c.checkoutId}`, db ? { db, orgId: c.orgId, ...c.taxRoute } : undefined);
     calculationId = quote.calculationId ?? c.checkoutId;
@@ -1461,9 +1467,12 @@ export async function quoteTender(db: Db | null, stripe: CheckoutDeps["stripe"],
         country: address.countryCode, state: address.provinceCode ?? undefined, postal_code: address.zip ?? undefined,
         line1: address.address1 ?? undefined, line2: address.address2 ?? undefined, city: address.city ?? undefined,
       } },
-      line_items: c.lines.map(l => ({ reference: l.lineId, quantity: l.quantity,
-        amount: Number(BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)), tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive",
-        ...(l.taxCode ? { tax_code: l.taxCode } : {}) })),
+      line_items: c.lines.map(l => {
+        const taxCode = effectiveStripeTaxCode(l);
+        return { reference: l.lineId, quantity: l.quantity,
+          amount: Number(BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor)), tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive",
+          ...(taxCode ? { tax_code: taxCode } : {}) };
+      }),
       shipping_cost: { amount: Number(c.shippingMinor), tax_behavior: c.taxesIncluded ? "inclusive" : "exclusive" },
     }, `tax-lines-${c.checkoutId}`, STRIPE_CLIENT_CALL);
     if (!quote.id) throw new Error("Stripe returned an unsaved tax calculation");

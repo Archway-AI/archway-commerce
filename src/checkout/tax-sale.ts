@@ -1,8 +1,8 @@
 // Standalone tax quotes need a sale after settlement and a credit for each refund leg.
 // Provider calls run outside the payment transaction. The sweep reuses the same keys.
-import { and, eq, gt, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { withTx, type Db } from "../db/client.ts";
-import { checkouts, orders, orderLines, paymentAccounts, refunds, refundLines, type RefundTaxLeg } from "../db/schema.ts";
+import { checkouts, orders, orderLines, paymentAccounts, paymentTransactions, refunds, refundLines, type RefundTaxLeg } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 import { draftOrderIdOf } from "../orders/draft-payment.ts";
 import { editIdOf } from "../orders/edit-balance.ts";
@@ -17,9 +17,11 @@ import { clientForSale, engineOf, taxColumns, taxOperation, type TaxClient, type
 import type { TaxCreditLine, TaxProviderId } from "../tax/port.ts";
 import { addressOf, type TaxQuoteInput } from "../tax/quote.ts";
 import type { SnapshotLine } from "./start.ts";
-import { minorAsNumber, multiplyMinor, sumMinor, subtractMinor } from "../money/money.ts";
+import { minorAsNumber, multiplyMinor, shareMinorRounded, sumMinor, subtractMinor } from "../money/money.ts";
 import { mergeByReference, rebuildForInclusiveQuote } from "../money/tax-inclusive.ts";
-import { productTaxCodes, taxCodeOf } from "../tax/product-tax-code.ts";
+import { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE, nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
+
+export { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE };
 
 /** Stateless engines need the original taxable lines again after a restart.
  * Read the checkout snapshot (or the original, pre-edit lines of a draft).
@@ -46,7 +48,7 @@ async function saleQuote({ db, orgId, taxProvider }: TaxContext, orderId: string
   const snapshot = sale.lines as SnapshotLine[] | null;
   const lines = snapshot?.length ? snapshot.map(line => ({
     reference: line.lineId, quantity: line.quantity,
-    amountMinor: subtractMinor(multiplyMinor(BigInt(line.unitMinor), BigInt(line.quantity)), BigInt(line.discountMinor)), ...taxCodeOf(line.taxCode),
+    amountMinor: subtractMinor(multiplyMinor(BigInt(line.unitMinor), BigInt(line.quantity)), BigInt(line.discountMinor)), ...taxLineFields(line),
   })) : await storedSaleLines(db, orgId, orderId, stored);
   return {
     scope: sale.snapshot ?? sale.checkout ?? orderId, currency: sale.currency, lines, shippingMinor: rebuildForInclusiveQuote({ ...stored, lines: [] }).shippingMinor,
@@ -63,8 +65,14 @@ async function storedSaleLines(db: Db, orgId: string, orderId: string, stored: {
       return { ...line, taxReference: line.taxReference };
     });
   const { lineAmountsMinor } = rebuildForInclusiveQuote({ ...stored, lines: rows });
-  const codes = await productTaxCodes(db, orgId, rows.map(line => line.productId));
-  const sent = rows.map((line, i) => ({ reference: line.taxReference, quantity: line.quantity, amountMinor: lineAmountsMinor[i], ...taxCodeOf(line.productId ? codes.get(line.productId) : null) }));
+  const [codes, nonTaxable] = await Promise.all([
+    productTaxCodes(db, orgId, rows.map(line => line.productId)),
+    nonTaxableVariantIds(db, orgId, rows.map(line => line.variantId)),
+  ]);
+  const sent = rows.map((line, i) => ({
+    reference: line.taxReference, quantity: line.quantity, amountMinor: lineAmountsMinor[i],
+    ...taxLineFields({ taxable: line.variantId ? !nonTaxable.has(line.variantId) : true, taxCode: line.productId ? codes.get(line.productId) : null }),
+  }));
   return stored.taxesIncluded ? mergeByReference(sent, line => line.reference, ["quantity", "amountMinor"]) : sent;
 }
 
@@ -152,6 +160,90 @@ async function creditLines(db: Db, refund: typeof refunds.$inferSelect, leg: Ref
   return lines;
 }
 
+/** Line-level Stripe reversal splits when the refund (or its split-tender request group) names order lines with tax references; avoids flat-amount tax proration across non-taxable items. */
+async function stripeReversalLines(db: Db, refund: typeof refunds.$inferSelect, leg: RefundTaxLeg) {
+  if (leg.lines?.length) return leg.lines.map(({ reference, amountMinor, taxMinor }) => ({ reference, amountMinor, taxMinor }));
+  if (BigInt(leg.amountMinor) !== refund.amountMinor || refund.shippingMinor !== 0n) return undefined;
+  const rows = await db.select({ reference: orderLines.taxReference, net: refundLines.amountMinor, tax: refundLines.taxMinor })
+    .from(refundLines).innerJoin(orderLines, and(eq(orderLines.orgId, refundLines.orgId), eq(orderLines.id, refundLines.orderLineId)))
+    .where(and(eq(refundLines.orgId, refund.orgId), eq(refundLines.refundId, refund.id))).orderBy(orderLines.id);
+  if (rows.length && rows.every(r => !!r.reference)) {
+    const merged = mergeByReference(rows.map(({ reference, net, tax }) => ({ reference: reference!, net, tax })), line => line.reference, ["net", "tax"]);
+    if (sumMinor(merged.flatMap(line => [line.net, line.tax])) === refund.amountMinor) {
+      return merged.map(({ reference, net, tax }) => ({ reference, amountMinor: minorAsNumber(net), taxMinor: minorAsNumber(tax) }));
+    }
+  }
+  // Split-tender refund (e.g. gift card + Stripe from one refund request): cm__refund_lines sits on one sibling row.
+  let requestId: string | null = refund.id;
+  if (refund.giftTransactionId) {
+    const [pt] = await db.select({ eventId: paymentTransactions.providerEventId }).from(paymentTransactions)
+      .where(and(eq(paymentTransactions.orgId, refund.orgId), eq(paymentTransactions.id, refund.giftTransactionId)));
+    requestId = pt?.eventId ?? null;
+  }
+  if (!requestId) return undefined;
+  const groupTxIds = (await db.select({ id: paymentTransactions.id }).from(paymentTransactions)
+    .where(and(eq(paymentTransactions.orgId, refund.orgId), eq(paymentTransactions.orderId, refund.orderId), eq(paymentTransactions.providerEventId, requestId))))
+    .map(r => r.id);
+  const siblings = await db.select().from(refunds).where(and(
+    eq(refunds.orgId, refund.orgId), eq(refunds.orderId, refund.orderId), ne(refunds.status, "failed"),
+    groupTxIds.length ? or(eq(refunds.id, requestId), inArray(refunds.giftTransactionId, groupTxIds)) : eq(refunds.id, requestId),
+  )).orderBy(asc(refunds.createdAt), asc(refunds.id));
+  if (siblings.length <= 1 || siblings.some(s => s.shippingMinor !== 0n)) return undefined;
+  const groupRows = await db.select({ reference: orderLines.taxReference, net: refundLines.amountMinor, tax: refundLines.taxMinor })
+    .from(refundLines).innerJoin(orderLines, and(eq(orderLines.orgId, refundLines.orgId), eq(orderLines.id, refundLines.orderLineId)))
+    .where(and(eq(refundLines.orgId, refund.orgId), inArray(refundLines.refundId, siblings.map(s => s.id)))).orderBy(orderLines.id);
+  if (!groupRows.length || groupRows.some(r => !r.reference)) return undefined;
+  const pool = mergeByReference(groupRows.map(({ reference, net, tax }) => ({ reference: reference!, net, tax })), line => line.reference, ["net", "tax"])
+    .map(line => ({ ...line }));
+  if (sumMinor(pool.flatMap(l => [l.net, l.tax])) !== sumMinor(siblings.map(s => s.amountMinor)) ||
+      sumMinor(pool.map(l => l.tax)) !== sumMinor(siblings.map(s => s.taxMinor))) return undefined;
+  for (const s of siblings) {
+    let needNet = subtractMinor(s.amountMinor, s.taxMinor);
+    let needTax = s.taxMinor;
+    const allocated = new Map<string, { net: bigint; tax: bigint }>();
+    const take = (item: { reference: string; net: bigint; tax: bigint }, net: bigint, tax: bigint) => {
+      if (net <= 0n && tax <= 0n) return;
+      item.net = subtractMinor(item.net, net);
+      item.tax = subtractMinor(item.tax, tax);
+      needNet = subtractMinor(needNet, net);
+      needTax = subtractMinor(needTax, tax);
+      const prev = allocated.get(item.reference);
+      allocated.set(item.reference, prev ? { net: sumMinor([prev.net, net]), tax: sumMinor([prev.tax, tax]) } : { net, tax });
+    };
+    if (needTax > 0n) {
+      for (const item of pool) {
+        if (needTax <= 0n) break;
+        if (item.tax <= 0n) continue;
+        if (item.tax <= needTax && item.net <= needNet) {
+          take(item, item.net, item.tax);
+        } else {
+          const t = item.tax < needTax ? item.tax : needTax;
+          const propNet = shareMinorRounded(t, item.net, item.tax);
+          const n = propNet < needNet ? (propNet < item.net ? propNet : item.net) : (needNet < item.net ? needNet : item.net);
+          take(item, n, t);
+        }
+      }
+    }
+    if (needNet > 0n) {
+      for (const item of pool) {
+        if (needNet <= 0n) break;
+        if (item.net <= 0n || item.tax > 0n) continue;
+        take(item, item.net < needNet ? item.net : needNet, 0n);
+      }
+      for (const item of pool) {
+        if (needNet <= 0n) break;
+        if (item.net <= 0n) continue;
+        take(item, item.net < needNet ? item.net : needNet, 0n);
+      }
+    }
+    if (needNet !== 0n || needTax !== 0n) return undefined;
+    if (s.id === refund.id) {
+      return [...allocated.entries()].map(([reference, { net, tax }]) => ({ reference, amountMinor: minorAsNumber(net), taxMinor: minorAsNumber(tax) }));
+    }
+  }
+  return undefined;
+}
+
 async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderId: string): Promise<void> {
   await reserveRefundTax(db, orgId, orderId);
   const plan = and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderId), isNotNull(refunds.taxReversalLegs));
@@ -184,9 +276,9 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
           if ("commitSaleTax" in stripe) return stripe.reverseTax({
             ...credit, recovering, refundDate: Math.floor(refund.createdAt.getTime() / 1000),
           }, STRIPE_CLIENT_CALL);
-          const { id } = await stripe.reverseTax(transactionId, minorAsNumber(leg.amountMinor), `refund-${request.refundId}`, key, STRIPE_CLIENT_CALL,
-            leg.lines?.map(({ reference, amountMinor, taxMinor }) => ({ reference, amountMinor, taxMinor })));
-          return { ok: true, value: { transactionId: id, taxMinor: leg.lines ? sumMinor(leg.lines.map(l => BigInt(l.taxMinor))) : refund.taxMinor } };
+          const reversalLines = await stripeReversalLines(db, refund, leg);
+          const { id } = await stripe.reverseTax(transactionId, minorAsNumber(leg.amountMinor), `refund-${request.refundId}`, key, STRIPE_CLIENT_CALL, reversalLines);
+          return { ok: true, value: { transactionId: id, taxMinor: reversalLines ? sumMinor(reversalLines.map(l => BigInt(l.taxMinor))) : refund.taxMinor } };
         });
         const rounded = sale.taxProvider === "anrok" && receipt.lineTaxes;
         if (!receipt.transactionId || receipt.needsReconciliation ||

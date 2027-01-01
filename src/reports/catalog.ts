@@ -43,7 +43,7 @@ export type ReportDefinition = {
 };
 
 const cohortColumns = ["cohort_month", "currency", "customers", "first_order_revenue", "total_revenue", "ltv", "month_offset", "active_customers", "orders", "revenue", "retention_bps"];
-const liabilityColumns = ["country_code", "province_code", "tax_provider", "currency", "taxes_included", "order_count", "taxable_sales", "shipping_tax", "gross_tax", "refunded_tax", "net_tax_liability", "effective_rate_bps"];
+const liabilityColumns = ["country_code", "province_code", "tax_provider", "currency", "taxes_included", "order_count", "gross_sales", "taxable_sales", "shipping_tax", "gross_tax", "refunded_tax", "net_tax_liability", "effective_rate_bps"];
 
 const funnelColumns = ["date", "sessions", "added_to_cart", "reached_checkout", "completed_orders", "add_to_cart_bps", "cart_to_checkout_bps", "checkout_to_purchase_bps", "conversion_bps"];
 const profitColumns = ["product_title", "units_sold", "net_sales", "cost_recorded", "cogs", "gross_profit", "gross_margin_bps"];
@@ -223,7 +223,7 @@ export const REPORT_CATALOG: readonly ReportDefinition[] = [
     slug: "tax-liability",
     name: "Tax liability",
     category: "Sales",
-    description: "Gross tax, refunds and net liability by ship-to country and state or province.",
+    description: "Taxable sales, gross tax, refunds and net liability by ship-to country and state or province.",
     featured: false,
     supportsDateRange: true,
     supportsInterval: false,
@@ -387,7 +387,7 @@ export async function exportReportCsv(
       const { rows } = await taxLiability(db, orgId, range());
       const csv = toCsv(liabilityColumns, rows.map((r) => [
         r.countryCode, r.provinceCode, r.taxProvider, r.currency, r.taxesIncluded, r.orderCount,
-        money(r.taxableSalesMinor, r.currency), money(r.shippingTaxMinor, r.currency),
+        money(r.grossSalesMinor, r.currency), money(r.taxableSalesMinor, r.currency), money(r.shippingTaxMinor, r.currency),
         money(r.grossTaxMinor, r.currency), money(r.refundedTaxMinor, r.currency),
         money(r.netTaxLiabilityMinor, r.currency), r.effectiveRateBps,
       ]));
