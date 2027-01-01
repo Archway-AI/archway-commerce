@@ -85,7 +85,7 @@
     "@shopify/admin-api-client": "^2.0.1",
     "@shopify/shopify-api": "^15.1.4",
     "@types/braintree": "3.4.6",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/nodemailer": "8.0.2",
     "@types/pg": "8.23.1",
     "cloudinary": "^2.11.0",
