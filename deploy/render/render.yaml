@@ -42,8 +42,6 @@ services:
         sync: false
       - key: ARCHWAY_PLATFORM_ADMIN_KEY
         sync: false
-      - key: ARCHWAY_ADMIN_TOKEN
-        generateValue: true
       - key: CRON_SECRET
         generateValue: true
       - key: ARCHWAY_WEBHOOK_KEY

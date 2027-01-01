@@ -822,6 +822,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     if (!ddp && incompatibleTax) throw new CheckoutRefused("unavailable", "Subscriptions with tax-inclusive prices are not available with Stripe Tax yet.");
     const taxProvider = ddp ? "none" : checkoutTaxProvider(policy.taxProvider, inputs.taxMode, tax);
     const taxMode = inputs.taxExemptCustomerId || taxProvider === "none" ? "none" : taxProvider === "stripe_tax" ? "stripe_tax" : inputs.taxMode;
+    if (opts.zeroDueOnly && (taxProvider !== "none" || taxMode !== "none")) throw new CheckoutNotConfigured();
     // A deposit is part of a line: the tax of a line charged in two payments is not split yet, so calculated tax and pre-orders do not mix.
     if (deferred && taxMode !== "none") throw new CheckoutRefused("unavailable", "Pre-orders are not available with calculated tax yet.");
     // An agent is shown tax added on top (agent.ts) and its direct completion quotes it so (core.ts): neither holds tax inside the prices yet.
@@ -907,7 +908,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   }
   const zeroDueOnly = opts.zeroDueOnly === true;
   if (zeroDueOnly) {
-    if (plans.size > 0 || deferred || taxMode !== "none") throw new CheckoutNotConfigured();
+    if (plans.size > 0 || deferred) throw new CheckoutNotConfigured();
     const cardsMayPay = subtractMinor(totalMinor, priced.giftCardLinesMinor ?? 0n);
     const tenderAvailable = sumMinor([
       sumMinor((priced.giftCards ?? []).map((card) => card.balanceMinor)),
@@ -1415,7 +1416,7 @@ async function prepareGiftTender(db: Db, stripe: CheckoutDeps["stripe"], c: Crea
 
 export async function completeZeroDueCheckout(
   db: Db,
-  deps: Pick<CheckoutDeps, "settlementCurrency" | "tax">,
+  deps: Pick<CheckoutDeps, "settlementCurrency">,
   c: Created,
 ): Promise<Extract<StartResult, { kind: "paid" }>> {
   if (c.totalMinor === 0n) {
@@ -1425,13 +1426,12 @@ export async function completeZeroDueCheckout(
     const cardsMayPay = subtractMinor(c.totalMinor, c.giftCardLinesMinor ?? 0n) > 0n;
     const hasStoreCredit = Boolean(c.useStoreCredit && c.storeCreditCustomerId && (c.storeCreditAvailableMinor ?? 0n) > 0n);
     if ((c.giftCards?.length || hasStoreCredit) && cardsMayPay) {
-      await prepareGiftTender(db, undefined, c, deps.settlementCurrency, deps.tax);
+      await prepareGiftTender(db, undefined, c, deps.settlementCurrency, undefined);
     }
     const tenderApplied = sumMinor([c.giftCardMinor ?? 0n, c.storeCreditMinor ?? 0n]);
     if (tenderApplied !== c.totalMinor) {
       throw new CheckoutNotConfigured();
     }
-    requireFreeOrderDetails({ buyerEmail: c.buyerEmail, shipping: c.shipping, deliveryAddress: c.deliveryAddress });
   } catch (error) {
     await withTx(db, async (tx) => {
       await releaseCheckout(tx, c.orgId, c.checkoutId);

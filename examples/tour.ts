@@ -1,15 +1,6 @@
-// 5-second zero-key end-to-end tour of Archway Commerce.
-// Uses only Node 26 built-ins (no pnpm install, no build step, no payment keys required):
-//   1. Probes GET / (Discovery) and GET /ready (PostgreSQL 18 + forced tenant RLS)
-//   2. Queries Storefront GraphQL 2026-10 catalog and picks an affordable variant (<= 85.00)
-//   3. Runs cartCreate -> cartLinesAdd -> cartDiscountCodesUpdate(WELCOME10) ->
-//      cartGiftCardCodesUpdate(DEMO-GIFT-CARD-2026) -> cartBuyerIdentityUpdate
-//   4. Follows checkoutUrl to complete a $0 order and verifies /orders/thanks
-//   5. If ARCHWAY_OWNER_KEY (or ARCHWAY_ADMIN_KEY) starts with cmk_, verifies the order via
-//      Admin GraphQL and prints extensions.cost plus the clickable Merchant Admin order link
-//
-// Run: node examples/tour.ts
-// With Admin verification: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts
+// End-to-end zero-key tour: probes Discovery and /ready, builds a Storefront cart with WELCOME10 and DEMO-GIFT-CARD-2026,
+// completes a $0 hosted checkout, and optionally verifies the order via Admin GraphQL when ARCHWAY_OWNER_KEY is set.
+// Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts)
 
 const DEFAULT_API_VERSION = "2026-10";
 const DEMO_DISCOUNT_CODE = "WELCOME10";
@@ -107,10 +98,18 @@ function demoAddressFor(countryCode: string): DemoAddress {
   };
 }
 
+function fractionDigitsFor(currencyCode: string): number {
+  try {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).resolvedOptions().maximumFractionDigits ?? 2;
+  } catch {
+    return 2;
+  }
+}
+
 function formatMoney(money: Money | null | undefined): string {
   if (!money) return "0.00";
   const parsed = Number(money.amount);
-  const amount = Number.isFinite(parsed) ? parsed.toFixed(2) : money.amount;
+  const amount = Number.isFinite(parsed) ? parsed.toFixed(fractionDigitsFor(money.currencyCode)) : money.amount;
   return `${amount} ${money.currencyCode}`;
 }
 
@@ -216,31 +215,13 @@ const ADMIN_ORDERS_QUERY = `query TourRecentOrders {
   }
 }`;
 
-export type TourOptions = {
-  apiUrl?: string;
-  adminUrl?: string;
-  storefrontToken?: string;
-  ownerKey?: string;
-  log?: (line: string) => void;
-};
-
-export type TourResult = {
-  apiVersion: string;
-  completedOrder: boolean;
-  depletedGiftCard: boolean;
-  orderName: string | null;
-  thanksUrl: string | null;
-  adminVerified: boolean;
-  adminOrderUrl: string | null;
-};
-
-export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
-  const apiUrl = (opts.apiUrl ?? process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
-  const adminUrl = (opts.adminUrl ?? process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
-  const storefrontToken = opts.storefrontToken ?? process.env.ARCHWAY_STOREFRONT_TOKEN ?? "prototype-not-a-secret";
-  const rawAdminKey = opts.ownerKey ?? process.env.ARCHWAY_OWNER_KEY ?? process.env.ARCHWAY_ADMIN_KEY;
+async function main(): Promise<void> {
+  const apiUrl = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
+  const adminUrl = (process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
+  const storefrontToken = process.env.ARCHWAY_STOREFRONT_TOKEN ?? "prototype-not-a-secret";
+  const rawAdminKey = process.env.ARCHWAY_OWNER_KEY ?? process.env.ARCHWAY_ADMIN_KEY;
   const ownerKey = rawAdminKey && rawAdminKey.startsWith("cmk_") ? rawAdminKey : undefined;
-  const log = opts.log ?? ((line: string) => console.log(line));
+  const log = (line: string) => console.log(line);
 
   let apiVersion = DEFAULT_API_VERSION;
 
@@ -286,7 +267,6 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     return { data: body.data, extensions: body.extensions };
   }
 
-  // Step 1: Discovery and readiness probes
   let discoveryRes: Response;
   try {
     discoveryRes = await fetch(`${apiUrl}/`, { headers: { accept: "application/json" } });
@@ -322,7 +302,6 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     throw new Error(`GET /ready answered HTTP ${readyRes.status}. Check: docker compose logs app db`);
   }
 
-  // Step 2: Storefront catalog query
   const catalog = await storefront<{
     shop: { name: string; paymentSettings?: { countryCode?: string | null; currencyCode?: string | null } | null };
     products: { nodes: ProductNode[] };
@@ -338,7 +317,6 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     `2. Catalog       ${catalog.shop.name} (${countryCode}/${currencyCode})  picked "${variant.product}" (${variant.title}) at ${formatMoney(variant.price)}`,
   );
 
-  // Step 3: Build cart with WELCOME10, DEMO-GIFT-CARD-2026, and demo buyer identity
   const created = await storefront<{ cartCreate: { cart: Cart | null; userErrors: UserError[] } }>(
     `mutation TourCartCreate { cartCreate(input: {}) { cart { ${CART_FIELDS} } userErrors { field message } } }`,
   );
@@ -384,8 +362,8 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     },
   );
   checkUserErrors("cartBuyerIdentityUpdate", identified.cartBuyerIdentityUpdate.userErrors);
-  const cart = identified.cartBuyerIdentityUpdate.cart ?? gifted.cartGiftCardCodesUpdate.cart ?? added.cartLinesAdd.cart;
-  if (!cart) throw new Error("Cart mutation returned no cart");
+  const cart = identified.cartBuyerIdentityUpdate.cart;
+  if (!cart) throw new Error("cartBuyerIdentityUpdate returned no cart");
 
   const discountEntry = cart.discountCodes?.find((d) => d.code.toUpperCase() === DEMO_DISCOUNT_CODE);
   const discountSummary = discountEntry?.applicable ? `${DEMO_DISCOUNT_CODE} applied` : `${DEMO_DISCOUNT_CODE} skipped`;
@@ -406,22 +384,23 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     }
   };
 
+  const printPaymentProviderConfigured = (status: number) => {
+    const label = status === 200 ? "hosted payment page rendered" : "hosted payment redirect";
+    log(`4. Checkout      ${label} (HTTP ${status}; payment provider is configured on this server)`);
+    log(`   Checkout URL  ${cart.checkoutUrl}`);
+    if (!ownerKey) {
+      log("5. Admin API     skipped (set ARCHWAY_OWNER_KEY to verify orders via Admin GraphQL)");
+      log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
+    }
+  };
+
   const amountDue = Number(cart.cost.totalAmount.amount);
   const cardDepleted = !appliedCard || Number(appliedCard.amountUsed.amount) <= 0;
   if (cardDepleted && amountDue > 0) {
     printDepletedFallback(`${DEMO_GIFT_CARD_CODE} balance is depleted or not seeded; ${formatMoney(cart.cost.totalAmount)} remains due`);
-    return {
-      apiVersion,
-      completedOrder: false,
-      depletedGiftCard: true,
-      orderName: null,
-      thanksUrl: null,
-      adminVerified: false,
-      adminOrderUrl: null,
-    };
+    return;
   }
 
-  // Step 4: Complete the $0 hosted checkout by following checkoutUrl
   const checkoutRes = await fetch(cart.checkoutUrl, {
     method: "GET",
     redirect: "manual",
@@ -434,15 +413,7 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
       ? `${DEMO_GIFT_CARD_CODE} only covered ${formatMoney(appliedCard.amountUsed)} and ${formatMoney(cart.cost.totalAmount)} remains due without a payment provider`
       : "this server has no payment provider configured for the remaining cart total";
     printDepletedFallback(reason);
-    return {
-      apiVersion,
-      completedOrder: false,
-      depletedGiftCard: true,
-      orderName: null,
-      thanksUrl: null,
-      adminVerified: false,
-      adminOrderUrl: null,
-    };
+    return;
   }
 
   let thanksUrl: string | null = null;
@@ -451,7 +422,16 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
   if (checkoutRes.status === 303 || checkoutRes.status === 302) {
     const location = checkoutRes.headers.get("location");
     if (!location) throw new Error(`Checkout redirect (HTTP ${checkoutRes.status}) had no Location header`);
-    thanksUrl = new URL(location, cart.checkoutUrl).toString();
+    const target = new URL(location, cart.checkoutUrl);
+    const isFreeOrderThanks =
+      target.origin === new URL(cart.checkoutUrl).origin &&
+      target.pathname === "/orders/thanks" &&
+      Boolean(target.searchParams.get("session_id")?.startsWith("free_"));
+    if (!isFreeOrderThanks) {
+      printPaymentProviderConfigured(checkoutRes.status);
+      return;
+    }
+    thanksUrl = target.toString();
     const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
     if (!thanksRes.ok) {
       throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
@@ -460,7 +440,7 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     orderName = extractOrderNameFromHtml(thanksHtml);
 
     if (!orderName) {
-      const sessionId = new URL(thanksUrl).searchParams.get("session_id");
+      const sessionId = target.searchParams.get("session_id");
       if (sessionId) {
         const statusRes = await fetch(`${apiUrl}/orders/status?session_id=${encodeURIComponent(sessionId)}`, {
           headers: { accept: "application/json" },
@@ -475,39 +455,17 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
     log(`4. Checkout      $0 order placed${orderName ? ` (${orderName})` : ""} via hosted checkout (HTTP ${checkoutRes.status})`);
     log(`   Thank-you URL ${thanksUrl}`);
   } else if (checkoutRes.ok) {
-    log("4. Checkout      hosted payment page rendered (HTTP 200; payment provider is configured on this server)");
-    log(`   Checkout URL  ${cart.checkoutUrl}`);
-    if (!ownerKey) {
-      log("5. Admin API     skipped (set ARCHWAY_OWNER_KEY to verify orders via Admin GraphQL)");
-      log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
-    }
-    return {
-      apiVersion,
-      completedOrder: false,
-      depletedGiftCard: false,
-      orderName: null,
-      thanksUrl: null,
-      adminVerified: false,
-      adminOrderUrl: null,
-    };
+    printPaymentProviderConfigured(checkoutRes.status);
+    return;
   } else {
     const body = (await checkoutRes.text().catch(() => "")).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     throw new Error(`Hosted checkout answered HTTP ${checkoutRes.status}${body ? `: ${body.slice(0, 200)}` : ""}`);
   }
 
-  // Step 5: Optional Admin GraphQL verification (plain fetch, zero dependencies)
   if (!ownerKey) {
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
     log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
-    return {
-      apiVersion,
-      completedOrder: true,
-      depletedGiftCard: false,
-      orderName,
-      thanksUrl,
-      adminVerified: false,
-      adminOrderUrl: null,
-    };
+    return;
   }
 
   const adminRes = await admin<{ orders: { nodes: AdminOrder[] } }>(ADMIN_ORDERS_QUERY);
@@ -523,23 +481,11 @@ export async function runTour(opts: TourOptions = {}): Promise<TourResult> {
   const statusText = matched.displayFinancialStatus ?? "PAID";
   log(`5. Admin API     Order ${resolvedName}  ${totalText}  ${statusText}  (${formatCost(adminRes.extensions?.cost)})`);
   log(`   Merchant UI   ${adminOrderUrl}`);
-
-  return {
-    apiVersion,
-    completedOrder: true,
-    depletedGiftCard: false,
-    orderName: resolvedName,
-    thanksUrl,
-    adminVerified: true,
-    adminOrderUrl,
-  };
 }
 
-if (import.meta.main) {
-  try {
-    await runTour();
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  }
+try {
+  await main();
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
 }

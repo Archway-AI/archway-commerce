@@ -103,12 +103,12 @@ The host runs all 8 Shopify Functions targets across 5 APIs, listed in `src/func
 A shop owner can install an `archway.app.v1` app from a GitHub repository or an HTTPS manifest URL with no marketplace or partner review (`src/apps/manifest.ts`, `src/apps/source-resolver.ts`, `src/apps/source-install.ts`, `db/0900_github_source_apps.sql`).
 
 - The resolver turns a branch or tag into its 40-character commit SHA before it downloads `archway-app.json` or any artifact, and every Wasm or pixel artifact must match the `sha256` the manifest declares.
-- `POST /apps/inspect-source` is a dry run. With an `appId` it returns the capability diff between the installed version and the new one (`diffUpgrade` in `src/apps/source-install.ts`). An install can pin `expectedSha` and `expectedManifestSha256`.
+- `POST /admin/v1/orgs/:orgId/apps/inspect-source` is a dry run. With an `appId` it returns the capability diff between the installed version and the new one (`diffUpgrade` in `src/apps/manifest.ts`, called from `src/apps/source-install.ts`). An install can pin `expectedSha` and `expectedManifestSha256`.
 - Installed functions start disabled and pixels start disconnected unless the owner opts in.
 - Uninstall runs `cm.app.uninstall`, revokes the app's tokens and removes its functions, checkout blocks, custom pixels and webhook subscriptions in one transaction.
 - An app addresses its own metafields as `$app:<key>`. `src/apps/metafield-namespace.ts` rewrites that to `app--<id>--<key>` and refuses another app's reserved namespace.
 
-Manifests declare functions for 4 targets. Admin GraphQL and standalone deployment accept all 8. See [apps.md](apps.md#github-repo-apps-archwayappv1) for the manifest schema.
+Manifests accept all 8 targets defined in `src/apps/manifest.ts`; the 4 app-bound targets (`cart.transform.run`, `cart.validations.generate.run`, `cart.delivery-options.transform.run` and `cart.payment-methods.transform.run`) start disabled until registered. See [apps.md](apps.md#github-repo-apps-archwayappv1) for the manifest schema.
 
 ## Shopify `2026-10` wire compatibility and constant-query GraphQL
 
@@ -120,7 +120,7 @@ Manifests declare functions for 4 targets. Admin GraphQL and standalone deployme
 
 Admin GraphQL list resolvers load each child relation for the whole page in one query instead of once per parent. `src/admin-graphql/query-batching.test.ts` counts the SQL statements for `first: 20` and `first: 50`, asserts that the counts are equal and asserts an upper bound. Page size does not change the number of round trips. All reads for one Admin GraphQL request run inside read-only org transactions on the `NOSUPERUSER NOBYPASSRLS` role.
 
-The Admin GraphQL schema module is imported on the first Admin GraphQL request (`loadSchemaModule` in `src/admin-graphql/routes.ts`), and a test in the same file asserts that importing the routes does not load `schema.ts` or `queries.ts`.
+The Admin GraphQL schema module is imported on the first Admin GraphQL request (`loadSchemaModule` in `src/admin-graphql/routes.ts`), and a test in `src/admin-graphql/query-batching.test.ts` asserts that importing `routes.ts` does not load `schema.ts` or `queries.ts`.
 
 ## Governance and agentic commerce
 
@@ -137,6 +137,7 @@ Each number below lists its hardware, the run count and a command to reproduce i
 | Measurement | Result | Runs | Conditions |
 | --- | --- | --- | --- |
 | Cold `./scripts/quickstart.sh --prebuilt` | 37.5 s | 1 | Apple Silicon, `v0.1.0-beta.6`, cold arm64 GHCR pull, warm local `postgres:18` image, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts` and owner key mint |
+| Live full-loop tour (`node examples/tour.ts`) | 0.73 s | 1 | Apple Silicon, Docker Desktop; Discovery, `/ready`, Storefront catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `$0` hosted checkout redirect to `/orders/thanks`, and Admin GraphQL order read |
 | Engine image size | 347 MB on disk, 81.7 MB compressed content | 1 | Multi-stage build, `node:26-alpine` runtime stage (`Dockerfile`) |
 | Admin image size | 308 MB on disk, 74.7 MB compressed content | 1 | Multi-stage build, `node:26-alpine` runtime stage (`apps/admin/Dockerfile`) |
 | Engine container cold module import | Median 992.5 ms, range 882.0 to 1,178.9 ms | 5 | Apple Silicon, Docker Desktop. No Admin GraphQL schema load and no Wasm compilation at import |
@@ -154,6 +155,13 @@ Quickstart timing from an empty volume:
 ```sh
 docker compose -f docker-compose.prebuilt.yml down -v
 time ./scripts/quickstart.sh --prebuilt
+```
+
+Live full-loop tour against the running quickstart stack:
+
+```sh
+export ARCHWAY_OWNER_KEY=<cmk_... printed by quickstart>
+time node examples/tour.ts
 ```
 
 Image sizes after a local build:

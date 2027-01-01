@@ -106,8 +106,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
         zeroDueOnly: true,
       });
       if (prepared.kind === "created" && prepared.checkout.mode === "payment") {
-        const paid = await completeZeroDueCheckout(db, deps, prepared.checkout);
-        return input.express ? { ...paid, checkout: prepared.checkout } : paid;
+        return await completeZeroDueCheckout(db, deps, prepared.checkout);
       }
       return { kind: "not_configured" };
     }
@@ -691,7 +690,6 @@ export async function completeDirectSession(db: Db, deps: CheckoutDeps, input: D
       agentProfileUrl: input.agentProfileUrl ?? null,
     }, now);
   } catch (error) {
-    if (error instanceof CheckoutNotConfigured) return { kind: "not_configured" };
     if (!(error instanceof CheckoutRefused)) throw error;
     return { kind: "refused", reason: error.reason, message: error.message };
   }

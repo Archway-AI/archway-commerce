@@ -81,7 +81,6 @@ const ADYEN_RETURN_BODY_BYTES = 16 * 1024;
 const REDIRECT_RESULT = /^[\x21-\x7e]{1,12000}$/;
 const SESSION_RESULT = /^[\x21-\x7e]{1,4096}$/;
 
-/** Message shown when checkout starts without a configured payment provider; adds a local setup hint only for local dev stacks. */
 export function notConfiguredMessage(env: NodeJS.ProcessEnv = process.env): string {
   if (env.NODE_ENV !== "production" && env.ARCHWAY_ENV === "local") {
     return "Checkout is not configured on this server. Add Stripe, PayPal, or Braintree test credentials in Merchant Admin under Settings -> Payments, or apply demo gift card DEMO-GIFT-CARD-2026 on a cart under $100 to test a $0 order.";

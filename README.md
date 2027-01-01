@@ -61,7 +61,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 | Metric | Measured result | Conditions |
 | --- | --- | --- |
 | Cold `./scripts/quickstart.sh --prebuilt` | `37.5 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR pull, warm `postgres:18`, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint |
-| Live full-loop tour (`node examples/tour.ts`) | `0.73 s` (`n=1`) | Discovery, `/ready`, Storefront catalog, cart + `WELCOME10` + `DEMO-GIFT-CARD-2026`, `$0` hosted checkout (`303 -> /orders/thanks`), Admin GraphQL order read |
+| Live full-loop tour (`node examples/tour.ts`) | `0.73 s` (`n=1`) | Discovery, `/ready`, Storefront catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `$0` hosted checkout (HTTP 303 redirect to `/orders/thanks`), Admin GraphQL order read |
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`) |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop; lazy Admin GraphQL schema and lazy Wasm compilation |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7; identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`) |
@@ -155,8 +155,8 @@ The [examples](examples/README.md) directory includes runnable Node 26 starters 
 ## Release status
 
 - **Public beta (`v0.1.0-beta.x`, `db/0944`):** Apache-2.0 engine and merchant admin running on PostgreSQL 18 with forced tenant row-level security (`ARCHWAY_REQUIRE_TENANT_RLS=1`).
-- **Phase 1 payments, tax, fraud, and shipping scope:** Phase 1 verifies **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** (including governed refunds and persistent PayPal operations). Other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) passed contract and fake-server tests and stay gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` until live vendor sandbox traces finish. Shipping BYOK adapters (ShipEngine, EasyPost, ShipBob, ShipStation) remain BYOK preview. See [adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
-- **Order money ledger:** `db/0723` (`cm__order_money_entries`) provides the schema and append primitive (`src/money/append.ts`) ahead of Step 2 dual-writer cutover; live orders read and write the established money tables (`cm__orders`, `cm__payment_transactions`, `cm__refunds`, `cm__order_edits`). See [ROADMAP.md](ROADMAP.md) for Phase 1 GA hardening and Phase 2 (B2B, POS, automation).
+- **Verified payment and tax adapters.** Phase 1 verifies Stripe, Stripe Tax, PayPal Complete Payments, and Braintree (including governed refunds and persistent PayPal operations). Other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) passed contract and fake-server tests and stay gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` until live vendor sandbox traces finish. Shipping BYOK adapters (ShipEngine, EasyPost, ShipBob, ShipStation) remain BYOK preview. See [adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
+- **Order money ledger:** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover; live orders read and write the established money tables (`cm__orders`, `cm__payment_transactions`, `cm__refunds`, `cm__order_edits`). See [ROADMAP.md](ROADMAP.md) for Phase 1 GA hardening and Phase 2 (B2B, POS, automation).
 
 ## Architecture
 

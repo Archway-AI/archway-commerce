@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const TOUR_SCRIPT = fileURLToPath(new URL("../examples/tour.ts", import.meta.url));
 const CART_CHECKOUT_SCRIPT = fileURLToPath(new URL("../examples/storefront-graphql/cart-checkout.ts", import.meta.url));
 
-type MockMode = "happy" | "depleted_empty" | "depleted_partial_503";
+type MockMode = "happy" | "depleted_empty" | "depleted_partial_503" | "external_redirect_303";
 
 type MockServerHandle = {
   baseUrl: string;
@@ -26,11 +26,15 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
-async function startMockEngine(mode: MockMode, expectedAdminKey = "cmk_test_secret_owner_key_999"): Promise<MockServerHandle> {
+async function startMockEngine(
+  mode: MockMode,
+  expectedAdminKey = "cmk_test_secret_owner_key_999",
+  externalRedirectUrl = "https://checkout.stripe.com/c/pay/cs_test_123",
+): Promise<MockServerHandle> {
   const requests: MockServerHandle["requests"] = [];
   let baseUrl = "";
-  let cartToken = "c1-tour-token";
-  let cartKey = "c1-tour-key";
+  const cartToken = "c1-tour-token";
+  const cartKey = "c1-tour-key";
   let discountApplied = false;
   let giftCardApplied = false;
   let buyerEmail: string | null = null;
@@ -45,7 +49,7 @@ async function startMockEngine(mode: MockMode, expectedAdminKey = "cmk_test_secr
     let appliedGiftCards: { lastCharacters: string; amountUsed: { amount: string; currencyCode: string }; balance: { amount: string; currencyCode: string } }[] = [];
 
     if (giftCardApplied) {
-      if (mode === "happy") {
+      if (mode === "happy" || mode === "external_redirect_303") {
         amountUsed = totalWithShipping;
         balance = 100 - totalWithShipping;
         appliedGiftCards = [{
@@ -148,8 +152,6 @@ async function startMockEngine(mode: MockMode, expectedAdminKey = "cmk_test_secr
 
       if (q.includes("cartCreate")) {
         operation = "cartCreate";
-        cartToken = "c1-tour-token";
-        cartKey = "c1-tour-key";
         discountApplied = false;
         giftCardApplied = false;
         buyerEmail = null;
@@ -201,6 +203,11 @@ async function startMockEngine(mode: MockMode, expectedAdminKey = "cmk_test_secr
       if (mode === "depleted_partial_503") {
         res.writeHead(503, { "content-type": "text/html; charset=utf-8" });
         res.end("<p>Checkout is not configured on this server.</p>");
+        return;
+      }
+      if (mode === "external_redirect_303") {
+        res.writeHead(303, { location: externalRedirectUrl });
+        res.end();
         return;
       }
       if (!buyerEmail) {
@@ -409,6 +416,56 @@ describe("examples/tour.ts", () => {
       assert.match(run.stdout, /Settings -> Payments/);
     } finally {
       await mock.close();
+    }
+  });
+
+  test("does not fetch an external 303 redirect (e.g. Stripe Hosted Checkout), skips order claim and Step 5, and exits 0", async () => {
+    const ownerKey = "cmk_owner_redirect_guard_secret";
+    const stripeMock = await startMockEngine("external_redirect_303", ownerKey, "https://checkout.stripe.com/c/pay/cs_test_123");
+    try {
+      const run = await runScript(TOUR_SCRIPT, [], {
+        ARCHWAY_API_URL: stripeMock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(run.stderr, "");
+      assert.match(run.stdout, /4\. Checkout\s+hosted payment redirect \(HTTP 303; payment provider is configured on this server\)/);
+      assert.match(run.stdout, new RegExp(`Checkout URL\\s+${stripeMock.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/checkouts/cn/c1-tour-token`));
+      assert.doesNotMatch(run.stdout, /\$0 order placed/);
+      assert.doesNotMatch(run.stdout, /Thank-you URL/);
+      assert.doesNotMatch(run.stdout, /checkout\.stripe\.com/);
+      assert.doesNotMatch(run.stdout, /5\. Admin API\s+Order/);
+      assert.equal(stripeMock.requests.some((r) => r.path === "/orders/thanks"), false);
+      assert.equal(stripeMock.requests.some((r) => r.operation === "adminOrders"), false);
+    } finally {
+      await stripeMock.close();
+    }
+
+    let trapHits = 0;
+    const trapServer = createServer((_req, res) => {
+      trapHits++;
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<strong id="order-number">#9999</strong>`);
+    });
+    await new Promise<void>((resolve) => trapServer.listen(0, "127.0.0.1", resolve));
+    const trapAddress = trapServer.address();
+    assert.ok(trapAddress && typeof trapAddress === "object");
+    const trapUrl = `http://127.0.0.1:${trapAddress.port}/orders/thanks?session_id=free_cross_origin_trap`;
+    const crossOriginMock = await startMockEngine("external_redirect_303", ownerKey, trapUrl);
+    try {
+      const run = await runScript(TOUR_SCRIPT, [], {
+        ARCHWAY_API_URL: crossOriginMock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(trapHits, 0, "must never fetch a cross-origin redirect target");
+      assert.doesNotMatch(run.stdout, /\$0 order placed/);
+      assert.match(run.stdout, /payment provider is configured on this server/);
+    } finally {
+      await crossOriginMock.close();
+      trapServer.closeAllConnections();
+      await new Promise<void>((resolve, reject) => trapServer.close((err) => (err ? reject(err) : resolve())));
     }
   });
 });

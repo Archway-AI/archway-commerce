@@ -8,7 +8,6 @@ import { DEPLOYMENT_ENV, SHOP_ENV } from "../src/shop/env-vars.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
-// Use the workspace's locked YAML parser, including pnpm's isolated layout.
 const require = createRequire(import.meta.url);
 function parseYaml(source: string) {
   let parser: string;
@@ -143,7 +142,7 @@ test("Render keeps owner access separate and uses generated or operator-supplied
     const entries = new Map(web.envVars.map(entry => [entry.key, entry]));
     assert.equal(entries.size, web.envVars.length);
     assert.ok(!("preDeployCommand" in web));
-    for (const key of engine ? [...sharedSecrets, "ARCHWAY_ADMIN_TOKEN"] : ["ADMIN_SESSION_SECRET"]) {
+    for (const key of engine ? sharedSecrets : ["ADMIN_SESSION_SECRET"]) {
       assert.deepEqual(entries.get(key), { key, generateValue: true });
     }
     for (const key of engine ? supplied : ["ADMIN_BASE_URL", "COMMERCE_ENGINE_URL"]) {
@@ -151,6 +150,7 @@ test("Render keeps owner access separate and uses generated or operator-supplied
     }
     for (const { key, value } of web.envVars) {
       assert.notEqual(key, "DATABASE_URL_UNPOOLED");
+      assert.notEqual(key, "ARCHWAY_ADMIN_TOKEN");
       if (/(?:SECRET|TOKEN|PASSWORD|_KEY)$/.test(key)) assert.equal(value, undefined, key);
     }
   }
@@ -189,4 +189,14 @@ test("Docker Compose accepts the VPS configuration", t => {
   if (result.error && "code" in result.error && result.error.code === "ENOENT") return t.skip("Docker CLI unavailable");
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("VPS README passes --env-file .env to every Compose command", () => {
+  const readme = read("deploy/vps/README.md");
+  const commands = [...readme.matchAll(/docker compose [^\n`]+/g)].map(match => match[0]);
+  assert.ok(commands.length >= 5, `expected at least 5 docker compose commands, found ${commands.length}`);
+  for (const command of commands) {
+    assert.match(command, /-f deploy\/vps\/docker-compose\.caddy\.yml\b/, command);
+    assert.match(command, /--env-file(?:\s+|=)\.env\b/, command);
+  }
 });

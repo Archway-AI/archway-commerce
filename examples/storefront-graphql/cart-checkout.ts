@@ -63,7 +63,9 @@ if (USE_DEMO_GIFT_CARD) {
   const countryCode = data.shop?.paymentSettings?.countryCode?.trim().toUpperCase() || "CA";
   const deliveryAddress = countryCode === "US"
     ? { firstName: "Demo", lastName: "Shopper", address1: "123 Main St", city: "San Francisco", province: "CA", country: "US", zip: "94105" }
-    : { firstName: "Demo", lastName: "Shopper", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: countryCode, zip: "K2P 1L4" };
+    : countryCode === "CA"
+      ? { firstName: "Demo", lastName: "Shopper", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" }
+      : { firstName: "Demo", lastName: "Shopper", address1: "123 Demo St", city: "Demo City", country: countryCode, zip: "10001" };
   const identified = await storefront<{ cartBuyerIdentityUpdate: { cart: Cart; userErrors: UserError[] } }>(
     `mutation Buyer($cartId: ID!, $buyerIdentity: CartBuyerIdentityInput!) { cartBuyerIdentityUpdate(cartId: $cartId, buyerIdentity: $buyerIdentity) { cart { ${CART_FIELDS} } userErrors { field message } } }`,
     {

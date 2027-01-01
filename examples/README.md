@@ -10,7 +10,7 @@ The Shopify SDK and MCP examples import workspace packages (`@shopify/admin-api-
 
 | Example | What it shows | Run |
 | --- | --- | --- |
-| [tour.ts](tour.ts) | Recommended 5-second end-to-end tour (no `pnpm install` or Stripe keys): Discovery, `/ready`, Storefront catalog + cart with `WELCOME10` + `DEMO-GIFT-CARD-2026`, `$0` hosted checkout confirmation, and optional Admin GraphQL verification | `node examples/tour.ts` |
+| [tour.ts](tour.ts) | Recommended 5-second end-to-end tour (no `pnpm install` or Stripe keys): Discovery, `/ready`, Storefront catalog and cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `$0` hosted checkout confirmation, and optional Admin GraphQL verification | `node examples/tour.ts` |
 | [storefront-graphql](storefront-graphql) | Catalog query, then `cartCreate`, `cartLinesAdd` and `checkoutUrl` (pass `--demo-gift-card` for a `$0` cart) | `node examples/storefront-graphql/cart-checkout.ts` |
 | [admin-graphql](admin-graphql) | `X-Shopify-Access-Token`, `Idempotency-Key` and `extensions.cost` | `ARCHWAY_OWNER_KEY=<cmk_...> node examples/admin-graphql/products-orders.ts` |
 | [shopify-sdk-drop-in](shopify-sdk-drop-in) | Shopify's unmodified `@shopify/admin-api-client` against a local engine | `ARCHWAY_OWNER_KEY=<cmk_...> node examples/shopify-sdk-drop-in/index.ts` |

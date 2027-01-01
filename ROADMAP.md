@@ -4,7 +4,7 @@ This roadmap separates what works in the current public beta from what comes nex
 
 For how Archway compares with other platforms, see [docs/comparison.md](docs/comparison.md). For internals and measurements, see [docs/architecture.md](docs/architecture.md).
 
-## Phase 1: Core commerce and Shopify `2026-10` compatibility (current beta, `v0.1.0-beta.x`)
+## Phase 1 core commerce and Shopify `2026-10` compatibility (current beta, `v0.1.0-beta.x`)
 
 These ship in this repository today under Apache-2.0.
 
@@ -24,7 +24,7 @@ These ship in this repository today under Apache-2.0.
 - Live vendor sandbox promotion for the BYOK adapters gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd and NoFraud pass contract and fake-server tests. Each one leaves the gate after live sandbox traces are recorded ([adapter verification status](docs/payments-release-runbook.md#adapter-verification-status)).
 - More storefront verification. `scripts/verify-hydrogen` runs an unmodified Hydrogen template in a browser today. The plan adds the same style of check for more Hydrogen templates and for Astro starters.
 
-## Phase 2: B2B, POS and automation
+## Phase 2 B2B, POS, and automation
 
 The [merchant parity tracker](docs/parity/merchant-gaps.md) marks these out of scope for Phase 1. They are the next candidates once Phase 1 reaches GA.
 

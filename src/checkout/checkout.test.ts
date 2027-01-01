@@ -10,6 +10,8 @@ import { createApp } from "../server.ts";
 import { createHash, randomUUIDv7 } from "node:crypto";
 import { carts, checkouts, discountCodes, giftCards, inventoryLevels, inventoryReservations, locations, orders, paymentTransactions, products, shopPolicies, shops, variants } from "../db/schema.ts";
 import { issueGiftCard } from "../giftcards/store.ts";
+import { registerTaxAccount } from "../payments/accounts.ts";
+import { noneTaxProvider } from "../tax/port.ts";
 import { checkoutDepsFromEnv } from "./config.ts";
 import { checkInvariants } from "./invariants.ts";
 import { ensureOrder, type SessionLike } from "./orders.ts";
@@ -240,7 +242,7 @@ describe("checkout", () => {
       }
     });
 
-    test("without a payment provider, a $0 gift-card cart completes end-to-end while unpaid carts stay 503", async () => {
+    test("without a payment provider, completes a $0 gift-card cart end-to-end, asks for missing email on a covered cart, and returns 503 on unpaid carts", async () => {
       const bare = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined }));
       const cardCode = "DEMO-GIFT-CARD-2026";
       const issued = await withTx(t.db, async (tx) => issueGiftCard(tx, shop.orgId, {
@@ -249,13 +251,11 @@ describe("checkout", () => {
         lastCharacters: "2026", expiresAt: null, note: "demo",
       }, "seed", randomUUIDv7()), { orgId: shop.orgId });
 
-      // Unpaid cart without gift card stays 503 and leaves zero checkouts or reservations.
       const unpaid = await newCart(shop, [{ variant: shop.A, quantity: 1 }]);
       assert.equal((await bare.request(`/checkouts/cn/${unpaid.token}?key=${unpaid.key}`)).status, 503);
       assert.deepEqual(await checkoutsOf(unpaid.id), []);
       assert.equal((await levelOf(t.db, shop.orgId, shop.A.id)).reserved, 0);
 
-      // Gift-card cart missing email returns 409 asking for buyer details and leaves zero holds.
       const missingEmail = await writeCart(shop.ctx, {
         kind: "create",
         input: { lines: [{ merchandiseId: shop.A.gid, quantity: 1 }], discountCodes: ["SAVE10"], giftCardCodes: [cardCode] },
@@ -266,7 +266,6 @@ describe("checkout", () => {
       assert.match(await refusedRes.text(), /Add your email to the cart/i);
       assert.equal((await levelOf(t.db, shop.orgId, shop.A.id)).reserved, 0);
 
-      // Full zero-key $0 gift-card checkout: 20.00 - 2.00 (SAVE10) + 5.00 shipping = 23.00 covered 100% by card.
       const zeroDue = await writeCart(shop.ctx, {
         kind: "create",
         input: {
@@ -311,6 +310,63 @@ describe("checkout", () => {
       const txns = await t.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, shop.orgId), eq(paymentTransactions.orderId, order.id)));
       assert.deepEqual(txns.map((row) => [row.provider, row.kind, row.amountMinor]), [["gift_card", "sale", 2300n]]);
       assert.deepEqual(await checkInvariants(t.pool), []);
+    });
+
+    test("without a payment provider, a shop with external tax_provider=avalara and tax_mode=none returns 503 on both unpaid and gift-card carts", async () => {
+      const taxAccount = await withOrg(shop.orgId, () => registerTaxAccount(t.db, shop.orgId, { taxProvider: "avalara", accountRef: "avatax_test" }));
+      await t.db.update(shops)
+        .set({ taxProvider: "avalara", taxAccountId: taxAccount.id, taxMode: "none" })
+        .where(eq(shops.orgId, shop.orgId));
+
+      const cardCode = "DEMO-GIFT-CARD-2026";
+      const issued = await withTx(t.db, async (tx) => issueGiftCard(tx, shop.orgId, {
+        initialMinor: 10000, currency: "CAD",
+        codeSha256: createHash("sha256").update("DEMOGIFTCARD2026", "utf8").digest("hex"),
+        lastCharacters: "2026", expiresAt: null, note: "demo",
+      }, "seed", randomUUIDv7()), { orgId: shop.orgId });
+
+      let externalTaxCalls = 0;
+      const avalaraTax = {
+        ...noneTaxProvider,
+        id: "avalara" as const,
+        accountRef: "avatax_test",
+        calculateTax: async () => {
+          externalTaxCalls++;
+          throw new Error("external tax provider must not be called when payment provider is unconfigured");
+        },
+      };
+      const bare = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined }));
+      const bareWithTax = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined, tax: avalaraTax }));
+
+      const unpaid = await newCart(shop, [{ variant: shop.A, quantity: 1 }]);
+      assert.equal((await bare.request(`/checkouts/cn/${unpaid.token}?key=${unpaid.key}`)).status, 503);
+      assert.equal((await bareWithTax.request(`/checkouts/cn/${unpaid.token}?key=${unpaid.key}`)).status, 503);
+      assert.deepEqual(await checkoutsOf(unpaid.id), []);
+
+      const giftCart = await writeCart(shop.ctx, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: shop.A.gid, quantity: 1 }],
+          discountCodes: ["SAVE10"],
+          giftCardCodes: [cardCode],
+          buyerIdentity: {
+            email: "demo@example.com",
+            countryCode: "CA",
+            deliveryAddressPreferences: [{
+              deliveryAddress: { firstName: "Demo", lastName: "Shopper", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" },
+            }],
+          },
+        },
+      });
+      assert.ok(giftCart.cart, JSON.stringify(giftCart.userErrors));
+      assert.equal((await bare.request(`/checkouts/cn/${giftCart.cart.credentials.token}?key=${giftCart.cart.credentials.key}`)).status, 503);
+      assert.equal((await bareWithTax.request(`/checkouts/cn/${giftCart.cart.credentials.token}?key=${giftCart.cart.credentials.key}`)).status, 503);
+
+      assert.equal(externalTaxCalls, 0);
+      assert.deepEqual(await checkoutsOf(giftCart.cart.cart.id), []);
+      assert.equal((await levelOf(t.db, shop.orgId, shop.A.id)).reserved, 0);
+      const [cardRow] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
+      assert.equal(cardRow.balanceMinor, 10000n);
     });
   });
 

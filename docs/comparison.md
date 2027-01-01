@@ -19,7 +19,7 @@ Archway Commerce is in public beta (`v0.1.0-beta.x`). See [ROADMAP.md](../ROADMA
 
 ## Archway Commerce in one paragraph
 
-Archway Commerce is a Node.js engine that speaks Shopify's GraphQL wire format, a Next.js merchant admin that calls the engine's Admin REST API, a scheduler container and PostgreSQL 18. Tenant isolation lives in the database. Every `base.cm__*` table with an `org_id` column carries a forced `tenant_org` policy (`db/activation/tenant_rls.sql`), and the engine refuses to boot with `ARCHWAY_REQUIRE_TENANT_RLS=1` unless its login is `NOSUPERUSER NOBYPASSRLS`. Cart pricing and refund allocation run in a Rust crate compiled to Wasm. Third-party logic runs as Wasm inside a `wasmi` interpreter with fuel, memory and wall-clock limits. [docs/architecture.md](architecture.md) covers each mechanism with file paths and measurements.
+Archway Commerce is a Node.js engine that speaks Shopify's GraphQL wire format, a Next.js merchant admin that calls the engine's Admin REST API, a scheduler container and PostgreSQL 18. Tenant isolation lives in the database. Every `base.cm__*` table with an `org_id` column except the three global cross-shop tables (`cm__shops`, `cm__reconcile_schedule`, `cm__shop_cron_schedule`) carries a forced `tenant_org` policy (`db/activation/tenant_rls.sql`), and the engine refuses to boot with `ARCHWAY_REQUIRE_TENANT_RLS=1` unless its login is `NOSUPERUSER NOBYPASSRLS`. Cart pricing and refund allocation run in a Rust crate compiled to Wasm. Third-party logic runs as Wasm inside a `wasmi` interpreter with fuel, memory and wall-clock limits. [docs/architecture.md](architecture.md) covers each mechanism with file paths and measurements.
 
 ## Key differences
 
@@ -37,7 +37,7 @@ Vendure is built on NestJS with its own GraphQL schema, split into a Shop API an
 
 ### Saleor
 
-Saleor is a Python and Django application with its own GraphQL API. Saleor apps run as separate services and integrate through webhooks and the API, which gives language-independent extensions. Archway apps also integrate through webhooks and the API, and can additionally ship Wasm functions that run inside the checkout path under a fuel and wall-clock budget. Teams choosing between them are often choosing a runtime. Saleor runs on Python, Archway on Node.js.
+Saleor is a Python and Django application with its own GraphQL API. Saleor apps run as separate services and integrate through webhooks and the API, which gives language-independent extensions. Archway apps integrate through webhooks and the API, and can also ship Wasm functions that run inside the checkout path under a fuel and wall-clock budget. Teams choosing between them are often choosing a runtime. Saleor runs on Python, Archway on Node.js.
 
 ### WooCommerce
 

@@ -36,20 +36,20 @@ Keep an encrypted backup of `.env` separate from your PostgreSQL backups. Losing
 ## 3. Start and verify
 
 ```bash
-docker compose -f deploy/vps/docker-compose.caddy.yml up -d --wait
-docker compose -f deploy/vps/docker-compose.caddy.yml exec -T app node scripts/runtime-proof.ts
+docker compose --env-file .env -f deploy/vps/docker-compose.caddy.yml up -d --wait
+docker compose --env-file .env -f deploy/vps/docker-compose.caddy.yml exec -T app node scripts/runtime-proof.ts
 curl -fsS "https://$COMMERCE_DOMAIN/health"
 curl -fsS "https://$ADMIN_DOMAIN/api/health"
 ```
 
-The `db-init` service applies migrations and forces tenant row-level security. The proof checks the runtime login and isolation between two temporary shops. It exits silently on success. Caddy can take a minute to obtain certificates after Compose returns. If either HTTPS check fails, inspect `docker compose -f deploy/vps/docker-compose.caddy.yml logs caddy` and check DNS.
+The `db-init` service applies migrations and forces tenant row-level security. The proof checks the runtime login and isolation between two temporary shops. It exits silently on success. Caddy can take a minute to obtain certificates after Compose returns. If either HTTPS check fails, inspect `docker compose --env-file .env -f deploy/vps/docker-compose.caddy.yml logs caddy` and check DNS.
 
 ## 4. Create the shop and first owner
 
 Choose the name and lowercase handle before running this once in a private terminal. Caddy blocks public platform and internal routes, so call the engine from its own container.
 
 ```bash
-docker compose -f deploy/vps/docker-compose.caddy.yml exec -T app node --input-type=module <<'JS'
+docker compose --env-file .env -f deploy/vps/docker-compose.caddy.yml exec -T app node --input-type=module <<'JS'
 const shop = { name: "My shop", handle: "my-shop" }
 const response = await fetch("http://127.0.0.1:4318/admin/v1/platform/shops", {
   method: "POST",
@@ -71,7 +71,7 @@ For an existing shop, mint a separate owner key with its organization UUID.
 
 ```bash
 read -rp "Shop UUID " ORG_ID
-docker compose -f deploy/vps/docker-compose.caddy.yml exec -T app node scripts/gov-keys.ts create \
+docker compose --env-file .env -f deploy/vps/docker-compose.caddy.yml exec -T app node scripts/gov-keys.ts create \
   --org "$ORG_ID" --kind person --role owner --display "Shop owner"
 ```
 
