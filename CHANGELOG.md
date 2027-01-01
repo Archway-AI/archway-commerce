@@ -1,0 +1,203 @@
+# Changelog
+
+All notable changes to Archway Commerce are documented in this file.
+
+This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Embedded a starter themes preview image (`docs/assets/storefront-themes.png`)
+  and measured Apple Silicon quickstart timing for `./scripts/quickstart.sh --prebuilt`
+  in `README.md`. (#29)
+
+### Changed
+
+- Updated `README.md` and `docs/apps.md` to scaffold `archway.app.v1` apps directly
+  with `npx @archwayai/app-cli` from npm instead of cloning and building from source.
+  (#28)
+
+## [0.1.0-beta.6] - 2026-12-31
+
+### Added
+
+- Added `scripts/quickstart.sh` to generate local `.env` secrets with `umask 077`,
+  boot the Docker Compose stack with a single `db-init` run, seed `mock.shop`, run
+  `scripts/runtime-proof.ts`, and mint an interactive demo owner key. (#26)
+- Added `ConfigAdapter` (`archway.config-adapter.v1` and `archway.commerce.config.v1`),
+  governed `cm.config.apply`, the `/admin/v1/orgs/:orgId/config` endpoints (`export`,
+  `validate`, `diff`, and `apply`), and `db/0901_config_apply_receipts.sql` under
+  forced PostgreSQL 18 row-level security. (#13)
+- Expanded Shopify `2026-10` parity across `db/0905` through `db/0943` with app-owned
+  Wasm functions (cart transforms, cart and checkout validations, delivery and payment
+  customizations), a Rust taxonomy parser (`crates/taxonomy`) with category-constrained
+  metafields, standard metafield templates, reverse fulfillment and original-tender
+  split refund allocation in Rust (`crates/pricing/src/refund.rs`), and broader Admin
+  GraphQL and Storefront coverage. (#14)
+- Added PostgreSQL 18 `base.archway_org_id()` RLS helper and table comments
+  (`db/0944_rls_org_helper_and_table_comments.sql`), least-privilege `commerce_app`
+  Docker Compose bootstrap (`scripts/db-bootstrap-runtime.ts`), canonical `db/schema.sql`
+  drift checks (`pnpm db:schema:check`), deterministic `db/privileges.json` verification
+  (`pnpm db:privileges:check`), `scripts/runtime-proof.ts`, and `docs/database.md`.
+  (#15, #16)
+- Added Merchant Admin Product Bundles (`/bundles`), Selling Plan product and variant
+  pickers, Draft Order edit and delete flows, Post-purchase offers audit cards, Wasm
+  Functions, custom Shipping Profile, Gift Card, and staff alert views, READMEs for
+  `packages/cli`, `packages/sdk`, and `apps/operator`, and `--target astro` support in
+  `archway shopify migrate-theme`. (#22, #23)
+- Added rolling `2026-01` to `2026-10` API version support,
+  `GET /admin/api/:version/shop.json`, local demo media placeholders, persistent PayPal
+  operation tracking, and completed Braintree governed refunds. (#22)
+
+### Changed
+
+- Gated unverified BYOK payment, tax, fraud, and landed-cost preview adapters behind
+  `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` and kept Stripe, Stripe Tax, PayPal Complete
+  Payments, and Braintree enabled by default. (#22)
+- Updated prebuilt GHCR Compose tags to `0.1.0-beta.6`, added multi-architecture GHCR
+  image builds, removed dormant CI schedule triggers, guarded `main` CI concurrency,
+  assigned CI test files dynamically across shards, and verified committed Wasm binaries
+  concurrently. (#8, #9, #11, #12, #22, #26)
+- Updated `README.md`, `CONTRIBUTING.md`, `docs/apps.md`, and self-hosting guides for
+  the single-command quickstart and forced tenant RLS posture, and refreshed Admin
+  styling. (#10, #26)
+
+### Fixed
+
+- Preserved merchant recommendation ordering, empty-list overrides, and visible child
+  stock rules in Storefront `productRecommendations` and combined listings. (#17)
+- Aligned Rust Wasm pricing output to cart line order across checkout and discount
+  functions, and rejected missing or conflicting line IDs. (#18)
+- Scoped `read_own_subscription_contracts` reads, upgraded `@archwayai/ui` to `0.14.0`,
+  and stabilized background email delivery tests. (#6, #7)
+- Fixed generated Astro theme scaffolds to build standalone with `@astrojs/node`,
+  forwarded `TRUST_PROXY` and `TRUST_PROXY_HOPS` in Docker Compose, and set executable
+  permissions on `packages/mcp/src/cli.ts`. (#23, #24)
+- Hardened S3 pinned fetches, egress deadlines, app upgrade re-consent and SHA-256
+  pinning, GraphQL fragment limits, streaming JSONL bulk exports, ShipEngine RSA-SHA256
+  webhook verification, and `TRUST_PROXY_HOPS` parsing. (#22, #23)
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.5` apply additive migrations `db/0901_config_apply_receipts.sql`
+  and `db/0905` through `db/0944_rls_org_helper_and_table_comments.sql`.
+- Docker Compose deployments run `db-init` automatically to provision the least-privilege
+  `commerce_app` login and enforce `ARCHWAY_REQUIRE_TENANT_RLS=1` on `app`.
+
+## [0.1.0-beta.5] - 2026-12-25
+
+### Added
+
+- Added `docker-compose.prebuilt.yml` to run the 4-service stack (`db`, `app`, `admin`,
+  `cron`) from published GHCR images (`ghcr.io/archway-ai/archway-commerce:0.1.0-beta.5`
+  and `ghcr.io/archway-ai/archway-commerce-admin:0.1.0-beta.5`). (#5)
+- Added an interactive owner-key quickstart and a 60-second GitHub-repo app walkthrough
+  in `README.md`. (#5)
+
+### Changed
+
+- Expanded `docs/apps.md` with `archway.app.v1` monorepo subpath specifiers, manifest
+  validation, SHA-pinned installs and upgrades, capability diffs, and atomic cascade
+  uninstall behavior. (#5)
+- Refreshed `docs/parity/merchant-gaps.md` and launch documentation through `db/0900`. (#5)
+
+## [0.1.0-beta.4] - 2026-12-25
+
+### Added
+
+- Added store management and selling features across `db/0871` through `db/0892`, with
+  customer privacy erasure, abandoned checkout operations, markets and catalog taxes,
+  customer metafields, order shipping edits, store credit tender, post-purchase upsells,
+  product tax codes, email suppressions, custom domain diagnostics, expanded Wasm
+  function targets, multi-locale translations, sales channels, custom reports, digital
+  downloads, search merchandising, and back-in-stock waitlists. (#4)
+- Added enterprise operations across `db/0893` through `db/0897`, with split shipping
+  across shipping profiles, Shopify `2026-10` Admin GraphQL bulk operations
+  (`bulkOperationRunQuery` and `bulkOperationRunMutation`), pre-order and
+  try-before-you-buy selling plans with deposits, 3PL cancellation and inbound
+  receiving workflows, scheduled store backups, and Admin Settings coverage. (#4)
+- Added zero-marketplace GitHub-repo apps (`archway.app.v1`, `db/0900`) with SHA-pinned
+  inspect, install, subpath-preserving upgrade, and atomic uninstall across Wasm
+  functions, checkout blocks, custom pixels, webhooks, and `$app:` metafields. (#4)
+- Delegated Console OIDC store bindings to the Commerce engine (#1), seeded default
+  hosted URLs and verified domains on `cm.shop.create` (#2), and added a private S3
+  media proxy, active health pollers, and a canonical NDJSON Shopify bulk importer. (#4)
+
+### Changed
+
+- Improved Admin and query scale across `db/0876` through `db/0881` and `db/0898`
+  through `db/0899` with hot-path composite indexes, sharded discount and inventory
+  counters, single-transaction Admin auth and settings reads, SQL report rewrites, and
+  Next.js prefetch reductions. (#4)
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.3` apply migrations `db/0871` through
+  `db/0900_github_source_apps.sql` before deploying the new application build.
+
+## [0.1.0-beta.3] - 2026-12-21
+
+### Fixed
+
+- Copied `src/governance/staff-roles.ts` into the `apps/admin/Dockerfile` build stage,
+  watched it in `.github/workflows/docker.yml`, and enforced cross-package Dockerfile
+  copy coverage in `apps/admin/tests/unit/dockerfile-imports.test.ts` so GHCR admin
+  images build and publish cleanly.
+- Normalized omitted `transaction_details`, `items`, and `balances` fields to empty
+  arrays when PayPal Transaction Search returns zero results, and switched Admin
+  PayPal connection testing to `PayPalClient.verifyCredentials` (`POST /v1/oauth2/token`).
+
+## [0.1.0-beta.2] - 2026-12-21
+
+### Added
+
+- Added the 4-service Docker Compose stack (`db`, `app`, `admin`, `cron`) and automated
+  GHCR image publishing for `ghcr.io/archway-ai/archway-commerce` and
+  `ghcr.io/archway-ai/archway-commerce-admin`.
+- Added direct PayPal Complete Payments seller onboarding and checkout, Cart and PDP
+  Express Checkout API with Adyen express wallets, Braintree and Adyen dispute evidence
+  submission, signed-grant buyer receipt links, and checkout tipping (`db/0865` through
+  `db/0866`).
+- Added clean-room Liquid merchant notifications and automatic triggers across 14
+  customer and staff flows (`db/0867`).
+- Added per-resource staff roles (`db/0868`), dynamic tenant-isolated customer segments
+  with forced RLS (`db/0869`), and Archway Shipping managed EasyPost mode with an
+  append-only label billing ledger (`db/0870`, `docs/archway-shipping.md`).
+- Added cohort retention and tax-liability CSV reports, a governed bulk product
+  spreadsheet editor (`/products/bulk`), video and 3D model product media, conversion
+  attribution summaries, and the `pnpm verify:sandboxes` preflight CLI.
+
+### Migration notes
+
+- Upgrades from `v0.1.0-beta.1` apply migrations `db/0865` through
+  `db/0870_archway_shipping_managed.sql` before deploying the new application build.
+
+## [0.1.0-beta.1] - 2026-12-21
+
+Initial Apache-2.0 public developer preview of Archway Commerce.
+
+### Added
+
+- Added the Node.js commerce engine, hosted checkout, PostgreSQL 18 schema through
+  `db/0864_dispute_evidence_submission.sql`, Rust and Wasm pricing and WASI preview1
+  discount functions, and the Next.js merchant admin app (`@archwayai/ui`).
+- Added documented subsets of Shopify `2026-10` Storefront GraphQL, Admin GraphQL,
+  Admin REST, Customer Account API, and HMAC-signed webhooks (`X-Shopify-Hmac-Sha256`)
+  backed by zero-prose GraphQL SDL contracts.
+- Added multi-provider checkout and payment adapters (Stripe, Stripe Connect,
+  Braintree, Adyen, PayPal Complete Payments, NMI, and Authorize.Net), multi-MID
+  routing and failover, tax-inclusive pricing, Stripe Tax, Avalara, Anrok, Zonos DDP,
+  Signifyd, NoFraud, gift cards, discounts, subscriptions, and PDF order invoices.
+- Added standalone human-in-the-loop governance with optional Base Layer integration,
+  PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
+  envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
+
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.5...v0.1.0-beta.6
+[0.1.0-beta.5]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.4...v0.1.0-beta.5
+[0.1.0-beta.4]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.3...v0.1.0-beta.4
+[0.1.0-beta.3]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.2...v0.1.0-beta.3
+[0.1.0-beta.2]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.1...v0.1.0-beta.2
+[0.1.0-beta.1]: https://github.com/Archway-AI/archway-commerce/releases/tag/v0.1.0-beta.1
