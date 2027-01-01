@@ -1,15 +1,26 @@
-import { and, eq, isNotNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import { sumMinor } from "../money/money.ts";
 import { createHash } from "node:crypto";
 import type { CallOptions } from "../checkout/stripe.ts";
-import type { Db } from "../db/client.ts";
+import type { Db, Queryable, Tx } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
-import { paymentSnapshots as snapshots, providerOperations as ops } from "../db/schema.ts";
+import { checkouts, paymentSnapshots as snapshots, providerOperations as ops, refunds as refundRows } from "../db/schema.ts";
 import { digest } from "./braintree-operations.ts";
 import { evidenceFields, type EvidenceWrite } from "./evidence.ts";
-import { fromMoney, toMoney, type Authorization, type Capture, type Order, type PayPalClient, type Transaction } from "./paypal-client.ts";
-import type { Amount, Capability, Cursor, Movement, Page, Payment, PaymentGatewayPort, PaymentState,
-  Payout, ProviderFinancePort, Refund, Result, Route, Session } from "./port.ts";
+import {
+  fromMoney,
+  toMoney,
+  type Authorization,
+  type Capture,
+  type Order,
+  type PayPalAddress,
+  type PayPalClient,
+  type PayPalShipping,
+  type PaymentResource,
+  type Transaction,
+} from "./paypal-client.ts";
+import type { Amount, Capability, Cursor, Failure, Movement, Page, Payment, PaymentGatewayPort, PaymentState,
+  Payout, ProviderFinancePort, Refund, Result, Route, Session, ShippingAddressInput } from "./port.ts";
 
 export type PayPalRoute = Omit<Route, "paymentProvider"> & { readonly paymentProvider: "paypal" };
 export type PayPalGatewayOptions = {
@@ -26,13 +37,22 @@ export const paypalCapabilities: Capability = {
 };
 
 const ok = <T>(value: T) => ({ ok: true, value } as const);
-const fail = (code: "configuration" | "invalid" | "malformed" | "unsupported" | "conflict", unknown = false) =>
-  ({ ok: false, error: { kind: "provider", code, unknown } } as const);
+const fail = (
+  code: "configuration" | "invalid" | "malformed" | "unsupported" | "conflict",
+  unknown = false,
+  reason?: Extract<Failure, { kind: "provider" }>["reason"],
+) => ({ ok: false, error: { kind: "provider", code, unknown, ...(reason ? { reason } : {}) } } as const);
 const valid = (amount: Amount) => typeof amount.minor === "bigint" && amount.minor > 0n && paypalCapabilities.supportedCurrencies.includes(amount.currency);
 const same = (a: Amount, b: Amount) => a.currency === b.currency && a.minor === b.minor;
 const validKey = (key: string) => typeof key === "string" && /^[!-~]{1,108}$/.test(key);
+const COUNTRY_RE = /^[A-Za-z]{2}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const normUuid = (id: string) => id.replaceAll("-", "").toLowerCase();
+const REFUND_STATUS_RANK: Record<Refund["status"], number> = { pending: 0, succeeded: 1, failed: 2 };
 export const paypalRequestSnapshotId = (requestDigest: string) => requestDigest.slice(0, 32);
 export const paypalResponseSnapshotId = (requestDigest: string) => digest(["paypal:response", requestDigest]).slice(0, 32);
+export const paypalSettlementSnapshotId = (requestDigest: string, status: "succeeded" | "failed") =>
+  digest(["paypal:settlement", requestDigest, status]).slice(0, 32);
 export function paypalOperationDigest(
   route: Route,
   operation: string,
@@ -133,6 +153,186 @@ function deserializeSession(raw: unknown): Session | null {
   return { id: s.id, clientRef: s.clientRef, ...(typeof s.redirectUrl === "string" ? { redirectUrl: s.redirectUrl } : {}) };
 }
 
+function normalizeShippingAddress(raw: unknown): ShippingAddressInput | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const input = raw as Record<string, unknown>;
+  const address1 = typeof input.address1 === "string" ? input.address1.trim() : "";
+  const city = typeof input.city === "string" ? input.city.trim() : "";
+  const countryCode = typeof input.countryCode === "string" ? input.countryCode.trim().toUpperCase() : "";
+  if (!address1 || !city || !COUNTRY_RE.test(countryCode)) return null;
+  const name = typeof input.name === "string" && input.name.trim() ? input.name.trim() : undefined;
+  const address2 = typeof input.address2 === "string" && input.address2.trim() ? input.address2.trim() : undefined;
+  const provinceCode = typeof input.provinceCode === "string" && input.provinceCode.trim() ? input.provinceCode.trim() : undefined;
+  const zip = typeof input.zip === "string" && input.zip.trim() ? input.zip.trim() : undefined;
+  return {
+    ...(name ? { name } : {}),
+    address1,
+    ...(address2 ? { address2 } : {}),
+    city,
+    ...(provinceCode ? { provinceCode } : {}),
+    ...(zip ? { zip } : {}),
+    countryCode,
+  };
+}
+
+function toPayPalShipping(address: ShippingAddressInput): PayPalShipping {
+  return {
+    ...(address.name ? { name: { full_name: address.name } } : {}),
+    address: {
+      address_line_1: address.address1,
+      ...(address.address2 ? { address_line_2: address.address2 } : {}),
+      admin_area_2: address.city,
+      ...(address.provinceCode ? { admin_area_1: address.provinceCode } : {}),
+      ...(address.zip ? { postal_code: address.zip } : {}),
+      country_code: address.countryCode.toUpperCase(),
+    },
+  };
+}
+
+function buildCreateOrderBody(input: {
+  checkoutId: string;
+  capture: "auto" | "manual";
+  amount: Amount;
+  returnUrl: string;
+  shippingRequired?: boolean;
+  shippingAddress?: ShippingAddressInput | null;
+}) {
+  const shippingPreference = input.shippingRequired === false
+    ? "NO_SHIPPING"
+    : input.shippingAddress
+      ? "SET_PROVIDED_ADDRESS"
+      : undefined;
+  return {
+    intent: (input.capture === "manual" ? "AUTHORIZE" : "CAPTURE") as "AUTHORIZE" | "CAPTURE",
+    purchase_units: [{
+      custom_id: input.checkoutId,
+      amount: toMoney(input.amount),
+      ...(input.shippingRequired !== false && input.shippingAddress
+        ? { shipping: toPayPalShipping(input.shippingAddress) }
+        : {}),
+    }],
+    payment_source: {
+      paypal: {
+        experience_context: {
+          return_url: input.returnUrl,
+          user_action: "PAY_NOW",
+          ...(shippingPreference ? { shipping_preference: shippingPreference } : {}),
+        },
+      },
+    },
+  };
+}
+
+const normAddrText = (v?: string | null) => v ? v.trim().replace(/\s+/g, " ").toUpperCase() : "";
+const normAddrPostal = (v?: string | null) => v ? v.trim().replace(/[\s-]+/g, "").toUpperCase() : "";
+
+export function paypalShippingAddressesMatch(expected: ShippingAddressInput, actual: PayPalAddress): boolean {
+  if (!actual.country_code || normAddrText(actual.country_code) !== normAddrText(expected.countryCode)) return false;
+  if (!actual.address_line_1 || normAddrText(actual.address_line_1) !== normAddrText(expected.address1)) return false;
+  if (!actual.admin_area_2 || normAddrText(actual.admin_area_2) !== normAddrText(expected.city)) return false;
+  if (expected.zip?.trim() && normAddrPostal(actual.postal_code) !== normAddrPostal(expected.zip)) return false;
+  if (expected.provinceCode?.trim() && normAddrText(actual.admin_area_1) !== normAddrText(expected.provinceCode)) return false;
+  return true;
+}
+
+function mapRefundResource(resource: PaymentResource, captureId: string, expectedAmount: Amount): Refund | null {
+  if (!["COMPLETED", "PENDING", "FAILED", "CANCELLED"].includes(resource.status)) return null;
+  let amount: Amount;
+  try {
+    amount = fromMoney(resource.amount);
+  } catch {
+    return null;
+  }
+  if (!same(amount, expectedAmount)) return null;
+  return {
+    id: resource.id,
+    paymentId: captureId,
+    amount,
+    status: resource.status === "COMPLETED" ? "succeeded" : resource.status === "PENDING" ? "pending" : "failed",
+  };
+}
+
+async function readLatestPayPalSnapshot(
+  q: Queryable,
+  orgId: string,
+  requestDigest: string,
+): Promise<Record<string, unknown> | null> {
+  const resId = responseSnapshotId(requestDigest);
+  const succeededId = paypalSettlementSnapshotId(requestDigest, "succeeded");
+  const failedId = paypalSettlementSnapshotId(requestDigest, "failed");
+  const rows = await q.select({ id: snapshots.id, money: snapshots.money }).from(snapshots)
+    .where(and(eq(snapshots.orgId, orgId), inArray(snapshots.id, [resId, succeededId, failedId])));
+  const byId = new Map(rows.map(r => [normUuid(r.id), r.money]));
+  const chosen = byId.get(failedId) ?? byId.get(succeededId) ?? byId.get(resId);
+  return chosen && typeof chosen === "object" ? chosen as Record<string, unknown> : null;
+}
+
+export async function hasTerminalPayPalRefundSnapshot(q: Queryable, orgId: string, requestDigest: string): Promise<boolean> {
+  const latest = await readLatestPayPalSnapshot(q, orgId, requestDigest);
+  const parsed = latest ? deserializeOperation(latest.value) : null;
+  return Boolean(parsed && "status" in parsed && parsed.status !== "pending");
+}
+
+export async function recordPayPalRefundSettlement(
+  tx: Tx,
+  route: Route,
+  op: typeof ops.$inferSelect,
+  refund: Refund,
+  at: Date,
+): Promise<void> {
+  const payload = { value: serializeOperation(refund) };
+  await tx.insert(snapshots).values({
+    orgId: route.orgId,
+    id: responseSnapshotId(op.requestDigest),
+    money: payload,
+    currency: refund.amount.currency,
+    lines: [],
+    tax: {},
+    createdAt: at,
+  }).onConflictDoNothing();
+  const opWhere = and(
+    eq(ops.orgId, route.orgId),
+    eq(ops.paymentProvider, "paypal"),
+    eq(ops.providerAccountId, route.accountId),
+    eq(ops.merchantAccountId, route.merchantAccountId),
+    eq(ops.operationKey, op.operationKey),
+  );
+  if (refund.status === "succeeded" || refund.status === "failed") {
+    const existingLatest = await readLatestPayPalSnapshot(tx, route.orgId, op.requestDigest);
+    const existingParsed = existingLatest ? deserializeOperation(existingLatest.value) : null;
+    const existingRank = existingParsed && "status" in existingParsed ? REFUND_STATUS_RANK[existingParsed.status] : -1;
+    if (REFUND_STATUS_RANK[refund.status] >= existingRank) {
+      await tx.insert(snapshots).values({
+        orgId: route.orgId,
+        id: paypalSettlementSnapshotId(op.requestDigest, refund.status),
+        money: payload,
+        currency: refund.amount.currency,
+        lines: [],
+        tax: {},
+        createdAt: at,
+      }).onConflictDoNothing();
+    }
+    await tx.update(ops).set({
+      state: "confirmed",
+      remoteId: refund.id,
+      lastErrorCode: null,
+      leaseUntil: null,
+      nextDueAt: null,
+      updatedAt: at,
+    }).where(opWhere);
+    return;
+  }
+  if (await hasTerminalPayPalRefundSnapshot(tx, route.orgId, op.requestDigest)) return;
+  await tx.update(ops).set({
+    state: "confirmed",
+    remoteId: refund.id,
+    lastErrorCode: null,
+    leaseUntil: null,
+    nextDueAt: op.nextDueAt ?? at,
+    updatedAt: at,
+  }).where(opWhere);
+}
+
 async function project<T, U>(result: Result<T>, map: (value: T) => U, write = false): Result<U> {
   const response = await result;
   if (!response.ok) return response;
@@ -212,6 +412,7 @@ export function createPayPalGateway(
   const pageSize = opts.pageSize ?? 100;
   const db = opts.db;
   const operations = new Map<string, Payment | Refund>();
+  const sessionShipping = new Map<string, ShippingAddressInput>();
 
   const opKey = (key: string) => and(
     eq(ops.orgId, route.orgId),
@@ -221,6 +422,52 @@ export function createPayPalGateway(
     eq(ops.operationKey, key),
   );
 
+  async function loadFrozenShippingAddress(sessionId: string, checkoutId?: string): Promise<ShippingAddressInput | null> {
+    const cached = sessionShipping.get(sessionId);
+    if (cached) return cached;
+    if (!db) return null;
+    return withOrg(route.orgId, async () => {
+      const [createOp] = await db.select({ requestDigest: ops.requestDigest }).from(ops).where(and(
+        eq(ops.orgId, route.orgId),
+        eq(ops.paymentProvider, "paypal"),
+        eq(ops.providerAccountId, route.accountId),
+        eq(ops.merchantAccountId, route.merchantAccountId),
+        eq(ops.operation, "createSession"),
+        eq(ops.remoteId, sessionId),
+      )).limit(1);
+      if (createOp) {
+        const [reqSnap] = await db.select({ money: snapshots.money }).from(snapshots)
+          .where(and(eq(snapshots.orgId, route.orgId), eq(snapshots.id, requestSnapshotId(createOp.requestDigest))));
+        const req = reqSnap?.money as Record<string, unknown> | undefined;
+        if (req?.shippingRequired === false) return null;
+        return normalizeShippingAddress(req?.shippingAddress);
+      }
+      if (checkoutId && UUID_RE.test(checkoutId)) {
+        const [row] = await db.select({ delivery: checkouts.giftDeliveryAddress }).from(checkouts).where(and(
+          eq(checkouts.orgId, route.orgId),
+          eq(checkouts.id, checkoutId),
+          eq(checkouts.paymentProvider, "paypal"),
+          eq(checkouts.providerAccountId, route.accountId),
+          eq(checkouts.merchantAccountId, route.merchantAccountId),
+          eq(checkouts.providerSessionId, sessionId),
+        )).limit(1);
+        if (row?.delivery) {
+          const name = [row.delivery.firstName?.trim(), row.delivery.lastName?.trim()].filter(Boolean).join(" ").trim() || undefined;
+          return normalizeShippingAddress({
+            name,
+            address1: row.delivery.address1,
+            address2: row.delivery.address2,
+            city: row.delivery.city,
+            provinceCode: row.delivery.provinceCode,
+            zip: row.delivery.zip,
+            countryCode: row.delivery.countryCode,
+          });
+        }
+      }
+      return null;
+    });
+  }
+
   async function saveConfirmed(
     key: string,
     requestDigest: string,
@@ -228,6 +475,7 @@ export function createPayPalGateway(
     remoteId: string | null,
     operationResult: Payment | Refund,
     sessionResult?: Session,
+    saveOpts?: { keepNextDueAt?: boolean },
   ) {
     if (!db) return;
     const finishAt = new Date(now());
@@ -244,10 +492,40 @@ export function createPayPalGateway(
         lines: [],
         tax: {},
         createdAt: finishAt,
-      }).onConflictDoUpdate({
-        target: [snapshots.orgId, snapshots.id],
-        set: { money: payload },
-      });
+      }).onConflictDoNothing();
+
+      if ("status" in operationResult) {
+        const existingLatest = await readLatestPayPalSnapshot(tx, route.orgId, requestDigest);
+        const existingParsed = existingLatest ? deserializeOperation(existingLatest.value) : null;
+        const existingStatus = existingParsed && "status" in existingParsed ? existingParsed.status : null;
+        const existingRank = existingStatus ? REFUND_STATUS_RANK[existingStatus] : -1;
+        if ((operationResult.status === "succeeded" || operationResult.status === "failed") &&
+            REFUND_STATUS_RANK[operationResult.status] >= existingRank) {
+          await tx.insert(snapshots).values({
+            orgId: route.orgId,
+            id: paypalSettlementSnapshotId(requestDigest, operationResult.status),
+            money: payload,
+            currency: operationResult.amount.currency,
+            lines: [],
+            tax: {},
+            createdAt: finishAt,
+          }).onConflictDoNothing();
+        }
+        const wasTerminal = existingStatus !== null && existingStatus !== "pending";
+        const nowTerminal = operationResult.status !== "pending" || wasTerminal;
+        await tx.update(ops).set({
+          state: "confirmed",
+          remoteId,
+          lastErrorCode: null,
+          leaseUntil: null,
+          ...(nowTerminal
+            ? (wasTerminal ? {} : { nextDueAt: saveOpts?.keepNextDueAt ? finishAt : null })
+            : { nextDueAt: finishAt }),
+          updatedAt: finishAt,
+        }).where(and(opKey(key), eq(ops.attemptFence, fence)));
+        return;
+      }
+
       await tx.update(ops).set({
         state: "confirmed",
         remoteId,
@@ -324,11 +602,8 @@ export function createPayPalGateway(
         return { kind: "conflict" as const };
       }
       if (existing.state === "confirmed") {
-        const [snap] = await tx.select({ money: snapshots.money }).from(snapshots)
-          .where(and(eq(snapshots.orgId, route.orgId), eq(snapshots.id, responseSnapshotId(requestDigest))));
-        const replayed = snap?.money && typeof snap.money === "object"
-          ? replayFromSnapshot(snap.money as Record<string, unknown>)
-          : null;
+        const snap = await readLatestPayPalSnapshot(tx, route.orgId, requestDigest);
+        const replayed = snap ? replayFromSnapshot(snap) : null;
         if (replayed !== null) return { kind: "replay" as const, value: replayed };
         return { kind: "conflict" as const };
       }
@@ -369,7 +644,8 @@ export function createPayPalGateway(
     const { error } = response;
     const unknown = error.kind === "provider" ? error.unknown : error.kind === "retryable" ? error.outcome === "unknown" : false;
     const state = unknown ? "unknown" : "refused";
-    const code = `${error.kind}:${error.code}`;
+    const reason = error.kind === "provider" && error.reason ? `:${error.reason}` : "";
+    const code = `${error.kind}:${error.code}${reason}`;
     const finishedAt = new Date(now());
     await withOrg(route.orgId, () => db.update(ops).set({
       state,
@@ -386,23 +662,44 @@ export function createPayPalGateway(
     minimum(currency) { return paypalCapabilities.supportedCurrencies.includes(currency) ? 1n : null; },
     async createSession(p, o) {
       if (!valid(p.amount) || !p.checkoutId || !["manual", "auto"].includes(p.capture)) return fail("invalid");
+      const shippingAddress = p.shippingRequired === false
+        ? null
+        : p.shippingAddress !== undefined
+          ? normalizeShippingAddress(p.shippingAddress)
+          : null;
+      if ((p.shippingRequired === true || (p.shippingRequired !== false && p.shippingAddress !== undefined)) && !shippingAddress) {
+        return fail("invalid");
+      }
+      const requestFacts: Record<string, unknown> = {
+        checkoutId: p.checkoutId,
+        capture: p.capture,
+        amount: { currency: p.amount.currency, minor: String(p.amount.minor) },
+        returnUrl: p.returnUrl,
+        ...(p.shippingRequired !== undefined ? { shippingRequired: p.shippingRequired } : {}),
+        ...(shippingAddress ? { shippingAddress } : {}),
+      };
+      const orderBody = buildCreateOrderBody({
+        checkoutId: p.checkoutId,
+        capture: p.capture,
+        amount: p.amount,
+        returnUrl: p.returnUrl,
+        shippingRequired: p.shippingRequired,
+        shippingAddress,
+      });
       return persistWrite(
         "createSession",
         p.key,
-        { checkoutId: p.checkoutId, capture: p.capture, amount: { currency: p.amount.currency, minor: String(p.amount.minor) }, returnUrl: p.returnUrl },
+        requestFacts,
         p.amount.currency,
         o,
-        () => project(client.createOrder({
-          intent: p.capture === "manual" ? "AUTHORIZE" : "CAPTURE",
-          purchase_units: [{ custom_id: p.checkoutId, amount: toMoney(p.amount) }],
-          payment_source: { paypal: { experience_context: { return_url: p.returnUrl, user_action: "PAY_NOW" } } },
-        }, p.key, o), order => {
+        () => project(client.createOrder(orderBody, p.key, o), order => {
           const redirectUrl = order.links?.find(l => l.rel === "approve" || l.rel === "payer-action")?.href;
           const expected = client.live ? "https://www.paypal.com/" : "https://www.sandbox.paypal.com/";
           if (redirectUrl && !redirectUrl.startsWith(expected)) throw new TypeError();
           const created = session(order);
           if (!same(created.amount, p.amount) || created.checkoutId !== p.checkoutId ||
             order.intent !== (p.capture === "manual" ? "AUTHORIZE" : "CAPTURE")) throw new TypeError();
+          if (shippingAddress) sessionShipping.set(order.id, shippingAddress);
           const sessionResult: Session = { id: order.id, clientRef: order.id, redirectUrl };
           return { value: sessionResult, operationResult: created, remoteId: order.id, sessionResult };
         }, true),
@@ -420,15 +717,29 @@ export function createPayPalGateway(
         async () => {
           const order = await client.getOrder(p.sessionId, o);
           if (!order.ok) return order;
+          const frozenShipping = await loadFrozenShippingAddress(p.sessionId, order.value.purchase_units[0]?.custom_id);
+          const approvedAddress = order.value.purchase_units[0]?.shipping?.address;
+          if (frozenShipping && approvedAddress && !paypalShippingAddressesMatch(frozenShipping, approvedAddress)) {
+            return fail("conflict", false, "shipping_address_mismatch");
+          }
           const result = order.value.intent === "AUTHORIZE" ? client.authorizeOrder(p.sessionId, p.key, o)
             : client.captureOrder(p.sessionId, p.key, o);
-          return project(result, value => {
+          const response = await result;
+          if (!response.ok) return response;
+          const capturedAddress = response.value.purchase_units[0]?.shipping?.address;
+          if (frozenShipping && capturedAddress && !paypalShippingAddressesMatch(frozenShipping, capturedAddress)) {
+            return fail("conflict", true, "shipping_address_mismatch");
+          }
+          try {
+            const value = response.value;
             if (value.intent !== order.value.intent || value.purchase_units[0].custom_id !== order.value.purchase_units[0].custom_id)
               throw new TypeError();
             const paid = session(value);
             if (!paid.paymentId || (value.intent === "CAPTURE") !== !!paid.chargeId || !same(paid.amount, fromMoney(order.value.purchase_units[0].amount))) throw new TypeError();
-            return { value: paid, operationResult: paid, remoteId: paid.paymentId };
-          }, true);
+            return ok({ value: paid, operationResult: paid, remoteId: paid.paymentId });
+          } catch {
+            return fail("malformed", true);
+          }
         },
         snap => {
           const parsed = deserializeOperation(snap.value);
@@ -521,7 +832,20 @@ export function createPayPalGateway(
       return project(Promise.resolve(capture), value => payment(value, "capture"));
     },
     async findOperation(key, o) {
-      if (!db) return ok(structuredClone(operations.get(key) ?? null));
+      if (!db) {
+        const existing = operations.get(key) ?? null;
+        if (existing && "status" in existing && existing.status === "pending") {
+          const live = await client.getRefund(existing.id, o);
+          if (live.ok) {
+            const mapped = mapRefundResource(live.value, existing.paymentId, existing.amount);
+            if (mapped) {
+              operations.set(key, structuredClone(mapped));
+              return ok(mapped);
+            }
+          }
+        }
+        return ok(structuredClone(existing));
+      }
       if (!validKey(key)) return ok(null);
       if (orgInScope() && orgInScope() !== route.orgId) return fail("configuration");
       const loaded = await withOrg(route.orgId, async () => {
@@ -529,11 +853,10 @@ export function createPayPalGateway(
         if (!op) return null;
         const [reqSnap] = await db.select({ money: snapshots.money }).from(snapshots)
           .where(and(eq(snapshots.orgId, route.orgId), eq(snapshots.id, requestSnapshotId(op.requestDigest))));
-        const [resSnap] = op.state === "confirmed"
-          ? await db.select({ money: snapshots.money }).from(snapshots)
-            .where(and(eq(snapshots.orgId, route.orgId), eq(snapshots.id, responseSnapshotId(op.requestDigest))))
-          : [];
-        return { op, req: reqSnap?.money as Record<string, unknown> | undefined, res: resSnap?.money as Record<string, unknown> | undefined };
+        const res = op.state === "confirmed"
+          ? await readLatestPayPalSnapshot(db, route.orgId, op.requestDigest)
+          : null;
+        return { op, req: reqSnap?.money as Record<string, unknown> | undefined, res: res ?? undefined };
       });
       if (!loaded || loaded.op.state === "refused") return ok(null);
       const { op, req, res } = loaded;
@@ -542,28 +865,63 @@ export function createPayPalGateway(
         const captureId = typeof req?.paymentId === "string" ? req.paymentId : null;
         const expectedAmount = parseReqAmount(req?.amount);
         if (!captureId || !expectedAmount) return ok(null);
-        const cap = await client.getCapture(captureId, o);
-        if (!cap.ok) return cap;
-        const orderId = cap.value.supplementary_data?.related_ids?.order_id;
-        if (!orderId) return ok(null);
-        const order = await client.getOrder(orderId, o);
-        if (!order.ok) return order;
-        const candidates = (order.value.purchase_units[0]?.payments?.refunds ?? []).filter(r =>
-          (!r.supplementary_data?.related_ids?.capture_id || r.supplementary_data.related_ids.capture_id === captureId) &&
-          ["COMPLETED", "PENDING", "FAILED", "CANCELLED"].includes(r.status),
-        );
-        let matched = op.remoteId ? candidates.find(r => r.id === op.remoteId) : undefined;
-        if (!op.remoteId) {
-          const claimed = await withOrg(route.orgId, () => db.select({ remoteId: ops.remoteId }).from(ops).where(and(
-            eq(ops.orgId, route.orgId),
-            eq(ops.paymentProvider, "paypal"),
-            eq(ops.providerAccountId, route.accountId),
-            eq(ops.merchantAccountId, route.merchantAccountId),
-            eq(ops.operation, "refund"),
-            ne(ops.operationKey, key),
-            isNotNull(ops.remoteId),
-          )));
-          const claimedIds = new Set(claimed.map(row => row.remoteId!));
+        let matched: PaymentResource | undefined;
+        if (op.remoteId) {
+          const direct = await client.getRefund(op.remoteId, o);
+          if (direct.ok) {
+            const relatedCap = direct.value.supplementary_data?.related_ids?.capture_id;
+            if (relatedCap && relatedCap !== captureId) return fail("conflict", true);
+            if (!["COMPLETED", "PENDING", "FAILED", "CANCELLED"].includes(direct.value.status)) return fail("malformed", true);
+            matched = direct.value;
+          } else if (direct.error.kind === "provider" && direct.error.code === "invalid") {
+            const cap = await client.getCapture(captureId, o);
+            if (!cap.ok) return cap;
+            const orderId = cap.value.supplementary_data?.related_ids?.order_id;
+            if (!orderId) return ok(null);
+            const order = await client.getOrder(orderId, o);
+            if (!order.ok) return order;
+            matched = (order.value.purchase_units[0]?.payments?.refunds ?? []).find(r =>
+              r.id === op.remoteId &&
+              (!r.supplementary_data?.related_ids?.capture_id || r.supplementary_data.related_ids.capture_id === captureId) &&
+              ["COMPLETED", "PENDING", "FAILED", "CANCELLED"].includes(r.status),
+            );
+          } else {
+            return direct;
+          }
+        } else {
+          const cap = await client.getCapture(captureId, o);
+          if (!cap.ok) return cap;
+          const orderId = cap.value.supplementary_data?.related_ids?.order_id;
+          if (!orderId) return ok(null);
+          const order = await client.getOrder(orderId, o);
+          if (!order.ok) return order;
+          const candidates = (order.value.purchase_units[0]?.payments?.refunds ?? []).filter(r =>
+            (!r.supplementary_data?.related_ids?.capture_id || r.supplementary_data.related_ids.capture_id === captureId) &&
+            ["COMPLETED", "PENDING", "FAILED", "CANCELLED"].includes(r.status),
+          );
+          const [claimedOps, claimedRefunds] = await withOrg(route.orgId, () => Promise.all([
+            db.select({ remoteId: ops.remoteId }).from(ops).where(and(
+              eq(ops.orgId, route.orgId),
+              eq(ops.paymentProvider, "paypal"),
+              eq(ops.providerAccountId, route.accountId),
+              eq(ops.merchantAccountId, route.merchantAccountId),
+              eq(ops.operation, "refund"),
+              ne(ops.operationKey, key),
+              isNotNull(ops.remoteId),
+            )),
+            db.select({ providerRefundId: refundRows.providerRefundId }).from(refundRows).where(and(
+              eq(refundRows.orgId, route.orgId),
+              eq(refundRows.paymentProvider, "paypal"),
+              eq(refundRows.providerAccountId, route.accountId),
+              eq(refundRows.merchantAccountId, route.merchantAccountId),
+              ...(UUID_RE.test(key) ? [ne(refundRows.id, key)] : []),
+              isNotNull(refundRows.providerRefundId),
+            )),
+          ]));
+          const claimedIds = new Set([
+            ...claimedOps.map(row => row.remoteId!),
+            ...claimedRefunds.map(row => row.providerRefundId!),
+          ]);
           const matching = candidates.filter(r => {
             if (claimedIds.has(r.id)) return false;
             try {
@@ -592,7 +950,7 @@ export function createPayPalGateway(
           amount,
           status: matched.status === "COMPLETED" ? "succeeded" : matched.status === "PENDING" ? "pending" : "failed",
         };
-        await saveConfirmed(key, op.requestDigest, op.attemptFence, refund.id, refund);
+        await saveConfirmed(key, op.requestDigest, op.attemptFence, refund.id, refund, undefined, { keepNextDueAt: true });
         return ok(refund);
       };
 
@@ -608,11 +966,17 @@ export function createPayPalGateway(
         const returnUrl = typeof req?.returnUrl === "string" ? req.returnUrl : null;
         const expectedAmount = parseReqAmount(req?.amount);
         if (!checkoutId || !capture || !returnUrl || !expectedAmount || !valid(expectedAmount)) return ok(null);
-        const orderRes = await client.createOrder({
-          intent: capture === "manual" ? "AUTHORIZE" : "CAPTURE",
-          purchase_units: [{ custom_id: checkoutId, amount: toMoney(expectedAmount) }],
-          payment_source: { paypal: { experience_context: { return_url: returnUrl, user_action: "PAY_NOW" } } },
-        }, key, o);
+        const shippingRequired = typeof req?.shippingRequired === "boolean" ? req.shippingRequired : undefined;
+        const shippingAddress = shippingRequired === false ? null : normalizeShippingAddress(req?.shippingAddress);
+        if (shippingRequired === true && !shippingAddress) return ok(null);
+        const orderRes = await client.createOrder(buildCreateOrderBody({
+          checkoutId,
+          capture,
+          amount: expectedAmount,
+          returnUrl,
+          shippingRequired,
+          shippingAddress,
+        }), key, o);
         if (!orderRes.ok) return orderRes;
         const order = orderRes.value;
         const redirectUrl = order.links?.find(l => l.rel === "approve" || l.rel === "payer-action")?.href;
@@ -628,6 +992,7 @@ export function createPayPalGateway(
             order.intent !== (capture === "manual" ? "AUTHORIZE" : "CAPTURE")) {
           return fail("conflict", true);
         }
+        if (shippingAddress) sessionShipping.set(order.id, shippingAddress);
         const sessionResult: Session = { id: order.id, clientRef: order.id, redirectUrl };
         await saveConfirmed(key, op.requestDigest, op.attemptFence, order.id, created, sessionResult);
         return ok(created);
@@ -638,7 +1003,8 @@ export function createPayPalGateway(
         if (parsed) {
           if (op.operation === "refund" && "status" in parsed && parsed.status === "pending" && op.remoteId) {
             const refreshed = await recoverRefund();
-            return refreshed.ok && refreshed.value ? refreshed : ok(parsed);
+            if (!refreshed.ok) return refreshed.error.kind === "retryable" ? ok(parsed) : refreshed;
+            return refreshed.value ? ok(refreshed.value) : ok(parsed);
           }
           return ok(parsed);
         }

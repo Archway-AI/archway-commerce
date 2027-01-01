@@ -8,7 +8,19 @@ import { isLivePaymentsAllowed, type Amount, type Failure, type Result } from ".
 
 export type Money = { currency_code: string; value: string };
 export type Link = { rel: string; href: string; method?: string };
-type PaymentResource = {
+export type PayPalAddress = {
+  address_line_1?: string;
+  address_line_2?: string;
+  admin_area_2?: string;
+  admin_area_1?: string;
+  postal_code?: string;
+  country_code: string;
+};
+export type PayPalShipping = {
+  name?: { full_name: string };
+  address?: PayPalAddress;
+};
+export type PaymentResource = {
   id: string; status: string; amount: Money; custom_id?: string; invoice_id?: string;
   create_time?: string; links?: Link[];
   supplementary_data?: { related_ids?: { order_id?: string; authorization_id?: string; capture_id?: string } };
@@ -17,6 +29,7 @@ export type Authorization = PaymentResource & { expiration_time?: string };
 export type Capture = PaymentResource & { final_capture?: boolean };
 export type PurchaseUnit = {
   amount: Money; reference_id?: string; custom_id?: string; invoice_id?: string; description?: string;
+  shipping?: PayPalShipping;
   payments?: { authorizations?: Authorization[]; captures?: Capture[]; refunds?: PaymentResource[] };
 };
 export type Order = {
@@ -104,6 +117,7 @@ const jwtPart = (data: object) => Buffer.from(JSON.stringify(data)).toString("ba
 const orders = "/v2/checkout/orders";
 const authorizations = "/v2/payments/authorizations";
 const captures = "/v2/payments/captures";
+const refundsPath = "/v2/payments/refunds";
 const disputes = "/v1/customer/disputes";
 
 type Write = { key: string; body: object | string };
@@ -297,6 +311,10 @@ export class PayPalClient {
 
   getCapture(id: string, o: CallOptions) {
     return this.#request<Capture>(captures + "/" + segment(id), o, data => payment(data) && data.id === id);
+  }
+
+  getRefund(id: string, o: CallOptions) {
+    return this.#request<PaymentResource>(refundsPath + "/" + segment(id), o, data => payment(data) && data.id === id);
   }
 
   refundCapture(id: string, body: { amount?: Money; invoice_id?: string; note_to_payer?: string }, key: string, o: CallOptions) {

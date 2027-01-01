@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, ne, or } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { orgInScope, withOrg } from "../db/org-scope.ts";
 import { orders, providerOperations as ops, refunds, subscriptionCycleCharges as claims } from "../db/schema.ts";
@@ -7,7 +7,7 @@ import { editFlag, withSegment } from "../orders/attention.ts";
 import { mitAttemptKey, settlePaidMitClaim } from "../subscriptions/mit-scheduler.ts";
 import type { PaymentGatewayPort } from "./port.ts";
 import type { CommerceBraintree } from "./braintree-adapter.ts";
-import { operationStore, scoped } from "./braintree-operations.ts";
+import { BRAINTREE_AMBIGUOUS_REFUND_ERROR, operationStore, scoped } from "./braintree-operations.ts";
 import { settleDirectRefund } from "./braintree-settlement.ts";
 
 const options = { timeoutMs: 10_000, retries: 1 } as const;
@@ -107,6 +107,7 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
         and(
           scoped(route),
           inArray(ops.operation, ["confirm", "chargeMit", "refund"]),
+          or(isNull(ops.lastErrorCode), ne(ops.lastErrorCode, BRAINTREE_AMBIGUOUS_REFUND_ERROR)),
           or(
             and(eq(ops.state, "confirmed"), lte(ops.nextDueAt, now)),
             and(inArray(ops.state, ["sent", "unknown"]), or(isNull(ops.nextDueAt), lte(ops.nextDueAt, now))),
@@ -127,9 +128,74 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
         if (!op) continue;
         if (op.operation === "refund") {
           const found = await gateway.findOperation(op.operationKey, options);
-          if (!found.ok || !found.value || !("status" in found.value)) continue;
+          if (!found.ok) {
+            if (found.error.kind === "provider" && found.error.reason === "ambiguous_refund") {
+              await db.transaction(async (tx) => {
+                await tx.update(ops).set({
+                  state: "unknown",
+                  lastErrorCode: BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+                  nextDueAt: null,
+                  updatedAt: now,
+                }).where(where);
+                if (op.facts.parentId) {
+                  const [order] = await tx
+                    .select()
+                    .from(orders)
+                    .where(
+                      and(
+                        eq(orders.orgId, orgId),
+                        eq(orders.paymentProvider, "braintree"),
+                        eq(orders.providerAccountId, route.accountId),
+                        eq(orders.merchantAccountId, route.merchantAccountId),
+                        eq(orders.providerPaymentId, op.facts.parentId),
+                      ),
+                    )
+                    .for("update");
+                  if (order) {
+                    const prefix = `Braintree refund ${op.operationKey} requires manual review`;
+                    await editFlag(tx, order, (current) => withSegment(current, prefix, `${prefix} (ambiguous candidate refunds).`), now);
+                  }
+                }
+              });
+            }
+            continue;
+          }
+          if (!found.value || !("status" in found.value)) continue;
           const refund = found.value;
-          if (refund.status === "pending") continue;
+          if (refund.status === "pending") {
+            if (UUID_RE.test(op.operationKey)) {
+              await db.transaction(async (tx) => {
+                const [order] = await tx
+                  .select({ id: orders.id })
+                  .from(orders)
+                  .where(
+                    and(
+                      eq(orders.orgId, orgId),
+                      eq(orders.paymentProvider, "braintree"),
+                      eq(orders.providerAccountId, route.accountId),
+                      eq(orders.merchantAccountId, route.merchantAccountId),
+                      eq(orders.providerPaymentId, refund.paymentId),
+                    ),
+                  )
+                  .for("update");
+                if (order) {
+                  await tx
+                    .update(refunds)
+                    .set({ providerRefundId: refund.id })
+                    .where(
+                      and(
+                        eq(refunds.orgId, orgId),
+                        eq(refunds.orderId, order.id),
+                        eq(refunds.id, op.operationKey),
+                        eq(refunds.providerPaymentId, refund.paymentId),
+                        isNull(refunds.providerRefundId),
+                      ),
+                    );
+                }
+              });
+            }
+            continue;
+          }
           await db.transaction(async (tx) => {
             const [order] = await tx
               .select({ id: orders.id })

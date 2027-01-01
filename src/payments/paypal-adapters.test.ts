@@ -292,8 +292,11 @@ test("live webhook checks reject sandbox certificates locally and propagate remo
 test("webhook event identity, state and related capture", () => {
   const states = {
     "CHECKOUT.ORDER.APPROVED": "approved", "PAYMENT.CAPTURE.COMPLETED": "paid",
+    "PAYMENT.CAPTURE.PENDING": "processing",
     "PAYMENT.CAPTURE.DENIED": "declined", "PAYMENT.CAPTURE.REFUNDED": "refunded",
-    "PAYMENT.CAPTURE.REVERSED": "reversed", "PAYMENT.AUTHORIZATION.CREATED": "authorized",
+    "PAYMENT.CAPTURE.REVERSED": "reversed",
+    "PAYMENT.REFUND.PENDING": "pending", "PAYMENT.REFUND.FAILED": "failed",
+    "PAYMENT.AUTHORIZATION.CREATED": "authorized",
     "PAYMENT.AUTHORIZATION.EXPIRED": "expired", "PAYMENT.AUTHORIZATION.VOIDED": "voided", "CUSTOMER.DISPUTE.CREATED": "open",
     "CUSTOMER.DISPUTE.UPDATED": "updated", "CUSTOMER.DISPUTE.RESOLVED": "resolved",
     "MERCHANT.ONBOARDING.COMPLETED": "onboarded", "MERCHANT.PARTNER-CONSENT.REVOKED": "revoked",
@@ -306,7 +309,7 @@ test("webhook event identity, state and related capture", () => {
     assert.equal(normalized.id, event_type.startsWith("MERCHANT") ? "merchant" :
       event_type.startsWith("CUSTOMER") ? "dispute" : "resource");
     assert.deepEqual(normalized.amount, amount);
-    if (state === "refunded") assert.equal(normalized.captureId, "cap");
+    if (state === "refunded" || state === "pending" || state === "failed") assert.equal(normalized.captureId, "cap");
   }
   assert.equal(normalizePayPalEvent({ id: "evt", event_type: "other", resource: {} }), null);
 });
@@ -464,4 +467,92 @@ test("authorization, capture, refund and void POSTs carry their own operation ke
   const other = await checkout("manual");
   await value(other.gateway.void({ paymentId: other.paymentId, key: "void" }, o));
   assert.equal(keys(other.fake).at(-1), "void");
+});
+
+test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confirm address agreement", async () => {
+  const { fake, gateway } = fixture();
+  const shippingAddress = {
+    name: "Jane Buyer",
+    address1: "1 Main St",
+    address2: "Suite 400",
+    city: "Toronto",
+    provinceCode: "ON",
+    zip: "M5V 1A1",
+    countryCode: "CA",
+  };
+
+  // shippingRequired=true without shippingAddress is rejected before calling PayPal.
+  assert.equal((await failure(gateway.createSession({ ...purchase, key: "missing-addr", shippingRequired: true }, o))).code, "invalid");
+  assert.equal(fake.orders.size, 0);
+
+  // Digital order (shippingRequired=false) sends NO_SHIPPING and omits purchase_units[0].shipping.
+  const digital = await value(gateway.createSession({ ...purchase, key: "digital", shippingRequired: false }, o));
+  const digitalReq = await fake.requests.at(-1)!.json() as {
+    purchase_units: { shipping?: unknown }[];
+    payment_source: { paypal: { experience_context: { shipping_preference?: string } } };
+  };
+  assert.equal(digitalReq.payment_source.paypal.experience_context.shipping_preference, "NO_SHIPPING");
+  assert.equal(digitalReq.purchase_units[0].shipping, undefined);
+  fake.approve(digital.id);
+  assert.equal((await value(gateway.confirm({ key: "confirm-digital", sessionId: digital.id, token: digital.id }, o))).state, "paid");
+
+  // Shippable order sends SET_PROVIDED_ADDRESS and full shipping address.
+  const shippable = await value(gateway.createSession({
+    ...purchase, key: "ship-ok", shippingRequired: true, shippingAddress,
+  }, o));
+  const shipReq = await fake.requests.at(-1)!.json() as {
+    purchase_units: { shipping?: { name?: { full_name?: string }; address?: Record<string, string> } }[];
+    payment_source: { paypal: { experience_context: { shipping_preference?: string } } };
+  };
+  assert.equal(shipReq.payment_source.paypal.experience_context.shipping_preference, "SET_PROVIDED_ADDRESS");
+  assert.deepEqual(shipReq.purchase_units[0].shipping, {
+    name: { full_name: "Jane Buyer" },
+    address: {
+      address_line_1: "1 Main St",
+      address_line_2: "Suite 400",
+      admin_area_2: "Toronto",
+      admin_area_1: "ON",
+      postal_code: "M5V 1A1",
+      country_code: "CA",
+    },
+  });
+  // Normalized address agreement (case, whitespace, postal hyphen/space) succeeds cleanly.
+  fake.approve(shippable.id, {
+    shipping: {
+      address: {
+        address_line_1: "  1   main st ",
+        admin_area_2: "toronto",
+        admin_area_1: "on",
+        postal_code: "m5v1a1",
+        country_code: "ca",
+      },
+    },
+  });
+  assert.equal((await value(gateway.confirm({ key: "confirm-ship-ok", sessionId: shippable.id, token: shippable.id }, o))).state, "paid");
+
+  // Mismatched returned address refuses BEFORE calling captureOrder or authorizeOrder.
+  const tampered = await value(gateway.createSession({
+    ...purchase, key: "ship-mismatch", shippingRequired: true, shippingAddress,
+  }, o));
+  fake.approve(tampered.id, {
+    shipping: {
+      address: {
+        address_line_1: "999 Other Ave",
+        admin_area_2: "Ottawa",
+        admin_area_1: "ON",
+        postal_code: "K1A 0B1",
+        country_code: "CA",
+      },
+    },
+  });
+  const capturesBefore = fake.captures.size;
+  const refused = await failure(gateway.confirm({ key: "confirm-mismatch", sessionId: tampered.id, token: tampered.id }, o));
+  assert.deepEqual(refused, {
+    kind: "provider",
+    code: "conflict",
+    unknown: false,
+    reason: "shipping_address_mismatch",
+  });
+  assert.equal(fake.captures.size, capturesBefore, "mismatched address must be refused before capture");
+  assert.equal(fake.orders.get(tampered.id)?.status, "APPROVED", "order must remain uncaptured on PayPal");
 });

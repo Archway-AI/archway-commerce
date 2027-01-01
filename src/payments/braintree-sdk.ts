@@ -123,6 +123,7 @@ export type Sale = {
   networkTransactionId?: string;
   options: { submitForSettlement: boolean; threeDSecure?: { required: true }; storeInVaultOnSuccess?: boolean; venmo?: { profileId: string } };
 };
+export type RefundRequest = string | { amount: string; orderId?: string };
 export type Transaction = {
   id: string;
   merchantAccountId: string;
@@ -137,6 +138,7 @@ export type Transaction = {
   venmoAccount?: { token?: string };
   networkTransactionId?: string;
   refundedTransactionId?: string;
+  refundIds?: string[];
   gatewayRejectionReason?: string;
   threeDSecureInfo?: ThreeDSecureInfo;
 };
@@ -177,7 +179,7 @@ export interface BraintreeGateway {
     sale(p: Sale): Promise<TransactionResult>;
     submitForSettlement(id: string, amount: string): Promise<TransactionResult>;
     void(id: string): Promise<TransactionResult>;
-    refund(id: string, amount: string): Promise<TransactionResult>;
+    refund(id: string, request: RefundRequest): Promise<TransactionResult>;
     find(id: string): Promise<Transaction>;
     search(orderId: string, merchantAccountId: string): Promise<Transaction[]>;
   };
@@ -191,8 +193,12 @@ export class BraintreeFailure extends Error {
   }
 }
 
-export function rejectProvider(code: Extract<Failure, { kind: "provider" }>["code"], unknown = false): never {
-  throw new BraintreeFailure({ kind: "provider", code, unknown });
+export function rejectProvider(
+  code: Extract<Failure, { kind: "provider" }>["code"],
+  unknown = false,
+  reason?: Extract<Failure, { kind: "provider" }>["reason"],
+): never {
+  throw new BraintreeFailure({ kind: "provider", code, unknown, ...(reason ? { reason } : {}) });
 }
 
 type BraintreeSdk = typeof import("braintree");
@@ -241,7 +247,7 @@ export function sdkGateway(c: BraintreeCredentials, timeoutMs: number, signal?: 
 }
 
 function project(row: braintree.Transaction): Transaction {
-  const { id, status, amount, currencyIsoCode, createdAt, networkTransactionId, refundedTransactionId, gatewayRejectionReason } = row;
+  const { id, status, amount, currencyIsoCode, createdAt, networkTransactionId, refundedTransactionId, refundIds, gatewayRejectionReason } = row;
   const venmo = "venmoAccountDetails" in row ? row.venmoAccountDetails : null;
   return {
     id,
@@ -252,6 +258,7 @@ function project(row: braintree.Transaction): Transaction {
     networkTransactionId,
     threeDSecureInfo: row.threeDSecureInfo,
     refundedTransactionId,
+    ...(Array.isArray(refundIds) ? { refundIds: [...refundIds] } : {}),
     ...(gatewayRejectionReason ? { gatewayRejectionReason } : {}),
     merchantAccountId: row.merchantAccountId ?? "",
     orderId: row.orderId ?? "",
@@ -325,7 +332,14 @@ export function transport(c: BraintreeCredentials, ms: number, signal: AbortSign
       sale: async ({ networkTransactionId: _, ...sale }) => normalized(await (await getSdk()).transaction.sale(sale)),
       submitForSettlement: async (id, amount) => normalized(await (await getSdk()).transaction.submitForSettlement(id, amount)),
       void: async (id) => normalized(await (await getSdk()).transaction.void(id)),
-      refund: async (id, amount) => normalized(await (await getSdk()).transaction.refund(id, amount)),
+      refund: async (id, request) => {
+        const sdk = await getSdk();
+        const call = sdk.transaction.refund as (
+          transactionId: string,
+          options: RefundRequest,
+        ) => Promise<braintree.ValidatedResponse<braintree.Transaction>>;
+        return normalized(await call.call(sdk.transaction, id, request));
+      },
       find: async (id) => project(await (await getSdk()).transaction.find(id)),
       async search(orderId, merchantAccountId) {
         const sdk = await getSdk();

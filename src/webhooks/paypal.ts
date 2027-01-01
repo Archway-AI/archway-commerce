@@ -1,3 +1,4 @@
+import { randomUUIDv7 } from "node:crypto";
 import { applyProviderDispute } from "../checkout/disputes.ts";
 import { settleDirectRefund } from "../payments/braintree-settlement.ts";
 import { applyGatewayCheckout, reconcileManualCheckout } from "../payments/gateway-settlement.ts";
@@ -8,7 +9,7 @@ import type { Context, Hono } from "hono";
 import { withTx, type Db, type Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { preorgPayPalMerchant } from "../db/preorg.ts";
-import { checkouts, orders, paymentAccounts as accounts, providerEvents } from "../db/schema.ts";
+import { checkouts, orders, paymentAccounts as accounts, providerEvents, providerOperations as ops, refunds } from "../db/schema.ts";
 import { decimal } from "../format.ts";
 import { readBoundedBytes } from "../http/body.ts";
 import { MAX_WEBHOOK_BODY_BYTES } from "../http/query-budget.ts";
@@ -16,13 +17,16 @@ import { setOrgId } from "../ops/log.ts";
 import { onRoute } from "../payments/card-operations.ts";
 import { invalidatePaymentRoutes } from "../payments/events.ts";
 import { parseWireJson, paypalByokOptions } from "../payments/gateway-wire.ts";
+import { recordPayPalRefundSettlement } from "../payments/paypal-adapter.ts";
 import { PayPalClient } from "../payments/paypal-client.ts";
 import { paypalPartnerConfig } from "../payments/paypal-connect-config.ts";
 import { normalizePayPalEvent, type PayPalEvent, verifyPayPalWebhook } from "../payments/paypal-webhooks.ts";
 import type { Route } from "../payments/port.ts";
 import { resolveStripeWebhookShop, routedShopOf } from "../shop/resolve.ts";
 import { loadShopSettings } from "../shop/settings.ts";
+import { taxColumns } from "../tax/operations.ts";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type Fact = NonNullable<ReturnType<typeof normalizePayPalEvent>>;
 
 async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
@@ -51,17 +55,82 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
   if (kind === "order") return "received";
   if (!amount || amount.minor <= 0n) throw new Error("Missing amount");
   if (kind === "refund" || kind === "dispute") {
-    if (!captureId) throw new Error("Missing capture");
-    const rows = await tx.select({ paymentId: orders.providerPaymentId, currency: orders.currency }).from(orders)
-      .where(and(eq(orders.orgId, orgId), eq(orders.paymentProvider, "paypal"), eq(orders.providerAccountId, accountId),
-        eq(orders.merchantAccountId, merchantAccountId), eq(orders.providerChargeId, captureId))).limit(2);
-    const paymentId = rows[0]?.paymentId;
-    if (rows.length !== 1 || !paymentId || rows[0].currency !== amount.currency) throw new Error("Unknown capture");
+    let matchedOrder: typeof orders.$inferSelect | undefined;
+    let resolvedCaptureId = captureId;
+    if (resolvedCaptureId) {
+      const rows = await tx.select().from(orders)
+        .where(and(eq(orders.orgId, orgId), eq(orders.paymentProvider, "paypal"), eq(orders.providerAccountId, accountId),
+          eq(orders.merchantAccountId, merchantAccountId), eq(orders.providerChargeId, resolvedCaptureId))).limit(2).for("update");
+      if (rows.length !== 1) throw new Error("Unknown capture");
+      matchedOrder = rows[0];
+    } else if (kind === "refund") {
+      const [existingRefund] = await tx.select({ orderId: refunds.orderId }).from(refunds).where(and(
+        eq(refunds.orgId, orgId), eq(refunds.paymentProvider, "paypal"), eq(refunds.providerAccountId, accountId),
+        eq(refunds.merchantAccountId, merchantAccountId), eq(refunds.providerRefundId, id),
+      )).limit(1);
+      if (existingRefund) {
+        const [orderRow] = await tx.select().from(orders)
+          .where(and(eq(orders.orgId, orgId), eq(orders.id, existingRefund.orderId))).for("update");
+        matchedOrder = orderRow;
+        resolvedCaptureId = orderRow?.providerChargeId ?? null;
+      }
+    }
+    const paymentId = matchedOrder?.providerPaymentId;
+    if (!matchedOrder || !paymentId || !resolvedCaptureId || matchedOrder.currency !== amount.currency) {
+      throw new Error(resolvedCaptureId ? "Unknown capture" : "Missing capture");
+    }
     const base = { route, eventId, occurredAt: fact.occurredAt ?? now.toISOString(), version: 1 as const,
-      providerPaymentId: paymentId, providerChargeId: captureId };
+      providerPaymentId: paymentId, providerChargeId: resolvedCaptureId };
     if (kind === "refund") {
+      const [refundOp] = await tx.select().from(ops).where(and(
+        eq(ops.orgId, orgId), eq(ops.paymentProvider, "paypal"),
+        eq(ops.providerAccountId, accountId), eq(ops.merchantAccountId, merchantAccountId),
+        eq(ops.operation, "refund"), eq(ops.remoteId, id),
+      )).limit(1).for("update");
+      if (refundOp && UUID_RE.test(refundOp.operationKey)) {
+        await tx.update(refunds).set({ providerRefundId: id }).where(and(
+          eq(refunds.orgId, orgId), eq(refunds.orderId, matchedOrder.id),
+          eq(refunds.id, refundOp.operationKey), eq(refunds.providerPaymentId, paymentId),
+          isNull(refunds.providerRefundId),
+        ));
+      }
+      if (state === "pending") {
+        const [prior] = await tx.select().from(refunds).where(and(
+          eq(refunds.orgId, orgId), eq(refunds.paymentProvider, "paypal"),
+          eq(refunds.providerAccountId, accountId), eq(refunds.merchantAccountId, merchantAccountId),
+          eq(refunds.providerPaymentId, paymentId), eq(refunds.providerRefundId, id),
+        )).for("update");
+        if (prior) {
+          if (prior.orderId !== matchedOrder.id || prior.amountMinor !== amount.minor) {
+            throw new Error("Gateway refund mismatch");
+          }
+          if (prior.status === "succeeded" || prior.status === "failed") return "received";
+        } else {
+          const [reserved] = await tx.select({ id: refunds.id }).from(refunds).where(and(
+            eq(refunds.orgId, orgId), eq(refunds.paymentProvider, "paypal"),
+            eq(refunds.providerAccountId, accountId), eq(refunds.merchantAccountId, merchantAccountId),
+            eq(refunds.providerPaymentId, paymentId), eq(refunds.status, "pending"), isNull(refunds.providerRefundId),
+          )).limit(1);
+          if (reserved) throw new Error("paypal refund awaiting request binding");
+          if (amount.minor > matchedOrder.capturedMinor) throw new Error("Gateway refund outside captured amount");
+          await tx.insert(refunds).values({
+            ...taxColumns(matchedOrder), orgId, orderId: matchedOrder.id, id: randomUUIDv7(),
+            paymentProvider: "paypal", providerAccountId: accountId, merchantAccountId,
+            providerPaymentId: paymentId, providerRefundId: id,
+            status: "pending", amountMinor: amount.minor, createdAt: now,
+          });
+        }
+        if (refundOp) {
+          await recordPayPalRefundSettlement(tx, route, refundOp, { id, paymentId: resolvedCaptureId, amount, status: "pending" }, now);
+        }
+        return "received";
+      }
+      const refundStatus = state === "failed" ? "failed" : "succeeded";
       await settleDirectRefund(tx, { ...base, kind, providerRefundId: id,
-        refund: { id, paymentId, amount, status: "succeeded" } }, now);
+        refund: { id, paymentId, amount, status: refundStatus } }, now);
+      if (refundOp) {
+        await recordPayPalRefundSettlement(tx, route, refundOp, { id, paymentId: resolvedCaptureId, amount, status: refundStatus }, now);
+      }
     } else {
       const outcome = event.resource.dispute_outcome?.outcome_code;
       const result = await applyProviderDispute(tx, { ...base, kind, id, paymentId, amount,
@@ -85,6 +154,28 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
     )).limit(2).for("update");
     if (matches.length !== 1) throw new Error("Unknown capture");
     const order = matches[0];
+    if (order.providerPaymentId && id !== captureId) {
+      const [matchingRefund] = await tx.select().from(refunds).where(and(
+        eq(refunds.orgId, orgId), eq(refunds.orderId, order.id),
+        eq(refunds.paymentProvider, "paypal"), eq(refunds.providerAccountId, accountId),
+        eq(refunds.merchantAccountId, merchantAccountId), eq(refunds.providerRefundId, id),
+      )).limit(1);
+      if (matchingRefund) {
+        await settleDirectRefund(tx, {
+          route, eventId, occurredAt: fact.occurredAt ?? now.toISOString(), version: 1,
+          kind: "refund", providerPaymentId: order.providerPaymentId, providerChargeId: captureId,
+          providerRefundId: id, refund: { id, paymentId: order.providerPaymentId, amount, status: "failed" },
+        }, now);
+        const [refundOp] = await tx.select().from(ops).where(and(
+          eq(ops.orgId, orgId), eq(ops.paymentProvider, "paypal"),
+          eq(ops.providerAccountId, accountId), eq(ops.merchantAccountId, merchantAccountId),
+          eq(ops.operation, "refund"), eq(ops.remoteId, id),
+        )).limit(1).for("update");
+        if (refundOp) {
+          await recordPayPalRefundSettlement(tx, route, refundOp, { id, paymentId: captureId, amount, status: "failed" }, now);
+        }
+      }
+    }
     const prefix = `PayPal capture ${captureId} reversed`;
     const detail = `${prefix} (${decimal(amount.minor, amount.currency)} ${amount.currency}). Reconcile manually.`;
     await editFlag(tx, order, current => withSegment(current, prefix, detail), now);
@@ -95,19 +186,21 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
   const rows = await tx.select({ checkoutId: checkouts.id, sessionId: checkouts.providerSessionId }).from(checkouts)
     .where(and(onRoute(route, checkouts), orderId ? eq(checkouts.providerSessionId, orderId) : eq(checkouts.providerPaymentId, paymentId)))
     .limit(2);
-  if (state !== "authorized" && state !== "paid" && state !== "voided" && state !== "expired" && state !== "declined")
+  if (state !== "authorized" && state !== "paid" && state !== "voided" && state !== "expired" && state !== "declined" && state !== "processing")
     throw new Error("Unexpected PayPal state");
-  if (rows.length === 0 && kind === "capture" && state === "paid" && captureId) {
-    const validUuid = fact.checkoutId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fact.checkoutId)
-      ? fact.checkoutId : null;
+  if (rows.length === 0 && kind === "capture" && captureId && (state === "paid" || state === "declined" || state === "processing")) {
+    const validUuid = fact.checkoutId && UUID_RE.test(fact.checkoutId) ? fact.checkoutId : null;
     const matchedOrders = await tx.select().from(orders).where(and(
       eq(orders.orgId, orgId), eq(orders.paymentProvider, "paypal"),
       eq(orders.providerAccountId, accountId), eq(orders.merchantAccountId, merchantAccountId),
       or(
         eq(orders.providerChargeId, captureId),
+        eq(orders.providerPaymentId, paymentId),
+        ...(orderId ? [eq(orders.providerSessionId, orderId)] : []),
         ...(validUuid ? [eq(orders.checkoutId, validUuid)] : []),
       ),
     )).limit(2);
+    if (state === "processing" && matchedOrders.length === 1) return "received";
     const manual = matchedOrders.length === 1 && matchedOrders[0].captureMethod !== "automatic" &&
       (!matchedOrders[0].providerChargeId || matchedOrders[0].providerChargeId === captureId) &&
       (!fact.checkoutId || matchedOrders[0].checkoutId === fact.checkoutId) &&
