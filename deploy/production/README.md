@@ -4,7 +4,7 @@ Runs Archway Commerce (`app`, `admin`, and `cron`) from immutable SHA-tagged GHC
 
 ## Security and isolation invariants
 
-- **Immutable images only:** Publish version- or SHA-tagged images (`X.Y.Z` without a leading `v`, for example `0.1.0-beta.12`, or `sha-<short>`) via `.github/workflows/docker-publish.yml` and pin `COMMERCE_IMAGE_TAG` (which also accepts `ARCHWAY_IMAGE_TAG` as used by `docker-compose.prebuilt.yml`). Do not compile Node or Next.js on production hosts.
+- **Immutable images only:** Publish version- or SHA-tagged images (`X.Y.Z` without a leading `v`, for example `0.1.0-beta.13`, or `sha-<short>`) via `.github/workflows/docker-publish.yml` and pin `COMMERCE_IMAGE_TAG` (which also accepts `ARCHWAY_IMAGE_TAG` as used by `docker-compose.prebuilt.yml`). Do not compile Node or Next.js on production hosts.
 - **Separate migration and runtime credentials:** Keep `DATABASE_URL_UNPOOLED` (schema owner with `BYPASSRLS` over a direct PostgreSQL connection) strictly in a migration-only secret config used with `docker-compose.migrate.yml`. Runtime hosts receive only the least-privilege `NOBYPASSRLS` `DATABASE_URL`.
 - **Day-0 tenant row-level security:** Immediately after running initial migrations on a fresh database, activate forced RLS as the schema owner in this exact order:
   1. `db/activation/tenant_rls.sql`
