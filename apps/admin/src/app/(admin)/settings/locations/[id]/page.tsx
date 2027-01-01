@@ -25,7 +25,7 @@ export default async function LocationPage({ params }: { params: Promise<{ id: s
     <SettingsFrame
       title={location.name}
       back={back}
-      actions={<LocationActions location={location} targets={targets} />}
+      actions={<LocationActions location={location} targets={targets} targetsUnavailable={!all.ok} />}
     >
       <div className="flex items-center gap-1.5">
         <Pill tone={location.active ? "success" : "neutral"}>{location.active ? "Active" : "Inactive"}</Pill>

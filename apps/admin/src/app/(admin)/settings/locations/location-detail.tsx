@@ -87,7 +87,11 @@ export function LocationDetailForm({ location, countries }: { location: Location
  * The page reloads after each change, so this stays mounted for every location: the answer to Make default or Activate shows here, and the
  * "Location deactivated." answer stays in its dialog until the user chooses Done.
  */
-export function LocationActions({ location, targets = [] }: { location: Pick<LocationRecord, "id" | "name" | "active" | "isDefault" | "stock">; targets?: { id: string; name: string }[] }) {
+export function LocationActions({ location, targets = [], targetsUnavailable = false }: {
+  location: Pick<LocationRecord, "id" | "name" | "active" | "isDefault" | "stock">;
+  targets?: { id: string; name: string }[];
+  targetsUnavailable?: boolean;
+}) {
   const { id, name, active, isDefault } = location;
   const onHand = location.stock?.onHand ?? 0;
   const status = useSettingsWrite();
@@ -127,7 +131,13 @@ export function LocationActions({ location, targets = [] }: { location: Pick<Loc
               <Field id="deactivate-destination" label={`Move its ${onHand.toLocaleString("en-US")} units on hand to`}>
                 <SelectInput id="deactivate-destination" value={destination} onChange={setDestination} options={targets.map((t) => ({ value: t.id, label: t.name }))} />
               </Field>
-            ) : <p className="text-sm text-danger">This location holds stock and no other location is active to take it. Activate another location first.</p>)}
+            ) : (
+              <p className="text-sm text-danger">
+                {targetsUnavailable
+                  ? "Could not load transfer destinations. Check for unsaved edits before refreshing this page."
+                  : "This location holds stock and no other location is active to take it. Activate another location first."}
+              </p>
+            ))}
           </div>
           <DialogFooter className="flex-wrap">
             {finished ? (
