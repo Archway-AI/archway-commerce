@@ -9,6 +9,8 @@ const CART_CHECKOUT_SCRIPT = fileURLToPath(new URL("../examples/storefront-graph
 
 type MockMode =
   | "happy"
+  | "real_engine_shipping"
+  | "free_zero_order"
   | "depleted_empty"
   | "depleted_partial_503"
   | "external_redirect_303"
@@ -16,6 +18,13 @@ type MockMode =
   | "ready_not_ok"
   | "missing_order_name"
   | "admin_order_mismatch"
+  | "preexisting_order"
+  | "preexisting_order_id_reused"
+  | "missing_order_id"
+  | "currency_mismatch"
+  | "amount_mismatch"
+  | "amount_zero_mismatch"
+  | "financial_status_pending"
   | "checkout_200_html";
 
 type MockServerHandle = {
@@ -47,20 +56,70 @@ async function startMockEngine(
   let discountApplied = false;
   let giftCardApplied = false;
   let buyerEmail: string | null = null;
-  let orderPlaced = false;
+  let placedOrders = 0;
+
+  type StoredOrder = {
+    id: string;
+    legacyResourceId: string;
+    name: string;
+    displayFinancialStatus: string;
+    subtotalPriceSet: { shopMoney: { amount: string; currencyCode: string } };
+    totalShippingPriceSet: { shopMoney: { amount: string; currencyCode: string } };
+    totalTaxSet: { shopMoney: { amount: string; currencyCode: string } };
+    totalPriceSet: { shopMoney: { amount: string; currencyCode: string } };
+  };
+
+  const orders: StoredOrder[] = [];
+  if (mode === "preexisting_order") {
+    orders.push({
+      id: "gid://shopify/Order/500001",
+      legacyResourceId: "500001",
+      name: "#1042",
+      displayFinancialStatus: "PAID",
+      subtotalPriceSet: { shopMoney: { amount: "22.50", currencyCode: "CAD" } },
+      totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+      totalTaxSet: { shopMoney: { amount: "0.00", currencyCode: "CAD" } },
+      totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
+    });
+  } else if (mode === "preexisting_order_id_reused") {
+    orders.push({
+      id: "gid://shopify/Order/500001",
+      legacyResourceId: "500001",
+      name: "#1041",
+      displayFinancialStatus: "PAID",
+      subtotalPriceSet: { shopMoney: { amount: "22.50", currencyCode: "CAD" } },
+      totalShippingPriceSet: { shopMoney: { amount: "5.00", currencyCode: "CAD" } },
+      totalTaxSet: { shopMoney: { amount: "0.00", currencyCode: "CAD" } },
+      totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
+    });
+  }
 
   const makeCart = () => {
+    if (mode === "free_zero_order") {
+      return {
+        id: `gid://shopify/Cart/${cartToken}?key=${cartKey}`,
+        checkoutUrl: `${baseUrl}/checkouts/cn/${cartToken}?key=${cartKey}`,
+        totalQuantity: 1,
+        cost: {
+          subtotalAmount: { amount: "0.0", currencyCode: "CAD" },
+          totalAmount: { amount: "0.0", currencyCode: "CAD" },
+        },
+        discountCodes: discountApplied ? [{ code: "WELCOME10", applicable: true }] : [],
+        appliedGiftCards: [],
+      };
+    }
+
     const subtotal = 25;
     const afterDiscount = discountApplied ? 22.5 : subtotal;
-    const totalWithShipping = afterDiscount + 5;
+    const cartTotal = mode === "real_engine_shipping" ? afterDiscount : afterDiscount + 5;
     let amountUsed = 0;
     let balance = 100;
     let appliedGiftCards: { lastCharacters: string; amountUsed: { amount: string; currencyCode: string }; balance: { amount: string; currencyCode: string } }[] = [];
 
     if (giftCardApplied) {
       if (mode !== "depleted_empty" && mode !== "depleted_partial_503") {
-        amountUsed = totalWithShipping;
-        balance = 100 - totalWithShipping;
+        amountUsed = cartTotal;
+        balance = 100 - cartTotal;
         appliedGiftCards = [{
           lastCharacters: "2026",
           amountUsed: { amount: amountUsed.toFixed(1), currencyCode: "CAD" },
@@ -77,7 +136,7 @@ async function startMockEngine(
       }
     }
 
-    const due = Math.max(0, totalWithShipping - amountUsed);
+    const due = Math.max(0, cartTotal - amountUsed);
     return {
       id: `gid://shopify/Cart/${cartToken}?key=${cartKey}`,
       checkoutUrl: `${baseUrl}/checkouts/cn/${cartToken}?key=${cartKey}`,
@@ -90,6 +149,8 @@ async function startMockEngine(
       appliedGiftCards,
     };
   };
+
+  const latestOrderNumber = () => (mode === "preexisting_order" ? 1042 : 1041 + Math.max(1, placedOrders));
 
   const server = createServer(async (req, res) => {
     const method = req.method ?? "GET";
@@ -134,34 +195,46 @@ async function startMockEngine(
       if (q.includes("products(")) {
         operation = "catalog";
         requests.push({ method, path, storefrontToken: token, operation });
+        const productsNodes = mode === "free_zero_order"
+          ? [
+            {
+              id: "gid://shopify/Product/3",
+              title: "Free Sticker Pack",
+              handle: "free-sticker-pack",
+              variants: {
+                nodes: [
+                  { id: "gid://shopify/ProductVariant/301", title: "Default", availableForSale: true, price: { amount: "0.0", currencyCode: "CAD" } },
+                ],
+              },
+            },
+          ]
+          : [
+            {
+              id: "gid://shopify/Product/1",
+              title: "Expensive Parka",
+              handle: "expensive-parka",
+              variants: {
+                nodes: [
+                  { id: "gid://shopify/ProductVariant/101", title: "L", availableForSale: true, price: { amount: "180.0", currencyCode: "CAD" } },
+                ],
+              },
+            },
+            {
+              id: "gid://shopify/Product/2",
+              title: "Classic Tee",
+              handle: "classic-tee",
+              variants: {
+                nodes: [
+                  { id: "gid://shopify/ProductVariant/201", title: "Sold Out", availableForSale: false, price: { amount: "15.0", currencyCode: "CAD" } },
+                  { id: "gid://shopify/ProductVariant/202", title: "Medium", availableForSale: true, price: { amount: "25.0", currencyCode: "CAD" } },
+                ],
+              },
+            },
+          ];
         sendJson(res, 200, {
           data: {
             shop: { name: "mock.shop", paymentSettings: { countryCode: "CA", currencyCode: "CAD" } },
-            products: {
-              nodes: [
-                {
-                  id: "gid://shopify/Product/1",
-                  title: "Expensive Parka",
-                  handle: "expensive-parka",
-                  variants: {
-                    nodes: [
-                      { id: "gid://shopify/ProductVariant/101", title: "L", availableForSale: true, price: { amount: "180.0", currencyCode: "CAD" } },
-                    ],
-                  },
-                },
-                {
-                  id: "gid://shopify/Product/2",
-                  title: "Classic Tee",
-                  handle: "classic-tee",
-                  variants: {
-                    nodes: [
-                      { id: "gid://shopify/ProductVariant/201", title: "Sold Out", availableForSale: false, price: { amount: "15.0", currencyCode: "CAD" } },
-                      { id: "gid://shopify/ProductVariant/202", title: "Medium", availableForSale: true, price: { amount: "25.0", currencyCode: "CAD" } },
-                    ],
-                  },
-                },
-              ],
-            },
+            products: { nodes: productsNodes },
           },
         });
         return;
@@ -237,7 +310,38 @@ async function startMockEngine(
         res.end("<p>Add your email to the cart to place it.</p>");
         return;
       }
-      orderPlaced = true;
+      placedOrders++;
+      if (mode !== "preexisting_order") {
+        const num = latestOrderNumber();
+        const legacyId = String(500000 + placedOrders);
+        const orderName = mode === "admin_order_mismatch" ? "#1001" : `#${num}`;
+        const orderId =
+          mode === "missing_order_id"
+            ? ""
+            : mode === "preexisting_order_id_reused"
+              ? "gid://shopify/Order/500001"
+              : `gid://shopify/Order/${legacyId}`;
+        const currency = mode === "currency_mismatch" ? "USD" : "CAD";
+        const financialStatus = mode === "financial_status_pending" ? "PENDING" : "PAID";
+        const amounts =
+          mode === "free_zero_order"
+            ? { subtotal: "0.00", shipping: "0.00", tax: "0.00", total: "0.00" }
+            : mode === "amount_mismatch"
+              ? { subtotal: "94.99", shipping: "5.00", tax: "0.00", total: "99.99" }
+              : mode === "amount_zero_mismatch"
+                ? { subtotal: "0.00", shipping: "0.00", tax: "0.00", total: "0.00" }
+                : { subtotal: "22.50", shipping: "5.00", tax: "0.00", total: "27.50" };
+        orders.unshift({
+          id: orderId,
+          legacyResourceId: legacyId,
+          name: orderName,
+          displayFinancialStatus: financialStatus,
+          subtotalPriceSet: { shopMoney: { amount: amounts.subtotal, currencyCode: currency } },
+          totalShippingPriceSet: { shopMoney: { amount: amounts.shipping, currencyCode: currency } },
+          totalTaxSet: { shopMoney: { amount: amounts.tax, currencyCode: currency } },
+          totalPriceSet: { shopMoney: { amount: amounts.total, currencyCode: currency } },
+        });
+      }
       res.writeHead(303, { location: `${baseUrl}/orders/thanks?session_id=free_tour_checkout_1` });
       res.end();
       return;
@@ -251,36 +355,29 @@ async function startMockEngine(
         res.end("<!doctype html><html><body><h1>Thank you</h1><p>Confirmed.</p></body></html>");
         return;
       }
-      res.end(`<!doctype html><html><body><h1>Thank you</h1><p>Order <strong id="order-number">#1042</strong> confirmed.</p></body></html>`);
+      res.end(`<!doctype html><html><body><h1>Thank you</h1><p>Order <strong id="order-number">#${latestOrderNumber()}</strong> confirmed.</p></body></html>`);
       return;
     }
 
     if (method === "GET" && path === "/orders/status") {
       requests.push({ method, path });
-      sendJson(res, 200, mode === "missing_order_name" ? {} : { orderNumber: 1042 });
+      sendJson(res, 200, mode === "missing_order_name" ? {} : { orderNumber: latestOrderNumber() });
       return;
     }
 
     if (method === "POST" && path === "/admin/api/2026-10/graphql.json") {
       const key = String(req.headers["x-shopify-access-token"] ?? "");
-      requests.push({ method, path, authHeader: key, operation: "adminOrders" });
+      const body = JSON.parse(await readBody(req)) as { query?: string };
+      const operation = body.query?.includes("TourPreCheckoutOrders") ? "adminPreCheckoutOrders" : "adminOrders";
+      requests.push({ method, path, authHeader: key, operation });
       if (key !== expectedAdminKey) {
         sendJson(res, 401, { errors: "[API] Invalid API key or access token" });
         return;
       }
-      const orderName = mode === "admin_order_mismatch" ? "#1001" : "#1042";
       sendJson(res, 200, {
         data: {
           orders: {
-            nodes: orderPlaced
-              ? [{
-                id: "gid://shopify/Order/500001",
-                legacyResourceId: "500001",
-                name: orderName,
-                displayFinancialStatus: "PAID",
-                totalPriceSet: { shopMoney: { amount: "27.50", currencyCode: "CAD" } },
-              }]
-              : [],
+            nodes: orders,
           },
         },
         extensions: {
@@ -376,7 +473,7 @@ describe("examples/tour.ts", () => {
     }
   });
 
-  test("runs Step 5 Admin GraphQL check when ARCHWAY_OWNER_KEY is set, prints cost and Merchant Admin link, and never prints key", async () => {
+  test("runs Step 5 Admin GraphQL check when ARCHWAY_OWNER_KEY is set, prints cost, order ID, and Merchant Admin link, and never prints key", async () => {
     const ownerKey = "cmk_owner_live_secret_value_do_not_print";
     const storefrontToken = "sf_token_secret_do_not_print";
     const mock = await startMockEngine("happy", ownerKey);
@@ -390,6 +487,7 @@ describe("examples/tour.ts", () => {
       assert.equal(run.code, 0, run.stderr);
       assert.equal(run.stderr, "");
       assert.match(run.stdout, /5\. Admin API\s+Order #1042\s+27\.50 CAD\s+PAID\s+\(cost 4\/12, 1996\/2000 left, restore 100\/s\)/);
+      assert.match(run.stdout, /Order ID\s+gid:\/\/shopify\/Order\/500001/);
       assert.match(run.stdout, /Merchant UI\s+http:\/\/127\.0\.0\.1:3713\/orders\/1042/);
       assert.equal(run.stdout.includes(ownerKey), false, "must never print ARCHWAY_OWNER_KEY");
       assert.equal(run.stderr.includes(ownerKey), false, "must never print ARCHWAY_OWNER_KEY to stderr");
@@ -502,7 +600,7 @@ describe("examples/tour.ts", () => {
     }
   });
 
-  test("strict mode (--strict and TOUR_STRICT=1) succeeds only when /ready is 200 ok, $0 checkout returns an order number, and Admin GraphQL matches that exact order", async () => {
+  test("strict mode (--strict and TOUR_STRICT=1) verifies a newly created order ID, total, and currency across pre-shipping, full-cart, and $0 free orders", async () => {
     const ownerKey = "cmk_strict_owner_key_secret";
     const mock = await startMockEngine("happy", ownerKey);
     try {
@@ -513,8 +611,11 @@ describe("examples/tour.ts", () => {
       });
       assert.equal(viaFlag.code, 0, viaFlag.stderr);
       assert.match(viaFlag.stdout, /4\. Checkout\s+\$0 order placed \(#1042\)/);
-      assert.match(viaFlag.stdout, /5\. Admin API\s+Order #1042/);
+      assert.match(viaFlag.stdout, /5\. Admin API\s+Order #1042\s+27\.50 CAD\s+PAID/);
+      assert.match(viaFlag.stdout, /Order ID\s+gid:\/\/shopify\/Order\/500001/);
       assert.equal(viaFlag.stdout.includes(ownerKey), false);
+      const ops = mock.requests.map((r) => r.operation ?? r.path);
+      assert.ok(ops.indexOf("adminPreCheckoutOrders") > 0 && ops.indexOf("adminPreCheckoutOrders") < ops.indexOf("/checkouts/cn/c1-tour-token"));
 
       const viaEnv = await runScript(TOUR_SCRIPT, [], {
         ARCHWAY_API_URL: mock.baseUrl,
@@ -523,13 +624,43 @@ describe("examples/tour.ts", () => {
         TOUR_STRICT: "1",
       });
       assert.equal(viaEnv.code, 0, viaEnv.stderr);
-      assert.match(viaEnv.stdout, /5\. Admin API\s+Order #1042/);
+      assert.match(viaEnv.stdout, /5\. Admin API\s+Order #1043\s+27\.50 CAD\s+PAID/);
+      assert.match(viaEnv.stdout, /Order ID\s+gid:\/\/shopify\/Order\/500002/);
     } finally {
       await mock.close();
     }
+
+    const realShippingMock = await startMockEngine("real_engine_shipping", ownerKey);
+    try {
+      const run = await runScript(TOUR_SCRIPT, ["--strict"], {
+        ARCHWAY_API_URL: realShippingMock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /3\. Cart\s+1 item, WELCOME10 applied, gift card \.\.\.2026 \(-22\.50 CAD, 77\.50 CAD left\)/);
+      assert.match(run.stdout, /5\. Admin API\s+Order #1042\s+27\.50 CAD\s+PAID/);
+      assert.match(run.stdout, /Order ID\s+gid:\/\/shopify\/Order\/500001/);
+    } finally {
+      await realShippingMock.close();
+    }
+
+    const freeMock = await startMockEngine("free_zero_order", ownerKey);
+    try {
+      const run = await runScript(TOUR_SCRIPT, ["--strict"], {
+        ARCHWAY_API_URL: freeMock.baseUrl,
+        ADMIN_BASE_URL: "http://127.0.0.1:3713",
+        ARCHWAY_OWNER_KEY: ownerKey,
+      });
+      assert.equal(run.code, 0, run.stderr);
+      assert.match(run.stdout, /5\. Admin API\s+Order #1042\s+0\.00 CAD\s+PAID/);
+      assert.match(run.stdout, /Order ID\s+gid:\/\/shopify\/Order\/500001/);
+    } finally {
+      await freeMock.close();
+    }
   });
 
-  test("strict mode fails closed on non-200 /ready, skipped checkout, missing order number, missing owner key, or Admin GraphQL order mismatch", async () => {
+  test("strict mode fails closed on non-200 /ready, skipped checkout, missing order number, missing owner key, pre-existing orders, missing ID, or financial mismatches", async () => {
     const ownerKey = "cmk_strict_fail_owner_key";
     const cases: { name: string; mode: MockMode; withOwnerKey: boolean; expectedError: RegExp; useEnv?: boolean }[] = [
       { name: "ready 404", mode: "ready_404", withOwnerKey: true, expectedError: /GET \/ready answered HTTP 404/ },
@@ -541,6 +672,13 @@ describe("examples/tour.ts", () => {
       { name: "missing order number on thank-you and status", mode: "missing_order_name", withOwnerKey: true, expectedError: /requires an order number/ },
       { name: "missing owner key skips Admin verification", mode: "happy", withOwnerKey: false, expectedError: /requires ARCHWAY_OWNER_KEY/ },
       { name: "Admin GraphQL returns a different order (no fallback to nodes[0])", mode: "admin_order_mismatch", withOwnerKey: true, expectedError: /Admin GraphQL did not return order #1042 \(returned: #1001\)/ },
+      { name: "pre-existing order already present before checkout", mode: "preexisting_order", withOwnerKey: true, expectedError: /newly created order, but #1042 \(gid:\/\/shopify\/Order\/500001\) already existed/ },
+      { name: "pre-existing order ID reused on a new order name", mode: "preexisting_order_id_reused", withOwnerKey: true, expectedError: /newly created order, but #1042 \(gid:\/\/shopify\/Order\/500001\) already existed/ },
+      { name: "missing order ID in Admin GraphQL response", mode: "missing_order_id", withOwnerKey: true, expectedError: /non-empty Admin GraphQL order ID for #1042/ },
+      { name: "currency mismatch in Admin GraphQL response", mode: "currency_mismatch", withOwnerKey: true, expectedError: /currency CAD, got USD/ },
+      { name: "amount mismatch in Admin GraphQL response", mode: "amount_mismatch", withOwnerKey: true, expectedError: /total 27\.50 CAD, got 99\.99 CAD/ },
+      { name: "zero total mismatch when gift card funded cart", mode: "amount_zero_mismatch", withOwnerKey: true, expectedError: /total 27\.50 CAD, got 0\.00 CAD/ },
+      { name: "unsettled financial status in Admin GraphQL response", mode: "financial_status_pending", withOwnerKey: true, expectedError: /financial status PAID, got PENDING/ },
     ];
     for (const c of cases) {
       const mock = await startMockEngine(c.mode, ownerKey);
@@ -558,6 +696,7 @@ describe("examples/tour.ts", () => {
         assert.equal(run.code, 1, `${c.name}: expected exit 1, got ${run.code} (stdout=${run.stdout})`);
         assert.match(run.stderr, c.expectedError, c.name);
         assert.equal(run.stderr.includes(ownerKey), false, `${c.name}: must never leak owner key`);
+        assert.equal(run.stdout.includes(ownerKey), false, `${c.name}: must never leak owner key to stdout`);
       } finally {
         await mock.close();
       }

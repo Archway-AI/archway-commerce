@@ -60,7 +60,8 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,format=short,prefix=sha-
 
-      - uses: docker/build-push-action@v7
+      - id: push
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -68,3 +69,121 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Verify published multi-arch OCI manifest
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          IMAGE_SUFFIX: ${{ matrix.suffix }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          PUBLISHED_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Expected a valid sha256 index digest from docker/build-push-action, got: ${IMAGE_DIGEST:-<empty>}" >&2
+            exit 1
+          fi
+
+          repo_lower=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          image_repo="ghcr.io/${repo_lower}${IMAGE_SUFFIX}"
+          index_ref="${image_repo}@${IMAGE_DIGEST}"
+
+          work_dir=$(mktemp -d)
+          trap 'rm -rf "$work_dir"' EXIT
+
+          inspect_raw_to_file() {
+            local ref="$1"
+            local out="$2"
+            local attempt
+            for attempt in 1 2 3; do
+              if docker buildx imagetools inspect --raw "$ref" > "$out"; then
+                return 0
+              fi
+              sleep 3
+            done
+            echo "Failed to inspect OCI manifest for ${ref}" >&2
+            return 1
+          }
+
+          manifest_file="${work_dir}/index.json"
+          inspect_raw_to_file "$index_ref" "$manifest_file"
+
+          computed_digest="sha256:$(sha256sum "$manifest_file" | awk '{print $1}')"
+          if [[ "$computed_digest" != "$IMAGE_DIGEST" ]]; then
+            echo "Manifest digest mismatch for ${index_ref}: expected ${IMAGE_DIGEST}, got ${computed_digest}" >&2
+            exit 1
+          fi
+
+          media_type=$(jq -r '.mediaType // empty' "$manifest_file")
+          case "$media_type" in
+            application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.list.v2+json) ;;
+            *)
+              echo "Expected multi-arch OCI index or Docker manifest list for ${index_ref}, got mediaType=${media_type:-<empty>}" >&2
+              exit 1
+              ;;
+          esac
+
+          amd64_digest=$(jq -r '
+            [.manifests[]
+              | select(.platform.os == "linux" and .platform.architecture == "amd64")
+              | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+              | .digest]
+            | first // empty
+          ' "$manifest_file")
+
+          arm64_digest=$(jq -r '
+            [.manifests[]
+              | select(.platform.os == "linux" and .platform.architecture == "arm64")
+              | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+              | .digest]
+            | first // empty
+          ' "$manifest_file")
+
+          if [[ ! "$amd64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Missing valid linux/amd64 digest in ${index_ref}" >&2
+            exit 1
+          fi
+          if [[ ! "$arm64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Missing valid linux/arm64 digest in ${index_ref}" >&2
+            exit 1
+          fi
+          if [[ "$amd64_digest" == "$arm64_digest" ]]; then
+            echo "Expected distinct linux/amd64 and linux/arm64 digests in ${index_ref}, got ${amd64_digest}" >&2
+            exit 1
+          fi
+
+          verified_tags=()
+          tag_file="${work_dir}/tag.json"
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            inspect_raw_to_file "$tag" "$tag_file"
+            tag_digest="sha256:$(sha256sum "$tag_file" | awk '{print $1}')"
+            if [[ "$tag_digest" != "$IMAGE_DIGEST" ]]; then
+              echo "Published tag ${tag} resolved to ${tag_digest}, expected ${IMAGE_DIGEST}" >&2
+              exit 1
+            fi
+            verified_tags+=("$tag")
+          done <<< "$PUBLISHED_TAGS"
+
+          if [[ "${#verified_tags[@]}" -eq 0 ]]; then
+            echo "Expected at least one published tag from docker/metadata-action" >&2
+            exit 1
+          fi
+
+          echo "Verified ${index_ref}: linux/amd64=${amd64_digest} linux/arm64=${arm64_digest}"
+
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Published multi-arch image (${IMAGE_NAME})"
+              echo ""
+              echo "- Immutable index: \`${index_ref}\`"
+              echo "- Index digest: \`${IMAGE_DIGEST}\`"
+              echo "- \`linux/amd64\`: \`${amd64_digest}\`"
+              echo "- \`linux/arm64\`: \`${arm64_digest}\`"
+              echo "- Verified tags:"
+              for tag in "${verified_tags[@]}"; do
+                echo "  - \`${tag}\`"
+              done
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

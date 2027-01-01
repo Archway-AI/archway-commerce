@@ -1,7 +1,7 @@
 // End-to-end zero-key tour: probes Discovery and /ready, builds a Storefront cart with WELCOME10 and DEMO-GIFT-CARD-2026,
 // completes a $0 hosted checkout, and optionally verifies the order via Admin GraphQL when ARCHWAY_OWNER_KEY is set.
 // Pass --strict (or TOUR_STRICT=1) in release gates to fail closed if /ready is not HTTP 200 ok, $0 checkout is skipped
-// or returns no order number, or Admin GraphQL does not return that exact order.
+// or returns no order number, or Admin GraphQL does not return that newly created order with an ID, matching total, and currency.
 // Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts [--strict])
 
 import { parseArgs } from "node:util";
@@ -13,6 +13,7 @@ const DEMO_BUYER_EMAIL = "demo@example.com";
 const MAX_DEMO_VARIANT_PRICE = 85;
 
 type Money = { amount: string; currencyCode: string };
+type MoneyBag = { shopMoney?: Money | null } | null;
 type UserError = { field?: string[] | null; message: string; code?: string | null };
 type AppliedGiftCard = { lastCharacters: string; amountUsed: Money; balance: Money };
 type Cart = {
@@ -41,11 +42,14 @@ type Cost = {
   };
 };
 type AdminOrder = {
-  id: string;
+  id?: string | null;
   legacyResourceId?: string | null;
   name: string;
   displayFinancialStatus?: string | null;
-  totalPriceSet?: { shopMoney?: Money | null } | null;
+  subtotalPriceSet?: MoneyBag;
+  totalShippingPriceSet?: MoneyBag;
+  totalTaxSet?: MoneyBag;
+  totalPriceSet?: MoneyBag;
 };
 
 type DemoAddress = {
@@ -110,6 +114,23 @@ function fractionDigitsFor(currencyCode: string): number {
   }
 }
 
+function parseMinorUnits(amount: string | null | undefined, digits: number): bigint | null {
+  if (typeof amount !== "string") return null;
+  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(amount.trim());
+  if (!match) return null;
+  const [, sign, whole, frac = ""] = match;
+  if (frac.length > digits && /[1-9]/.test(frac.slice(digits))) return null;
+  const scaled = BigInt(whole + frac.slice(0, digits).padEnd(digits, "0"));
+  return sign === "-" ? -scaled : scaled;
+}
+
+function formatMinorUnits(minor: bigint, digits: number): string {
+  const neg = minor < 0n;
+  const abs = (neg ? -minor : minor).toString().padStart(digits + 1, "0");
+  if (digits === 0) return `${neg ? "-" : ""}${abs}`;
+  return `${neg ? "-" : ""}${abs.slice(0, -digits)}.${abs.slice(-digits)}`;
+}
+
 function formatMoney(money: Money | null | undefined): string {
   if (!money) return "0.00";
   const parsed = Number(money.amount);
@@ -164,6 +185,145 @@ function pickDemoVariant(products: ProductNode[]) {
   return available.sort((a, b) => a.numericPrice - b.numericPrice)[0];
 }
 
+function assertStrictAdminOrder(params: {
+  matched: AdminOrder;
+  orderName: string;
+  preCheckoutOrderIds: ReadonlySet<string>;
+  preCheckoutOrderNames: ReadonlySet<string>;
+  cart: Cart;
+  expectedCurrency: string;
+}): void {
+  const { matched, orderName, preCheckoutOrderIds, preCheckoutOrderNames, cart, expectedCurrency } = params;
+
+  const orderId = typeof matched.id === "string" ? matched.id.trim() : "";
+  if (!orderId) {
+    throw new Error(`Strict mode requires a non-empty Admin GraphQL order ID for ${orderName}`);
+  }
+
+  if (preCheckoutOrderIds.has(orderId) || preCheckoutOrderNames.has(matched.name)) {
+    throw new Error(
+      `Strict mode requires a newly created order, but ${matched.name} (${orderId}) already existed in Admin GraphQL before checkout`,
+    );
+  }
+
+  const financialStatus = matched.displayFinancialStatus?.trim().toUpperCase() ?? "";
+  if (financialStatus !== "PAID") {
+    throw new Error(
+      `Strict mode expected Admin GraphQL order ${matched.name} financial status PAID, got ${financialStatus || "missing"}`,
+    );
+  }
+
+  const cartCurrency = cart.cost.totalAmount.currencyCode.trim().toUpperCase();
+  if (cartCurrency !== expectedCurrency) {
+    throw new Error(`Strict mode expected cart currency ${expectedCurrency}, got ${cartCurrency || "missing"}`);
+  }
+
+  const totalMoney = matched.totalPriceSet?.shopMoney;
+  const totalCurrency = totalMoney?.currencyCode?.trim().toUpperCase() ?? "";
+  if (!totalMoney || !totalCurrency) {
+    throw new Error(`Strict mode requires totalPriceSet.shopMoney on Admin GraphQL order ${matched.name}`);
+  }
+  if (totalCurrency !== expectedCurrency) {
+    throw new Error(
+      `Strict mode expected Admin GraphQL order ${matched.name} currency ${expectedCurrency}, got ${totalCurrency}`,
+    );
+  }
+
+  for (const [label, bag] of [
+    ["subtotalPriceSet", matched.subtotalPriceSet],
+    ["totalShippingPriceSet", matched.totalShippingPriceSet],
+    ["totalTaxSet", matched.totalTaxSet],
+  ] as const) {
+    const bagCurrency = bag?.shopMoney?.currencyCode?.trim().toUpperCase();
+    if (bagCurrency && bagCurrency !== expectedCurrency) {
+      throw new Error(
+        `Strict mode expected Admin GraphQL order ${matched.name} ${label} currency ${expectedCurrency}, got ${bagCurrency}`,
+      );
+    }
+  }
+
+  const digits = fractionDigitsFor(expectedCurrency);
+  const orderTotalMinor = parseMinorUnits(totalMoney.amount, digits);
+  if (orderTotalMinor === null || orderTotalMinor < 0n) {
+    throw new Error(
+      `Strict mode received invalid totalPriceSet.shopMoney.amount (${totalMoney.amount}) for order ${matched.name}`,
+    );
+  }
+
+  const cartDueMinor = parseMinorUnits(cart.cost.totalAmount.amount, digits);
+  if (cartDueMinor !== 0n) {
+    throw new Error(
+      `Strict mode requires $0.00 cart balance due after gift card, got ${formatMoney(cart.cost.totalAmount)}`,
+    );
+  }
+
+  let cartGiftCardMinor = 0n;
+  for (const gc of cart.appliedGiftCards ?? []) {
+    const gcCurrency = gc.amountUsed.currencyCode.trim().toUpperCase();
+    if (gcCurrency !== expectedCurrency) {
+      throw new Error(`Strict mode expected applied gift card currency ${expectedCurrency}, got ${gcCurrency}`);
+    }
+    const usedMinor = parseMinorUnits(gc.amountUsed.amount, digits);
+    if (usedMinor === null || usedMinor < 0n) {
+      throw new Error(`Strict mode received invalid gift card amountUsed (${gc.amountUsed.amount})`);
+    }
+    cartGiftCardMinor += usedMinor;
+  }
+
+  const subtotalMoney = matched.subtotalPriceSet?.shopMoney;
+  const shippingMoney = matched.totalShippingPriceSet?.shopMoney;
+  const taxMoney = matched.totalTaxSet?.shopMoney;
+  const orderSubtotalMinor = subtotalMoney ? parseMinorUnits(subtotalMoney.amount, digits) : null;
+  const orderShippingMinor = shippingMoney ? parseMinorUnits(shippingMoney.amount, digits) : null;
+  const orderTaxMinor = taxMoney ? parseMinorUnits(taxMoney.amount, digits) : null;
+
+  if (subtotalMoney && (orderSubtotalMinor === null || orderSubtotalMinor < 0n)) {
+    throw new Error(
+      `Strict mode received invalid subtotalPriceSet.shopMoney.amount (${subtotalMoney.amount}) for order ${matched.name}`,
+    );
+  }
+  if (shippingMoney && (orderShippingMinor === null || orderShippingMinor < 0n)) {
+    throw new Error(
+      `Strict mode received invalid totalShippingPriceSet.shopMoney.amount (${shippingMoney.amount}) for order ${matched.name}`,
+    );
+  }
+  if (taxMoney && (orderTaxMinor === null || orderTaxMinor < 0n)) {
+    throw new Error(
+      `Strict mode received invalid totalTaxSet.shopMoney.amount (${taxMoney.amount}) for order ${matched.name}`,
+    );
+  }
+
+  const extraChargesMinor = (orderShippingMinor ?? 0n) + (orderTaxMinor ?? 0n);
+  if (orderSubtotalMinor !== null) {
+    const breakdownTotal = orderSubtotalMinor + extraChargesMinor;
+    if (orderTotalMinor !== breakdownTotal) {
+      throw new Error(
+        `Strict mode expected Admin GraphQL order ${matched.name} total ${formatMinorUnits(breakdownTotal, digits)} ${expectedCurrency} (subtotal + shipping + tax), got ${formatMoney(totalMoney)}`,
+      );
+    }
+  }
+
+  const expectedWithCharges = cartGiftCardMinor + extraChargesMinor;
+  const matchesPreShippingCart =
+    orderSubtotalMinor !== null && orderSubtotalMinor === cartGiftCardMinor && orderTotalMinor === expectedWithCharges;
+  const matchesFullCart = orderTotalMinor === cartGiftCardMinor;
+
+  if (!matchesPreShippingCart && !matchesFullCart) {
+    const cartSubtotalMinor = cart.cost.subtotalAmount
+      ? parseMinorUnits(cart.cost.subtotalAmount.amount, digits)
+      : null;
+    const expectedText =
+      extraChargesMinor > 0n &&
+      expectedWithCharges !== cartGiftCardMinor &&
+      (cartSubtotalMinor === null || cartGiftCardMinor <= cartSubtotalMinor)
+        ? `${formatMinorUnits(expectedWithCharges, digits)} ${expectedCurrency}`
+        : `${formatMinorUnits(cartGiftCardMinor, digits)} ${expectedCurrency}`;
+    throw new Error(
+      `Strict mode expected Admin GraphQL order ${matched.name} total ${expectedText}, got ${formatMoney(totalMoney)}`,
+    );
+  }
+}
+
 const CATALOG_QUERY = `query TourCatalog($first: Int!) {
   shop {
     name
@@ -205,6 +365,15 @@ const CART_FIELDS = `
   }
 `;
 
+const ADMIN_PRECHECKOUT_ORDERS_QUERY = `query TourPreCheckoutOrders {
+  orders(first: 20, reverse: true, sortKey: CREATED_AT) {
+    nodes {
+      id
+      name
+    }
+  }
+}`;
+
 const ADMIN_ORDERS_QUERY = `query TourRecentOrders {
   orders(first: 5, reverse: true, sortKey: CREATED_AT) {
     nodes {
@@ -212,6 +381,15 @@ const ADMIN_ORDERS_QUERY = `query TourRecentOrders {
       legacyResourceId
       name
       displayFinancialStatus
+      subtotalPriceSet {
+        shopMoney { amount currencyCode }
+      }
+      totalShippingPriceSet {
+        shopMoney { amount currencyCode }
+      }
+      totalTaxSet {
+        shopMoney { amount currencyCode }
+      }
       totalPriceSet {
         shopMoney { amount currencyCode }
       }
@@ -326,6 +504,7 @@ async function main(): Promise<void> {
   if (!variant) {
     throw new Error("No available product variant found. Seed the demo shop first: pnpm seed (or ./scripts/quickstart.sh)");
   }
+  const expectedCurrency = (variant.price.currencyCode || currencyCode).trim().toUpperCase();
   log(
     `2. Catalog       ${catalog.shop.name} (${countryCode}/${currencyCode})  picked "${variant.product}" (${variant.title}) at ${formatMoney(variant.price)}`,
   );
@@ -418,6 +597,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  const preCheckoutOrderIds = new Set<string>();
+  const preCheckoutOrderNames = new Set<string>();
+  if (strict) {
+    if (!ownerKey) {
+      throw new Error("Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) to verify the placed order via Admin GraphQL");
+    }
+    const beforeRes = await admin<{ orders: { nodes: Pick<AdminOrder, "id" | "name">[] } }>(ADMIN_PRECHECKOUT_ORDERS_QUERY);
+    for (const existing of beforeRes.data.orders.nodes) {
+      const existingId = typeof existing.id === "string" ? existing.id.trim() : "";
+      const existingName = typeof existing.name === "string" ? existing.name.trim() : "";
+      if (existingId) preCheckoutOrderIds.add(existingId);
+      if (existingName) preCheckoutOrderNames.add(existingName);
+    }
+  }
+
   const checkoutRes = await fetch(cart.checkoutUrl, {
     method: "GET",
     redirect: "manual",
@@ -493,9 +687,6 @@ async function main(): Promise<void> {
   }
 
   if (!ownerKey) {
-    if (strict) {
-      throw new Error("Strict mode requires ARCHWAY_OWNER_KEY (cmk_...) to verify the placed order via Admin GraphQL");
-    }
     log("5. Admin API     skipped (export ARCHWAY_OWNER_KEY to verify via Admin GraphQL)");
     log("   Next:         ARCHWAY_OWNER_KEY=<cmk_...> node examples/tour.ts");
     return;
@@ -513,12 +704,26 @@ async function main(): Promise<void> {
     }
     throw new Error("Admin GraphQL returned no orders after checkout completion");
   }
+  if (strict) {
+    assertStrictAdminOrder({
+      matched,
+      orderName: orderName!,
+      preCheckoutOrderIds,
+      preCheckoutOrderNames,
+      cart,
+      expectedCurrency,
+    });
+  }
   const resolvedName = matched.name || orderName || "#order";
-  const orderRef = matched.name.replace(/^#/, "") || matched.legacyResourceId || matched.id.split("/").pop() || "";
+  const resolvedId = typeof matched.id === "string" ? matched.id.trim() : "";
+  const orderRef = matched.name.replace(/^#/, "") || matched.legacyResourceId || resolvedId.split("/").pop() || "";
   const adminOrderUrl = `${adminUrl}/orders/${encodeURIComponent(orderRef)}`;
   const totalText = formatMoney(matched.totalPriceSet?.shopMoney);
   const statusText = matched.displayFinancialStatus ?? "PAID";
   log(`5. Admin API     Order ${resolvedName}  ${totalText}  ${statusText}  (${formatCost(adminRes.extensions?.cost)})`);
+  if (resolvedId) {
+    log(`   Order ID      ${resolvedId}`);
+  }
   log(`   Merchant UI   ${adminOrderUrl}`);
 }
 
