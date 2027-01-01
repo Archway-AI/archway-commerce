@@ -9,6 +9,8 @@ Archway Commerce is an open-source (Apache-2.0) commerce engine, hosted checkout
 
 Bring your own storefront with Hydrogen, Astro, or Next.js, or start from Archway's free Astro 7 starter themes at [archwayai.com/themes](https://www.archwayai.com/themes). Commerce does not run a Shopify Liquid theme runtime.
 
+[![Archway Commerce starter themes](docs/assets/storefront-themes.png)](https://www.archwayai.com/themes)
+
 Looking for managed hosting? **Archway Cloud** (managed Commerce, Console, and Growth Kit) is in invite-only Early Access at [archwayai.com/cloud](https://www.archwayai.com/cloud).
 
 > **Shopify compatibility at a glance:**
@@ -86,7 +88,7 @@ Requires Docker Engine with BuildKit, Docker Compose v2, OpenSSL, and `curl`. Ru
 
 `scripts/quickstart.sh` creates a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It builds (or pulls with `--prebuilt`) the images, then runs `docker compose up -d --wait` so `db-init` bootstraps PostgreSQL 18 migrations, forced tenant RLS, and the `commerce_app` role once before `app`, `admin`, and `cron` start. It then seeds the `mock.shop` demo catalog, verifies tenant isolation with `scripts/runtime-proof.ts`, mints a demo owner `cmk_...` key, and prints the engine (`http://127.0.0.1:4318/health`) and Merchant Admin (`http://127.0.0.1:3713/sign-in`) URLs.
 
-Measured database bootstrap timings live in [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing). Stop the stack with `docker compose down` (or `docker compose -f docker-compose.prebuilt.yml down` for `--prebuilt`). The `postgres-data` volume retains your demo data.
+A single measured run (`n=1`) of `./scripts/quickstart.sh --prebuilt` on Apple Silicon with `v0.1.0-beta.6` finished in 37.5 s (37.466 s wall clock). That run pulled cold `linux/arm64` GHCR images against a warm local `postgres:18` cache and covered an empty database volume through migrations, RLS bootstrap, `mock.shop` seeding, `scripts/runtime-proof.ts`, and owner key minting. Database-only bootstrap timings live in [database timing and privilege checks](docs/database.md#privilege-catalog-and-startup-timing). Stop the stack with `docker compose down` (or `docker compose -f docker-compose.prebuilt.yml down` for `--prebuilt`). The `postgres-data` volume retains your demo data.
 
 <details>
 <summary>Manual step-by-step setup</summary>
