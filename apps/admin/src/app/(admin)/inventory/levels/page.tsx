@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { InventoryTabs } from "../../../../components/inv-ui/inventory-tabs.tsx";
@@ -32,9 +33,39 @@ export default async function InventoryLevelsPage({
     getItems(session, { locationId: requestedLocationId, q, lowStock, after: params.after, limit: PAGE_SIZE }),
   ]);
   const location = locations.find((l) => l.id === requestedLocationId);
-  const { items, pageInfo } = requestedLocationId && !location
-    ? await getItems(session, { locationId: undefined, q, lowStock, after: params.after, limit: PAGE_SIZE })
-    : initialItemsRes;
+  if (requestedLocationId && !location) {
+    const query = new URLSearchParams();
+    if (q) query.set("q", q);
+    if (lowStock) query.set("view", "low");
+    return (
+      <div>
+        <InventoryTabs />
+        <PageFrame title="Inventory">
+          <section className={card}>
+            <div role="alert" className="space-y-3 p-4 text-sm">
+              <p>We couldn’t verify this location. Choose another location or view all locations.</p>
+              <Link prefetch={false} className="inline-flex min-h-11 items-center underline"
+                href={query.size ? `/inventory/levels?${query}` : "/inventory/levels"}>View all locations</Link>
+              <ul>
+                {locations.map(option => {
+                  const target = new URLSearchParams(query);
+                  target.set("location", option.id);
+                  return <li key={option.id}>
+                    <Link prefetch={false} className="inline-flex min-h-11 items-center underline" href={`/inventory/levels?${target}`}>{option.name}</Link>
+                  </li>;
+                })}
+              </ul>
+            </div>
+          </section>
+        </PageFrame>
+      </div>
+    );
+  }
+  const { items, pageInfo } = initialItemsRes;
+  const { orgId, consoleStoreId, id, role, scopes } = session.principal;
+  const scope = createHash("sha256").update(JSON.stringify([
+    orgId, consoleStoreId, id, role, scopes, location?.id, q, lowStock, params.after,
+  ])).digest("hex");
 
   const build = (p: { view?: string | undefined; after?: string | undefined; back?: string | undefined }) => {
     const qs = new URLSearchParams();
@@ -52,7 +83,7 @@ export default async function InventoryLevelsPage({
   return (
     <div>
       <InventoryTabs />
-      <PageFrame title="Inventory" context={<LocationPicker locations={locations.map((l) => ({ id: l.id, name: l.name }))} value={location?.id ?? ""} />}>
+      <PageFrame title="Inventory" context={<LocationPicker protectEdits locations={locations.map((l) => ({ id: l.id, name: l.name }))} value={location?.id ?? ""} />}>
         <section className={card}>
           <ListToolbar
             tabs={[
@@ -64,6 +95,7 @@ export default async function InventoryLevelsPage({
             hidden={{ location: location?.id, view: lowStock ? "low" : undefined }}
           />
           <LevelsTable
+            key={scope}
             items={items}
             locationId={location?.id ?? null}
             locationName={location?.name ?? null}

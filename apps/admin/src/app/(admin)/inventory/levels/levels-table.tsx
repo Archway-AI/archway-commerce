@@ -3,6 +3,7 @@
 import { ChevronDown, Pencil } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
+import { LeaveGuard } from "../../../../components/save-bar.tsx";
 import { ContextualSaveBar } from "../../../../components/inv-ui/contextual-save-bar.tsx";
 import { type LevelTarget, MoveQuantityDialog, ThresholdDialog } from "../../../../components/inv-ui/inventory-dialogs.tsx";
 import { NoticeBanner } from "../../../../components/inv-ui/notices.tsx";
@@ -126,7 +127,18 @@ function QuantityAdjustPopover({
  * The save bar applies one reason to all availability edits. All locations shows read-only totals.
  */
 export function LevelsTable({ items, locationId, locationName, emptyText }: { items: InventoryItem[]; locationId: string | null; locationName: string | null; emptyText: string }) {
-  const rows: Row[] = items.map((item) => ({ item, counts: locationId ? (item.levels[0] ?? item.totals) : item.totals, level: locationId ? (item.levels[0] ?? null) : null }));
+  const rows: Row[] = [];
+  const unavailable: InventoryItem[] = [];
+  for (const item of items) {
+    if (!locationId) {
+      rows.push({ item, counts: item.totals, level: null });
+      continue;
+    }
+    const matches = item.levels.filter(level => level.locationId === locationId);
+    const level = matches[0];
+    if (!level || matches.length !== 1 || item.levels[0] !== level) unavailable.push(item);
+    else rows.push({ item, counts: level, level });
+  }
   const editable = locationId !== null;
   const { run, busy, notice, setNotice } = useInvWrite();
   const [edits, setEdits] = useState<Record<string, string>>({});
@@ -163,6 +175,29 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
     if (res.kind === "ok") setEdits({});
   }
 
+  const itemIds = JSON.stringify(rows.map(row => row.item.inventoryItemId));
+  const [previousIds, setPreviousIds] = useState(itemIds);
+  if (previousIds !== itemIds) {
+    setPreviousIds(itemIds);
+    setSelected(new Set());
+    setShowSelectedOnly(false);
+    setMoving(null);
+    setAlerting(null);
+  }
+
+  const unavailableNotice = unavailable.length > 0 && (
+    <div role="status" className="border-b border-line p-3 text-sm">
+      <p>Location quantities unavailable for these items. Check this location before adjusting stock.</p>
+      <ul>{unavailable.map(item => (
+        <li key={item.inventoryItemId}>
+          <Link href={`/inventory/items/${item.inventoryItemId}`} className="inline-flex min-h-11 items-center underline">
+            {item.productTitle}{hasRealVariant(item.variantTitle) ? ` · ${item.variantTitle}` : ""} · {item.sku ?? "No SKU"}
+          </Link>
+        </li>
+      ))}</ul>
+    </div>
+  );
+  if (rows.length === 0 && unavailableNotice) return unavailableNotice;
   if (rows.length === 0) return <p className="px-4 py-10 text-center text-sm text-muted">{emptyText}</p>;
 
   const allSelected = rows.length > 0 && selected.size === rows.length;
@@ -175,6 +210,10 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
 
   return (
     <div>
+      {unavailableNotice}
+      {changed.length > 0 && (
+        <LeaveGuard dirty />
+      )}
       {changed.length > 0 && (
         <div className="p-3">
           <ContextualSaveBar
@@ -330,17 +369,13 @@ export function LevelsTable({ items, locationId, locationName, emptyText }: { it
                         {variant && <span className="ml-2 rounded-[var(--radius-sm)] bg-surface-strong px-1.5 py-0.5 text-xs text-muted">{variant}</span>}
                         <div className="text-[13px] leading-[18px] text-muted md:hidden">
                           <p>{item.sku ?? "No SKU"}</p>
-                          {locationId && level?.locationId !== locationId ? (
-                            <p className="sm:hidden">Location quantities unavailable</p>
-                          ) : (
-                            <div className="tabular-nums sm:hidden">
+                          <div className="tabular-nums sm:hidden">
                               <p className="text-fg">
                                 {edits[item.inventoryItemId] !== undefined ? "Saved ready to sell" : "Ready to sell"} · {counts.available}
                               </p>
                               {lowStock && <p className="text-warning">{locationId ? "Low stock" : "Low stock at a location"}</p>}
                               <p>Committed {counts.committed} · At checkout {counts.reserved} · Incoming {counts.incoming}</p>
-                            </div>
-                          )}
+                          </div>
                         </div>
                       </div>
                     </div>

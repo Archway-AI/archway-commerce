@@ -2,6 +2,7 @@
 
 import { MapPin } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { requestLeave } from "../save-bar.tsx";
 import { NativeSelect } from "../ui/native-select.tsx";
 
 /** The "All locations" chip in the header: choosing one sets ?location= and clears the page cursor. */
@@ -9,10 +10,12 @@ export function LocationPicker({
   locations,
   value,
   allLabel = "All locations",
+  protectEdits = false,
 }: {
   locations: { id: string; name: string }[];
   value: string;
   allLabel?: string;
+  protectEdits?: boolean;
 }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -23,8 +26,11 @@ export function LocationPicker({
     if (next) q.set("location", next);
     else q.delete("location");
     q.delete("after");
+    if (protectEdits) q.delete("back");
     const qs = q.toString();
-    router.push(qs ? `${pathname}?${qs}` : pathname);
+    const navigate = () => router.push(qs ? `${pathname}?${qs}` : pathname);
+    if (protectEdits) requestLeave(navigate);
+    else navigate();
   }
 
   return (
