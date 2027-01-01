@@ -125,6 +125,12 @@ export type ResolveAmbiguousBraintreeRefundInput = {
 export type RetrievedBraintreeRefund = Refund & {
   readonly correlationTag: string | null;
 };
+function braintreeRefundCorrelationTag(child: Pick<Transaction, "orderId">, parent: Pick<Transaction, "orderId">): string | null {
+  const rawChildOrderId = typeof child.orderId === "string" && child.orderId.trim() ? child.orderId.trim() : null;
+  const rawParentOrderId = typeof parent.orderId === "string" && parent.orderId.trim() ? parent.orderId.trim() : null;
+  return rawChildOrderId && rawChildOrderId !== rawParentOrderId ? rawChildOrderId : null;
+}
+
 export function isBraintreeRefundCorrelationTagForKey(tag: string, operationKey: string): boolean {
   const normalized = tag.trim();
   if (!normalized || !operationKey.trim()) return false;
@@ -610,9 +616,7 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
         if (child.currencyIsoCode !== expectedAmount.currency || toMinor(child.amount, expectedAmount.currency) !== expectedAmount.minor) {
           rejectProvider("conflict", true);
         }
-        const rawChildOrderId = typeof child.orderId === "string" && child.orderId.trim() ? child.orderId.trim() : null;
-        const rawParentOrderId = typeof parent.orderId === "string" && parent.orderId.trim() ? parent.orderId.trim() : null;
-        const correlationTag = rawChildOrderId && rawChildOrderId !== rawParentOrderId ? rawChildOrderId : null;
+        const correlationTag = braintreeRefundCorrelationTag(child, parent);
         if (child.status === "voided") {
           return { id: child.id, paymentId: parentId, amount: expectedAmount, status: "failed", correlationTag };
         }
@@ -749,6 +753,17 @@ export function braintreeGateway(db: Db, input: Route, credentials: BraintreeCre
         }
         const child = verify(await g.transaction.find(refundTransactionId), refundTransactionId);
         if (child.status === "voided" || child.refundedTransactionId !== parentId) rejectProvider("conflict");
+        const correlationTag = braintreeRefundCorrelationTag(child, parent);
+        const explicitOrderId = typeof op.facts.refundOrderId === "string" && op.facts.refundOrderId.trim()
+          ? op.facts.refundOrderId.trim()
+          : null;
+        if (
+          correlationTag !== null
+          && correlationTag !== explicitOrderId
+          && !isBraintreeRefundCorrelationTagForKey(correlationTag, operationKey)
+        ) {
+          rejectProvider("conflict");
+        }
         const refund = mapRefund(child, parentId, expectedAmount);
         const resolvedAt = now();
         const { settleDirectRefund } = await import("./braintree-settlement.ts");

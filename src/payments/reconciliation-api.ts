@@ -1,5 +1,5 @@
 import { randomUUIDv7 } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { assertKnownKeys, object, UserError, uuid, WriteError } from "../admin/input.ts";
@@ -68,6 +68,7 @@ import {
   serializePayPalOperation,
 } from "./paypal-adapter.ts";
 import type { Amount, Payment, PaymentGatewayPort, PaymentProviderId, Refund, RefundCandidate, Route } from "./port.ts";
+import { StripeGatewayAdapter } from "./stripe-adapter.ts";
 import {
   assertCoherentResolveResponse,
   getReconciliationOperationSpec,
@@ -984,9 +985,39 @@ function parseResolveBody(body: Record<string, unknown>) {
   return { resolution, providerReferenceId, reason };
 }
 
-async function resolveGateway(db: Db, deps: ExecutorDeps, route: Route): Promise<PaymentGatewayPort | undefined> {
-  const fromRegistry = deps.checkout?.registry?.(route.orgId, { db, route })?.get(route.merchantAccountId);
+async function resolveGateway(
+  db: Db,
+  deps: ExecutorDeps,
+  route: Route,
+  currency?: string | null,
+): Promise<PaymentGatewayPort | undefined> {
+  const fromRegistry = deps.checkout?.registry?.(route.orgId, {
+    db,
+    route,
+    ...(currency ? { currency } : {}),
+  })?.get(route.merchantAccountId);
   if (fromRegistry) return fromRegistry;
+  if (route.paymentProvider === "adyen") {
+    const fromAdyen = deps.checkout?.adyenGateway?.(db, route);
+    if (fromAdyen) return fromAdyen;
+  }
+  if (
+    route.paymentProvider === "stripe"
+    && deps.stripe
+    && (!deps.paymentsShop || deps.paymentsShop === route.orgId)
+  ) {
+    const [account] = await db.select({ authMode: paymentAccounts.authMode, live: paymentAccounts.live })
+      .from(paymentAccounts)
+      .where(and(
+        eq(paymentAccounts.orgId, route.orgId),
+        eq(paymentAccounts.id, route.accountId),
+        eq(paymentAccounts.paymentProvider, "stripe"),
+      ))
+      .limit(1);
+    if (account && account.authMode === "byok" && account.live === route.live) {
+      return new StripeGatewayAdapter(route, deps.stripe);
+    }
+  }
   const fromScheduled = (await deps.checkout?.scheduledRegistry?.(db, route.orgId))?.get(route.merchantAccountId);
   return fromScheduled;
 }
@@ -1180,7 +1211,8 @@ type ManualAuthorizationContext = {
   order: typeof orders.$inferSelect | null;
   pairedOp: typeof ops.$inferSelect | null;
   expectedMinor: bigint | null;
-  paymentId: string | null;
+  authorizationRef: string | null;
+  dispatchRef: string | null;
 };
 
 async function loadManualAuthorizationContext(
@@ -1211,7 +1243,8 @@ async function loadManualAuthorizationContext(
   const reqSessionId = typeof req?.sessionId === "string" && req.sessionId.trim() ? req.sessionId.trim() : null;
   const reqOrderId = typeof req?.orderId === "string" && UUID_RE.test(req.orderId) ? req.orderId : null;
   const orderId = parsedOrderKey?.orderId ?? reqOrderId;
-  const knownPaymentRef = op.remoteId ?? pairedOp?.remoteId ?? reqParentPaymentId ?? null;
+  const authorizationRef = (isOrderOp ? op.remoteId : pairedOp?.remoteId) ?? reqParentPaymentId ?? null;
+  const dispatchRef = !isOrderOp ? op.remoteId : null;
 
   let order: typeof orders.$inferSelect | null = null;
   const routeWhere = and(
@@ -1224,10 +1257,11 @@ async function loadManualAuthorizationContext(
     const [byId] = await db.select().from(orders).where(and(routeWhere, eq(orders.id, orderId))).limit(1);
     order = byId ?? null;
   } else {
+    const orderLookupRef = authorizationRef ?? dispatchRef;
     const matchers = [
       ...(reqCheckoutId ? [eq(orders.checkoutId, reqCheckoutId)] : []),
       ...(reqSessionId ? [eq(orders.providerSessionId, reqSessionId)] : []),
-      ...(knownPaymentRef ? [eq(orders.providerPaymentId, knownPaymentRef), eq(orders.providerChargeId, knownPaymentRef)] : []),
+      ...(orderLookupRef ? [eq(orders.providerPaymentId, orderLookupRef), eq(orders.providerChargeId, orderLookupRef)] : []),
     ];
     if (matchers.length > 0) {
       const matched = await db.select().from(orders).where(and(routeWhere, or(...matchers))).limit(2);
@@ -1238,7 +1272,7 @@ async function loadManualAuthorizationContext(
     }
   }
 
-  if (order && knownPaymentRef && order.providerPaymentId && order.providerPaymentId !== knownPaymentRef && order.providerChargeId !== knownPaymentRef) {
+  if (order && authorizationRef && order.providerPaymentId && order.providerPaymentId !== authorizationRef && order.providerChargeId !== authorizationRef) {
     throw new WriteError(409, "Manual authorization payment reference does not match order");
   }
 
@@ -1247,12 +1281,12 @@ async function loadManualAuthorizationContext(
   const expectedMinor = family === "manual_capture"
     ? (parsedOrderKey?.amountMinor ?? reqMinor ?? order?.authorizedMinor ?? null)
     : (order?.authorizedMinor ?? parsedOrderKey?.amountMinor ?? reqMinor ?? null);
-  const paymentId = knownPaymentRef ?? order?.providerPaymentId ?? null;
   return {
     order,
     pairedOp: pairedOp ?? null,
     expectedMinor,
-    paymentId,
+    authorizationRef: authorizationRef ?? order?.providerPaymentId ?? null,
+    dispatchRef,
   };
 }
 
@@ -1966,7 +2000,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (refund.providerRefundId && providerReferenceId && refund.providerRefundId !== providerReferenceId) {
           throw new WriteError(409, "Pending refund is already bound to a different provider reference");
         }
-        const gateway = await resolveGateway(db, deps, route);
+        const gateway = await resolveGateway(db, deps, route, order.currency);
         const expectedAmount: Amount = { currency: order.currency, minor: refund.amountMinor };
         const verified = await verifyLiveRefund(gateway, route, { refId, captureId, providerPaymentId, amount: expectedAmount });
 
@@ -2093,7 +2127,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (op.remoteId && op.remoteId !== providerReferenceId) {
           throw new WriteError(409, "Operation is already bound to a different provider reference");
         }
-        const gateway = await resolveGateway(db, deps, route);
+        const gateway = await resolveGateway(db, deps, route, currency);
         let bound;
         if (route.paymentProvider === "braintree") {
           if (!gateway || !isBraintreeGateway(gateway)) throw new WriteError(503, "Braintree gateway unavailable for reconciliation");
@@ -2231,7 +2265,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           }
           const captureId = priorRow.order.providerChargeId ?? priorRow.refund.providerPaymentId;
           const expectedAmount: Amount = { currency: priorRow.order.currency, minor: priorRow.refund.amountMinor };
-          const gateway = await resolveGateway(db, deps, route);
+          const gateway = await resolveGateway(db, deps, route, priorRow.order.currency);
           const verified = await verifyLiveRefund(gateway, route, {
             refId,
             captureId,
@@ -2314,7 +2348,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
 
         if (route.paymentProvider === "paypal" && op.operation === "confirm") {
-          const gateway = await resolveGateway(db, deps, route);
+          const gateway = await resolveGateway(db, deps, route, currency);
           if (!gateway || !isPayPalGateway(gateway)) throw new WriteError(503, "PayPal gateway unavailable for reconciliation");
           const sessionId = (typeof req?.sessionId === "string" && req.sessionId ? req.sessionId : null)
             ?? initialUnsettledCheckout?.providerSessionId
@@ -2416,7 +2450,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
 
         if (op.operation === "refund" && route.paymentProvider === "paypal") {
-          const gateway = await resolveGateway(db, deps, route);
+          const gateway = await resolveGateway(db, deps, route, currency);
           if (!gateway || !isPayPalGateway(gateway)) throw new WriteError(503, "PayPal gateway unavailable for reconciliation");
           const refId = providerReferenceId ?? op.remoteId;
           const captureId = typeof req?.paymentId === "string" ? req.paymentId : null;
@@ -2579,18 +2613,19 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           );
         }
 
-        const gateway = await resolveGateway(db, deps, route);
-        if (!gateway) {
-          throw new WriteError(503, `${route.paymentProvider} gateway unavailable for reconciliation`);
-        }
-
         if (baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void") {
           const manualFamily = baseOpSpec.family;
           const manualCtx = await loadManualAuthorizationContext(db, orgId, route, op, req, manualFamily);
-          if (!manualCtx.order || !manualCtx.order.providerPaymentId) {
+          const gateway = await resolveGateway(db, deps, route, manualCtx.order?.currency ?? currency);
+          if (!gateway) {
+            throw new WriteError(503, `${route.paymentProvider} gateway unavailable for reconciliation`);
+          }
+          const targetOrder = manualCtx.order;
+          const targetOrderPaymentId = targetOrder?.providerPaymentId;
+          if (!targetOrder || !targetOrderPaymentId) {
             throw new WriteError(409, `No manual-capture order found for ${op.operation} operation`);
           }
-          if (manualCtx.order.captureMethod === "automatic") {
+          if (targetOrder.captureMethod === "automatic") {
             throw new WriteError(409, `Order does not use manual capture; cannot confirm ${op.operation}`);
           }
           if (
@@ -2602,10 +2637,19 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             throw new WriteError(409, "Gateway route does not match target operation");
           }
 
+          const authRef = manualCtx.authorizationRef ?? targetOrderPaymentId;
+          const dispatchRef = manualCtx.dispatchRef;
+
           let verifiedPayment: Payment | null = null;
-          if (op.operation === "capture" || op.operation === "void") {
-            if (op.remoteId) {
-              const live = await gateway.retrievePayment(op.remoteId, callOpts);
+          if (route.paymentProvider === "adyen") {
+            const live = await gateway.retrievePayment(targetOrderPaymentId, callOpts);
+            if (!live.ok) {
+              throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
+            }
+            verifiedPayment = live.value;
+          } else if (op.operation === "capture" || op.operation === "void") {
+            if (dispatchRef) {
+              const live = await gateway.retrievePayment(dispatchRef, callOpts);
               if (!live.ok) {
                 throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
               }
@@ -2618,22 +2662,15 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               if (found.value && !("status" in found.value)) {
                 verifiedPayment = found.value;
               } else {
-                const lookupRef = manualCtx.paymentId ?? providerReferenceId;
-                if (lookupRef) {
-                  const live = await gateway.retrievePayment(lookupRef, callOpts);
-                  if (!live.ok) {
-                    throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
-                  }
-                  verifiedPayment = live.value;
+                const live = await gateway.retrievePayment(authRef, callOpts);
+                if (!live.ok) {
+                  throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
                 }
+                verifiedPayment = live.value;
               }
             }
           } else {
-            const lookupRef = manualCtx.paymentId;
-            if (!lookupRef) {
-              throw new WriteError(409, `${route.paymentProvider} ${op.operation} lacks a provider payment reference`);
-            }
-            const live = await gateway.retrievePayment(lookupRef, callOpts);
+            const live = await gateway.retrievePayment(authRef, callOpts);
             if (!live.ok) {
               throw new WriteError(live.error.kind === "retryable" ? 502 : 409, `Could not verify ${route.paymentProvider} payment`);
             }
@@ -2644,29 +2681,39 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             throw new WriteError(409, `Could not verify ${route.paymentProvider} ${op.operation} with provider`);
           }
 
-          const targetOrder = manualCtx.order;
           const isPayPalCapturedAuth = route.paymentProvider === "paypal"
             && baseOpSpec.family === "manual_capture"
             && verifiedPayment.state === "paid"
             && Boolean(
               verifiedPayment.chargeId
               && verifiedPayment.paymentId === verifiedPayment.chargeId
-              && targetOrder.providerSessionId
-              && verifiedPayment.sessionId === targetOrder.providerSessionId,
+              && (
+                (dispatchRef && verifiedPayment.paymentId === dispatchRef)
+                || (targetOrder.providerSessionId && verifiedPayment.sessionId === targetOrder.providerSessionId)
+              ),
             );
-          const expectedPaymentRef = manualCtx.paymentId ?? targetOrder.providerPaymentId;
           const paymentRefMatches =
-            verifiedPayment.paymentId === expectedPaymentRef
-            || verifiedPayment.chargeId === expectedPaymentRef
+            verifiedPayment.paymentId === authRef
+            || verifiedPayment.chargeId === authRef
+            || (dispatchRef !== null && (verifiedPayment.paymentId === dispatchRef || verifiedPayment.chargeId === dispatchRef))
             || isPayPalCapturedAuth;
           if (!paymentRefMatches) {
             throw new WriteError(409, `${route.paymentProvider} payment reference does not match operation`);
+          }
+          if (
+            route.paymentProvider === "adyen"
+            && op.operation === "capture"
+            && dispatchRef
+            && verifiedPayment.chargeId !== dispatchRef
+          ) {
+            throw new WriteError(409, "Adyen capture reference does not match operation");
           }
           if (
             providerReferenceId
             && verifiedPayment.paymentId !== providerReferenceId
             && verifiedPayment.chargeId !== providerReferenceId
             && !(isPayPalCapturedAuth && targetOrder.providerPaymentId === providerReferenceId)
+            && !(route.paymentProvider === "adyen" && dispatchRef && dispatchRef === providerReferenceId)
           ) {
             throw new WriteError(409, `${route.paymentProvider} payment reference does not match operation`);
           }
@@ -2755,9 +2802,17 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               or(
                 eq(ops.operationKey, op.operationKey),
                 ...(manualCtx.pairedOp ? [eq(ops.operationKey, manualCtx.pairedOp.operationKey)] : []),
+                like(ops.operationKey, `order:${lockedOrder.id}:%`),
                 eq(ops.remoteId, refId),
               ),
             )).orderBy(asc(ops.operationKey)).for("update");
+            const expectedOpRemoteId = isOrderOp
+              ? (isPayPalCapturedAuth && op.remoteId === lockedOrder.providerPaymentId
+                ? lockedOrder.providerPaymentId
+                : refId)
+              : (route.paymentProvider === "adyen" && dispatchRef
+                ? dispatchRef
+                : refId);
             const lockedOp = await revalidateLockedOp(
               tx,
               orgId,
@@ -2766,9 +2821,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
               req,
               obs,
               {
-                expectedRemoteId: isPayPalCapturedAuth && op.remoteId === lockedOrder.providerPaymentId
-                  ? lockedOrder.providerPaymentId
-                  : refId,
+                expectedRemoteId: expectedOpRemoteId,
               },
             );
             const lockedPairedOp = manualCtx.pairedOp
@@ -2824,36 +2877,38 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
 
             capturedNow = wasAuthorized && baseOpSpec.family === "manual_capture";
             settledOrderAfter = settledOrder;
-            const nextDue = verifiedPayment.settlementPending ? resolvedAt : null;
             await tx.update(ops).set({
               state: "confirmed",
-              remoteId: isOrderOp ? (lockedOp.remoteId ?? lockedOrder.providerPaymentId) : refId,
+              remoteId: isOrderOp
+                ? (lockedOp.remoteId ?? lockedOrder.providerPaymentId)
+                : (route.paymentProvider === "adyen" ? (lockedOp.remoteId ?? verifiedPayment.chargeId ?? refId) : refId),
               lastErrorCode: null,
               leaseUntil: null,
-              nextDueAt: isOrderOp ? null : nextDue,
+              nextDueAt: null,
               updatedAt: resolvedAt,
             }).where(opWhere);
             if (lockedPairedOp && lockedPairedOp.state !== "confirmed" && lockedPairedOp.state !== "refused") {
               const pairedIsOrderOp = lockedPairedOp.operation === "order_capture" || lockedPairedOp.operation === "order_void";
               await tx.update(ops).set({
                 state: "confirmed",
-                remoteId: pairedIsOrderOp ? (lockedPairedOp.remoteId ?? lockedOrder.providerPaymentId) : refId,
+                remoteId: pairedIsOrderOp
+                  ? (lockedPairedOp.remoteId ?? lockedOrder.providerPaymentId)
+                  : (route.paymentProvider === "adyen" ? (lockedPairedOp.remoteId ?? verifiedPayment.chargeId ?? refId) : refId),
                 lastErrorCode: null,
                 leaseUntil: null,
-                nextDueAt: pairedIsOrderOp ? null : nextDue,
+                nextDueAt: null,
                 updatedAt: resolvedAt,
               }).where(and(scopedOpsWhere, eq(ops.operationKey, lockedPairedOp.operationKey)));
             }
 
-            const effectiveNextDue = isOrderOp ? null : nextDue;
             body = buildResolveResponse({
               operationId,
               provider: route.paymentProvider,
               resolution,
-              state: effectiveNextDue ? "reconciling" : "confirmed",
-              resolutionStatus: effectiveNextDue ? "provider_pending" : "resolved",
+              state: "confirmed",
+              resolutionStatus: "resolved",
               providerStatus: verifiedPayment.state,
-              nextDueAt: effectiveNextDue,
+              nextDueAt: null,
               providerReferenceId: refId,
               resolvedBy,
               resolvedAt,
@@ -2873,6 +2928,11 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             await recordCaptureSaleTax(db, settledOrderAfter, { stripe: deps.stripe, checkout: deps.checkout });
           }
           return { status: 200, body };
+        }
+
+        const gateway = await resolveGateway(db, deps, route, currency);
+        if (!gateway) {
+          throw new WriteError(503, `${route.paymentProvider} gateway unavailable for reconciliation`);
         }
 
         let verifiedPayment: Payment;
@@ -3243,7 +3303,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         if (op.remoteId && providerReferenceId && op.remoteId !== providerReferenceId) {
           throw new WriteError(409, "Provider payment reference does not match operation");
         }
-        const gateway = await resolveGateway(db, deps, route);
+        const gateway = await resolveGateway(db, deps, route, currency);
         if (!gateway) throw new WriteError(503, `${route.paymentProvider} gateway unavailable for reconciliation`);
 
         const targetCtx = await loadReversalTargetContext(db, orgId, route, op, req, obs, initialUnsettledCheckout);
@@ -4041,7 +4101,11 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       }
 
       // P0-2: Require POSITIVE provider evidence of terminal failure across ALL operations and providers.
-      const gateway = await resolveGateway(db, deps, route);
+      let manualFailCtx: ManualAuthorizationContext | null = null;
+      if (baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void") {
+        manualFailCtx = await loadManualAuthorizationContext(db, orgId, route, op, req, baseOpSpec.family);
+      }
+      const gateway = await resolveGateway(db, deps, route, manualFailCtx?.order?.currency ?? currency);
       if (!gateway) {
         throw new WriteError(503, `${route.paymentProvider} gateway unavailable to verify terminal failure before marking failed`);
       }
@@ -4155,12 +4219,14 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
       } else {
         let observedPayment: Payment | null = null;
-        let manualFailCtx: ManualAuthorizationContext | null = null;
-        if (baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void") {
-          manualFailCtx = await loadManualAuthorizationContext(db, orgId, route, op, req, baseOpSpec.family);
+        if (manualFailCtx) {
           pairedManualOpKeyToRetire = manualFailCtx.pairedOp?.operationKey ?? null;
         }
-        const paymentLookupId = op.remoteId ?? manualFailCtx?.paymentId ?? null;
+        const paymentLookupId = manualFailCtx
+          ? (route.paymentProvider === "adyen"
+            ? (manualFailCtx.order?.providerPaymentId ?? manualFailCtx.authorizationRef)
+            : (manualFailCtx.dispatchRef ?? manualFailCtx.authorizationRef))
+          : op.remoteId;
         if (paymentLookupId) {
           const live = await gateway.retrievePayment(paymentLookupId, callOpts);
           if (!live.ok) {
@@ -4197,7 +4263,14 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
             `${route.paymentProvider} provider lookup returned no terminal failure evidence; cannot mark failed`,
           );
         }
-        if (providerReferenceId && observedPayment.paymentId && observedPayment.paymentId !== providerReferenceId && observedPayment.chargeId !== providerReferenceId) {
+        if (
+          providerReferenceId
+          && observedPayment.paymentId
+          && observedPayment.paymentId !== providerReferenceId
+          && observedPayment.chargeId !== providerReferenceId
+          && !(route.paymentProvider === "adyen" && manualFailCtx?.dispatchRef === providerReferenceId)
+          && !(route.paymentProvider === "paypal" && manualFailCtx?.order?.providerPaymentId === providerReferenceId)
+        ) {
           throw new WriteError(409, `${route.paymentProvider} payment reference does not match observed provider payment`);
         }
         if (observedPayment.settlementPending) {
@@ -4208,15 +4281,18 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
         }
         if (
           route.paymentProvider === "adyen"
-          && op.operation === "order_capture"
+          && (baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void")
           && observedPayment.state === "authorized"
-          && manualFailCtx?.pairedOp
-          && manualFailCtx.pairedOp.state !== "refused"
         ) {
-          throw new WriteError(
-            409,
-            "Adyen capture dispatch is still active; wait for provider confirmation before marking failed",
-          );
+          const adyenDispatchOp = (op.operation === "order_capture" || op.operation === "order_void")
+            ? manualFailCtx?.pairedOp ?? null
+            : op;
+          if (adyenDispatchOp?.state !== "refused") {
+            throw new WriteError(
+              409,
+              `Adyen ${baseOpSpec.family === "manual_capture" ? "capture" : "void"} dispatch is still active; wait for provider confirmation before marking failed`,
+            );
+          }
         }
         if (!baseOpSpec.markFailedPaymentStates.includes(observedPayment.state)) {
           throw new WriteError(
@@ -4293,9 +4369,15 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           scopedOpsWhere,
           inArray(ops.operationKey, keysToLock),
         )).orderBy(asc(ops.operationKey)).for("update");
-        const isPayPalCapturedRef = route.paymentProvider === "paypal"
-          && (op.operation === "order_capture" || op.operation === "order_void")
-          && verifiedProviderStatus === "paid";
+        const preserveExistingRemoteId = (
+          route.paymentProvider === "paypal"
+          && (baseOpSpec.family === "manual_capture" || baseOpSpec.family === "manual_void")
+          && verifiedProviderStatus === "paid"
+        ) || (
+          route.paymentProvider === "adyen"
+          && (op.operation === "capture" || op.operation === "void")
+          && Boolean(op.remoteId)
+        );
         const lockedOp = await revalidateLockedOp(
           tx,
           orgId,
@@ -4304,7 +4386,7 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
           req,
           obs,
           {
-            expectedRemoteId: isPayPalCapturedRef ? (op.remoteId ?? undefined) : (refId ?? undefined),
+            expectedRemoteId: preserveExistingRemoteId ? (op.remoteId ?? undefined) : (refId ?? undefined),
             allowRefusedJustDiscovered: discoveredFailedViaFindOp,
           },
         );

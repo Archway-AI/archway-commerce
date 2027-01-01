@@ -635,6 +635,15 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
               bookedOrderDeclined = true;
               const prefix = "Braintree settlement requires review";
               await editFlag(tx, order, (current) => withSegment(current, prefix, prefix + " (" + status + ")"), now);
+              await tx
+                .update(ops)
+                .set({
+                  state: "unknown",
+                  updatedAt: now,
+                  nextDueAt: null,
+                  lastErrorCode: status === "settlement_declined" ? BRAINTREE_SETTLEMENT_DECLINED_ERROR : "manual_review",
+                })
+                .where(where);
             }
           });
         }
@@ -654,25 +663,20 @@ export function pollBraintreeTransactions(db: Db, gateway: CommerceBraintree, or
               correlationId: op.facts.cycleId,
               code: "declined",
             });
-        } else if (payment.state === "paid" || payment.state === "authorized" || failed) {
+        } else if (!bookedOrderDeclined && (payment.state === "paid" || payment.state === "authorized" || failed)) {
           const { settleBraintreeCheckout } = await import("../checkout/braintree.ts");
           await settleBraintreeCheckout(db, route, payment, now);
         }
-        await db
-          .update(ops)
-          .set(
-            bookedOrderDeclined
-              ? {
-                state: "unknown",
-                updatedAt: now,
-                nextDueAt: null,
-                lastErrorCode: status === "settlement_declined" ? BRAINTREE_SETTLEMENT_DECLINED_ERROR : "manual_review",
-              }
-              : status === "settled"
+        if (!bookedOrderDeclined) {
+          await db
+            .update(ops)
+            .set(
+              status === "settled"
                 ? { state: "confirmed", updatedAt: now, nextDueAt: null, lastErrorCode: null }
                 : { updatedAt: now, nextDueAt: failed ? null : nextDueAt, lastErrorCode: failed ? "declined" : null },
-          )
-          .where(where);
+            )
+            .where(where);
+        }
       } catch {
         logger.warn("braintree.poll_failed", {
           provider: "braintree",

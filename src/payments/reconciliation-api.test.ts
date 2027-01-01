@@ -5,7 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { adminRoutes } from "../admin/routes.ts";
 import { settleBraintreeCheckout } from "../checkout/braintree.ts";
 import { checkoutDepsFor } from "../checkout/config.ts";
-import { newCart, seedShop, testApp } from "../checkout/test-support.ts";
+import { FakeStripe, newCart, seedShop, testApp } from "../checkout/test-support.ts";
 import { withOrg } from "../db/org-scope.ts";
 import { restrictedTestDatabase } from "../db/rls-test-support.ts";
 import {
@@ -18,6 +18,7 @@ import {
   paymentAccounts,
   paymentSnapshots,
   paymentTransactions,
+  providerEvents,
   providerOperations,
   refunds,
   shops,
@@ -31,6 +32,7 @@ import { createApp } from "../server.ts";
 import { paymentsFromSettings } from "../shop/payments.ts";
 import { settingsFromEnv } from "../shop/settings.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "./accounts.ts";
+import { adyenGateway } from "./adyen-adapter.ts";
 import { braintreeGateway } from "./braintree-adapter.ts";
 import { braintreeRefundOrderId, digest } from "./braintree-operations.ts";
 import { BRAINTREE_SETTLEMENT_DECLINED_ERROR, pollBraintreeTransactions } from "./braintree-poller.ts";
@@ -42,6 +44,7 @@ import { pollGatewayOperations } from "./gateway-replay.ts";
 import {
   createPayPalGateway,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
+  PAYPAL_CAPTURE_PENDING_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
   paypalOperationDigest,
   paypalRefundAttemptCustomId,
@@ -5105,4 +5108,1000 @@ test("PG18: P1-3 Braintree submitted_for_settlement stays visible in reconciliat
   })).json as unknown as ReconciliationListResponse;
   assert.equal(queueAfterClose.counts.total, 0);
   assert.deepEqual(queueAfterClose.items, []);
+});
+
+test("PG18: Wave M R1 H2/H3/M2/M3 and bind_candidate correlation guards", async (t) => {
+  const f = await reconciliationFixture(t, "pay_recon_wave_m_fixes");
+
+  // --- 1. R1 H2 + R1 H3 (Adyen): active-dispatch guard on mark_failed for capture, order_void, void, order_capture + adyenGateway fallback + authRef vs dispatchRef ---
+  const [adyenAccount] = await f.adminDb.insert(paymentAccounts).values({
+    orgId: f.shopA.orgId,
+    id: randomUUIDv7(),
+    paymentProvider: "adyen",
+    merchantRef: "AdyenTestMerchant",
+    authMode: "byok",
+    live: false,
+    accepting: true,
+    chargesEnabled: true,
+  }).returning();
+  const adyenMerchant = await withOrg(f.shopA.orgId, () => registerMerchantAccount(f.adminDb, f.shopA.orgId, {
+    providerAccountId: adyenAccount.id,
+    externalRef: "AdyenTestMerchant",
+    currency: "CAD",
+    isDefault: false,
+  }));
+  const adyenApp = await createApp(f.appDb, {
+    ...f.deps,
+    adyenGateway: (db, route) => adyenGateway(
+      db,
+      route,
+      { apiKey: "adyen_test_key", merchantAccount: "AdyenTestMerchant", environment: "test" },
+      { clock: () => new Date(f.now()) },
+    ),
+  });
+  async function requestOn(
+    targetApp: Awaited<ReturnType<typeof createApp>>,
+    orgId: string,
+    path: string,
+    opts: { method: "GET" | "POST"; token?: string; idempotencyKey?: string; body?: string },
+  ) {
+    const headers: Record<string, string> = {};
+    if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+    if (opts.idempotencyKey) headers["idempotency-key"] = opts.idempotencyKey;
+    if (opts.body !== undefined) headers["content-type"] = "application/json";
+    const res = await targetApp.request(`/admin/v1/orgs/${orgId}/payments/reconciliation${path}`, {
+      method: opts.method,
+      headers,
+      body: opts.body,
+    });
+    const text = await res.clone().text();
+    let json: Record<string, unknown> | null = null;
+    try { json = JSON.parse(text) as Record<string, unknown>; } catch {}
+    return { status: res.status, json, text };
+  }
+
+  async function seedAuthorizedAdyenOrder(authPsp: string, email: string) {
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], email);
+    const chkId = randomUUID();
+    const orderId = randomUUID();
+    const orderNum = Math.floor(Math.random() * 900_000) + 1000;
+    const at = new Date(f.now());
+    const [vRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+      .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+    await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, cart.id));
+    await f.adminDb.insert(checkouts).values({
+      orgId: f.shopA.orgId,
+      id: chkId,
+      cartId: cart.id,
+      cartVersion: 1,
+      status: "completed",
+      captureMethod: "manual",
+      currency: "CAD",
+      subtotalMinor: 2500n,
+      totalMinor: 2500n,
+      lines: [{
+        lineId: randomUUID(),
+        variantId: f.shopA.B.id,
+        productId: vRow.productId,
+        productTitle: "Tee",
+        variantTitle: "Large",
+        sku: null,
+        quantity: 1,
+        unitMinor: "2500",
+        discountMinor: "0",
+        requiresShipping: false,
+        attributes: [],
+        allocations: [],
+      }],
+      paymentProvider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      providerPaymentId: authPsp,
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt: at,
+    });
+    await f.adminDb.insert(orders).values({
+      orgId: f.shopA.orgId,
+      id: orderId,
+      legacyId: BigInt(orderNum),
+      number: orderNum,
+      displayName: `#${orderNum}`,
+      checkoutId: chkId,
+      status: "open",
+      financialStatus: "authorized",
+      fulfillmentStatus: "unfulfilled",
+      captureMethod: "manual",
+      currency: "CAD",
+      subtotalMinor: 2500n,
+      discountMinor: 0n,
+      shippingMinor: 0n,
+      taxMinor: 0n,
+      totalMinor: 2500n,
+      authorizedMinor: 2500n,
+      capturedMinor: 0n,
+      refundedMinor: 0n,
+      paymentProvider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      providerPaymentId: authPsp,
+      providerChargeId: null,
+      providerAmountTotalMinor: 2500n,
+      email,
+      placedAt: at,
+      createdAt: at,
+      updatedAt: at,
+    });
+    await f.adminDb.insert(paymentTransactions).values({
+      orgId: f.shopA.orgId,
+      id: randomUUID(),
+      orderId,
+      provider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      providerPaymentId: authPsp,
+      providerObjectId: authPsp,
+      kind: "authorization",
+      status: "succeeded",
+      amountMinor: 2500n,
+      currency: "CAD",
+      providerCurrency: "CAD",
+      providerEventId: `auth:${authPsp}`,
+      createdAt: at,
+    });
+    await f.adminDb.insert(providerEvents).values({
+      orgId: f.shopA.orgId,
+      provider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      eventId: `ev-auth-${authPsp}`,
+      type: "AUTHORISATION",
+      providerPaymentId: authPsp,
+      receivedAt: at,
+      payload: {
+        live: false,
+        eventCode: "AUTHORISATION",
+        success: true,
+        pspReference: authPsp,
+        merchantReference: `ref-${authPsp}`,
+        amount: { currency: "CAD", value: 2500 },
+        eventDate: at.toISOString(),
+        sessionId: null,
+      },
+    });
+    return { orderId, chkId, authPsp, at };
+  }
+
+  // Adyen capture & order_capture: mark_failed rejected while capture dispatch is not refused; confirm succeeds once CAPTURE webhook arrives!
+  const adyenCap = await seedAuthorizedAdyenOrder("ADYEN_AUTH_CAP_1", "adyen-cap@example.org");
+  const adyenOrderCapKey = `order:${adyenCap.orderId}:${randomUUID()}:2500`;
+  const adyenCapDispatchKey = createHash("sha256").update([f.shopA.orgId, "order_capture", adyenOrderCapKey, adyenCap.authPsp].join("/")).digest("hex");
+  const adyenCapModPsp = "ADYEN_CAP_MOD_1";
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      operationKey: adyenOrderCapKey,
+      operation: "order_capture",
+      requestDigest: adyenCapDispatchKey,
+      remoteId: adyenCap.authPsp,
+      state: "unknown",
+      createdAt: adyenCap.at,
+      updatedAt: adyenCap.at,
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      operationKey: adyenCapDispatchKey,
+      operation: "capture",
+      requestDigest: digest(["adyen", "capture", adyenCapDispatchKey]),
+      remoteId: adyenCapModPsp,
+      state: "unknown",
+      createdAt: adyenCap.at,
+      updatedAt: adyenCap.at,
+    },
+  ]);
+  const adyenOrderCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "adyen",
+    providerAccountId: adyenAccount.id,
+    merchantAccountId: adyenMerchant.id,
+    operationKey: adyenOrderCapKey,
+  });
+  const adyenCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "adyen",
+    providerAccountId: adyenAccount.id,
+    merchantAccountId: adyenMerchant.id,
+    operationKey: adyenCapDispatchKey,
+  });
+  const adyenOrderCapFail = await requestOn(adyenApp, f.shopA.orgId, `/${adyenOrderCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing Adyen order_capture while dispatch unknown" }),
+  });
+  assert.equal(adyenOrderCapFail.status, 409, adyenOrderCapFail.text);
+  assert.match(adyenOrderCapFail.text, /dispatch is still active/i);
+
+  const adyenCapFail = await requestOn(adyenApp, f.shopA.orgId, `/${adyenCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing Adyen capture while dispatch unknown" }),
+  });
+  assert.equal(adyenCapFail.status, 409, adyenCapFail.text);
+  assert.match(adyenCapFail.text, /dispatch is still active/i);
+
+  // Deliver Adyen CAPTURE webhook -> confirm on Adyen capture op (remoteId = modification PSP ref!) settles order cleanly!
+  await f.adminDb.insert(providerEvents).values({
+    orgId: f.shopA.orgId,
+    provider: "adyen",
+    providerAccountId: adyenAccount.id,
+    merchantAccountId: adyenMerchant.id,
+    eventId: `ev-cap-${adyenCapModPsp}`,
+    type: "CAPTURE",
+    providerPaymentId: adyenCap.authPsp,
+    receivedAt: new Date(f.now() + 1000),
+    payload: {
+      live: false,
+      eventCode: "CAPTURE",
+      success: true,
+      pspReference: adyenCapModPsp,
+      originalReference: adyenCap.authPsp,
+      merchantReference: `ref-${adyenCap.authPsp}`,
+      amount: { currency: "CAD", value: 2500 },
+      eventDate: new Date(f.now() + 1000).toISOString(),
+      sessionId: null,
+    },
+  });
+  const adyenCapConfirm = await requestOn(adyenApp, f.shopA.orgId, `/${adyenCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Confirm Adyen capture after CAPTURE webhook" }),
+  });
+  assert.equal(adyenCapConfirm.status, 200, adyenCapConfirm.text);
+  assert.equal(adyenCapConfirm.json?.resolved, true);
+  assert.equal(adyenCapConfirm.json?.state, "confirmed");
+  const [adyenCapOrderAfter] = await f.adminDb.select().from(orders).where(eq(orders.id, adyenCap.orderId));
+  assert.equal(adyenCapOrderAfter.financialStatus, "paid");
+  assert.equal(adyenCapOrderAfter.providerChargeId, adyenCapModPsp);
+  const [adyenCapRowAfter] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, adyenCapDispatchKey));
+  assert.equal(adyenCapRowAfter.remoteId, adyenCapModPsp, "Adyen capture remoteId must preserve modification PSP ref");
+
+  // Adyen order_void & void: mark_failed rejected while void dispatch is unknown OR confirmed; succeeds once void dispatch is refused!
+  const adyenVoid = await seedAuthorizedAdyenOrder("ADYEN_AUTH_VOID_1", "adyen-void@example.org");
+  const adyenOrderVoidKey = `order:${adyenVoid.orderId}:${randomUUID()}:2500`;
+  const adyenVoidDispatchKey = createHash("sha256").update([f.shopA.orgId, "order_void", adyenOrderVoidKey, adyenVoid.authPsp].join("/")).digest("hex");
+  const adyenVoidModPsp = "ADYEN_VOID_MOD_1";
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      operationKey: adyenOrderVoidKey,
+      operation: "order_void",
+      requestDigest: adyenVoidDispatchKey,
+      remoteId: adyenVoid.authPsp,
+      state: "unknown",
+      createdAt: adyenVoid.at,
+      updatedAt: adyenVoid.at,
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "adyen",
+      providerAccountId: adyenAccount.id,
+      merchantAccountId: adyenMerchant.id,
+      operationKey: adyenVoidDispatchKey,
+      operation: "void",
+      requestDigest: digest(["adyen", "void", adyenVoidDispatchKey]),
+      remoteId: adyenVoidModPsp,
+      state: "unknown",
+      createdAt: adyenVoid.at,
+      updatedAt: adyenVoid.at,
+    },
+  ]);
+  const adyenOrderVoidOpId = encodeOperationId({
+    kind: "op",
+    provider: "adyen",
+    providerAccountId: adyenAccount.id,
+    merchantAccountId: adyenMerchant.id,
+    operationKey: adyenOrderVoidKey,
+  });
+  const adyenVoidOpId = encodeOperationId({
+    kind: "op",
+    provider: "adyen",
+    providerAccountId: adyenAccount.id,
+    merchantAccountId: adyenMerchant.id,
+    operationKey: adyenVoidDispatchKey,
+  });
+
+  const adyenVoidFailWhileUnknown = await requestOn(adyenApp, f.shopA.orgId, `/${adyenVoidOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing Adyen void while unknown" }),
+  });
+  assert.equal(adyenVoidFailWhileUnknown.status, 409, adyenVoidFailWhileUnknown.text);
+  assert.match(adyenVoidFailWhileUnknown.text, /dispatch is still active/i);
+
+  const adyenOrderVoidFailWhileUnknown = await requestOn(adyenApp, f.shopA.orgId, `/${adyenOrderVoidOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing Adyen order_void while void unknown" }),
+  });
+  assert.equal(adyenOrderVoidFailWhileUnknown.status, 409, adyenOrderVoidFailWhileUnknown.text);
+  assert.match(adyenOrderVoidFailWhileUnknown.text, /dispatch is still active/i);
+
+  // Even when void dispatch received async HTTP 200 (state="confirmed"), order_void mark_failed MUST still be rejected!
+  await f.adminDb.update(providerOperations).set({ state: "confirmed" })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, adyenVoidDispatchKey)));
+  const adyenOrderVoidFailWhileConfirmed = await requestOn(adyenApp, f.shopA.orgId, `/${adyenOrderVoidOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Try failing Adyen order_void while void confirmed async" }),
+  });
+  assert.equal(adyenOrderVoidFailWhileConfirmed.status, 409, adyenOrderVoidFailWhileConfirmed.text);
+  assert.match(adyenOrderVoidFailWhileConfirmed.text, /dispatch is still active/i);
+
+  // Once Adyen void dispatch is explicitly refused, order_void mark_failed succeeds cleanly!
+  await f.adminDb.update(providerOperations).set({ state: "refused" })
+    .where(and(eq(providerOperations.orgId, f.shopA.orgId), eq(providerOperations.operationKey, adyenVoidDispatchKey)));
+  const adyenOrderVoidFailWhenRefused = await requestOn(adyenApp, f.shopA.orgId, `/${adyenOrderVoidOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Adyen void dispatch refused" }),
+  });
+  assert.equal(adyenOrderVoidFailWhenRefused.status, 200, adyenOrderVoidFailWhenRefused.text);
+  assert.equal(adyenOrderVoidFailWhenRefused.json?.state, "refused");
+  assert.equal(adyenOrderVoidFailWhenRefused.json?.resolved, true);
+  assert.equal(adyenOrderVoidFailWhenRefused.json?.providerStatus, "authorized");
+
+  // --- 2. R1 H3 (PayPal): capture op with remoteId = "C..." (paypal_capture_pending) on unsettled manual-capture order ---
+  const ppGw = f.makePayPalGateway();
+  const ppCart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], "pp-cap-pend@example.org");
+  const ppChkId = randomUUID();
+  const ppAt = new Date(f.now());
+  const [ppVRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+    .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+  const [ppCurLevel] = await f.adminDb.select().from(inventoryLevels).where(and(
+    eq(inventoryLevels.orgId, f.shopA.orgId),
+    eq(inventoryLevels.variantId, f.shopA.B.id),
+    eq(inventoryLevels.locationId, f.shopA.locationId),
+  ));
+  await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, ppCart.id));
+  await f.adminDb.insert(checkouts).values({
+    orgId: f.shopA.orgId,
+    id: ppChkId,
+    cartId: ppCart.id,
+    cartVersion: 1,
+    status: "open",
+    captureMethod: "manual",
+    currency: "CAD",
+    subtotalMinor: 2500n,
+    totalMinor: 2500n,
+    lines: [{
+      lineId: randomUUID(),
+      variantId: f.shopA.B.id,
+      productId: ppVRow.productId,
+      productTitle: "Tee",
+      variantTitle: "Large",
+      sku: null,
+      quantity: 1,
+      unitMinor: "2500",
+      discountMinor: "0",
+      requiresShipping: false,
+      attributes: [],
+      allocations: [],
+    }],
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    expiresAt: new Date(f.now() + 3600_000),
+    createdAt: ppAt,
+  });
+  await f.adminDb.insert(inventoryReservations).values({
+    orgId: f.shopA.orgId,
+    id: randomUUID(),
+    checkoutId: ppChkId,
+    variantId: f.shopA.B.id,
+    locationId: f.shopA.locationId,
+    quantity: 1,
+    status: "active",
+    expiresAt: new Date(f.now() + 3600_000),
+    createdAt: ppAt,
+  });
+  await f.adminDb.update(inventoryLevels).set({
+    reserved: ppCurLevel.reserved + 1,
+  }).where(and(
+    eq(inventoryLevels.orgId, f.shopA.orgId),
+    eq(inventoryLevels.variantId, f.shopA.B.id),
+    eq(inventoryLevels.locationId, f.shopA.locationId),
+  ));
+  const ppSess = await ppGw.createSession({
+    key: `pp-cap-pend-sess-${ppChkId}`,
+    checkoutId: ppChkId,
+    snapshotId: ppChkId,
+    method: "paypal",
+    capture: "manual",
+    amount: { currency: "CAD", minor: 2500n },
+    returnUrl: "https://shop.example/return",
+    shippingRequired: false,
+  }, call);
+  assert.ok(ppSess.ok);
+  await f.adminDb.update(checkouts).set({ providerSessionId: ppSess.value.id }).where(eq(checkouts.id, ppChkId));
+  f.fakePayPal.approve(ppSess.value.id);
+  const ppAuth = await ppGw.confirm({ key: `pp-cap-pend-conf-${ppChkId}`, sessionId: ppSess.value.id, token: ppSess.value.id }, call);
+  assert.ok(ppAuth.ok && ppAuth.value.state === "authorized" && ppAuth.value.paymentId);
+  await f.adminDb.transaction(tx => applyGatewayCheckout(tx, f.ppRoute, ppAuth.value, ppAt, { shippingVerified: true }));
+  const [ppOrder] = await f.adminDb.select().from(orders).where(eq(orders.checkoutId, ppChkId));
+  assert.ok(ppOrder && ppOrder.financialStatus === "authorized" && ppOrder.providerChargeId === null);
+
+  const ppCapOpKey = `pp-cap-pend-${randomUUID()}`;
+  f.fakePayPal.nextCaptureStatus = "PENDING";
+  const ppPendCap = await ppGw.capture({
+    key: ppCapOpKey,
+    paymentId: ppAuth.value.paymentId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.ok(ppPendCap.ok && ppPendCap.value.state === "processing" && ppPendCap.value.chargeId);
+  const ppCapId = ppPendCap.value.chargeId;
+  const [ppCapOpRow] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.shopA.orgId),
+    eq(providerOperations.operationKey, ppCapOpKey),
+  ));
+  assert.equal(ppCapOpRow.state, "unknown");
+  assert.equal(ppCapOpRow.remoteId, ppCapId);
+  assert.equal(ppCapOpRow.lastErrorCode, PAYPAL_CAPTURE_PENDING_ERROR);
+
+  const ppCapReconId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppCapOpKey,
+  });
+  // While PayPal capture is still PENDING: both confirm and mark_failed MUST return 409!
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${ppCapReconId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Still pending at PayPal" }),
+  })).status, 409);
+  assert.equal((await f.requestRecon(f.shopA.orgId, `/${ppCapReconId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "mark_failed", reason: "Must not mark pending PayPal capture failed" }),
+  })).status, 409);
+
+  // Capture settles to COMPLETED -> confirm on PayPal capture op (remoteId = CAP-...) confirms & settles order cleanly!
+  f.fakePayPal.captures.get(ppCapId)!.status = "COMPLETED";
+  const ppCapConfirmRes = await f.requestRecon(f.shopA.orgId, `/${ppCapReconId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "PayPal capture COMPLETED" }),
+  });
+  assert.equal(ppCapConfirmRes.status, 200, ppCapConfirmRes.text);
+  assert.equal(ppCapConfirmRes.json?.resolved, true);
+  assert.equal(ppCapConfirmRes.json?.state, "confirmed");
+  assert.equal(ppCapConfirmRes.json?.resolutionStatus, "resolved");
+  assert.equal(ppCapConfirmRes.json?.providerStatus, "paid");
+  assert.equal(ppCapConfirmRes.json?.providerReferenceId, ppCapId);
+  assert.equal(ppCapConfirmRes.json?.nextDueAt, null);
+  const [ppOrderAfter] = await f.adminDb.select().from(orders).where(eq(orders.id, ppOrder.id));
+  assert.equal(ppOrderAfter.financialStatus, "paid");
+  assert.equal(ppOrderAfter.capturedMinor, 2500n);
+  assert.equal(ppOrderAfter.providerChargeId, ppCapId);
+
+  // --- 3. R1 M2 (NMI/Authorize.Net): capture nextDueAt stays null when settlementPending=true ---
+  const [nmiAccount] = await f.adminDb.insert(paymentAccounts).values({
+    orgId: f.shopA.orgId,
+    id: randomUUIDv7(),
+    paymentProvider: "nmi",
+    merchantRef: "nmi_m2_acct",
+    authMode: "byok",
+    live: false,
+    accepting: true,
+    chargesEnabled: true,
+  }).returning();
+  const nmiMerchant = await withOrg(f.shopA.orgId, () => registerMerchantAccount(f.adminDb, f.shopA.orgId, {
+    providerAccountId: nmiAccount.id,
+    externalRef: "nmi_m2_merch",
+    currency: "CAD",
+    isDefault: false,
+  }));
+  const nmiAt = new Date(f.now());
+  const nmiOrderId = randomUUID();
+  const nmiOrderNum = Math.floor(Math.random() * 900_000) + 1000;
+  const nmiPayId = `nmi_tx_${randomUUID().slice(0, 8)}`;
+  await f.adminDb.insert(orders).values({
+    orgId: f.shopA.orgId,
+    id: nmiOrderId,
+    legacyId: BigInt(nmiOrderNum),
+    number: nmiOrderNum,
+    displayName: `#${nmiOrderNum}`,
+    status: "open",
+    financialStatus: "authorized",
+    fulfillmentStatus: "unfulfilled",
+    captureMethod: "manual",
+    currency: "CAD",
+    subtotalMinor: 2500n,
+    discountMinor: 0n,
+    shippingMinor: 0n,
+    taxMinor: 0n,
+    totalMinor: 2500n,
+    authorizedMinor: 2500n,
+    capturedMinor: 0n,
+    refundedMinor: 0n,
+    paymentProvider: "nmi",
+    providerAccountId: nmiAccount.id,
+    merchantAccountId: nmiMerchant.id,
+    providerPaymentId: nmiPayId,
+    providerChargeId: null,
+    providerAmountTotalMinor: 2500n,
+    email: "nmi-m2@example.org",
+    placedAt: nmiAt,
+    createdAt: nmiAt,
+    updatedAt: nmiAt,
+  });
+  await f.adminDb.insert(paymentTransactions).values({
+    orgId: f.shopA.orgId,
+    id: randomUUID(),
+    orderId: nmiOrderId,
+    provider: "nmi",
+    providerAccountId: nmiAccount.id,
+    merchantAccountId: nmiMerchant.id,
+    providerPaymentId: nmiPayId,
+    providerObjectId: nmiPayId,
+    kind: "authorization",
+    status: "succeeded",
+    amountMinor: 2500n,
+    currency: "CAD",
+    providerCurrency: "CAD",
+    providerEventId: `auth:${nmiPayId}`,
+    createdAt: nmiAt,
+  });
+  const nmiOrderCapKey = `order:${nmiOrderId}:${randomUUID()}:2500`;
+  const nmiCapKey = createHash("sha256").update([f.shopA.orgId, "order_capture", nmiOrderCapKey, nmiPayId].join("/")).digest("hex");
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "nmi",
+      providerAccountId: nmiAccount.id,
+      merchantAccountId: nmiMerchant.id,
+      operationKey: nmiOrderCapKey,
+      operation: "order_capture",
+      requestDigest: nmiCapKey,
+      remoteId: nmiPayId,
+      state: "unknown",
+      createdAt: nmiAt,
+      updatedAt: nmiAt,
+    },
+    {
+      orgId: f.shopA.orgId,
+      paymentProvider: "nmi",
+      providerAccountId: nmiAccount.id,
+      merchantAccountId: nmiMerchant.id,
+      operationKey: nmiCapKey,
+      operation: "capture",
+      requestDigest: digest(["nmi", "capture", nmiCapKey]),
+      remoteId: nmiPayId,
+      state: "unknown",
+      nextDueAt: new Date(f.now() + 60_000),
+      createdAt: nmiAt,
+      updatedAt: nmiAt,
+    },
+  ]);
+  let nmiCapturePolled = false;
+  const nmiRoute = {
+    orgId: f.shopA.orgId,
+    paymentProvider: "nmi" as const,
+    accountId: nmiAccount.id,
+    merchantAccountId: nmiMerchant.id,
+    live: false,
+  };
+  const nmiStubGw = {
+    route: nmiRoute,
+    async retrievePayment(id: string) {
+      return {
+        ok: true as const,
+        value: {
+          checkoutId: "",
+          sessionId: null,
+          paymentId: id,
+          chargeId: id,
+          amount: { currency: "CAD", minor: 2500n },
+          state: "paid" as const,
+          settlementPending: true,
+        },
+      };
+    },
+    async findOperation(key: string) {
+      if (key === nmiCapKey) nmiCapturePolled = true;
+      return { ok: true as const, value: null };
+    },
+  } as unknown as PaymentGatewayPort;
+  f.registerGatewayOverride(nmiMerchant.id, nmiStubGw);
+  const nmiCapOpId = encodeOperationId({
+    kind: "op",
+    provider: "nmi",
+    providerAccountId: nmiAccount.id,
+    merchantAccountId: nmiMerchant.id,
+    operationKey: nmiCapKey,
+  });
+  const nmiConfirmRes = await f.requestRecon(f.shopA.orgId, `/${nmiCapOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "NMI capture accepted into batch (pendingsettlement)" }),
+  });
+  f.registerGatewayOverride(nmiMerchant.id, null);
+  assert.equal(nmiConfirmRes.status, 200, nmiConfirmRes.text);
+  assert.equal(nmiConfirmRes.json?.resolved, true);
+  assert.equal(nmiConfirmRes.json?.state, "confirmed");
+  assert.equal(nmiConfirmRes.json?.resolutionStatus, "resolved");
+  assert.equal(nmiConfirmRes.json?.nextDueAt, null);
+  const [nmiCapAfter] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, nmiCapKey));
+  const [nmiOrderCapAfter] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, nmiOrderCapKey));
+  assert.equal(nmiCapAfter.state, "confirmed");
+  assert.equal(nmiCapAfter.nextDueAt, null, "R1 M2: confirmed NMI capture must keep nextDueAt=null even when settlementPending=true");
+  assert.equal(nmiOrderCapAfter.state, "confirmed");
+  assert.equal(nmiOrderCapAfter.nextDueAt, null);
+  await pollGatewayOperations(f.appDb, nmiStubGw, new Date(f.now() + 10 * 60_000), () => false);
+  assert.equal(nmiCapturePolled, false, "R1 M2: pollGatewayOperations must never wake on confirmed capture op");
+  const [nmiCapAfterPoll] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, nmiCapKey));
+  assert.equal(nmiCapAfterPoll.lastErrorCode, null);
+
+  // --- 4. R1 M3 (Stripe BYOK): resolveGateway constructs StripeGatewayAdapter from deps.stripe instead of 503 ---
+  const stripeByokIntents = new Map<string, {
+    id: string;
+    status: "succeeded" | "canceled";
+    amount: number;
+    amount_received: number;
+    amount_capturable: number;
+    currency: string;
+    checkoutId: string;
+    latest_charge: string | null;
+  }>();
+  const fakeStripe = new FakeStripe();
+  fakeStripe.retrievePaymentIntent = async (id: string) => {
+    const intent = stripeByokIntents.get(id);
+    if (!intent) throw Object.assign(new Error("Not found"), { type: "StripeInvalidRequestError", statusCode: 404 });
+    return {
+      id: intent.id,
+      status: intent.status,
+      customer: null,
+      payment_method: null,
+      last_payment_error: null,
+      livemode: false,
+      metadata: { org_id: f.shopA.orgId, checkout_id: intent.checkoutId },
+      amount: intent.amount,
+      amount_received: intent.amount_received,
+      amount_capturable: intent.amount_capturable,
+      currency: intent.currency,
+      latest_charge: intent.latest_charge,
+      created: Math.floor(f.now() / 1000),
+    };
+  };
+  const stripeByokApp = await createApp(f.appDb, {
+    ...f.deps,
+    stripe: fakeStripe,
+  });
+
+  async function seedStripeByokManualOrder(opType: "order_capture" | "order_void", piStatus: "succeeded" | "canceled") {
+    const chkId = randomUUID();
+    const orderId = randomUUID();
+    const orderNum = Math.floor(Math.random() * 900_000) + 1000;
+    const piId = `pi_byok_${randomUUID().slice(0, 8)}`;
+    const at = new Date(f.now());
+    const cart = await newCart(f.shopA, [{ variant: f.shopA.B, quantity: 1 }], [], `byok-${opType}@example.org`);
+    const [vRow] = await f.adminDb.select({ productId: variants.productId }).from(variants)
+      .where(and(eq(variants.orgId, f.shopA.orgId), eq(variants.id, f.shopA.B.id)));
+    await f.adminDb.update(carts).set({ status: "checking_out", version: 2 }).where(eq(carts.id, cart.id));
+    await f.adminDb.insert(checkouts).values({
+      orgId: f.shopA.orgId,
+      id: chkId,
+      cartId: cart.id,
+      cartVersion: 1,
+      status: "completed",
+      captureMethod: "manual",
+      currency: "CAD",
+      subtotalMinor: 2500n,
+      totalMinor: 2500n,
+      lines: [{
+        lineId: randomUUID(),
+        variantId: f.shopA.B.id,
+        productId: vRow.productId,
+        productTitle: "Tee",
+        variantTitle: "Large",
+        sku: null,
+        quantity: 1,
+        unitMinor: "2500",
+        discountMinor: "0",
+        requiresShipping: false,
+        attributes: [],
+        allocations: [],
+      }],
+      paymentProvider: "stripe",
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      providerPaymentId: piId,
+      expiresAt: new Date(f.now() + 3600_000),
+      createdAt: at,
+    });
+    await f.adminDb.insert(orders).values({
+      orgId: f.shopA.orgId,
+      id: orderId,
+      legacyId: BigInt(orderNum),
+      number: orderNum,
+      displayName: `#${orderNum}`,
+      checkoutId: chkId,
+      status: "open",
+      financialStatus: "authorized",
+      fulfillmentStatus: "unfulfilled",
+      captureMethod: "manual",
+      currency: "CAD",
+      subtotalMinor: 2500n,
+      discountMinor: 0n,
+      shippingMinor: 0n,
+      taxMinor: 0n,
+      totalMinor: 2500n,
+      authorizedMinor: 2500n,
+      capturedMinor: 0n,
+      refundedMinor: 0n,
+      paymentProvider: "stripe",
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      providerSessionId: `cs_byok_${orderId.slice(0, 8)}`,
+      providerPaymentId: piId,
+      providerChargeId: null,
+      providerAmountTotalMinor: 2500n,
+      stripeAmountTotalMinor: 2500n,
+      stripeCheckoutSessionId: `cs_byok_${orderId.slice(0, 8)}`,
+      stripePaymentIntentId: piId,
+      email: `byok-${opType}@example.org`,
+      placedAt: at,
+      createdAt: at,
+      updatedAt: at,
+    });
+    await f.adminDb.insert(paymentTransactions).values({
+      orgId: f.shopA.orgId,
+      id: randomUUID(),
+      orderId,
+      provider: "stripe",
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      providerPaymentId: piId,
+      providerObjectId: piId,
+      stripeObjectId: piId,
+      kind: "authorization",
+      status: "succeeded",
+      amountMinor: 2500n,
+      currency: "CAD",
+      providerCurrency: "CAD",
+      providerEventId: `auth:${piId}`,
+      createdAt: at,
+    });
+    const opKey = `order:${orderId}:${randomUUID()}:2500`;
+    const opDigest = createHash("sha256").update([f.shopA.orgId, opType, opKey, piId].join("/")).digest("hex");
+    await f.adminDb.insert(providerOperations).values({
+      orgId: f.shopA.orgId,
+      paymentProvider: "stripe",
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      operationKey: opKey,
+      operation: opType,
+      requestDigest: opDigest,
+      remoteId: piId,
+      state: "unknown",
+      createdAt: at,
+      updatedAt: at,
+    });
+    stripeByokIntents.set(piId, {
+      id: piId,
+      status: piStatus,
+      amount: 2500,
+      amount_received: piStatus === "succeeded" ? 2500 : 0,
+      amount_capturable: 0,
+      currency: "cad",
+      checkoutId: chkId,
+      latest_charge: piStatus === "succeeded" ? `ch_${piId.slice(3)}` : null,
+    });
+    const opId = encodeOperationId({
+      kind: "op",
+      provider: "stripe",
+      providerAccountId: f.stripeAccount.id,
+      merchantAccountId: f.stripeMerchant.id,
+      operationKey: opKey,
+    });
+    return { orderId, piId, opId };
+  }
+
+  const stripeCap = await seedStripeByokManualOrder("order_capture", "succeeded");
+  const stripeCapRes = await requestOn(stripeByokApp, f.shopA.orgId, `/${stripeCap.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Verify Stripe BYOK order_capture reconciliation" }),
+  });
+  assert.equal(stripeCapRes.status, 200, stripeCapRes.text);
+  assert.equal(stripeCapRes.json?.resolved, true);
+  assert.equal(stripeCapRes.json?.state, "confirmed");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, stripeCap.orderId)))[0].financialStatus, "paid");
+
+  const stripeVoid = await seedStripeByokManualOrder("order_void", "canceled");
+  const stripeVoidRes = await requestOn(stripeByokApp, f.shopA.orgId, `/${stripeVoid.opId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({ resolution: "confirm", reason: "Verify Stripe BYOK order_void reconciliation" }),
+  });
+  assert.equal(stripeVoidRes.status, 200, stripeVoidRes.text);
+  assert.equal(stripeVoidRes.json?.resolved, true);
+  assert.equal(stripeVoidRes.json?.state, "confirmed");
+  assert.equal(stripeVoidRes.json?.providerStatus, "voided");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, stripeVoid.orderId)))[0].financialStatus, "voided");
+
+  // --- 5. Bonus guard: bind_candidate rejects explicit mismatched correlation tags on PayPal & Braintree ---
+  const tokRes = await f.fakePayPal.fetch("https://api-m.sandbox.paypal.com/v1/oauth2/token", {
+    method: "POST",
+    headers: { authorization: "Basic " + Buffer.from("platform:test-only").toString("base64"), "content-type": "application/x-www-form-urlencoded" },
+    body: "grant_type=client_credentials",
+  });
+  const ppToken = (await tokRes.json() as { access_token: string }).access_token;
+  const ppAssertion = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url") + "."
+    + Buffer.from(JSON.stringify({ iss: "platform", payer_id: "PP_RECON_SELLER" })).toString("base64url") + ".";
+
+  const ppBindOrder = await f.placePayPalOrder(2500n);
+  const ppBindOpKey = randomUUID();
+  const ppOtherRefundKey = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: ppBindOpKey,
+    orderId: ppBindOrder.orderId,
+    paymentProvider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    providerPaymentId: ppBindOrder.paymentId,
+    status: "pending",
+    amountMinor: 500n,
+    createdAt: new Date(f.now()),
+  });
+  f.fakePayPal.fault("503", /\/refund$/);
+  assert.equal((await f.makePayPalGateway().refund({ key: ppBindOpKey, paymentId: ppBindOrder.captureId, amount: { currency: "CAD", minor: 500n } }, call)).ok, false);
+  const ppForeignTaggedRes = await f.fakePayPal.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${ppBindOrder.captureId}/refund`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ppToken}`,
+      "paypal-auth-assertion": ppAssertion,
+      "paypal-request-id": "pp-foreign-tag-" + randomUUID(),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      amount: { currency_code: "CAD", value: "5.00" },
+      custom_id: paypalRefundAttemptCustomId(ppOtherRefundKey, 1),
+    }),
+  });
+  assert.equal(ppForeignTaggedRes.status, 201);
+  const ppForeignTagged = await ppForeignTaggedRes.json() as { id: string };
+  const ppOwnTaggedRes = await f.fakePayPal.fetch(`https://api-m.sandbox.paypal.com/v2/payments/captures/${ppBindOrder.captureId}/refund`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ppToken}`,
+      "paypal-auth-assertion": ppAssertion,
+      "paypal-request-id": "pp-own-tag-" + randomUUID(),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      amount: { currency_code: "CAD", value: "5.00" },
+      custom_id: paypalRefundAttemptCustomId(ppBindOpKey, 1),
+    }),
+  });
+  assert.equal(ppOwnTaggedRes.status, 201);
+  const ppOwnTagged = await ppOwnTaggedRes.json() as { id: string };
+
+  const ppBindOpId = encodeOperationId({
+    kind: "op",
+    provider: "paypal",
+    providerAccountId: f.ppRoute.accountId,
+    merchantAccountId: f.ppRoute.merchantAccountId,
+    operationKey: ppBindOpKey,
+  });
+  const ppRejectForeignBind = await f.requestRecon(f.shopA.orgId, `/${ppBindOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: ppForeignTagged.id,
+      reason: "Attempt binding another refund's tagged PayPal credit",
+    }),
+  });
+  assert.equal(ppRejectForeignBind.status, 409, ppRejectForeignBind.text);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, ppBindOrder.orderId)))[0].refundedMinor, 0n);
+
+  const ppAcceptOwnBind = await f.requestRecon(f.shopA.orgId, `/${ppBindOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: ppOwnTagged.id,
+      reason: "Bind matching tagged PayPal refund",
+    }),
+  });
+  assert.equal(ppAcceptOwnBind.status, 200, ppAcceptOwnBind.text);
+  assert.equal(ppAcceptOwnBind.json?.providerReferenceId, ppOwnTagged.id);
+
+  // Braintree: bind_candidate refuses candidate with another local refund's orderId tag, allows own tag!
+  const btBindOrder = await f.placeBraintreeOrder(2500n);
+  const btBindOpKey = randomUUID();
+  const btOtherRefundKey = randomUUID();
+  await f.adminDb.insert(refunds).values({
+    orgId: f.shopA.orgId,
+    id: btBindOpKey,
+    orderId: btBindOrder.orderId,
+    paymentProvider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    providerPaymentId: btBindOrder.paymentId,
+    status: "pending",
+    amountMinor: 500n,
+    createdAt: new Date(f.now()),
+  });
+  f.fakeBraintree.timeoutNext = true;
+  assert.equal((await f.btGateway.refund({ key: btBindOpKey, paymentId: btBindOrder.paymentId, amount: { currency: "CAD", minor: 500n } }, call)).ok, false);
+  const btForeignTagged = (await f.fakeBraintree.transaction.refund(btBindOrder.paymentId, {
+    amount: "5.00",
+    orderId: braintreeRefundOrderId(btOtherRefundKey),
+  })).transaction!;
+  f.fakeBraintree.settle(btForeignTagged.id);
+  const btOwnTagged = (await f.fakeBraintree.transaction.refund(btBindOrder.paymentId, {
+    amount: "5.00",
+    orderId: braintreeRefundOrderId(btBindOpKey),
+  })).transaction!;
+  f.fakeBraintree.settle(btOwnTagged.id);
+
+  const btBindOpId = encodeOperationId({
+    kind: "op",
+    provider: "braintree",
+    providerAccountId: f.btRoute.accountId,
+    merchantAccountId: f.btRoute.merchantAccountId,
+    operationKey: btBindOpKey,
+  });
+  const btRejectForeignBind = await f.requestRecon(f.shopA.orgId, `/${btBindOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: btForeignTagged.id,
+      reason: "Attempt binding another refund's tagged Braintree credit",
+    }),
+  });
+  assert.equal(btRejectForeignBind.status, 409, btRejectForeignBind.text);
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, btBindOrder.orderId)))[0].refundedMinor, 0n);
+
+  const btAcceptOwnBind = await f.requestRecon(f.shopA.orgId, `/${btBindOpId}/resolve`, {
+    method: "POST",
+    token: f.ownerAKey,
+    idempotencyKey: randomUUID(),
+    body: JSON.stringify({
+      resolution: "bind_candidate",
+      providerReferenceId: btOwnTagged.id,
+      reason: "Bind matching tagged Braintree refund",
+    }),
+  });
+  assert.equal(btAcceptOwnBind.status, 200, btAcceptOwnBind.text);
+  assert.equal(btAcceptOwnBind.json?.providerReferenceId, btOwnTagged.id);
 });

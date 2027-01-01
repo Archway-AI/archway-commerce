@@ -279,4 +279,95 @@ describe("assertCoherentResolveResponse", () => {
       nextDueAt: null,
     }), /non-null nextDueAt/);
   });
+
+  test("rejects all canonical non-terminal provider statuses and null/empty providerStatus when resolved=true", () => {
+    const nonTerminalStatuses = [
+      "pending",
+      "processing",
+      "submitted",
+      "submitted_for_settlement",
+      "settling",
+      "pendingsettlement",
+      "capturedpendingsettlement",
+      "pending_settlement",
+      "pending_provider",
+      "created",
+      "saved",
+      "approved",
+      "payer_action_required",
+      "authorizing",
+      "action",
+      "requires_action",
+      "requires_capture",
+      "requires_confirmation",
+      "requires_payment_method",
+      "reconciling",
+      "queued",
+      "in_progress",
+      "unknown",
+      "  PENDING_SETTLEMENT  ",
+      "CapturedPendingSettlement",
+    ];
+    for (const providerStatus of nonTerminalStatuses) {
+      assert.throws(() => assertCoherentResolveResponse({
+        ...base,
+        providerStatus,
+      }), /non-pending providerStatus/, `must reject non-terminal status ${providerStatus} on resolved=true`);
+    }
+    assert.throws(() => assertCoherentResolveResponse({
+      ...base,
+      providerStatus: null,
+    }), /non-pending providerStatus/);
+    assert.throws(() => assertCoherentResolveResponse({
+      ...base,
+      providerStatus: "   ",
+    }), /non-pending providerStatus/);
+  });
+
+  test("rejects failed provider statuses on state=confirmed while keeping voided allowed and allowing failed statuses on mark_failed", () => {
+    const confirmedFailedStatuses = [
+      "failed",
+      "declined",
+      "denied",
+      "error",
+      "refused",
+      "rejected",
+      "expired",
+      "settlement_declined",
+      "processor_declined",
+      "gateway_rejected",
+      "  SETTLEMENT_DECLINED ",
+    ];
+    for (const providerStatus of confirmedFailedStatuses) {
+      for (const resolution of ["confirm", "bind_candidate"] as const) {
+        assert.throws(() => assertCoherentResolveResponse({
+          ...base,
+          resolution,
+          state: "confirmed",
+          resolutionStatus: "resolved",
+          resolved: true,
+          providerStatus,
+        }), /forbids failed providerStatus/, `must reject ${providerStatus} on ${resolution} state=confirmed`);
+      }
+      // mark_failed (state=refused) validly resolves with failed provider statuses.
+      assert.equal(assertCoherentResolveResponse({
+        ...base,
+        resolution: "mark_failed",
+        state: "refused",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus,
+      }).resolved, true);
+    }
+
+    // Confirming a void / order_void operation validly returns state=confirmed with providerStatus="voided".
+    assert.equal(assertCoherentResolveResponse({
+      ...base,
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "voided",
+    }).resolved, true);
+  });
 });

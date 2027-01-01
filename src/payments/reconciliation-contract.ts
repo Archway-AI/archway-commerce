@@ -177,16 +177,42 @@ export function verifyDirectRefundAttribution(params: {
 const NON_TERMINAL_PROVIDER_STATUSES = new Set([
   "pending",
   "processing",
-  "open",
-  "action",
+  "submitted",
   "submitted_for_settlement",
   "settling",
+  "pendingsettlement",
+  "capturedpendingsettlement",
+  "pending_settlement",
   "settlement_pending",
-  "authorizing",
+  "pending_provider",
+  "open",
   "created",
   "saved",
   "approved",
   "payer_action_required",
+  "authorizing",
+  "action",
+  "requires_action",
+  "requires_capture",
+  "requires_confirmation",
+  "requires_payment_method",
+  "reconciling",
+  "queued",
+  "in_progress",
+  "unknown",
+]);
+
+const CONFIRMED_FAILED_PROVIDER_STATUSES = new Set([
+  "failed",
+  "declined",
+  "denied",
+  "error",
+  "refused",
+  "rejected",
+  "expired",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
 ]);
 
 export function assertCoherentResolveResponse(response: ReconciliationResolveResponse): ReconciliationResolveResponse {
@@ -207,6 +233,9 @@ export function assertCoherentResolveResponse(response: ReconciliationResolveRes
     const status = typeof response.providerStatus === "string" ? response.providerStatus.trim().toLowerCase() : "";
     if (!status || NON_TERMINAL_PROVIDER_STATUSES.has(status)) {
       fail(`resolutionStatus=resolved requires non-pending providerStatus, got ${JSON.stringify(response.providerStatus)}`);
+    }
+    if (response.state === "confirmed" && CONFIRMED_FAILED_PROVIDER_STATUSES.has(status)) {
+      fail(`resolutionStatus=resolved with state=confirmed forbids failed providerStatus=${JSON.stringify(response.providerStatus)}`);
     }
     return response;
   }

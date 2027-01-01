@@ -1446,6 +1446,16 @@ export function createPayPalGateway(
       if (!fetched.ok) return fetched;
       if (!fetched.value) return fail("conflict");
       const refund = fetched.value;
+      const explicitCustomId = typeof loaded.req?.customId === "string" && loaded.req.customId.trim()
+        ? loaded.req.customId.trim()
+        : null;
+      if (
+        refund.correlationTag !== null
+        && refund.correlationTag !== explicitCustomId
+        && !isPayPalRefundCorrelationTagForKey(refund.correlationTag, operationKey)
+      ) {
+        return fail("conflict");
+      }
       const resolvedAt = new Date(now());
       const { settleDirectRefund } = await import("./braintree-settlement.ts");
       let conflict = false;
