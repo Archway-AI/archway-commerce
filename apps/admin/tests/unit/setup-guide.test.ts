@@ -428,7 +428,7 @@ describe("HomePage setup guide reads", () => {
     [100, "USD", "$1.00"],
     ["3200", "USD", "$32.00"],
     [1200, "JPY", "¥1,200"],
-    [1200, undefined, null],
+    [1200, undefined, "1,200 minor units (currency not recorded)"],
     ["12x", "USD", null],
     [1.5, "USD", null],
   ] as const)("opens the exact pending approval from both links and displays only a verified amount (%s, %s)", async (amountMinor, currency, expected) => {

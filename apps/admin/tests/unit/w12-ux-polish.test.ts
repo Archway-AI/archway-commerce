@@ -22,6 +22,7 @@ vi.mock("../../src/lib/shop-timezone.ts", () => ({ getShopTimezone: vi.fn(async 
 
 import AnalyticsOverviewPage from "../../src/app/(admin)/analytics/page.tsx";
 import HomePage from "../../src/app/(admin)/page.tsx";
+import ApprovalsPage from "../../src/app/(admin)/approvals/page.tsx";
 import ApprovalDetailPage from "../../src/app/(admin)/approvals/[id]/page.tsx";
 import OrdersPage from "../../src/app/(admin)/orders/page.tsx";
 import ProductsPage from "../../src/app/(admin)/products/page.tsx";
@@ -134,9 +135,9 @@ describe("Archway New v3 KPI formatting and table/button polish", () => {
     ["9007199254740992", "USD", null],
     ["3200", "USD", "$32.00"],
     [1200, "JPY", "¥1,200"],
-    [1200, undefined, null],
-    [1200, "12", null],
-    [1200, "XYZ", null],
+    [1200, undefined, "1,200 minor units (currency not recorded)"],
+    [1200, "12", "1,200 minor units (currency scale unavailable)"],
+    [1200, "XYZ", "1,200 minor units (currency scale unavailable)"],
     [1.5, "USD", null],
     ["12x", "USD", null],
     [Number.MAX_SAFE_INTEGER + 1, "USD", null],
@@ -431,15 +432,70 @@ describe("Refund approval detail", () => {
     },
   );
 
+  it("shows a GraphQL refund and its shipping portion without guessing the shop currency", async () => {
+    const html = await detail({
+      idOrNumber: "test-order", amountMinor: 5500, reason: "Refund via Admin GraphQL", surface: "graphql",
+      lineItems: [{ lineId: "line", quantity: 2 }], shippingMinor: 500, notify: false,
+    });
+    expect(html).toContain("5,500 minor units (currency not recorded)");
+    expect(html).toContain("Shipping included in refund");
+    expect(html).toContain("500 minor units (currency not recorded)");
+    expect(html).toContain("2 units on 1 line");
+    expect(html).not.toContain("$");
+  });
+
+  it("shows the submitted return quantities without adding transactions as items", async () => {
+    const html = await detail({
+      idOrNumber: "test-order", returnId: "test-return", amountMinor: 5500, reason: "Refund for processed return",
+      transactions: [{ parentId: "payment", amountMinor: 5500 }], notify: false, surface: "graphql",
+      processReturn: { id: "test-return", returnLineItems: [{ returnLineItemId: "one", quantity: 3 }] },
+    });
+    expect(html).toContain("5,500 minor units (currency not recorded)");
+    expect(html).toContain("Returned items");
+    expect(html).toContain("3 units on 1 line");
+    expect(html).not.toContain("$");
+  });
+
+  it("keeps a stored amount visible in the approvals list without a second read", async () => {
+    engineFetch.mockResolvedValueOnce({ ok: true, data: { approvals: [{
+      id, action: "cm.payment.refund", movesMoney: true, requester: { id: "other", kind: "person", display: "Maya" },
+      status: "pending", createdAt: "2026-12-15T00:00:00Z", reason: "Refund via Admin GraphQL",
+      params: { surface: "graphql", amountMinor: 5500, idOrNumber: "test-order" },
+    }] } });
+    const page = await ApprovalsPage({ searchParams: Promise.resolve({ status: "pending" }) });
+    const html = renderToStaticMarkup(createElement(TooltipProvider, null, page));
+    expect(html).toContain("5,500 minor units (currency not recorded)");
+    expect(html).toContain(`href="/approvals/${id}"`);
+    expect(engineFetch.mock.calls.map(([, path]) => path)).toEqual(["/approvals?status=pending"]);
+  });
+
   it.each([
-    {}, { amountMinor: "12345" }, { amountMinor: 12345, currency: "KWD" },
-    { amountMinor: true, currency: "JPY" }, { amountMinor: "12.34", currency: "USD" },
-    { amountMinor: 1, currency: "US" }, { amountMinor: -1, currency: "USD" },
-  ])("shows uncertainty for missing or invalid refund inputs %j", async data => {
+    [{ amountMinor: "12345" }, "12,345 minor units (currency not recorded)"],
+    [{ amountMinor: 12345, currency: "KWD" }, "12,345 minor units (currency scale unavailable)"],
+    [{ amountMinor: 1, currency: "US" }, "1 minor unit (currency scale unavailable)"],
+    [{ amountMinor: 1, currency: "" }, "1 minor unit (currency not recorded)"],
+  ] as const)("shows stored units without imposing a display scale on %j", async (data, expected) => {
+    const html = await detail(data);
+    expect(html).toContain(expected);
+    expect(html).toContain("No lines listed");
+    expect(html).not.toContain("$");
+  });
+
+  it("formats known shipping with the recorded currency and includes explicit zero", async () => {
+    const html = await detail({ amountMinor: 300, shippingMinor: 0, currency: "JPY" });
+    expect(html).toContain("¥300");
+    expect(html).toContain("¥0");
+    expect(html).not.toContain("minor units");
+  });
+
+  it.each([
+    {}, { amountMinor: true, currency: "JPY" }, { amountMinor: "12.34", currency: "USD" },
+    { amountMinor: -1 }, { amountMinor: 0, currency: "USD" }, { amountMinor: "9007199254740992" },
+  ])("marks missing or invalid amounts as unavailable %j", async data => {
     const html = await detail(data);
     expect(html).toContain("Amount unavailable");
-    expect(html).toContain("Unit count unavailable");
-    expect(html).not.toContain("12345");
+    expect(html).toContain("No lines listed");
+    expect(html).not.toContain("minor units");
   });
 
   it("keeps the requester unable to approve their own request", async () => {

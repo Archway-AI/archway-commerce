@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../../src/components/ui/tooltip.tsx";
 
 vi.mock("next/navigation", () => ({
@@ -15,6 +15,8 @@ vi.mock("../../src/lib/principal.ts", () => ({
     principal: { id: "p1", kind: "person", role: "owner", display: "Owner", orgId: "org1", shopName: "Shop", currency: "USD" },
   })),
 }));
+
+let orderFields: Record<string, unknown> = {};
 
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: vi.fn(async (_session: unknown, path: string) => {
@@ -42,6 +44,7 @@ vi.mock("../../src/lib/engine.ts", () => ({
             lineCount: 1,
             itemCount: 2,
             tags: ["vip"],
+            ...orderFields,
           },
         ],
         pageInfo: { hasNextPage: false, nextCursor: null },
@@ -78,5 +81,45 @@ describe("Orders page controls and default columns", () => {
     expect(ordersCall?.[1]).toContain("sort=total_desc");
     expect(ordersCall?.[1]).toContain("cursor=abc");
     expect(html).toContain('href="/orders?status=open&amp;sort=total_desc"');
+  });
+});
+
+describe("Orders at a glance", () => {
+  afterEach(() => { orderFields = {}; });
+
+  async function list(fields: Record<string, unknown>) {
+    orderFields = fields;
+    const element = await OrdersPage({ searchParams: Promise.resolve({}) });
+    return renderToStaticMarkup(createElement(TooltipProvider, null, element));
+  }
+
+  it.each([
+    [{ hold: { reason: "review", resolution: null } }, "Held"],
+    [{ hold: { resolution: "released" }, riskLevel: "HIGH" }, "Review risk"],
+    [{ attentionReason: "internal note", financialStatus: "paid" }, "Needs attention"],
+    [{ status: "cancelled", financialStatus: "pending" }, "Cancelled"],
+    [{ status: "closed", financialStatus: "pending" }, "Archived"],
+    [{ financialStatus: "pending" }, "Check payment"],
+    [{ financialStatus: "partially_paid" }, "Partially paid"],
+    [{ fulfillmentStatus: "fulfilled" }, "Fulfilled"],
+  ] as const)("pairs the order with %s without fabricating delivery", async (fields, cue) => {
+    const out = await list(fields);
+    const link = out.indexOf('href="/orders/1001"');
+    expect(link).toBeGreaterThan(0);
+    const first = out.slice(link, out.indexOf("</td>", link));
+    expect(first).toContain(cue);
+    expect(first).not.toContain("internal note");
+    expect(first).not.toContain("Delivered");
+    expect(first).toContain("max-sm:min-h-11");
+    const next = out.slice(out.indexOf("</td>", link) + 5);
+    expect(next.slice(0, next.indexOf("</td>"))).toContain("$20.00");
+  });
+
+  it("distinguishes a line count from units and leaves the actual shipping method intact", async () => {
+    const out = await list({ itemCount: undefined, shippingMethodTitle: "Express" });
+    expect(out).toContain("1 line");
+    expect(out).not.toContain(">1 item<");
+    expect(out).toContain('title="Express"');
+    expect(await list({ itemCount: 0, lineCount: 2 })).toContain("0 items");
   });
 });

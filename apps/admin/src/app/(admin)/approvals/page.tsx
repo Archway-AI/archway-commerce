@@ -5,7 +5,7 @@ import { StatusBadge, approvalTone } from "../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
 import type { ApprovalsListResponse } from "../../../lib/engine-types.ts";
 import { actionLabel } from "../../../lib/action-label.ts";
-import { canDecideApproval, canExecuteApproval } from "../../../lib/format.ts";
+import { canDecideApproval, canExecuteApproval, formatApprovalAmount } from "../../../lib/format.ts";
 import { relativeDate } from "../../../lib/relative.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, flat } from "../../../lib/list-page.tsx";
@@ -36,6 +36,7 @@ export default async function ApprovalsPage({ searchParams }: { searchParams: Pr
   const { prevHref, nextHref } = pageHrefs("/approvals", params, paged.nextCursor);
 
   const rows: IndexRow[] = paged.items.map((item) => {
+    const amount = item.movesMoney && item.action === "cm.payment.refund" ? formatApprovalAmount(item) : null;
     const check = canDecideApproval(session.principal, item);
     const finishCheck = canExecuteApproval(session.principal, item);
     return {
@@ -45,6 +46,7 @@ export default async function ApprovalsPage({ searchParams }: { searchParams: Pr
         action: (
           <span className="block">
             <RowLink href={`/approvals/${item.id}`}>{actionLabel(item.action)}</RowLink>
+            {amount && <span className="block max-w-xs wrap-anywhere text-sm tabular-nums">{amount}</span>}
             <span className="block max-w-xs truncate text-xs text-muted">{item.reason}</span>
           </span>
         ),

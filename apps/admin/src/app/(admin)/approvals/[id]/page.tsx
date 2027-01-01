@@ -6,7 +6,7 @@ import { Card, StatusBadge, approvalTone } from "../../../../components/ui.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { ApprovalDetailResponse } from "../../../../lib/engine-types.ts";
 import { actionLabel } from "../../../../lib/action-label.ts";
-import { canDecideApproval, canExecuteApproval, formatApprovalAmount } from "../../../../lib/format.ts";
+import { canDecideApproval, canExecuteApproval, formatApprovalAmount, formatRefundAmount } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { relativeDate } from "../../../../lib/relative.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
@@ -16,6 +16,7 @@ export const metadata: Metadata = { title: "Approval detail" };
 export const dynamic = "force-dynamic";
 
 function refundUnits(lines: unknown): string {
+  if (lines == null) return "No lines listed";
   if (!Array.isArray(lines)) return "Unit count unavailable";
   if (!lines.length) return "No lines listed";
   const label = lines.length === 1 ? "1 line" : `${lines.length} lines`;
@@ -65,9 +66,12 @@ export default async function ApprovalDetailPage({
   // The request's own fields in plain rows (nested values are summarised, never dumped as JSON).
   const refund = approval.action === "cm.payment.refund";
   const details = approval.params ?? {};
+  const returned = details.processReturn;
+  const returnLines = returned && typeof returned === "object" && "returnLineItems" in returned
+    ? returned.returnLineItems : undefined;
   const fields = Object.entries(details).filter(([key]) =>
     !/^(id|expectedVersion|version)$/i.test(key) &&
-    !(refund && ["amountMinor", "refundLineItems", "lineItems"].includes(key))
+    !(refund && ["amountMinor", "shippingMinor", "refundLineItems", "lineItems"].includes(key))
   );
   const show = (v: unknown): string =>
     v === null || v === undefined ? "—" : Array.isArray(v) ? `${v.length} item${v.length === 1 ? "" : "s"}` : typeof v === "object" ? Object.entries(v as Record<string, unknown>).filter(([, x]) => typeof x !== "object").map(([k, x]) => `${k}: ${String(x)}`).join(", ") || "—" : String(v);
@@ -123,9 +127,15 @@ export default async function ApprovalDetailPage({
                       <dt className="text-xs text-muted">Refund amount</dt>
                       <dd className="break-words text-fg">{formatApprovalAmount(approval) ?? "Amount unavailable"}</dd>
                     </div>
+                    {details.shippingMinor != null && (
+                      <div>
+                        <dt className="text-xs text-muted">Shipping included in refund</dt>
+                        <dd className="break-words text-fg">{formatRefundAmount(details.shippingMinor, details.currency, "shipping") ?? "Amount unavailable"}</dd>
+                      </div>
+                    )}
                     <div>
-                      <dt className="text-xs text-muted">Refund items</dt>
-                      <dd className="break-words text-fg">{refundUnits(details.refundLineItems ?? details.lineItems)}</dd>
+                      <dt className="text-xs text-muted">{returnLines != null ? "Returned items" : "Refund items"}</dt>
+                      <dd className="break-words text-fg">{refundUnits(details.refundLineItems ?? details.lineItems ?? returnLines)}</dd>
                     </div>
                   </>
                 )}

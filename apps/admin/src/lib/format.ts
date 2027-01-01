@@ -75,14 +75,20 @@ const REFUND_TWO_DECIMAL_CURRENCIES = new Set(`
 /** Refunds use numeric minor units. Older approvals can have the same amount as a digit string. */
 export function formatApprovalAmount(item: Pick<ApprovalItem, "action" | "params">): string | null {
   const { amountMinor, currency } = item.params ?? {};
-  if (typeof currency !== "string") return null;
-  const digits = typeof amountMinor === "string" && /^\d+$/.test(amountMinor);
-  if (item.action !== "cm.payment.refund") return digits ? formatMoney(amountMinor, currency) : null;
-  if (!/^[a-z]{3}$/i.test(currency)) return null;
-  const code = currency.toUpperCase();
-  if (!ZERO_DECIMAL_CURRENCIES.has(code) && !REFUND_TWO_DECIMAL_CURRENCIES.has(code)) return null;
-  const amount = digits ? Number(amountMinor) : amountMinor;
-  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount <= 0) return null;
+  if (item.action === "cm.payment.refund") return formatRefundAmount(amountMinor, currency);
+  return typeof currency === "string" && typeof amountMinor === "string" && /^\d+$/.test(amountMinor)
+    ? formatMoney(amountMinor, currency) : null;
+}
+
+// GraphQL refunds can store the amount without the order currency. Never substitute the shop default.
+export function formatRefundAmount(amountMinor: unknown, currency: unknown, part: "refund" | "shipping" = "refund"): string | null {
+  const amount = typeof amountMinor === "string" && /^\d+$/.test(amountMinor) ? Number(amountMinor) : amountMinor;
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 0 || (amount === 0 && part === "refund")) return null;
+  const code = typeof currency === "string" && /^[a-z]{3}$/i.test(currency) ? currency.toUpperCase() : null;
+  if (!code || (!ZERO_DECIMAL_CURRENCIES.has(code) && !REFUND_TWO_DECIMAL_CURRENCIES.has(code))) {
+    const reason = currency == null || currency === "" ? "currency not recorded" : "currency scale unavailable";
+    return `${formatInt(amount)} minor ${amount === 1 ? "unit" : "units"} (${reason})`;
+  }
   if (ZERO_DECIMAL_CURRENCIES.has(code)) return formatMoney(amount, code);
 
   // Dividing a large safe integer by 100 can round to a different cent.

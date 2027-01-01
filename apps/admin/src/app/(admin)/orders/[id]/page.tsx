@@ -199,11 +199,17 @@ export default async function OrderDetailPage({
   const money = (minor: string | number) => formatMoney(minor, order.currency);
   const netMinor = Number(order.totals.capturedMinor) - Number(order.totals.refundedMinor);
   const itemCount = lines.reduce((n, l) => n + l.quantity, 0);
+  // Placed totals and current totals come from different parts of the order. Neither is the balance due.
+  const changed = edits.length > 0 || order.totals.refundedMinor !== "0" ||
+    (order.currentTotalMinor != null && order.currentTotalMinor !== order.totals.totalMinor) ||
+    (order.currentShippingMinor != null && order.currentShippingMinor !== order.totals.shippingMinor) ||
+    (order.currentTaxMinor != null && order.currentTaxMinor !== order.totals.taxMinor);
   const tags = order.tags ?? [];
   const customerName = customer ? ([customer.firstName, customer.lastName].filter(Boolean).join(" ") || customer.email) : null;
   const orderCount = listRes.ok && customer ? listRes.data.orders.filter((o) => o.email === customer.email).length : 0;
   const hasDiscount = Number(order.totals.discountMinor) > 0 || discounts.length > 0;
-  const row = "flex items-baseline justify-between gap-3";
+  const row = "flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 wrap-anywhere [&>dd:last-child]:ml-auto [&>dd:last-child]:tabular-nums";
+  const rowNote = "text-muted max-sm:order-last max-sm:basis-full sm:mr-auto sm:pl-8";
 
   const days: { heading: string; entries: TimelineEntry[] }[] = [];
   for (const entry of timeline) {
@@ -285,6 +291,30 @@ export default async function OrderDetailPage({
                 <p className="mt-1 text-xs text-muted">This imported order is read-only.</p>
               </section>
             )}
+            {!imported && !cancelled && fence.edits === "Tax review required." && fence.unitRefunds === fence.edits ? (
+              <p role="status" className="banner banner-warn">
+                <strong className="font-medium">Tax review needed.</strong> Editing, item refunds and returns are unavailable until the review is complete.
+              </p>
+            ) : !imported && ((!cancelled && fence.edits) || fence.unitRefunds) && (
+              <div role="status" className="banner banner-warn wrap-anywhere">
+                {!cancelled && fence.edits && <p>Editing unavailable. {fence.edits}</p>}
+                {fence.unitRefunds && <p>Item refunds and returns unavailable. {fence.unitRefunds}</p>}
+              </div>
+            )}
+            {schedulesRes && !schedulesRes.ok && schedulesRes.status !== 401 && schedulesRes.status !== 403 && (
+              <p role="alert" className="banner banner-warn">
+                Payment schedule unavailable.{!imported && !cancelled && " Check the schedule before collecting a payment."}
+              </p>
+            )}
+            {!imported && refunds.some(refund => refund.status === "pending") ? (
+              <p role="status" className="banner banner-warn">
+                Refund pending. Check whether it settles before issuing another refund.
+              </p>
+            ) : !imported && !cancelled && order.financialStatus !== "authorized" && refundableByEditMinor > 0 && edits.length > 0 && (
+              <p role="status" className="banner banner-warn">
+                <strong className="font-medium">Refund due from edit.</strong> The customer paid more than the updated total.
+              </p>
+            )}
             {orderDisputes.map((d) => {
               const due = awaitsEvidence(d.status) ? evidenceDueText(d.evidenceDueBy, new Date()) : "";
               return (
@@ -307,6 +337,11 @@ export default async function OrderDetailPage({
             )}
             {held && !imported && <HoldPanel orderId={order.id} orderNumber={order.number} staffName={session.principal.name} />}
 
+            <nav aria-label="Order details" className="flex flex-wrap gap-x-4 border-y border-line text-sm font-medium sm:hidden">
+              <a className="inline-flex min-h-11 items-center underline underline-offset-4" href="#order-payment">Payment details</a>
+              <a className="inline-flex min-h-11 items-center underline underline-offset-4" href="#order-history">Timeline</a>
+              <a className="inline-flex min-h-11 items-center underline underline-offset-4" href="#order-customer">Customer</a>
+            </nav>
             {(unfulfilled || shipments.length === 0) && (
             <section className="rounded-[var(--radius-lg)] border border-line bg-surface">
               <div className="flex items-center justify-between gap-2 px-3 pt-3">
@@ -435,22 +470,36 @@ export default async function OrderDetailPage({
               timeZone={timeZone}
             />
 
-            <section className="rounded-[var(--radius-lg)] border border-line bg-surface">
+            <section id="order-payment" tabIndex={-1} className="scroll-mt-36 rounded-[var(--radius-lg)] border border-line bg-surface">
               <h2 className="px-3 pt-3 text-[13px] font-semibold text-fg">{paymentTitle}</h2>
               <div className="m-3 rounded-[var(--radius-md)] border border-line text-[13px]">
                 <dl className="space-y-1.5 px-3 py-2.5">
-                  <div className={row}><dt>Subtotal</dt><dd className="mr-auto pl-8 text-muted">{itemCount} {itemCount === 1 ? "item" : "items"}</dd><dd>{money(order.totals.subtotalMinor)}</dd></div>
+                  <div className={row}><dt>{changed ? "Original subtotal" : "Subtotal"}</dt>{!changed && <dd className={rowNote}>{itemCount} {itemCount === 1 ? "item" : "items"}</dd>}<dd>{money(order.totals.subtotalMinor)}</dd></div>
                   {hasDiscount && (
-                    <div className={row}><dt>Discounts</dt><dd className="mr-auto pl-8 text-muted">{discounts.map((d) => d.code ?? "Automatic discount").join(", ")}</dd><dd>-{money(order.totals.discountMinor)}</dd></div>
+                    <div className={row}><dt>Discounts</dt><dd className={rowNote}>{discounts.map((d) => d.code ?? "Automatic discount").join(", ")}</dd><dd>-{money(order.totals.discountMinor)}</dd></div>
                   )}
-                  <div className={row}><dt>Shipping</dt><dd className="mr-auto pl-8 text-muted">{hasShipmentBreakdown(shippingLines) ? "" : (shippingMethod ?? "")}</dd><dd>{money(order.currentShippingMinor ?? order.totals.shippingMinor)}</dd></div>
+                  <div className={row}><dt>{changed ? "Original shipping" : "Shipping"}</dt><dd className={rowNote}>{hasShipmentBreakdown(shippingLines) ? "" : (shippingMethod ?? "")}</dd><dd>{money(order.totals.shippingMinor)}</dd></div>
                   {hasShipmentBreakdown(shippingLines) && <ShippingBreakdown lines={shippingLines} currency={order.currency} />}
-                  <div className={row}><dt>Taxes</dt><dd>{money(order.totals.taxMinor)}</dd></div>
+                  <div className={row}><dt>{changed ? "Original taxes" : "Taxes"}</dt><dd>{money(order.totals.taxMinor)}</dd></div>
                   {order.totals.tipMinor && BigInt(order.totals.tipMinor) > 0n && (
                     <div className={row}><dt>Tip</dt><dd>{money(order.totals.tipMinor)}</dd></div>
                   )}
-                  <div className={`${row} font-semibold`}><dt>Total</dt><dd>{money(order.totals.totalMinor)}</dd></div>
+                  <div className={`${row} font-semibold`}><dt>{changed ? "Original total" : "Total"}</dt><dd>{money(order.totals.totalMinor)}</dd></div>
                 </dl>
+                {changed && (
+                  <dl className="space-y-1.5 border-t border-line px-3 py-2.5">
+                    {order.currentShippingMinor != null && order.currentShippingMinor !== order.totals.shippingMinor && (
+                      <div className={row}><dt>Shipping after edits</dt><dd>{money(order.currentShippingMinor)}</dd></div>
+                    )}
+                    {order.currentTaxMinor != null && order.currentTaxMinor !== order.totals.taxMinor && (
+                      <div className={row}><dt>Taxes after edits</dt><dd>{money(order.currentTaxMinor)}</dd></div>
+                    )}
+                    <div className={`${row} font-semibold`}>
+                      <dt>Current order total</dt>
+                      <dd>{order.currentTotalMinor != null ? money(order.currentTotalMinor) : "Unavailable"}</dd>
+                    </div>
+                  </dl>
+                )}
                 <dl className="space-y-1.5 border-t border-line px-3 py-2.5">
                   {order.storeCreditMinor && BigInt(order.storeCreditMinor) > 0n && (
                     <div className={row}><dt>Store credit</dt><dd>{money(order.storeCreditMinor)}</dd></div>
@@ -463,7 +512,7 @@ export default async function OrderDetailPage({
                     </>
                   )}
                   {pendingRefundMinor > 0 && (
-                    <div className={row} data-testid="refund-pending"><dt>Refund pending</dt><dd className="mr-auto pl-8 text-muted">Not settled yet, and not counted as refunded</dd><dd>-{money(pendingRefundMinor)}</dd></div>
+                    <div className={row} data-testid="refund-pending"><dt>Refund pending</dt><dd className={rowNote}>Not settled yet, and not counted as refunded</dd><dd>-{money(pendingRefundMinor)}</dd></div>
                   )}
                 </dl>
               </div>
@@ -495,7 +544,7 @@ export default async function OrderDetailPage({
               </>
             )}
 
-            <section aria-label="Timeline">
+            <section id="order-history" tabIndex={-1} className="scroll-mt-36" aria-label="Timeline">
               <h2 className="mb-2 text-[13px] font-semibold text-fg">Timeline</h2>
               {!imported && <CommentBox orderId={order.id} orderNumber={order.number} />}
               <div className="mt-3 border-l border-line pl-4">
@@ -559,7 +608,7 @@ export default async function OrderDetailPage({
                 </dl>
               </div>
             )}
-            <div className={sideCard}>
+            <div id="order-customer" tabIndex={-1} className={`${sideCard} scroll-mt-36 wrap-anywhere`}>
               <h2 className={sideTitle}>Customer</h2>
               {customer ? (
                 <div className="space-y-2 text-[13px]">

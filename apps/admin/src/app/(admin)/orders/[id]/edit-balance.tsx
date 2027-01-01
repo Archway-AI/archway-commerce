@@ -62,7 +62,7 @@ export function EditBalance({ orderId, currency, owedMinor, refundableMinor, edi
       ) : (
         <>
           <p className="font-medium text-fg">Amount to refund: {formatMoney(refundableMinor, currency)}</p>
-          <p className="text-xs text-muted">This order was edited and now costs less than the customer paid. Use Refund in the governed actions to send it back.</p>
+          <p className="text-xs text-muted">The updated total is less than the customer paid. Check for pending refunds before issuing a refund.</p>
         </>
       )}
       <div className="mt-2"><GovernedFeedback feedback={feedback} onStartOver={startOver} /></div>
