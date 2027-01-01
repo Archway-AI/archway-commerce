@@ -125,7 +125,8 @@ async function webhooks(s: Scenario) {
   const signed = signPayload(payload, secret);
   s.check("a signed order event verifies", verifyEvent(payload, signed, secret).type === "payment_intent.succeeded");
   s.check("a duplicate delivery verifies the same (the handler's event-id idempotency is in the money suite)", verifyEvent(payload, signed, secret).id === `evt_${s.tag}`);
-  s.check("a bad signature is refused", (await s.refused(async () => verifyEvent(payload, signed.replace(/v1=./, "v1=0"), secret)))?.type === "StripeSignatureVerificationError");
+  const tampered = signed.replace(/v1=(.)/, (_match, ch: string) => `v1=${ch === "0" ? "1" : "0"}`);
+  s.check("a bad signature is refused", (await s.refused(async () => verifyEvent(payload, tampered, secret)))?.type === "StripeSignatureVerificationError");
   const old = Math.floor(Date.now() / 1000) - 3600;
   const stale = `t=${old},v1=${createHmac("sha256", secret).update(`${old}.${payload}`).digest("hex")}`;
   s.check("an old timestamp is refused (replay)", (await s.refused(async () => verifyEvent(payload, stale, secret)))?.type === "StripeSignatureVerificationError");
