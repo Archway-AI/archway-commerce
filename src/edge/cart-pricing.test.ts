@@ -494,7 +494,17 @@ describe("edge: discount codes through the cart and checkout", () => {
     await t.pool.query("update base.cm__variants set requires_shipping = false where org_id = $1", [shop.orgId]);
     const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }], ["FREE"], "free@example.com");
     const sessions = stripe.sessions.size;
-    assert.equal((await app.request(`/checkout/${cart.token}?key=${cart.key}`)).status, 303);
+    const review = await app.request(`/checkout/${cart.token}?key=${cart.key}`);
+    assert.equal(review.status, 200);
+    const reviewHtml = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const placed = await app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
+    assert.equal(placed.status, 303);
     assert.equal(stripe.sessions.size, sessions, "no Stripe session");
     const [order] = await t.db.select().from(orders).where(and(eq(orders.orgId, shop.orgId), eq(orders.email, "free@example.com")));
     assert.equal(order.holdReason, null, order.holdReason ?? "");

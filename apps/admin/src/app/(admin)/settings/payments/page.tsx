@@ -4,11 +4,13 @@ import { LoadError, settingsSession } from "../../../../components/settings-gate
 import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
 import { Pill, SectionCard, SettingsFrame, secondaryButton } from "../../../../components/settings-screen.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
+import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import type { PaymentsView } from "../../../../lib/settings-types.ts";
 import { PayPalConnect } from "./paypal-connect.tsx";
 import { StripeConnect } from "./stripe-connect.tsx";
 import { CaptureSettings } from "./capture-settings.tsx";
 import { Acceptance } from "./acceptance.tsx";
+import { ProviderCapabilities } from "./capabilities.tsx";
 import { RoutingRules } from "./routing-rules.tsx";
 import { pageSize, type AcceptancePage, type RoutingSettings } from "./routing.ts";
 import { PaymentMethodsRow } from "./payment-rows.tsx";
@@ -22,10 +24,13 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
   if (gate.denied) return gate.denied;
   const requested = Number((await searchParams).offset);
   const offset = Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
-  const [res, routing, acceptance] = await Promise.all([
+  const [res, routing, acceptance, tax] = await Promise.all([
     engineOrgFetch<PaymentsView>(gate.session, "/payments"),
     engineOrgFetch<RoutingSettings>(gate.session, "/payments/routing-rules"),
     engineOrgFetch<AcceptancePage>(gate.session, `/payments/acceptance?limit=${pageSize}&offset=${offset}`),
+    gate.session.principal.role === "agent"
+      ? Promise.resolve(null)
+      : engineOrgFetch<TaxModeResponse>(gate.session, "/tax"),
   ]);
   if (!res.ok) return <SettingsFrame title="Payments"><LoadError what="Payment settings" /></SettingsFrame>;
   const { provider, methods } = res.data;
@@ -73,6 +78,12 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
       </SectionCard>
 
       <CaptureSettings capture={res.data.capture} />
+
+      <ProviderCapabilities
+        payments={res.data}
+        routingTargets={routing.ok ? routing.data.targets : []}
+        taxMode={tax?.ok ? tax.data.taxMode : null}
+      />
 
       {routing.ok ? <RoutingRules {...routing.data} /> : <LoadError what="Payment routing rules" />}
       {acceptance.ok ? <Acceptance {...acceptance.data} offset={offset} /> : <LoadError what="Acceptance telemetry" />}

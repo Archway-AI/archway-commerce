@@ -1,0 +1,45 @@
+[
+  {
+    "id": "gid://shopify/Order/7810001",
+    "name": "#7801",
+    "processedAt": "2025-03-03T09:30:00Z",
+    "displayFinancialStatus": "PARTIALLY_REFUNDED",
+    "totalPriceSet": { "shopMoney": { "amount": "37.00", "currencyCode": "CAD" } },
+    "lineItems": {
+      "nodes": [
+        {
+          "title": "Trail mug, enamel",
+          "sku": "MUG-PINE",
+          "quantity": 2,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "18.50", "currencyCode": "CAD" } }
+        }
+      ]
+    },
+    "refunds": [
+      {
+        "id": "gid://shopify/Refund/9810001",
+        "createdAt": "2025-03-05T10:12:00Z",
+        "note": "Courtesy credit for late delivery",
+        "totalRefundedSet": { "shopMoney": { "amount": "5.00", "currencyCode": "CAD" } }
+      }
+    ]
+  },
+  {
+    "id": "gid://shopify/Order/7810002",
+    "name": "#7802",
+    "processedAt": "2025-03-07T14:15:00Z",
+    "displayFinancialStatus": "PAID",
+    "totalPriceSet": { "shopMoney": { "amount": "9.95", "currencyCode": "CAD" } },
+    "lineItems": {
+      "nodes": [
+        {
+          "title": "Field guide",
+          "sku": "GUIDE-PKT",
+          "quantity": 1,
+          "originalUnitPriceSet": { "shopMoney": { "amount": "9.95", "currencyCode": "CAD" } }
+        }
+      ]
+    },
+    "refunds": []
+  }
+]

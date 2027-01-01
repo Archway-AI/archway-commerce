@@ -307,6 +307,20 @@ export function thanksCsp(images: LineImages, opts: { script?: boolean; connect?
   ].join("; ");
 }
 
+/** Strict no-script CSP for the zero-due review page: allows same-origin POST confirmation form and line/logo images only. */
+export function reviewCsp(images: LineImages, logoUrl?: string | null): string {
+  return [
+    "default-src 'none'",
+    "style-src 'self'",
+    `img-src ${[...new Set(["'self'", ...imageHosts(images), ...logoHosts(logoUrl)])].join(" ")}`,
+    "font-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "object-src 'none'",
+  ].join("; ");
+}
+
 export type CheckoutPageInput = {
   checkout: Created;
   clientSecret: string;
@@ -604,4 +618,145 @@ function deliverySection(c: Created, { list, first }: ReturnType<typeof delivery
 <div class="field field-country"><label for="f-country">Country/region</label><select id="f-country" name="country" autocomplete="country" required aria-required="true">${options}</select></div>
 <div id="delivery-fields" data-format="${esc(addressFormat(first).key)}" data-required="${esc(requiredAttr(first, c.shippingPhone, c.formSettings))}">${deliveryFieldsHtml(first, { values, phone: c.shippingPhone, settings: c.formSettings, compact })}</div>${templates}
 </section>`;
+}
+
+export type ZeroDueReviewPageInput = {
+  checkout: Created;
+  token: string;
+  key: string;
+  confirmToken: string;
+  shippingRate?: string;
+  shippingRates?: string;
+  storefrontUrl: string;
+  cartUrl?: string;
+  context: PageContext;
+  theme?: ThemeRender;
+};
+
+function reviewAddressLines(address: NonNullable<Created["deliveryAddress"]>): string[] {
+  const name = [address.firstName, address.lastName].filter(Boolean).join(" ").trim();
+  const regionLine = [address.city, address.provinceCode, address.zip].filter(Boolean).join(", ").trim();
+  const country = address.countryCode ? countryName(address.countryCode.toUpperCase()) : "";
+  return [name, address.company ?? "", address.address1 ?? "", address.address2 ?? "", regionLine, country, address.phone ?? ""]
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+/** Final review page for $0 / stored-value-covered checkouts: zero side effects on GET, explicit POST confirmation form. */
+export function zeroDueReviewPage({
+  checkout: c,
+  token,
+  key,
+  confirmToken,
+  shippingRate,
+  shippingRates,
+  storefrontUrl,
+  cartUrl,
+  context,
+  theme,
+}: ZeroDueReviewPageInput): string {
+  const m = (minor: bigint) => esc(formatMoney(minor, c.currency));
+  const layout = theme?.layout;
+  const compact = layout?.headerLayout === "inline" || layout?.colorScheme === "dark";
+  const shell = {
+    shopName: context.shopName,
+    logoUrl: context.logoUrl,
+    homeUrl: storefrontUrl,
+    cartUrl: cartUrl ?? `${storefrontUrl}/cart`,
+    layout,
+  };
+  const header = layout?.headerLayout === "inline" ? siteHeader(shell) : "";
+  const lines: SummaryLine[] = c.lines.map((l) => {
+    const image = context.images.get(l.variantId);
+    const unitMinor = BigInt(l.unitMinor);
+    const lineMinor = multiplyMinor(unitMinor, BigInt(l.quantity));
+    return {
+      title: l.productTitle,
+      variantTitle: l.variantTitle,
+      quantity: l.quantity,
+      lineMinor,
+      purchaseLabel: l.quantity > 1 ? `${formatMoney(unitMinor, c.currency)} each` : undefined,
+      imageUrl: image?.url,
+      imageAlt: image?.alt ?? l.productTitle,
+      attributes: l.attributes,
+    };
+  });
+  const summary = summaryHtml({
+    currency: c.currency,
+    lines,
+    subtotalMinor: c.subtotalMinor,
+    discountMinor: c.discountMinor,
+    discountCodes: c.discountCodes,
+    shippingMinor: c.shippingMinor,
+    taxesIncluded: c.taxesIncluded,
+    taxMinor: c.taxMinor ?? 0n,
+    giftCardMinor: c.giftCardMinor,
+    storeCreditMinor: c.storeCreditMinor,
+    tipMinor: c.tipMinor,
+    totalMinor: 0n,
+    totalLabel: "Due today",
+  });
+  const dueZero = m(0n);
+  const row = (label: string, value: string, cls = "") =>
+    `<div${cls ? ` class="${cls}"` : ""}><dt>${label}</dt><dd>${value}</dd></div>`;
+  const detailRows: string[] = [];
+  if (c.buyerEmail) detailRows.push(row("Contact", esc(c.buyerEmail), "contact"));
+  if (c.shipping && c.deliveryAddress) {
+    const addr = reviewAddressLines(c.deliveryAddress);
+    if (addr.length) detailRows.push(row("Delivery address", addr.map(esc).join("<br>")));
+  }
+  if (c.shipping && c.offer?.options[0]) {
+    const chosen = c.offer.options[0];
+    const shipCost = BigInt(chosen.amountMinor) > 0n ? ` &middot; ${m(BigInt(chosen.amountMinor))}` : " &middot; Free";
+    detailRows.push(row("Shipping method", `${esc(chosen.title)}${shipCost}`));
+  }
+  if (c.discountMinor > 0n || c.discountCodes.length > 0) {
+    const label = c.discountCodes.length ? c.discountCodes.map(esc).join(", ") : "Automatic discount";
+    detailRows.push(row("Discounts", `${label}${c.discountMinor > 0n ? ` &middot; &minus;${m(c.discountMinor)}` : ""}`));
+  }
+  const tenders: string[] = [];
+  for (const gc of c.giftCardTenders ?? []) {
+    const cardLabel = gc.lastCharacters ? `Gift card ending in ${esc(gc.lastCharacters)}` : "Gift card";
+    tenders.push(`${cardLabel} &middot; &minus;${m(gc.amountMinor)}`);
+  }
+  if ((c.giftCardMinor ?? 0n) > 0n && !(c.giftCardTenders?.length)) {
+    tenders.push(`Gift cards &middot; &minus;${m(c.giftCardMinor!)}`);
+  }
+  if ((c.storeCreditMinor ?? 0n) > 0n) {
+    tenders.push(`Store credit &middot; &minus;${m(c.storeCreditMinor!)}`);
+  }
+  if (!tenders.length) tenders.push("No payment required");
+  tenders.push(`Due today &middot; <strong>${dueZero}</strong>`);
+  detailRows.push(row("Payment", tenders.join("<br>")));
+
+  const action = `/checkouts/cn/${encodeURIComponent(token)}/complete?key=${encodeURIComponent(key)}`;
+  const hiddenInputs = [
+    `<input type="hidden" name="confirm_token" value="${esc(confirmToken)}">`,
+    ...(shippingRate ? [`<input type="hidden" name="shipping_rate" value="${esc(shippingRate)}">`] : []),
+    ...(shippingRates ? [`<input type="hidden" name="shipping_rates" value="${esc(shippingRates)}">`] : []),
+  ].join("");
+  const policyLinks = context.policies.map((p) =>
+    `<a href="${esc(storefrontUrl)}/policies/${esc(encodeURIComponent(p.handle))}" target="_blank" rel="noopener noreferrer">${esc(p.title)}</a>`);
+  const policies = policyLinks.length
+    ? `<footer class="policies"><nav aria-label="Shop policies"><ul>${policyLinks.map((link) => `<li>${link}</li>`).join("")}</ul></nav></footer>`
+    : "";
+
+  const body = `<div class="layout${compact ? " compact" : ""}" id="zero-due-review-root">
+${header}<main id="main" class="form-col"><div class="thanks-col">
+<header><p class="eyebrow">Final review</p><h1>Review and place your order</h1><p class="hint">Nothing is due today. Confirm your details below to place your order.</p></header>
+<section class="box" aria-labelledby="review-details-h"><h2 id="review-details-h">Order details</h2><dl class="details">${detailRows.join("")}</dl></section>
+<form method="post" action="${esc(action)}" id="zero-due-confirm-form">${hiddenInputs}<button type="submit" id="place-order" class="button primary">Place order</button></form>
+${policies}
+</div></main>
+<aside class="summary" data-archway-slot="order-summary" aria-label="Order summary">
+<input type="checkbox" id="summary-check" class="summary-check sr-only"><label for="summary-check" class="summary-toggle"><span class="toggle-label"><span class="when-closed">Show order summary</span><span class="when-open">Hide order summary</span></span><strong data-total>${dueZero}</strong></label>
+<div class="summary-body"><h2 class="sr-only">Order summary</h2>${summary}</div>
+</aside>
+</div>`;
+
+  return page("Review your order", body, {
+    ...shell,
+    bodyClass: "checkout",
+    head: theme?.style ?? "",
+  });
 }

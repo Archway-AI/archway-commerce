@@ -135,6 +135,7 @@ export const DEPLOYMENT_ENV: Readonly<Record<string, string>> = {
   WEBHOOKS_SHADOW_SINK_URL: "deployment-wide shadow-soak sink base URL that intercepts and rewrites all outbound subscriber webhook and storefront outbox deliveries",
   ARCHWAY_ALLOW_LIVE_PAYMENTS: "deployment-wide live payment permission, enabled only by 1",
   ARCHWAY_ALLOW_LIVE_STRIPE: "legacy Stripe-only permission when ARCHWAY_ALLOW_LIVE_PAYMENTS is unset",
+  ARCHWAY_VALIDATION: "a verification run's id (pnpm verify): scripts tag the provider test objects they create with it, and the engine never reads it",
   ARCHWAY_ENABLE_PLAYGROUND: "enables the built-in GET /playground GraphQL explorer in production when set to 1",
   ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS: "deployment-wide opt-in for experimental BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud); off by default",
   ARCHWAY_ACP_TEST_VAULT: "a deployment-level test switch: it turns on the stand-in card vault for ACP delegated payment in a test-mode deployment; off by default and never on with a live Stripe key, whichever shop",

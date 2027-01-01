@@ -43,7 +43,7 @@ async function reducedDraftTax(db: Db, deps: PaymentPort, order: typeof orders.$
   if (!servesShop(deps.paymentsShop, orgId)) throw userError(409, ["id"], paymentsShopMessage, "PAYMENTS_SHOP_MISMATCH");
   const rows = items.flatMap(line => {
     const quantity = line.editedQuantity ?? line.quantity;
-    return quantity > 0 ? [{ reference: line.taxReference ?? line.id, productId: line.productId, quantity, unitPriceMinor: line.unitPriceMinor,
+    return quantity > 0 ? [{ reference: line.taxReference ?? line.id, productId: line.productId, variantId: line.variantId, quantity, unitPriceMinor: line.unitPriceMinor,
       discountMinor: subtractMinor(multiplyMinor(line.unitPriceMinor, BigInt(quantity)), lineNetAt(line, quantity)),
       taxMinor: line.editedTaxMinor ?? line.taxMinor }] : [];
   });

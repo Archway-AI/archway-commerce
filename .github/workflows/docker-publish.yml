@@ -24,6 +24,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
     strategy:
       matrix:
         include:
@@ -68,3 +70,118 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  verify-prebuilt:
+    needs: publish
+    if: ${{ github.repository_owner == 'Archway-AI' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Generate credentials for this run
+        env:
+          PUBLISHED_IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
+        run: |
+          if [[ ! "$PUBLISHED_IMAGE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Expected a valid published image tag from publish.outputs.image_tag, got '$PUBLISHED_IMAGE_TAG'" >&2
+            exit 1
+          fi
+          echo "Verifying published prebuilt images for tag: $PUBLISHED_IMAGE_TAG"
+          (
+            umask 077
+            : > .env
+            for name in POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ARCHWAY_ADMIN_TOKEN CRON_SECRET ADMIN_SESSION_SECRET ARCHWAY_WEBHOOK_KEY ARCHWAY_CUSTOMER_SECRET; do
+              value=$(openssl rand -hex 32)
+              echo "::add-mask::$value"
+              echo "$name=$value" >> "$GITHUB_ENV"
+              printf '%s=%s\n' "$name" "$value" >> .env
+            done
+            secrets_key=$(openssl rand -base64 32)
+            echo "::add-mask::$secrets_key"
+            echo "ARCHWAY_SECRETS_KEY=$secrets_key" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_SECRETS_KEY=%s\n' "$secrets_key" >> .env
+            echo "ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_ADMIN_TOKEN_ORG=00000000-0000-4000-8000-000000000001\n' >> .env
+            echo "COMMERCE_IMAGE_TAG=$PUBLISHED_IMAGE_TAG" >> "$GITHUB_ENV"
+            printf 'COMMERCE_IMAGE_TAG=%s\n' "$PUBLISHED_IMAGE_TAG" >> .env
+            echo "ARCHWAY_IMAGE_TAG=$PUBLISHED_IMAGE_TAG" >> "$GITHUB_ENV"
+            printf 'ARCHWAY_IMAGE_TAG=%s\n' "$PUBLISHED_IMAGE_TAG" >> .env
+          )
+
+      - name: Pull published prebuilt images
+        run: |
+          docker compose -f docker-compose.prebuilt.yml config --quiet
+          images=$(docker compose -f docker-compose.prebuilt.yml config --images)
+          echo "$images"
+          grep -Fxq "ghcr.io/archway-ai/archway-commerce:$COMMERCE_IMAGE_TAG" <<< "$images"
+          grep -Fxq "ghcr.io/archway-ai/archway-commerce-admin:$COMMERCE_IMAGE_TAG" <<< "$images"
+          docker compose -f docker-compose.prebuilt.yml pull
+
+      - name: Bootstrap database and seed the quickstart shop
+        run: |
+          docker compose -f docker-compose.prebuilt.yml up -d --wait --wait-timeout 120 db
+          docker compose -f docker-compose.prebuilt.yml run --rm --no-deps -T db-init
+          docker compose -f docker-compose.prebuilt.yml run --rm --no-deps -T app node scripts/seed-mockshop.ts
+
+      - name: Start the prebuilt stack
+        run: docker compose -f docker-compose.prebuilt.yml up -d --wait --wait-timeout 180
+
+      - name: Verify engine health and runtime proof
+        timeout-minutes: 2
+        run: |
+          test "$(curl -fsS http://127.0.0.1:4318/health)" = '{"ok":true}'
+          test "$(curl -fsS http://127.0.0.1:3713/api/health)" = '{"ok":true}'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3713/sign-in)" = 200
+          docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
+
+      - name: Sign in with a new demo owner key and run strict checkout tour and release smoke
+        run: |
+          set -o pipefail
+          owner_key=$(docker compose -f docker-compose.prebuilt.yml run --rm --no-deps -T app node scripts/gov-keys.ts create \
+            --org "$ARCHWAY_ADMIN_TOKEN_ORG" --kind person --role owner --display "Demo Owner" |
+            awk '$1 == "key" { print $2 }')
+          test -n "$owner_key"
+          echo "::add-mask::$owner_key"
+          printf '%s' "$owner_key" |
+            jq -Rs '{key: .}' |
+            curl -fsS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3713' \
+              --data-binary @- http://127.0.0.1:3713/api/auth/sign-in | grep -qx 200
+          ARCHWAY_OWNER_KEY="$owner_key" ARCHWAY_API_URL="http://127.0.0.1:4318" ADMIN_BASE_URL="http://127.0.0.1:3713" \
+            node examples/tour.ts --strict
+          node scripts/release-smoke.ts \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713 \
+            --org-id "$ARCHWAY_ADMIN_TOKEN_ORG" \
+            --admin-token "$owner_key" \
+            --with-refund \
+            --json
+          node packages/cli/src/cli.ts doctor \
+            --demo \
+            --api-url http://127.0.0.1:4318 \
+            --admin-url http://127.0.0.1:3713
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose -f docker-compose.prebuilt.yml ps -a
+          docker compose -f docker-compose.prebuilt.yml logs --no-color --tail 200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.prebuilt.yml down -v --remove-orphans

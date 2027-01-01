@@ -64,7 +64,7 @@ function checkout(...functions: EnabledDiscountFunction[]): ApplyCartValidations
         id, legacyId: "1", productId: id, title: "Variant", sku: null, priceMinor: "500", compareAtMinor: null,
         currency: "USD", inventoryTracked: false, inventoryPolicy: "deny", status: "active",
         product: { id: gid("Product", 1), legacyId: "1", title: "Tee", handle: "tee", vendor: "Test", productType: "Shirt" },
-        requiresShipping: true, weightGrams: 100, isGiftCard: false, discountable: true, collectionIds: [], scheduled: [],
+        taxable: true, requiresShipping: true, weightGrams: 100, isGiftCard: false, discountable: true, collectionIds: [], scheduled: [],
       },
     }],
     pricing: priceCart([{ id, unitMinor: 500n, quantity: 2, requiresShipping: true }], [], "USD", priceContext),

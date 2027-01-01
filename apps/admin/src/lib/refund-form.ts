@@ -1,33 +1,243 @@
-// Group refund lines by fulfillment status. Staff can refund shipping, add a private reason and set an amount per
-// payment. The engine takes Shopify's RefundInput: refundLineItems (with a restock type), shipping, transactions and a note.
+// Group refund lines by fulfillment status so partially fulfilled lines expose independent CANCEL and RETURN capacities.
+// Both quote previews (POST /orders/:id/refunds/suggest) and submissions (POST /orders/:id/refunds) share buildRefundLineItems.
 
 export type RefundFormLine = {
-  id: string; productTitle: string; variantTitle: string; sku: string | null; quantity: number; fulfilledQuantity: number; refundedQuantity: number;
-  unitPriceMinor: string; discountMinor: string; addedByReturn?: string | null;
+  id: string;
+  productTitle: string;
+  variantTitle: string;
+  sku: string | null;
+  quantity: number;
+  fulfilledQuantity: number;
+  refundedQuantity: number;
+  refundableQuantity?: number;
+  cancellableQuantity?: number;
+  returnableQuantity?: number;
+  unitPriceMinor: string;
+  discountMinor: string;
+  addedByEdit?: string | null;
+  addedByReturn?: string | null;
 };
-export type CardStatus = "unfulfilled" | "fulfilled";
-export type RefundCard = { status: CardStatus; lines: (RefundFormLine & { max: number })[] };
 
-/** Group lines by fulfillment status, unfulfilled first. Any shipped unit puts the line in the fulfilled group. */
+export type CardStatus = "unfulfilled" | "fulfilled";
+
+export type RefundCardLine = RefundFormLine & {
+  selectionKey: string;
+  max: number;
+  restockableMax: number;
+  refundableMax: number;
+};
+
+export type RefundCard = { status: CardStatus; lines: RefundCardLine[] };
+
+export function refundSelectionKey(status: CardStatus, lineId: string): string {
+  return `${status}:${lineId}`;
+}
+
+/** Split lines across Unfulfilled (CANCEL) and Fulfilled (RETURN) cards using exact server capacities when provided. */
 export function refundCards(lines: RefundFormLine[]): RefundCard[] {
-  const open = lines.filter((l) => !l.addedByReturn).map((l) => ({ ...l, max: Math.max(0, l.quantity - l.refundedQuantity) })).filter((l) => l.max > 0);
-  return (["unfulfilled", "fulfilled"] as const)
-    .map((status) => ({ status, lines: open.filter((l) => (l.fulfilledQuantity > 0 ? "fulfilled" : "unfulfilled") === status) }))
-    .filter((c) => c.lines.length > 0);
+  const unfulfilled: RefundCardLine[] = [];
+  const fulfilled: RefundCardLine[] = [];
+
+  for (const l of lines) {
+    if (l.addedByReturn || l.addedByEdit) continue;
+    const refundable = Math.max(0, l.refundableQuantity ?? (l.quantity - l.refundedQuantity));
+    if (refundable <= 0) continue;
+
+    const hasServerCapacities = l.cancellableQuantity !== undefined || l.returnableQuantity !== undefined;
+    const cancellable = hasServerCapacities
+      ? Math.min(refundable, Math.max(0, l.cancellableQuantity ?? 0))
+      : Math.min(refundable, Math.max(0, l.quantity - l.fulfilledQuantity));
+    const returnable = hasServerCapacities
+      ? Math.min(refundable, Math.max(0, l.returnableQuantity ?? 0))
+      : Math.min(refundable, Math.max(0, l.fulfilledQuantity));
+
+    const nonRestockable = Math.max(0, refundable - cancellable - returnable);
+    const rawUnfulfilled = Math.max(0, l.quantity - l.fulfilledQuantity);
+    const extraUnfulfilled = Math.min(nonRestockable, Math.max(0, rawUnfulfilled - cancellable));
+    const extraFulfilled = nonRestockable - extraUnfulfilled;
+
+    const unfulfilledMax = Math.min(refundable, cancellable + extraUnfulfilled);
+    const fulfilledMax = Math.min(refundable, returnable + extraFulfilled);
+
+    if (unfulfilledMax > 0) {
+      unfulfilled.push({
+        ...l,
+        selectionKey: refundSelectionKey("unfulfilled", l.id),
+        max: unfulfilledMax,
+        restockableMax: cancellable,
+        refundableMax: refundable,
+      });
+    }
+    if (fulfilledMax > 0) {
+      fulfilled.push({
+        ...l,
+        selectionKey: refundSelectionKey("fulfilled", l.id),
+        max: fulfilledMax,
+        restockableMax: returnable,
+        refundableMax: refundable,
+      });
+    }
+  }
+
+  return (
+    [
+      { status: "unfulfilled" as const, lines: unfulfilled },
+      { status: "fulfilled" as const, lines: fulfilled },
+    ] satisfies RefundCard[]
+  ).filter((c) => c.lines.length > 0);
+}
+
+/** Remaining selectable units for a card row, capped by refundableQuantity and (when restocking) restockableMax. */
+export function maxSelectableForCardLine(
+  cardLine: Pick<RefundCardLine, "id" | "max" | "restockableMax" | "refundableMax">,
+  status: CardStatus,
+  quantities: Record<string, number>,
+  restockChecked = false,
+): number {
+  const otherStatus: CardStatus = status === "unfulfilled" ? "fulfilled" : "unfulfilled";
+  const otherQty = Math.max(0, quantities[refundSelectionKey(otherStatus, cardLine.id)] ?? 0);
+  const cardCap = restockChecked ? Math.min(cardLine.max, cardLine.restockableMax) : cardLine.max;
+  return Math.max(0, Math.min(cardCap, cardLine.refundableMax - otherQty));
 }
 
 /**
  * Whether a card's items may be put back in stock, and why not. A cancelled order's unshipped units went back to stock when it was cancelled, so the engine
  * refuses to CANCEL-restock them again; shipped units can still come back as a return.
  */
-export function restockLock(status: CardStatus, orderCancelled: boolean): string | null {
-  return orderCancelled && status === "unfulfilled" ? "Cancelled orders were already restocked." : null;
+export function restockLock(
+  status: CardStatus,
+  orderCancelled: boolean,
+  cardLines?: readonly Pick<RefundCardLine, "restockableMax">[],
+): string | null {
+  if (orderCancelled && status === "unfulfilled") return "Cancelled orders were already restocked.";
+  if (cardLines && cardLines.length > 0 && cardLines.every((l) => l.restockableMax <= 0)) {
+    return status === "unfulfilled"
+      ? "Unfulfilled stock for these items was already released."
+      : "Fulfilled stock for these items was already restocked or is held by a return.";
+  }
+  return null;
 }
 
-export type RefundPick = { lineId: string; quantity: number; status: CardStatus; restock: boolean };
+export type RefundPick = {
+  lineId: string;
+  quantity: number;
+  status: CardStatus;
+  restock: boolean;
+  productTitle?: string;
+  refundableMax?: number;
+  restockableMax?: number;
+};
+
+export type RefundLineItemPayload = {
+  lineItemId: string;
+  quantity: number;
+  restockType: "CANCEL" | "RETURN" | "NO_RESTOCK";
+  locationId?: string;
+};
+
+type BuildRefundLineItemsResult =
+  | { ok: true; items: RefundLineItemPayload[]; splitDispositionError: null }
+  | { ok: false; items: []; splitDispositionError: string };
+
+/**
+ * Build canonical refundLineItems shared by /orders/:id/refunds/suggest and /orders/:id/refunds.
+ * Never emits duplicate lineItemId entries: combines dual-card NO_RESTOCK picks into one item,
+ * and rejects dual-card picks where either side requests CANCEL or RETURN restocking.
+ */
+export function buildRefundLineItems(
+  picks: readonly RefundPick[],
+  restockLocationId?: string,
+): BuildRefundLineItemsResult {
+  const grouped = new Map<string, RefundPick[]>();
+  for (const pick of picks) {
+    if (pick.quantity <= 0) continue;
+    const bucket = grouped.get(pick.lineId);
+    if (bucket) bucket.push(pick);
+    else grouped.set(pick.lineId, [pick]);
+  }
+
+  const items: RefundLineItemPayload[] = [];
+  for (const [lineItemId, group] of grouped) {
+    const resolved = group.map((p) => ({
+      pick: p,
+      restockType: (!p.restock ? "NO_RESTOCK" : p.status === "fulfilled" ? "RETURN" : "CANCEL") as "CANCEL" | "RETURN" | "NO_RESTOCK",
+    }));
+
+    const totalQuantity = group.reduce((sum, p) => sum + p.quantity, 0);
+    const cap = group.find((p) => p.refundableMax !== undefined)?.refundableMax;
+    if (cap !== undefined && totalQuantity > cap) {
+      const label = group.find((p) => p.productTitle)?.productTitle;
+      const itemText = label ? `"${label}"` : "this item";
+      return {
+        ok: false,
+        items: [],
+        splitDispositionError: `Only ${cap} unit(s) of ${itemText} can still be refunded across unfulfilled and fulfilled quantities.`,
+      };
+    }
+
+    if (resolved.length === 1) {
+      const only = resolved[0]!;
+      if (
+        only.pick.restock &&
+        only.pick.restockableMax !== undefined &&
+        only.pick.quantity > only.pick.restockableMax
+      ) {
+        const label = only.pick.productTitle ?? group.find((p) => p.productTitle)?.productTitle;
+        const itemText = label ? `"${label}"` : "this item";
+        return {
+          ok: false,
+          items: [],
+          splitDispositionError: `Only ${only.pick.restockableMax} unit(s) of ${itemText} can be ${only.restockType}-restocked. Lower the quantity or uncheck Restock items to refund as NO_RESTOCK.`,
+        };
+      }
+      items.push({
+        lineItemId,
+        quantity: only.pick.quantity,
+        restockType: only.restockType,
+        ...(only.restockType === "RETURN" && restockLocationId ? { locationId: restockLocationId } : {}),
+      });
+      continue;
+    }
+
+    if (resolved.every((entry) => entry.restockType === "NO_RESTOCK")) {
+      items.push({
+        lineItemId,
+        quantity: totalQuantity,
+        restockType: "NO_RESTOCK",
+      });
+      continue;
+    }
+
+    const label = group.find((p) => p.productTitle)?.productTitle;
+    const itemText = label ? `"${label}"` : "the same item";
+    return {
+      ok: false,
+      items: [],
+      splitDispositionError: `Unshipped (CANCEL) and fulfilled (RETURN) restocks for ${itemText} must be submitted in separate refunds, or uncheck Restock items on both cards to refund them together as NO_RESTOCK.`,
+    };
+  }
+
+  return { ok: true, items, splitDispositionError: null };
+}
+
+type SuggestRefundBody = {
+  refundLineItems: RefundLineItemPayload[];
+  shipping?: { amountMinor: number };
+};
+
+export function buildSuggestBody(args: {
+  items: RefundLineItemPayload[];
+  shippingMinor: number | null;
+}): SuggestRefundBody {
+  return {
+    refundLineItems: args.items,
+    ...(args.shippingMinor !== null ? { shipping: { amountMinor: args.shippingMinor } } : {}),
+  };
+}
+
 export type RefundTender = { gateway: string; amountMinor: number };
 export type RefundBody = {
-  refundLineItems?: { lineItemId: string; quantity: number; restockType: "CANCEL" | "RETURN" | "NO_RESTOCK"; locationId?: string }[];
+  refundLineItems?: RefundLineItemPayload[];
   shipping?: { amountMinor: number };
   transactions: { kind: "REFUND"; gateway?: string; amountMinor: number }[];
   note?: string;
@@ -35,23 +245,25 @@ export type RefundBody = {
 };
 
 /**
- * The POST /orders/:id/refunds body. An unshipped unit put back is a cancel; a shipped one is a return. Lines at 0 and tenders at 0 are left out.
+ * The POST /orders/:id/refunds body. Uses buildRefundLineItems so submission matches the quote exactly.
  * A refund of money alone (no item, no shipping) must say why, as the engine requires.
  */
-export function refundBody(f: { picks: RefundPick[]; restockLocationId?: string; shippingMinor: number; reason: string; notify: boolean; transactions: RefundTender[] }): RefundBody {
-  const items = f.picks.filter((p) => p.quantity > 0).map((p) => {
-    const restockType = !p.restock ? "NO_RESTOCK" : p.status === "fulfilled" ? "RETURN" : "CANCEL";
-    return {
-      lineItemId: p.lineId, quantity: p.quantity, restockType,
-      ...(restockType === "RETURN" && f.restockLocationId ? { locationId: f.restockLocationId } : {}),
-    } as const;
-  });
+export function refundBody(f: {
+  picks: RefundPick[];
+  restockLocationId?: string;
+  shippingMinor: number;
+  reason: string;
+  notify: boolean;
+  transactions: RefundTender[];
+}): RefundBody {
+  const built = buildRefundLineItems(f.picks, f.restockLocationId);
+  if (!built.ok) throw new Error(built.splitDispositionError);
+  const items = built.items;
   const note = f.reason.trim();
   if (!items.length && f.shippingMinor <= 0 && !note) throw new Error("Give a reason for a refund with no items or shipping.");
   return {
     ...(items.length ? { refundLineItems: items } : {}),
     ...(f.shippingMinor > 0 ? { shipping: { amountMinor: f.shippingMinor } } : {}),
-    // A tender with no gateway (a refund of money alone, before the engine has split it) lets the engine pay back in its own order.
     transactions: f.transactions.filter((t) => t.amountMinor > 0).map((t) => ({ kind: "REFUND" as const, ...(t.gateway ? { gateway: t.gateway } : {}), amountMinor: t.amountMinor })),
     ...(note ? { note } : {}),
     notify: f.notify,
@@ -84,7 +296,7 @@ export type RefundQuoteState =
   | { status: "ready"; key: string; nonce: number }
   | { status: "error"; key: string; nonce: number; message: string };
 
-/** True only when a completed quote matches the current item/shipping selection. */
+/** True only when a completed quote matches the current item/shipping/restock selection. */
 export function isQuoteFresh(quote: RefundQuoteState, currentKey: string): boolean {
   return quote.status === "ready" && quote.key === currentKey;
 }
@@ -112,7 +324,7 @@ export function applyQuoteResponse(
   return { status: "ready", key: response.key, nonce: response.responseNonce };
 }
 
-/** Guards both the primary Refund CTA and Confirm dialog against stale, in-flight, or failed quotes. */
+/** Guards both the primary Refund CTA and Confirm dialog against stale, in-flight, conflicted, or failed quotes. */
 export function canConfirmRefund(args: {
   busy: boolean;
   totalMinor: number;
@@ -120,8 +332,9 @@ export function canConfirmRefund(args: {
   unsettled: boolean;
   quote: RefundQuoteState;
   currentKey: string;
+  splitDispositionError?: string | null;
 }): boolean {
-  if (args.busy || args.totalMinor <= 0) return false;
+  if (args.busy || args.totalMinor <= 0 || args.splitDispositionError) return false;
   if (args.over && !args.unsettled) return false;
   return isQuoteFresh(args.quote, args.currentKey);
 }

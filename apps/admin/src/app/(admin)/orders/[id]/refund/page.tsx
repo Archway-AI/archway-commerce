@@ -28,7 +28,12 @@ export default async function RefundPage({ params }: { params: Promise<{ id: str
       locations={locations} itemsFenced={itemsFenced} cancelled={order.status === "cancelled"}
       lines={(itemsFenced ? [] : lines).map((l) => ({
         id: l.id, productTitle: l.productTitle, variantTitle: l.variantTitle, sku: l.sku, quantity: l.quantity,
-        fulfilledQuantity: l.fulfilledQuantity ?? 0, refundedQuantity: l.refundedQuantity ?? 0, unitPriceMinor: l.unitPriceMinor, discountMinor: l.discountMinor,
+        fulfilledQuantity: l.fulfilledQuantity ?? 0, refundedQuantity: l.refundedQuantity ?? 0,
+        ...(l.refundableQuantity !== undefined ? { refundableQuantity: l.refundableQuantity } : {}),
+        ...(l.cancellableQuantity !== undefined ? { cancellableQuantity: l.cancellableQuantity } : {}),
+        ...(l.returnableQuantity !== undefined ? { returnableQuantity: l.returnableQuantity } : {}),
+        unitPriceMinor: l.unitPriceMinor, discountMinor: l.discountMinor,
+        addedByEdit: l.addedByEdit ?? null,
         addedByReturn: l.addedByReturn ?? null,
       }))}
     />

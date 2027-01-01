@@ -53,7 +53,7 @@ function cart(functions: EnabledDiscountFunction[], plan = false): ApplyDiscount
       id, legacyId: String(index + 1), productId: id, title: "Variant", sku: null, priceMinor: "500",
       compareAtMinor: null, currency: "USD", inventoryTracked: false, inventoryPolicy: "deny" as const, status: "active" as const,
       product: { id: gid("Product", index + 1), legacyId: String(index + 1), title: "Shirt", handle: "shirt", vendor: "Store", productType: "Tee" },
-      requiresShipping: true, weightGrams: 250, isGiftCard: false, discountable: true, collectionIds: [], scheduled: [],
+      taxable: true, requiresShipping: true, weightGrams: 250, isGiftCard: false, discountable: true, collectionIds: [], scheduled: [],
     },
   }));
   const priceLines = entries.map(({ line }) => ({ id: line.id, quantity: line.quantity, unitMinor: 500n }));

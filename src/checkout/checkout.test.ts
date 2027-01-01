@@ -242,8 +242,9 @@ describe("checkout", () => {
       }
     });
 
-    test("without a payment provider, completes a $0 gift-card cart end-to-end, asks for missing email on a covered cart, and returns 503 on unpaid carts", async () => {
-      const bare = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined }));
+    test("without a payment provider, GET renders a zero-side-effect review screen, POST confirms idempotently, and tampering/drift are rejected with zero debit", async () => {
+      const secret = "zero-due-checkout-test-secret-0123456789abcdef";
+      const bare = testApp(t.db, fakeDeps(stripe, { stripe: undefined, stripePublishableKey: undefined, statusLinkSecret: secret }));
       const cardCode = "DEMO-GIFT-CARD-2026";
       const issued = await withTx(t.db, async (tx) => issueGiftCard(tx, shop.orgId, {
         initialMinor: 10000, currency: "CAD",
@@ -282,10 +283,77 @@ describe("checkout", () => {
         },
       });
       assert.ok(zeroDue.cart, JSON.stringify(zeroDue.userErrors));
-      const res = await bare.request(`/checkouts/cn/${zeroDue.cart.credentials.token}?key=${zeroDue.cart.credentials.key}`);
+      const reviewPath = `/checkouts/cn/${zeroDue.cart.credentials.token}?key=${zeroDue.cart.credentials.key}`;
+
+      let actionPath = "";
+      let confirmToken = "";
+      for (let visit = 1; visit <= 3; visit++) {
+        const res = await bare.request(reviewPath);
+        assert.equal(res.status, 200, `GET #${visit} must render review screen`);
+        assert.equal(res.headers.get("cache-control"), "no-store");
+        assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+        assert.match(res.headers.get("content-security-policy") ?? "", /form-action 'self'/);
+        assert.deepEqual(res.headers.getSetCookie(), [], "GET review must never set checkout-done cookie");
+        const html = await res.text();
+        assert.match(html, /Review and place your order/);
+        assert.match(html, /Place order/);
+        assert.match(html, /demo@example\.com/);
+        assert.match(html, /150 Elgin St/);
+        assert.match(html, /SAVE10/);
+        assert.match(html, /Gift card ending in 2026/);
+        assert.match(html, /Due today/);
+        assert.match(html, /\$0\.00/);
+        actionPath = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html)?.[1] ?? "";
+        confirmToken = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+        assert.ok(actionPath.startsWith(`/checkouts/cn/${zeroDue.cart.credentials.token}/complete?key=`), actionPath);
+        assert.ok(confirmToken.length > 20);
+
+        const [cardRow] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
+        assert.equal(cardRow.balanceMinor, 10000n, `gift card untouched after GET #${visit}`);
+        const lvl = await levelOf(t.db, shop.orgId, shop.A.id);
+        assert.deepEqual([lvl.reserved, lvl.committed], [0, 0], `inventory untouched after GET #${visit}`);
+        assert.deepEqual(await checkoutsOf(zeroDue.cart.cart.id), [], `no checkout created on GET #${visit}`);
+        assert.equal((await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId))).length, 0, `no order on GET #${visit}`);
+      }
+
+      const crossOrigin = await bare.request(actionPath, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://evil.example" },
+        body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      });
+      assert.equal(crossOrigin.status, 403);
+      const noOrigin = await bare.request(actionPath, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      });
+      assert.equal(noOrigin.status, 403);
+
+      const tampered = await bare.request(actionPath, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: `${confirmToken.slice(0, -2)}xx`, shipping_rate: "standard", shipping_rates: "g1:r1" }).toString(),
+      });
+      assert.equal(tampered.status, 403);
+      const tamperedHtml = await tampered.text();
+      assert.match(tamperedHtml, /shipping_rate=standard&amp;shipping_rates=g1%3Ar1/);
+      assert.equal((await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId))).length, 0);
+
+      const submit = () => bare.request(actionPath, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      });
+      const res = await submit();
       assert.equal(res.status, 303);
       const location = res.headers.get("location")!;
       assert.match(location, /\/orders\/thanks\?session_id=free_/);
+      assert.ok(res.headers.getSetCookie().some((cookie) => cookie.startsWith(`cm_checkout_done_${zeroDue.cart!.cart.id}=`)));
+
+      const repeat = await submit();
+      assert.equal(repeat.status, 303);
+      assert.equal(repeat.headers.get("location"), location);
+
       const thanksUrl = new URL(location);
       const thanksRes = await bare.request(thanksUrl.pathname + thanksUrl.search);
       assert.equal(thanksRes.status, 200);
@@ -299,16 +367,105 @@ describe("checkout", () => {
       assert.equal(statusBody.state, "ready");
       assert.equal(typeof statusBody.orderNumber, "number");
 
-      const [order] = await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
-      assert.ok(order);
+      const allOrders = await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
+      assert.equal(allOrders.length, 1);
+      const [order] = allOrders;
       assert.equal(order.financialStatus, "paid");
       assert.equal(order.totalMinor, 2300n);
       assert.equal(order.capturedMinor, 2300n);
       assert.equal(order.holdReason, null);
       const [cardRow] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
       assert.equal(cardRow.balanceMinor, 7700n);
+      const lvlAfter = await levelOf(t.db, shop.orgId, shop.A.id);
+      assert.deepEqual([lvlAfter.reserved, lvlAfter.committed], [0, 1]);
       const txns = await t.db.select().from(paymentTransactions).where(and(eq(paymentTransactions.orgId, shop.orgId), eq(paymentTransactions.orderId, order.id)));
       assert.deepEqual(txns.map((row) => [row.provider, row.kind, row.amountMinor]), [["gift_card", "sale", 2300n]]);
+      assert.deepEqual(await checkInvariants(t.pool), []);
+    });
+
+    test("with Stripe configured, $0 and 100%-gift-card checkouts also review on GET without side effects, reject drift, and confirm via POST without Stripe", async () => {
+      const secret = "stripe-zero-due-test-secret-0123456789abcdef";
+      const withStripe = testApp(t.db, fakeDeps(stripe, { statusLinkSecret: secret }));
+      const cardCode = "STRIPE-GIFT-CARD-2026";
+      const issued = await withTx(t.db, async (tx) => issueGiftCard(tx, shop.orgId, {
+        initialMinor: 10000, currency: "CAD",
+        codeSha256: createHash("sha256").update("STRIPEGIFTCARD2026", "utf8").digest("hex"),
+        lastCharacters: "2026", expiresAt: null, note: "stripe mode gift test",
+      }, "seed", randomUUIDv7()), { orgId: shop.orgId });
+
+      const buyer = {
+        email: "stripe-zero@example.com",
+        countryCode: "CA",
+        deliveryAddressPreferences: [{
+          deliveryAddress: { firstName: "Ada", lastName: "Lovelace", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" },
+        }],
+      };
+      const made = await writeCart(shop.ctx, {
+        kind: "create",
+        input: { lines: [{ merchandiseId: shop.B.gid, quantity: 1 }], giftCardCodes: [cardCode], buyerIdentity: buyer },
+      });
+      assert.ok(made.cart);
+      const { token, key } = made.cart.credentials;
+      const review1 = await withStripe.request(`/checkouts/cn/${token}?key=${key}`);
+      assert.equal(review1.status, 200);
+      assert.equal(stripe.sessions.size, 0, "GET review must never create a Stripe session");
+      const html1 = await review1.text();
+      const action1 = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html1)?.[1]!;
+      const token1 = /name="confirm_token" value="([^"]+)"/.exec(html1)?.[1]!;
+      assert.ok(action1 && token1);
+
+      const gid = `gid://shopify/Cart/${token}?key=${key}`;
+      await writeCart(shop.ctx, { kind: "add", lines: [{ merchandiseId: shop.B.gid, quantity: 1 }] }, gid);
+      const stalePost = await withStripe.request(action1, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: token1, shipping_rate: "standard", shipping_rates: "g1:r1" }).toString(),
+      });
+      assert.equal(stalePost.status, 409);
+      const staleHtml = await stalePost.text();
+      assert.match(staleHtml, /details changed/i);
+      assert.match(staleHtml, /shipping_rate=standard&amp;shipping_rates=g1%3Ar1/);
+      const [cardStillFull] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
+      assert.equal(cardStillFull.balanceMinor, 10000n, "drift refusal must not debit gift card");
+      assert.equal((await levelOf(t.db, shop.orgId, shop.B.id)).reserved, 0);
+
+      const review2 = await withStripe.request(`/checkouts/cn/${token}?key=${key}`);
+      assert.equal(review2.status, 200);
+      const token2 = /name="confirm_token" value="([^"]+)"/.exec(await review2.text())?.[1]!;
+      await t.pool.query("update base.cm__variants set price_minor = 1200 where org_id = $1 and id = $2", [shop.orgId, shop.B.id]);
+      const priceDriftPost = await withStripe.request(action1, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: token2 }).toString(),
+      });
+      assert.equal(priceDriftPost.status, 409);
+      const [cardStillFull2] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
+      assert.equal(cardStillFull2.balanceMinor, 10000n);
+
+      const review3 = await withStripe.request(`/checkouts/cn/${token}?key=${key}`);
+      assert.equal(review3.status, 200);
+      const token3 = /name="confirm_token" value="([^"]+)"/.exec(await review3.text())?.[1]!;
+      const [p1, p2] = await Promise.all([
+        withStripe.request(action1, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+          body: new URLSearchParams({ confirm_token: token3 }).toString(),
+        }),
+        withStripe.request(action1, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+          body: new URLSearchParams({ confirm_token: token3 }).toString(),
+        }),
+      ]);
+      assert.equal(p1.status, 303);
+      assert.equal(p2.status, 303);
+      assert.equal(p1.headers.get("location"), p2.headers.get("location"));
+      assert.equal(stripe.sessions.size, 0, "zero Stripe sessions created for 100% gift card order");
+      const allOrders = await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId));
+      assert.equal(allOrders.length, 1);
+      assert.equal(allOrders[0].totalMinor, 2900n);
+      const [cardAfter] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
+      assert.equal(cardAfter.balanceMinor, 7100n);
       assert.deepEqual(await checkInvariants(t.pool), []);
     });
 

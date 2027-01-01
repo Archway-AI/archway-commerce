@@ -138,7 +138,7 @@ Each number below lists its hardware, the run count and a command to reproduce i
 | --- | --- | --- | --- |
 | `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | 37.5 s | 1 | Apple Silicon, `v0.1.0-beta.6`, cold `linux/arm64` GHCR app and admin pull, **warm local `postgres:18` image**, empty volume through migrations, RLS, `mock.shop` seed, `runtime-proof.ts`, and owner key mint |
 | Database-only fresh bootstrap (`bootstrapRuntimeDatabase`) | 13.4 s | 1 | 8-vCPU Linux 6.12 x86_64, local PostgreSQL 18.7 under concurrent test load; core and loyalty migrations, forced RLS activation, and runtime role setup (excludes image pull, seed, and app start) |
-| Live full-loop tour (`node examples/tour.ts`) | 0.73 s | 1 | Apple Silicon, Docker Desktop; Discovery, `/ready`, Storefront catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `$0` hosted checkout redirect to `/orders/thanks`, and Admin GraphQL order read |
+| Live full-loop tour (`node examples/tour.ts --strict`) | Median 0.38 s, range 0.34 to 0.51 s (0.72 s first cold run) | 5 | 12-core Apple Silicon, Node.js `v26.14.0`, host engine with PostgreSQL 18 forced tenant RLS; discovery, `/ready`, Storefront catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `GET` zero-due review, explicit `POST` confirmation to `/orders/thanks`, and Admin GraphQL `PAID` order read (5 of 5 passing, bound by sequential HTTP and PostgreSQL round trips plus Node process startup) |
 | Engine image size | 347 MB on disk, 81.7 MB compressed content | 1 | Multi-stage build, `node:26-alpine` runtime stage (`Dockerfile`) |
 | Admin image size | 308 MB on disk, 74.7 MB compressed content | 1 | Multi-stage build, `node:26-alpine` runtime stage (`apps/admin/Dockerfile`) |
 | Engine container cold module import | Median 992.5 ms, range 882.0 to 1,178.9 ms | 5 | Apple Silicon, Docker Desktop. No Admin GraphQL schema load and no Wasm compilation at import |
@@ -174,7 +174,7 @@ Live full-loop tour against the running quickstart stack:
 
 ```sh
 export ARCHWAY_OWNER_KEY=<cmk_... printed by quickstart>
-time node examples/tour.ts
+time node examples/tour.ts --strict
 ```
 
 Image sizes after a local build:

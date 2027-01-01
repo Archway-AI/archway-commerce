@@ -31,12 +31,27 @@ const NOT_TOOLS = new Set(["manifest_actions"]);
 const text = (value: unknown): ToolResult["content"] => [{ type: "text", text: JSON.stringify(value, null, 2) }];
 const failure = (value: unknown): ToolResult => ({ content: text(value), isError: true });
 
+/** What the engine accepts as an Idempotency-Key (src/governance/http.ts). */
+const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,200}$/;
+const RESERVED_PREFIX = "module-event:";
+const IDEMPOTENCY_KEY_RULE = "Required. A stable key for this one intent, 1 to 200 printable ASCII characters without spaces, such as refund-order-1042-damaged. "
+  + "Make it once, before the first attempt, and send the same key on every retry: if a call times out or its answer is lost, the retry converges on the first action or proposal instead of running it twice. Use a new key only for a new intent.";
+
+function keyProblem(key: unknown): string | null {
+  if (key === undefined || key === null || (typeof key === "string" && !key.trim())) {
+    return "idempotencyKey is required on every write. Pass a stable key made once per intent and reuse it on retries, so a retry after a timeout or lost answer converges on one action or proposal.";
+  }
+  if (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key)) return "idempotencyKey must be 1 to 200 printable ASCII characters without spaces";
+  if (key.startsWith(RESERVED_PREFIX)) return `idempotencyKey must not begin with ${RESERVED_PREFIX}, which the engine reserves`;
+  return null;
+}
+
 /** The write input schema, with what the engine works out itself no longer asked of the caller. */
 function relaxed(schema: Schema): Schema {
   const { $schema: _s, ...rest } = schema as Schema & { $schema?: string };
   const properties = Object.fromEntries(Object.entries(rest.properties ?? {}).map(([k, v]) => [k, DERIVED.includes(k) ? { ...v, description: `${(v.description as string | undefined) ?? "Minor units"}. Optional: the engine reads the stored price itself.` } : v]));
-  properties.idempotencyKey = { type: "string", minLength: 1, maxLength: 200, description: "Optional. Send the same key to retry a call that may not have arrived: the engine answers with the first result instead of running it twice. Without it every call is its own." };
-  return { ...rest, properties, required: (rest.required ?? []).filter((k) => !DERIVED.includes(k)), additionalProperties: false };
+  properties.idempotencyKey = { type: "string", minLength: 1, maxLength: 200, pattern: IDEMPOTENCY_KEY.source, description: IDEMPOTENCY_KEY_RULE };
+  return { ...rest, properties, required: [...(rest.required ?? []).filter((k) => !DERIVED.includes(k)), "idempotencyKey"], additionalProperties: false };
 }
 
 const DESTRUCTIVE = /\.(delete|redact|unsubscribe)$/;
@@ -47,7 +62,7 @@ function describeWrite(w: OperatorManifest["writes"][number]): string {
     : w.agent_outcome === "is proposed: it waits for a person to approve it" ? "By default this is proposed and waits for a person to approve it."
       : "By default this runs and the person the agent acts for is told.";
   const size = w.over ? ` Above ${w.over.above}${w.over.measured ? ` (${w.over.measured})` : ""} it waits for a person.` : "";
-  return `${w.summary} ${rule}${size} The answer names the receipt id, or the pending approval to poll with commerce_approval_status.`;
+  return `${w.summary} ${rule}${size} Requires idempotencyKey: reuse it on retries. The answer names the receipt id, or the pending approval to poll with commerce_approval_status.`;
 }
 
 export type Built = { tools: Tool[]; byName: Map<string, Tool> };
@@ -69,11 +84,13 @@ function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool 
   const schema = relaxed(w.inputSchema);
   return {
     name: w.tool, description: describeWrite(w), inputSchema: schema,
-    annotations: { title: w.action, readOnlyHint: false, destructiveHint: w.moves_money || DESTRUCTIVE.test(w.action), idempotentHint: false, openWorldHint: false },
+    annotations: { title: w.action, readOnlyHint: false, destructiveHint: w.moves_money || DESTRUCTIVE.test(w.action), idempotentHint: true, openWorldHint: false },
     async run(args) {
+      const missingKey = keyProblem(args.idempotencyKey);
+      if (missingKey) return failure({ outcome: "invalid_input", action: w.action, problems: [missingKey], sent: false });
       const bad = [...problems(schema, args), ...uuidProblems(schema, args)];
       if (bad.length) return failure({ outcome: "invalid_input", action: w.action, problems: bad, sent: false });
-      const { idempotencyKey, ...input } = args as Args & { idempotencyKey?: string };
+      const { idempotencyKey, ...input } = args as Args & { idempotencyKey: string };
       let call;
       try { call = writeRequest(w, input); } catch (e) {
         if (e instanceof ArgumentError) return failure({ outcome: "invalid_input", action: w.action, problems: [e.message], sent: false });
@@ -82,15 +99,19 @@ function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool 
       let answer: EngineAnswer;
       try {
         answer = await engine.call({ ...call, headers: w.moves_money ? { "x-archway-approval": "required" } : undefined, idempotencyKey });
-      } catch (e) { return unreachable(e); }
+      } catch (e) { return unreachable(e, idempotencyKey); }
       return answered(engine, w.action, answer);
     },
   };
 }
 
-function unreachable(e: unknown): ToolResult {
-  if (e instanceof EngineUnreachable) return failure({ outcome: "engine_unreachable", message: e.message });
-  throw e;
+function unreachable(e: unknown, idempotencyKey?: string): ToolResult {
+  if (!(e instanceof EngineUnreachable)) throw e;
+  if (idempotencyKey === undefined) return failure({ outcome: "engine_unreachable", message: e.message });
+  return failure({
+    outcome: "engine_unreachable", message: e.message, idempotencyKey,
+    next: "The write may or may not have reached the engine. Retry this call with the same idempotencyKey: the engine answers with the first result instead of acting twice. Do not make a new key for this intent.",
+  });
 }
 
 function answered(engine: Engine, action: string, a: EngineAnswer): ToolResult {

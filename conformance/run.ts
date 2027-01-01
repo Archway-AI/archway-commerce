@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { CONFORMANCE_MARKETS, expectedInMarket } from "./lib/country.ts";
 import { firstDiff, firstShapeDiff, show } from "./lib/diff.ts";
 import { restoreSourceImageUrls } from "./lib/image-urls.ts";
+import { conclude, makeEvidence, oracleState, parseFlags } from "./lib/evidence.ts";
 import { listConformanceFixtures } from "./lib/oracle.ts";
 import { POLICY_ALLOWANCE_FILES, POLICY_ALLOWANCE_REASONS, withPolicyBodyAllowance } from "./lib/policy-allowance.ts";
 import { atSupportedVersion } from "../src/http/api-version.ts";
@@ -81,7 +82,13 @@ function withoutMockShopGaps(want: unknown, got: unknown): [unknown, unknown] {
 }
 const shapeOnlyReason = (file: string, f: Fixture) => MOCK_SHOP_SHAPE_ONLY.map((rule) => rule(file, f)).find(Boolean);
 
-const requireOracle = process.argv.includes("--require-oracle");
+// --require-oracle: the release gate. Exit 1 unless the external oracle holds fixtures; --report <file> writes the run's evidence as JSON.
+const flags = parseFlags(process.argv.slice(2));
+const oracle = oracleState("conformance/fixtures");
+if (flags.requireOracle && oracle.count === 0) {
+  console.error(`ERROR: external oracle fixtures missing: ${oracle.problem}`);
+  process.exit(conclude(makeEvidence("storefront", { passed: 0, failed: 0 }, oracle.problem), flags, true));
+}
 const entries = listConformanceFixtures(fileURLToPath(dir), "conformance/fixtures");
 const entryByFile = new Map(entries.map((e) => [e.file, e.fullPath]));
 const files = entries.map((e) => e.file);
@@ -158,15 +165,11 @@ for (const file of files) {
 }
 if (ran === 0) {
   const msg = "0 recorded non-cart Storefront fixtures present (set ARCHWAY_ORACLE_DIR to run private oracle suite)";
-  if (requireOracle) {
-    console.error(`ERROR: ${msg}`);
-    process.exit(1);
-  }
-  console.log(`SKIP: ${msg}`);
-  process.exit(0);
+  console.log(`SKIPPED: ${msg}`);
+  process.exit(conclude(makeEvidence("storefront", { passed: 0, failed: 0 }, msg), flags, flags.requireOracle));
 }
 for (const [reason, n] of shapeReasons) console.log(`shape-only (${n}): ${reason}`);
 for (const reason of policyReasons) console.log(`policy-body allowance (getShopPolicies, owner ruling 12 Dec): ${POLICY_ALLOWANCE_REASONS[reason]}`);
 if (country) console.log(`\ncountry ${country}: every price is in ${marketCurrency}`);
 console.log(`\n${ran - failed} passed, ${failed} failed, ${ran} non-cart fixtures against ${base} (${restored} Cloudinary image URLs mapped back to their source URL)`);
-process.exit(failed ? 1 : 0);
+process.exit(conclude(makeEvidence("storefront", { passed: ran - failed, failed }, null), flags));

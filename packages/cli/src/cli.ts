@@ -5,15 +5,10 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { API_VERSION } from "../../../src/http/api-version.ts";
 import { formatInspection, inspectSource } from "./app-inspect.ts";
-import { coverageTable, loadAdminSchema, WRITE_TOKEN_GUIDANCE, writeAccessSummary } from "./coverage.ts";
 import { doctor, formatChecks, httpUrl } from "./doctor.ts";
 import { CLIENTS, mcpConfig } from "./mcp-config.ts";
 import type { Client } from "./mcp-config.ts";
-import { scanApp } from "./scan.ts";
-import { buildPlan, TARGETS } from "./theme/mapper.ts";
 import type { Target } from "./theme/mapper.ts";
-import { commitWriteFiles, planFiles, preflightWriteFiles, scaffoldFiles } from "./theme/scaffold.ts";
-import { scanTheme } from "./theme/scanner.ts";
 
 const adaptUsage = "Usage: archway shopify adapt [app-dir] --api-base-url|--api-url <url> --org-id <uuid> [--output <path>] [--schema <path>]";
 const themeUsage = "Usage: archway shopify migrate-theme [theme-dir] --target <nextjs|hydrogen|astro> [--out <plan-dir>] [--scaffold <scaffold-dir>] [--api-base-url|--api-url <url>] [--org-id <uuid>]";
@@ -24,6 +19,19 @@ const DEMO_ORG_ID = "00000000-0000-4000-8000-000000000001";
 const defaultApiUrl = () => process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318";
 const defaultOrgId = () => process.env.ARCHWAY_ORG_ID ?? process.env.ARCHWAY_ADMIN_TOKEN_ORG ?? DEMO_ORG_ID;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+class MissingPackage extends Error {}
+
+/** Loads a command's modules on first use, so a missing optional package only stops the command that needs it. */
+async function load<T>(command: string, importer: () => Promise<T>): Promise<T> {
+  try {
+    return await importer();
+  } catch (e) {
+    const missing = (e as NodeJS.ErrnoException).code === "ERR_MODULE_NOT_FOUND" && /Cannot find package '([^']+)'/.exec((e as Error).message)?.[1];
+    if (missing) throw new MissingPackage(`archway ${command} requires the ${missing} package. Run pnpm install or install ${missing}.`);
+    throw e;
+  }
+}
 
 function writeConfig(path: string, config: object) {
   const json = JSON.stringify(config, null, 2) + "\n";
@@ -54,7 +62,7 @@ function apiBaseUrlOf(values: { "api-base-url"?: string; "api-url"?: string }): 
   return value === undefined ? undefined : httpUrl(value, flag);
 }
 
-function migrateTheme(argv: string[]) {
+async function migrateTheme(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
     options: {
@@ -67,6 +75,8 @@ function migrateTheme(argv: string[]) {
     return;
   }
   if (positionals.length > 1) throw new Error(themeUsage);
+  const [{ buildPlan, TARGETS }, { commitWriteFiles, planFiles, preflightWriteFiles, scaffoldFiles }, { scanTheme }] = await load("shopify migrate-theme", () =>
+    Promise.all([import("./theme/mapper.ts"), import("./theme/scaffold.ts"), import("./theme/scanner.ts")]));
   if (!TARGETS.includes(values.target as Target)) throw new Error("--target must be nextjs, hydrogen, or astro");
   const apiBaseUrl = apiBaseUrlOf(values) ?? null;
   const orgId = values["org-id"] === undefined ? null : orgIdOf(values["org-id"]);
@@ -89,7 +99,7 @@ function migrateTheme(argv: string[]) {
   ].join("\n"));
 }
 
-function adapt(argv: string[]) {
+async function adapt(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
     options: {
@@ -104,6 +114,8 @@ function adapt(argv: string[]) {
   if (positionals.length > 1) throw new Error(adaptUsage);
   const apiBaseUrl = apiBaseUrlOf(values) ?? httpUrl(undefined, "--api-base-url");
   const orgId = orgIdOf(values["org-id"]);
+  const { coverageTable, loadAdminSchema, WRITE_TOKEN_GUIDANCE, writeAccessSummary } = await load("shopify adapt", () => import("./coverage.ts"));
+  const { scanApp } = await load("shopify adapt", () => import("./scan.ts"));
   const dir = resolve(positionals[0] ?? ".");
   const output = values.output ? resolve(values.output) : join(dir, "archway.shopify.json");
   const scan = scanApp(dir);
@@ -189,7 +201,7 @@ async function main() {
 }
 
 main().catch((e: Error & { code?: string }) => {
-  if (e instanceof UsageError || !command) console.error(e.message);
+  if (e instanceof UsageError || e instanceof MissingPackage || !command) console.error(e.message);
   else console.error(`archway ${command.name}: ${e.code?.startsWith("ERR_PARSE_ARGS_") ? command.usage : e.message}`);
   process.exitCode = 1;
 });

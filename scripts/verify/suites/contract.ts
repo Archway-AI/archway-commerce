@@ -1,5 +1,7 @@
 // contract: every conformance:* script of package.json, against the real engine on this suite's database, for both seeded shops where the suite
 // takes a shop (STOREFRONT_TOKEN), as CI and VAL2 run them. Seeding loads the public mock.shop catalogue, so this suite needs the network.
+// The public reference suite (conformance/reference) needs neither database nor network. Without ARCHWAY_ORACLE_DIR the recorded
+// oracle runners report SKIPPED; the maintainer release gate is `node conformance/run.ts --require-oracle` (see conformance/COVERAGE.md).
 // Not included: conformance/cart/flow.ts (no package.json script; CI runs it on its own database and server).
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
@@ -44,6 +46,7 @@ export const contract: Suite = {
     ]);
     return [
       resetDatabase(ctx),
+      { kind: "run", name: "public reference conformance (no database)", command: ["node", "conformance/reference/run.ts", "--report", join(ctx.out, "reference-conformance.json")] },
       { kind: "run", name: "seed shop A (mock.shop)", command: ["node", "scripts/seed-mockshop.ts"], env: withMain, gate: true, timeoutMs: 10 * 60_000 },
       { kind: "run", name: "seed shop B (mock.shop, --second-shop)", command: ["node", "scripts/seed-mockshop.ts", "--second-shop"], env: withMain, gate: true, timeoutMs: 10 * 60_000 },
       { kind: "run", name: "register the dev customer-account client", command: ["node", "scripts/seed-customer-account.ts"], env: withMain, gate: true },

@@ -401,17 +401,22 @@ export class FakeStripe implements StripePort {
     const behaviours = new Set([...params.line_items!, ...(params.shipping_cost ? [params.shipping_cost] : [])].map((l) => l.tax_behavior ?? "exclusive"));
     if (behaviours.size > 1) throw new Error("FakeStripe models one tax_behavior per calculation");
     const inclusive = behaviours.has("inclusive");
-    const net = params.line_items!.reduce((sum, l) => sum + l.amount, 0) + (params.shipping_cost?.amount ?? 0);
-    const tax = this.taxRateBps === null ? this.taxAmount : Math.round(net * this.taxRateBps / (inclusive ? 10_000 + this.taxRateBps : 10_000));
+    const isExemptLine = (l: { tax_code?: string }) => l.tax_code === "txcd_00000000";
+    const net = params.line_items!.reduce((sum, l) => sum + (isExemptLine(l) ? 0 : l.amount), 0) + (params.shipping_cost?.amount ?? 0);
+    const totalAmount = params.line_items!.reduce((sum, l) => sum + l.amount, 0) + (params.shipping_cost?.amount ?? 0);
+    const tax = this.taxRateBps === null
+      ? (net === 0 && params.line_items!.some(isExemptLine) ? 0 : this.taxAmount)
+      : Math.round(net * this.taxRateBps / (inclusive ? 10_000 + this.taxRateBps : 10_000));
     let subtotal = 0;
     const lineTaxes = Object.fromEntries(params.line_items!.map(line => {
+      if (isExemptLine(line)) return [line.reference, 0];
       const start = subtotal;
       subtotal += line.amount;
       const share = net ? Math.round(tax * subtotal / net) - Math.round(tax * start / net) : 0;
       return [line.reference, share];
     }));
     const id = key?.startsWith("taxcalc-") ? `taxcalc_${key}` : "taxcalc_test";
-    const gross = inclusive ? net : net + tax;
+    const gross = inclusive ? totalAmount : totalAmount + tax;
     this.quoted.set(id, { gross, tax });
     if (id !== "taxcalc_test") this.calculationLines.set(id, new Map(params.line_items!.map((line) => [line.reference!, { amount: line.amount, tax: lineTaxes[line.reference!] }])));
     return { lineTaxes, id, amount_total: gross, ...(inclusive ? { tax_amount_inclusive: tax } : {}) };

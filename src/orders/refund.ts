@@ -995,12 +995,20 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
     let gateway: PaymentGatewayPort | undefined;
     if (locked && isGatewayOrder(locked)) {
       gateway = await resolveRefundGateway(tx, db, orgId, locked, registry);
-    } else if (locked) {
+    } else if (locked && locked.paymentProvider === "stripe") {
       if (!stripe) throw new RefundError(409, "Original payment account unavailable");
+      await assertStripeRoute(tx, orgId, locked);
+    } else if (locked && (locked.providerAccountId || locked.merchantAccountId)) {
       await assertStripeRoute(tx, orgId, locked);
     }
     const stored = locked && await readPlan(tx, locked, requestId);
-    if (stored) return { plan: stored, resumed: true, gateway };
+    if (stored) {
+      if (!gateway && stored.stripeMinor > 0n) {
+        if (!stripe) throw new RefundError(409, "Original payment account unavailable");
+        await assertStripeRoute(tx, orgId, locked);
+      }
+      return { plan: stored, resumed: true, gateway };
+    }
     if ((!mayReadPersonalData || onGraphql) && input.transactions?.some((t) => t.gateway !== undefined || t.parentId !== undefined)) {
       await refuseReplacementCard(tx, orgId, input, mayReadPersonalData, onGraphql, requestId);
     }
@@ -1025,6 +1033,10 @@ async function commitPlan(db: Db, orgId: string, requestId: string, input: Refun
       ? await placeUnusableShare(tx, order, unusable, afterStoreCredit)
       : { toStripe: afterStoreCredit, rest: 0n };
     if (replacementAmount > 0n && (!mayReadPersonalData || onGraphql)) throw replacementRefusal(mayReadPersonalData, onGraphql, orgId, input);
+    if (!gateway && remaining > 0n) {
+      if (!stripe) throw new RefundError(409, "Original payment account unavailable");
+      await assertStripeRoute(tx, orgId, locked);
+    }
     const stripeLegs = remaining > 0n ? await allocateOrderRefund(tx, order, remaining, returned) : { legs: [], rest: 0n };
     if (remaining > 0n && !stripeLegs.legs.length) {
       if (storeCreditRoom && !storeCreditRoom.usable) {

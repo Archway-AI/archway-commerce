@@ -9,13 +9,15 @@ paths = [
   '''^scripts/verify/round2-p2\.test\.ts$''',
   '''^scripts/verify/round2-p3\.test\.ts$''',
   '''^scripts/verify/safety\.test\.ts$''',
+  '''^scripts/verify/stripe-sandbox-harness\.test\.ts$''',
+  '''^scripts/verify/suites/suites\.test\.ts$''',
   '''^scripts/verify/verdict\.test\.ts$''',
   '''^src/checkout/environment\.test\.ts$''',
 ]
 condition = "AND"
 regexTarget = "match"
 regexes = [
-  '''^(sk|rk)_live_FAKE0000000000000000(["`]|\\n)$''',
+  '''^(sk|rk)_(live|test)_FAKE0000000000000000(["`]|\\n)$''',
   '''^sk_test_51Abcdefghijklmnop"$''',
   '''^sk_live_SECRETVALUE"$''',
 ]
@@ -25,6 +27,7 @@ description = "Synthetic test literals matched by generic-api-key"
 targetRules = ["generic-api-key"]
 paths = [
   '''^apps/admin/tests/unit/held-request\.test\.ts$''',
+  '''^packages/mcp/src/idempotency\.test\.ts$''',
   '''^scripts/lib/migrate\.test\.ts$''',
   '''^src/checkout/agent-capability\.test\.ts$''',
   '''^src/checkout/p2b3\.test\.ts$''',
@@ -35,6 +38,7 @@ paths = [
   '''^src/ops/hardening\.test\.ts$''',
   '''^src/ops/hygiene\.test\.ts$''',
   '''^src/payments/p3b-adyen\.test\.ts$''',
+  '''^src/payments/paypal-adapters\.test\.ts$''',
   '''^src/serverevents/serverevents\.test\.ts$''',
   '''^src/shop/settings-reads\.test\.ts$''',
 ]
@@ -42,6 +46,8 @@ condition = "AND"
 regexTarget = "match"
 regexes = [
   '''^key: "ui-refund-o1-abc"$''',
+  '''^key: "ship-addr2-mismatch"$''',
+  '''^(?:first\.)?idempotencyKey(?:: |, )"refund-order-1042-damaged"$''',
   '''^0026_key_scopes\.sql", "0027_gov_key_principal\.sql"$''',
   '''^SECRET = "pi_3Qx_secret_TOPSECRET"$''',
   '''^clientSecret: "pi_123_secret_456"$''',

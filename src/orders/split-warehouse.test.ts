@@ -308,7 +308,16 @@ describe("an order in two shipments", () => {
     const cart = await newCart(w.shop, [{ variant: w.shop.B, quantity: 1 }, { variant: vase, quantity: 1 }], ["FREE", "SHIPZERO"], "free-split@example.com", {
       firstName: "Ada", lastName: "Lovelace", address1: "1 Main St", city: "Toronto", country: "CA", province: "ON", zip: "M5V 1A1",
     });
-    const res = await w.app.request(`/checkout/${cart.token}?key=${cart.key}`);
+    const review = await w.app.request(`/checkout/${cart.token}?key=${cart.key}`);
+    assert.equal(review.status, 200, await review.clone().text());
+    const reviewHtml = await review.text();
+    const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(reviewHtml)?.[1] ?? "";
+    const res = await w.app.request(action, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+      body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+    });
     assert.equal(res.status, 303, await res.clone().text());
     const where = res.headers.get("location")!;
     assert.match(where, /\/orders\/thanks\?session_id=free_/);

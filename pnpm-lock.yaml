@@ -370,7 +370,20 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
-  packages/cli: {}
+  packages/cli:
+    dependencies:
+      '@babel/parser':
+        specifier: ^8.1.9
+        version: 8.1.9
+      graphql:
+        specifier: 17.0.2
+        version: 17.0.2
+      liquidjs:
+        specifier: 10.31.0
+        version: 10.31.0
+      smol-toml:
+        specifier: ^1.9.1
+        version: 1.9.1
 
   packages/content-studio: {}
 

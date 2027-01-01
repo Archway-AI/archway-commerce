@@ -2,25 +2,44 @@
 
 ## Adapter verification status
 
-**Phase 1 launch scope:** **Stripe, Stripe Tax, PayPal Complete Payments, and Braintree** are enabled by default. All other payment, tax, landed-cost, and fraud BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Zonos DDP, Signifyd v3, and NoFraud) are **gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`** until live vendor sandbox traces are completed.
-
-| Verification | Adapters |
-| --- | --- |
-| Phase 1 default (live sandbox verified / primary focus) | Stripe, Stripe Tax, PayPal Complete Payments (including governed refunds and persistent operations), Braintree (core card payments, vault, capture, void, refund and webhooks) |
-| Experimental BYOK preview, gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1` (contract/fake-server tested, sandbox traces pending) | Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd v3, NoFraud, Zonos DDP |
-| Shipping aggregators and fulfillment adapters (BYOK preview; contract/fake-server tested, merchant sandbox verification pending) | Live rates, labels, and tracking: EasyPost (also powers managed Archway Shipping), ShipEngine, and manual shop zones/rates (`shipping.rateProvider = "none"`). Fulfillment and 3PL sync: ShipStation (V1), ShipBob, and manual/stub fulfillment. Shippo is not implemented. |
+Stripe, Stripe Tax, PayPal Complete Payments and Braintree ship without the experimental flag. Configure each shop separately. Check the run report for executed sandbox tests.
 
 ### Phase 1 payment feature matrix
 
-`src/checkout/start.ts` gates which checkout features each Phase 1 payment provider accepts:
-
-| Provider | Supported in Phase 1 | Current limits |
+| Provider | Phase 1 checkout and operations | Limits |
 | --- | --- | --- |
-| Stripe | Full checkout flow: Stripe Tax, gift cards, store credit, subscriptions and selling plans, pre-order deposits and deferred balances, multi-currency, 3DS/SCA, Elements and hosted checkout, and Stripe Connect. | None of the fixed-price limits below apply. |
-| PayPal Complete Payments | Fixed-price checkouts (shippable carts require a delivery address before payment), governed refunds, and persistent operations (`cm__provider_operations`). | Requires `taxProvider = "none"`, no gift cards, no store credit, no subscriptions or selling plans, no pre-order deferred balances, and no agent checkouts. |
-| Braintree | Fixed-price checkouts (shippable carts require a delivery address before payment), card payments, vault, capture, void, governed refunds, and webhooks. | Same fixed-price limits as PayPal (no Stripe Tax or external tax providers, no gift cards, no store credit, no subscriptions or selling plans, no pre-order deferred balances, and no agent checkouts). Card checkouts are restricted to non-SCA US and CA markets (`embeddedMarket` in `src/checkout/start.ts`) until Braintree 3DS2 linkage is proven (`threeDSecureLinkageProven` is `false` in `src/payments/braintree-sdk.ts`). |
+| Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. No tax-inclusive agent checkouts with calculated tax. |
+| PayPal Complete Payments | Fixed-price checkout with a validated shipping address for physical goods, capture, partial refunds and recovery of pending refunds as they settle | No calculated tax (including Stripe Tax), gift cards, store credit, selling plans, subscriptions, preorders or agent checkout. |
+| Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage, both shop and destination must be in the US or Canada. |
 
-Run `pnpm verify:sandboxes` to check local settings. Add `--check` for read-only requests. Use sandbox accounts only. Anrok, Signifyd and NoFraud report reachability only. A successful request does not verify a payment flow.
+The [12 checkout currencies](../src/money/currencies.ts) are CAD, USD, EUR, GBP, AUD, MXN, BRL, CHF, PLN, SEK, NOK and DKK. Individual accounts and payment methods can narrow this list.
+
+Merchant Admin displays this matrix and the 12 supported currencies under **Settings > Payments**:
+
+[![Merchant Admin Provider capabilities matrix](assets/admin-payments-capabilities.png)](assets/admin-payments-capabilities.png)
+
+Check the [checkout rules](../src/checkout/start.ts) before testing. PayPal and Braintree require `taxProvider = "none"` and a street, city and country for shippable carts. The [Braintree SDK](../src/payments/braintree-sdk.ts) reports `threeDSecureLinkageProven: false`. Do not treat a client nonce as proof of authentication.
+
+Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd, NoFraud and Zonos require `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`. These previews have contract or fake-server tests and need vendor traces. Shipping and fulfillment previews include EasyPost, ShipEngine, ShipStation V1 and ShipBob. Shippo is unavailable.
+
+### What each check proves
+
+| Check | Evidence | What remains |
+| --- | --- | --- |
+| [Connectivity](../scripts/verify-vendor-sandboxes.ts) | `pnpm verify:sandboxes` inspects configuration locally. `--check` probes sandbox endpoints. `--deep` adds adapter reads or test calls without creating charges, labels or orders. | Anrok, Signifyd and NoFraud can report reachability alone. Exercise each transaction separately. |
+| Local simulation | `pnpm verify money` runs database tests, the 21-scenario simulated provider matrix, money properties, and seeded invariants. The matrix covers 20 offline scenarios and one PostgreSQL Stripe Tax reversal. See [verification evidence](verification-evidence.md) for exact commands and counts. [PayPal](../src/payments/paypal-webhooks.test.ts) and [Braintree](../src/payments/p3a-braintree.test.ts) tests exercise local contracts. | Verify redirects, signatures and settlement against the vendor. |
+| [Stripe test mode](../scripts/verify/suites/stripe-sandbox.ts) | `pnpm verify stripe-sandbox` runs all nine L4 scenarios (checkout, Apple Pay domain route, webhooks, edits and refunds, disputes, subscriptions, tax refund, recovery and gift cards) once `STRIPE_SECRET_KEY=sk_test_...` is set, tagging every Stripe object with `archway_validation=<runid>`. | Requires a Stripe test key and network access. Count only executed passes in `VERDICT.json` and `REPORT.md`. |
+| [Live vendor sandboxes](#pre-live-sandbox-matrix) | Use test accounts to run the lifecycle below. Record redacted operation IDs, events, order state and amounts for each provider. | Record skips and manual checks separately. Production requires separate approval. |
+
+### Recover uncertain payments
+
+Keep the original operation key. Compare the provider payment ID, currency and amount with the immutable payment snapshot before retrying. Check the [replay worker](../src/ops/provider-replay-worker.ts) and the order before starting another charge.
+
+- **Stripe**. Replay the signed event or recover the session through the checkout sweep. Check that replay leaves one order and the expected payment and outbox records.
+- **PayPal**. Inspect `cm__provider_operations`. A pending refund can settle asynchronously. The worker polls unresolved operations and applies successful or failed refund results. Investigate `conflict` and `manual_review` against the merchant account before taking further action.
+- **Braintree**. Compare the gateway transaction with the [poller](../src/payments/braintree-poller.ts) and [settlement handler](../src/payments/braintree-settlement.ts). Check for an existing void or refund after a timeout. Reconcile the final amount before retrying.
+
+### Shipping checks
 
 Only `pnpm verify:sandboxes` reads these shipping environment variables. Use a sandbox key starting with `TEST_` for `SHIPENGINE_API_KEY` or `SHIPSTATION_API_KEY` and an EasyPost test key for `EASYPOST_API_KEY`. ShipBob requires `SHIPBOB_ENVIRONMENT=sandbox` and `SHIPBOB_ACCESS_TOKEN`.
 
@@ -37,6 +56,7 @@ At runtime (`createShopApp`), the engine reads payment, tax, landed-cost, fraud,
 | Provider | CLI verifier / `settingsFromEnv()` variables | Runtime [shop settings](../src/shop/settings-registry.ts) |
 | --- | --- | --- |
 | Stripe | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PAYMENT_METHOD_CONFIGURATION`, `STRIPE_SETTLEMENT_CURRENCY` | `stripe.secretKey`, `stripe.publishableKey`, `stripe.webhookSecret`, `stripe.paymentMethodConfiguration`, `stripe.settlementCurrency` |
+| PayPal Complete Payments | `PAYPAL_ENVIRONMENT`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` | `paypal.environment`, `paypal.merchantId`, `paypal.clientId`, `paypal.clientSecret`, `paypal.webhookId` |
 | Braintree cards and vault | `BRAINTREE_ENVIRONMENT`, `BRAINTREE_MERCHANT_ID`, `BRAINTREE_MERCHANT_ACCOUNT_ID`, `BRAINTREE_PUBLIC_KEY`, `BRAINTREE_PRIVATE_KEY` | `braintree.environment`, `braintree.merchantId`, `braintree.merchantAccountId`, `braintree.publicKey`, `braintree.privateKey` |
 | PayPal Fastlane and Venmo v3 | Use Braintree credentials. Set `BRAINTREE_FASTLANE_ENABLED` and `BRAINTREE_FASTLANE_DOMAINS` for Fastlane and `BRAINTREE_VENMO_PROFILE_ID` for Venmo. | `braintree.fastlaneEnabled`, `braintree.fastlaneDomains`, `braintree.venmoProfileId` |
 | Adyen | `ADYEN_ENVIRONMENT`, `ADYEN_MERCHANT_ACCOUNT`, `ADYEN_CLIENT_KEY`, `ADYEN_API_KEY`, `ADYEN_HMAC_KEY`, `ADYEN_LIVE_PREFIX` (live only) | `adyen.environment`, `adyen.merchantAccount`, `adyen.clientKey`, `adyen.apiKey`, `adyen.hmacKey`, `adyen.livePrefix` |
@@ -63,7 +83,7 @@ Before changing fraud environments, finish pending reviews, select None and clea
 
 After a Signifyd team API key rotation, webhooks signed with the retired key return `401`, so use polling or the governed [fraud override route `POST /admin/v1/orgs/{orgId}/fraud-evaluations/{id}/override`](../src/fraud/p7b.test.ts) for in-flight evaluations.
 
-## Smart Multi-MID Routing and Acceptance (P8A)
+## Smart multi-MID routing and acceptance (P8A)
 
 Use a person credential for all four [routing routes](../src/payments/routing-admin.ts). Send an `Idempotency-Key` for each governed write.
 
@@ -80,7 +100,7 @@ Use a person credential for all four [routing routes](../src/payments/routing-ad
 4. Verify [failover](../src/checkout/routing-failover.test.ts) before session creation only. Card declines never trip the circuit breaker. An `unknown` outcome never cascades. Reconcile it with the original provider before any retry.
 5. Keep same-vault cascading for merchant-initiated transactions (MIT) disabled until Wave 3 V-A3 confirms compliance with network retry rules.
 
-## Tax-Inclusive Pricing (TAX-02 / P8B)
+## Tax-inclusive pricing (TAX-02 / P8B)
 
 Set the shop default with `prices_include_tax`. A market's `tax_inclusive` overrides it even when false. Check the immutable `taxes_included` snapshot on checkouts, orders, drafts and subscription contracts. Changing the default leaves existing snapshots intact.
 
@@ -104,9 +124,11 @@ For a refused DDP commit, have a person POST an empty object to `/admin/v1/orgs/
 | Check | Confirm in sandbox |
 | --- | --- |
 | Stripe | Exercise [alternative payment methods](../src/checkout/stripe-apms.test.ts) through redirect and return. Compare the [Stripe Tax quote](../src/tax/quote.test.ts) with the session and order. |
-| Braintree | Core card, vault, capture, void, refund and webhook checks passed sandbox rehearsal. Complete the [PayPal Fastlane](../src/checkout/braintree-fastlane.test.ts) and Venmo client checks on the shop domain. |
+| Stripe Tax | Mix taxable and non-taxable variants. Require `variants.taxable=false` to map to `txcd_00000000` in quotes and checkout. Refund each line and verify that reversals preserve the original tax allocation. |
+| PayPal Complete Payments | Validate the provided shipping address, capture once, then issue a partial refund. Check pending settlement, replay and recovery after a lost response. |
+| Braintree | Exercise card, vault, manual capture, void, refund, recovery and webhooks. Complete the [PayPal Fastlane](../src/checkout/braintree-fastlane.test.ts) and Venmo client checks on the shop domain. |
 | Adyen | Complete a Drop-in payment, verify notification HMAC, reject an altered delivery and reconcile a [refund](../src/payments/p3b-adyen.test.ts). |
-| Avalara and Anrok | For [each engine](../src/tax/p5-tax-providers.test.ts), quote and commit a sale, then issue a credit memo (`ReturnInvoice` / credit transaction) for a refund (committed-sale void is not implemented — refunds use credit memos only). Match the provider tax to the order and credit. |
+| Avalara and Anrok | For [each engine](../src/tax/p5-tax-providers.test.ts), quote and commit a sale, then issue a credit memo (`ReturnInvoice` / credit transaction) for a refund. Match the provider tax to the order and credit. |
 
 ### Wave 2
 

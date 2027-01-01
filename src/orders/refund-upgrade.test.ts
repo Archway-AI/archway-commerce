@@ -101,7 +101,7 @@ function quoteDb(edited: boolean, priorCount = 0, editedQuantity: number | null 
   ] : [merchandise];
   // A prepared statement (src/db/prepared.ts), here only the edits' Stripe payments (payment-intents.ts editPayments): this order has none.
   const _ = { session: { prepareQuery: () => ({ execute: async () => ({ rows: [] }) }) } };
-  return { _, select(projection: Record<string, unknown> = {}) { return { from(table: unknown) {
+  return { _, execute: async () => ({ rows: [] }), select(projection: Record<string, unknown> = {}) { return { from(table: unknown) {
     let rows: unknown[] = [];
     if (table === orders) rows = [order];
     else if (table === orderLines) rows = lines;
