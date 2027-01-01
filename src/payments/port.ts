@@ -29,7 +29,12 @@ export type Capability = Readonly<{
 export type Failure =
   | { kind: "decline"; code: "funds" | "authentication" | "expired" | "other"; final: boolean }
   | { kind: "retryable"; code: "timeout" | "rate" | "unavailable"; outcome: "unsent" | "unknown" }
-  | { kind: "provider"; code: "configuration" | "unsupported" | "invalid" | "conflict" | "saved_draft" | "malformed"; unknown: boolean };
+  | {
+    kind: "provider";
+    code: "configuration" | "unsupported" | "invalid" | "conflict" | "saved_draft" | "malformed";
+    unknown: boolean;
+    reason?: "shipping_address_mismatch" | "ambiguous_refund";
+  };
 export type Result<T> = Promise<{ ok: true; value: T } | { ok: false; error: Failure }>;
 export type PaymentState = "open" | "action" | "processing" | "authorized" | "paid" | "declined" | "expired" | "voided";
 export type Payment = {
@@ -45,11 +50,22 @@ export type Vault = {
   schemeRef: string | null; consentId: string;
 };
 export type Session = { id: string; clientRef: string; redirectUrl?: string };
+export type ShippingAddressInput = {
+  name?: string;
+  address1: string;
+  address2?: string;
+  city: string;
+  provinceCode?: string;
+  zip?: string;
+  countryCode: string;
+};
 export type Purchase = Write & {
   checkoutId: string; amount: Amount; method: string; capture: "auto" | "manual";
   returnUrl: string; consentId?: string; snapshotId: string;
   /** Provider method types excluded from this session at checkout. */
   blockedPaymentMethods?: readonly string[];
+  shippingRequired?: boolean;
+  shippingAddress?: ShippingAddressInput;
 };
 export type Refund = { id: string; paymentId: string; amount: Amount; status: "pending" | "succeeded" | "failed" };
 

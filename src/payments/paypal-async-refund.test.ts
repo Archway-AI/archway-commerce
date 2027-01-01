@@ -1,0 +1,587 @@
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID, randomUUIDv7 } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { and, eq, inArray } from "drizzle-orm";
+import { Hono } from "hono";
+import { checkoutDepsFor } from "../checkout/config.ts";
+import { newCart, seedShop, testApp } from "../checkout/test-support.ts";
+import { withOrg } from "../db/org-scope.ts";
+import { restrictedTestDatabase } from "../db/rls-test-support.ts";
+import {
+  orders,
+  paymentAccounts,
+  paymentSnapshots,
+  paymentTransactions,
+  products,
+  providerOperations,
+  refunds,
+  shops,
+  variants,
+} from "../db/schema.ts";
+import { seedKey, testKey } from "../governance/test-support.ts";
+import { drainProviderEvents, pollPayPalOperations } from "../ops/provider-replay-worker.ts";
+import { createApp } from "../server.ts";
+import { paymentsFromSettings } from "../shop/payments.ts";
+import { settingsFromEnv } from "../shop/settings.ts";
+import { registerPayPalWebhooks } from "../webhooks/paypal.ts";
+import { registerMerchantAccount } from "./accounts.ts";
+import { FakePayPal, fakePayPalSignature } from "./fake-paypal.ts";
+import {
+  createPayPalGateway,
+  paypalResponseSnapshotId,
+  paypalSettlementSnapshotId,
+} from "./paypal-adapter.ts";
+import { PayPalClient } from "./paypal-client.ts";
+import type { Purchase } from "./port.ts";
+
+const call = { timeoutMs: 2_000, retries: 0 } as const;
+
+async function paypalRefundFixture(t: TestContext, tag: string) {
+  const { admin: { pool, db: adminDb }, app: { db: appDb } } = await restrictedTestDatabase(t, tag);
+  const previousSecret = process.env.ARCHWAY_SECRETS_KEY;
+  process.env.ARCHWAY_SECRETS_KEY = randomBytes(32).toString("base64");
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.ARCHWAY_SECRETS_KEY;
+    else process.env.ARCHWAY_SECRETS_KEY = previousSecret;
+  });
+
+  const shop = await seedShop(adminDb, { stockA: 10, stockB: 10 });
+  const { orgId } = shop;
+  const merchantRef = "PP_ASYNC_SELLER";
+  const [account] = await adminDb.insert(paymentAccounts).values({
+    orgId,
+    id: randomUUIDv7(),
+    paymentProvider: "paypal",
+    merchantRef,
+    authMode: "oauth_partner",
+    live: false,
+    accepting: true,
+    chargesEnabled: true,
+  }).returning();
+  const child = await withOrg(orgId, () => registerMerchantAccount(adminDb, orgId, {
+    providerAccountId: account.id,
+    externalRef: merchantRef,
+    currency: "CAD",
+    isDefault: true,
+  }));
+  await adminDb.update(shops)
+    .set({ defaultPaymentProvider: "paypal", defaultPaymentAccountId: account.id })
+    .where(eq(shops.orgId, orgId));
+
+  const route = {
+    orgId,
+    paymentProvider: "paypal" as const,
+    accountId: account.id,
+    merchantAccountId: child.id,
+    live: false,
+  };
+  let clock = Date.now();
+  const now = () => clock;
+  const fake = new FakePayPal(now);
+  const env = {
+    PAYPAL_PARTNER_BN_CODE: "BN",
+    PAYPAL_PARTNER_TEST_CLIENT_ID: "platform",
+    PAYPAL_PARTNER_TEST_CLIENT_SECRET: "test-only",
+    PAYPAL_PARTNER_MERCHANT_ID_TEST: "partner",
+    PAYPAL_PARTNER_WEBHOOK_ID_TEST: "partner_hook",
+  };
+  const freshGateway = () => createPayPalGateway(
+    route,
+    new PayPalClient({ clientId: "platform", clientSecret: "test-only", merchantId: merchantRef, fetch: fake.fetch, now }),
+    { db: appDb, now },
+  );
+
+  let activeGateway = freshGateway();
+  const settings = settingsFromEnv({ PAYMENTS_PRIMARY_PROVIDER: "paypal" });
+  const payments = paymentsFromSettings(settings, env, [], orgId);
+  const deps = {
+    ...checkoutDepsFor(env, settings, payments),
+    paymentsShop: orgId,
+    paypalPrimary: true,
+    paypal: { accountId: account.id, clientId: "platform", merchantId: merchantRef, live: false },
+    registry: () => new Map([[child.id, activeGateway]]),
+    scheduledRegistry: async () => new Map([[child.id, activeGateway]]),
+  };
+  const app = await createApp(adminDb, deps);
+  const webhooks = new Hono();
+  registerPayPalWebhooks(webhooks, appDb, env, fake.fetch);
+  const ownerKey = testKey("pp-async-owner");
+  await seedKey(adminDb, orgId, ownerKey);
+
+  async function placeOrder(totalMinor = 2500n) {
+    const sess = await activeGateway.createSession({
+      key: `pp-sess-${randomUUID()}`,
+      checkoutId: randomUUID(),
+      snapshotId: "snap",
+      method: "paypal",
+      capture: "auto",
+      amount: { currency: "CAD", minor: totalMinor },
+      returnUrl: "https://shop.example/return",
+    }, call);
+    assert.ok(sess.ok);
+    fake.approve(sess.value.id);
+    const paid = await activeGateway.confirm({
+      key: `pp-conf-${randomUUID()}`,
+      sessionId: sess.value.id,
+      token: sess.value.id,
+    }, call);
+    assert.ok(paid.ok && paid.value.paymentId && paid.value.chargeId);
+    const orderId = randomUUID();
+    const orderNum = Math.floor(Math.random() * 900_000) + 1000;
+    const createdAt = new Date(now());
+    await adminDb.insert(orders).values({
+      orgId,
+      id: orderId,
+      legacyId: BigInt(orderNum),
+      number: orderNum,
+      displayName: `#${orderNum}`,
+      status: "open",
+      financialStatus: "paid",
+      fulfillmentStatus: "unfulfilled",
+      currency: "CAD",
+      subtotalMinor: totalMinor,
+      discountMinor: 0n,
+      shippingMinor: 0n,
+      taxMinor: 0n,
+      totalMinor,
+      capturedMinor: totalMinor,
+      refundedMinor: 0n,
+      paymentProvider: "paypal",
+      providerAccountId: account.id,
+      merchantAccountId: child.id,
+      providerSessionId: sess.value.id,
+      providerPaymentId: paid.value.paymentId,
+      providerChargeId: paid.value.chargeId,
+      providerAmountTotalMinor: totalMinor,
+      email: "buyer@example.org",
+      placedAt: createdAt,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    await adminDb.insert(paymentTransactions).values({
+      orgId,
+      id: randomUUID(),
+      orderId,
+      provider: "paypal",
+      providerAccountId: account.id,
+      merchantAccountId: child.id,
+      providerPaymentId: paid.value.paymentId,
+      providerChargeId: paid.value.chargeId,
+      providerObjectId: paid.value.paymentId,
+      kind: "sale",
+      status: "succeeded",
+      amountMinor: totalMinor,
+      currency: "CAD",
+      providerCurrency: "CAD",
+      providerEventId: `sale:${orderId}`,
+      createdAt,
+    });
+    return { orderId, captureId: paid.value.chargeId, paymentId: paid.value.paymentId };
+  }
+
+  async function postRefund(orderId: string, body: Record<string, unknown>, idempotencyKey = randomUUID()) {
+    const res = await app.request(`/admin/v1/orgs/${orgId}/orders/${orderId}/refunds`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerKey}`,
+        "content-type": "application/json",
+        "idempotency-key": idempotencyKey,
+      },
+      body: JSON.stringify(body),
+    });
+    return {
+      status: res.status,
+      json: await res.json() as { refund: { status: string; id: string }; error?: string },
+    };
+  }
+
+  async function deliverWebhook(eventType: string, resource: object, eventId = randomUUID()) {
+    const body = { id: eventId, event_type: eventType, resource: { ...resource, payer: { merchant_id: merchantRef } } };
+    const raw = JSON.stringify(body);
+    const transmissionId = randomUUID();
+    const time = new Date().toISOString();
+    const sig = fakePayPalSignature(transmissionId, time, "partner_hook", raw);
+    const res = await webhooks.request("/webhooks/paypal/partner/test", {
+      method: "POST",
+      body: raw,
+      headers: {
+        "paypal-transmission-id": transmissionId,
+        "paypal-transmission-time": time,
+        "paypal-transmission-sig": sig,
+        "paypal-auth-algo": "SHA256withRSA",
+        "paypal-cert-url": "https://api.sandbox.paypal.com/v1/notifications/certs/CERT",
+      },
+    });
+    assert.equal(res.status, 200, `${eventType} failed with status ${res.status}`);
+    return { eventId, body: await res.json() as { receipt: string } };
+  }
+
+  return {
+    pool,
+    adminDb,
+    appDb,
+    shop,
+    orgId,
+    route,
+    merchantRef,
+    childId: child.id,
+    fake,
+    deps,
+    app,
+    freshGateway,
+    restartGateway() {
+      activeGateway = freshGateway();
+      return activeGateway;
+    },
+    getGateway: () => activeGateway,
+    advanceClock(ms: number) { clock += ms; },
+    now,
+    placeOrder,
+    postRefund,
+    deliverWebhook,
+  };
+}
+
+test("P0-4 PG18: cm__payment_snapshots_immutable trigger is active and PayPal pending->succeeded / pending->failed settle cleanly via worker, webhook, and restart", async (t) => {
+  const f = await paypalRefundFixture(t, "pp_p04_async");
+
+  // 1. Verify db/0836 cm__payment_snapshots_immutable trigger is active in PostgreSQL and refuses mutating money.
+  const triggerCheck = await f.pool.query<{ tgname: string; tgenabled: string }>(
+    `select tgname, tgenabled::text from pg_trigger where tgrelid = 'base.cm__payment_snapshots'::regclass and tgname = 'cm__payment_snapshots_immutable'`,
+  );
+  assert.equal(triggerCheck.rows.length, 1, "cm__payment_snapshots_immutable trigger must exist");
+  assert.equal(triggerCheck.rows[0].tgenabled, "O", "cm__payment_snapshots_immutable trigger must be enabled");
+
+  const snapProbeId = randomUUID();
+  await f.adminDb.insert(paymentSnapshots).values({
+    orgId: f.orgId,
+    id: snapProbeId,
+    money: { probe: 1 },
+    lines: [],
+    tax: {},
+    currency: "CAD",
+    createdAt: new Date(),
+  });
+  await assert.rejects(
+    f.pool.query(`update base.cm__payment_snapshots set money = '{"probe":2}'::jsonb where org_id = $1 and id = $2`, [f.orgId, snapProbeId]),
+    /immutable|refuse|cannot change|money/i,
+    "db/0836 trigger must reject direct mutation of cm__payment_snapshots.money",
+  );
+
+  // 2. Pending -> Succeeded via replay worker poll (missed webhook!) + process restart between submission and settlement.
+  const order1 = await f.placeOrder(2500n);
+  f.fake.nextRefundStatus = "PENDING";
+  const req1Key = randomUUID();
+  const res1 = await f.postRefund(order1.orderId, { amountMinor: 1000, reason: "Pending refund worker settle" }, req1Key);
+  assert.equal(res1.status, 201, JSON.stringify(res1.json));
+  assert.equal(res1.json.refund.status, "pending");
+  const refund1Id = res1.json.refund.id;
+
+  const [op1Pending] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.orgId),
+    eq(providerOperations.operation, "refund"),
+    eq(providerOperations.remoteId, refund1Id),
+  ));
+  assert.equal(op1Pending.state, "confirmed");
+  assert.ok(op1Pending.nextDueAt, "pending PayPal refund must remain pollable via nextDueAt");
+  const [row1Pending] = await f.adminDb.select().from(refunds).where(and(eq(refunds.orgId, f.orgId), eq(refunds.providerRefundId, refund1Id)));
+  assert.equal(row1Pending.status, "pending");
+
+  // Same-key retry while pending replays without creating a duplicate PayPal refund.
+  const refundsBeforeRetry = f.fake.refunds.size;
+  const retry1 = await f.postRefund(order1.orderId, { amountMinor: 1000, reason: "Pending refund worker settle" }, req1Key);
+  assert.equal(retry1.status, 201);
+  assert.equal(retry1.json.refund.id, refund1Id);
+  assert.equal(f.fake.refunds.size, refundsBeforeRetry);
+
+  // Simulate process restart: discard prior gateway instance completely and instantiate a fresh one.
+  const freshGwAfterRestart = f.restartGateway();
+
+  // Poll while PayPal still reports PENDING -> stays pending and keeps nextDueAt scheduled (never cleared!).
+  await pollPayPalOperations(f.appDb, freshGwAfterRestart, new Date(Date.now() + 1_000));
+  const [op1StillPending] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, op1Pending.operationKey));
+  assert.ok(op1StillPending.nextDueAt, "poll while still pending must keep nextDueAt scheduled");
+  assert.equal((await f.adminDb.select().from(orders).where(eq(orders.id, order1.orderId)))[0].refundedMinor, 0n);
+
+  // Now PayPal settles refund1 to COMPLETED with NO webhook delivered; replay worker polls with fresh gateway and settles!
+  f.fake.setRefundStatus(refund1Id, "COMPLETED");
+  await f.adminDb.update(providerOperations).set({ nextDueAt: new Date(Date.now() - 1_000) })
+    .where(eq(providerOperations.operationKey, op1Pending.operationKey));
+  await drainProviderEvents(f.appDb, {
+    scheduledRegistry: async () => new Map([[f.childId, f.freshGateway()]]),
+  }, f.orgId);
+
+  const [row1Done] = await f.adminDb.select().from(refunds).where(and(eq(refunds.orgId, f.orgId), eq(refunds.providerRefundId, refund1Id)));
+  assert.equal(row1Done.status, "succeeded");
+  const [order1Done] = await f.adminDb.select().from(orders).where(eq(orders.id, order1.orderId));
+  assert.equal(order1Done.refundedMinor, 1000n);
+  assert.equal(order1Done.financialStatus, "partially_refunded");
+  const [op1Done] = await f.adminDb.select().from(providerOperations).where(eq(providerOperations.operationKey, op1Pending.operationKey));
+  assert.equal(op1Done.nextDueAt, null, "settled refund must clear nextDueAt");
+
+  // Verify original response snapshot remained untouched (status='pending') and a NEW immutable settlement snapshot was added!
+  const snaps1 = await f.adminDb.select({ id: paymentSnapshots.id, money: paymentSnapshots.money }).from(paymentSnapshots)
+    .where(and(
+      eq(paymentSnapshots.orgId, f.orgId),
+      inArray(paymentSnapshots.id, [
+        paypalResponseSnapshotId(op1Pending.requestDigest),
+        paypalSettlementSnapshotId(op1Pending.requestDigest, "succeeded"),
+      ]),
+    ));
+  assert.equal(snaps1.length, 2, "must have distinct immutable response and succeeded settlement snapshots");
+  const byId1 = new Map(snaps1.map(s => [s.id.replaceAll("-", ""), (s.money as { value: { status: string } }).value.status]));
+  assert.equal(byId1.get(paypalResponseSnapshotId(op1Pending.requestDigest)), "pending");
+  assert.equal(byId1.get(paypalSettlementSnapshotId(op1Pending.requestDigest, "succeeded")), "succeeded");
+
+  // 3. Pending -> Failed via replay worker poll -> releases reserved refundable balance!
+  const order2 = await f.placeOrder(2500n);
+  f.fake.nextRefundStatus = "PENDING";
+  const res2 = await f.postRefund(order2.orderId, { amountMinor: 2000, reason: "Pending then failed poll" });
+  assert.equal(res2.status, 201);
+  assert.equal(res2.json.refund.status, "pending");
+  const refund2Id = res2.json.refund.id;
+
+  // While 2000n is pending, attempting to refund 1000n more is refused (only 500n free).
+  const blockedWhilePending = await f.postRefund(order2.orderId, { amountMinor: 1000, reason: "Blocked by pending" });
+  assert.equal(blockedWhilePending.status, 409);
+
+  // PayPal fails the refund; replay worker settles to failed with fresh gateway instance.
+  f.fake.setRefundStatus(refund2Id, "FAILED");
+  await drainProviderEvents(f.appDb, {
+    scheduledRegistry: async () => new Map([[f.childId, f.freshGateway()]]),
+  }, f.orgId);
+
+  const [row2Failed] = await f.adminDb.select().from(refunds).where(and(eq(refunds.orgId, f.orgId), eq(refunds.providerRefundId, refund2Id)));
+  assert.equal(row2Failed.status, "failed");
+  const [order2AfterFail] = await f.adminDb.select().from(orders).where(eq(orders.id, order2.orderId));
+  assert.equal(order2AfterFail.refundedMinor, 0n);
+  assert.equal(order2AfterFail.financialStatus, "paid");
+  assert.match(order2AfterFail.attentionReason ?? "", /settlement declined/);
+
+  // Reserved refundable balance is restored: a fresh refund for the full 2500n now succeeds!
+  const replacementFull = await f.postRefund(order2.orderId, { amountMinor: 2500, reason: "Full refund after failure" });
+  assert.equal(replacementFull.status, 201, JSON.stringify(replacementFull.json));
+  assert.equal(replacementFull.json.refund.status, "succeeded");
+  const [order2Refunded] = await f.adminDb.select().from(orders).where(eq(orders.id, order2.orderId));
+  assert.equal(order2Refunded.refundedMinor, 2500n);
+  assert.equal(order2Refunded.financialStatus, "refunded");
+
+  // 4. Pending -> Succeeded via webhook, duplicate webhook idempotence, and out-of-order COMPLETED -> PENDING monotonicity!
+  const order3 = await f.placeOrder(2500n);
+  f.fake.nextRefundStatus = "PENDING";
+  const res3 = await f.postRefund(order3.orderId, { amountMinor: 1200, reason: "Webhook settle" });
+  assert.equal(res3.status, 201);
+  const refund3Id = res3.json.refund.id;
+  const refund3Resource = f.fake.refunds.get(refund3Id)!;
+  f.fake.setRefundStatus(refund3Id, "COMPLETED");
+
+  const delivered = await f.deliverWebhook("PAYMENT.CAPTURE.REFUNDED", refund3Resource);
+  assert.equal(delivered.body.receipt, "received");
+  // Duplicate delivery with same event_id returns duplicate.
+  const dupSameId = await f.deliverWebhook("PAYMENT.CAPTURE.REFUNDED", refund3Resource, delivered.eventId);
+  assert.equal(dupSameId.body.receipt, "duplicate");
+  // Duplicate delivery with a NEW event_id is idempotent and never double-counts refundedMinor.
+  const dupNewId = await f.deliverWebhook("PAYMENT.CAPTURE.REFUNDED", refund3Resource);
+  assert.equal(dupNewId.body.receipt, "received");
+
+  // Out-of-order PAYMENT.REFUND.PENDING arriving AFTER PAYMENT.CAPTURE.REFUNDED must NOT regress!
+  const latePending = await f.deliverWebhook("PAYMENT.REFUND.PENDING", { ...refund3Resource, status: "PENDING" });
+  assert.equal(latePending.body.receipt, "received");
+
+  const [row3] = await f.adminDb.select().from(refunds).where(and(eq(refunds.orgId, f.orgId), eq(refunds.providerRefundId, refund3Id)));
+  assert.equal(row3.status, "succeeded", "late PAYMENT.REFUND.PENDING must not regress succeeded refund");
+  const [order3After] = await f.adminDb.select().from(orders).where(eq(orders.id, order3.orderId));
+  assert.equal(order3After.refundedMinor, 1200n, "duplicate webhooks must not double-count refundedMinor");
+  const [op3] = await f.adminDb.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, f.orgId),
+    eq(providerOperations.remoteId, refund3Id),
+  ));
+  assert.equal(op3.nextDueAt, null, "webhook settlement must clear ops.nextDueAt");
+  const found3 = await f.freshGateway().findOperation(op3.operationKey, call);
+  assert.ok(found3.ok && found3.value && "status" in found3.value && found3.value.status === "succeeded");
+
+  // 5. Pending -> Failed via PAYMENT.REFUND.FAILED webhook restores balance and refuses late COMPLETED revival!
+  const order4 = await f.placeOrder(2500n);
+  f.fake.nextRefundStatus = "PENDING";
+  const res4 = await f.postRefund(order4.orderId, { amountMinor: 2500, reason: "Webhook fail" });
+  assert.equal(res4.status, 201);
+  const refund4Id = res4.json.refund.id;
+  const refund4Resource = f.fake.refunds.get(refund4Id)!;
+  f.fake.setRefundStatus(refund4Id, "FAILED");
+
+  assert.equal((await f.deliverWebhook("PAYMENT.REFUND.FAILED", refund4Resource)).body.receipt, "received");
+  // Out-of-order late PENDING and late COMPLETED must NOT revive a failed refund!
+  assert.equal((await f.deliverWebhook("PAYMENT.REFUND.PENDING", { ...refund4Resource, status: "PENDING" })).body.receipt, "received");
+  assert.equal((await f.deliverWebhook("PAYMENT.CAPTURE.REFUNDED", { ...refund4Resource, status: "COMPLETED" })).body.receipt, "received");
+
+  const [row4] = await f.adminDb.select().from(refunds).where(and(eq(refunds.orgId, f.orgId), eq(refunds.providerRefundId, refund4Id)));
+  assert.equal(row4.status, "failed", "failed refund must never regress to pending or succeeded");
+  const [order4After] = await f.adminDb.select().from(orders).where(eq(orders.id, order4.orderId));
+  assert.equal(order4After.refundedMinor, 0n);
+
+  // Full 2500n balance is restored after PAYMENT.REFUND.FAILED webhook!
+  const retryAfterWebhookFail = await f.postRefund(order4.orderId, { amountMinor: 2500, reason: "Retry after webhook fail" });
+  assert.equal(retryAfterWebhookFail.status, 201, JSON.stringify(retryAfterWebhookFail.json));
+  assert.equal(retryAfterWebhookFail.json.refund.status, "succeeded");
+
+  // 6. Late PAYMENT.CAPTURE.PENDING on an already-paid order returns 200 without regressing order state.
+  const capture4 = f.fake.captures.get(order4.captureId)!;
+  assert.equal((await f.deliverWebhook("PAYMENT.CAPTURE.PENDING", { ...capture4, payee: { merchant_id: f.merchantRef } })).body.receipt, "received");
+  const [order4StillRefunded] = await f.adminDb.select().from(orders).where(eq(orders.id, order4.orderId));
+  assert.equal(order4StillRefunded.financialStatus, "refunded");
+});
+
+test("P1-1 PG18: PayPal checkout sends SET_PROVIDED_ADDRESS / NO_SHIPPING, preserves address across recovery and restart, and refuses mismatched addresses before capture", async (t) => {
+  const f = await paypalRefundFixture(t, "pp_p11_shipping");
+  const checkoutApp = testApp(f.adminDb, f.deps);
+
+  // 1. Shippable createSession + timeout recovery via findOperation sends identical SET_PROVIDED_ADDRESS + shipping block.
+  const shippingAddress = {
+    name: "Alice Buyer",
+    address1: "123 King St W",
+    address2: "Unit 5",
+    city: "Toronto",
+    provinceCode: "ON",
+    zip: "M5H 1A1",
+    countryCode: "CA",
+  };
+  const lostKey = "pp-ship-recover-" + randomUUID();
+  const shipPurchase: Purchase = {
+    key: lostKey,
+    checkoutId: randomUUID(),
+    snapshotId: "snap-ship",
+    method: "paypal",
+    capture: "auto",
+    amount: { currency: "CAD", minor: 2500n },
+    returnUrl: "https://shop.example/return",
+    shippingRequired: true,
+    shippingAddress,
+  };
+  f.fake.fault("timeout", /\/v2\/checkout\/orders$/);
+  const timedOut = await f.getGateway().createSession(shipPurchase, call);
+  assert.equal(timedOut.ok, false);
+  assert.equal(f.fake.orders.size, 1);
+
+  // Fresh gateway instance recovers the lost createSession with byte-identical SET_PROVIDED_ADDRESS payload!
+  const recovered = await f.freshGateway().findOperation(lostKey, call);
+  assert.ok(recovered.ok && recovered.value && "sessionId" in recovered.value && recovered.value.sessionId);
+  assert.equal(f.fake.orders.size, 1, "recoverCreateSession must match PayPal idempotency digest and reuse order");
+  const recoveredOrder = f.fake.orders.get(recovered.value.sessionId)!;
+  assert.equal(recoveredOrder.shipping_preference, "SET_PROVIDED_ADDRESS");
+  assert.equal(recoveredOrder.purchase_units[0].shipping?.address?.postal_code, "M5H 1A1");
+
+  // Fresh gateway instance (simulating process restart!) reads frozen shippingAddress from PG18 and refuses tampered address before capture!
+  f.fake.approve(recovered.value.sessionId, {
+    shipping: {
+      address: {
+        address_line_1: "777 Tampered Blvd",
+        admin_area_2: "Montreal",
+        admin_area_1: "QC",
+        postal_code: "H3A 1A1",
+        country_code: "CA",
+      },
+    },
+  });
+  const capturesBeforeMismatch = f.fake.captures.size;
+  const mismatchConfirm = await f.freshGateway().confirm({
+    key: "pp-conf-mismatch-" + randomUUID(),
+    sessionId: recovered.value.sessionId,
+    token: recovered.value.sessionId,
+  }, call);
+  assert.equal(mismatchConfirm.ok, false);
+  assert.deepEqual(!mismatchConfirm.ok && mismatchConfirm.error, {
+    kind: "provider",
+    code: "conflict",
+    unknown: false,
+    reason: "shipping_address_mismatch",
+  });
+  assert.equal(f.fake.captures.size, capturesBeforeMismatch, "must refuse mismatched address before capture after restart");
+
+  // 2. End-to-end shippable checkout via startPayPal sends SET_PROVIDED_ADDRESS + address and settles when address agrees.
+  const cartShip = await newCart(
+    f.shop,
+    [{ variant: f.shop.B, quantity: 1 }],
+    [],
+    "ship@example.org",
+    { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", firstName: "Sam", lastName: "Buyer" },
+  );
+  const shipPageRes = await checkoutApp.request(`/checkouts/cn/${cartShip.token}?key=${cartShip.key}`);
+  const shipHtml = await shipPageRes.text();
+  assert.equal(shipPageRes.status, 200, shipHtml.slice(0, 400));
+  const shipSessionId = /data-session-id="([^"]+)"/.exec(shipHtml)![1];
+  const shipRevision = /data-revision="([^"]+)"/.exec(shipHtml)![1];
+  const shipOrder = f.fake.orders.get(shipSessionId)!;
+  assert.equal(shipOrder.shipping_preference, "SET_PROVIDED_ADDRESS");
+  assert.equal(shipOrder.purchase_units[0].shipping?.name?.full_name, "Sam Buyer");
+  assert.equal(shipOrder.purchase_units[0].shipping?.address?.address_line_1, "1 Main St");
+  assert.equal(shipOrder.purchase_units[0].shipping?.address?.country_code, "CA");
+
+  f.fake.approve(shipSessionId);
+  const shipConfirm = await checkoutApp.request(`/checkouts/cn/${cartShip.token}/confirm`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: f.deps.checkoutOrigin },
+    body: JSON.stringify({ key: cartShip.key, sessionId: shipSessionId, revision: shipRevision, orderID: shipSessionId, email: "ship@example.org" }),
+  });
+  assert.equal(shipConfirm.status, 200, await shipConfirm.text());
+
+  // 2b. End-to-end shippable checkout refuses mismatched address at /confirm and places no order.
+  const cartMismatch = await newCart(
+    f.shop,
+    [{ variant: f.shop.B, quantity: 1 }],
+    [],
+    "mismatch@example.org",
+    { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", lastName: "Buyer" },
+  );
+  const mismatchPage = await (await checkoutApp.request(`/checkouts/cn/${cartMismatch.token}?key=${cartMismatch.key}`)).text();
+  const mismatchSessionId = /data-session-id="([^"]+)"/.exec(mismatchPage)![1];
+  const mismatchRevision = /data-revision="([^"]+)"/.exec(mismatchPage)![1];
+  f.fake.approve(mismatchSessionId, {
+    shipping: {
+      address: {
+        address_line_1: "999 Wrong St",
+        admin_area_2: "Vancouver",
+        admin_area_1: "BC",
+        postal_code: "V6B 1A1",
+        country_code: "CA",
+      },
+    },
+  });
+  const ordersBeforeMismatch = (await f.adminDb.select({ id: orders.id }).from(orders)).length;
+  const mismatchConfirmRes = await checkoutApp.request(`/checkouts/cn/${cartMismatch.token}/confirm`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: f.deps.checkoutOrigin },
+    body: JSON.stringify({
+      key: cartMismatch.key,
+      sessionId: mismatchSessionId,
+      revision: mismatchRevision,
+      orderID: mismatchSessionId,
+      email: "mismatch@example.org",
+    }),
+  });
+  assert.equal(mismatchConfirmRes.status, 402);
+  assert.equal((await f.adminDb.select({ id: orders.id }).from(orders)).length, ordersBeforeMismatch);
+
+  // 3. End-to-end digital checkout (requiresShipping=false) sends NO_SHIPPING and omits shipping address!
+  const digitalProductId = randomUUIDv7();
+  const digitalVariantId = randomUUIDv7();
+  await f.adminDb.insert(products).values({
+    orgId: f.orgId, id: digitalProductId, legacyId: 300n, handle: "ebook", title: "Digital Ebook", isGiftCard: false,
+  });
+  await f.adminDb.insert(variants).values({
+    orgId: f.orgId, id: digitalVariantId, legacyId: 301n, productId: digitalProductId, title: "PDF",
+    position: 1, priceMinor: 1500n, currency: "CAD", inventoryTracked: false, requiresShipping: false,
+  });
+  const cartDigital = await newCart(
+    f.shop,
+    [{ variant: { gid: "gid://shopify/ProductVariant/301" }, quantity: 1 }],
+    [],
+    "digital@example.org",
+  );
+  const digPageRes = await checkoutApp.request(`/checkouts/cn/${cartDigital.token}?key=${cartDigital.key}`);
+  const digHtml = await digPageRes.text();
+  assert.equal(digPageRes.status, 200, digHtml.slice(0, 400));
+  const digSessionId = /data-session-id="([^"]+)"/.exec(digHtml)![1];
+  const digOrder = f.fake.orders.get(digSessionId)!;
+  assert.equal(digOrder.shipping_preference, "NO_SHIPPING");
+  assert.equal(digOrder.purchase_units[0].shipping, undefined);
+});

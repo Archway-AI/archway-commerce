@@ -7,7 +7,7 @@ import { newCart, seedShop, testDatabase } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import {
-  giftCards, inventoryLevels, orderGiftCards, orderLines, orders, outbox, paymentTransactions,
+  giftCards, inventoryLevels, orderGiftCards, orderLines, orders, outbox, paymentSnapshots, paymentTransactions,
   products, providerOperations, refundPlans, refunds, shops, variants,
 } from "../db/schema.ts";
 import { issueGiftCard } from "../giftcards/store.ts";
@@ -15,7 +15,12 @@ import { postGiftEntry } from "../giftcards/tender.ts";
 import { seedKey, testKey } from "../governance/test-support.ts";
 import { replayScheduledShops } from "../ops/stripe-replay-worker.ts";
 import { registerMerchantAccount, registerPaymentAccount } from "../payments/accounts.ts";
-import { braintreeGateway } from "../payments/braintree-adapter.ts";
+import { braintreeGateway, resolveAmbiguousBraintreeRefund } from "../payments/braintree-adapter.ts";
+import {
+  BRAINTREE_AMBIGUOUS_REFUND_ERROR,
+  braintreeManualResolutionSnapshotId,
+  braintreeRefundOrderId,
+} from "../payments/braintree-operations.ts";
 import { pollBraintreeTransactions } from "../payments/braintree-poller.ts";
 import { settleDirectRefund } from "../payments/braintree-settlement.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
@@ -546,4 +551,196 @@ test("PayPal governed refunds: 429 stays retryable, findOperation reconciles >5h
   assert.equal(declinedPure.status, 409, JSON.stringify(declinedPure.json));
   const queuedPure = await db.select().from(outbox).where(and(eq(outbox.orgId, orgId), eq(outbox.topic, "refunds/create")));
   assert.equal(queuedPure.length, 0, "100% declined gateway refund must not queue refunds/create");
+});
+
+test("P1-2 PG18: Braintree lost-response settled refund recovers via correlation tag, excludes claimed siblings, and resolves ambiguous refunds via audited manual resolution", async (t) => {
+  const { db, orgId, fake, gateway, placeOrder, postRefund } = await braintreeOrderFixture(t, "refund_bt_p12");
+
+  // 1. Crash between Braintree accepting a settled refund and Archway persisting the returned ID -> recovered via deterministic correlation tag!
+  const { order: order1, tx: tx1 } = await placeOrder(true);
+  const lostKey1 = randomUUID();
+  fake.loseNextResponse = true;
+  const crashed1 = await postRefund(order1.id, { amountMinor: 1000, reason: "Lost response refund" }, lostKey1);
+  assert.equal(crashed1.status, 502, JSON.stringify(crashed1.json));
+
+  const creditsOnTx1 = () => [...fake.transactions.values()].filter(c => c.refundedTransactionId === tx1.id);
+  assert.equal(creditsOnTx1().length, 1, "Braintree accepted the refund before response was lost");
+  const lostCredit1 = creditsOnTx1()[0];
+  assert.ok(fake.transactions.get(tx1.id)?.refundIds?.includes(lostCredit1.id));
+  // Verify operation is unknown with remoteId=null and cm__refunds has providerRefundId=null before recovery.
+  const [op1Before] = await db.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, orgId),
+    eq(providerOperations.operation, "refund"),
+  ));
+  assert.equal(op1Before.state, "unknown");
+  assert.equal(op1Before.remoteId, null);
+  assert.equal(lostCredit1.orderId, braintreeRefundOrderId(op1Before.operationKey));
+
+  // Retry with the same Idempotency-Key -> findOperation recovers exact lost child via correlation tag without double-refunding!
+  const recovered1 = await postRefund(order1.id, { amountMinor: 1000, reason: "Lost response refund" }, lostKey1);
+  assert.equal(recovered1.status, 201, JSON.stringify(recovered1.json));
+  assert.equal(recovered1.json.refund.id, lostCredit1.id);
+  assert.equal(creditsOnTx1().length, 1, "recovery must NOT submit a second Braintree refund");
+
+  // 2. Parent with an already-claimed equal-amount sibling refund -> excludes claimed ID and recovers the exact lost refund via poller!
+  const { order: order2, tx: tx2 } = await placeOrder(true);
+  const firstSibling = await postRefund(order2.id, { amountMinor: 500, reason: "First partial" });
+  assert.equal(firstSibling.status, 201, JSON.stringify(firstSibling.json));
+  const sibling1Id = firstSibling.json.refund.id;
+
+  const secondKey = randomUUID();
+  fake.loseNextResponse = true;
+  const crashed2 = await postRefund(order2.id, { amountMinor: 500, reason: "Second equal partial lost" }, secondKey);
+  assert.equal(crashed2.status, 502, JSON.stringify(crashed2.json));
+  const creditsOnTx2 = [...fake.transactions.values()].filter(c => c.refundedTransactionId === tx2.id);
+  assert.equal(creditsOnTx2.length, 2);
+  const lostCredit2 = creditsOnTx2.find(c => c.id !== sibling1Id)!;
+  assert.ok(lostCredit2);
+
+  // Poller recovers lostCredit2 without any HTTP retry, binds cm__refunds.providerRefundId, and settles once Braintree settles both!
+  fake.settle(sibling1Id);
+  fake.settle(lostCredit2.id);
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
+  const order2Refunds = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order2.id)));
+  assert.equal(order2Refunds.length, 2);
+  assert.deepEqual(new Set(order2Refunds.map(r => r.providerRefundId)), new Set([sibling1Id, lostCredit2.id]));
+  assert.ok(order2Refunds.every(r => r.status === "succeeded"));
+  const [order2After] = await db.select().from(orders).where(eq(orders.id, order2.id));
+  assert.equal(order2After.refundedMinor, 1000n);
+
+  // 3. Unique unambiguous fallback (legacy untagged child when zero other unbound refund ops exist on parent) recovers cleanly.
+  const { order: order3, tx: tx3 } = await placeOrder(true);
+  fake.loseNextResponse = true;
+  assert.equal((await postRefund(order3.id, { amountMinor: 600, reason: "Legacy untagged lost" })).status, 502);
+  const legacyChild = [...fake.transactions.values()].find(c => c.refundedTransactionId === tx3.id)!;
+  // Strip correlation tag to simulate a legacy Braintree refund carrying parent's orderId.
+  legacyChild.orderId = tx3.orderId;
+  fake.settle(legacyChild.id);
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
+  const [order3After] = await db.select().from(orders).where(eq(orders.id, order3.id));
+  assert.equal(order3After.refundedMinor, 600n, "single untagged candidate must recover cleanly");
+
+  // 4. Ambiguous multi-candidate refund -> refuses automatic guess, parks for manual review, and resolves cleanly via audited manual resolution!
+  const { order: order4, tx: tx4 } = await placeOrder(true);
+  const ambKey = randomUUID();
+  fake.loseNextResponse = true;
+  const crashed4 = await postRefund(order4.id, { amountMinor: 700, reason: "Ambiguous refund" }, ambKey);
+  assert.equal(crashed4.status, 502);
+
+  // Locate the stuck operation and strip the tag on candidate A, then inject an untagged equal-amount candidate B on the same parent!
+  const [ambRefundRow] = await db.select().from(refunds).where(and(eq(refunds.orgId, orgId), eq(refunds.orderId, order4.id)));
+  assert.ok(ambRefundRow);
+  const [ambOpBefore] = await db.select().from(providerOperations).where(and(
+    eq(providerOperations.orgId, orgId),
+    eq(providerOperations.operationKey, ambRefundRow.id),
+  ));
+  assert.equal(ambOpBefore.state, "unknown");
+  const candidateA = [...fake.transactions.values()].find(c => c.refundedTransactionId === tx4.id)!;
+  candidateA.orderId = tx4.orderId;
+  const extraRes = await fake.transaction.refund(tx4.id, "7.00");
+  assert.equal(extraRes.success, true);
+  const candidateB = extraRes.transaction!;
+  assert.notEqual(candidateA.id, candidateB.id);
+
+  // Automatic findOperation MUST refuse to guess!
+  const autoFind = await gateway.findOperation(ambOpBefore.operationKey, { timeoutMs: 2000, retries: 0 });
+  assert.equal(autoFind.ok, false);
+  assert.deepEqual(!autoFind.ok && autoFind.error, {
+    kind: "provider",
+    code: "conflict",
+    unknown: true,
+    reason: "ambiguous_refund",
+  });
+
+  // Operation is parked for manual review (nextDueAt = null, lastErrorCode = ambiguous_refund_manual_review).
+  const [ambOpParked] = await db.select().from(providerOperations).where(eq(providerOperations.operationKey, ambOpBefore.operationKey));
+  assert.equal(ambOpParked.state, "unknown");
+  assert.equal(ambOpParked.remoteId, null);
+  assert.equal(ambOpParked.lastErrorCode, BRAINTREE_AMBIGUOUS_REFUND_ERROR);
+  assert.equal(ambOpParked.nextDueAt, null);
+
+  // Retrying POST /refunds with the same key refuses to create a third refund!
+  const retryAmbiguous = await postRefund(order4.id, { amountMinor: 700, reason: "Ambiguous refund" }, ambKey);
+  assert.equal(retryAmbiguous.status, 502);
+  assert.equal([...fake.transactions.values()].filter(c => c.refundedTransactionId === tx4.id).length, 2,
+    "ambiguous refund retry must never submit a third refund");
+
+  // Poller does not silently guess or pick either candidate, and skips parked ambiguous ops!
+  await db.update(providerOperations).set({ lastErrorCode: null, nextDueAt: new Date(Date.now() - 1000) })
+    .where(eq(providerOperations.operationKey, ambOpBefore.operationKey));
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 60_000));
+  const [ambOrderFlagged] = await db.select().from(orders).where(eq(orders.id, order4.id));
+  assert.match(ambOrderFlagged.attentionReason ?? "", /requires manual review/i);
+  assert.equal(ambOrderFlagged.refundedMinor, 0n);
+
+  // Audited manual resolution rejects invalid / unrelated / already-claimed IDs.
+  const badId = await resolveAmbiguousBraintreeRefund(gateway, {
+    operationKey: ambOpBefore.operationKey,
+    refundTransactionId: "bt_not_on_parent",
+    actor: "ops@merchant.test",
+    reason: "Wrong ID",
+  });
+  assert.equal(badId.ok, false);
+  const claimedSiblingAttempt = await resolveAmbiguousBraintreeRefund(gateway, {
+    operationKey: ambOpBefore.operationKey,
+    refundTransactionId: sibling1Id,
+    actor: "ops@merchant.test",
+  });
+  assert.equal(claimedSiblingAttempt.ok, false);
+  const wrongAmountRes = await fake.transaction.refund(tx4.id, "1.00");
+  assert.equal(wrongAmountRes.success, true);
+  const wrongAmountAttempt = await resolveAmbiguousBraintreeRefund(gateway, {
+    operationKey: ambOpBefore.operationKey,
+    refundTransactionId: wrongAmountRes.transaction!.id,
+    actor: "ops@merchant.test",
+  });
+  assert.equal(wrongAmountAttempt.ok, false);
+
+  // Settle candidateB and resolve cleanly via audited manual resolution!
+  fake.settle(candidateB.id);
+  const resolved = await resolveAmbiguousBraintreeRefund(gateway, {
+    operationKey: ambOpBefore.operationKey,
+    refundTransactionId: candidateB.id,
+    actor: "ops@merchant.test",
+    reason: "Verified exact refund ID in Braintree Control Panel",
+  });
+  assert.equal(resolved.ok, true, JSON.stringify(resolved.ok ? null : resolved.error));
+  assert.equal(resolved.ok && resolved.value.id, candidateB.id);
+  assert.equal(resolved.ok && resolved.value.status, "succeeded");
+
+  // Verify audited immutable snapshot record, operation state, refund row, and order refundedMinor!
+  const [auditSnap] = await db.select().from(paymentSnapshots).where(and(
+    eq(paymentSnapshots.orgId, orgId),
+    eq(paymentSnapshots.id, braintreeManualResolutionSnapshotId(ambOpBefore.requestDigest)),
+  ));
+  assert.ok(auditSnap, "manual resolution must persist an immutable audit record in cm__payment_snapshots");
+  assert.equal((auditSnap.money as { actor: string; refundTransactionId: string }).actor, "ops@merchant.test");
+  assert.equal((auditSnap.money as { refundTransactionId: string }).refundTransactionId, candidateB.id);
+
+  const [ambOpDone] = await db.select().from(providerOperations).where(eq(providerOperations.operationKey, ambOpBefore.operationKey));
+  assert.equal(ambOpDone.state, "confirmed");
+  assert.equal(ambOpDone.remoteId, candidateB.id);
+  assert.equal(ambOpDone.nextDueAt, null);
+
+  const [ambRefundDone] = await db.select().from(refunds).where(eq(refunds.id, ambRefundRow.id));
+  assert.equal(ambRefundDone.status, "succeeded");
+  assert.equal(ambRefundDone.providerRefundId, candidateB.id);
+
+  const [order4Done] = await db.select().from(orders).where(eq(orders.id, order4.id));
+  assert.equal(order4Done.refundedMinor, 700n);
+  assert.equal(order4Done.financialStatus, "partially_refunded");
+
+  // Manual resolution is idempotent for the same ID and rejects conflicting reassignment to candidateA.
+  const idempotentResolve = await resolveAmbiguousBraintreeRefund(gateway, {
+    operationKey: ambOpBefore.operationKey,
+    refundTransactionId: candidateB.id,
+    actor: "ops@merchant.test",
+  });
+  assert.equal(idempotentResolve.ok, true);
+  const conflictingResolve = await resolveAmbiguousBraintreeRefund(gateway, {
+    operationKey: ambOpBefore.operationKey,
+    refundTransactionId: candidateA.id,
+    actor: "ops@merchant.test",
+  });
+  assert.equal(conflictingResolve.ok, false);
 });

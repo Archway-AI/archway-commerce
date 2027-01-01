@@ -5,9 +5,12 @@ import type { Result } from "./port.ts";
 const events = {
   "CHECKOUT.ORDER.APPROVED": ["order", "approved"],
   "PAYMENT.CAPTURE.COMPLETED": ["capture", "paid"],
+  "PAYMENT.CAPTURE.PENDING": ["capture", "processing"],
   "PAYMENT.CAPTURE.DENIED": ["capture", "declined"],
   "PAYMENT.CAPTURE.REFUNDED": ["refund", "refunded"],
   "PAYMENT.CAPTURE.REVERSED": ["capture", "reversed"],
+  "PAYMENT.REFUND.PENDING": ["refund", "pending"],
+  "PAYMENT.REFUND.FAILED": ["refund", "failed"],
   "PAYMENT.AUTHORIZATION.CREATED": ["authorization", "authorized"],
   "PAYMENT.AUTHORIZATION.EXPIRED": ["authorization", "expired"],
   "PAYMENT.AUTHORIZATION.VOIDED": ["authorization", "voided"],
