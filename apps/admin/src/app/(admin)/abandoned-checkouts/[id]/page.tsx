@@ -190,7 +190,7 @@ export default async function AbandonedCheckoutDetailPage({
                   Payment &amp; order recovery
                 </h2>
                 {checkout.recoveryAttempts > 0 && (
-                  <span className="text-xs text-muted">
+                  <span className="text-[13px] text-muted">
                     {checkout.recoveryAttempts} prior recovery {checkout.recoveryAttempts === 1 ? "attempt" : "attempts"}
                   </span>
                 )}
@@ -279,7 +279,7 @@ export default async function AbandonedCheckoutDetailPage({
                       {checkout.buyerEmail ?? "No email address recorded"}
                     </div>
                     {checkout.buyerPhone && <div className="text-muted">{checkout.buyerPhone}</div>}
-                    {checkout.buyerCountry && <div className="text-xs text-muted">Country: {checkout.buyerCountry}</div>}
+                    {checkout.buyerCountry && <div className="text-[13px] text-muted">Country: {checkout.buyerCountry}</div>}
                   </>
                 )}
               </div>

@@ -26,7 +26,7 @@ function Field({ id, label, error, hint, children }: { id: string; label: string
         </p>
       ) : (
         hint && (
-          <p id={`${id}-hint`} className="mt-1 text-xs text-muted">
+          <p id={`${id}-hint`} className="mt-1 text-[13px] text-muted">
             {hint}
           </p>
         )

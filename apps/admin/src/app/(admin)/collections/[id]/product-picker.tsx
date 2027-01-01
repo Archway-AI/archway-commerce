@@ -110,7 +110,7 @@ export function ProductPicker({
                   <ProductThumb url={p.imageUrl} />
                   <span className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{p.title}</span>
                 </label>
-                {inside ? <span className="text-xs text-muted">Already added</span> : null}
+                {inside ? <span className="text-[13px] text-muted">Already added</span> : null}
                 <StatusBadge label={productStatusLabel(p.status)} tone={PRODUCT_STATUS_TONE[p.status as keyof typeof PRODUCT_STATUS_TONE] ?? "neutral"} />
               </li>
             );

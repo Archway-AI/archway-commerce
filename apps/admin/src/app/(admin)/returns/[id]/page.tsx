@@ -264,7 +264,7 @@ export default async function ReturnDetailPage({ params }: { params: Promise<{ i
             </div>
             <div className={card}>
               <h2 className={`${cardTitle} mb-1.5`}>Notes</h2>
-              <p className="text-[13px] text-fg">{ret.note || <span className="text-xs text-muted">No notes</span>}</p>
+              <p className="text-[13px] text-fg">{ret.note || <span className="text-[13px] text-muted">No notes</span>}</p>
             </div>
           </>
         }

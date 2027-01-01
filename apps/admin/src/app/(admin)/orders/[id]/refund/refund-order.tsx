@@ -205,8 +205,8 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                         <tr key={l.id}>
                           <td className="py-2.5 pr-4">
                             <p className="font-medium text-fg">{l.productTitle}</p>
-                            {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-xs text-muted">{l.variantTitle}</p>}
-                            {l.sku && <p className="font-mono text-xs text-muted">{l.sku}</p>}
+                            {l.variantTitle && l.variantTitle !== "Default Title" && <p className="text-[13px] text-muted">{l.variantTitle}</p>}
+                            {l.sku && <p className="font-mono text-[13px] text-muted">{l.sku}</p>}
                           </td>
                           <td className="whitespace-nowrap py-2.5 pr-4 text-right tabular-nums">{money(l.unitPriceMinor)}</td>
                           <td className="py-2.5 pr-4 text-right whitespace-nowrap">
@@ -214,7 +214,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                               type="number" min={0} max={l.max} value={q} aria-label={`Quantity of ${l.productTitle} to refund`} className={`${field} w-16 text-right`}
                               onChange={(e) => { const n = Math.trunc(Number(e.target.value)); setQuantities({ ...quantities, [l.id]: Number.isFinite(n) ? Math.min(l.max, Math.max(0, n)) : 0 }); }}
                             />
-                            <span className="ml-1 text-xs text-muted">/ {l.max}</span>
+                            <span className="ml-1 text-[13px] text-muted">/ {l.max}</span>
                           </td>
                           <td className="whitespace-nowrap py-2.5 text-right tabular-nums">{money(Number(l.unitPriceMinor) * q)}</td>
                         </tr>
@@ -257,7 +257,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
 
           <Card title="Reason for refund">
             <input aria-label="Reason for refund" className={`${field} w-full`} value={reason} onChange={(e) => setReason(e.target.value)} />
-            <p className="mt-1 text-xs text-muted">Only you and other staff can see this reason.</p>
+            <p className="mt-1 text-[13px] text-muted">Only you and other staff can see this reason.</p>
           </Card>
         </div>
 
@@ -291,7 +291,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                 ))}
               </div>
               {recalculating && (
-                <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-xs text-muted">
+                <p role="status" data-testid="refund-recalculating" className="rounded-[var(--radius-md)] border border-line bg-bg px-2.5 py-1.5 text-[13px] text-muted">
                   Recalculating refund quote for the current selection…
                 </p>
               )}

@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import { dangerButton, inputClass, NoticeBanner, Pill, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
+import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
 import { checkoutConditions, conditions, routingRequest, type RoutingSettings } from "./routing.ts";
@@ -14,19 +15,19 @@ function RuleFields({ targets }: Pick<RoutingSettings, "targets">) {
       {["primary", "first", "second"].map((key, i) => (
         <label key={key}>
           {["Primary merchant account", "First fallback", "Second fallback"][i]}
-          <select className={inputClass} name={key} required={i === 0} defaultValue="">
+          <NativeSelect className={inputClass} name={key} required={i === 0} defaultValue="">
             <option value="">{i === 0 ? "Choose account" : "None"}</option>
             {targets.map((t) => (
               <option key={t.merchantAccountId} value={t.merchantAccountId}>{t.live ? "Live" : "Test"} · {t.paymentProvider} · {t.name} · {t.merchantAccountId}</option>
             ))}
-          </select>
+          </NativeSelect>
         </label>
       ))}
       <label>If the primary is inactive
-        <select className={inputClass} name="onInactiveTarget">
+        <NativeSelect className={inputClass} name="onInactiveTarget">
           <option value="skip_to_next">Try the next rule</option>
           <option value="refuse">Refuse checkout</option>
-        </select>
+        </NativeSelect>
       </label>
       <p className="text-muted sm:col-span-2">Rules created here apply to new checkout sessions. Leave a condition blank to match any value.</p>
       {checkoutConditions.map((key) => (

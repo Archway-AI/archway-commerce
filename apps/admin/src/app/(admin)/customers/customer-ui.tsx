@@ -350,6 +350,8 @@ export function AddressFields({
   const err = (k: keyof AddressFormValues) => errors[`${errorPrefix}${k}`];
   const country = countries.find((c) => c.code === values.countryCode);
   const provinces = loaded && country ? country.provinces.map((p) => ({ value: p, label: p })) : [];
+  const extraFields = [values.firstName, values.lastName, values.company, values.address2, values.phone];
+  const filled = extraFields.filter((value) => value.trim()).length;
   const recipient = (
     <>
       <TextField label="First name" value={values.firstName} onChange={(v) => onChange({ firstName: v })} error={err("firstName")} autoComplete="off" />
@@ -397,7 +399,12 @@ export function AddressFields({
       {compact ? (
         <Disclosure
           className="sm:col-span-2"
-          summary={<span className="inline-flex items-center max-sm:min-h-11">More address details</span>}
+          summary={
+            <span className="inline-flex flex-col justify-center gap-0.5 text-left max-sm:min-h-11">
+              <span>{filled ? `More address details (${filled} filled in)` : "More address details"}</span>
+              <span className="text-[13px] font-normal text-muted">Recipient, company, apartment and phone</span>
+            </span>
+          }
           openOnError
         >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

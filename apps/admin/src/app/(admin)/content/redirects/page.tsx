@@ -43,7 +43,7 @@ export default async function RedirectsPage({ searchParams }: { searchParams: Pr
     label: `redirect ${redirect.path}`,
     cells: {
       path: <>
-        <span className="break-all font-mono text-xs">{redirect.path}</span>
+        <span className="break-all font-mono text-[13px]">{redirect.path}</span>
         {redirect.warning && <p className="my-1 text-xs text-warning">{redirect.warning}</p>}
       </>,
       target: <span className="break-all font-mono text-xs text-muted">{redirect.target}</span>,

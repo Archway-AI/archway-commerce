@@ -2,12 +2,12 @@
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { CustomerRecord } from "../../src/lib/customer-form-helpers.ts";
+import { emptyAddress, type CustomerRecord } from "../../src/lib/customer-form-helpers.ts";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => undefined, refresh: () => undefined }) }));
 
 const { CustomerForm } = await import("../../src/app/(admin)/customers/customer-form.tsx");
-const { CheckboxField, SwitchField } = await import("../../src/app/(admin)/customers/customer-ui.tsx");
+const { AddressFields, CheckboxField, SwitchField } = await import("../../src/app/(admin)/customers/customer-ui.tsx");
 const { AddressBook } = await import("../../src/app/(admin)/customers/[id]/address-book.tsx");
 const { ConsentTaxCard, EmailConsentDialog } = await import("../../src/app/(admin)/customers/[id]/consent-tax-card.tsx");
 const { AccountCard } = await import("../../src/app/(admin)/customers/[id]/account-card.tsx");
@@ -63,6 +63,21 @@ describe("customer form", () => {
     expect(html.indexOf("More address details")).toBeGreaterThan(html.indexOf("Postal code"));
     expect(html.indexOf("Company")).toBeGreaterThan(html.indexOf("More address details"));
     expect(html.indexOf("Tax settings")).toBeGreaterThan(html.indexOf("More address details"));
+  });
+
+  it("summarizes hidden address fields without repeating the recipient or contact details", () => {
+    const html = render(createElement(AddressFields, {
+      compact: true,
+      values: { ...emptyAddress(), firstName: "Sample", company: "   ", address2: "Unit 4" },
+      onChange: () => {},
+      errors: {},
+      countries: [],
+      loaded: true,
+    }));
+    const summary = html.match(/<summary[^>]*>(.*?)<\/summary>/s)?.[1];
+    expect(summary).toContain("More address details (2 filled in)");
+    expect(summary).toContain("Recipient, company, apartment and phone");
+    expect(summary).not.toMatch(/Sample|Unit 4/);
   });
 
   it("keeps address edits on the customer page without copying the saved address into the edit form", () => {

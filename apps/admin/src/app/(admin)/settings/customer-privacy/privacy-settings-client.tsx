@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { SaveBar } from "../../../../components/save-bar.tsx";
 import { SummaryList, SummaryRow } from "../../../../components/settings-patterns.tsx";
 import { Field, NoticeBanner, SectionCard, Toggle, inputClass } from "../../../../components/settings-screen.tsx";
+import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import { Badge } from "../../../../components/ui/badge.tsx";
 import {
@@ -153,7 +154,7 @@ export function PrivacySettingsClient({
 
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Placement" htmlFor="privacy-banner-position">
-                <select
+                <NativeSelect
                   id="privacy-banner-position"
                   value={draft.bannerPosition}
                   disabled={readOnly}
@@ -163,11 +164,11 @@ export function PrivacySettingsClient({
                   {BANNER_POSITION_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                   ))}
-                </select>
+                </NativeSelect>
               </Field>
 
               <Field label="Appearance" htmlFor="privacy-banner-theme">
-                <select
+                <NativeSelect
                   id="privacy-banner-theme"
                   value={draft.bannerTheme}
                   disabled={readOnly}
@@ -177,7 +178,7 @@ export function PrivacySettingsClient({
                   {BANNER_THEME_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                   ))}
-                </select>
+                </NativeSelect>
               </Field>
             </div>
 

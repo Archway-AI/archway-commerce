@@ -26,8 +26,12 @@ describe("SimpleSelect", () => {
     const empty = render({ name: "plan", value: "" });
     expect(empty).toContain(">All plans<");
     expect(empty.match(/<input\b[^>]+>/)?.[0]).toContain('value=""');
+    const blank = render({ name: "plan", value: "", options: [], placeholder: "Choose a plan" });
+    expect(blank).toContain(">Choose a plan<");
+    expect(blank).not.toContain("Current value unavailable");
     const unknown = render({ name: "plan", value: "removed", disabled: true, placeholder: "Choose a plan" });
-    expect(unknown).toContain(">Choose a plan<");
+    expect(unknown).toContain(">Current value unavailable<");
+    expect(unknown).not.toContain(">Choose a plan<");
     expect(unknown).not.toContain(">Every month<");
     expect(unknown.match(/<button\b[^>]*>/)?.[0]).toContain("disabled");
     expect(unknown.match(/<input\b[^>]+>/)?.[0]).toContain('value="removed"');

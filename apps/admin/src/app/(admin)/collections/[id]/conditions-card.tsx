@@ -66,7 +66,7 @@ export function ConditionsCard({
               />
               <span>
                 <span className="font-medium text-fg">{title}</span>
-                <span className="block text-xs text-muted">{help}</span>
+                <span className="block text-[13px] text-muted">{help}</span>
               </span>
             </label>
           ))}

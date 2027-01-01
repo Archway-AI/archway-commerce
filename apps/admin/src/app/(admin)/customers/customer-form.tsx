@@ -276,7 +276,7 @@ export function CustomerForm(props: CustomerFormProps) {
                   />
                 </div>
               )}
-              <p className="text-[13px] text-muted">Ask your customers before you sign them up.</p>
+              <p className="text-[13px] text-muted">Ask for permission before subscribing customers to marketing emails or texts.</p>
             </div>
           </Card>
 
@@ -299,7 +299,7 @@ export function CustomerForm(props: CustomerFormProps) {
                 error={errors.collectTax}
                 checked={values.collectTax}
                 onChange={(c) => update({ collectTax: c })}
-                description="Turn this off for a customer who does not pay tax, such as a reseller. This applies at signed-in checkout."
+                description="Turn this off for a customer who does not pay tax, such as a reseller. It applies at checkout once the customer is signed in to their account."
               />
               <p className="text-[13px] text-muted">
                 Tax exemption certificates alone do not change prices.{" "}

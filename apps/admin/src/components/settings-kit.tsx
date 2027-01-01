@@ -160,7 +160,7 @@ export function Field({ id, label, help, error, children }: { id: string; label:
     <div>
       <label htmlFor={id} className="mb-1 block text-xs font-medium text-fg">{label}</label>
       {children}
-      {error ? <p id={`${id}-error`} className="mt-1 text-xs text-danger">{error}</p> : help ? <p className="mt-1 text-xs text-muted">{help}</p> : null}
+      {error ? <p id={`${id}-error`} className="mt-1 text-[13px] text-danger">{error}</p> : help ? <p className="mt-1 text-xs text-muted">{help}</p> : null}
     </div>
   );
 }

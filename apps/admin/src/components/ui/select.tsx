@@ -137,7 +137,7 @@ export function SimpleSelect({
           className={className}
         >
           <SelectValue placeholder={placeholder}>
-            {selected?.label ?? <span className="text-dim">{placeholder}</span>}
+            {selected?.label ?? (value === "" ? <span className="text-dim">{placeholder}</span> : "Current value unavailable")}
           </SelectValue>
         </SelectTrigger>
         <SelectContent container={dialog}>
