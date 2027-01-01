@@ -36,7 +36,7 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
   const [receipt] = await tx.insert(providerEvents).values({
     orgId, provider: "paypal", eventId, type: event.event_type, envelopeVersion: 1,
     providerAccountId: accountId, merchantAccountId, providerPaymentId: authorizationId ?? captureId,
-    providerChargeId: captureId, providerRefundId: kind === "refund" ? id : null,
+    providerChargeId: captureId, providerRefundId: kind === "refund" || (state === "reversed" && id !== captureId) ? id : null,
     providerDisputeId: kind === "dispute" ? id : null, processedAt: now,
     payload: { ...fact, amount: amount && { ...amount, minor: amount.minor.toString() } },
   }).onConflictDoNothing().returning({ id: providerEvents.eventId });
@@ -154,7 +154,20 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
     )).limit(2).for("update");
     if (matches.length !== 1) throw new Error("Unknown capture");
     const order = matches[0];
+    if (order.currency !== amount.currency) throw new Error("Unknown capture");
     if (order.providerPaymentId && id !== captureId) {
+      const [refundOp] = await tx.select().from(ops).where(and(
+        eq(ops.orgId, orgId), eq(ops.paymentProvider, "paypal"),
+        eq(ops.providerAccountId, accountId), eq(ops.merchantAccountId, merchantAccountId),
+        eq(ops.operation, "refund"), eq(ops.remoteId, id),
+      )).limit(1).for("update");
+      if (refundOp && UUID_RE.test(refundOp.operationKey)) {
+        await tx.update(refunds).set({ providerRefundId: id }).where(and(
+          eq(refunds.orgId, orgId), eq(refunds.orderId, order.id),
+          eq(refunds.id, refundOp.operationKey), eq(refunds.providerPaymentId, order.providerPaymentId),
+          isNull(refunds.providerRefundId),
+        ));
+      }
       const [matchingRefund] = await tx.select().from(refunds).where(and(
         eq(refunds.orgId, orgId), eq(refunds.orderId, order.id),
         eq(refunds.paymentProvider, "paypal"), eq(refunds.providerAccountId, accountId),
@@ -166,11 +179,6 @@ async function apply(tx: Tx, route: Route, event: PayPalEvent, fact: Fact) {
           kind: "refund", providerPaymentId: order.providerPaymentId, providerChargeId: captureId,
           providerRefundId: id, refund: { id, paymentId: order.providerPaymentId, amount, status: "failed" },
         }, now);
-        const [refundOp] = await tx.select().from(ops).where(and(
-          eq(ops.orgId, orgId), eq(ops.paymentProvider, "paypal"),
-          eq(ops.providerAccountId, accountId), eq(ops.merchantAccountId, merchantAccountId),
-          eq(ops.operation, "refund"), eq(ops.remoteId, id),
-        )).limit(1).for("update");
         if (refundOp) {
           await recordPayPalRefundSettlement(tx, route, refundOp, { id, paymentId: captureId, amount, status: "failed" }, now);
         }
@@ -253,7 +261,8 @@ export function registerPayPalWebhooks(app: Hono, db: Db, env: NodeJS.ProcessEnv
       if (typeof fact.eventId !== "string" || typeof fact.id !== "string" ||
           (fact.occurredAt && !Number.isFinite(Date.parse(fact.occurredAt)))) return c.body(null, 400);
       const r = event.resource;
-      const sellers = new Set([r.payee?.merchant_id, fact.kind === "refund" ? r.payer?.merchant_id : undefined,
+      const sellers = new Set([r.payee?.merchant_id,
+        fact.kind === "refund" || (fact.state === "reversed" && fact.id !== fact.captureId) ? r.payer?.merchant_id : undefined,
         r.merchant_id, r.seller?.merchant_id,
         ...(r.purchase_units ?? []).map(unit => unit.payee?.merchant_id),
         ...(r.disputed_transactions ?? []).map(item => item.seller?.merchant_id),

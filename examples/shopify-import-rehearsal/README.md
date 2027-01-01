@@ -1,6 +1,6 @@
 # Rehearse a Shopify import
 
-Use a disposable CAD shop. This example writes draft products, customers and historical orders. Catalog writes can send events. Order imports set `liveEvents` to `false`, so the historical sales and refunds stay quiet. Governance still records the writes.
+Use a disposable CAD shop. This example writes draft products and historical orders with refunds. Catalog writes can send events. Order imports set `liveEvents` to `false`, so the historical sales and refunds stay quiet. Governance still records the writes.
 
 Start the demo and export its [owner key](../README.md#keys). From the repository root, run with Node 26.
 

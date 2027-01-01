@@ -526,7 +526,7 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       adyenHandle: c.req.query("h") || undefined,
       browserCompleted: (cart) => checkoutDone(c, deps.statusLinkSecret, cart),
       allowZeroDueWithoutProvider: c.req.method === "GET",
-      reviewZeroDue: c.req.method === "GET",
+      reviewZeroDue: true,
     });
     switch (outcome.kind) {
       case "not_configured": {
@@ -643,7 +643,11 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
       c.header("Content-Security-Policy", plainCsp(brand));
       return c.html(refusalPage("This order confirmation is missing required details.", deps.storefrontUrl, brand, deps.cartUrl), 400);
     }
-    const reviewUrl = `/checkouts/cn/${encodeURIComponent(token)}?key=${encodeURIComponent(key)}`;
+    const shippingRate = c.req.query("shipping_rate") ?? form.get("shipping_rate") ?? undefined;
+    const shippingRates = c.req.query("shipping_rates") ?? form.get("shipping_rates") ?? undefined;
+    const reviewUrl = `/checkouts/cn/${encodeURIComponent(token)}?key=${encodeURIComponent(key)}`
+      + (shippingRate ? `&shipping_rate=${encodeURIComponent(shippingRate)}` : "")
+      + (shippingRates ? `&shipping_rates=${encodeURIComponent(shippingRates)}` : "");
     const claims = verifyZeroDueConfirmToken(confirmSecret, confirmToken);
     if (!claims || claims.cartToken !== token) {
       const brand = await requestBrand(c);
@@ -653,8 +657,8 @@ export function checkoutRoutes(db: Db, deps: CheckoutDeps, email?: EmailDeps, op
     const outcome = await confirmZeroDueSession(db, deps, {
       token,
       key,
-      shippingRate: c.req.query("shipping_rate") ?? form.get("shipping_rate") ?? undefined,
-      shippingRates: c.req.query("shipping_rates") ?? form.get("shipping_rates") ?? undefined,
+      shippingRate,
+      shippingRates,
       hostOrgId: await hostShop(c),
       claims,
     });

@@ -317,7 +317,7 @@ export class PayPalClient {
     return this.#request<PaymentResource>(refundsPath + "/" + segment(id), o, data => payment(data) && data.id === id);
   }
 
-  refundCapture(id: string, body: { amount?: Money; invoice_id?: string; note_to_payer?: string }, key: string, o: CallOptions) {
+  refundCapture(id: string, body: { amount?: Money; custom_id?: string; invoice_id?: string; note_to_payer?: string }, key: string, o: CallOptions) {
     return this.#request<PaymentResource>(captures + "/" + segment(id) + "/refund", o, payment, { body, key });
   }
 

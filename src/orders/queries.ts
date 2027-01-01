@@ -510,7 +510,7 @@ export async function getOrder(db: Queryable, orgId: string, ref: string, { incl
         quantity: ordered, placedQuantity: l.addedByEditId || l.addedByReturnId ? 0 : l.quantity, fulfilledQuantity: fulfilled, refundedQuantity: refunded,
         currentQuantity, remainingQuantity: order.status === "cancelled" ? 0 : remaining,
         nonFulfillableQuantity: order.status === "cancelled" ? Math.max(0, ordered - fulfilled) : nonFulfillableQuantity,
-        refundableQuantity,
+        refundableQuantity: lineRefundable,
         cancellableQuantity,
         returnableQuantity,
         addedByEdit: l.addedByEditId, addedByReturn: l.addedByReturnId, unitPriceMinor: str(l.unitPriceMinor), discountMinor: str(l.discountMinor), editDiscountMinor: str(l.editDiscountMinor), taxMinor: str(l.taxMinor),

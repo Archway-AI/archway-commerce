@@ -19,9 +19,7 @@ import { addressOf, type TaxQuoteInput } from "../tax/quote.ts";
 import type { SnapshotLine } from "./start.ts";
 import { minorAsNumber, multiplyMinor, shareMinorRounded, sumMinor, subtractMinor } from "../money/money.ts";
 import { mergeByReference, rebuildForInclusiveQuote } from "../money/tax-inclusive.ts";
-import { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE, nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
-
-export { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE };
+import { nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
 
 /** Stateless engines need the original taxable lines again after a restart.
  * Read the checkout snapshot (or the original, pre-edit lines of a draft).

@@ -11,7 +11,7 @@ import type { OrderRisk } from "../../../../lib/engine-types.ts";
 const LABEL = { LOW: "Low risk", MEDIUM: "Medium risk", HIGH: "High risk" } as const;
 const TONE: Record<OrderRisk["riskLevel"], BadgeTone> = { LOW: "success", MEDIUM: "warning", HIGH: "danger" };
 
-export type RiskAssessmentState = "complete" | "not_applicable" | "pending_provider";
+type RiskAssessmentState = "complete" | "not_applicable" | "pending_provider";
 
 export function riskAssessmentState(risk: OrderRisk): RiskAssessmentState {
   const chargeFact = risk.facts.find((f) => f.signal === "charge" || f.signal === "charge_not_applicable");

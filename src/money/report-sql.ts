@@ -63,7 +63,7 @@ end)
   else 0::bigint
 end))::bigint`;
 
-/** Signed taxable sales adjustment for a succeeded refund (`f` joined to `o` with lateral refund-lines summary `rls`). */
+/** Signed taxable sales adjustment for a succeeded refund request group (`f` joined to `o` with lateral refund-lines summary `rls`). */
 export const taxLiabilityRefundTaxableSales: SQL = sql`-(case
   when rls.line_count > 0 then
     (case
@@ -74,7 +74,7 @@ export const taxLiabilityRefundTaxableSales: SQL = sql`-(case
     + (case when f.shipping_minor > 0 and (f.tax_minor - rls.line_tax_sum) > 0 then f.shipping_minor else 0::bigint end)
   else
     greatest(0::bigint, f.amount_minor - f.tax_minor - f.duty_minor - f.import_tax_minor - f.customs_fee_minor
-      - (case when f.shipping_minor > 0 and coalesce(o.shipping_tax_minor, 0) = 0 then f.shipping_minor else 0::bigint end))
+      - (case when f.shipping_minor > 0 and o.shipping_tax_minor = 0 then f.shipping_minor else 0::bigint end))
 end)::bigint`;
 
 /** Signed net merchandise change for one `cm__order_edits.changes` entry (`c`). */
@@ -87,6 +87,6 @@ export const taxLiabilityEditTaxableSales: SQL = sql`(case
     + (case when (e.tax_difference_minor - ed.change_tax_sum) <> 0 then e.shipping_difference_minor else 0::bigint end)
   when e.tax_difference_minor <> 0 then
     e.price_difference_minor - e.tax_difference_minor
-    - (case when e.shipping_difference_minor <> 0 and coalesce(o.shipping_tax_minor, 0) = 0 and e.shipping_difference_minor <> (e.price_difference_minor - e.tax_difference_minor) then e.shipping_difference_minor else 0::bigint end)
+    - (case when e.shipping_difference_minor <> 0 and o.shipping_tax_minor = 0 and e.shipping_difference_minor <> (e.price_difference_minor - e.tax_difference_minor) then e.shipping_difference_minor else 0::bigint end)
   else 0::bigint
 end)::bigint`;

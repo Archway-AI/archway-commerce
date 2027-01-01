@@ -12,8 +12,8 @@ with tender as (
     sum(amount_minor) filter (where kind = 'capture') as provider_captured
   from base.cm__payment_transactions
   where status = 'succeeded' and (
-    (provider = 'gift_card' and kind = 'sale') or (provider = 'manual' and kind = 'manual')
-    or (kind = 'capture' and provider <> 'gift_card' and edit_allocations is null and provider_event_id not like 'exchange:%')
+    (provider in ('gift_card', 'store_credit') and kind = 'sale') or (provider = 'manual' and kind = 'manual')
+    or (kind = 'capture' and provider not in ('gift_card', 'store_credit') and edit_allocations is null and provider_event_id not like 'exchange:%')
   )
   group by org_id, order_id
 ), cancelled_by_refund as (
@@ -190,7 +190,7 @@ select 'order_matches_stripe_or_is_flagged', '#' || o.number,
 from base.cm__orders o
 join base.cm__checkouts c on c.org_id=o.org_id and c.id=o.checkout_id
 left join deferred_balance db on db.org_id=o.org_id and db.order_id=o.id
-where o.stripe_amount_total_minor + c.gift_card_minor + coalesce(db.scheduled,0) <> o.total_minor and o.attention_reason is null
+where o.stripe_amount_total_minor + c.gift_card_minor + c.store_credit_minor + coalesce(db.scheduled,0) <> o.total_minor and o.attention_reason is null
 
 -- PAYMENTS: captured and refunded follow the transactions --------------------------------------------------------------
 union all
@@ -284,7 +284,7 @@ select 'mismatched_payment_is_held', '#' || o.number, format('stripe charged %s,
 from base.cm__orders o
 join base.cm__checkouts c on c.org_id=o.org_id and c.id=o.checkout_id
 left join deferred_balance db on db.org_id=o.org_id and db.order_id=o.id
-where o.stripe_amount_total_minor + c.gift_card_minor + coalesce(db.scheduled,0) <> o.total_minor and o.hold_reason is null and o.hold_resolution is null
+where o.stripe_amount_total_minor + c.gift_card_minor + c.store_credit_minor + coalesce(db.scheduled,0) <> o.total_minor and o.hold_reason is null and o.hold_resolution is null
 
 -- An imported order (source set) holds the money its source took: captured is the sum of Shopify's successful sale and capture transactions, never
 -- its total. Its stripe_amount_total_minor is the order's total, as no Stripe charge exists, so the paid arm compares captured with

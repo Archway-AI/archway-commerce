@@ -23,7 +23,7 @@ import { minorAsNumber, subtractMinor, sumMinor } from "../money/money.ts";
 export const freeSessionId = (checkoutId: string) => `free_${checkoutId}`;
 export const isFreeSession = (sessionId: string) => sessionId.startsWith("free_");
 
-export const ZERO_DUE_CONFIRM_TTL_MS = 30 * 60_000;
+const ZERO_DUE_CONFIRM_TTL_MS = 30 * 60_000;
 const ZERO_DUE_CONFIRM_LABEL = "zero-due-confirm/v1";
 const HEX64 = /^[a-f0-9]{64}$/;
 
@@ -114,7 +114,7 @@ export function planZeroDueTenders(c: Pick<
 
 const normText = (v: string | null | undefined) => (v ?? "").trim();
 
-export function deliveryAddressDigest(address: DeliveryAddress | null | undefined): string | null {
+function deliveryAddressDigest(address: DeliveryAddress | null | undefined): string | null {
   if (!address) return null;
   return sha256(JSON.stringify([
     normText(address.firstName),
@@ -208,7 +208,7 @@ export function zeroDueTermsDigest(terms: ZeroDueTerms): string {
 }
 
 /** Deterministic 64-hex confirmation handle / idempotency key derived from cart + cartVersion + commercial terms digest. */
-export function zeroDueCheckoutHandle(terms: ZeroDueTerms, digest = zeroDueTermsDigest(terms)): string {
+function zeroDueCheckoutHandle(terms: ZeroDueTerms, digest = zeroDueTermsDigest(terms)): string {
   return sha256(`zero-due-confirm:${terms.orgId}:${terms.cartId}:${terms.cartVersion}:${digest}`);
 }
 

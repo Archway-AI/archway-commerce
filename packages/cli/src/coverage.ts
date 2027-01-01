@@ -32,7 +32,7 @@ type Fragments = Map<string, FragmentDefinitionNode>;
 export type RuntimeStatus = "Schema compatible" | "Explicitly refused at runtime" | "Conditionally supported";
 type OperationCoverage = { name: string; source: string; unsupportedFields: string[]; supported: boolean; detail: string; runtime: { status: RuntimeStatus; detail: string } };
 
-export const COMPATIBILITY_DOC = "docs/shopify-compatibility.md";
+export const COMPATIBILITY_DOC = "docs/compatibility-matrix.md";
 
 /** Inputs the engine validates in SDL but refuses or gates when it runs the operation (src/admin-graphql/return-process.ts). */
 const RUNTIME_RULES: Record<string, { argument: string; refused: string[]; conditional: Record<string, string> }> = {

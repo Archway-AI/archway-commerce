@@ -205,4 +205,102 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
       refundLineItems: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN", locationId: "loc-east" }],
     });
   });
+
+  it("caps Fulfilled quantity at restockableMax while Restock is checked, allows non-restockable units when unchecked, and auto-clamps on re-check", async () => {
+    const renderPartiallyReturnable = () => {
+      hooks.begin();
+      return RefundOrder({
+        orderId: "ord-2",
+        orderNumber: 1043,
+        currency: "USD",
+        email: "buyer@example.com",
+        refundableMinor: 10000,
+        locations: [{ id: "loc-east", name: "East Warehouse" }],
+        lines: [
+          {
+            id: "line-1",
+            productTitle: "Canvas Tote",
+            variantTitle: "Natural",
+            sku: "TOTE-1",
+            quantity: 4,
+            fulfilledQuantity: 2,
+            refundedQuantity: 0,
+            refundableQuantity: 4,
+            cancellableQuantity: 2,
+            returnableQuantity: 1,
+            unitPriceMinor: "2500",
+            discountMinor: "0",
+          },
+        ],
+      });
+    };
+
+    let tree = renderPartiallyReturnable();
+    hooks.runEffects();
+    await settle();
+    tree = renderPartiallyReturnable();
+
+    const fulfilledInput = one(
+      tree,
+      (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (fulfilled)",
+      "fulfilled quantity input with restock checked",
+    );
+    expect(fulfilledInput.max).toBe(1);
+
+    // Entering 2 while Restock is checked clamps to restockableMax (1) and sends RETURN qty 1
+    (fulfilledInput.onChange as (e: unknown) => void)({ target: { value: "2" } });
+    api.calls.length = 0;
+    tree = renderPartiallyReturnable();
+    hooks.runEffects();
+    await settle();
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0]?.body).toEqual({
+      refundLineItems: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN" }],
+    });
+
+    // Unchecking Restock items on the Fulfilled card unlocks max=2 as NO_RESTOCK
+    const restockCheckboxes = elements(tree).filter((el) => el.type === "input" && el.props.type === "checkbox");
+    const fulfilledRestockBox = restockCheckboxes[1]!.props;
+    expect(fulfilledRestockBox.checked).toBe(true);
+    (fulfilledRestockBox.onChange as (e: unknown) => void)({ target: { checked: false } });
+
+    tree = renderPartiallyReturnable();
+    const fulfilledUncheckedInput = one(
+      tree,
+      (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (fulfilled)",
+      "fulfilled quantity input with restock unchecked",
+    );
+    expect(fulfilledUncheckedInput.max).toBe(2);
+    (fulfilledUncheckedInput.onChange as (e: unknown) => void)({ target: { value: "2" } });
+
+    api.calls.length = 0;
+    tree = renderPartiallyReturnable();
+    hooks.runEffects();
+    await settle();
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0]?.body).toEqual({
+      refundLineItems: [{ lineItemId: "line-1", quantity: 2, restockType: "NO_RESTOCK" }],
+    });
+
+    // Re-checking Restock items auto-clamps existing quantity 2 down to 1 and sends RETURN qty 1
+    const recheckBox = elements(tree).filter((el) => el.type === "input" && el.props.type === "checkbox")[1]!.props;
+    expect(recheckBox.checked).toBe(false);
+    (recheckBox.onChange as (e: unknown) => void)({ target: { checked: true } });
+
+    api.calls.length = 0;
+    tree = renderPartiallyReturnable();
+    const clampedInput = one(
+      tree,
+      (el) => el.props["aria-label"] === "Quantity of Canvas Tote to refund (fulfilled)",
+      "fulfilled quantity input after re-checking restock",
+    );
+    expect(clampedInput.max).toBe(1);
+    expect(clampedInput.value).toBe(1);
+    hooks.runEffects();
+    await settle();
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0]?.body).toEqual({
+      refundLineItems: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN" }],
+    });
+  });
 });

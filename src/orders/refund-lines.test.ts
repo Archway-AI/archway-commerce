@@ -4,12 +4,16 @@ import assert from "node:assert/strict";
 import { randomUUID, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
-import { derivedLegacyId } from "../admin-graphql/gids.ts";
+import { Hono } from "hono";
+import { adminRoutes } from "../admin/routes.ts";
+import { adminGid, derivedLegacyId } from "../admin-graphql/gids.ts";
+import { adminGraphqlRoutes } from "../admin-graphql/routes.ts";
 import { writeCart } from "../cart/cart.ts";
-import { beginCheckout, deliver, sessionObject, stripeEvent } from "../checkout/test-support.ts";
+import { checkoutRoutes } from "../checkout/routes.ts";
+import { beginCheckout, deliver, fakeDeps, sessionObject, stripeEvent } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import {
-  customers, govRequests, inventoryAdjustments, inventoryLevels, locations, orderLines,
+  customers, giftCards, govRequests, inventoryAdjustments, inventoryLevels, locations, orderLines,
   orders, paymentTransactions, refundLines, refundPlans, refunds, shops, variants,
 } from "../db/schema.ts";
 import { deliverEmails, settleBackgroundEmails } from "../email/deliver.ts";
@@ -18,6 +22,10 @@ import { problems } from "../events/schema.ts";
 import { renderPayload } from "../events/shopify/render.ts";
 import { codeHash, disableGiftCard, issueGiftCard, lockCard } from "../giftcards/store.ts";
 import { createKey } from "../governance/keys.ts";
+import { runtimeFor } from "../governance/runtime.ts";
+import { standaloneGovernance } from "../governance/standalone.ts";
+import { API_VERSION } from "../http/api-version.ts";
+import { onServerError } from "../ops/http.ts";
 import { ADMIN_TOKEN, assertNumericIds, orderWorld } from "./test-support.ts";
 import type { Json, OrderWorld } from "./test-support.ts";
 
@@ -1142,6 +1150,127 @@ describe("NO_RESTOCK line refund and reports reconciliation", () => {
     assert.equal(byProduct.reconciliation.unattributed_returns, 0);
     assert.equal(byProduct.totals.returns, 2000);
     assert.equal(byProduct.totals.quantity_returned, 1);
+    assert.deepEqual(await rw.violations(), []);
+  });
+
+  test("no-Stripe engine refunds 100% gift-card orders via Admin REST and Admin GraphQL refundCreate while still rejecting Stripe-paid orders", async () => {
+    const bareCheckout = fakeDeps(rw.stripe, {
+      stripe: undefined,
+      stripePublishableKey: undefined,
+      registry: () => new Map(),
+      statusLinkSecret: "no-stripe-refund-test-secret-0123456789abcdef",
+    });
+    const bareRuntime = runtimeFor(rw.t.db, standaloneGovernance(rw.t.db), {
+      email: rw.email,
+      stripe: undefined,
+      checkout: bareCheckout,
+      fulfillment: { stub: rw.stub },
+    });
+    const bareApp = new Hono();
+    bareApp.onError(onServerError);
+    bareApp.route("/", checkoutRoutes(rw.t.db, bareCheckout));
+    bareApp.route("/", adminRoutes(rw.t.db, { runtime: bareRuntime, checkout: bareCheckout }, rw.email));
+    bareApp.route("/", adminGraphqlRoutes(rw.t.db, { runtime: bareRuntime }));
+
+    const owner = await createKey(rw.t.db, { orgId: rw.shop.orgId, kind: "person", role: "owner", display: "Bare Owner" });
+    const cardCode = "NOSTRIPE-REFUND-GC";
+    const issued = await withTx(rw.t.db, (tx) => issueGiftCard(tx, rw.shop.orgId, {
+      initialMinor: 10000,
+      currency: "CAD",
+      codeSha256: codeHash("NOSTRIPEREFUNDGC"),
+      lastCharacters: "NDGC",
+      expiresAt: null,
+      note: "no-stripe refund test",
+    }, "seed", randomUUIDv7()), { orgId: rw.shop.orgId });
+
+    const placeGiftOrder = async (email: string) => {
+      const made = await writeCart(rw.shop.ctx, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: rw.shop.B.gid, quantity: 1 }],
+          giftCardCodes: [cardCode],
+          buyerIdentity: {
+            email,
+            countryCode: "CA",
+            deliveryAddressPreferences: [{
+              deliveryAddress: { firstName: "Ada", lastName: "Lovelace", address1: "150 Elgin St", city: "Ottawa", province: "ON", country: "CA", zip: "K2P 1L4" },
+            }],
+          },
+        },
+      });
+      assert.ok(made.cart, JSON.stringify(made.userErrors));
+      const { token, key } = made.cart.credentials;
+      const reviewRes = await bareApp.request(`/checkouts/cn/${token}?key=${key}`);
+      assert.equal(reviewRes.status, 200);
+      const html = await reviewRes.text();
+      const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html)?.[1] ?? "";
+      const confirmToken = /name="confirm_token" value="([^"]+)"/.exec(html)?.[1] ?? "";
+      assert.ok(action && confirmToken);
+      const confirmRes = await bareApp.request(action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: confirmToken }).toString(),
+      });
+      assert.equal(confirmRes.status, 303);
+      const sessionId = new URL(confirmRes.headers.get("location")!).searchParams.get("session_id")!;
+      const [order] = await rw.t.db.select().from(orders).where(and(eq(orders.orgId, rw.shop.orgId), eq(orders.stripeCheckoutSessionId, sessionId)));
+      assert.ok(order);
+      return order;
+    };
+
+    const restOrder = await placeGiftOrder("nostripe-rest@example.test");
+    const gqlOrder = await placeGiftOrder("nostripe-gql@example.test");
+    const [afterOrdersCard] = await rw.t.db.select().from(giftCards).where(and(eq(giftCards.orgId, rw.shop.orgId), eq(giftCards.id, issued.card.id)));
+    assert.equal(afterOrdersCard.balanceMinor, 7000n);
+
+    const restRes = await bareApp.request(`/admin/v1/orgs/${rw.shop.orgId}/orders/${restOrder.number}/refunds`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${owner.key}`, "content-type": "application/json" },
+      body: JSON.stringify({ amountMinor: 1500, reason: "no-stripe rest refund" }),
+    });
+    const restBody = (await restRes.json()) as Json;
+    assert.equal(restRes.status, 201, JSON.stringify(restBody));
+    assert.equal(restBody.refund.status, "succeeded");
+    assert.equal(restBody.allocation[0].tender, "gift_card");
+    assert.equal(restBody.allocation[0].amountMinor, "1500");
+
+    const gqlRes = await bareApp.request(`/admin/api/${API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-shopify-access-token": owner.key, "idempotency-key": randomUUID() },
+      body: JSON.stringify({
+        query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } order { displayFinancialStatus } userErrors { field message code } } }",
+        variables: {
+          input: {
+            orderId: adminGid("Order", gqlOrder.legacyId),
+            note: "no-stripe graphql refund",
+            shipping: { fullRefund: true },
+            refundLineItems: [{
+              lineItemId: `gid://shopify/LineItem/${(await rw.t.pool.query("select id from base.cm__order_lines where order_id = $1", [gqlOrder.id])).rows[0].id}`,
+              quantity: 1,
+              restockType: "NO_RESTOCK",
+            }],
+          },
+        },
+      }),
+    });
+    const gqlBody = (await gqlRes.json()) as Json;
+    assert.equal(gqlRes.status, 200, JSON.stringify(gqlBody));
+    assert.deepEqual(gqlBody.data.refundCreate.userErrors, []);
+    assert.ok(gqlBody.data.refundCreate.refund?.id);
+    assert.equal(gqlBody.data.refundCreate.order.displayFinancialStatus, "REFUNDED");
+
+    const [restoredCard] = await rw.t.db.select().from(giftCards).where(and(eq(giftCards.orgId, rw.shop.orgId), eq(giftCards.id, issued.card.id)));
+    assert.equal(restoredCard.balanceMinor, 10000n);
+
+    const stripeOrder = await rw.place([{ variant: rw.shop.B, quantity: 1 }]);
+    const blocked = await bareApp.request(`/admin/v1/orgs/${rw.shop.orgId}/orders/${stripeOrder.number}/refunds`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${owner.key}`, "content-type": "application/json" },
+      body: JSON.stringify({ amountMinor: 500, reason: "requires stripe" }),
+    });
+    assert.equal(blocked.status, 409);
+    assert.match((await blocked.json() as Json).error, /Original payment account unavailable/);
+
     assert.deepEqual(await rw.violations(), []);
   });
 });

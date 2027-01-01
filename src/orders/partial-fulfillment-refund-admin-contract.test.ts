@@ -4,8 +4,12 @@ import assert from "node:assert/strict";
 import { randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
-import { locations, orderLines } from "../db/schema.ts";
+import { writeCart } from "../cart/cart.ts";
+import { deliver, sessionObject, stripeEvent } from "../checkout/test-support.ts";
+import { withTx } from "../db/client.ts";
+import { locations, orderLines, orders } from "../db/schema.ts";
 import { settleBackgroundEmails } from "../email/deliver.ts";
+import { codeHash, issueGiftCard } from "../giftcards/store.ts";
 import { orderWorld } from "./test-support.ts";
 import type { OrderWorld } from "./test-support.ts";
 
@@ -250,6 +254,115 @@ describe("partial-fulfillment refund admin contract", () => {
         refundableQuantity: after.lines[0].refundableQuantity,
         cancellableQuantity: after.lines[0].cancellableQuantity,
         returnableQuantity: after.lines[0].returnableQuantity,
+      },
+      {
+        refundableQuantity: 0,
+        cancellableQuantity: 0,
+        returnableQuantity: 0,
+      },
+    );
+
+    assert.deepEqual(await w.violations(), []);
+  });
+
+  test("failed split refund after gift-card payout reduces refundableQuantity, cancellableQuantity, and returnableQuantity on GET /orders", async () => {
+    const rawCode = "GIFT-P23-SPLIT-0001";
+    await withTx(w.t.db, (tx) => issueGiftCard(tx, w.shop.orgId, {
+      initialMinor: 1000,
+      currency: "CAD",
+      codeSha256: codeHash("GIFTP23SPLIT0001"),
+      lastCharacters: "0001",
+      expiresAt: null,
+      note: null,
+    }, "test", randomUUIDv7()));
+
+    const { cart, userErrors } = await writeCart(w.shop.ctx, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.A.gid, quantity: 2 }],
+        giftCardCodes: [rawCode],
+        buyerIdentity: { email: "p23-split-fail@example.com" },
+      },
+    });
+    assert.ok(cart, JSON.stringify(userErrors));
+    const start = await w.app.request(`/checkout/${cart.credentials.token}?key=${cart.credentials.key}`);
+    assert.ok([200, 303].includes(start.status));
+    const session = w.stripe.last();
+    const [ck] = (await w.t.pool.query("select id, total_minor, gift_card_minor from base.cm__checkouts where id = $1", [session.key])).rows;
+    const due = Number(BigInt(ck.total_minor) - BigInt(ck.gift_card_minor));
+    assert.ok(due > 0);
+    const ev = stripeEvent("checkout.session.completed", sessionObject({
+      checkoutId: ck.id,
+      orgId: w.shop.orgId,
+      sessionId: session.id,
+      amountTotal: due,
+      paymentIntent: "pi_p23_split_fail",
+      paymentStatus: "paid",
+      email: "p23-split-fail@example.com",
+    }));
+    assert.equal((await deliver(w.app, w.shop.orgId, ev)).status, 200);
+    const [order] = await w.t.db.select().from(orders).where(and(eq(orders.orgId, w.shop.orgId), eq(orders.checkoutId, ck.id)));
+    assert.ok(order);
+    const lineId = await lineOf(order.id, w.shop.A.id);
+
+    await w.ok("POST", `/orders/${order.number}/fulfillments`, {
+      lines: [{ orderLineId: lineId, quantity: 1 }],
+    }, 201);
+
+    const origCreateRefund = w.stripe.createRefund.bind(w.stripe);
+    w.stripe.createRefund = (async () => {
+      throw Object.assign(new Error("Card refund refused by processor"), {
+        type: "StripeInvalidRequestError",
+        statusCode: 400,
+        code: "charge_disputed",
+      });
+    }) as typeof w.stripe.createRefund;
+    try {
+      const failed = await w.admin("POST", `/orders/${order.number}/refunds`, {
+        refundLineItems: [{ lineItemId: lineId, quantity: 2, restockType: "NO_RESTOCK" }],
+      });
+      assert.equal(failed.status, 409, JSON.stringify(failed.json));
+    } finally {
+      w.stripe.createRefund = origCreateRefund;
+    }
+
+    const detail = await w.ok("GET", `/orders/${order.number}`, undefined);
+    assert.deepEqual(
+      {
+        refundedQuantity: detail.lines[0].refundedQuantity,
+        refundableQuantity: detail.lines[0].refundableQuantity,
+        cancellableQuantity: detail.lines[0].cancellableQuantity,
+        returnableQuantity: detail.lines[0].returnableQuantity,
+      },
+      {
+        refundedQuantity: 2,
+        refundableQuantity: 0,
+        cancellableQuantity: 0,
+        returnableQuantity: 0,
+      },
+    );
+
+    const retrySuggest = await w.admin("POST", `/orders/${order.number}/refunds/suggest`, {
+      refundLineItems: [{ lineItemId: lineId, quantity: 1, restockType: "NO_RESTOCK" }],
+    });
+    assert.equal(retrySuggest.status, 409, JSON.stringify(retrySuggest.json));
+  });
+
+  test("edit-added lines report refundableQuantity=0 alongside cancellableQuantity=0 and returnableQuantity=0", async () => {
+    const order = await w.place([{ variant: w.shop.A, quantity: 1 }], { email: "p23-edit-added@example.com" });
+    await w.ok("POST", `/orders/${order.number}/edits`, {
+      by: "staff",
+      changes: [{ op: "add", variantId: w.shop.B.id, quantity: 2 }],
+    }, 201);
+
+    const detail = await w.ok("GET", `/orders/${order.number}`, undefined);
+    const addedLine = detail.lines.find((l: { addedByEdit: string | null }) => l.addedByEdit !== null);
+    assert.ok(addedLine, "expected edit-added line on GET /orders");
+    assert.deepEqual(
+      {
+        refundableQuantity: addedLine.refundableQuantity,
+        cancellableQuantity: addedLine.cancellableQuantity,
+        returnableQuantity: addedLine.returnableQuantity,
       },
       {
         refundableQuantity: 0,

@@ -85,6 +85,7 @@ import {
   zeroDueTermsDigest,
   zeroDueTermsOf,
   type ZeroDueGiftCardTender,
+  type ZeroDueTenderPlan,
 } from "./free.ts";
 
 /** Stripe allows a session to last 30 minutes to 24 hours; the extra minute covers the request's own latency. */
@@ -364,12 +365,110 @@ export async function prepareStorefrontFree(
   return result;
 }
 
-export const ZERO_DUE_DRIFT_MESSAGE = "Your order details changed. Please review your checkout again before placing your order.";
+const ZERO_DUE_DRIFT_MESSAGE = "Your order details changed. Please review your checkout again before placing your order.";
 
 type PreparedStep =
   | { kind: "created"; checkout: Created }
   | { kind: "paid"; orgId: string; sessionId: string }
   | { kind: "review"; checkout: Created };
+
+type ZeroDueReviewInput = {
+  priced: Created;
+  taxProvider: string;
+  taxMode: Created["taxMode"];
+  totalMinor: bigint;
+  tenderPlan: ZeroDueTenderPlan | null;
+  zeroDueOnly: boolean;
+  buyerEmail: string | null;
+  shipping: boolean;
+  deliveryAddress: DeliveryAddress | null;
+};
+
+type ZeroDueReviewDecision =
+  | { kind: "review"; checkout: Created }
+  | { kind: "review_needs_tax"; checkout: Created }
+  | { kind: "proceed" };
+
+function classifyZeroDueReview(args: ZeroDueReviewInput): ZeroDueReviewDecision {
+  const { priced, taxProvider, taxMode, totalMinor, tenderPlan, zeroDueOnly, buyerEmail, shipping, deliveryAddress } = args;
+  if (zeroDueOnly) {
+    if (!tenderPlan || taxProvider !== "none" || taxMode !== "none" || tenderPlan.remainingMinor > 0n) {
+      throw new CheckoutNotConfigured();
+    }
+    requireFreeOrderDetails({ buyerEmail, shipping, deliveryAddress });
+    return {
+      kind: "review",
+      checkout: {
+        ...priced,
+        taxMinor: 0n,
+        giftCardMinor: tenderPlan.giftCardMinor,
+        storeCreditMinor: tenderPlan.storeCreditMinor,
+        giftCardTenders: tenderPlan.giftCardTenders,
+      },
+    };
+  }
+  if (!tenderPlan || tenderPlan.remainingMinor > 0n) return { kind: "proceed" };
+  if (totalMinor === 0n) {
+    requireFreeOrderDetails({ buyerEmail, shipping, deliveryAddress });
+    return {
+      kind: "review",
+      checkout: { ...priced, taxMinor: 0n, giftCardMinor: 0n, storeCreditMinor: 0n, giftCardTenders: [] },
+    };
+  }
+  if (taxProvider === "none" && taxMode === "none") {
+    if (tenderPlan.storeCreditMinor > 0n) {
+      requireFreeOrderDetails({ buyerEmail, shipping, deliveryAddress });
+      return {
+        kind: "review",
+        checkout: {
+          ...priced,
+          taxMinor: 0n,
+          giftCardMinor: tenderPlan.giftCardMinor,
+          storeCreditMinor: tenderPlan.storeCreditMinor,
+          giftCardTenders: tenderPlan.giftCardTenders,
+        },
+      };
+    }
+    if (hasFreeOrderDetails({ buyerEmail, shipping, deliveryAddress })) {
+      return {
+        kind: "review",
+        checkout: {
+          ...priced,
+          taxMinor: 0n,
+          giftCardMinor: tenderPlan.giftCardMinor,
+          storeCreditMinor: 0n,
+          giftCardTenders: tenderPlan.giftCardTenders,
+        },
+      };
+    }
+    return { kind: "proceed" };
+  }
+  if (tenderPlan.storeCreditMinor > 0n) {
+    requireFreeOrderDetails({ buyerEmail, shipping, deliveryAddress });
+    return { kind: "review_needs_tax", checkout: priced };
+  }
+  if (hasFreeOrderDetails({ buyerEmail, shipping, deliveryAddress })) {
+    return { kind: "review_needs_tax", checkout: priced };
+  }
+  return { kind: "proceed" };
+}
+
+async function quoteZeroDueReviewWithTax(
+  deps: Pick<CheckoutDeps, "stripe" | "settlementCurrency" | "tax">,
+  checkout: Created,
+): Promise<{ kind: "review"; checkout: Created } | null> {
+  const estimate: Created = { ...checkout, lines: checkout.lines.map((line) => ({ ...line })) };
+  const quoted = await quoteTender(null, deps.stripe, estimate, deps.settlementCurrency, deps.tax);
+  const byKey = new Map((estimate.giftCards ?? []).map((card) => [card.applicationKey, card]));
+  estimate.giftCardTenders = quoted.amounts.map((a) => ({
+    id: a.id,
+    applicationKey: a.applicationKey,
+    ...(byKey.get(a.applicationKey)?.lastCharacters ? { lastCharacters: byKey.get(a.applicationKey)!.lastCharacters } : {}),
+    amountMinor: a.amount,
+  }));
+  const covered = sumMinor([estimate.giftCardMinor ?? 0n, estimate.storeCreditMinor ?? 0n]);
+  return covered === estimate.totalMinor ? { kind: "review", checkout: estimate } : null;
+}
 
 async function runPrepareCheckout(
   db: Db,
@@ -392,18 +491,20 @@ async function runPrepareCheckout(
       const step = await withTx(db, (tx) => prepare(tx, token, keyHash, now(), deps.paymentsShop, deps.settlementCurrency, inputs, pendingRuns, deps.shippingCountries, deps.tax)).catch(mapRefusal);
       if (step.kind === "preview") throw new Error("Unexpected checkout preview");
       if (step.kind === "review") return step;
+      if (step.kind === "review_landed") {
+        const landedReview = await withOrg(step.orgId, () => step.finish(db));
+        const decision = classifyZeroDueReview(landedReview);
+        if (decision.kind === "review") return decision;
+        if (decision.kind === "review_needs_tax") {
+          const reviewed = await quoteZeroDueReviewWithTax(deps, decision.checkout);
+          if (reviewed) return reviewed;
+        }
+        inputs.reviewZeroDue = false;
+        continue;
+      }
       if (step.kind === "review_needs_tax") {
-        const estimate: Created = { ...step.checkout, lines: step.checkout.lines.map((line) => ({ ...line })) };
-        const quoted = await quoteTender(null, deps.stripe, estimate, deps.settlementCurrency, deps.tax);
-        const byKey = new Map((estimate.giftCards ?? []).map((card) => [card.applicationKey, card]));
-        estimate.giftCardTenders = quoted.amounts.map((a) => ({
-          id: a.id,
-          applicationKey: a.applicationKey,
-          ...(byKey.get(a.applicationKey)?.lastCharacters ? { lastCharacters: byKey.get(a.applicationKey)!.lastCharacters } : {}),
-          amountMinor: a.amount,
-        }));
-        const covered = sumMinor([estimate.giftCardMinor ?? 0n, estimate.storeCreditMinor ?? 0n]);
-        if (covered === estimate.totalMinor) return { kind: "review", checkout: estimate };
+        const reviewed = await quoteZeroDueReviewWithTax(deps, step.checkout);
+        if (reviewed) return reviewed;
         inputs.reviewZeroDue = false;
         continue;
       }
@@ -593,7 +694,7 @@ const readOpenCheckout = prepared<[orgId: string, cartId: string], CheckoutRoute
     select ${openCheckoutColumns}
     from base.cm__checkouts where org_id = $1 and cart_id = $2 and status = 'open'`);
 
-async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymentsShop?: string, settlement?: string, opts: PrepareInputs = {}, pendingRuns?: PendingFunctionRun[], shippingCountries?: string[], tax?: CheckoutDeps["tax"]): Promise<Created | Preview | Superseded | { kind: "gift_card_removed" } | { kind: "review"; checkout: Created } | { kind: "review_needs_tax"; checkout: Created }> {
+async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymentsShop?: string, settlement?: string, opts: PrepareInputs = {}, pendingRuns?: PendingFunctionRun[], shippingCountries?: string[], tax?: CheckoutDeps["tax"]): Promise<Created | Preview | Superseded | { kind: "gift_card_removed" } | { kind: "review"; checkout: Created } | { kind: "review_needs_tax"; checkout: Created } | { kind: "review_landed"; orgId: string; finish: (db: Db) => Promise<ZeroDueReviewInput> }> {
   const candidates = await checkoutCandidates(tx, token, keyHash);
   const found = candidates.length === 1 ? candidates[0] : candidates.find(cart => cart.orgId === paymentsShop);
   if (!found) {
@@ -880,6 +981,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
     }
     await reserveStock(tx, orgId, cart.id, checkoutId, expiresAt, wanted, sortedCodes);
   }
+  const giftCardLinesMinor = sumMinor(entries.flatMap(({ variant }, index) => variant.isGiftCard ? [pricing.lines[index].totalMinor] : []));
   async function price(db: Db, landed: Awaited<ReturnType<typeof prepareLandedCost>>) {
     const ddp = landed.landedCostMode === "ddp";
     if (ddp && plans.size) throw new CheckoutRefused("landed_cost_unavailable", "Duties cannot be calculated for recurring shipments.");
@@ -910,7 +1012,7 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       ...(opts.express && inputs.functions.some((fn) => fn.deliveryCustomization) && { deliveryOptionOrder: ship.options.map((o) => o.id) }),
       shipping, offer, shipTo, giftCards: inputs.giftCards, attributes: cart.attributes,
       ...(storeCreditCustomerId && storeCreditAvailableMinor > 0n ? { storeCreditCustomerId, storeCreditAvailableMinor, useStoreCredit } : {}),
-      giftCardLinesMinor: sumMinor(entries.flatMap(({ variant }, index) => variant.isGiftCard ? [pricing.lines[index].totalMinor] : [])),
+      giftCardLinesMinor,
       deliveryAddress: cart.deliveryAddress?.address1 && cart.deliveryAddress.city ? cart.deliveryAddress : null, taxMode, taxesIncluded: inputs.taxInclusive, mode: plans.size ? "subscription" : "payment", shopCountry: inputs.shopCountry, cartVersion: cart.version, agentSource, agentProfileUrl, successUrl: cart.successUrl, cancelUrl: cart.cancelUrl, lines: landed.landedCostMode === "ddp" ? landed.lines : snapshot, expiresAt: sessionExpiresAt,
     };
     return { priced, taxProvider, taxMode, totalMinor, taxRoute, ddp };
@@ -958,8 +1060,38 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
       return { ...priced, deliveryAddress: cart.deliveryAddress };
     } };
   }
+  const zeroDueOnly = opts.zeroDueOnly === true;
+  const confirmZeroDue = opts.confirmZeroDue;
+  const baseTenderPlan = candidate && !plans.size && !deferred
+    ? planZeroDueTenders({
+      totalMinor: sumMinor([baseTotal, tipMinor]),
+      giftCardLinesMinor,
+      giftCards: inputs.giftCards,
+      useStoreCredit,
+      storeCreditCustomerId,
+      storeCreditAvailableMinor,
+    })
+    : null;
+  if (opts.reviewZeroDue && candidate && baseTenderPlan && baseTenderPlan.remainingMinor === 0n) {
+    const planned = await previewLocations(tx, orgId, stockDemand(snapshot, byId));
+    const quote = await previewLandedCost(tx, { ...initial, giftDeliveryAddress: cart.deliveryAddress, landedCostMode: null },
+      candidate, inputs.shopCountry, planned);
+    return {
+      kind: "review_landed",
+      orgId,
+      finish: async (db: Db) => {
+        const { priced, taxProvider, taxMode, totalMinor, ddp } = await price(db, await quote(db));
+        await validateCheckout(totalMinor);
+        const tenderPlan = !plans.size && !deferred && !ddp ? planZeroDueTenders(priced) : null;
+        return { priced, taxProvider, taxMode, totalMinor, tenderPlan, zeroDueOnly, buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress };
+      },
+    };
+  }
+  if (confirmZeroDue && cart.version !== confirmZeroDue.cartVersion) {
+    throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
+  }
   if (candidate) {
-    if (opts.zeroDueOnly) throw new CheckoutNotConfigured();
+    if (zeroDueOnly && (!baseTenderPlan || baseTenderPlan.remainingMinor > 0n)) throw new CheckoutNotConfigured();
     await insertCheckout(tx, ...checkoutInsert.bind(initial));
     await reserve();
   }
@@ -971,79 +1103,33 @@ async function prepare(tx: Tx, token: string, keyHash: string, now: Date, paymen
   if (storefrontFree && (totalMinor !== 0n || shipping || taxMode !== "none")) {
     throw new CheckoutRefused("payments_unavailable", "Continue in checkout.");
   }
-  const zeroDueOnly = opts.zeroDueOnly === true;
-  const confirmZeroDue = opts.confirmZeroDue;
-  const tenderPlan = !plans.size && !deferred && !candidate ? planZeroDueTenders(priced) : null;
+  const tenderPlan = !plans.size && !deferred && !ddp ? planZeroDueTenders(priced) : null;
   if (opts.reviewZeroDue) {
-    if (zeroDueOnly) {
-      if (!tenderPlan || taxProvider !== "none" || taxMode !== "none" || tenderPlan.remainingMinor > 0n) {
-        throw new CheckoutNotConfigured();
-      }
-      requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
+    const decision = classifyZeroDueReview({
+      priced,
+      taxProvider,
+      taxMode,
+      totalMinor,
+      tenderPlan,
+      zeroDueOnly,
+      buyerEmail: cart.buyerEmail,
+      shipping,
+      deliveryAddress: cart.deliveryAddress,
+    });
+    if (decision.kind !== "proceed") {
       await previewLocations(tx, orgId, stockDemand(snapshot, byId));
-      return {
-        kind: "review",
-        checkout: {
-          ...priced,
-          taxMinor: 0n,
-          giftCardMinor: tenderPlan.giftCardMinor,
-          storeCreditMinor: tenderPlan.storeCreditMinor,
-          giftCardTenders: tenderPlan.giftCardTenders,
-        },
-      };
-    }
-    if (tenderPlan && tenderPlan.remainingMinor === 0n) {
-      if (totalMinor === 0n) {
-        requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
-        await previewLocations(tx, orgId, stockDemand(snapshot, byId));
-        return {
-          kind: "review",
-          checkout: { ...priced, taxMinor: 0n, giftCardMinor: 0n, storeCreditMinor: 0n, giftCardTenders: [] },
-        };
-      }
-      if (taxProvider === "none" && taxMode === "none") {
-        if (tenderPlan.storeCreditMinor > 0n) {
-          requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
-          await previewLocations(tx, orgId, stockDemand(snapshot, byId));
-          return {
-            kind: "review",
-            checkout: {
-              ...priced,
-              taxMinor: 0n,
-              giftCardMinor: tenderPlan.giftCardMinor,
-              storeCreditMinor: tenderPlan.storeCreditMinor,
-              giftCardTenders: tenderPlan.giftCardTenders,
-            },
-          };
-        }
-        if (hasFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress })) {
-          await previewLocations(tx, orgId, stockDemand(snapshot, byId));
-          return {
-            kind: "review",
-            checkout: {
-              ...priced,
-              taxMinor: 0n,
-              giftCardMinor: tenderPlan.giftCardMinor,
-              storeCreditMinor: 0n,
-              giftCardTenders: tenderPlan.giftCardTenders,
-            },
-          };
-        }
-      } else if (hasFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress })) {
-        await previewLocations(tx, orgId, stockDemand(snapshot, byId));
-        return { kind: "review_needs_tax", checkout: priced };
-      }
+      return decision;
     }
   }
   if (confirmZeroDue) {
     if (cart.version !== confirmZeroDue.cartVersion) {
       throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
     }
+    if (zeroDueOnly && (ddp || taxProvider !== "none" || taxMode !== "none")) {
+      throw new CheckoutNotConfigured();
+    }
     if (!tenderPlan) {
       throw new CheckoutRefused("unavailable", ZERO_DUE_DRIFT_MESSAGE);
-    }
-    if (zeroDueOnly && (taxProvider !== "none" || taxMode !== "none")) {
-      throw new CheckoutNotConfigured();
     }
     requireFreeOrderDetails({ buyerEmail: cart.buyerEmail, shipping, deliveryAddress: cart.deliveryAddress });
     if (taxProvider === "none" && taxMode === "none") {
@@ -1633,7 +1719,12 @@ export async function completeZeroDueCheckout(
   return await placeFreeOrder(db, c);
 }
 
-export async function finishStripe(db: Db, deps: CheckoutDeps & { stripe: NonNullable<CheckoutDeps["stripe"]> }, c: Created): Promise<StartResult> {
+export async function finishStripe(
+  db: Db,
+  deps: CheckoutDeps & { stripe: NonNullable<CheckoutDeps["stripe"]> },
+  c: Created,
+  opts: { reviewZeroDue?: boolean } = {},
+): Promise<StartResult> {
   const { stripe } = deps;
   let session: { id: string; url: string | null; client_secret: string | null };
   try {
@@ -1654,6 +1745,9 @@ export async function finishStripe(db: Db, deps: CheckoutDeps & { stripe: NonNul
     const tenderApplied = sumMinor([c.giftCardMinor ?? 0n, c.storeCreditMinor ?? 0n]);
     // Total fully covered by store credit (alone or with gift cards): place directly without making a Stripe session.
     if (c.mode === "payment" && (c.storeCreditMinor ?? 0n) > 0n && tenderApplied === c.totalMinor) {
+      if (opts.reviewZeroDue) {
+        throw new CheckoutRefused("unavailable", "Review your order before placing it.");
+      }
       requireFreeOrderDetails({ buyerEmail: c.buyerEmail, shipping: c.shipping, deliveryAddress: c.deliveryAddress });
       return await placeFreeOrder(db, c);
     }

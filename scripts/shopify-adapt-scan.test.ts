@@ -69,10 +69,10 @@ test("scans GraphQL operations in .js, .jsx, .mjs, and .cjs files", (t) => {
     "legacy.cjs": "module.exports = 'query CjsProducts { products(first: 1) { nodes { id } } }';\n",
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /\| Admin GraphQL \| JsProducts \| Supported \|/);
-  assert.match(result.stdout, /\| Admin GraphQL \| JsxProducts \| Supported \|/);
-  assert.match(result.stdout, /\| Admin GraphQL \| MjsProducts \| Supported \|/);
-  assert.match(result.stdout, /\| Admin GraphQL \| CjsProducts \| Supported \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| JsProducts \| Schema compatible \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| JsxProducts \| Schema compatible \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| MjsProducts \| Schema compatible \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| CjsProducts \| Schema compatible \|/);
   assert.doesNotMatch(result.stdout, /Scan diagnostics/);
 });
 
@@ -92,7 +92,7 @@ test("a static query that spreads an interpolated fragment is not reported as su
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /\| Admin GraphQL \| Plain \| Unsupported \|[^\n]*interpolation/);
-  assert.match(result.stdout, /\| Admin GraphQL \| Clean \| Supported \|/);
+  assert.match(result.stdout, /\| Admin GraphQL \| Clean \| Schema compatible \|/);
 });
 
 test("flags legacy REST Admin API calls as Unsupported while excluding /shop.json, /graphql.json, and /webhooks*.json", (t) => {

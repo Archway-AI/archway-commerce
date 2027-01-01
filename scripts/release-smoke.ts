@@ -43,7 +43,7 @@ type Cart = {
 type Jar = Map<string, string>;
 
 const DEFAULT_API_URL = "http://127.0.0.1:4318";
-const DEFAULT_ADMIN_URL = "http://127.0.0.1:3000";
+const DEFAULT_ADMIN_URL = "http://127.0.0.1:3713";
 const DEFAULT_GIFT_CARD_CODE = "DEMO-GIFT-CARD-2026";
 const DEFAULT_DISCOUNT_CODE = "WELCOME10";
 const DEMO_STOREFRONT_TOKEN = "prototype-not-a-secret";
@@ -259,7 +259,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       if (!/^\/(sign-in|login|signin)(\/|$)/.test(target.pathname)) fail(`admin UI redirects to ${target.pathname}, not a sign-in page`);
       return `GET ${adminUrl} ${res.status} -> ${target.pathname}`;
     }
-    return fail(`GET ${adminUrl} answered HTTP ${res.status}`);
+    fail(`GET ${adminUrl} answered HTTP ${res.status}`);
   });
 
   if (options.orgId !== undefined) {
@@ -326,7 +326,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     const cart = await mutate("cartBuyerIdentityUpdate", `mutation SmokeBuyer($cartId: ID!, $buyerIdentity: CartBuyerIdentityInput!) { cartBuyerIdentityUpdate(cartId: $cartId, buyerIdentity: $buyerIdentity) { cart { ${CART_FIELDS} } userErrors { field message } } }`,
       { cartId: flow.cartId, buyerIdentity: { email: BUYER_EMAIL, countryCode: country, deliveryAddressPreferences: [{ deliveryAddress: addressFor(country) }] } });
     let url: URL;
-    try { url = new URL(cart.checkoutUrl); } catch { return fail(`checkoutUrl is not a URL: ${describe(cart.checkoutUrl)}`); }
+    try { url = new URL(cart.checkoutUrl); } catch { fail(`checkoutUrl is not a URL: ${describe(cart.checkoutUrl)}`); }
     if (url.protocol !== "http:" && url.protocol !== "https:") fail(`checkoutUrl protocol ${url.protocol}`);
     flow.checkoutUrl = url.toString();
     return `buyer ${BUYER_EMAIL} (${country}), checkoutUrl ${url.origin}${url.pathname}`;

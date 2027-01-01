@@ -10,14 +10,48 @@ import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { archwayV1Headers, buildArchwayV1Envelope } from "../../src/events/archway-v1.ts";
 import { deliveryHeaders } from "../../src/events/webhooks.ts";
-import { planReservation } from "../../src/fulfillment/allocation.ts";
+import { planReservation, type FreeAt } from "../../src/fulfillment/allocation.ts";
 import { shareMinor } from "../../src/money/money.ts";
 import { allocateRefund, priceRequest } from "../../src/pricing/engine.ts";
 import { signBody } from "../../src/webhooks/outbox.ts";
 import { conclude, makeEvidence, parseFlags } from "../lib/evidence.ts";
 
-type Step = { op: string; note?: string; input: any; expect: unknown };
+type Step = { op: string; note?: string; input: Record<string, unknown>; expect: unknown };
 type Case = { name: string; source: string; needs: string; steps: Step[] };
+
+function asString(input: Record<string, unknown>, key: string): string {
+  const value = input[key];
+  if (typeof value !== "string") throw new Error(`expected string for input.${key}`);
+  return value;
+}
+
+function asNumber(input: Record<string, unknown>, key: string): number {
+  const value = input[key];
+  if (typeof value !== "number") throw new Error(`expected number for input.${key}`);
+  return value;
+}
+
+function asBigInt(input: Record<string, unknown>, key: string): bigint {
+  const value = input[key];
+  if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") return BigInt(value);
+  throw new Error(`expected bigint-compatible value for input.${key}`);
+}
+
+function asRecord(input: Record<string, unknown>, key: string): Record<string, unknown> {
+  const value = input[key];
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`expected object for input.${key}`);
+  return value as Record<string, unknown>;
+}
+
+function asLevels(input: Record<string, unknown>, key: string): FreeAt[] {
+  const value = input[key];
+  if (!Array.isArray(value)) throw new Error(`expected array for input.${key}`);
+  return value.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`expected object for input.${key}[${idx}]`);
+    const row = item as Record<string, unknown>;
+    return { locationId: asString(row, "locationId"), free: asNumber(row, "free") };
+  });
+}
 
 /** Every string under a key ending in Minor is money: decimal string in the file, bigint for the engine. */
 const toBigint = (v: unknown, key = ""): unknown => Array.isArray(v) ? v.map((x) => toBigint(x, key))
@@ -47,28 +81,62 @@ const receiverAccepts = (body: string, secret: string, signature: string) => {
   return got.length === want.length && timingSafeEqual(got, want);
 };
 
-const ops: Record<string, (input: any) => unknown> = {
+const ops: Record<string, (input: Record<string, unknown>) => unknown> = {
   price: (i) => toWire(priceRequest(toBigint(i) as Parameters<typeof priceRequest>[0])),
   "refund-allocate": (i) => toWire(allocateRefund(toBigint(i) as Parameters<typeof allocateRefund>[0])),
-  reserve: (i) => planReservation(i.levels, i.quantity),
-  share: (i) => ({ minor: shareMinor(BigInt(i.minor), BigInt(i.part), BigInt(i.whole)).toString() }),
-  "hmac-sign": (i) => ({ signature: signBody(i.body, i.secret) }),
-  "hmac-verify": (i) => ({ valid: receiverAccepts(i.body, i.secret, i.signature) }),
+  reserve: (i) => planReservation(asLevels(i, "levels"), asNumber(i, "quantity")),
+  share: (i) => ({ minor: shareMinor(asBigInt(i, "minor"), asBigInt(i, "part"), asBigInt(i, "whole")).toString() }),
+  "hmac-sign": (i) => ({ signature: signBody(asString(i, "body"), asString(i, "secret")) }),
+  "hmac-verify": (i) => ({ valid: receiverAccepts(asString(i, "body"), asString(i, "secret"), asString(i, "signature")) }),
   "shopify-headers": (i) => {
-    const headers = deliveryHeaders({ ...i, triggeredAt: new Date(i.triggeredAt) });
-    return { headers, hmacVerifies: receiverAccepts(i.body, i.secret, headers["x-shopify-hmac-sha256"]) };
+    const body = asString(i, "body");
+    const secret = asString(i, "secret");
+    const name = i.name === undefined || i.name === null ? undefined : asString(i, "name");
+    const headers = deliveryHeaders({
+      topic: asString(i, "topic"),
+      body,
+      secret,
+      shopDomain: asString(i, "shopDomain"),
+      webhookId: asString(i, "webhookId"),
+      eventId: asString(i, "eventId"),
+      triggeredAt: new Date(asString(i, "triggeredAt")),
+      ...(name !== undefined ? { name } : {}),
+    });
+    return { headers, hmacVerifies: receiverAccepts(body, secret, headers["x-shopify-hmac-sha256"]) };
   },
   "archway-v1": (i) => {
-    const envelope = buildArchwayV1Envelope({ eventId: i.eventId, orgId: i.orgId, topic: i.topic, occurredAt: new Date(i.occurredAt), snapshot: i.snapshot, personalData: true });
+    const eventId = asString(i, "eventId");
+    const orgId = asString(i, "orgId");
+    const topic = asString(i, "topic");
+    const secret = asString(i, "secret");
+    const envelope = buildArchwayV1Envelope({
+      eventId,
+      orgId,
+      topic,
+      occurredAt: new Date(asString(i, "occurredAt")),
+      snapshot: asRecord(i, "snapshot"),
+      personalData: true,
+    });
     const body = JSON.stringify(envelope);
-    const headers = archwayV1Headers({ eventId: i.eventId, orgId: i.orgId, topic: i.topic, body, secret: i.secret, now: new Date(i.now) });
+    const headers = archwayV1Headers({ eventId, orgId, topic, body, secret, now: new Date(asString(i, "now")) });
     const [t, v1] = headers["x-archway-signature-v2"].split(",").map((p) => p.slice(p.indexOf("=") + 1));
-    const hex = createHmac("sha256", i.secret).update(`${t}.${body}`).digest("hex");
+    const hex = createHmac("sha256", secret).update(`${t}.${body}`).digest("hex");
     return { envelope, headers, signatureVerifies: t === headers["x-archway-timestamp"] && v1 === hex };
   },
   "archway-v1-no-snapshot": (i) => {
-    try { buildArchwayV1Envelope({ ...i, occurredAt: new Date(i.occurredAt), snapshot: null, personalData: true }); return { throws: null }; }
-    catch (e) { return { throws: (e as Error).message }; }
+    try {
+      buildArchwayV1Envelope({
+        eventId: asString(i, "eventId"),
+        orgId: asString(i, "orgId"),
+        topic: asString(i, "topic"),
+        occurredAt: new Date(asString(i, "occurredAt")),
+        snapshot: null,
+        personalData: true,
+      });
+      return { throws: null };
+    } catch (e) {
+      return { throws: (e as Error).message };
+    }
   },
 };
 

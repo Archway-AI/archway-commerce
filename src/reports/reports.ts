@@ -1428,7 +1428,57 @@ function liabilityTotals(row: Row) {
 
 export async function taxLiability(db: Db, orgId: string, r: Range) {
   const amounts = await rowsOf(db, sql`
-    with events as (
+    with refund_rows as (
+      select
+        f.id,
+        f.order_id,
+        coalesce(
+          rp.request_id::text,
+          case when f.gift_transaction_id is not null and gpt.provider_event_id is not null then gpt.provider_event_id else f.id::text end
+        ) as group_key,
+        f.amount_minor::bigint as amount_minor,
+        f.shipping_minor::bigint as shipping_minor,
+        f.tax_minor::bigint as tax_minor,
+        f.duty_minor::bigint as duty_minor,
+        f.import_tax_minor::bigint as import_tax_minor,
+        f.customs_fee_minor::bigint as customs_fee_minor
+      from base.cm__refunds f
+      left join base.cm__payment_transactions gpt
+        on gpt.org_id = f.org_id and gpt.id = f.gift_transaction_id
+        and gpt.kind = 'refund' and gpt.provider in ('gift_card', 'store_credit')
+      left join lateral (
+        select p.request_id
+        from base.cm__refund_plans p
+        where p.org_id = f.org_id and p.order_id = f.order_id
+          and (
+            p.request_id = f.id
+            or (gpt.provider_event_id is not null and p.request_id::text = gpt.provider_event_id)
+            or (
+              jsonb_typeof(p.result -> 'allocation') = 'array'
+              and exists (
+                select 1 from jsonb_array_elements(p.result -> 'allocation') a
+                where a ->> 'refundId' = f.id::text
+              )
+            )
+          )
+        limit 1
+      ) rp on true
+      where f.org_id = ${orgId} and f.status = 'succeeded' and ${within(r, sql`f.created_at`)}
+    ), refund_groups as (
+      select
+        rr.order_id,
+        rr.group_key,
+        array_agg(rr.id) as refund_ids,
+        sum(rr.amount_minor)::bigint as amount_minor,
+        sum(rr.shipping_minor)::bigint as shipping_minor,
+        sum(rr.tax_minor)::bigint as tax_minor,
+        sum(rr.duty_minor)::bigint as duty_minor,
+        sum(rr.import_tax_minor)::bigint as import_tax_minor,
+        sum(rr.customs_fee_minor)::bigint as customs_fee_minor
+      from refund_rows rr
+      group by rr.order_id, rr.group_key
+      having sum(rr.tax_minor) <> 0
+    ), events as (
       select o.id as order_id, 1 as orders,
         ${taxLiabilityOrderGrossSales} as gross_sales,
         ${taxLiabilityOrderTaxableSales} as taxable_sales,
@@ -1454,8 +1504,8 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       select f.order_id, 0, 0::bigint,
         ${taxLiabilityRefundTaxableSales},
         0::bigint, 0::bigint, f.tax_minor::bigint, 0::bigint
-      from base.cm__refunds f
-      join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id
+      from refund_groups f
+      join base.cm__orders o on o.org_id = ${orgId} and o.id = f.order_id
       left join lateral (
         select
           count(*)::int as line_count,
@@ -1469,9 +1519,8 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
         left join base.cm__order_lines l on l.org_id = rl.org_id and l.id = rl.order_line_id
         left join base.cm__variants v on v.org_id = l.org_id and v.id = l.variant_id
         left join base.cm__products p on p.org_id = l.org_id and p.id = l.product_id
-        where rl.org_id = f.org_id and rl.refund_id = f.id
+        where rl.org_id = ${orgId} and rl.order_id = f.order_id and rl.refund_id = any(f.refund_ids)
       ) rls on true
-      where f.org_id = ${orgId} and f.status = 'succeeded' and f.tax_minor <> 0 and ${within(r, sql`f.created_at`)}
       union all
       select e.order_id, 0, 0::bigint,
         ${taxLiabilityEditTaxableSales},

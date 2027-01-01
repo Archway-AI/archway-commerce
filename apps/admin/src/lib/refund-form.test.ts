@@ -233,4 +233,80 @@ describe("partial-fulfillment refund cards and quote/submit parity", () => {
     expect(reversedCards[0]!.lines[0]!.restockableMax).toBe(0);
     expect(restockLock("fulfilled", false, reversedCards[0]!.lines)).toContain("already restocked");
   });
+
+  it("caps Fulfilled quantity at restockableMax while Restock is checked, allows non-restockable units when unchecked, and rejects invalid restock picks", () => {
+    const cards = refundCards([
+      makeLine({
+        quantity: 4,
+        fulfilledQuantity: 2,
+        refundedQuantity: 0,
+        refundableQuantity: 4,
+        cancellableQuantity: 2,
+        returnableQuantity: 1,
+      }),
+    ]);
+    const unfulfilledLine = cards.find((c) => c.status === "unfulfilled")!.lines[0]!;
+    const fulfilledLine = cards.find((c) => c.status === "fulfilled")!.lines[0]!;
+
+    expect(unfulfilledLine.max).toBe(2);
+    expect(unfulfilledLine.restockableMax).toBe(2);
+    expect(fulfilledLine.max).toBe(2);
+    expect(fulfilledLine.restockableMax).toBe(1);
+
+    expect(maxSelectableForCardLine(fulfilledLine, "fulfilled", {}, true)).toBe(1);
+    expect(maxSelectableForCardLine(fulfilledLine, "fulfilled", {}, false)).toBe(2);
+
+    const invalidRestock = buildRefundLineItems([
+      {
+        lineId: "line-1",
+        productTitle: "Canvas Tote",
+        refundableMax: 4,
+        restockableMax: 1,
+        quantity: 2,
+        status: "fulfilled",
+        restock: true,
+      },
+    ]);
+    expect(invalidRestock.ok).toBe(false);
+    expect(invalidRestock.items).toEqual([]);
+    expect(invalidRestock.splitDispositionError).toContain("Only 1 unit(s)");
+    expect(invalidRestock.splitDispositionError).toContain("RETURN");
+    expect(invalidRestock.splitDispositionError).toContain("NO_RESTOCK");
+    expect(() =>
+      refundBody({
+        picks: [
+          {
+            lineId: "line-1",
+            productTitle: "Canvas Tote",
+            refundableMax: 4,
+            restockableMax: 1,
+            quantity: 2,
+            status: "fulfilled",
+            restock: true,
+          },
+        ],
+        shippingMinor: 0,
+        reason: "",
+        notify: false,
+        transactions: [{ gateway: "stripe", amountMinor: 5000 }],
+      }),
+    ).toThrow(/Only 1 unit\(s\)/);
+
+    const validNoRestock = buildRefundLineItems([
+      {
+        lineId: "line-1",
+        productTitle: "Canvas Tote",
+        refundableMax: 4,
+        restockableMax: 1,
+        quantity: 2,
+        status: "fulfilled",
+        restock: false,
+      },
+    ]);
+    expect(validNoRestock).toEqual({
+      ok: true,
+      items: [{ lineItemId: "line-1", quantity: 2, restockType: "NO_RESTOCK" }],
+      splitDispositionError: null,
+    });
+  });
 });

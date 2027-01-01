@@ -6,7 +6,6 @@ import { after, before, describe, test, type TestContext } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { writeCart } from "../cart/cart.ts";
 import { agentHarness, UCP_ADDRESS } from "../checkout/agent-harness.ts";
-import { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE } from "../checkout/tax-sale.ts";
 import { startCheckout, type SnapshotLine } from "../checkout/start.ts";
 import { beginCheckout, deliver, fakeDeps, sessionObject, stripeEvent, testApp } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
@@ -21,6 +20,7 @@ import { anrokTaxProvider } from "./anrok-adapter.ts";
 import { avalaraTaxProvider } from "./avalara-adapter.ts";
 import { FakeAnrok } from "./fake-anrok.ts";
 import { FakeAvalara } from "./fake-avalara.ts";
+import { effectiveStripeTaxCode, NON_TAXABLE_STRIPE_TAX_CODE } from "./product-tax-code.ts";
 
 const ADDRESS = { address1: "1 King St", city: "Toronto", provinceCode: "ON", countryCode: "CA", zip: "M5V 2T6" };
 
@@ -158,8 +158,8 @@ describe("variant taxable flag across Stripe Tax checkout, edits, drafts, and re
     assert.equal(ordA.taxMinor, 720n);
     assert.equal(ordB.taxMinor, 0n);
 
-    // Partial refund 1: refund the non-taxable line B ($18 net, $0 tax) — split across $10 gift card + $8 card,
-    // EVERY tax reversal leg must target lineB with taxMinor: 0 (reversing $0 total tax, never flat-amount prorating!).
+    // Partial refund 1: refund the non-taxable line B ($18 net, $0 tax), split across $10 gift card + $8 card.
+    // Every tax reversal leg must target lineB with taxMinor: 0 (reversing $0 total tax, never flat-amount prorating).
     const reversalsBeforeB = w.stripe.taxReversals.length;
     const refB = await w.ok("POST", `/orders/${order.id}/refunds`, {
       refundLineItems: [{ lineItemId: ordB.id, quantity: 1 }],
@@ -174,7 +174,7 @@ describe("variant taxable flag across Stripe Tax checkout, edits, drafts, and re
     assert.equal(revBLines.reduce((s, l) => s + l.taxMinor, 0), 0);
     assert.ok(revBLines.every((l) => l.reference === ordB.taxReference && l.taxMinor === 0));
 
-    // Partial refund 2: refund the taxable line A ($72 net, $7.20 tax) — tax reversal must reverse $7.20 tax!
+    // Partial refund 2: refund the taxable line A ($72 net, $7.20 tax). Tax reversal must reverse $7.20 tax.
     const reversalsBeforeA = w.stripe.taxReversals.length;
     const refA = await w.ok("POST", `/orders/${order.id}/refunds`, {
       refundLineItems: [{ lineItemId: ordA.id, quantity: 1 }],

@@ -78,8 +78,6 @@ const commit = () => {
   }
 };
 
-// ---- Stripe and Stripe Tax: the real port over the offline API stand-in ----
-
 const stripeRoute: Route = { paymentProvider: "stripe", orgId: "org_sim", accountId: "acct_sim", merchantAccountId: "merchant_sim", live: false };
 
 function stripeWorld(wrapFetch: (inner: typeof fetch) => typeof fetch = (f) => f) {
@@ -204,8 +202,6 @@ const stripeScenarios: Registry = {
   },
 };
 
-// ---- PayPal ----
-
 const payPalRoute = { orgId: "org", accountId: "account", merchantAccountId: "merchant", live: false, paymentProvider: "paypal" } as const;
 const epoch = Date.parse("2026-12-21T00:00:00Z");
 const payPalPurchase = (capture: Purchase["capture"], key = "create"): Purchase => ({
@@ -300,8 +296,6 @@ const payPalScenarios: Registry = {
     },
   },
 };
-
-// ---- Braintree ----
 
 const btSale = (orderId: string, nonce: string, capture: boolean, amount = "12.34") =>
   ({ merchantAccountId: "test", orderId, amount, paymentMethodNonce: nonce, options: { submitForSettlement: capture } });

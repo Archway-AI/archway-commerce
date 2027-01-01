@@ -208,5 +208,3 @@ export class FakeStripeHttp {
     return this.error(400, "invalid_request_error", { code: "payment_intent_unexpected_state", message: `Cannot ${action} a ${collection} in its current state` });
   }
 }
-
-export const fakeStripeFetch = (fake = new FakeStripeHttp()) => ({ fake, fetch: fake.fetch as typeof fetch });

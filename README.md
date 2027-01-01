@@ -58,7 +58,7 @@ Archway Commerce charges no revenue share or GMV fee. Provider fees still apply.
 
 | Provider | Phase 1 checkout and operations | Limits |
 | --- | --- | --- |
-| Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. |
+| Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. No tax-inclusive agent checkouts with calculated tax. |
 | PayPal Complete Payments | Fixed-price checkout with a validated shipping address for physical goods, capture, partial refunds and recovery of pending refunds as they settle | No calculated tax (including Stripe Tax), gift cards, store credit, selling plans, subscriptions, preorders or agent checkout. |
 | Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage, both shop and destination must be in the US or Canada. |
 
@@ -180,7 +180,7 @@ See [all examples](examples/README.md) for setup and offline tests.
 
 **Do passwords and subscription payment tokens transfer?** Passwords cannot transfer. Invite customers to sign in with one-time codes. Arrange token migration separately with the providers or keep existing subscriptions on Shopify. See the [import checklist](docs/shopify-import.md#before-switching-stores).
 
-**How do I verify a release?** With the demo owner key exported, run [`node scripts/release-smoke.ts`](scripts/release-smoke.ts) against a disposable shop. Use [`pnpm verify --list`](scripts/verify/cli.ts) to inspect suites and `pnpm verify release` for the release run. Check skipped steps and [Storefront fixture coverage](conformance/COVERAGE.md).
+**How do I verify a release?** With the demo owner key exported, run [`node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY"`](scripts/release-smoke.ts) against a disposable shop. Use [`pnpm verify --list`](scripts/verify/cli.ts) to inspect suites and `pnpm verify release` for the release run. Check skipped steps and [Storefront fixture coverage](conformance/COVERAGE.md).
 
 ## Release status
 

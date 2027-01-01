@@ -309,9 +309,33 @@ test("webhook event identity, state and related capture", () => {
     assert.equal(normalized.id, event_type.startsWith("MERCHANT") ? "merchant" :
       event_type.startsWith("CUSTOMER") ? "dispute" : "resource");
     assert.deepEqual(normalized.amount, amount);
-    if (state === "refunded" || state === "pending" || state === "failed") assert.equal(normalized.captureId, "cap");
+    if (state === "refunded" || state === "pending" || state === "failed" || state === "reversed") assert.equal(normalized.captureId, "cap");
   }
   assert.equal(normalizePayPalEvent({ id: "evt", event_type: "other", resource: {} }), null);
+
+  const reversedViaUpLink = normalizePayPalEvent({
+    id: "evt_rev_up",
+    event_type: "PAYMENT.CAPTURE.REVERSED",
+    resource: {
+      id: "REF_123",
+      amount: toMoney(amount),
+      links: [{ rel: "up", href: "https://api-m.paypal.com/v2/payments/captures/CAP_999?source=webhook" }],
+    },
+  });
+  assert.equal(reversedViaUpLink?.id, "REF_123");
+  assert.equal(reversedViaUpLink?.captureId, "CAP_999");
+
+  const reversedCaptureItself = normalizePayPalEvent({
+    id: "evt_rev_cap",
+    event_type: "PAYMENT.CAPTURE.REVERSED",
+    resource: {
+      id: "CAP_999",
+      amount: toMoney(amount),
+      links: [{ rel: "up", href: "https://api-m.paypal.com/v2/checkout/orders/ORD_1" }],
+    },
+  });
+  assert.equal(reversedCaptureItself?.id, "CAP_999");
+  assert.equal(reversedCaptureItself?.captureId, "CAP_999");
 });
 
 test("evidence rejects more than ten formatted notes or oversized documents before reconciliation", async () => {
@@ -481,11 +505,9 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
     countryCode: "CA",
   };
 
-  // shippingRequired=true without shippingAddress is rejected before calling PayPal.
   assert.equal((await failure(gateway.createSession({ ...purchase, key: "missing-addr", shippingRequired: true }, o))).code, "invalid");
   assert.equal(fake.orders.size, 0);
 
-  // Digital order (shippingRequired=false) sends NO_SHIPPING and omits purchase_units[0].shipping.
   const digital = await value(gateway.createSession({ ...purchase, key: "digital", shippingRequired: false }, o));
   const digitalReq = await fake.requests.at(-1)!.json() as {
     purchase_units: { shipping?: unknown }[];
@@ -496,7 +518,6 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
   fake.approve(digital.id);
   assert.equal((await value(gateway.confirm({ key: "confirm-digital", sessionId: digital.id, token: digital.id }, o))).state, "paid");
 
-  // Shippable order sends SET_PROVIDED_ADDRESS and full shipping address.
   const shippable = await value(gateway.createSession({
     ...purchase, key: "ship-ok", shippingRequired: true, shippingAddress,
   }, o));
@@ -516,11 +537,11 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
       country_code: "CA",
     },
   });
-  // Normalized address agreement (case, whitespace, postal hyphen/space) succeeds cleanly.
   fake.approve(shippable.id, {
     shipping: {
       address: {
         address_line_1: "  1   main st ",
+        address_line_2: "  suite   400 ",
         admin_area_2: "toronto",
         admin_area_1: "on",
         postal_code: "m5v1a1",
@@ -530,7 +551,6 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
   });
   assert.equal((await value(gateway.confirm({ key: "confirm-ship-ok", sessionId: shippable.id, token: shippable.id }, o))).state, "paid");
 
-  // Mismatched returned address refuses BEFORE calling captureOrder or authorizeOrder.
   const tampered = await value(gateway.createSession({
     ...purchase, key: "ship-mismatch", shippingRequired: true, shippingAddress,
   }, o));
@@ -538,6 +558,7 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
     shipping: {
       address: {
         address_line_1: "999 Other Ave",
+        address_line_2: "Suite 400",
         admin_area_2: "Ottawa",
         admin_area_1: "ON",
         postal_code: "K1A 0B1",
@@ -553,6 +574,102 @@ test("PayPal shipping preferences: SET_PROVIDED_ADDRESS, NO_SHIPPING, and confir
     unknown: false,
     reason: "shipping_address_mismatch",
   });
-  assert.equal(fake.captures.size, capturesBefore, "mismatched address must be refused before capture");
-  assert.equal(fake.orders.get(tampered.id)?.status, "APPROVED", "order must remain uncaptured on PayPal");
+  assert.equal(fake.captures.size, capturesBefore);
+  assert.equal(fake.orders.get(tampered.id)?.status, "APPROVED");
+
+  const addr2Changed = await value(gateway.createSession({
+    ...purchase, key: "ship-addr2-mismatch", shippingRequired: true, shippingAddress,
+  }, o));
+  fake.approve(addr2Changed.id, {
+    shipping: {
+      address: {
+        address_line_1: "1 Main St",
+        address_line_2: "Unit 999",
+        admin_area_2: "Toronto",
+        admin_area_1: "ON",
+        postal_code: "M5V 1A1",
+        country_code: "CA",
+      },
+    },
+  });
+  assert.deepEqual(await failure(gateway.confirm({ key: "confirm-addr2-mismatch", sessionId: addr2Changed.id, token: addr2Changed.id }, o)), {
+    kind: "provider",
+    code: "conflict",
+    unknown: false,
+    reason: "shipping_address_mismatch",
+  });
+  assert.equal(fake.captures.size, capturesBefore);
+
+  const addr2Dropped = await value(gateway.createSession({
+    ...purchase, key: "ship-addr2-dropped", shippingRequired: true, shippingAddress,
+  }, o));
+  fake.approve(addr2Dropped.id, {
+    shipping: {
+      address: {
+        address_line_1: "1 Main St",
+        admin_area_2: "Toronto",
+        admin_area_1: "ON",
+        postal_code: "M5V 1A1",
+        country_code: "CA",
+      },
+    },
+  });
+  assert.deepEqual(await failure(gateway.confirm({ key: "confirm-addr2-dropped", sessionId: addr2Dropped.id, token: addr2Dropped.id }, o)), {
+    kind: "provider",
+    code: "conflict",
+    unknown: false,
+    reason: "shipping_address_mismatch",
+  });
+  assert.equal(fake.captures.size, capturesBefore);
+
+  const omittedAddress = await value(gateway.createSession({
+    ...purchase, key: "ship-omitted", shippingRequired: true, shippingAddress,
+  }, o));
+  fake.approve(omittedAddress.id, { shipping: {} });
+  assert.deepEqual(await failure(gateway.confirm({ key: "confirm-omitted", sessionId: omittedAddress.id, token: omittedAddress.id }, o)), {
+    kind: "provider",
+    code: "conflict",
+    unknown: false,
+    reason: "shipping_address_mismatch",
+  });
+  assert.equal(fake.captures.size, capturesBefore);
+  assert.equal(fake.orders.get(omittedAddress.id)?.status, "APPROVED");
+
+  const postFake = new FakePayPal(() => epoch);
+  const postCaptureFetch: typeof fetch = async (input, init) => {
+    const res = await postFake.fetch(input, init);
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/capture") && res.ok) {
+      const body = await res.json() as { purchase_units: { shipping?: { address?: Record<string, string> } }[] };
+      body.purchase_units[0].shipping = {
+        address: {
+          address_line_1: "777 Post Capture St",
+          address_line_2: "Suite 400",
+          admin_area_2: "Toronto",
+          admin_area_1: "ON",
+          postal_code: "M5V 1A1",
+          country_code: "CA",
+        },
+      };
+      return Response.json(body, { status: res.status });
+    }
+    return res;
+  };
+  const postGateway = createPayPalGateway(
+    route,
+    new PayPalClient({ clientId: "platform", clientSecret: "test-only", fetch: postCaptureFetch, now: () => epoch }),
+    () => epoch,
+    1,
+  );
+  const postSession = await value(postGateway.createSession({
+    ...purchase, key: "ship-post-capture", shippingRequired: true, shippingAddress,
+  }, o));
+  postFake.approve(postSession.id);
+  const postRefused = await failure(postGateway.confirm({ key: "confirm-post-capture", sessionId: postSession.id, token: postSession.id }, o));
+  assert.deepEqual(postRefused, {
+    kind: "provider",
+    code: "conflict",
+    unknown: false,
+    reason: "shipping_address_mismatch",
+  });
 });

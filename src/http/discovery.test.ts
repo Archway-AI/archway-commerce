@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { after, before, describe, test } from "node:test";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
@@ -17,6 +18,7 @@ import { API_VERSION } from "./api-version.ts";
 import { discoveryRoutes, isPlaygroundEnabled, PLAYGROUND_INTROSPECTION_QUERY, prefersHtml } from "./discovery.ts";
 
 const SERVER_PATH = fileURLToPath(new URL("../server.ts", import.meta.url));
+const ENGINE_VERSION = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const PROD_BASE_ENV = {
   NODE_ENV: "production",
   ARCHWAY_REQUIRE_TENANT_RLS: "0",
@@ -75,11 +77,13 @@ describe("engine discovery, readiness, playground, and MCP/UCP CORS", () => {
       assert.match(res.headers.get("content-type") ?? "", /application\/json/);
       assert.equal(res.headers.get("cache-control"), "no-store");
       assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(res.headers.get("x-archway-version"), ENGINE_VERSION);
       assert.match(res.headers.get("vary") ?? "", /\bAccept\b/i);
       const raw = await res.text();
       assert.ok(!raw.includes(shopName), "must not leak tenant data");
       assert.deepEqual(JSON.parse(raw), {
         service: "archway-commerce",
+        version: ENGINE_VERSION,
         apiVersion: API_VERSION,
         endpoints: {
           health: "/health",

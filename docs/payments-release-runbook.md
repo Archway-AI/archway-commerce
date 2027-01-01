@@ -8,7 +8,7 @@ Stripe, Stripe Tax, PayPal Complete Payments and Braintree ship without the expe
 
 | Provider | Phase 1 checkout and operations | Limits |
 | --- | --- | --- |
-| Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. |
+| Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. No tax-inclusive agent checkouts with calculated tax. |
 | PayPal Complete Payments | Fixed-price checkout with a validated shipping address for physical goods, capture, partial refunds and recovery of pending refunds as they settle | No calculated tax (including Stripe Tax), gift cards, store credit, selling plans, subscriptions, preorders or agent checkout. |
 | Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage, both shop and destination must be in the US or Canada. |
 
@@ -23,8 +23,8 @@ Adyen, NMI, Authorize.Net, Avalara AvaTax, Anrok, Signifyd, NoFraud and Zonos re
 | Check | Evidence | What remains |
 | --- | --- | --- |
 | [Connectivity](../scripts/verify-vendor-sandboxes.ts) | `pnpm verify:sandboxes` inspects configuration locally. `--check` probes sandbox endpoints. `--deep` adds adapter reads or test calls without creating charges, labels or orders. | Anrok, Signifyd and NoFraud can report reachability alone. Exercise each transaction separately. |
-| Local simulation | `pnpm verify money` runs database tests, money properties and seeded invariants. [PayPal](../src/payments/paypal-webhooks.test.ts) and [Braintree](../src/payments/p3a-braintree.test.ts) tests exercise local contracts. | Verify redirects, signatures and settlement against the vendor. |
-| [Stripe test mode](../scripts/verify/suites/stripe-sandbox.ts) | `pnpm verify stripe-sandbox` plans checkout, domain verification, webhooks, edits and refunds, disputes, subscriptions, tax, recovery and gift cards. | The suite skips steps without a harness or run tagging. All nine entries currently lack tagging. Count only executed passes in `VERDICT.json` and `REPORT.md`. |
+| Local simulation | `pnpm verify money` runs database tests, the 18-scenario simulated provider matrix (including PostgreSQL Stripe Tax reversal), money properties and seeded invariants. [PayPal](../src/payments/paypal-webhooks.test.ts) and [Braintree](../src/payments/p3a-braintree.test.ts) tests exercise local contracts. | Verify redirects, signatures and settlement against the vendor. |
+| [Stripe test mode](../scripts/verify/suites/stripe-sandbox.ts) | `pnpm verify stripe-sandbox` runs all nine L4 scenarios (checkout, Apple Pay domain route, webhooks, edits and refunds, disputes, subscriptions, tax refund, recovery and gift cards) once `STRIPE_SECRET_KEY=sk_test_...` is set, tagging every Stripe object with `archway_validation=<runid>`. | Requires a Stripe test key and network access. Count only executed passes in `VERDICT.json` and `REPORT.md`. |
 | [Live vendor sandboxes](#pre-live-sandbox-matrix) | Use test accounts to run the lifecycle below. Record redacted operation IDs, events, order state and amounts for each provider. | Record skips and manual checks separately. Production requires separate approval. |
 
 ### Recover uncertain payments

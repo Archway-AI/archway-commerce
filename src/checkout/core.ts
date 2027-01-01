@@ -47,7 +47,7 @@ import { STRIPE_CLIENT_CALL } from "./stripe.ts";
 import type { PaymentIntentResult } from "./stripe.ts";
 import { recordSaleTax } from "./tax-sale.ts";
 import { addressOf, quoteTax } from "../tax/quote.ts";
-import { taxCodeOf } from "../tax/product-tax-code.ts";
+import { taxLineFields } from "../tax/product-tax-code.ts";
 import { quoteStripeTax } from "./tax-quote.ts";
 import { paymentAnswer } from "./status-reconcile.ts";
 import type { PaymentAnswer, ReconcileOutcome, StatusReconciler } from "./status-reconcile.ts";
@@ -145,6 +145,10 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
     if (prepared.kind === "created") {
       const { checkout } = prepared;
       if (checkout.totalMinor === 0n && checkout.mode === "payment") {
+        if (input.reviewZeroDue) {
+          await withTx(db, (tx) => releaseCheckout(tx, checkout.orgId, checkout.checkoutId), { orgId: checkout.orgId });
+          throw new CheckoutRefused("unavailable", "Review your order before placing it.");
+        }
         const paid = await placeFreeOrder(db, checkout);
         return input.express ? { ...paid, checkout } : paid;
       }
@@ -156,7 +160,7 @@ export async function createSession(db: Db, deps: CheckoutDeps, input: { tip?: u
       throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
     }
     if (!stripe) throw new CheckoutRefused("cart_completed", PAID_CART_MESSAGE);
-    const result = prepared.kind === "paid" ? prepared : await finishStripe(db, { ...deps, stripe }, prepared.checkout);
+    const result = prepared.kind === "paid" ? prepared : await finishStripe(db, { ...deps, stripe }, prepared.checkout, { reviewZeroDue: input.reviewZeroDue === true });
     if (result.kind === "redirect") return { kind: "redirect", url: result.url, ...(input.express && prepared.kind === "created" && { checkout: prepared.checkout }) };
     if (result.kind === "page") return { kind: "payment", clientSecret: result.clientSecret, sessionId: result.sessionId, checkout: result.checkout };
     if ("free" in result && result.free) return input.express && prepared.kind === "created" ? { ...result, checkout: prepared.checkout } : result;
@@ -927,7 +931,7 @@ export async function completeDirectSession(db: Db, deps: CheckoutDeps, input: D
         currency: c.currency,
         address: { country: addr.country, state: addr.state, postalCode: addr.postalCode, line1: addr.line1, line2: addr.line2, city: addr.city },
         addressSource: c.shipping ? "shipping" as const : "billing" as const,
-        lines: c.lines.map((l) => ({ reference: l.lineId, quantity: l.quantity, amountMinor: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor), ...taxCodeOf(l.taxCode) })),
+        lines: c.lines.map((l) => ({ reference: l.lineId, quantity: l.quantity, amountMinor: BigInt(l.unitMinor) * BigInt(l.quantity) - BigInt(l.discountMinor), ...taxLineFields(l) })),
         shippingMinor: c.shippingMinor,
       };
       const quote = deps.tax && c.taxRoute?.taxAccountId

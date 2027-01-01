@@ -2,13 +2,13 @@
 // GET renders a non-mutating final review screen (both with Stripe configured and without a payment provider),
 // POST /complete confirms idempotently, and balance drift or token tampering is refused with zero debit.
 import assert from "node:assert/strict";
-import { createHash, randomUUIDv7 } from "node:crypto";
+import { createHash, randomUUID, randomUUIDv7 } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import { writeCart } from "../cart/cart.ts";
 import { availableStoreCreditMinor } from "../customer/store-credit-tender.ts";
 import { withTx } from "../db/client.ts";
-import { carts, checkouts, giftCards, orders, paymentTransactions, storeCreditEntries, storeCreditHolds } from "../db/schema.ts";
+import { carts, checkouts, giftCards, landedCostAccounts, locations, orders, paymentTransactions, shops, storeCreditEntries, storeCreditHolds } from "../db/schema.ts";
 import { issueGiftCard } from "../giftcards/store.ts";
 import { orderWorld, type OrderWorld } from "../orders/test-support.ts";
 import { checkInvariants } from "./invariants.ts";
@@ -25,14 +25,6 @@ const OTTAWA = {
 };
 
 const SECRET = "store-credit-zero-due-test-secret-0123456789abcdef";
-
-// Base scripts/check-invariants.sql predates store_credit_minor on zero-Stripe store-credit orders;
-// filter only those three Stripe-vs-total checks while verifying every stock, reservation, cart, and gift-card invariant.
-const STORE_CREDIT_BLIND_INVARIANTS = new Set([
-  "financial_status_matches_money",
-  "mismatched_payment_is_held",
-  "order_matches_stripe_or_is_flagged",
-]);
 
 function extractReviewForm(html: string): { action: string; confirmToken: string } {
   const action = /<form[^>]*method="post"[^>]*action="([^"]+)"/.exec(html)?.[1] ?? "";
@@ -114,7 +106,6 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
     assert.match(location, /\/orders\/thanks\?session_id=free_/);
     assert.equal(w.stripe.sessions.size, stripeBefore, "zero Stripe sessions on POST confirm");
 
-    // Exact repeat POST converges to the same order with zero second debit.
     const second = await post();
     assert.equal(second.status, 303);
     assert.equal(second.headers.get("location"), location);
@@ -132,8 +123,7 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
     const debits = await w.db.select().from(storeCreditEntries).where(and(eq(storeCreditEntries.orgId, w.shop.orgId), eq(storeCreditEntries.customerId, customerId), eq(storeCreditEntries.kind, "debit")));
     assert.equal(debits.length, 1);
     assert.equal(debits[0].amountMinor, -2500n);
-    const nonStoreCreditViolations = (await checkInvariants(w.t.pool)).filter((v) => !STORE_CREDIT_BLIND_INVARIANTS.has(v.invariant));
-    assert.deepEqual(nonStoreCreditViolations, []);
+    assert.deepEqual(await checkInvariants(w.t.pool), []);
   });
 
   test("gift card + store credit without a payment provider: GET reviews cleanly, balance drift refuses 409 with zero debit, fresh POST settles both tenders", async () => {
@@ -166,7 +156,6 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
     const bare = testApp(w.db, fakeDeps(w.stripe, { stripe: undefined, stripePublishableKey: undefined, statusLinkSecret: SECRET }));
     const { token, key } = made.cart.credentials;
 
-    // GET review shows both gift card and store credit without holding either.
     const review1 = await bare.request(`/checkouts/cn/${token}?key=${key}`);
     assert.equal(review1.status, 200);
     const html1 = await review1.text();
@@ -177,7 +166,6 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
     assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 2000n);
     assert.equal((await w.db.select().from(giftCards).where(and(eq(giftCards.orgId, w.shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 1000n);
 
-    // Debit store credit between GET and POST so remaining total is no longer covered -> stale POST must refuse with zero debit on either tender!
     await w.ok("POST", `/customers/${customerId}/store-credit/debit`, {
       debitAmount: { amount: "10.00", currencyCode: "CAD" },
     }, 200);
@@ -190,7 +178,6 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
     assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 1000n, "store credit must not be debited on drift refusal");
     assert.equal((await w.db.select().from(giftCards).where(and(eq(giftCards.orgId, w.shop.orgId), eq(giftCards.id, issued.card.id))))[0].balanceMinor, 1000n, "gift card must not be debited on drift refusal");
 
-    // Top store credit back up to CAD 20.00, re-review, and confirm -> 1000 gift card + 1500 store credit settled cleanly!
     await w.ok("POST", `/customers/${customerId}/store-credit/credit`, {
       creditAmount: { amount: "10.00", currencyCode: "CAD" },
     }, 200);
@@ -216,7 +203,224 @@ describe("store-credit zero-due checkout review and idempotent POST confirmation
       txns.map((row) => [row.provider, row.kind, row.amountMinor]).sort(),
       [["gift_card", "sale", 1000n], ["store_credit", "sale", 1500n]],
     );
-    const nonStoreCreditViolations = (await checkInvariants(w.t.pool)).filter((v) => !STORE_CREDIT_BLIND_INVARIANTS.has(v.invariant));
-    assert.deepEqual(nonStoreCreditViolations, []);
+    assert.deepEqual(await checkInvariants(w.t.pool), []);
+  });
+
+  test("POST /checkouts/cn/:token/tip with bps=0 on store-credit and gift-card carts renders review without placing an order", async () => {
+    const email = "sc-tip-bypass@example.test";
+    const { customerId, accessToken } = await signedInCustomer(w, email, "sc-tip");
+    await w.ok("POST", `/customers/${customerId}/store-credit/credit`, {
+      creditAmount: { amount: "50.00", currencyCode: "CAD" },
+    }, 200);
+    const scCart = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+        buyerIdentity: { email, countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+      },
+    });
+    assert.ok(scCart.cart);
+    await w.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, scCart.cart.cart.id)));
+
+    const gcCode = "TIP-GIFT-CARD-01";
+    const gc = await withTx(w.db, (tx) => issueGiftCard(tx, w.shop.orgId, {
+      initialMinor: 5000,
+      currency: "CAD",
+      codeSha256: createHash("sha256").update("TIPGIFTCARD01", "utf8").digest("hex"),
+      lastCharacters: "RD01",
+      expiresAt: null,
+      note: "tip gc",
+    }, "seed", randomUUIDv7()), { orgId: w.shop.orgId });
+    const gcCart = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+      kind: "create",
+      input: {
+        lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+        giftCardCodes: [gcCode],
+        buyerIdentity: { email: "gc-tip@example.test", countryCode: "CA", deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+      },
+    });
+    assert.ok(gcCart.cart);
+
+    const app = testApp(w.db, fakeDeps(w.stripe, { statusLinkSecret: SECRET }));
+    const ordersBefore = (await w.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId))).length;
+    const stripeBefore = w.stripe.sessions.size;
+    const levelBefore = await levelOf(w.db, w.shop.orgId, w.shop.A.id);
+
+    for (const cart of [scCart.cart, gcCart.cart]) {
+      const tipRes = await app.request(`/checkouts/cn/${cart.credentials.token}/tip?key=${cart.credentials.key}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ bps: "0" }).toString(),
+      });
+      assert.equal(tipRes.status, 200);
+      const html = await tipRes.text();
+      assert.match(html, /Review and place your order/);
+      extractReviewForm(html);
+      assert.deepEqual(
+        await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, cart.cart.id))),
+        [],
+      );
+    }
+
+    assert.equal((await w.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId))).length, ordersBefore);
+    assert.equal(w.stripe.sessions.size, stripeBefore);
+    const levelAfter = await levelOf(w.db, w.shop.orgId, w.shop.A.id);
+    assert.deepEqual([levelAfter.reserved, levelAfter.committed], [levelBefore.reserved, levelBefore.committed]);
+    assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 5000n);
+    assert.equal((await w.db.select().from(giftCards).where(and(eq(giftCards.orgId, w.shop.orgId), eq(giftCards.id, gc.card.id))))[0].balanceMinor, 5000n);
+    assert.deepEqual(await checkInvariants(w.t.pool), []);
+  });
+
+  test("landed_cost_account_id set on domestic $0, gift-card, and store-credit carts reviews on GET with zero DB mutations and confirms on POST", async () => {
+    const accountId = randomUUID();
+    await w.db.insert(landedCostAccounts).values({
+      orgId: w.shop.orgId,
+      id: accountId,
+      landedCostProvider: "zonos",
+      accountRef: "zonos-domestic-review-test",
+    });
+    await w.db.update(locations).set({ address: { countryCode: "CA" } }).where(and(eq(locations.orgId, w.shop.orgId), eq(locations.id, w.shop.locationId)));
+    await w.db.update(shops)
+      .set({ landedCostProvider: "zonos", landedCostAccountId: accountId })
+      .where(eq(shops.orgId, w.shop.orgId));
+
+    try {
+      const app = testApp(w.db, fakeDeps(w.stripe, { statusLinkSecret: SECRET }));
+      const ordersBefore = (await w.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId))).length;
+      const stripeBefore = w.stripe.sessions.size;
+      const levelBefore = await levelOf(w.db, w.shop.orgId, w.shop.A.id);
+
+      await w.db.update(shops).set({ flatShippingMinor: 0n }).where(eq(shops.orgId, w.shop.orgId));
+      const freeCart = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+          discountCodes: ["FREE"],
+          buyerIdentity: { email: "domestic-free@example.test", countryCode: "CA", deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+        },
+      });
+      assert.ok(freeCart.cart);
+      const freeRes = await app.request(`/checkouts/cn/${freeCart.cart.credentials.token}?key=${freeCart.cart.credentials.key}`);
+      assert.equal(freeRes.status, 200);
+      extractReviewForm(await freeRes.text());
+      assert.deepEqual(
+        await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, freeCart.cart.cart.id))),
+        [],
+      );
+      await w.db.update(shops).set({ flatShippingMinor: 500n }).where(eq(shops.orgId, w.shop.orgId));
+
+      const gcCode = "DOMESTIC-LC-GC01";
+      const gc = await withTx(w.db, (tx) => issueGiftCard(tx, w.shop.orgId, {
+        initialMinor: 5000,
+        currency: "CAD",
+        codeSha256: createHash("sha256").update("DOMESTICLCGC01", "utf8").digest("hex"),
+        lastCharacters: "GC01",
+        expiresAt: null,
+        note: "domestic landed cost gc",
+      }, "seed", randomUUIDv7()), { orgId: w.shop.orgId });
+      const gcCart = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+          giftCardCodes: [gcCode],
+          buyerIdentity: { email: "domestic-gc@example.test", countryCode: "CA", deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+        },
+      });
+      assert.ok(gcCart.cart);
+      const gcRes = await app.request(`/checkouts/cn/${gcCart.cart.credentials.token}?key=${gcCart.cart.credentials.key}`);
+      assert.equal(gcRes.status, 200);
+      extractReviewForm(await gcRes.text());
+      assert.deepEqual(
+        await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, gcCart.cart.cart.id))),
+        [],
+      );
+
+      const scEmail = "domestic-sc@example.test";
+      const { customerId, accessToken } = await signedInCustomer(w, scEmail, "dom-sc");
+      await w.ok("POST", `/customers/${customerId}/store-credit/credit`, {
+        creditAmount: { amount: "50.00", currencyCode: "CAD" },
+      }, 200);
+      const scCart = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+          buyerIdentity: { email: scEmail, countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+        },
+      });
+      assert.ok(scCart.cart);
+      await w.db.update(carts).set({ useStoreCredit: true }).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, scCart.cart.cart.id)));
+      const scRes = await app.request(`/checkouts/cn/${scCart.cart.credentials.token}?key=${scCart.cart.credentials.key}`);
+      assert.equal(scRes.status, 200);
+      const scForm = extractReviewForm(await scRes.text());
+      assert.deepEqual(
+        await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, scCart.cart.cart.id))),
+        [],
+      );
+
+      assert.equal((await w.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId))).length, ordersBefore);
+      assert.equal(w.stripe.sessions.size, stripeBefore);
+      const lvlBeforeConfirm = await levelOf(w.db, w.shop.orgId, w.shop.A.id);
+      assert.deepEqual([lvlBeforeConfirm.reserved, lvlBeforeConfirm.committed], [levelBefore.reserved, levelBefore.committed]);
+      assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 5000n);
+      assert.equal((await w.db.select().from(giftCards).where(and(eq(giftCards.orgId, w.shop.orgId), eq(giftCards.id, gc.card.id))))[0].balanceMinor, 5000n);
+
+      const confirmed = await app.request(scForm.action, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
+        body: new URLSearchParams({ confirm_token: scForm.confirmToken }).toString(),
+      });
+      assert.equal(confirmed.status, 303);
+      assert.match(confirmed.headers.get("location") ?? "", /\/orders\/thanks\?session_id=free_/);
+      assert.equal(w.stripe.sessions.size, stripeBefore);
+      assert.equal((await w.db.select().from(orders).where(eq(orders.orgId, w.shop.orgId))).length, ordersBefore + 1);
+      assert.equal(await availableStoreCreditMinor(w.db, w.shop.orgId, customerId, "CAD"), 2500n);
+      assert.deepEqual(await checkInvariants(w.t.pool), []);
+    } finally {
+      await w.db.update(shops)
+        .set({ flatShippingMinor: 500n, landedCostProvider: null, landedCostAccountId: null })
+        .where(eq(shops.orgId, w.shop.orgId));
+    }
+  });
+
+  test("stripe_tax shop with 100% store-credit cart missing buyerEmail refuses on GET before creating checkout, calling Stripe Tax, or bumping cart version", async () => {
+    const { customerId, accessToken } = await signedInCustomer(w, "sc-tax-no-email@example.test", "sc-tax-no-email");
+    await w.ok("POST", `/customers/${customerId}/store-credit/credit`, {
+      creditAmount: { amount: "50.00", currencyCode: "CAD" },
+    }, 200);
+    await w.db.update(shops).set({ taxMode: "stripe_tax" }).where(eq(shops.orgId, w.shop.orgId));
+    try {
+      const made = await writeCart({ ...w.shop.ctx, country: "CA" }, {
+        kind: "create",
+        input: {
+          lines: [{ merchandiseId: w.shop.A.gid, quantity: 1 }],
+          buyerIdentity: { countryCode: "CA", customerAccessToken: accessToken, deliveryAddressPreferences: [{ deliveryAddress: OTTAWA }] },
+        },
+      });
+      assert.ok(made.cart);
+      await w.db.update(carts)
+        .set({ useStoreCredit: true, buyerEmail: null })
+        .where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, made.cart.cart.id)));
+      const [beforeCart] = await w.db.select().from(carts).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, made.cart.cart.id)));
+      const taxCallsBefore = w.stripe.taxCalls.length;
+      const app = testApp(w.db, fakeDeps(w.stripe, { statusLinkSecret: SECRET }));
+
+      const res = await app.request(`/checkouts/cn/${made.cart.credentials.token}?key=${made.cart.credentials.key}`);
+      assert.equal(res.status, 409);
+      assert.match(await res.text(), /Add your email to the cart/i);
+      assert.equal(w.stripe.taxCalls.length, taxCallsBefore);
+      assert.deepEqual(
+        await w.db.select().from(checkouts).where(and(eq(checkouts.orgId, w.shop.orgId), eq(checkouts.cartId, made.cart.cart.id))),
+        [],
+      );
+      assert.deepEqual(
+        await w.db.select().from(storeCreditHolds).where(and(eq(storeCreditHolds.orgId, w.shop.orgId), eq(storeCreditHolds.customerId, customerId))),
+        [],
+      );
+      const [afterCart] = await w.db.select().from(carts).where(and(eq(carts.orgId, w.shop.orgId), eq(carts.id, made.cart.cart.id)));
+      assert.equal(afterCart.version, beforeCart.version);
+      assert.deepEqual(await checkInvariants(w.t.pool), []);
+    } finally {
+      await w.db.update(shops).set({ taxMode: "none" }).where(eq(shops.orgId, w.shop.orgId));
+    }
   });
 });

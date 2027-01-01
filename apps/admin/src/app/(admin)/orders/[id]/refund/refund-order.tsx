@@ -90,6 +90,7 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
       lineId: l.id,
       productTitle: l.productTitle,
       refundableMax: l.refundableMax,
+      restockableMax: l.restockableMax,
       quantity: quantities[l.selectionKey] ?? 0,
       status: c.status,
       restock: restock[c.status] && !locked && l.restockableMax > 0,
@@ -107,7 +108,6 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
     : `conflict:${splitDispositionError}`;
   const [quote, setQuote] = useState<RefundQuoteState>(() => ({ status: "loading", key, nonce: 0 }));
 
-  // Ask the engine what the picked items, restock dispositions, location and shipping come to.
   // A monotonic nonce plus the serialized selection key ensures stale or out-of-order quotes never enable Confirm.
   useEffect(() => {
     let live = true;
@@ -216,7 +216,8 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                     <tbody className="divide-y divide-line">
                       {card.lines.map((l) => {
                         const q = quantities[l.selectionKey] ?? 0;
-                        const effectiveMax = maxSelectableForCardLine(l, card.status, quantities);
+                        const restockLine = restock[card.status] && !cardLock && l.restockableMax > 0;
+                        const effectiveMax = maxSelectableForCardLine(l, card.status, quantities, restockLine);
                         const label = splitLineIds.has(l.id)
                           ? `Quantity of ${l.productTitle} to refund (${card.status})`
                           : `Quantity of ${l.productTitle} to refund`;
@@ -250,7 +251,26 @@ export function RefundOrder({ orderId, orderNumber, currency, email, refundableM
                   <input
                     type="checkbox" checked={restock[card.status] && !cardLock} disabled={cardLock !== null}
                     aria-describedby={cardLock ? `restock-locked-${card.status}` : undefined}
-                    onChange={(e) => setRestock({ ...restock, [card.status]: e.target.checked })}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setRestock((prev) => ({ ...prev, [card.status]: checked }));
+                      if (checked) {
+                        setQuantities((prev) => {
+                          let changed = false;
+                          const next = { ...prev };
+                          for (const line of card.lines) {
+                            if (line.restockableMax <= 0) continue;
+                            const current = next[line.selectionKey] ?? 0;
+                            const capped = Math.min(current, maxSelectableForCardLine(line, card.status, prev, true));
+                            if (capped !== current) {
+                              next[line.selectionKey] = capped;
+                              changed = true;
+                            }
+                          }
+                          return changed ? next : prev;
+                        });
+                      }
+                    }}
                   />
                   Restock items
                 </label>

@@ -164,7 +164,7 @@ In Inspector, choose the **Streamable HTTP** transport and the URL `http://127.0
 
 ## Write outcomes and limits
 
-Every write returns the engine receipt ID and one of four statuses.
+Every write returns one of five statuses. Responses from the engine include the receipt ID when a governance request was recorded.
 
 - `applied`. The action ran under level 2 or 3 policy, and `result` contains the engine response.
 - `pending_approval`. A person must approve the request before anything changes. Poll `commerce_approval_status` with the returned ID until it reaches `executed`, `rejected`, `failed`, or `expired`.
@@ -178,7 +178,7 @@ Every write tool is a governed action that moves money or changes shop state: re
 
 - Make one key per intent, before the first attempt, for example `refund-order-1042-damaged`. Keep it with the task, not the attempt.
 - The server forwards the key verbatim as the `idempotency-key` header and never generates or changes one.
-- A timeout is ambiguous: the engine may have recorded the action or proposal before the answer was lost. Retry the same call with the same `idempotencyKey`. The engine answers with the first result, the same receipt or pending approval, instead of acting twice.
+- A timeout is ambiguous. The engine may have recorded the action or proposal before the answer was lost. Retry the same call with the same `idempotencyKey`. The engine answers with the first result, the same receipt or pending approval, instead of acting twice.
 - A new key is a new intent. Use one only when you mean a second, separate action.
 
 Existing callers that already pass `idempotencyKey` are unchanged. Callers that relied on omitting it must now pass one.

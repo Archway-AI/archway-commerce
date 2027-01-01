@@ -6,6 +6,7 @@
 // It refuses to run without a sk_test_ key and an ARCHWAY_VALIDATION run id, refuses any live key in the environment, and tags every Stripe object it makes with
 // metadata archway_validation=<runid>. A write that would leave an object untagged is refused before it is sent. The HTTP client is injectable, so the tests
 // capture every request offline (scripts/verify/stripe-http-fake.ts); nothing here reads a credential but STRIPE_SECRET_KEY.
+import { createHmac } from "node:crypto";
 import { parseArgs } from "node:util";
 import type Stripe from "stripe";
 import { findSessionByRequest, loadStripe, REQUEST_METADATA, signPayload, stripePort, verifyEvent } from "../../src/checkout/stripe.ts";
@@ -126,7 +127,6 @@ async function webhooks(s: Scenario) {
   s.check("a duplicate delivery verifies the same (the handler's event-id idempotency is in the money suite)", verifyEvent(payload, signed, secret).id === `evt_${s.tag}`);
   s.check("a bad signature is refused", (await s.refused(async () => verifyEvent(payload, signed.replace(/v1=./, "v1=0"), secret)))?.type === "StripeSignatureVerificationError");
   const old = Math.floor(Date.now() / 1000) - 3600;
-  const { createHmac } = await import("node:crypto");
   const stale = `t=${old},v1=${createHmac("sha256", secret).update(`${old}.${payload}`).digest("hex")}`;
   s.check("an old timestamp is refused (replay)", (await s.refused(async () => verifyEvent(payload, stale, secret)))?.type === "StripeSignatureVerificationError");
   s.check("an event for an unknown order still verifies: the order lookup is the handler's", verifyEvent(payload.replace(intent.id, "pi_unknown"), signPayload(payload.replace(intent.id, "pi_unknown"), secret), secret).id === `evt_${s.tag}`);

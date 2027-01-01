@@ -1,6 +1,7 @@
 // Engine discovery (GET /), database readiness (GET /ready), and development GraphQL explorer (GET /playground).
 // Shopless deployment endpoints: never read or leak tenant rows, settings, or secrets.
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Db } from "../db/client.ts";
@@ -10,8 +11,11 @@ import { API_VERSION } from "./api-version.ts";
 import { clientRetryAfter, throttled } from "./client-limit.ts";
 import { escapeHtml } from "./html.ts";
 
+const ENGINE_VERSION = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
 export type DiscoveryPayload = {
   service: "archway-commerce";
+  version: string;
   apiVersion: string;
   endpoints: {
     health: string;
@@ -34,6 +38,7 @@ export function isPlaygroundEnabled(env: NodeJS.ProcessEnv = process.env): boole
 export function discoveryPayload(env: NodeJS.ProcessEnv = process.env): DiscoveryPayload {
   return {
     service: "archway-commerce",
+    version: ENGINE_VERSION,
     apiVersion: API_VERSION,
     endpoints: {
       health: "/health",
@@ -825,6 +830,7 @@ export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env, li
     const payload = discoveryPayload(env);
     c.header("Cache-Control", "no-store");
     c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Archway-Version", ENGINE_VERSION);
     c.header("Vary", "Accept");
     if (prefersHtml(c.req.header("accept"))) {
       const nonce = randomBytes(16).toString("base64");
@@ -841,6 +847,7 @@ export function discoveryRoutes(db: Db, env: NodeJS.ProcessEnv = process.env, li
   app.get("/ready", async (c) => {
     c.header("Cache-Control", "no-store");
     c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Archway-Version", ENGINE_VERSION);
     const wait = await clientRetryAfter(c, readyLimiter);
     if (wait) return throttled(c, wait);
     if (performance.now() < readyOkUntil) {

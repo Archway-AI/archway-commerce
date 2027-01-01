@@ -285,7 +285,6 @@ describe("checkout", () => {
       assert.ok(zeroDue.cart, JSON.stringify(zeroDue.userErrors));
       const reviewPath = `/checkouts/cn/${zeroDue.cart.credentials.token}?key=${zeroDue.cart.credentials.key}`;
 
-      // 1st, 2nd, and 3rd GET must all return HTTP 200 review HTML with ZERO side effects.
       let actionPath = "";
       let confirmToken = "";
       for (let visit = 1; visit <= 3; visit++) {
@@ -309,7 +308,6 @@ describe("checkout", () => {
         assert.ok(actionPath.startsWith(`/checkouts/cn/${zeroDue.cart.credentials.token}/complete?key=`), actionPath);
         assert.ok(confirmToken.length > 20);
 
-        // Zero DB mutations across every GET.
         const [cardRow] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
         assert.equal(cardRow.balanceMinor, 10000n, `gift card untouched after GET #${visit}`);
         const lvl = await levelOf(t.db, shop.orgId, shop.A.id);
@@ -318,7 +316,6 @@ describe("checkout", () => {
         assert.equal((await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId))).length, 0, `no order on GET #${visit}`);
       }
 
-      // Cross-origin POST and missing Origin must be refused with zero debit.
       const crossOrigin = await bare.request(actionPath, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://evil.example" },
@@ -332,16 +329,16 @@ describe("checkout", () => {
       });
       assert.equal(noOrigin.status, 403);
 
-      // Tampered confirmation token must be refused with 403 and zero debit.
       const tampered = await bare.request(actionPath, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
-        body: new URLSearchParams({ confirm_token: `${confirmToken.slice(0, -2)}xx` }).toString(),
+        body: new URLSearchParams({ confirm_token: `${confirmToken.slice(0, -2)}xx`, shipping_rate: "standard", shipping_rates: "g1:r1" }).toString(),
       });
       assert.equal(tampered.status, 403);
+      const tamperedHtml = await tampered.text();
+      assert.match(tamperedHtml, /shipping_rate=standard&amp;shipping_rates=g1%3Ar1/);
       assert.equal((await t.db.select().from(orders).where(eq(orders.orgId, shop.orgId))).length, 0);
 
-      // Valid POST confirms idempotently, sets done-cookie, places 1 order, debits gift card once, commits stock once.
       const submit = () => bare.request(actionPath, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
@@ -353,7 +350,6 @@ describe("checkout", () => {
       assert.match(location, /\/orders\/thanks\?session_id=free_/);
       assert.ok(res.headers.getSetCookie().some((cookie) => cookie.startsWith(`cm_checkout_done_${zeroDue.cart!.cart.id}=`)));
 
-      // Exact repeat POST converges to the exact same receipt with still 1 order and 1 debit.
       const repeat = await submit();
       assert.equal(repeat.status, 303);
       assert.equal(repeat.headers.get("location"), location);
@@ -418,21 +414,21 @@ describe("checkout", () => {
       const token1 = /name="confirm_token" value="([^"]+)"/.exec(html1)?.[1]!;
       assert.ok(action1 && token1);
 
-      // Mutate cart between GET and POST (revision drift) -> stale POST MUST fail 409 with zero debit.
       const gid = `gid://shopify/Cart/${token}?key=${key}`;
       await writeCart(shop.ctx, { kind: "add", lines: [{ merchandiseId: shop.B.gid, quantity: 1 }] }, gid);
       const stalePost = await withStripe.request(action1, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://store.test" },
-        body: new URLSearchParams({ confirm_token: token1 }).toString(),
+        body: new URLSearchParams({ confirm_token: token1, shipping_rate: "standard", shipping_rates: "g1:r1" }).toString(),
       });
       assert.equal(stalePost.status, 409);
-      assert.match(await stalePost.text(), /details changed/i);
+      const staleHtml = await stalePost.text();
+      assert.match(staleHtml, /details changed/i);
+      assert.match(staleHtml, /shipping_rate=standard&amp;shipping_rates=g1%3Ar1/);
       const [cardStillFull] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
       assert.equal(cardStillFull.balanceMinor, 10000n, "drift refusal must not debit gift card");
       assert.equal((await levelOf(t.db, shop.orgId, shop.B.id)).reserved, 0);
 
-      // Re-review updated cart -> mutate variant price in DB (catalog price drift with same cart version!) -> stale POST fails 409 with zero debit.
       const review2 = await withStripe.request(`/checkouts/cn/${token}?key=${key}`);
       assert.equal(review2.status, 200);
       const token2 = /name="confirm_token" value="([^"]+)"/.exec(await review2.text())?.[1]!;
@@ -446,7 +442,6 @@ describe("checkout", () => {
       const [cardStillFull2] = await t.db.select().from(giftCards).where(and(eq(giftCards.orgId, shop.orgId), eq(giftCards.id, issued.card.id)));
       assert.equal(cardStillFull2.balanceMinor, 10000n);
 
-      // Re-review with new price (2 x 1200 + 500 shipping = 2900) and submit concurrent double-POST -> both converge to same single order!
       const review3 = await withStripe.request(`/checkouts/cn/${token}?key=${key}`);
       assert.equal(review3.status, 200);
       const token3 = /name="confirm_token" value="([^"]+)"/.exec(await review3.text())?.[1]!;

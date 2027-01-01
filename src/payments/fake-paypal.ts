@@ -28,7 +28,7 @@ type Evidence = { evidence_type: string; notes?: string; source?: string; eviden
 type Dispute = { dispute_id: string; status: string; evidences: Evidence[] };
 type MerchantStatus = Omit<import("./paypal-client.ts").Integration, "merchant_id">;
 type Body = {
-  intent?: Order["intent"]; purchase_units?: Unit[]; amount?: Amount; final_capture?: boolean; invoice_id?: string;
+  intent?: Order["intent"]; purchase_units?: Unit[]; amount?: Amount; final_capture?: boolean; custom_id?: string; invoice_id?: string;
   application_context?: { shipping_preference?: string };
   payment_source?: { paypal?: { experience_context?: { shipping_preference?: string } } };
   transmission_id?: string; transmission_time?: string; transmission_sig?: string; auth_algo?: string;
@@ -337,9 +337,13 @@ export class FakePayPal {
       const currency = capture.amount.currency_code;
       const amount = body.amount ?? wire(currency, balance);
       if (!valid(amount, currency) || minor(amount) > balance) return error("REFUND_AMOUNT_EXCEEDED");
+      if (body.custom_id !== undefined && (typeof body.custom_id !== "string" || body.custom_id.length > 127)) {
+        return error("INVALID_PARAMETER_VALUE", 400);
+      }
       const status = this.nextRefundStatus ?? "COMPLETED";
       this.nextRefundStatus = undefined;
       const refund: Payment = { id: this.#id("R"), amount, status, create_time: this.#date(),
+        ...(body.custom_id !== undefined ? { custom_id: body.custom_id } : {}),
         invoice_id: body.invoice_id, supplementary_data: { related_ids: { order_id, capture_id: id } } };
       this.refunds.set(refund.id, refund);
       (payments.refunds ??= []).push(refund);

@@ -6,8 +6,6 @@ import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import type { PaymentsView } from "../../../../lib/settings-types.ts";
 import type { RoutingSettings } from "./routing.ts";
 
-export type CapabilityProviderId = "stripe" | "paypal" | "braintree";
-
 export type CapabilityCell = {
   label: string;
   tone: BadgeTone;
@@ -83,7 +81,7 @@ export const PROVIDER_CAPABILITY_ROWS: readonly CapabilityRow[] = [
   },
 ];
 
-export type PaymentCapabilityNotice = {
+type PaymentCapabilityNotice = {
   id: "non-stripe-with-stripe-tax" | "non-stripe-checkout-scope" | "stripe-combination-limits";
   tone: "warning" | "info";
   title: string;
@@ -99,7 +97,7 @@ function primaryProviderId(provider: PaymentsView["provider"]): string {
   return normalized;
 }
 
-export type PaymentCapabilityInput = {
+type PaymentCapabilityInput = {
   payments: PaymentsView;
   routingTargets?: readonly RoutingSettings["targets"][number][];
   taxMode?: TaxModeResponse["taxMode"] | null;

@@ -87,15 +87,17 @@ export function refundCards(lines: RefundFormLine[]): RefundCard[] {
   ).filter((c) => c.lines.length > 0);
 }
 
-/** Remaining selectable units for a card row so combined picks for one line never exceed its refundableQuantity. */
+/** Remaining selectable units for a card row, capped by refundableQuantity and (when restocking) restockableMax. */
 export function maxSelectableForCardLine(
-  cardLine: Pick<RefundCardLine, "id" | "max" | "refundableMax">,
+  cardLine: Pick<RefundCardLine, "id" | "max" | "restockableMax" | "refundableMax">,
   status: CardStatus,
   quantities: Record<string, number>,
+  restockChecked = false,
 ): number {
   const otherStatus: CardStatus = status === "unfulfilled" ? "fulfilled" : "unfulfilled";
   const otherQty = Math.max(0, quantities[refundSelectionKey(otherStatus, cardLine.id)] ?? 0);
-  return Math.max(0, Math.min(cardLine.max, cardLine.refundableMax - otherQty));
+  const cardCap = restockChecked ? Math.min(cardLine.max, cardLine.restockableMax) : cardLine.max;
+  return Math.max(0, Math.min(cardCap, cardLine.refundableMax - otherQty));
 }
 
 /**
@@ -123,6 +125,7 @@ export type RefundPick = {
   restock: boolean;
   productTitle?: string;
   refundableMax?: number;
+  restockableMax?: number;
 };
 
 export type RefundLineItemPayload = {
@@ -132,7 +135,7 @@ export type RefundLineItemPayload = {
   locationId?: string;
 };
 
-export type BuildRefundLineItemsResult =
+type BuildRefundLineItemsResult =
   | { ok: true; items: RefundLineItemPayload[]; splitDispositionError: null }
   | { ok: false; items: []; splitDispositionError: string };
 
@@ -174,6 +177,19 @@ export function buildRefundLineItems(
 
     if (resolved.length === 1) {
       const only = resolved[0]!;
+      if (
+        only.pick.restock &&
+        only.pick.restockableMax !== undefined &&
+        only.pick.quantity > only.pick.restockableMax
+      ) {
+        const label = only.pick.productTitle ?? group.find((p) => p.productTitle)?.productTitle;
+        const itemText = label ? `"${label}"` : "this item";
+        return {
+          ok: false,
+          items: [],
+          splitDispositionError: `Only ${only.pick.restockableMax} unit(s) of ${itemText} can be ${only.restockType}-restocked. Lower the quantity or uncheck Restock items to refund as NO_RESTOCK.`,
+        };
+      }
       items.push({
         lineItemId,
         quantity: only.pick.quantity,
@@ -204,7 +220,7 @@ export function buildRefundLineItems(
   return { ok: true, items, splitDispositionError: null };
 }
 
-export type SuggestRefundBody = {
+type SuggestRefundBody = {
   refundLineItems: RefundLineItemPayload[];
   shipping?: { amountMinor: number };
 };
