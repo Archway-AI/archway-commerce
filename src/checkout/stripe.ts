@@ -440,7 +440,7 @@ export function stripePort(secretKey: string, overrides: StripePortOptions & { f
         params.line_items = lines.map(line => {
           const item = originals.get(line.reference);
           if (!item) throw new TaxReconciliationError(`Tax transaction ${transaction} has no line for ${line.reference}`);
-          return { original_line_item: item.id, reference: line.reference, amount_tax: -line.taxMinor,
+          return { original_line_item: item.id, reference: line.reference, amount_tax: line.taxMinor ? -line.taxMinor : 0,
             amount: minorAsNumber(negateMinor(sumMinor([numberAsMinor(line.amountMinor), item.tax_behavior === "inclusive" ? numberAsMinor(line.taxMinor) : 0n]))) };
         });
       } else {

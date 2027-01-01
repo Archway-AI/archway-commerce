@@ -257,7 +257,7 @@ export async function calculate(db: Queryable, order: OrderRow, session: Pick<Se
     const fromTotal = state && state.ordered > 0 ? lineNetAt(state.line, state.ordered) : 0n;
     after += total; before += fromTotal; subtotal += gross; discount += placedDiscount + editDiscount;
     return {
-      id: l.id, orderLineId: l.orderLineId, kind: l.kind, variantId: l.variantId, productId: l.productId, title: l.title, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: unit, quantity: l.quantity,
+      id: l.id, orderLineId: l.orderLineId, kind: l.kind, variantId: l.variantId, productId: l.productId, ...(l.taxable === undefined ? {} : { taxable: l.taxable }), title: l.title, variantTitle: l.variantTitle, sku: l.sku, unitPriceMinor: unit, quantity: l.quantity,
       ...(state && pricesHoldTax(order) ? { listedUnitMinor: linePrice(order, state.line).unitMinor } : {}),
       fromQuantity: state?.ordered ?? 0, requiresShipping: l.requiresShipping, restock: l.restock, discountMinor: placedDiscount + editDiscount, editDiscountMinor: editDiscount, totalMinor: total,
       fromTotalMinor: fromTotal, fromTaxMinor: state?.line.editedTaxMinor ?? state?.line.taxMinor ?? 0n, taxReference: state?.line.taxReference ?? null, sourceEditId: state?.line.addedByEditId ?? null, taxRecoveryState: state?.line.taxRecoveryState, discount: session.discounts.find((d) => d.lineId === l.id) ?? null,
@@ -485,7 +485,7 @@ export async function beginSession(tx: Tx, orgId: string, ref: string, by: strin
 export async function addVariant(tx: Tx, orgId: string, id: string, input: AddVariantInput, now: Date) {
   const { order, session } = await lockOpenSession(tx, orgId, id);
   const [variant] = await tx.select({
-    id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, requiresShipping: variants.requiresShipping, productTitle: products.title,
+    id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency, taxable: variants.taxable, requiresShipping: variants.requiresShipping, productTitle: products.title,
   }).from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId))).where(and(eq(variants.orgId, orgId), "uuid" in input.variant ? eq(variants.id, input.variant.uuid) : eq(variants.legacyId, input.variant.legacyId)));
   if (!variant) throw refuse(404, ["variantId"], `variant ${input.variant.raw} not found`);
   // Priced in the order's market and currency, at the rate the order froze (MQ6: MKT x ORD).
@@ -494,7 +494,7 @@ export async function addVariant(tx: Tx, orgId: string, id: string, input: AddVa
   if (!input.allowDuplicates && session.lines.some((l) => l.variantId === variant.id && l.quantity > 0)) throw refuse(409, ["variantId"], "the variant is already on the order; set its quantity, or pass allowDuplicates", "INVALID");
   const line: StagedLine = {
     id: randomUUIDv7(), orderLineId: null, kind: "variant", variantId: variant.id, productId: variant.productId, title: variant.productTitle, variantTitle: variant.title, sku: variant.sku,
-    unitPriceMinor: m(unitPriceMinor), quantity: input.quantity, requiresShipping: variant.requiresShipping, restock: true,
+    unitPriceMinor: m(unitPriceMinor), quantity: input.quantity, taxable: variant.taxable, requiresShipping: variant.requiresShipping, restock: true,
   };
   const saved = await save(tx, order, session, { lines: [...session.lines, line] }, now);
   return { ...saved, lineId: line.id };

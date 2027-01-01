@@ -1,5 +1,6 @@
 import { fromMinor, toMinor } from "../money/money.ts";
 import { taxDigest } from "./operations.ts";
+import { isNonTaxableLine, NON_TAXABLE_AVALARA_TAX_CODE } from "./product-tax-code.ts";
 import { object, restProvider, type Environment, type RestOptions } from "./rest-provider.ts";
 
 type Credentials = { environment: Environment; accountId: string; licenseKey: string; companyCode: string };
@@ -34,12 +35,14 @@ export function avalaraTaxProvider({ environment, accountId, licenseKey, company
         type: doc.kind === "sale" ? "SalesInvoice" : doc.kind === "credit" ? "ReturnInvoice" : "SalesOrder",
         commit: doc.kind !== "quote", code: doc.key, companyCode, date: doc.refundDate ?? doc.date, currencyCode: doc.currency,
         customerCode: "guest", referenceCode: doc.parent, addresses: { singleLocation: { ...address, region: state } },
-        lines: doc.lines.map(l => ({
-          number: l.reference, quantity: l.quantity, amount: fromMinor(l.amountMinor, doc.currency), taxIncluded: doc.inclusive,
-          ...(l.taxCode && { taxCode: l.taxCode }),
-          ...(l.reference === "shipping" && { taxCode: "FR020100" }),
-          ...(l.creditTax !== undefined && { taxOverride: { type: "TaxAmount", taxDate: doc.date, taxAmount: fromMinor(l.creditTax, doc.currency), reason: "Refund" } }),
-        })),
+        lines: doc.lines.map(l => {
+          const taxCode = l.reference === "shipping" ? "FR020100" : isNonTaxableLine(l) ? NON_TAXABLE_AVALARA_TAX_CODE : l.taxCode;
+          return {
+            number: l.reference, quantity: l.quantity, amount: fromMinor(l.amountMinor, doc.currency), taxIncluded: doc.inclusive,
+            ...(taxCode && { taxCode }),
+            ...(l.creditTax !== undefined && { taxOverride: { type: "TaxAmount", taxDate: doc.date, taxAmount: fromMinor(l.creditTax, doc.currency), reason: "Refund" } }),
+          };
+        }),
       };
       return { path: "/transactions/create", body: model };
     },

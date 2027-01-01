@@ -1180,6 +1180,7 @@ function CustomerCohortsView({ data, fmtMoney }: { data: CustomerCohortsReport; 
 type TaxTotals = {
   currency: string;
   orderCount: number;
+  grossSalesMinor?: number;
   taxableSalesMinor: number;
   shippingTaxMinor: number;
   grossTaxMinor: number;
@@ -1200,10 +1201,12 @@ type TaxLiabilityReport = {
 };
 
 function TaxLiabilityView({ data }: { data: TaxLiabilityReport }) {
+  const showGrossSales = data.rows.some((r) => r.grossSalesMinor !== undefined) || data.totals.some((r) => r.grossSalesMinor !== undefined);
   const values = (row: TaxTotals) => (
     <>
       <td className="text-left">{row.currency}</td>
       <td>{row.orderCount.toLocaleString("en-US")}</td>
+      {showGrossSales && <td>{formatMoney(row.grossSalesMinor ?? 0, row.currency)}</td>}
       <td>{formatMoney(row.taxableSalesMinor, row.currency)}</td>
       <td>{formatMoney(row.shippingTaxMinor, row.currency)}</td>
       <td>{formatMoney(row.grossTaxMinor, row.currency)}</td>
@@ -1221,7 +1224,7 @@ function TaxLiabilityView({ data }: { data: TaxLiabilityReport }) {
             {["Country", "State / province", "Tax provider", "Tax included", "Currency"].map((label) => (
               <th key={label} scope="col" className="text-left">{label}</th>
             ))}
-            {["Orders", "Taxable sales", "Shipping tax", "Gross tax", "Refunded tax", "Net liability", "Effective rate"].map((label) => (
+            {["Orders", ...(showGrossSales ? ["Gross sales"] : []), "Taxable sales", "Shipping tax", "Gross tax", "Refunded tax", "Net liability", "Effective rate"].map((label) => (
               <th key={label} scope="col">{label}</th>
             ))}
           </tr>

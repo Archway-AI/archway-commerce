@@ -1,6 +1,7 @@
 // One Stripe Tax quote for an agent checkout. The open view (what the agent is shown) and the completion (what is charged) both ask here,
 // so the same calculator, the same lines and the same shipping give the same tax.
 import { createHash } from "node:crypto";
+import { effectiveStripeTaxCode } from "../tax/product-tax-code.ts";
 import { STRIPE_CLIENT_CALL } from "./stripe.ts";
 import type { StripePort } from "./stripe.ts";
 
@@ -9,13 +10,14 @@ export type TaxQuoteInput = {
   currency: string;
   address: TaxAddress;
   addressSource: "shipping" | "billing";
-  lines: { reference: string; quantity: number; amountMinor: bigint; taxCode?: string | null }[];
+  lines: { reference: string; quantity: number; amountMinor: bigint; taxCode?: string | null; taxable?: boolean }[];
   shippingMinor: bigint;
 };
 
 /** Tax in minor units on top of the lines and shipping, with the calculation id the sale is recorded against. */
-export async function quoteStripeTax(stripe: StripePort, input: TaxQuoteInput, key?: string): Promise<{ calculationId: string; taxMinor: bigint }> {
+export async function quoteStripeTax(stripe: StripePort, input: TaxQuoteInput, key?: string): Promise<{ calculationId: string; taxMinor: bigint; lineTaxes?: Record<string, bigint> }> {
   const params = {
+    expand: ["line_items"],
     currency: input.currency.toLowerCase(),
     customer_details: {
       address_source: input.addressSource,
@@ -28,7 +30,10 @@ export async function quoteStripeTax(stripe: StripePort, input: TaxQuoteInput, k
         city: input.address.city ?? undefined,
       },
     },
-    line_items: input.lines.map((l) => ({ reference: l.reference, quantity: l.quantity, amount: Number(l.amountMinor), tax_behavior: "exclusive" as const, ...(l.taxCode ? { tax_code: l.taxCode } : {}) })),
+    line_items: input.lines.map((l) => {
+      const taxCode = effectiveStripeTaxCode(l);
+      return { reference: l.reference, quantity: l.quantity, amount: Number(l.amountMinor), tax_behavior: "exclusive" as const, ...(taxCode ? { tax_code: taxCode } : {}) };
+    }),
     shipping_cost: { amount: Number(input.shippingMinor), tax_behavior: "exclusive" as const },
   };
   const quote = await stripe.calculateTax(params, key ?? `tax-agent-${createHash("sha256").update(JSON.stringify(params)).digest("hex")}`, STRIPE_CLIENT_CALL);
@@ -36,5 +41,8 @@ export async function quoteStripeTax(stripe: StripePort, input: TaxQuoteInput, k
   const net = input.lines.reduce((sum, l) => sum + l.amountMinor, 0n) + input.shippingMinor;
   const taxMinor = BigInt(quote.amount_total) - net;
   if (taxMinor < 0n) throw new Error("Tax quote is below the taxable order total");
-  return { calculationId: quote.id, taxMinor };
+  const lineTaxes = quote.lineTaxes
+    ? Object.fromEntries(Object.entries(quote.lineTaxes).map(([ref, amount]) => [ref, BigInt(amount)]))
+    : undefined;
+  return { calculationId: quote.id, taxMinor, ...(lineTaxes ? { lineTaxes } : {}) };
 }

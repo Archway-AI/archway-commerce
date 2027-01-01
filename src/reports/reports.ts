@@ -27,7 +27,11 @@ import type { SQL } from "drizzle-orm";
 import { sessionEventSql } from "../collect/bot-sql.ts";
 import { WriteError } from "../admin/input.ts";
 import type { Db } from "../db/client.ts";
-import { editPriceDifferenceShop, lineGross, orderChargedWithEdits, orderGrossWithEdits, unitsCost } from "../money/report-sql.ts";
+import {
+  editPriceDifferenceShop, lineGross, orderChargedWithEdits, orderGrossWithEdits,
+  taxLiabilityEditChangeNet, taxLiabilityEditTaxableSales, taxLiabilityOrderGrossSales,
+  taxLiabilityOrderTaxableSales, taxLiabilityPlacedLineNet, taxLiabilityRefundTaxableSales, unitsCost,
+} from "../money/report-sql.ts";
 import { minorAsNumber, positiveMinor, shareMinor, subtractMinor, sumMinor, sumMinorSql } from "../money/money.ts";
 import { RETAINED_RETURN_FEES, STATED_REFUNDS } from "../orders/imported-refunds.ts";
 import { allocatedMinor, succeededRefunds } from "./refund-rounding.ts";
@@ -1408,12 +1412,14 @@ export async function customerCohorts(db: Db, orgId: string, r: Range, opts?: { 
 }
 
 function liabilityTotals(row: Row) {
-  const taxable = subtractMinor(BigInt(String(row.sales)), BigInt(String(row.discounts)));
+  const grossSales = BigInt(String(row.gross_sales));
+  const taxable = BigInt(String(row.taxable_sales));
   const gross = BigInt(String(row.gross));
   const refunded = subtractMinor(BigInt(String(row.refunded)), BigInt(String(row.edit_tax)));
   const net = subtractMinor(gross, refunded);
   return {
     currency: String(row.currency), orderCount: n(row.orders),
+    grossSalesMinor: minorAsNumber(grossSales),
     taxableSalesMinor: minorAsNumber(taxable), shippingTaxMinor: minorAsNumber(String(row.shipping_tax)),
     grossTaxMinor: minorAsNumber(gross), refundedTaxMinor: minorAsNumber(refunded),
     netTaxLiabilityMinor: minorAsNumber(net), effectiveRateBps: basisPoints(net, taxable),
@@ -1423,16 +1429,70 @@ function liabilityTotals(row: Row) {
 export async function taxLiability(db: Db, orgId: string, r: Range) {
   const amounts = await rowsOf(db, sql`
     with events as (
-      select o.id as order_id, 1 as orders, ${sumMinorSql([sql`o.subtotal_minor::numeric`, sql`o.shipping_minor`])} as sales,
-        o.discount_minor as discounts,
-        coalesce(o.shipping_tax_minor, 0) as shipping_tax, o.tax_minor as gross, 0::bigint as refunded, 0::bigint as edit_tax
-      from base.cm__orders o where o.org_id = ${orgId} and ${within(r, sql`o.placed_at`)}
+      select o.id as order_id, 1 as orders,
+        ${taxLiabilityOrderGrossSales} as gross_sales,
+        ${taxLiabilityOrderTaxableSales} as taxable_sales,
+        coalesce(o.shipping_tax_minor, 0)::bigint as shipping_tax, o.tax_minor::bigint as gross, 0::bigint as refunded, 0::bigint as edit_tax
+      from base.cm__orders o
+      left join lateral (
+        select
+          count(*)::int as line_count,
+          coalesce(sum(l.tax_minor), 0)::bigint as line_tax_sum,
+          coalesce(bool_or(l.tax_minor > 0 or l.tax_recovery_state = 'known'), false) as line_tax_known,
+          coalesce(sum(${taxLiabilityPlacedLineNet}) filter (where l.tax_minor > 0), 0)::bigint as taxed_line_sales,
+          coalesce(sum(${taxLiabilityPlacedLineNet}) filter (
+            where not coalesce(l.is_gift_card, coalesce(p.is_gift_card, false)) and coalesce(v.taxable, true)
+          ), 0)::bigint as catalog_taxable_sales
+        from base.cm__order_lines l
+        left join base.cm__variants v on v.org_id = l.org_id and v.id = l.variant_id
+        left join base.cm__products p on p.org_id = l.org_id and p.id = l.product_id
+        where l.org_id = o.org_id and l.order_id = o.id
+          and l.added_by_edit_id is null and l.added_by_return_id is null
+      ) ol on true
+      where o.org_id = ${orgId} and ${within(r, sql`o.placed_at`)}
       union all
-      select f.order_id, 0, 0, 0, 0, 0, f.tax_minor, 0 from base.cm__refunds f
+      select f.order_id, 0, 0::bigint,
+        ${taxLiabilityRefundTaxableSales},
+        0::bigint, 0::bigint, f.tax_minor::bigint, 0::bigint
+      from base.cm__refunds f
+      join base.cm__orders o on o.org_id = f.org_id and o.id = f.order_id
+      left join lateral (
+        select
+          count(*)::int as line_count,
+          coalesce(sum(rl.tax_minor), 0)::bigint as line_tax_sum,
+          coalesce(sum(rl.amount_minor) filter (where rl.tax_minor > 0), 0)::bigint as taxed_line_amount,
+          coalesce(sum(rl.amount_minor) filter (
+            where l.tax_minor > 0
+              or (l.tax_recovery_state in ('pending', 'review') and not coalesce(l.is_gift_card, coalesce(p.is_gift_card, false)) and coalesce(v.taxable, true))
+          ), 0)::bigint as catalog_taxable_amount
+        from base.cm__refund_lines rl
+        left join base.cm__order_lines l on l.org_id = rl.org_id and l.id = rl.order_line_id
+        left join base.cm__variants v on v.org_id = l.org_id and v.id = l.variant_id
+        left join base.cm__products p on p.org_id = l.org_id and p.id = l.product_id
+        where rl.org_id = f.org_id and rl.refund_id = f.id
+      ) rls on true
       where f.org_id = ${orgId} and f.status = 'succeeded' and f.tax_minor <> 0 and ${within(r, sql`f.created_at`)}
       union all
-      select e.order_id, 0, 0, 0, 0, 0, 0, e.tax_difference_minor from base.cm__order_edits e
-      where e.org_id = ${orgId} and e.tax_difference_minor <> 0 and ${within(r, sql`e.created_at`)}
+      select e.order_id, 0, 0::bigint,
+        ${taxLiabilityEditTaxableSales},
+        0::bigint, 0::bigint, 0::bigint, e.tax_difference_minor::bigint
+      from base.cm__order_edits e
+      join base.cm__orders o on o.org_id = e.org_id and o.id = e.order_id
+      left join lateral (
+        select
+          count(*) filter (where c ? 'grossMinor' and c ? 'taxChangeMinor')::int as recorded_count,
+          coalesce(sum((c ->> 'taxChangeMinor')::bigint) filter (where c ? 'grossMinor' and c ? 'taxChangeMinor'), 0)::bigint as change_tax_sum,
+          coalesce(sum(${taxLiabilityEditChangeNet}) filter (
+            where c ? 'grossMinor' and c ? 'taxChangeMinor' and (c ->> 'taxChangeMinor')::bigint <> 0
+          ), 0)::bigint as taxed_change_net
+        from jsonb_array_elements(e.changes) c
+      ) ed on true
+      where e.org_id = ${orgId}
+        and (e.tax_difference_minor <> 0 or exists (
+          select 1 from jsonb_array_elements(e.changes) c
+          where c ? 'taxChangeMinor' and (c ->> 'taxChangeMinor')::bigint <> 0
+        ))
+        and ${within(r, sql`e.created_at`)}
     ), jurisdictions as (
       select ev.*, o.currency, o.taxes_included, coalesce(o.tax_provider, 'UNSPECIFIED') as provider,
         coalesce(upper(nullif(trim(a.address ->> 'countryCode'), '')), 'UNSPECIFIED') as country,
@@ -1443,13 +1503,13 @@ export async function taxLiability(db: Db, orgId: string, r: Range) {
       where ${qualifyingSale}
     )
     select currency, country, province, provider, taxes_included, grouping(country) as summary,
-      sum(orders) as orders, sum(sales) as sales, sum(discounts) as discounts, sum(shipping_tax) as shipping_tax,
+      sum(orders) as orders, sum(gross_sales) as gross_sales, sum(taxable_sales) as taxable_sales, sum(shipping_tax) as shipping_tax,
       sum(gross) as gross, sum(refunded) as refunded, sum(edit_tax) as edit_tax
     from jurisdictions group by grouping sets ((currency, country, province, provider, taxes_included), (currency))
     order by currency, country, province, provider, taxes_included`);
   return {
     report: "tax_liability", ...r, money: "minor_units",
-    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Refunded tax includes signed order edit adjustments.",
+    note: "Grouped by ship-to country and state/province, using billing when ship-to is unavailable. Taxable sales include taxed lines and shipping, net of taxable refunds and signed order edits. Refunded tax includes signed order edit adjustments.",
     rows: amounts.filter((x) => !x.summary).map((x) => ({
       countryCode: String(x.country), provinceCode: String(x.province), taxProvider: String(x.provider),
       taxesIncluded: Boolean(x.taxes_included), ...liabilityTotals(x),

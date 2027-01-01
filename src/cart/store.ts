@@ -39,6 +39,7 @@ export type Variant = {
   product: { id: string; legacyId: string; title: string; handle: string; vendor: string; productType: string; tags?: string[] };
   image: { id: string | null; imageLegacyId: string | null; url: string; altText: string | null; width: number | null; height: number | null } | null;
   selectedOptions: { name: string; value: string }[];
+  taxable: boolean;
   requiresShipping: boolean;
   weightGrams: number;
   /** The product is a gift card: the pricing engine applies no discount to it and lets no gift card pay for it. */
@@ -138,7 +139,7 @@ const itemQuery = (view: ItemView) => {
         'width', case when m.kind = 'image' then m.width else m.preview_width end,
         'height', case when m.kind = 'image' then m.height else m.preview_height end) end as image,
       coalesce(options.selected, '[]'::jsonb) as "selectedOptions",`}
-      v.requires_shipping as "requiresShipping", coalesce(v.weight_grams, 0) as "weightGrams", p.is_gift_card as "isGiftCard", p.discountable as "discountable",
+      v.taxable as "taxable", v.requires_shipping as "requiresShipping", coalesce(v.weight_grams, 0) as "weightGrams", p.is_gift_card as "isGiftCard", p.discountable as "discountable",
       coalesce(col.ids, '{}'::text[]) as "collectionIds",
       coalesce(col.gids, '{}'::text[]) as "collectionGids",
       coalesce((select jsonb_agg(jsonb_build_object('priceMinor', sp.price_minor::text, 'startsAt', extract(epoch from sp.starts_at)::bigint,

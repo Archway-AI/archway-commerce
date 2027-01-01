@@ -261,7 +261,7 @@ export async function prepareEdit(tx: Tx, orgId: string, ref: string, input: Edi
     if (op.op === "add") {
       const [variant] = await tx.select({
         id: variants.id, productId: variants.productId, title: variants.title, sku: variants.sku, priceMinor: variants.priceMinor, currency: variants.currency,
-        requiresShipping: variants.requiresShipping, productTitle: products.title,
+        taxable: variants.taxable, requiresShipping: variants.requiresShipping, productTitle: products.title,
       }).from(variants).innerJoin(products, and(eq(products.orgId, variants.orgId), eq(products.id, variants.productId))).where(and(eq(variants.orgId, orgId), eq(variants.id, op.variantId)));
       if (!variant) throw new WriteError(404, `variant ${op.variantId} not found`);
       // Priced in the order's market and currency, at the rate the order froze (MQ6: MKT x ORD).
@@ -275,7 +275,7 @@ export async function prepareEdit(tx: Tx, orgId: string, ref: string, input: Edi
       });
       const net = unitPriceMinor * BigInt(op.quantity);
       difference = sumMinor([difference, net]);
-      lines.push({ id, quantity: op.quantity, fromQuantity: 0, totalMinor: net, fromTotalMinor: 0n, fromTaxMinor: 0n, taxReference: null, sourceEditId: null, productId: variant.productId });
+      lines.push({ id, quantity: op.quantity, fromQuantity: 0, totalMinor: net, fromTotalMinor: 0n, fromTaxMinor: 0n, taxReference: null, sourceEditId: null, productId: variant.productId, variantId: variant.id, taxable: variant.taxable });
       stock.push({ variantId: variant.id, quantity: op.quantity, components });
       changes.push({ op: "add", lineId: id, variantId: variant.id, title: `${variant.productTitle}${variant.title && variant.title !== "Default Title" ? ` / ${variant.title}` : ""}`, fromQuantity: 0, toQuantity: op.quantity, unitPriceMinor: unitPriceMinor.toString() });
       continue;
@@ -290,7 +290,7 @@ export async function prepareEdit(tx: Tx, orgId: string, ref: string, input: Edi
     const net = lineNetAt(state.line, to);
     const before = lineNetAt(state.line, state.ordered);
     difference = sumMinor([difference, subtractMinor(net, before)]);
-    lines.push({ id: state.line.id, quantity: to, fromQuantity: state.ordered, totalMinor: net, fromTotalMinor: before, fromTaxMinor: state.line.editedTaxMinor ?? state.line.taxMinor, taxReference: state.line.taxReference, sourceEditId: state.line.addedByEditId, taxRecoveryState: state.line.taxRecoveryState, productId: state.line.productId });
+    lines.push({ id: state.line.id, quantity: to, fromQuantity: state.ordered, totalMinor: net, fromTotalMinor: before, fromTaxMinor: state.line.editedTaxMinor ?? state.line.taxMinor, taxReference: state.line.taxReference, sourceEditId: state.line.addedByEditId, taxRecoveryState: state.line.taxRecoveryState, productId: state.line.productId, variantId: state.line.variantId });
     if (to < state.ordered) cuts.push({ lineId: state.line.id, units: state.ordered - to, variantId: state.line.variantId, components: state.line.components, restock: true, cutUnits: state.ordered - to, cutMinor: subtractMinor(before, net) });
     stock.push({ variantId: state.line.variantId, quantity: to - state.ordered, components: state.line.components });
     edited.push({ id: state.line.id, line: state.line, quantity: to, editDiscountMinor: to === 0 || state.ordered === 0 ? 0n : (state.line.editDiscountMinor * BigInt(to)) / BigInt(state.ordered) });
