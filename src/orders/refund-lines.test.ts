@@ -1234,12 +1234,14 @@ describe("NO_RESTOCK line refund and reports reconciliation", () => {
     assert.equal(restBody.allocation[0].tender, "gift_card");
     assert.equal(restBody.allocation[0].amountMinor, "1500");
 
+    const refundKey = randomUUID();
     const gqlRes = await bareApp.request(`/admin/api/${API_VERSION}/graphql.json`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-shopify-access-token": owner.key, "idempotency-key": randomUUID() },
+      headers: { "content-type": "application/json", "x-shopify-access-token": owner.key, "idempotency-key": refundKey },
       body: JSON.stringify({
-        query: "mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id } order { displayFinancialStatus } userErrors { field message code } } }",
+        query: "mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund { id } order { displayFinancialStatus } userErrors { field message code } } }",
         variables: {
+          key: refundKey,
           input: {
             orderId: adminGid("Order", gqlOrder.legacyId),
             note: "no-stripe graphql refund",
