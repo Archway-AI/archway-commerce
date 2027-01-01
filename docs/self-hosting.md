@@ -10,6 +10,11 @@ Use Docker Engine with BuildKit and Docker Compose v2 to run Archway Commerce on
 | `admin` | Merchant admin app | `http://127.0.0.1:3713` |
 | `cron` | Scheduler for the engine's jobs. It uses the engine image. | None |
 
+## Deployment guides
+
+- [Run on a single VPS](../deploy/vps/README.md) with Docker Compose and automatic HTTPS through Caddy.
+- [Deploy with a Render Blueprint](../deploy/render/README.md) and configure tenant isolation on managed PostgreSQL.
+
 ## Run the demo
 
 Follow the [quickstart](../README.md#quickstart) in a fresh checkout. It sets up `.env`, bootstraps least-privilege PostgreSQL 18 with forced RLS, seeds the demo shop, starts all services, and signs in to the admin app. See [Database Architecture](database.md) for the complete role and privilege manifest.
