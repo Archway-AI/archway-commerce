@@ -237,7 +237,7 @@ describe("the thank-you page, its status endpoint and the confirming page", () =
       await deliver(app, shop.orgId, completed(other, { paymentIntent: "pi_foreign" }));
       const html = (await thanks(other.sessionId)).html;
       assert.ok(!html.includes("ending in"), "a charge of another app or org on the same Stripe account is not this order's");
-      assert.match(html, /<dt>Payment method<\/dt><dd>CA\$15\.00<\/dd>/, "the amount alone when the method is not known");
+      assert.match(html, /<dt>Amount charged<\/dt><dd>CA\$15\.00<\/dd>/, "the amount alone when the method is not known");
 
       const bank = await paidOrder(app, { pi: "pi_bank", chargeDetails: { type: "us_bank_account" } });
       assert.match((await thanks(bank.sessionId)).html, /<dd>US bank account &middot; CA\$15\.00<\/dd>/);
