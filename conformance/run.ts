@@ -22,6 +22,7 @@ export type ConformanceManifest = {
   executedCount: number;
   exactMatches: number;
   shapeOnly: number;
+  policyAllowances: number;
   failures: number;
   skips: number;
   oracleMode: OracleMode;
@@ -36,6 +37,11 @@ export type RunnerFlags = Flags & {
   manifest: string | undefined;
 };
 
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
+
 export function parseRunnerFlags(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): RunnerFlags {
   const base = parseFlags(argv);
   let manifest: string | undefined;
@@ -49,8 +55,10 @@ export function parseRunnerFlags(argv: readonly string[], env: NodeJS.ProcessEnv
     manifest = inline.slice("--manifest=".length).trim();
     if (!manifest) throw new Error("--manifest needs a file path");
   }
-  const envComplete = env.CONFORMANCE_REQUIRE_COMPLETE?.trim().toLowerCase();
-  const requireCompleteCorpus = argv.includes("--require-complete-corpus") || envComplete === "1" || envComplete === "true";
+  const requireCompleteCorpus = argv.includes("--require-complete-corpus")
+    || argv.includes("--strict-oracle")
+    || isTruthyEnvFlag(env.CONFORMANCE_REQUIRE_COMPLETE)
+    || isTruthyEnvFlag(env.ARCHWAY_RELEASE_QUALIFICATION);
   return {
     ...base,
     requireOracle: base.requireOracle || requireCompleteCorpus,
@@ -89,6 +97,7 @@ export function buildConformanceManifest(input: {
     executedCount: input.executedFixtures.length,
     exactMatches: input.exactMatches,
     shapeOnly: shapeOnlyFixtures.length,
+    policyAllowances: policyAllowanceFixtures.length,
     failures: failedFixtures.length,
     skips: missingFixtures.length,
     oracleMode: input.oracleMode,
@@ -252,15 +261,16 @@ async function runMain(): Promise<number> {
     const reason = shapeOnlyReason(file, fixture);
     const shapeOnly = reason !== undefined;
     if (reason) shapeReasons.set(reason, (shapeReasons.get(reason) ?? 0) + 1);
-    if (POLICY_ALLOWANCE_FILES.has(file)) policyAllowanceFixtures.push(file);
     let outcome: string;
     let passedThis = false;
+    let policyAllowanceApplied = false;
     try {
       const actual = await replay(file);
       const { extensions: _e1, ...want } = fixture.response;
       const { extensions: _e2, ...got } = actual;
       // Owner ruling 12 Dec: option 2. The getShopPolicies policy bodies only: four named sanitizer differences applied to the recording.
       const allowance = withPolicyBodyAllowance(file, want);
+      policyAllowanceApplied = allowance.applied.length > 0;
       for (const appliedReason of allowance.applied) policyReasons.add(appliedReason);
       const [wantNow, gotNow] = withoutMockShopGaps(allowance.want, got);
       const wantHere = countryMarket ? expectedInMarket(wantNow, countryMarket) : wantNow;
@@ -287,9 +297,10 @@ async function runMain(): Promise<number> {
     }
     if (passedThis) {
       if (shapeOnly) shapeOnlyFixtures.push(file);
+      else if (policyAllowanceApplied) policyAllowanceFixtures.push(file);
       else exactMatches++;
     }
-    const tags = `${shapeOnly ? "[shape] " : ""}${POLICY_ALLOWANCE_FILES.has(file) ? "[policy-allowance] " : ""}`;
+    const tags = `${shapeOnly ? "[shape] " : ""}${policyAllowanceApplied || POLICY_ALLOWANCE_FILES.has(file) ? "[policy-allowance] " : ""}`;
     console.log(`${fixture.op.padEnd(34)} ${file.padEnd(46)} ${tags}${outcome}`);
   }
 
@@ -314,7 +325,7 @@ async function runMain(): Promise<number> {
   for (const reason of policyReasons) console.log(`policy-body allowance (getShopPolicies, owner ruling 12 Dec): ${POLICY_ALLOWANCE_REASONS[reason]}`);
   if (country) console.log(`\ncountry ${country}: every price is in ${marketCurrency}`);
   console.log(
-    `\n${ran - failed} passed (${exactMatches} exact, ${shapeOnlyFixtures.length} shape-only), ${failed} failed, ${ran}/${manifest.expectedFixtureCount} non-cart fixtures against ${base} (${restored} Cloudinary image URLs mapped back to their source URL)`,
+    `\n${ran - failed} passed (${exactMatches} exact, ${shapeOnlyFixtures.length} shape-only, ${policyAllowanceFixtures.length} policy-allowance), ${failed} failed, ${manifest.skips} skipped (${ran}/${manifest.expectedFixtureCount} non-cart fixtures against ${base}, ${restored} Cloudinary image URLs mapped back to their source URL)`,
   );
 
   if (flags.requireCompleteCorpus && manifest.missingFixtures.length > 0) {

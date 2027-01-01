@@ -13,12 +13,12 @@ import { flagRefundTax, NOT_RECORDED, reserveRefundTax } from "./refund-tax-plan
 import { checkoutIdOf, paymentIntentOf } from "./orders.ts";
 import type { RefundObject, SessionLike } from "./orders.ts";
 import { refusedByStripe, STRIPE_CLIENT_CALL, TaxReconciliationError } from "./stripe.ts";
-import type { StripeEvent, StripePort } from "./stripe.ts";
+import type { StripeEvent, StripePort, TaxReversalLine, TaxReversalResult } from "./stripe.ts";
 import { clientForSale, engineOf, taxColumns, taxOperation, type TaxClient, type TaxContext } from "../tax/operations.ts";
 import type { TaxCreditLine, TaxProviderId } from "../tax/port.ts";
 import { addressOf, type TaxQuoteInput } from "../tax/quote.ts";
 import type { SnapshotLine } from "./start.ts";
-import { minorAsNumber, multiplyMinor, shareMinorRounded, sumMinor, subtractMinor } from "../money/money.ts";
+import { minorAsNumber, multiplyMinor, numberAsMinor, shareMinorRounded, sumMinor, subtractMinor } from "../money/money.ts";
 import { mergeByReference, rebuildForInclusiveQuote } from "../money/tax-inclusive.ts";
 import { TAX_SPLIT_FLAG } from "../money/tax-split.ts";
 import { nonTaxableVariantIds, productTaxCodes, taxLineFields } from "../tax/product-tax-code.ts";
@@ -244,6 +244,113 @@ async function stripeReversalLines(db: Db, refund: typeof refunds.$inferSelect, 
   return undefined;
 }
 
+export type ReconciledStripeReversal = {
+  transactionId: string;
+  taxMinor: bigint;
+  lines?: TaxReversalLine[];
+  shippingTaxMinor?: bigint;
+  lineTaxes?: Record<string, bigint>;
+  providerBreakdownVerified: boolean;
+  needsReconciliation: boolean;
+  discrepancy?: string;
+};
+
+function reversalLineTotalsByRef(lines: readonly TaxReversalLine[]): Map<string, { net: bigint; tax: bigint }> {
+  const out = new Map<string, { net: bigint; tax: bigint }>();
+  for (const line of lines) {
+    if (!Number.isSafeInteger(line.amountMinor) || !Number.isSafeInteger(line.taxMinor)) {
+      throw new TaxReconciliationError(`Stripe Tax reversal line ${line.reference} has non-integer amounts`);
+    }
+    const net = numberAsMinor(line.amountMinor);
+    const tax = numberAsMinor(line.taxMinor);
+    const prev = out.get(line.reference);
+    out.set(line.reference, prev
+      ? { net: sumMinor([prev.net, net]), tax: sumMinor([prev.tax, tax]) }
+      : { net, tax });
+  }
+  return out;
+}
+
+function reversalLinesMatch(expected: readonly TaxReversalLine[], actual: readonly TaxReversalLine[]): boolean {
+  const exp = reversalLineTotalsByRef(expected);
+  const act = reversalLineTotalsByRef(actual);
+  if (exp.size !== act.size) return false;
+  for (const [ref, want] of exp) {
+    const got = act.get(ref);
+    if (!got || got.net !== want.net || got.tax !== want.tax) return false;
+  }
+  return true;
+}
+
+/**
+ * Reconciles a Stripe Tax reversal response against locally expected reversal amounts.
+ * Prefers provider-returned line_items / shipping_cost / taxMinor whenever present and flags any discrepancy honestly;
+ * falls back to local expectations only with `providerBreakdownVerified: false` when a minimal stub omits breakdown fields.
+ */
+export function reconcileStripeReversalResponse(
+  reversed: TaxReversalResult,
+  expected: { lines?: readonly TaxReversalLine[]; taxMinor: bigint },
+): ReconciledStripeReversal {
+  const hasBreakdown = reversed.providerBreakdownVerified === true
+    || reversed.lines !== undefined
+    || reversed.shippingTaxMinor !== undefined
+    || reversed.taxMinor !== undefined;
+  if (!hasBreakdown) {
+    return {
+      transactionId: reversed.id,
+      taxMinor: expected.taxMinor,
+      ...(expected.lines ? { lines: expected.lines.map((line) => ({ ...line })) } : {}),
+      providerBreakdownVerified: false,
+      needsReconciliation: false,
+    };
+  }
+  const providerLines = reversed.lines ? reversed.lines.map((line) => ({ ...line })) : undefined;
+  const shippingTaxMinor = reversed.shippingTaxMinor !== undefined ? numberAsMinor(reversed.shippingTaxMinor) : undefined;
+  const providerTaxMinor = reversed.taxMinor !== undefined
+    ? numberAsMinor(reversed.taxMinor)
+    : sumMinor([
+      ...(providerLines ?? []).map((line) => numberAsMinor(line.taxMinor)),
+      ...(shippingTaxMinor !== undefined ? [shippingTaxMinor] : []),
+    ]);
+  const lineTaxes: Record<string, bigint> = {};
+  if (providerLines?.length) {
+    for (const [ref, totals] of reversalLineTotalsByRef(providerLines)) lineTaxes[ref] = totals.tax;
+  }
+  if (shippingTaxMinor !== undefined && shippingTaxMinor !== 0n) {
+    lineTaxes.shipping = shippingTaxMinor;
+  }
+  const totalMismatch = providerTaxMinor !== expected.taxMinor;
+  const perLineMismatch = Boolean(expected.lines?.length && (!providerLines || !reversalLinesMatch(expected.lines, providerLines)));
+  const needsReconciliation = totalMismatch || perLineMismatch;
+  const discrepancy = needsReconciliation
+    ? `Stripe Tax reversal ${reversed.id} returned ${providerTaxMinor} tax (expected ${expected.taxMinor})${perLineMismatch ? " with mismatched per-line breakdown" : ""}; reconciliation required`
+    : undefined;
+  return {
+    transactionId: reversed.id,
+    taxMinor: providerTaxMinor,
+    ...(providerLines !== undefined ? { lines: providerLines } : {}),
+    ...(shippingTaxMinor !== undefined ? { shippingTaxMinor } : {}),
+    ...(Object.keys(lineTaxes).length ? { lineTaxes } : {}),
+    providerBreakdownVerified: true,
+    needsReconciliation,
+    ...(discrepancy ? { discrepancy } : {}),
+  };
+}
+
+function withPreservedOwnTax(
+  providerLines: readonly TaxReversalLine[],
+  existingLines: RefundTaxLeg["lines"],
+): NonNullable<RefundTaxLeg["lines"]> {
+  const ownByRef = new Map<string, number>();
+  for (const line of existingLines ?? []) {
+    if (line.ownTaxMinor !== undefined) ownByRef.set(line.reference, line.ownTaxMinor);
+  }
+  return providerLines.map((line) => {
+    const ownTaxMinor = ownByRef.get(line.reference);
+    return ownTaxMinor !== undefined ? { ...line, ownTaxMinor } : { ...line };
+  });
+}
+
 async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderId: string): Promise<void> {
   await reserveRefundTax(db, orgId, orderId);
   const plan = and(eq(refunds.orgId, orgId), eq(refunds.orderId, orderId), isNotNull(refunds.taxReversalLegs));
@@ -265,6 +372,7 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
       const suffix = index ? `-${index}` : "";
       const key = `tax-reversal-${refund.id}${suffix}`;
       let reversal: { id: string };
+      let stripeReconciled: ReconciledStripeReversal | undefined;
       try {
         const transactionId = leg.transaction;
         const request = { key, transactionId, refundId: refund.id + suffix, currency: sale.currency,
@@ -277,13 +385,39 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
             ...credit, recovering, refundDate: Math.floor(refund.createdAt.getTime() / 1000),
           }, STRIPE_CLIENT_CALL);
           const reversalLines = await stripeReversalLines(db, refund, leg);
-          const { id } = await stripe.reverseTax(transactionId, minorAsNumber(leg.amountMinor), `refund-${request.refundId}`, key, STRIPE_CLIENT_CALL, reversalLines);
-          return { ok: true, value: { transactionId: id, taxMinor: reversalLines ? sumMinor(reversalLines.map(l => BigInt(l.taxMinor))) : refund.taxMinor } };
+          const expectedTaxMinor = reversalLines ? sumMinor(reversalLines.map(l => numberAsMinor(l.taxMinor))) : refund.taxMinor;
+          const reversed = await stripe.reverseTax(transactionId, minorAsNumber(leg.amountMinor), `refund-${request.refundId}`, key, STRIPE_CLIENT_CALL, reversalLines);
+          stripeReconciled = reconcileStripeReversalResponse(reversed, { lines: reversalLines, taxMinor: expectedTaxMinor });
+          return {
+            ok: true,
+            value: {
+              transactionId: stripeReconciled.transactionId,
+              taxMinor: stripeReconciled.taxMinor,
+              ...(stripeReconciled.lineTaxes ? { lineTaxes: stripeReconciled.lineTaxes } : {}),
+              ...(stripeReconciled.needsReconciliation ? { needsReconciliation: true } : {}),
+            },
+          };
         });
+        if (stripeReconciled?.providerBreakdownVerified && stripeReconciled.lines) {
+          leg.lines = withPreservedOwnTax(stripeReconciled.lines, leg.lines);
+        }
         const rounded = sale.taxProvider === "anrok" && receipt.lineTaxes;
         if (!receipt.transactionId || receipt.needsReconciliation ||
             (!rounded && request.lines.length && receipt.taxMinor !== sumMinor(request.lines.map(line => line.taxMinor)))) {
-          throw new TaxReconciliationError("Tax reversal receipt does not match the refund");
+          const reason = stripeReconciled?.discrepancy ?? "Tax reversal receipt does not match the refund";
+          if (receipt.transactionId && stripeReconciled?.providerBreakdownVerified) {
+            leg.reversalId = receipt.transactionId;
+            leg.needsReconciliation = true;
+            await withTx(db, async tx => {
+              await tx.select({ id: orders.id }).from(orders)
+                .where(and(eq(orders.orgId, orgId), eq(orders.id, orderId))).for("update");
+              await tx.update(refunds).set({
+                taxReversalLegs: sql`jsonb_set(${refunds.taxReversalLegs}, array[${String(index)}::text], ${JSON.stringify(leg)}::jsonb)`,
+              }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
+              await flagRefundTax(tx, orgId, orderId, reason);
+            });
+          }
+          throw new TaxReconciliationError(reason);
         }
         reversal = { id: receipt.transactionId };
       } catch (error) {
@@ -302,8 +436,9 @@ async function settleRefundTax(db: Db, current: TaxClient, orgId: string, orderI
       }
       leg.reversalId = reversal.id;
       last = reversal.id;
-      await db.update(refunds).set({ taxReversalLegs: sql`jsonb_set(${refunds.taxReversalLegs}, array[${String(index)}::text, 'reversalId'], to_jsonb(${last}::text))` })
-        .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
+      await db.update(refunds).set({
+        taxReversalLegs: sql`jsonb_set(${refunds.taxReversalLegs}, array[${String(index)}::text], ${JSON.stringify(leg)}::jsonb)`,
+      }).where(and(eq(refunds.orgId, orgId), eq(refunds.id, refund.id), isNull(refunds.taxReversalId)));
     }
     await withTx(db, async tx => {
       const [lockedOrder] = last !== NOT_RECORDED

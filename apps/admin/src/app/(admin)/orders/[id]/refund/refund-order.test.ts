@@ -1,4 +1,5 @@
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hooks = vi.hoisted(() => {
@@ -430,5 +431,53 @@ describe("RefundOrder partial fulfillment quote/submit parity", () => {
     expect(api.calls[0]?.body).toEqual({
       refundLineItems: [{ lineItemId: "line-1", quantity: 1, restockType: "RETURN" }],
     });
+  });
+
+  it("renders open server-backed approvals and pending refunds without sessionStorage and with zero h1 tags", () => {
+    const html = renderToStaticMarkup(
+      createElement(RefundOrder, {
+        orderId: "ord-srv-1",
+        orderNumber: 2042,
+        currency: "USD",
+        email: "buyer@example.com",
+        refundableMinor: 5000,
+        locations: [],
+        existingRefunds: [
+          { id: "rf_srv_1", providerRefundId: "PP-REF-55", status: "pending", amountMinor: "2500" },
+        ],
+        existingApprovals: [
+          {
+            id: "apr-srv-9",
+            action: "cm.payment.refund",
+            status: "pending",
+            reason: "Owner approval required",
+            params: { idOrNumber: "ord-srv-1", amountMinor: 2500 },
+            createdAt: "2026-12-20T12:00:00.000Z",
+          },
+        ],
+        lines: [
+          {
+            id: "line-1",
+            productTitle: "Canvas Tote",
+            variantTitle: "Natural",
+            sku: "TOTE-1",
+            quantity: 2,
+            fulfilledQuantity: 1,
+            refundedQuantity: 0,
+            refundableQuantity: 2,
+            cancellableQuantity: 1,
+            returnableQuantity: 1,
+            unitPriceMinor: "2500",
+            discountMinor: "0",
+          },
+        ],
+      }),
+    );
+
+    expect(html).not.toContain("<h1");
+    expect(html).toContain('data-testid="server-refund-recovery"');
+    expect(html).toContain("apr-srv-9");
+    expect(html).toContain("/approvals/apr-srv-9");
+    expect(html).toContain("PP-REF-55");
   });
 });

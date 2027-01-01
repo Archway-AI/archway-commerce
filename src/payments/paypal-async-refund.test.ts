@@ -33,8 +33,10 @@ import { registerPayPalWebhooks } from "../webhooks/paypal.ts";
 import { registerMerchantAccount } from "./accounts.ts";
 import { FakePayPal, fakePayPalSignature } from "./fake-paypal.ts";
 import {
+  analyzeReversalHistory,
   CHECKOUT_RELEASE_FAILED_ERROR,
   createPayPalGateway,
+  parseReversalAttemptKey,
   PAYPAL_AMBIGUOUS_REFUND_ERROR,
   PAYPAL_CAPTURE_PENDING_ERROR,
   PAYPAL_POST_CAPTURE_MISMATCH_ERROR,
@@ -2053,4 +2055,159 @@ test("PG18: PayPal poller preserves late_credit_after_failed_refund, async rever
   assert.equal(confirmDone.nextDueAt, null);
   assert.equal((await f.adminDb.select().from(checkouts).where(eq(checkouts.id, chk.id)))[0].status, "expired");
   assert.equal((await f.adminDb.select().from(orders).where(eq(orders.checkoutId, chk.id))).length, 0);
+});
+
+test("PG18: P1-1 PayPal beta.10 legacy 8-hex reversal keys parse deterministically, recover pending->succeeded without duplicate writes, and quarantine ambiguous histories", async (t) => {
+  // Pure unit checks for shared reversal key parser and history analyzer.
+  assert.deepEqual(parseReversalAttemptKey("recon_refund", "op_1", "recon_refund_op_1"), { kind: "base", attempt: 1 });
+  assert.deepEqual(parseReversalAttemptKey("recon_refund", "op_1", "recon_refund_op_1_a2"), { kind: "numbered", attempt: 2 });
+  assert.deepEqual(parseReversalAttemptKey("recon_refund", "op_1", "recon_refund_op_1_019c1234"), { kind: "legacy", suffix: "019c1234" });
+  assert.deepEqual(parseReversalAttemptKey("recon_void", "op_1", "recon_void_op_1_deadbeef"), { kind: "legacy", suffix: "deadbeef" });
+  assert.equal(parseReversalAttemptKey("recon_refund", "op_1", "recon_refund_op_1_bogus"), null);
+
+  const t0 = new Date("2026-06-01T00:00:00.000Z");
+  const t1 = new Date("2026-06-01T00:01:00.000Z");
+  const t2 = new Date("2026-06-01T00:02:00.000Z");
+  const cleanLegacy = analyzeReversalHistory("recon_refund", "P", [
+    { operationKey: "recon_refund_P", state: "refused", createdAt: t0 },
+    { operationKey: "recon_refund_P_019c1234", state: "confirmed", createdAt: t1 },
+  ]);
+  assert.equal(cleanLegacy.kind, "latest");
+  if (cleanLegacy.kind === "latest") {
+    assert.equal(cleanLegacy.row.operationKey, "recon_refund_P_019c1234");
+    assert.equal(cleanLegacy.nextAttempt, 3);
+  }
+  const ambDualLegacy = analyzeReversalHistory("recon_refund", "P", [
+    { operationKey: "recon_refund_P", state: "refused", createdAt: t0 },
+    { operationKey: "recon_refund_P_019c1111", state: "unknown", createdAt: t1 },
+    { operationKey: "recon_refund_P_019c2222", state: "unknown", createdAt: t2 },
+  ]);
+  assert.equal(ambDualLegacy.kind, "ambiguous");
+  const ambTieLegacy = analyzeReversalHistory("recon_refund", "P", [
+    { operationKey: "recon_refund_P", state: "refused", createdAt: t0 },
+    { operationKey: "recon_refund_P_019c1111", state: "refused", createdAt: t1 },
+    { operationKey: "recon_refund_P_019c2222", state: "unknown", createdAt: t1 },
+  ]);
+  assert.equal(ambTieLegacy.kind, "ambiguous");
+
+  // PG18 PayPal poller test: legacy pending -> completed releases checkout with 0 duplicate writes; ambiguous dual legacy quarantines.
+  const f = await paypalRefundFixture(t, "pp_p11_legacy_poller");
+  const checkoutApp = testApp(f.adminDb, f.deps);
+  const addr = { country: "Canada", province: "Ontario", address1: "1 Main St", city: "Toronto", zip: "M5V 1A1", firstName: "Sam", lastName: "Buyer" };
+
+  async function seedConfirmedCheckout(email: string) {
+    const cart = await newCart(f.shop, [{ variant: f.shop.B, quantity: 1 }], [], email, addr);
+    const html = await (await checkoutApp.request(`/checkouts/cn/${cart.token}?key=${cart.key}`)).text();
+    const sess = /data-session-id="([^"]+)"/.exec(html)![1];
+    const [chk] = await f.adminDb.select().from(checkouts).where(and(eq(checkouts.orgId, f.orgId), eq(checkouts.providerSessionId, sess)));
+    f.fake.approve(sess);
+    const confirmKey = `paypal_confirm_${chk.id}`;
+    const confirmed = await f.freshGateway().confirm({ key: confirmKey, sessionId: sess, token: sess }, call);
+    assert.ok(confirmed.ok && confirmed.value.paymentId);
+    return { chk, confirmKey, captureId: confirmed.value.paymentId };
+  }
+
+  // Case 1: failed base + pending beta.10 legacy 8-hex retry -> stays pending, then completes cleanly on poll!
+  const c1 = await seedConfirmedCheckout("pp-legacy-ok@example.org");
+  f.fake.nextRefundStatus = "PENDING";
+  const legacyKey1 = `recon_refund_${c1.confirmKey}_019c1234`;
+  const legacyRefund1 = await f.freshGateway().refund({
+    key: legacyKey1,
+    paymentId: c1.captureId,
+    amount: { currency: "CAD", minor: c1.chk.totalMinor! },
+  }, call);
+  assert.ok(legacyRefund1.ok && legacyRefund1.value.status === "pending");
+  const baseCreated = new Date(f.now() - 10_000);
+  await f.adminDb.insert(providerOperations).values({
+    orgId: f.orgId,
+    paymentProvider: "paypal",
+    providerAccountId: f.route.accountId,
+    merchantAccountId: f.route.merchantAccountId,
+    operationKey: `recon_refund_${c1.confirmKey}`,
+    operation: "refund",
+    requestDigest: paypalOperationDigest(f.route, "refund", `recon_refund_${c1.confirmKey}`, { paymentId: c1.captureId }),
+    state: "refused",
+    lastErrorCode: PAYPAL_REFUND_FAILED_ERROR,
+    createdAt: baseCreated,
+    updatedAt: baseCreated,
+  });
+  await f.adminDb.update(providerOperations).set({
+    state: "unknown",
+    lastErrorCode: RECONCILED_REFUND_PENDING_ERROR,
+    nextDueAt: new Date(f.now()),
+  }).where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, c1.confirmKey)));
+
+  const refundsBeforePoll = f.fake.refunds.size;
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now() + 1_000));
+  const [c1StillPending] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, c1.confirmKey)));
+  assert.equal(c1StillPending.state, "unknown");
+  assert.equal(c1StillPending.lastErrorCode, RECONCILED_REFUND_PENDING_ERROR);
+  assert.equal(f.fake.refunds.size, refundsBeforePoll, "pending beta.10 legacy poll must issue 0 duplicate refunds");
+
+  f.fake.setRefundStatus(legacyRefund1.value.id, "COMPLETED");
+  f.advanceClock(6 * 60_000);
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now()));
+  const [c1Done] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, c1.confirmKey)));
+  assert.equal(c1Done.state, "refused");
+  assert.equal(c1Done.lastErrorCode, "reconciled_refunded");
+  assert.equal(c1Done.nextDueAt, null);
+  assert.equal((await f.adminDb.select().from(checkouts).where(eq(checkouts.id, c1.chk.id)))[0].status, "expired");
+  assert.equal(f.fake.refunds.size, refundsBeforePoll);
+
+  // Case 2: failed base + two non-refused beta.10 legacy 8-hex retries -> quarantined into ambiguous_refund_manual_review!
+  const c2 = await seedConfirmedCheckout("pp-legacy-amb@example.org");
+  await f.adminDb.insert(providerOperations).values([
+    {
+      orgId: f.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.route.accountId,
+      merchantAccountId: f.route.merchantAccountId,
+      operationKey: `recon_refund_${c2.confirmKey}`,
+      operation: "refund",
+      requestDigest: paypalOperationDigest(f.route, "refund", `recon_refund_${c2.confirmKey}`, { paymentId: c2.captureId }),
+      state: "refused",
+      lastErrorCode: PAYPAL_REFUND_FAILED_ERROR,
+      createdAt: new Date(f.now() - 20_000),
+      updatedAt: new Date(f.now() - 20_000),
+    },
+    {
+      orgId: f.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.route.accountId,
+      merchantAccountId: f.route.merchantAccountId,
+      operationKey: `recon_refund_${c2.confirmKey}_019caaaa`,
+      operation: "refund",
+      requestDigest: paypalOperationDigest(f.route, "refund", `recon_refund_${c2.confirmKey}_019caaaa`, { paymentId: c2.captureId }),
+      state: "unknown",
+      createdAt: new Date(f.now() - 10_000),
+      updatedAt: new Date(f.now() - 10_000),
+    },
+    {
+      orgId: f.orgId,
+      paymentProvider: "paypal",
+      providerAccountId: f.route.accountId,
+      merchantAccountId: f.route.merchantAccountId,
+      operationKey: `recon_refund_${c2.confirmKey}_019cbbbb`,
+      operation: "refund",
+      requestDigest: paypalOperationDigest(f.route, "refund", `recon_refund_${c2.confirmKey}_019cbbbb`, { paymentId: c2.captureId }),
+      state: "unknown",
+      createdAt: new Date(f.now() - 5_000),
+      updatedAt: new Date(f.now() - 5_000),
+    },
+  ]);
+  await f.adminDb.update(providerOperations).set({
+    state: "unknown",
+    lastErrorCode: RECONCILED_REFUND_PENDING_ERROR,
+    nextDueAt: new Date(f.now()),
+  }).where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, c2.confirmKey)));
+
+  await pollPayPalOperations(f.appDb, f.freshGateway(), new Date(f.now() + 1_000));
+  const [c2Quarantined] = await f.adminDb.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, f.orgId), eq(providerOperations.operationKey, c2.confirmKey)));
+  assert.equal(c2Quarantined.state, "unknown");
+  assert.equal(c2Quarantined.lastErrorCode, PAYPAL_AMBIGUOUS_REFUND_ERROR);
+  assert.equal(c2Quarantined.nextDueAt, null);
+  assert.equal(f.fake.refunds.size, refundsBeforePoll);
 });

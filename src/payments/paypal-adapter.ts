@@ -115,13 +115,127 @@ const paypalRefundAttemptResponseSnapshotId = (requestDigest: string, attempt: n
   attempt <= 1 ? paypalResponseSnapshotId(requestDigest) : digest(["paypal:response", requestDigest, attempt]).slice(0, 32);
 const paypalRefundAttemptSettlementSnapshotId = (requestDigest: string, attempt: number, status: "succeeded" | "failed") =>
   attempt <= 1 ? paypalSettlementSnapshotId(requestDigest, status) : digest(["paypal:settlement", requestDigest, attempt, status]).slice(0, 32);
-function parseReversalRefundAttempt(parentOperationKey: string, operationKey: string): number | null {
-  const base = `recon_refund_${parentOperationKey}`;
-  if (operationKey === base) return 1;
+export type ParsedReversalKey =
+  | { kind: "base"; attempt: 1 }
+  | { kind: "numbered"; attempt: number }
+  | { kind: "legacy"; suffix: string };
+
+export type ReversalHistoryDecision<T> =
+  | { kind: "empty"; nextAttempt: 1 }
+  | { kind: "latest"; row: T; parsed: ParsedReversalKey; attemptNumber: number; nextAttempt: number }
+  | { kind: "ambiguous"; reason: string; rows: T[] };
+
+export function parseReversalAttemptKey(
+  prefix: "recon_refund" | "recon_void",
+  parentOperationKey: string,
+  operationKey: string,
+): ParsedReversalKey | null {
+  const base = `${prefix}_${parentOperationKey}`;
+  if (operationKey === base) return { kind: "base", attempt: 1 };
   if (!operationKey.startsWith(`${base}_`)) return null;
   const suffix = operationKey.slice(base.length + 1);
+  if (/^[0-9a-f]{8}$/i.test(suffix)) {
+    return { kind: "legacy", suffix: suffix.toLowerCase() };
+  }
   const match = /^a([1-9]\d*)$/.exec(suffix);
-  return match ? Number(match[1]) : null;
+  if (match) {
+    const attempt = Number(match[1]);
+    if (Number.isSafeInteger(attempt) && attempt >= 1) {
+      return { kind: "numbered", attempt };
+    }
+  }
+  return null;
+}
+
+export function analyzeReversalHistory<T extends { operationKey: string; state: string; createdAt: Date; remoteId?: string | null }>(
+  prefix: "recon_refund" | "recon_void",
+  parentOperationKey: string,
+  rows: readonly T[],
+): ReversalHistoryDecision<T> {
+  const matched = rows
+    .map((row) => ({ row, parsed: parseReversalAttemptKey(prefix, parentOperationKey, row.operationKey) }))
+    .filter((entry): entry is { row: T; parsed: ParsedReversalKey } => entry.parsed !== null);
+
+  if (matched.length === 0) {
+    return { kind: "empty", nextAttempt: 1 };
+  }
+
+  const maxNumeric = matched.reduce(
+    (max, entry) => (entry.parsed.kind === "legacy" ? max : Math.max(max, entry.parsed.attempt)),
+    0,
+  );
+  const nextAttempt = Math.max(maxNumeric, matched.length) + 1;
+
+  const active = matched.filter((entry) => entry.row.state !== "refused");
+  if (active.length > 1) {
+    return {
+      kind: "ambiguous",
+      reason: "multiple_non_refused_reversals",
+      rows: active.map((entry) => entry.row),
+    };
+  }
+
+  const orderedAll = [...matched].sort((a, b) => {
+    const timeDiff = a.row.createdAt.getTime() - b.row.createdAt.getTime();
+    if (timeDiff !== 0) return timeDiff;
+    const rankA = a.parsed.kind === "base" ? 0 : a.parsed.kind === "legacy" ? 1 : 2;
+    const rankB = b.parsed.kind === "base" ? 0 : b.parsed.kind === "legacy" ? 1 : 2;
+    if (rankA !== rankB) return rankA - rankB;
+    if (a.parsed.kind === "numbered" && b.parsed.kind === "numbered") {
+      return a.parsed.attempt - b.parsed.attempt;
+    }
+    return a.row.operationKey.localeCompare(b.row.operationKey);
+  });
+
+  if (active.length === 1) {
+    const act = active[0];
+    const actTime = act.row.createdAt.getTime();
+    const others = matched.filter((entry) => entry.row.operationKey !== act.row.operationKey);
+    if (act.parsed.kind === "base") {
+      if (others.length > 0) {
+        return { kind: "ambiguous", reason: "non_refused_base_with_retries", rows: matched.map((entry) => entry.row) };
+      }
+      return { kind: "latest", row: act.row, parsed: act.parsed, attemptNumber: 1, nextAttempt };
+    }
+    if (act.parsed.kind === "legacy") {
+      for (const other of others) {
+        if (other.parsed.kind === "numbered") {
+          return { kind: "ambiguous", reason: "legacy_active_with_numbered_retry", rows: matched.map((entry) => entry.row) };
+        }
+        const otherTime = other.row.createdAt.getTime();
+        if (other.parsed.kind === "legacy" && otherTime >= actTime) {
+          return { kind: "ambiguous", reason: "unprovable_legacy_order", rows: matched.map((entry) => entry.row) };
+        }
+        if (other.parsed.kind === "base" && otherTime > actTime) {
+          return { kind: "ambiguous", reason: "legacy_predates_base", rows: matched.map((entry) => entry.row) };
+        }
+      }
+      const idx = orderedAll.findIndex((entry) => entry.row.operationKey === act.row.operationKey);
+      return { kind: "latest", row: act.row, parsed: act.parsed, attemptNumber: Math.max(2, idx + 1), nextAttempt };
+    }
+    for (const other of others) {
+      if (other.parsed.kind === "numbered" && other.parsed.attempt > act.parsed.attempt) {
+        return { kind: "ambiguous", reason: "lower_numbered_active_with_higher_retry", rows: matched.map((entry) => entry.row) };
+      }
+      if (other.parsed.kind === "legacy" && other.row.createdAt.getTime() >= actTime) {
+        return { kind: "ambiguous", reason: "numbered_not_after_legacy", rows: matched.map((entry) => entry.row) };
+      }
+    }
+    return { kind: "latest", row: act.row, parsed: act.parsed, attemptNumber: act.parsed.attempt, nextAttempt };
+  }
+
+  const hasLegacy = matched.some((entry) => entry.parsed.kind === "legacy");
+  const latest = hasLegacy
+    ? orderedAll.at(-1)!
+    : [...matched].sort((a, b) => {
+      const numA = a.parsed.kind === "legacy" ? 0 : a.parsed.attempt;
+      const numB = b.parsed.kind === "legacy" ? 0 : b.parsed.attempt;
+      return numB - numA || b.row.createdAt.getTime() - a.row.createdAt.getTime() || b.row.operationKey.localeCompare(a.row.operationKey);
+    })[0];
+  const attemptNumber = latest.parsed.kind === "legacy"
+    ? Math.max(2, matched.length)
+    : latest.parsed.attempt;
+  return { kind: "latest", row: latest.row, parsed: latest.parsed, attemptNumber, nextAttempt };
 }
 export function paypalRefundAttemptWireKey(operationKey: string, attempt: number): string {
   if (attempt <= 1) return operationKey;
@@ -868,7 +982,8 @@ export function createPayPalGateway(
       if (existing.operation === "confirm" && existing.state === "unknown" &&
           (existing.lastErrorCode === RECONCILED_REFUND_PENDING_ERROR
             || existing.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR
-            || existing.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR)) {
+            || existing.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR
+            || existing.lastErrorCode === PAYPAL_AMBIGUOUS_REFUND_ERROR)) {
         return { kind: "conflict" as const };
       }
       if (existing.operation === "confirm" && existing.state === "unknown" && existing.remoteId && existing.lastErrorCode === PAYPAL_CAPTURE_PENDING_ERROR) {
@@ -1589,10 +1704,13 @@ export function createPayPalGateway(
         }
         return ok(null);
       }
+      if (op.operation === "reconciliation_reversal_claim") {
+        return ok(null);
+      }
       if (op.operation === "confirm" && op.lastErrorCode === CHECKOUT_RELEASE_FAILED_ERROR) {
         return ok(null);
       }
-      if (op.operation === "confirm" && op.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR) {
+      if (op.operation === "confirm" && (op.lastErrorCode === RECONCILED_REFUND_FAILED_ERROR || op.lastErrorCode === PAYPAL_AMBIGUOUS_REFUND_ERROR)) {
         await withOrg(route.orgId, () => db.update(ops).set({
           attemptFence: op.attemptFence + 1,
           leaseUntil: null,
@@ -1610,10 +1728,27 @@ export function createPayPalGateway(
           eq(ops.operation, "refund"),
           like(ops.operationKey, `recon_refund_${op.operationKey}%`),
         )).orderBy(desc(ops.createdAt)));
-        const refundOp = childOps
-          .map((c) => ({ row: c, attempt: parseReversalRefundAttempt(op.operationKey, c.operationKey) }))
-          .filter((entry): entry is { row: typeof childOps[number]; attempt: number } => entry.attempt !== null)
-          .sort((a, b) => b.attempt - a.attempt || b.row.createdAt.getTime() - a.row.createdAt.getTime())[0]?.row;
+        const history = analyzeReversalHistory("recon_refund", op.operationKey, childOps);
+        const at = new Date(now());
+        if (history.kind === "ambiguous") {
+          logger.warn("paypal.reconciled_refund_ambiguous", {
+            orgId: route.orgId,
+            provider: "paypal",
+            operationKey: op.operationKey,
+            reason: history.reason,
+            childKeys: history.rows.map((r) => r.operationKey),
+          });
+          await withOrg(route.orgId, () => db.update(ops).set({
+            state: "unknown",
+            attemptFence: op.attemptFence + 1,
+            lastErrorCode: PAYPAL_AMBIGUOUS_REFUND_ERROR,
+            leaseUntil: null,
+            nextDueAt: null,
+            updatedAt: at,
+          }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown"))));
+          return ok(null);
+        }
+        const refundOp = history.kind === "latest" ? history.row : undefined;
         const refundReq = refundOp
           ? (await withOrg(route.orgId, () => db.select({ money: snapshots.money }).from(snapshots).where(and(
             eq(snapshots.orgId, route.orgId),
@@ -1622,24 +1757,61 @@ export function createPayPalGateway(
           : undefined;
         const captureId = typeof refundReq?.paymentId === "string" ? refundReq.paymentId : op.remoteId;
         const expectedAmount = parseReqAmount(refundReq?.amount);
-        const at = new Date(now());
-        let outcome: "pending" | "succeeded" | "failed" = "pending";
+        let outcome: "pending" | "succeeded" | "failed" | "ambiguous" = "pending";
         let resolvedRefund: Refund | null = null;
-        if (refundOp?.remoteId && captureId && expectedAmount) {
-          const live = await retrieveRefundImpl(refundOp.remoteId, captureId, expectedAmount, o);
-          if (live.ok && live.value) {
-            resolvedRefund = live.value;
-            outcome = live.value.status;
-          } else {
-            logger.warn("paypal.reconciled_refund_lookup_uncertain", {
-              orgId: route.orgId,
-              provider: "paypal",
-              operationKey: op.operationKey,
-              refundOperationKey: refundOp.operationKey,
-              refundId: refundOp.remoteId,
-              reason: live.ok ? "missing" : `${live.error.kind}:${live.error.code}`,
-            });
+        if (refundOp) {
+          if (refundOp.remoteId && captureId && expectedAmount) {
+            const live = await retrieveRefundImpl(refundOp.remoteId, captureId, expectedAmount, o);
+            if (live.ok && live.value) {
+              resolvedRefund = live.value;
+              outcome = live.value.status;
+            } else {
+              logger.warn("paypal.reconciled_refund_lookup_uncertain", {
+                orgId: route.orgId,
+                provider: "paypal",
+                operationKey: op.operationKey,
+                refundOperationKey: refundOp.operationKey,
+                refundId: refundOp.remoteId,
+                reason: live.ok ? "missing" : `${live.error.kind}:${live.error.code}`,
+              });
+            }
+          } else if (refundOp.state === "refused" && !refundOp.remoteId) {
+            outcome = "failed";
+          } else if (!refundOp.remoteId) {
+            const foundChild = await gateway.findOperation(refundOp.operationKey, o);
+            if (foundChild.ok && foundChild.value && "status" in foundChild.value) {
+              resolvedRefund = foundChild.value;
+              outcome = foundChild.value.status;
+            } else if (!foundChild.ok && foundChild.error.kind === "provider" && foundChild.error.reason === "ambiguous_refund") {
+              outcome = "ambiguous";
+            } else {
+              logger.warn("paypal.reconciled_refund_lookup_uncertain", {
+                orgId: route.orgId,
+                provider: "paypal",
+                operationKey: op.operationKey,
+                refundOperationKey: refundOp.operationKey,
+                refundId: null,
+                reason: foundChild.ok ? "missing" : `${foundChild.error.kind}:${foundChild.error.code}`,
+              });
+            }
           }
+        }
+        if (outcome === "ambiguous") {
+          logger.warn("paypal.reconciled_refund_ambiguous", {
+            orgId: route.orgId,
+            provider: "paypal",
+            operationKey: op.operationKey,
+            refundOperationKey: refundOp?.operationKey ?? null,
+          });
+          await withOrg(route.orgId, () => db.update(ops).set({
+            state: "unknown",
+            attemptFence: op.attemptFence + 1,
+            lastErrorCode: PAYPAL_AMBIGUOUS_REFUND_ERROR,
+            leaseUntil: null,
+            nextDueAt: null,
+            updatedAt: at,
+          }).where(and(opKey(key), eq(ops.attemptFence, op.attemptFence), eq(ops.state, "unknown"))));
+          return ok(null);
         }
         const ORDER_PLACED_RETRY = Symbol("order_placed_retry");
         const runCompletionTx = () => withOrg(route.orgId, () => db.transaction(async tx => {

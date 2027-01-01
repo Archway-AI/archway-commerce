@@ -184,6 +184,10 @@ type Flow = {
   variantId?: string;
   giftCardLastChars?: string;
   giftCardApplied?: Money;
+  cartPrePurchaseBalanceMicros?: bigint;
+  prePurchaseCards?: Map<string, { id: string; balanceMicros: bigint; currency: string }>;
+  prePurchaseBalanceMicros?: bigint;
+  prePurchaseGiftCardId?: string;
   giftCardId?: string;
   checkoutUrl?: string;
   form?: ConfirmationForm;
@@ -194,6 +198,12 @@ type Flow = {
   orderTotal?: Money;
   financialStatus?: string;
 };
+
+function normalizeGiftCardKey(id: string): string {
+  const trimmed = id.trim();
+  const slash = trimmed.lastIndexOf("/");
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+}
 
 export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<ReleaseSmokeResult> {
   const apiUrl = options.apiUrl.replace(/\/+$/, "");
@@ -355,7 +365,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     return `${options.discountCode} applied`;
   });
 
-  const validateAppliedGiftCard = (cart: Cart, expectedCurrency: string): { lastCharacters: string; amountUsed: Money } => {
+  const validateAppliedGiftCard = (cart: Cart, expectedCurrency: string): { lastCharacters: string; amountUsed: Money; prePurchaseBalanceMicros?: bigint } => {
     const tail = options.giftCardCode.toUpperCase();
     const card = cart.appliedGiftCards?.find((g) => g.lastCharacters.length > 0 && tail.endsWith(g.lastCharacters.toUpperCase()));
     if (!card) fail(`gift card ${options.giftCardCode} not applied`);
@@ -363,14 +373,17 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (usedCurrency !== expectedCurrency) {
       fail(`gift card ${options.giftCardCode} applied currency ${usedCurrency} does not match cart currency ${expectedCurrency}`);
     }
-    if (toMicros(card.amountUsed.amount) <= 0n) {
+    const usedMicros = toMicros(card.amountUsed.amount);
+    if (usedMicros <= 0n) {
       fail(`gift card ${options.giftCardCode} applied ${card.amountUsed.amount} ${usedCurrency}, expected more than 0`);
     }
+    let prePurchaseBalanceMicros: bigint | undefined;
     if (card.balance) {
       const balanceCurrency = card.balance.currencyCode.trim().toUpperCase();
       if (balanceCurrency !== expectedCurrency) {
         fail(`gift card ${options.giftCardCode} balance currency ${balanceCurrency} does not match cart currency ${expectedCurrency}`);
       }
+      prePurchaseBalanceMicros = toMicros(card.balance.amount) + usedMicros;
     }
     const totalAmount = cart.cost?.totalAmount;
     if (!totalAmount || typeof totalAmount.amount !== "string" || typeof totalAmount.currencyCode !== "string") {
@@ -383,7 +396,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (toMicros(totalAmount.amount) !== 0n) {
       fail(`cart still has ${totalAmount.amount} ${dueCurrency} due after applying gift card ${options.giftCardCode}`);
     }
-    return { lastCharacters: card.lastCharacters, amountUsed: card.amountUsed };
+    return { lastCharacters: card.lastCharacters, amountUsed: card.amountUsed, prePurchaseBalanceMicros };
   };
 
   step("cart-gift-card", false, async () => {
@@ -393,6 +406,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     const card = validateAppliedGiftCard(cart, expectedCurrency);
     flow.giftCardLastChars = card.lastCharacters;
     flow.giftCardApplied = card.amountUsed;
+    flow.cartPrePurchaseBalanceMicros = card.prePurchaseBalanceMicros;
     return `gift card ...${card.lastCharacters} applied ${card.amountUsed.amount} ${card.amountUsed.currencyCode}`;
   });
 
@@ -404,6 +418,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     const card = validateAppliedGiftCard(cart, expectedCurrency);
     flow.giftCardLastChars = card.lastCharacters;
     flow.giftCardApplied = card.amountUsed;
+    flow.cartPrePurchaseBalanceMicros = card.prePurchaseBalanceMicros;
     let url: URL;
     try { url = new URL(cart.checkoutUrl); } catch { fail(`checkoutUrl is not a URL: ${describe(cart.checkoutUrl)}`); }
     if (url.protocol !== "http:" && url.protocol !== "https:") fail(`checkoutUrl protocol ${url.protocol}`);
@@ -429,6 +444,35 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
   step("checkout-confirm", false, async () => {
     const form = flow.form ?? fail("no form");
     const checkoutUrl = flow.checkoutUrl ?? fail("no checkoutUrl");
+    const lastChars = flow.giftCardLastChars ?? fail("no gift card lastCharacters recorded");
+    const expectedCurrency = flow.catalogCurrency ?? fail("no catalog currency");
+
+    const preListed = await admin<{ giftCards: { nodes: GiftCardNode[] } }>(GIFT_CARDS_QUERY, { query: lastChars });
+    const preMatches = preListed.giftCards.nodes.filter((c) =>
+      c.lastCharacters.toUpperCase() === lastChars.toUpperCase()
+      && c.balance.currencyCode.trim().toUpperCase() === expectedCurrency,
+    );
+    if (preMatches.length === 0) {
+      fail(`gift card ending in ${lastChars} (${expectedCurrency}) not readable in Admin before checkout confirmation`);
+    }
+    const preCards = new Map<string, { id: string; balanceMicros: bigint; currency: string }>();
+    for (const c of preMatches) {
+      const entry = { id: c.id, balanceMicros: toMicros(c.balance.amount), currency: c.balance.currencyCode.trim().toUpperCase() };
+      preCards.set(c.id, entry);
+      preCards.set(normalizeGiftCardKey(c.id), entry);
+    }
+    flow.prePurchaseCards = preCards;
+    if (preMatches.length === 1) {
+      const sole = preCards.get(preMatches[0]!.id)!;
+      flow.prePurchaseGiftCardId = sole.id;
+      flow.prePurchaseBalanceMicros = sole.balanceMicros;
+      if (flow.cartPrePurchaseBalanceMicros !== undefined && sole.balanceMicros !== flow.cartPrePurchaseBalanceMicros) {
+        fail(`pre-purchase gift card balance ${Number(sole.balanceMicros) / 1e6} ${expectedCurrency} does not match storefront cart balance + applied (${Number(flow.cartPrePurchaseBalanceMicros) / 1e6} ${expectedCurrency})`);
+      }
+    } else if (flow.cartPrePurchaseBalanceMicros !== undefined && !preMatches.some((c) => toMicros(c.balance.amount) === flow.cartPrePurchaseBalanceMicros)) {
+      fail(`no Admin gift card ending in ${lastChars} matches storefront pre-purchase balance ${Number(flow.cartPrePurchaseBalanceMicros) / 1e6} ${expectedCurrency}`);
+    }
+
     const origin = new URL(checkoutUrl).origin;
     const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded", origin, accept: "text/html" };
     const cookie = cookieHeader();
@@ -508,8 +552,10 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (!Array.isArray(restBody.paymentTransactions)) {
       fail(`REST order lookup for ${wanted} omitted paymentTransactions`);
     }
-    const gcTx = restBody.paymentTransactions.find((tx) => tx.provider === "gift_card" && tx.kind === "sale");
-    if (!gcTx) fail(`order ${wanted} has no gift_card sale transaction`);
+    const gcSales = restBody.paymentTransactions.filter((tx) => tx.provider === "gift_card" && tx.kind === "sale");
+    if (gcSales.length === 0) fail(`order ${wanted} has no gift_card sale transaction`);
+    if (gcSales.length !== 1) fail(`order ${wanted} has ${gcSales.length} gift_card sale transactions, expected exactly 1`);
+    const gcTx = gcSales[0]!;
     if (gcTx.giftCardId) flow.giftCardId = gcTx.giftCardId;
 
     const data = await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id: orderGid });
@@ -573,6 +619,35 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
     if (txMicros !== orderTotalMicros) {
       fail(`order ${wanted} gift_card debit ${gcTx.amountMinor} minor does not equal order total ${total.amount} ${orderCurrency}`);
     }
+    const preCards = flow.prePurchaseCards;
+    if (gcTx.giftCardId && preCards) {
+      const matched = preCards.get(gcTx.giftCardId) ?? preCards.get(normalizeGiftCardKey(gcTx.giftCardId));
+      if (!matched) fail(`order ${wanted} debited gift card ${gcTx.giftCardId}, which was not present in pre-purchase Admin lookup`);
+      if (flow.cartPrePurchaseBalanceMicros !== undefined && matched.balanceMicros !== flow.cartPrePurchaseBalanceMicros) {
+        fail(`pre-purchase gift card balance ${Number(matched.balanceMicros) / 1e6} ${matched.currency} does not match storefront cart balance + applied (${Number(flow.cartPrePurchaseBalanceMicros) / 1e6} ${orderCurrency})`);
+      }
+      flow.prePurchaseGiftCardId = matched.id;
+      flow.prePurchaseBalanceMicros = matched.balanceMicros;
+    }
+    const prePurchaseBalanceMicros = flow.prePurchaseBalanceMicros ?? fail("no pre-purchase gift card balance recorded");
+    const postCardId = flow.prePurchaseGiftCardId
+      ?? (flow.giftCardId ? (flow.giftCardId.startsWith("gid://") ? flow.giftCardId : `gid://shopify/GiftCard/${flow.giftCardId}`) : undefined);
+    let giftCardAfterPurchase: GiftCardNode | null = null;
+    if (postCardId) {
+      giftCardAfterPurchase = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: postCardId })).giftCard;
+    } else if (flow.giftCardLastChars) {
+      const listed = await admin<{ giftCards: { nodes: GiftCardNode[] } }>(GIFT_CARDS_QUERY, { query: flow.giftCardLastChars });
+      giftCardAfterPurchase = listed.giftCards.nodes.find((c) => c.lastCharacters.toUpperCase() === flow.giftCardLastChars!.toUpperCase()
+        && c.balance.currencyCode.trim().toUpperCase() === orderCurrency) ?? null;
+    }
+    if (!giftCardAfterPurchase) fail(`gift card ending in ${flow.giftCardLastChars ?? "unknown"} not readable after purchase`);
+    const postCardCurrency = giftCardAfterPurchase.balance.currencyCode.trim().toUpperCase();
+    if (postCardCurrency !== orderCurrency) fail(`gift card currency after purchase ${postCardCurrency} does not match order currency ${orderCurrency}`);
+    const postCardMicros = toMicros(giftCardAfterPurchase.balance.amount);
+    const expectedAfterPurchaseMicros = prePurchaseBalanceMicros - orderTotalMicros;
+    if (postCardMicros !== expectedAfterPurchaseMicros) {
+      fail(`gift card balance after purchase is ${Number(postCardMicros) / 1e6} ${postCardCurrency}, expected ${Number(expectedAfterPurchaseMicros) / 1e6} ${orderCurrency} (pre-purchase ${Number(prePurchaseBalanceMicros) / 1e6} ${orderCurrency} minus order total ${total.amount} ${orderCurrency})`);
+    }
     flow.orderTotal = total;
     return `${wanted} found by id ${found.id}, PAID (${total.amount} ${total.currencyCode})`;
   });
@@ -580,6 +655,7 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
   if (options.withRefund) {
     step("refund", false, async () => {
       const id = flow.orderGid ?? fail("no order id");
+      const prePurchaseBalanceMicros = flow.prePurchaseBalanceMicros ?? fail("no pre-purchase gift card balance recorded");
       const before = (await admin<{ order: OrderNode | null }>(ORDER_QUERY, { id })).order ?? fail("order not readable before refund");
       if (before.lineItems.nodes.length === 0) fail("order has no line items to refund");
       const orderCurrency = before.totalPriceSet.shopMoney.currencyCode.trim().toUpperCase();
@@ -588,9 +664,10 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       const shippingMicros = before.totalShippingPriceSet?.shopMoney ? toMicros(before.totalShippingPriceSet.shopMoney.amount) : 0n;
 
       let giftCardBefore: GiftCardNode | null = null;
-      if (flow.giftCardId) {
-        const cardGid = flow.giftCardId.startsWith("gid://") ? flow.giftCardId : `gid://shopify/GiftCard/${flow.giftCardId}`;
-        giftCardBefore = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: cardGid })).giftCard;
+      const lookupCardId = flow.prePurchaseGiftCardId
+        ?? (flow.giftCardId ? (flow.giftCardId.startsWith("gid://") ? flow.giftCardId : `gid://shopify/GiftCard/${flow.giftCardId}`) : undefined);
+      if (lookupCardId) {
+        giftCardBefore = (await admin<{ giftCard: GiftCardNode | null }>(GIFT_CARD_BY_ID_QUERY, { id: lookupCardId })).giftCard;
       } else if (flow.giftCardLastChars) {
         const listed = await admin<{ giftCards: { nodes: GiftCardNode[] } }>(GIFT_CARDS_QUERY, { query: flow.giftCardLastChars });
         giftCardBefore = listed.giftCards.nodes.find((c) => c.lastCharacters.toUpperCase() === flow.giftCardLastChars!.toUpperCase()
@@ -600,6 +677,10 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
       const beforeCardCurrency = giftCardBefore.balance.currencyCode.trim().toUpperCase();
       if (beforeCardCurrency !== orderCurrency) fail(`gift card currency ${beforeCardCurrency} does not match order currency ${orderCurrency}`);
       const beforeCardMicros = toMicros(giftCardBefore.balance.amount);
+      const expectedBeforeRefundMicros = prePurchaseBalanceMicros - expectedTotalMicros;
+      if (beforeCardMicros !== expectedBeforeRefundMicros) {
+        fail(`gift card balance before refund is ${Number(beforeCardMicros) / 1e6} ${beforeCardCurrency}, expected ${Number(expectedBeforeRefundMicros) / 1e6} ${orderCurrency} (pre-purchase ${Number(prePurchaseBalanceMicros) / 1e6} ${orderCurrency} minus order total ${before.totalPriceSet.shopMoney.amount} ${orderCurrency})`);
+      }
 
       const key = randomUUID();
       const refundInput: Record<string, unknown> = {
@@ -636,11 +717,15 @@ export async function runReleaseSmoke(options: ReleaseSmokeOptions): Promise<Rel
         ?? fail(`gift card ${giftCardBefore.id} not readable after refund`);
       const afterCardCurrency = giftCardAfter.balance.currencyCode.trim().toUpperCase();
       if (afterCardCurrency !== orderCurrency) fail(`gift card currency after refund ${afterCardCurrency} does not match order currency ${orderCurrency}`);
-      const cardDelta = toMicros(giftCardAfter.balance.amount) - beforeCardMicros;
+      const afterCardMicros = toMicros(giftCardAfter.balance.amount);
+      const cardDelta = afterCardMicros - beforeCardMicros;
       if (cardDelta !== expectedTotalMicros) {
         fail(`gift card balance moved by ${Number(cardDelta) / 1e6} ${afterCardCurrency}, expected restoration of ${Number(expectedTotalMicros) / 1e6} ${orderCurrency}`);
       }
-      return `refunded ${refundMoney.amount} ${refundCurrency}, order delta ${Number(delta) / 1e6}, status REFUNDED, gift card ...${giftCardAfter.lastCharacters} restored by ${Number(cardDelta) / 1e6} ${afterCardCurrency}`;
+      if (afterCardMicros !== prePurchaseBalanceMicros) {
+        fail(`gift card balance after refund is ${Number(afterCardMicros) / 1e6} ${afterCardCurrency}, expected full round-trip restoration to pre-purchase balance ${Number(prePurchaseBalanceMicros) / 1e6} ${orderCurrency}`);
+      }
+      return `refunded ${refundMoney.amount} ${refundCurrency}, order delta ${Number(delta) / 1e6}, status REFUNDED, gift card ...${giftCardAfter.lastCharacters} restored by ${Number(cardDelta) / 1e6} ${afterCardCurrency} (round-trip ${Number(prePurchaseBalanceMicros) / 1e6} -> ${Number(beforeCardMicros) / 1e6} -> ${Number(afterCardMicros) / 1e6} ${afterCardCurrency})`;
     });
   }
 

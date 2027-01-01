@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -311,6 +312,10 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
         provider: "paypal",
         resolution: "confirm",
         state: "confirmed",
+        resolutionStatus: "resolved",
+        resolved: true,
+        providerStatus: "COMPLETED",
+        nextDueAt: null,
         providerReferenceId: "CAP-99",
         resolvedBy: "person:owner-1",
         resolvedAt: "2026-04-01T10:02:00.000Z",
@@ -443,4 +448,267 @@ test("npm pack builds a compiled JS CLI tarball that runs from node_modules/.bin
   assert.match(themeOut.stdout, /Templates: 1, sections: 1/);
   assert.ok(existsSync(join(planDir, "theme-migration-plan.json")));
   assert.ok(existsSync(join(planDir, "THEME_MIGRATION.md")));
+});
+
+function findInstalledPackageJson(pkgName: string, fromDir: string): string {
+  let current = fromDir;
+  while (true) {
+    const candidate = join(current, "node_modules", ...pkgName.split("/"), "package.json");
+    if (existsSync(candidate)) return realpathSync(candidate);
+    const parent = dirname(current);
+    if (parent === current) throw new Error(`runtime dependency ${pkgName} not found from ${fromDir}`);
+    current = parent;
+  }
+}
+
+type PackedDep = {
+  name: string;
+  version: string;
+  manifest: Record<string, unknown>;
+  tarballName: string;
+  tarballBytes: Buffer;
+  shasum: string;
+  integrity: string;
+};
+
+function packDeclaredDependencyClosure(scratchDir: string): Map<string, PackedDep> {
+  const cliManifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
+    dependencies?: Record<string, string>;
+  };
+  const seen = new Map<string, PackedDep>();
+  const stageRoot = join(scratchDir, "dep-stage");
+  mkdirSync(stageRoot, { recursive: true });
+
+  const walk = (depName: string, fromDir: string) => {
+    const pkgJsonPath = findInstalledPackageJson(depName, fromDir);
+    const depDir = dirname(pkgJsonPath);
+    const manifest = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as Record<string, unknown> & {
+      name: string;
+      version: string;
+      dependencies?: Record<string, string>;
+    };
+    const key = `${manifest.name}@${manifest.version}`;
+    if (seen.has(key)) return;
+
+    const slug = `${manifest.name.replace(/^@/, "").replaceAll("/", "-")}-${manifest.version}`;
+    const pkgStage = join(stageRoot, slug);
+    const pkgPayloadDir = join(pkgStage, "package");
+    mkdirSync(pkgStage, { recursive: true });
+    cpSync(depDir, pkgPayloadDir, { recursive: true, dereference: true });
+
+    const tarballName = `${slug}.tgz`;
+    const tarballPath = join(stageRoot, tarballName);
+    const tarRes = spawnSync("tar", ["-czf", tarballPath, "-C", pkgStage, "package"], { encoding: "utf8" });
+    assert.equal(tarRes.status, 0, `tar failed for ${key}: ${tarRes.stderr}`);
+    const tarballBytes = readFileSync(tarballPath);
+    const shasum = createHash("sha1").update(tarballBytes).digest("hex");
+    const integrity = `sha512-${createHash("sha512").update(tarballBytes).digest("base64")}`;
+
+    seen.set(key, { name: manifest.name, version: manifest.version, manifest, tarballName, tarballBytes, shasum, integrity });
+    for (const childDep of Object.keys(manifest.dependencies ?? {})) {
+      walk(childDep, depDir);
+    }
+  };
+
+  for (const depName of Object.keys(cliManifest.dependencies ?? {})) {
+    walk(depName, pkgDir);
+  }
+  return seen;
+}
+
+function assertNoSymlinksEscape(rootDir: string, allowedRoot: string) {
+  const realAllowed = realpathSync(allowedRoot);
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        const target = realpathSync(full);
+        const rel = relative(realAllowed, target);
+        assert.ok(!rel.startsWith("..") && !rel.startsWith("/"), `symlink ${full} escapes ${realAllowed} -> ${target}`);
+      } else if (st.isDirectory()) {
+        walk(full);
+      }
+    }
+  };
+  walk(rootDir);
+}
+
+test("genuine empty-project npm install of packed @archway/commerce-cli tarball runs offline without workspace symlinks for --help, doctor --json, shopify adapt, migrate-theme, and mcp config", async (t) => {
+  const isolated = realpathSync(mkdtempSync(join(tmpdir(), "archway-cli-empty-install-")));
+  t.after(() => rmSync(isolated, { recursive: true, force: true }));
+
+  const packDir = join(isolated, "pack");
+  const registryScratch = join(isolated, "registry");
+  const npmCacheDir = join(isolated, "npm-cache");
+  const emptyProject = join(isolated, "empty-consumer");
+  mkdirSync(packDir);
+  mkdirSync(registryScratch);
+  mkdirSync(npmCacheDir);
+  mkdirSync(emptyProject);
+
+  const packed = spawnSync("npm", ["pack", "--pack-destination", packDir], { cwd: pkgDir, encoding: "utf8" });
+  assert.equal(packed.status, 0, `npm pack failed: ${packed.stdout}\n${packed.stderr}`);
+  const tgzName = packed.stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
+  assert.ok(tgzName && tgzName.endsWith(".tgz"), `expected .tgz filename from npm pack, got: ${packed.stdout}`);
+  const tgzPath = join(packDir, tgzName);
+
+  const depsByKey = packDeclaredDependencyClosure(registryScratch);
+  const byName = new Map<string, PackedDep[]>();
+  const byTarball = new Map<string, PackedDep>();
+  for (const dep of depsByKey.values()) {
+    byName.set(dep.name, [...(byName.get(dep.name) ?? []), dep]);
+    byTarball.set(dep.tarballName, dep);
+  }
+
+  let registryUrl = "";
+  registryUrl = await serveStub(t, (req, _body, res) => {
+    const rawPath = (req.url ?? "/").split("?")[0] ?? "/";
+    if (rawPath.startsWith("/-/tarball/")) {
+      const name = decodeURIComponent(rawPath.slice("/-/tarball/".length));
+      const dep = byTarball.get(name);
+      if (!dep) return res.writeHead(404).end();
+      return res.writeHead(200, { "content-type": "application/octet-stream" }).end(dep.tarballBytes);
+    }
+    const pkgName = decodeURIComponent(rawPath.slice(1));
+    const versions = byName.get(pkgName);
+    if (!versions || versions.length === 0) {
+      return res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: `Not found: ${pkgName}` }));
+    }
+    const latest = versions.at(-1)!;
+    const versionsObj = Object.fromEntries(
+      versions.map((d) => [
+        d.version,
+        {
+          ...d.manifest,
+          dist: {
+            tarball: `${registryUrl}/-/tarball/${encodeURIComponent(d.tarballName)}`,
+            shasum: d.shasum,
+            integrity: d.integrity,
+          },
+        },
+      ]),
+    );
+    return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      name: pkgName,
+      "dist-tags": { latest: latest.version },
+      versions: versionsObj,
+    }));
+  });
+
+  writeFileSync(join(emptyProject, "package.json"), JSON.stringify({ name: "empty-consumer", private: true, type: "module" }, null, 2));
+
+  const installResult = await execFileAsync(
+    "npm",
+    [
+      "install",
+      "--registry", registryUrl,
+      "--cache", npmCacheDir,
+      "--no-audit",
+      "--no-fund",
+      "--ignore-scripts",
+      tgzPath,
+    ],
+    {
+      cwd: emptyProject,
+      env: { PATH: NODE_FIRST_PATH, HOME: isolated },
+    },
+  ).then(
+    (r) => ({ status: 0, stdout: r.stdout, stderr: r.stderr }),
+    (e: { code?: number; stdout?: string; stderr?: string }) => ({ status: e.code ?? 1, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }),
+  );
+  assert.equal(installResult.status, 0, `npm install failed:\n${installResult.stdout}\n${installResult.stderr}`);
+
+  const installedCliDir = join(emptyProject, "node_modules", "@archway", "commerce-cli");
+  const binLink = join(emptyProject, "node_modules", ".bin", "archway");
+  assert.ok(existsSync(installedCliDir), "node_modules/@archway/commerce-cli must exist");
+  assert.equal(lstatSync(installedCliDir).isSymbolicLink(), false, "installed CLI must be unpacked, not symlinked");
+  assert.ok(
+    !relative(emptyProject, realpathSync(installedCliDir)).startsWith(".."),
+    "installed CLI must resolve inside the empty consumer project",
+  );
+  assertNoSymlinksEscape(join(emptyProject, "node_modules"), emptyProject);
+
+  const consumerPkgText = readFileSync(join(emptyProject, "package.json"), "utf8");
+  const consumerLockText = readFileSync(join(emptyProject, "package-lock.json"), "utf8");
+  assert.doesNotMatch(consumerPkgText, /packages\/cli\/src/, "package.json must not reference workspace packages/cli/src");
+  assert.doesNotMatch(consumerLockText, /packages\/cli\/src/, "package-lock.json must not reference workspace packages/cli/src");
+
+  const helpOut = await runBinAsync(binLink, ["--help"], emptyProject);
+  assert.equal(helpOut.status, 0, helpOut.stderr);
+  assert.match(helpOut.stdout, /Usage: archway doctor/);
+  assert.match(helpOut.stdout, /Usage: archway shopify adapt/);
+
+  const stubUrl = await serveStub(t, (req, _body, res) => {
+    if (req.url === "/health" || req.url === "/api/health") {
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+    }
+    if (req.url === "/ready") {
+      return res.writeHead(200, { "content-type": "application/json", "x-archway-version": "0.1.0-beta.11" }).end(JSON.stringify({ ok: true }));
+    }
+    if (req.url === "/") {
+      return res.writeHead(200, { "content-type": "application/json", "x-archway-version": "0.1.0-beta.11" }).end(JSON.stringify({
+        service: "archway-commerce",
+        version: "0.1.0-beta.11",
+        apiVersion: CLI_API_VERSION,
+      }));
+    }
+    if (req.url === "/playground") {
+      return res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html>");
+    }
+    return res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: "not found" }));
+  });
+
+  const doctorOut = await runBinAsync(binLink, ["doctor", "--api-url", stubUrl, "--admin-url", stubUrl, "--json"], emptyProject);
+  assert.equal(doctorOut.status, 0, doctorOut.stdout + doctorOut.stderr);
+  assert.equal((JSON.parse(doctorOut.stdout) as { ok: boolean }).ok, true);
+
+  const appDir = join(emptyProject, "sample-shopify-app");
+  mkdirSync(join(appDir, "app"), { recursive: true });
+  writeFileSync(
+    join(appDir, "shopify.app.toml"),
+    ['name = "Clean Install App"', "[access_scopes]", 'scopes = "read_products"', "[[webhooks.subscriptions]]", 'topics = ["orders/create"]', ""].join("\n"),
+  );
+  writeFileSync(
+    join(appDir, "app", "query.ts"),
+    'export const Q = `#graphql\n  query Products { products(first: 2) { nodes { id title } } }\n`;\n',
+  );
+  const adaptConfigPath = join(emptyProject, "archway.shopify.json");
+  const adaptOut = await runBinAsync(
+    binLink,
+    ["shopify", "adapt", appDir, "--api-url", "http://127.0.0.1:4318", "--org-id", ORG, "--output", adaptConfigPath],
+    emptyProject,
+  );
+  assert.equal(adaptOut.status, 0, adaptOut.stderr);
+  assert.match(adaptOut.stdout, /Admin GraphQL coverage source: bundled Admin GraphQL schema \(dist\/schemas\/admin\.graphql\)/);
+  assert.match(adaptOut.stdout, /\| Admin GraphQL \| Products \| Schema compatible \|/);
+  assert.ok(existsSync(adaptConfigPath));
+
+  const themeDir = join(emptyProject, "sample-theme");
+  mkdirSync(join(themeDir, "templates"), { recursive: true });
+  mkdirSync(join(themeDir, "sections"), { recursive: true });
+  writeFileSync(join(themeDir, "templates", "index.json"), JSON.stringify({ sections: { hero: { type: "hero" } }, order: ["hero"] }));
+  writeFileSync(
+    join(themeDir, "sections", "hero.liquid"),
+    '<section>{{ section.settings.title }}</section>{% schema %}{"name":"Hero","settings":[{"id":"title","type":"text","label":"Title"}]}{% endschema %}',
+  );
+  const themePlanDir = join(emptyProject, "theme-plan");
+  const themeOut = await runBinAsync(
+    binLink,
+    ["shopify", "migrate-theme", themeDir, "--target", "astro", "--out", themePlanDir, "--api-url", "http://127.0.0.1:4318", "--org-id", ORG],
+    emptyProject,
+  );
+  assert.equal(themeOut.status, 0, themeOut.stderr);
+  assert.match(themeOut.stdout, /Templates: 1, sections: 1/);
+  assert.ok(existsSync(join(themePlanDir, "theme-migration-plan.json")));
+
+  const mcpCursor = await runBinAsync(binLink, ["mcp", "config", "--client", "cursor"], emptyProject);
+  assert.equal(mcpCursor.status, 0, mcpCursor.stderr);
+  const mcpJson = JSON.parse(mcpCursor.stdout) as { mcpServers: Record<string, { command: string; args: string[] }> };
+  assert.equal(mcpJson.mcpServers["archway-commerce"].command, "archway-commerce-mcp");
+
+  const mcpAll = await runBinAsync(binLink, ["mcp", "config"], emptyProject);
+  assert.equal(mcpAll.status, 0, mcpAll.stderr);
+  assert.match(mcpAll.stdout, /@archway-ai\/mcp is currently private and installed from a repo checkout until published to npm/);
+  assert.match(mcpAll.stdout, /scripts\/quickstart\.sh --mcp/);
 });

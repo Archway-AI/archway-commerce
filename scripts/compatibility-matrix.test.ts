@@ -6,7 +6,15 @@ import { before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { graphql } from "graphql";
 import { adminGraphqlSchema } from "../src/admin-graphql/schema.ts";
-import { CATEGORIES, buildCompatibilityMatrix, probeAdminEnumArgumentRefusals } from "./generate-compatibility-matrix.ts";
+import { savedSearches } from "../src/db/schema.ts";
+import {
+  CATEGORIES,
+  buildCompatibilityMatrix,
+  createSavedSearchProbeDb,
+  makeAdminProbeCtx,
+  probeAdminEnumArgumentRefusals,
+  probeAdminSavedSearchArguments,
+} from "./generate-compatibility-matrix.ts";
 import type { Matrix } from "./generate-compatibility-matrix.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -175,6 +183,116 @@ describe("compatibility matrix", () => {
     assert.equal(translationsRes.errors?.length, 1);
     assert.equal(translationsRes.errors?.[0]?.extensions?.code, "BAD_USER_INPUT");
     assert.match(translationsRes.errors?.[0]?.message ?? "", /Translations for BLOG are unavailable/);
+  });
+
+  it("expands savedSearchId through the assembled Admin GraphQL schema wrapper instead of reporting false restrictions", async () => {
+    const probed = await probeAdminSavedSearchArguments();
+    const acceptedByRoot = new Map(probed.accepted.map((a) => [a.root, a.resourceType]));
+    const refusedRoots = probed.refused.map((r) => r.root).sort();
+
+    assert.deepEqual(refusedRoots, [
+      "abandonedCheckouts",
+      "abandonedCheckoutsCount",
+      "giftCards",
+      "giftCardsCount",
+    ]);
+
+    const expectedAccepted: Record<string, string> = {
+      discountNodes: "PRICE_RULE",
+      discountNodesCount: "PRICE_RULE",
+      inventoryTransfers: "INVENTORY_TRANSFER",
+      draftOrders: "DRAFT_ORDER",
+      draftOrdersCount: "DRAFT_ORDER",
+      pages: "PAGE",
+      productsCount: "PRODUCT",
+      ordersCount: "ORDER",
+      urlRedirects: "URL_REDIRECT",
+      urlRedirectsCount: "URL_REDIRECT",
+    };
+    for (const [rootName, expectedResource] of Object.entries(expectedAccepted)) {
+      assert.equal(acceptedByRoot.get(rootName), expectedResource, `${rootName} must expand savedSearchId as ${expectedResource}`);
+      const entry = matrix.fields.find((f) => f.surface === "Admin GraphQL" && f.name === rootName);
+      assert.ok(entry, `matrix entry missing for ${rootName}`);
+      assert.doesNotMatch(entry.detail, /\bsavedSearchId\b/, `${rootName} must not falsely claim savedSearchId refusal`);
+    }
+
+    const fieldOf = (name: string) => matrix.fields.find((f) => f.surface === "Admin GraphQL" && f.name === name);
+    assert.equal(fieldOf("discountNodes")?.category, "conditionally_supported");
+    assert.match(fieldOf("discountNodes")?.detail ?? "", /RELEVANCE/);
+    assert.equal(fieldOf("discountNodesCount")?.category, "implemented");
+    assert.equal(fieldOf("inventoryTransfers")?.category, "conditionally_supported");
+    assert.match(fieldOf("inventoryTransfers")?.detail ?? "", /SOURCE_NAME/);
+    assert.equal(fieldOf("draftOrders")?.category, "conditionally_supported");
+    assert.equal(fieldOf("draftOrdersCount")?.category, "implemented");
+    assert.equal(fieldOf("pages")?.category, "implemented");
+    assert.equal(fieldOf("productsCount")?.category, "implemented");
+    assert.equal(fieldOf("ordersCount")?.category, "implemented");
+    assert.equal(fieldOf("customersCount")?.category, "implemented");
+    assert.equal(fieldOf("urlRedirects")?.category, "conditionally_supported");
+    assert.equal(fieldOf("urlRedirectsCount")?.category, "implemented");
+    for (const refusedRoot of refusedRoots) {
+      const entry = fieldOf(refusedRoot);
+      assert.equal(entry?.category, "conditionally_supported", refusedRoot);
+      assert.match(entry?.detail ?? "", /\bsavedSearchId\b/, refusedRoot);
+    }
+
+    const schema = await adminGraphqlSchema();
+    const runWithSavedSearch = async (source: string, resourceType: string) => {
+      const probe = createSavedSearchProbeDb(savedSearches, resourceType);
+      const res = await graphql({
+        schema,
+        source,
+        contextValue: makeAdminProbeCtx(probe.db),
+      });
+      return {
+        res,
+        savedSearchLookups: probe.getSavedSearchLookups(),
+        innerDbQueries: probe.getInnerDbQueries(),
+      };
+    };
+
+    const acceptedQueries: [string, string, string][] = [
+      ["discountNodes", 'query { discountNodes(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }', "PRICE_RULE"],
+      ["discountNodesCount", 'query { discountNodesCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }', "PRICE_RULE"],
+      ["inventoryTransfers", 'query { inventoryTransfers(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }', "INVENTORY_TRANSFER"],
+      ["draftOrders", 'query { draftOrders(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }', "DRAFT_ORDER"],
+      ["draftOrdersCount", 'query { draftOrdersCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }', "DRAFT_ORDER"],
+      ["pages", 'query { pages(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }', "PAGE"],
+      ["productsCount", 'query { productsCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }', "PRODUCT"],
+      ["ordersCount", 'query { ordersCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }', "ORDER"],
+      ["urlRedirects", 'query { urlRedirects(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }', "URL_REDIRECT"],
+      ["urlRedirectsCount", 'query { urlRedirectsCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }', "URL_REDIRECT"],
+    ];
+    for (const [label, source, resourceType] of acceptedQueries) {
+      const { res, savedSearchLookups, innerDbQueries } = await runWithSavedSearch(source, resourceType);
+      assert.equal(savedSearchLookups, 1, `${label} must look up the saved search through expandSavedQuery`);
+      assert.ok(innerDbQueries >= 1, `${label} must reach the inner resolver query after savedSearchId expansion`);
+      assert.equal(res.errors?.length, 1, `${label} should hit only the sentinel DB`);
+      assert.equal(res.errors?.[0]?.message, "SENTINEL_DB", `${label} must not fail argument validation: ${res.errors?.[0]?.message}`);
+      assert.equal(res.errors?.[0]?.extensions?.code, undefined, `${label} must not return BAD_USER_INPUT`);
+    }
+
+    const rejectedSavedSearchQueries: [string, string][] = [
+      ["abandonedCheckouts", 'query { abandonedCheckouts(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }'],
+      ["abandonedCheckoutsCount", 'query { abandonedCheckoutsCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }'],
+      ["giftCards", 'query { giftCards(first: 1, savedSearchId: "gid://shopify/SavedSearch/1") { nodes { id } } }'],
+      ["giftCardsCount", 'query { giftCardsCount(savedSearchId: "gid://shopify/SavedSearch/1") { count } }'],
+    ];
+    for (const [label, source] of rejectedSavedSearchQueries) {
+      const { res, savedSearchLookups } = await runWithSavedSearch(source, "ORDER");
+      assert.equal(savedSearchLookups, 0, `${label} must fail before saved search lookup`);
+      assert.equal(res.errors?.length, 1, label);
+      assert.equal(res.errors?.[0]?.extensions?.code, "BAD_USER_INPUT", label);
+      assert.match(res.errors?.[0]?.message ?? "", /Saved searches are unavailable for this resource/, label);
+    }
+
+    const discountRelevance = await runWithSavedSearch("query { discountNodes(first: 1, sortKey: RELEVANCE) { nodes { id } } }", "PRICE_RULE");
+    assert.equal(discountRelevance.res.errors?.[0]?.extensions?.code, "BAD_USER_INPUT");
+    assert.match(discountRelevance.res.errors?.[0]?.message ?? "", /Unsupported discount sort key/);
+
+    const transferSource = await runWithSavedSearch("query { inventoryTransfers(first: 1, sortKey: SOURCE_NAME) { nodes { id } } }", "INVENTORY_TRANSFER");
+    assert.equal(transferSource.res.errors?.[0]?.extensions?.code, "BAD_USER_INPUT");
+    assert.match(transferSource.res.errors?.[0]?.message ?? "", /Transfer sources are unavailable/);
   });
 
   it("lists the API version aliases", () => {

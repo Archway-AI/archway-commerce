@@ -344,42 +344,49 @@ const ARGUMENT_REFUSALS: Fence[] = [
   {
     id: "abandoned-checkouts-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/abandoned-checkouts.ts",
     roots: ["abandonedCheckouts", "abandonedCheckoutsCount"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for abandoned checkouts).",
-    checks: [{ file: "src/admin-graphql/abandoned-checkouts.ts", includes: '"Saved searches are unavailable for abandoned checkouts."' }],
+    note: "Rejects savedSearchId (Saved searches are unavailable for this resource).",
+    checks: [
+      { file: "src/admin-graphql/abandoned-checkouts.ts", includes: '"Saved searches are unavailable for abandoned checkouts."' },
+      { file: "src/admin-graphql/saved-searches.ts", includes: '"Saved searches are unavailable for this resource."' },
+    ],
   },
   {
-    id: "discount-nodes-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/automatic-discounts.ts",
-    roots: ["discountNodes", "discountNodesCount"],
-    note: "Rejects savedSearchId (Saved discount searches are unsupported); discountNodes also rejects sortKey: RELEVANCE.",
+    id: "discount-nodes-sort-key", surface: "Admin GraphQL", source: "src/admin-graphql/automatic-discounts.ts",
+    roots: ["discountNodes"],
+    note: "Rejects sortKey: RELEVANCE (Unsupported discount sort key).",
     checks: [
-      { file: "src/admin-graphql/automatic-discounts.ts", includes: '"Saved discount searches are unsupported."' },
       { file: "src/admin-graphql/automatic-discounts.ts", includes: 'unsupported("Unsupported discount sort key.")' },
     ],
   },
   {
-    id: "draft-orders-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
-    roots: ["draftOrders", "draftOrdersCount"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for draft orders); draftOrders also rejects sortKey: RELEVANCE (and CUSTOMER_NAME without PII access).",
+    id: "draft-orders-sort-key", surface: "Admin GraphQL", source: "src/admin-graphql/draft-orders.ts",
+    roots: ["draftOrders"],
+    note: "Rejects sortKey: RELEVANCE (and CUSTOMER_NAME without PII access).",
     checks: [
-      { file: "src/admin-graphql/draft-orders.ts", includes: '"Saved searches are unavailable for draft orders."' },
       { file: "src/admin-graphql/draft-orders.ts", includes: 'unsupported(`Unavailable draft order sort key: ${args.sortKey}.`)' },
     ],
   },
   {
     id: "gift-cards-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/gift-cards.ts",
     roots: ["giftCards", "giftCardsCount"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for gift cards); giftCards also rejects sortKey values outside ID, BALANCE, INITIAL_VALUE, CREATED_AT, UPDATED_AT, DISABLED_AT, and EXPIRES_ON (e.g. AMOUNT_SPENT, CODE, CUSTOMER_NAME).",
+    note: "Rejects savedSearchId (Saved searches are unavailable for this resource).",
     checks: [
       { file: "src/admin-graphql/gift-cards.ts", includes: '"Saved searches are unavailable for gift cards."' },
+    ],
+  },
+  {
+    id: "gift-cards-sort-key", surface: "Admin GraphQL", source: "src/admin-graphql/gift-cards.ts",
+    roots: ["giftCards"],
+    note: "Rejects sortKey values outside ID, BALANCE, INITIAL_VALUE, CREATED_AT, UPDATED_AT, DISABLED_AT, and EXPIRES_ON (e.g. AMOUNT_SPENT, CODE, CUSTOMER_NAME).",
+    checks: [
       { file: "src/admin-graphql/gift-cards.ts", includes: 'unsupported(`Unsupported gift card sort key: ${args.sortKey}.`)' },
     ],
   },
   {
-    id: "inventory-transfers-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/inventory-transfers.ts",
+    id: "inventory-transfers-sort-key", surface: "Admin GraphQL", source: "src/admin-graphql/inventory-transfers.ts",
     roots: ["inventoryTransfers"],
-    note: "Rejects savedSearchId and sortKey: SOURCE_NAME.",
+    note: "Rejects sortKey: SOURCE_NAME (Transfer sources are unavailable).",
     checks: [
-      { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Saved searches are unavailable for transfers."' },
       { file: "src/admin-graphql/inventory-transfers.ts", includes: '"Transfer sources are unavailable."' },
     ],
   },
@@ -390,25 +397,12 @@ const ARGUMENT_REFUSALS: Fence[] = [
     checks: [{ file: "src/admin-graphql/inventory-transfers.ts", includes: '"Shipment times are recorded on dispatch"' }],
   },
   {
-    id: "pages-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/editorial.ts",
-    roots: ["pages"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for pages).",
-    checks: [{ file: "src/admin-graphql/editorial.ts", includes: '"Saved searches are unavailable for pages."' }],
-  },
-  {
-    id: "url-redirects-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/navigation.ts",
-    roots: ["urlRedirects", "urlRedirectsCount"],
-    note: "Rejects savedSearchId; urlRedirects also rejects sortKey: RELEVANCE.",
+    id: "url-redirects-sort-key", surface: "Admin GraphQL", source: "src/admin-graphql/navigation.ts",
+    roots: ["urlRedirects"],
+    note: "Rejects sortKey: RELEVANCE (Redirect relevance sorting is unavailable).",
     checks: [
-      { file: "src/admin-graphql/navigation.ts", includes: '"Saved redirect searches are unavailable."' },
       { file: "src/admin-graphql/navigation.ts", includes: '"Redirect relevance sorting is unavailable."' },
     ],
-  },
-  {
-    id: "counts-saved-search", surface: "Admin GraphQL", source: "src/admin-graphql/connections.ts",
-    roots: ["productsCount", "ordersCount", "customersCount"],
-    note: "Rejects savedSearchId (Saved searches are unavailable for counts).",
-    checks: [{ file: "src/admin-graphql/connections.ts", includes: '"Saved searches are unavailable for counts."' }],
   },
   {
     id: "product-variants-sort-and-timestamps", surface: "Admin GraphQL", source: "src/admin-graphql/connections.ts",
@@ -573,6 +567,7 @@ const ALLOWED_HELPER_REFUSAL_ROOTS: Record<string, string> = {
   "Admin GraphQL:codeDiscountSavedSearches": "saved search list filter syntax check only",
   "Admin GraphQL:collectionSavedSearches": "saved search list filter syntax check only",
   "Admin GraphQL:collectionsCount": "calls shared countResult (rejects negative limit only)",
+  "Admin GraphQL:customersCount": "calls resourceCount('customers'); no savedSearchId argument in SDL and rejects negative limit only",
   "Admin GraphQL:discountAutomaticActivate": "shares discount-metafields.ts factory; takes id only",
   "Admin GraphQL:discountAutomaticBulkDelete": "bulk selection passes expanded query to discountFilter; validates search filter syntax only",
   "Admin GraphQL:discountAutomaticDeactivate": "shares discount-metafields.ts factory; takes id only",
@@ -587,6 +582,7 @@ const ALLOWED_HELPER_REFUSAL_ROOTS: Record<string, string> = {
   "Admin GraphQL:discountCodeDelete": "shares discount-metafields.ts factory; takes id only",
   "Admin GraphQL:discountCodeRedeemCodeBulkDelete": "shares redeem-codes.ts; validates code selection",
   "Admin GraphQL:discountCodesCount": "validates search query filter names and negative limit only",
+  "Admin GraphQL:discountNodesCount": "outer schema wrapper expands savedSearchId (PRICE_RULE) before calling discountFilter; inner savedSearchId guard is unreachable and filter checks search query syntax only",
   "Admin GraphQL:discountRedeemCodeSavedSearches": "saved search list filter syntax check only",
   "Admin GraphQL:draftOrderBulkAddTags": "bulk selection passes expanded query to draftFilter; validates search filter syntax only",
   "Admin GraphQL:draftOrderBulkDelete": "bulk selection passes expanded query to draftFilter; validates search filter syntax only",
@@ -595,6 +591,7 @@ const ALLOWED_HELPER_REFUSAL_ROOTS: Record<string, string> = {
   "Admin GraphQL:draftOrderDelete": "shares draft-orders.ts factory; takes id only",
   "Admin GraphQL:draftOrderDuplicate": "shares draft-orders.ts factory; takes id only",
   "Admin GraphQL:draftOrderSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:draftOrdersCount": "outer schema wrapper expands savedSearchId (DRAFT_ORDER) before calling draftFilter; inner savedSearchId guard is unreachable and filter checks search query syntax only",
   "Admin GraphQL:fileSavedSearches": "saved search list filter syntax check only",
   "Admin GraphQL:inventoryPurchaseOrders": "validates search query syntax filter names, not an SDL enum or input field",
   "Admin GraphQL:locationsCount": "calls shared countResult (rejects negative limit only)",
@@ -602,12 +599,15 @@ const ALLOWED_HELPER_REFUSAL_ROOTS: Record<string, string> = {
   "Admin GraphQL:orderCapture": "checks runtime payment authorization settlement state",
   "Admin GraphQL:orderMarkAsPaid": "shares recordManualPayment; OrderMarkAsPaidInput only accepts id",
   "Admin GraphQL:orderSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:ordersCount": "outer schema wrapper expands savedSearchId (ORDER) before calling resourceCount('orders'); inner savedSearchId guard is unreachable",
   "Admin GraphQL:pageCreate": "shares editorial.ts mutation() factory; inline blog check applies to Article only",
   "Admin GraphQL:pageDelete": "shares editorial.ts mutation() factory; delete only takes id",
   "Admin GraphQL:pageUpdate": "shares editorial.ts mutation() factory; inline blog check applies to Article only",
+  "Admin GraphQL:pages": "outer schema wrapper expands savedSearchId (PAGE) before calling editorialQueryResolvers.pages; inner savedSearchId guard is unreachable",
   "Admin GraphQL:pagesCount": "calls shared editorialCount countLimit (rejects negative limit only)",
   "Admin GraphQL:pendingOrdersCount": "calls resourceCount with fixed query and no savedSearchId argument",
   "Admin GraphQL:productSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:productsCount": "outer schema wrapper expands savedSearchId (PRODUCT) before calling resourceCount('products'); inner savedSearchId guard is unreachable",
   "Admin GraphQL:publicationsCount": "calls countResult (rejects negative limit only; no savedSearchId argument)",
   "Admin GraphQL:publishedProductsCount": "calls resourceCount('products') (rejects negative limit only; no savedSearchId or variant timestamps)",
   "Admin GraphQL:returnCancel": "shares returns.ts factory; cancels unprocessed return",
@@ -625,6 +625,7 @@ const ALLOWED_HELPER_REFUSAL_ROOTS: Record<string, string> = {
   "Admin GraphQL:urlRedirectBulkDeleteBySavedSearch": "bulk selection resolves savedSearchId via savedQuery before calling redirectFilter",
   "Admin GraphQL:urlRedirectBulkDeleteBySearch": "shares redirectFilter for bulk search selection; no savedSearchId argument",
   "Admin GraphQL:urlRedirectSavedSearches": "saved search list filter syntax check only",
+  "Admin GraphQL:urlRedirectsCount": "outer schema wrapper expands savedSearchId (URL_REDIRECT) before calling redirectFilter; inner savedSearchId guard is unreachable",
   "Admin GraphQL:webhookSubscriptionsCount": "calls countResult (rejects negative limit only; no savedSearchId argument)",
 };
 
@@ -828,13 +829,20 @@ function scanResolverArgumentRefusals() {
   }
 }
 
-class SentinelDbReached extends Error {}
+class SentinelDbReached extends Error {
+  constructor() {
+    super("SENTINEL_DB");
+  }
+}
 
-function createSentinelDb(): unknown {
+function createSentinelDb(onReach?: () => void): unknown {
   const proxy: unknown = new Proxy(function () {}, {
     get(_target, prop) {
       if (prop === "then") {
-        return (_resolve: unknown, reject: (err: unknown) => void) => reject(new SentinelDbReached());
+        return (_resolve: unknown, reject: (err: unknown) => void) => {
+          onReach?.();
+          reject(new SentinelDbReached());
+        };
       }
       if (prop === Symbol.toStringTag) return "SentinelDb";
       return proxy;
@@ -864,17 +872,14 @@ function sampleRequiredArgValue(type: GraphQLInputType, argName: string): unknow
 }
 
 export type EnumRefusalFinding = { root: string; arg: string; enumType: string; refusedValues: string[] };
+export type SavedSearchProbeResult = {
+  accepted: { root: string; resourceType: string }[];
+  refused: { root: string; message: string }[];
+};
 
-/** Executes every SDL enum value accepted by every Admin GraphQL QueryRoot field against the real schema with a sentinel DB proxy. */
-export async function probeAdminEnumArgumentRefusals(): Promise<EnumRefusalFinding[]> {
-  const { adminGraphqlSchema } = await import("../src/admin-graphql/schema.ts");
-  const schema = await adminGraphqlSchema();
-  const queryType = schema.getQueryType()!;
-  const findings: EnumRefusalFinding[] = [];
-  const sentinelDb = createSentinelDb();
-
-  const makeCtx = () => ({
-    db: sentinelDb,
+export function makeAdminProbeCtx(db: unknown) {
+  return {
+    db,
     orgId: "00000000-0000-4000-8000-000000000001",
     credential: {
       sharedToken: false,
@@ -886,7 +891,142 @@ export async function probeAdminEnumArgumentRefusals(): Promise<EnumRefusalFindi
     governanceEvents: [],
     runtime: {},
     hono: { req: { header: () => undefined } },
+  };
+}
+
+export function createSavedSearchProbeDb(savedSearchesTable: unknown, resourceType: string) {
+  let savedSearchLookups = 0;
+  let innerDbQueries = 0;
+  const sentinelDb = createSentinelDb(() => {
+    innerDbQueries += 1;
   });
+  const row = {
+    id: "00000000-0000-4000-8000-000000000099",
+    legacyId: 1n,
+    orgId: "00000000-0000-4000-8000-000000000001",
+    resourceType,
+    name: "Matrix Probe",
+    query: "probe",
+    version: 1,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+  const resolvedRows: unknown = new Proxy(function () {}, {
+    get(_target, prop) {
+      if (prop === "then") return (resolve: (value: unknown) => void) => resolve([row]);
+      return resolvedRows;
+    },
+    apply() {
+      return resolvedRows;
+    },
+  });
+  const selectChain: unknown = new Proxy(function () {}, {
+    get(_target, prop) {
+      if (prop === "from") {
+        return (table: unknown) => {
+          if (table === savedSearchesTable) {
+            savedSearchLookups += 1;
+            return resolvedRows;
+          }
+          return sentinelDb;
+        };
+      }
+      if (prop === "then") {
+        return (_resolve: unknown, reject: (err: unknown) => void) => {
+          innerDbQueries += 1;
+          reject(new SentinelDbReached());
+        };
+      }
+      return selectChain;
+    },
+    apply() {
+      return selectChain;
+    },
+  });
+  const db: unknown = new Proxy(function () {}, {
+    get(_target, prop) {
+      if (prop === "select") return () => selectChain;
+      if (prop === "then") {
+        return (_resolve: unknown, reject: (err: unknown) => void) => {
+          innerDbQueries += 1;
+          reject(new SentinelDbReached());
+        };
+      }
+      if (prop === Symbol.toStringTag) return "SavedSearchProbeDb";
+      return sentinelDb;
+    },
+    apply() {
+      return sentinelDb;
+    },
+  });
+  return {
+    db,
+    getSavedSearchLookups: () => savedSearchLookups,
+    getInnerDbQueries: () => innerDbQueries,
+  };
+}
+
+/** Executes every Admin GraphQL QueryRoot field declaring savedSearchId through the assembled schema wrapper (expandSavedQuery) into the inner resolver. */
+export async function probeAdminSavedSearchArguments(): Promise<SavedSearchProbeResult> {
+  const { adminGraphqlSchema } = await import("../src/admin-graphql/schema.ts");
+  const { savedSearches } = await import("../src/db/schema.ts");
+  const schema = await adminGraphqlSchema();
+  const queryType = schema.getQueryType()!;
+  const resourceEnum = schema.getType("SearchResultType");
+  if (!isEnumType(resourceEnum)) throw new Error("Admin GraphQL schema is missing SearchResultType enum");
+  const resourceTypes = resourceEnum.getValues().map((v) => v.name);
+  const accepted: { root: string; resourceType: string }[] = [];
+  const refused: { root: string; message: string }[] = [];
+
+  for (const field of Object.values(queryType.getFields()) as GraphQLField<unknown, unknown>[]) {
+    if (!field.resolve || !field.args.some((a) => a.name === "savedSearchId")) continue;
+    const baseArgs: Record<string, unknown> = {};
+    for (const arg of field.args) {
+      if (arg.name === "savedSearchId") continue;
+      if (isNonNullType(arg.type)) baseArgs[arg.name] = sampleRequiredArgValue(arg.type, arg.name);
+    }
+    let matchedResourceType: string | null = null;
+    let refusalMessage: string | null = null;
+    for (const resourceType of resourceTypes) {
+      const probe = createSavedSearchProbeDb(savedSearches, resourceType);
+      try {
+        await field.resolve(
+          undefined,
+          { ...baseArgs, savedSearchId: "gid://shopify/SavedSearch/1" },
+          makeAdminProbeCtx(probe.db),
+          { fieldName: field.name, parentType: queryType, schema } as never,
+        );
+      } catch (error) {
+        if (error instanceof SentinelDbReached) {
+          if (probe.getSavedSearchLookups() > 0) {
+            matchedResourceType = resourceType;
+            break;
+          }
+          continue;
+        }
+        if (error instanceof GraphQLError && error.extensions?.code === "BAD_USER_INPUT") {
+          refusalMessage = error.message;
+          if (probe.getSavedSearchLookups() === 0) break;
+        }
+      }
+    }
+    if (matchedResourceType) {
+      accepted.push({ root: field.name, resourceType: matchedResourceType });
+    } else {
+      refused.push({ root: field.name, message: refusalMessage ?? "savedSearchId did not expand into the inner resolver" });
+    }
+  }
+  return { accepted, refused };
+}
+
+/** Executes every SDL enum value accepted by every Admin GraphQL QueryRoot field against the real schema with a sentinel DB proxy. */
+export async function probeAdminEnumArgumentRefusals(): Promise<EnumRefusalFinding[]> {
+  const { adminGraphqlSchema } = await import("../src/admin-graphql/schema.ts");
+  const schema = await adminGraphqlSchema();
+  const queryType = schema.getQueryType()!;
+  const findings: EnumRefusalFinding[] = [];
+  const sentinelDb = createSentinelDb();
+  const makeCtx = () => makeAdminProbeCtx(sentinelDb);
 
   const unwrapEnum = (arg: GraphQLArgument) => {
     const t = isNonNullType(arg.type) ? arg.type.ofType : arg.type;
@@ -1087,6 +1227,32 @@ async function classify(): Promise<{ fields: RootField[]; sdlCounts: Record<Surf
   if (uncoveredEnumFindings.length) {
     const details = uncoveredEnumFindings.map((f) => `${f.root}(${f.arg}: ${f.enumType} refuses ${f.refusedValues.join(", ")})`);
     throw new Error(`Admin GraphQL root(s) refuse SDL enum argument values at runtime without classification in ARGUMENT_REFUSALS: ${details.join("; ")}`);
+  }
+  const savedSearchProbe = await probeAdminSavedSearchArguments();
+  const adminRestrictions = ALL_RESTRICTIONS.filter((r) => r.surface === "Admin GraphQL");
+  const adminRestrictionsFor = (root: string) => adminRestrictions.filter((r) => r.roots.includes(root));
+  const uncoveredSavedSearchRefusals = savedSearchProbe.refused.filter(
+    (f) => !adminRestrictionsFor(f.root).some((r) => /\bsavedSearchId\b/.test(r.note)),
+  );
+  if (uncoveredSavedSearchRefusals.length) {
+    const details = uncoveredSavedSearchRefusals.map((f) => `${f.root} (${f.message})`);
+    throw new Error(`Admin GraphQL root(s) refuse savedSearchId at runtime without classification in ARGUMENT_REFUSALS: ${details.join("; ")}`);
+  }
+  const acceptedSavedSearchRoots = new Set(savedSearchProbe.accepted.map((a) => a.root));
+  const refusedSavedSearchRoots = new Set(savedSearchProbe.refused.map((r) => r.root));
+  const falseSavedSearchRestrictions: string[] = [];
+  for (const restriction of adminRestrictions) {
+    if (!/\bsavedSearchId\b/.test(restriction.note)) continue;
+    for (const root of restriction.roots) {
+      if (acceptedSavedSearchRoots.has(root)) {
+        falseSavedSearchRestrictions.push(`${root} (assembled schema expands savedSearchId; restriction ${restriction.id})`);
+      } else if (!refusedSavedSearchRoots.has(root)) {
+        falseSavedSearchRestrictions.push(`${root} (does not refuse savedSearchId on QueryRoot; restriction ${restriction.id})`);
+      }
+    }
+  }
+  if (falseSavedSearchRestrictions.length) {
+    throw new Error(`ARGUMENT_REFUSALS falsely claims savedSearchId rejection for root(s): ${falseSavedSearchRestrictions.join("; ")}`);
   }
   const fields: RootField[] = [];
   const sdlCounts = {} as Record<SurfaceName, number>;

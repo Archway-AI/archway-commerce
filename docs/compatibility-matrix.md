@@ -16,9 +16,9 @@ Each Query and Mutation root field of the committed SDL contracts is classified 
 | API | `implemented` | `conditionally_supported` | `explicitly_refused` | `schema_only` | total |
 | --- | --- | --- | --- | --- | --- |
 | Storefront | 46 | 11 | 18 | 0 | 75 |
-| Admin GraphQL | 363 | 92 | 0 | 0 | 455 |
+| Admin GraphQL | 370 | 85 | 0 | 0 | 455 |
 | Customer Account | 21 | 2 | 31 | 0 | 54 |
-| **All APIs** | 430 | 105 | 49 | 0 | 584 |
+| **All APIs** | 437 | 98 | 49 | 0 | 584 |
 
 ## API version aliasing
 
@@ -128,12 +128,12 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 
 ## Admin GraphQL root fields
 
-455 root fields: 363 `implemented`, 92 `conditionally_supported`, 0 `explicitly_refused`, 0 `schema_only`.
+455 root fields: 370 `implemented`, 85 `conditionally_supported`, 0 `explicitly_refused`, 0 `schema_only`.
 
 | Field | Root | Category | Detail |
 | --- | --- | --- | --- |
-| `abandonedCheckouts` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for abandoned checkouts). (src/admin-graphql/abandoned-checkouts.ts) |
-| `abandonedCheckoutsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for abandoned checkouts). (src/admin-graphql/abandoned-checkouts.ts) |
+| `abandonedCheckouts` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for this resource). (src/admin-graphql/abandoned-checkouts.ts) |
+| `abandonedCheckoutsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for this resource). (src/admin-graphql/abandoned-checkouts.ts) |
 | `article` | Query | `implemented` | resolver |
 | `articleAuthors` | Query | `implemented` | resolver |
 | `articleTags` | Query | `implemented` | resolver |
@@ -171,15 +171,15 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `customerSegmentMembers` | Query | `conditionally_supported` | Rejects queryId (Asynchronous segment queries aren't supported) and sortKey values outside created_at, first_order_date, last_order_date, number_of_orders, and amount_spent. (src/admin-graphql/segments.ts) |
 | `customerSegmentMembership` | Query | `implemented` | resolver |
 | `customers` | Query | `implemented` | resolver |
-| `customersCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for counts). (src/admin-graphql/connections.ts) |
+| `customersCount` | Query | `implemented` | resolver |
 | `deliveryCustomization` | Query | `implemented` | resolver |
 | `deliveryCustomizations` | Query | `implemented` | resolver |
 | `deliveryProfile` | Query | `implemented` | resolver |
 | `deliveryProfiles` | Query | `implemented` | resolver |
 | `discountCodesCount` | Query | `implemented` | resolver |
 | `discountNode` | Query | `implemented` | resolver |
-| `discountNodes` | Query | `conditionally_supported` | Rejects savedSearchId (Saved discount searches are unsupported); discountNodes also rejects sortKey: RELEVANCE. (src/admin-graphql/automatic-discounts.ts) |
-| `discountNodesCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved discount searches are unsupported); discountNodes also rejects sortKey: RELEVANCE. (src/admin-graphql/automatic-discounts.ts) |
+| `discountNodes` | Query | `conditionally_supported` | Rejects sortKey: RELEVANCE (Unsupported discount sort key). (src/admin-graphql/automatic-discounts.ts) |
+| `discountNodesCount` | Query | `implemented` | resolver |
 | `discountRedeemCodeBulkCreation` | Query | `implemented` | resolver |
 | `discountRedeemCodeSavedSearches` | Query | `implemented` | resolver |
 | `discountTags` | Query | `implemented` | resolver |
@@ -187,8 +187,8 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `draftOrder` | Query | `implemented` | resolver |
 | `draftOrderAvailableDeliveryOptions` | Query | `conditionally_supported` | Rejects sessionToken and cross-market shipping country mismatches. (src/admin-graphql/draft-orders.ts) |
 | `draftOrderSavedSearches` | Query | `implemented` | resolver |
-| `draftOrders` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for draft orders); draftOrders also rejects sortKey: RELEVANCE (and CUSTOMER_NAME without PII access). (src/admin-graphql/draft-orders.ts) |
-| `draftOrdersCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for draft orders); draftOrders also rejects sortKey: RELEVANCE (and CUSTOMER_NAME without PII access). (src/admin-graphql/draft-orders.ts) |
+| `draftOrders` | Query | `conditionally_supported` | Rejects sortKey: RELEVANCE (and CUSTOMER_NAME without PII access). (src/admin-graphql/draft-orders.ts) |
+| `draftOrdersCount` | Query | `implemented` | resolver |
 | `fileSavedSearches` | Query | `implemented` | resolver |
 | `files` | Query | `implemented` | resolver |
 | `fulfillment` | Query | `implemented` | resolver |
@@ -196,8 +196,8 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `fulfillmentOrders` | Query | `implemented` | resolver |
 | `fulfillmentService` | Query | `implemented` | resolver |
 | `giftCard` | Query | `implemented` | resolver |
-| `giftCards` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for gift cards); giftCards also rejects sortKey values outside ID, BALANCE, INITIAL_VALUE, CREATED_AT, UPDATED_AT, DISABLED_AT, and EXPIRES_ON (e.g. AMOUNT_SPENT, CODE, CUSTOMER_NAME). (src/admin-graphql/gift-cards.ts) |
-| `giftCardsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for gift cards); giftCards also rejects sortKey values outside ID, BALANCE, INITIAL_VALUE, CREATED_AT, UPDATED_AT, DISABLED_AT, and EXPIRES_ON (e.g. AMOUNT_SPENT, CODE, CUSTOMER_NAME). (src/admin-graphql/gift-cards.ts) |
+| `giftCards` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for this resource). (src/admin-graphql/gift-cards.ts) Rejects sortKey values outside ID, BALANCE, INITIAL_VALUE, CREATED_AT, UPDATED_AT, DISABLED_AT, and EXPIRES_ON (e.g. AMOUNT_SPENT, CODE, CUSTOMER_NAME). (src/admin-graphql/gift-cards.ts) |
+| `giftCardsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for this resource). (src/admin-graphql/gift-cards.ts) |
 | `inventoryItem` | Query | `implemented` | resolver |
 | `inventoryItems` | Query | `implemented` | resolver |
 | `inventoryLevel` | Query | `implemented` | resolver |
@@ -207,7 +207,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `inventoryShipment` | Query | `implemented` | resolver |
 | `inventoryShipments` | Query | `implemented` | resolver |
 | `inventoryTransfer` | Query | `implemented` | resolver |
-| `inventoryTransfers` | Query | `conditionally_supported` | Rejects savedSearchId and sortKey: SOURCE_NAME. (src/admin-graphql/inventory-transfers.ts) |
+| `inventoryTransfers` | Query | `conditionally_supported` | Rejects sortKey: SOURCE_NAME (Transfer sources are unavailable). (src/admin-graphql/inventory-transfers.ts) |
 | `job` | Query | `implemented` | resolver |
 | `location` | Query | `implemented` | resolver |
 | `locationByIdentifier` | Query | `implemented` | resolver |
@@ -238,9 +238,9 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `orderEditSession` | Query | `implemented` | resolver |
 | `orderSavedSearches` | Query | `implemented` | resolver |
 | `orders` | Query | `implemented` | resolver |
-| `ordersCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for counts). (src/admin-graphql/connections.ts) |
+| `ordersCount` | Query | `implemented` | resolver |
 | `page` | Query | `implemented` | resolver |
-| `pages` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for pages). (src/admin-graphql/editorial.ts) |
+| `pages` | Query | `implemented` | resolver |
 | `pagesCount` | Query | `implemented` | resolver |
 | `paymentCustomization` | Query | `implemented` | resolver |
 | `paymentCustomizations` | Query | `implemented` | resolver |
@@ -259,7 +259,7 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `productVariantsCount` | Query | `conditionally_supported` | Rejects query filters created_at and updated_at (Variant timestamps are unavailable). (src/admin-graphql/connections.ts) |
 | `productVendors` | Query | `implemented` | resolver |
 | `products` | Query | `implemented` | resolver |
-| `productsCount` | Query | `conditionally_supported` | Rejects savedSearchId (Saved searches are unavailable for counts). (src/admin-graphql/connections.ts) |
+| `productsCount` | Query | `implemented` | resolver |
 | `publicApiVersions` | Query | `implemented` | resolver |
 | `publication` | Query | `implemented` | resolver |
 | `publications` | Query | `implemented` | resolver |
@@ -302,8 +302,8 @@ Every supported version is served with `2026-10` behavior. Storefront, Admin Gra
 | `translatableResourcesByIds` | Query | `implemented` | resolver |
 | `urlRedirect` | Query | `implemented` | resolver |
 | `urlRedirectSavedSearches` | Query | `implemented` | resolver |
-| `urlRedirects` | Query | `conditionally_supported` | Rejects savedSearchId; urlRedirects also rejects sortKey: RELEVANCE. (src/admin-graphql/navigation.ts) |
-| `urlRedirectsCount` | Query | `conditionally_supported` | Rejects savedSearchId; urlRedirects also rejects sortKey: RELEVANCE. (src/admin-graphql/navigation.ts) |
+| `urlRedirects` | Query | `conditionally_supported` | Rejects sortKey: RELEVANCE (Redirect relevance sorting is unavailable). (src/admin-graphql/navigation.ts) |
+| `urlRedirectsCount` | Query | `implemented` | resolver |
 | `validation` | Query | `implemented` | resolver |
 | `validations` | Query | `implemented` | resolver |
 | `webPixel` | Query | `implemented` | resolver |

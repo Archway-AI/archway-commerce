@@ -7,7 +7,7 @@ import { newCart, seedShop, testDatabase } from "../checkout/test-support.ts";
 import { withTx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import {
-  giftCards, inventoryLevels, orderGiftCards, orderLines, orders, outbox, paymentSnapshots, paymentTransactions,
+  checkouts, giftCards, inventoryLevels, orderGiftCards, orderLines, orders, outbox, paymentSnapshots, paymentTransactions,
   products, providerOperations, refundPlans, refunds, shops, variants,
 } from "../db/schema.ts";
 import { issueGiftCard } from "../giftcards/store.ts";
@@ -32,7 +32,7 @@ import {
 import { listPaymentReconciliationItems } from "../payments/reconciliation-api.ts";
 import { FakeBraintree } from "../payments/fake-braintree.ts";
 import { FakePayPal } from "../payments/fake-paypal.ts";
-import { createPayPalGateway } from "../payments/paypal-adapter.ts";
+import { createPayPalGateway, RECONCILED_REFUND_PENDING_ERROR } from "../payments/paypal-adapter.ts";
 import { PayPalClient } from "../payments/paypal-client.ts";
 import { createApp } from "../server.ts";
 import { paymentsFromSettings } from "../shop/payments.ts";
@@ -983,4 +983,193 @@ test("P1-2 PG18: late settled Braintree credit after failed refund persists manu
   assert.equal(pollLateOpAfter.lastErrorCode, LATE_CREDIT_AFTER_FAILED_REFUND_ERROR, "Braintree poller must preserve late_credit_after_failed_refund");
   assert.equal(pollLateOpAfter.nextDueAt, null);
   assert.equal((await db.select().from(orders).where(eq(orders.id, pollLateOrder.id)))[0].refundedMinor, 0n);
+});
+
+test("P0-3 & P1-1 PG18: Braintree poller never marks reversal failed on lookup errors/empty lookup, recognizes beta.10 legacy 8-hex reversal keys, and quarantines ambiguous histories", async (t) => {
+  const { db, orgId, route, fake, gateway, shop } = await braintreeOrderFixture(t, "refund_bt_p03_p11");
+  const call = { timeoutMs: 2_000, retries: 0 } as const;
+
+  async function seedBraintreeReversalParent(amountMinor = 2500n) {
+    const cart = await newCart(shop, [{ variant: shop.B, quantity: 1 }]);
+    const checkoutId = randomUUID();
+    const createdAt = new Date();
+    await db.insert(checkouts).values({
+      orgId,
+      id: checkoutId,
+      cartId: cart.id,
+      cartVersion: 1,
+      status: "open",
+      currency: "CAD",
+      subtotalMinor: amountMinor,
+      totalMinor: amountMinor,
+      lines: [],
+      paymentProvider: "braintree",
+      providerAccountId: route.accountId,
+      merchantAccountId: route.merchantAccountId,
+      expiresAt: new Date(Date.now() + 3600_000),
+      createdAt,
+    });
+    const sess = await gateway.createSession({
+      key: `bt-poller-sess-${checkoutId}`,
+      checkoutId,
+      snapshotId: checkoutId,
+      method: "embedded",
+      capture: "auto",
+      amount: { currency: "CAD", minor: amountMinor },
+      returnUrl: "https://shop.example/return",
+    }, call);
+    assert.ok(sess.ok);
+    const confirmKey = `bt-poller-conf-${checkoutId}`;
+    const paid = await gateway.confirm({ key: confirmKey, sessionId: sess.value.id, token: fake.nonce("card") }, call);
+    assert.ok(paid.ok && paid.value.paymentId);
+    fake.settle(paid.value.paymentId);
+    await db.update(providerOperations).set({
+      state: "unknown",
+      lastErrorCode: RECONCILED_REFUND_PENDING_ERROR,
+      nextDueAt: new Date(Date.now() - 1_000),
+    }).where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, confirmKey)));
+    return { checkoutId, confirmKey, paymentId: paid.value.paymentId };
+  }
+
+  // 1. P0-3: Braintree poller receiving provider config/conflict (unknown:false) or empty lookup MUST NOT mark parent reconciled_refund_failed!
+  const p03Case = await seedBraintreeReversalParent();
+  const childKey = `recon_refund_${p03Case.confirmKey}`;
+  const childDigest = digest([route, "refund", childKey]);
+  await db.insert(paymentSnapshots).values({
+    orgId,
+    id: childDigest.slice(0, 32),
+    money: { checkoutId: p03Case.checkoutId, sessionId: null, parentId: p03Case.paymentId, minor: "2500", currency: "CAD" },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: new Date(),
+  });
+  await db.insert(providerOperations).values({
+    orgId,
+    paymentProvider: "braintree",
+    providerAccountId: route.accountId,
+    merchantAccountId: route.merchantAccountId,
+    operationKey: childKey,
+    operation: "refund",
+    requestDigest: childDigest,
+    state: "unknown",
+    remoteId: null,
+    nextDueAt: new Date(Date.now() + 600_000),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  const errorVariants = [
+    { ok: false as const, error: { kind: "provider" as const, code: "configuration" as const, unknown: false } },
+    { ok: false as const, error: { kind: "provider" as const, code: "conflict" as const, unknown: false } },
+    { ok: true as const, value: null },
+  ];
+  for (const variant of errorVariants) {
+    await db.update(providerOperations).set({ nextDueAt: new Date(Date.now() - 1_000) })
+      .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, p03Case.confirmKey)));
+    const wrappedGateway = {
+      ...gateway,
+      findOperation: async () => variant,
+    };
+    await pollBraintreeTransactions(db, wrappedGateway, orgId, new Date());
+    const [parentAfter] = await db.select().from(providerOperations)
+      .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, p03Case.confirmKey)));
+    assert.equal(parentAfter.state, "unknown");
+    assert.equal(parentAfter.lastErrorCode, RECONCILED_REFUND_PENDING_ERROR, "Braintree lookup error/empty lookup must NEVER flip reversal to reconciled_refund_failed");
+    assert.ok(parentAfter.nextDueAt !== null);
+  }
+
+  // 2. P1-1: Failed base + pending beta.10 legacy 8-hex Braintree retry -> poller tracks legacy key, settles cleanly when credit settles!
+  const legacyOk = await seedBraintreeReversalParent();
+  const baseCreated = new Date(Date.now() - 20_000);
+  const baseDigest = digest([route, "refund", `recon_refund_${legacyOk.confirmKey}`]);
+  await db.insert(paymentSnapshots).values({
+    orgId,
+    id: baseDigest.slice(0, 32),
+    money: { checkoutId: legacyOk.checkoutId, sessionId: null, parentId: legacyOk.paymentId, minor: "2500", currency: "CAD" },
+    currency: "CAD",
+    lines: [],
+    tax: {},
+    createdAt: baseCreated,
+  });
+  await db.insert(providerOperations).values({
+    orgId,
+    paymentProvider: "braintree",
+    providerAccountId: route.accountId,
+    merchantAccountId: route.merchantAccountId,
+    operationKey: `recon_refund_${legacyOk.confirmKey}`,
+    operation: "refund",
+    requestDigest: baseDigest,
+    state: "refused",
+    lastErrorCode: "declined",
+    nextDueAt: null,
+    createdAt: baseCreated,
+    updatedAt: baseCreated,
+  });
+  const legacyKey = `recon_refund_${legacyOk.confirmKey}_019c1234`;
+  const legacyRefund = await gateway.refund({
+    key: legacyKey,
+    paymentId: legacyOk.paymentId,
+    amount: { currency: "CAD", minor: 2500n },
+  }, call);
+  assert.ok(legacyRefund.ok && legacyRefund.value.status === "pending");
+  const txCountBeforePoll = fake.transactions.size;
+
+  // Poll while legacy credit is pending -> stays reconciled_refund_pending, 0 new transactions.
+  await pollBraintreeTransactions(db, gateway, orgId, new Date());
+  const [legacyStillPending] = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, legacyOk.confirmKey)));
+  assert.equal(legacyStillPending.state, "unknown");
+  assert.equal(legacyStillPending.lastErrorCode, RECONCILED_REFUND_PENDING_ERROR);
+  assert.equal(fake.transactions.size, txCountBeforePoll);
+
+  // Settle legacy credit -> next poll completes reversal and expires checkout!
+  fake.settle(legacyRefund.value.id);
+  await pollBraintreeTransactions(db, gateway, orgId, new Date(Date.now() + 10 * 60_000));
+  const [legacyDone] = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, legacyOk.confirmKey)));
+  assert.equal(legacyDone.state, "refused");
+  assert.equal(legacyDone.lastErrorCode, "reconciled_refunded");
+  assert.equal(legacyDone.nextDueAt, null);
+  assert.equal((await db.select().from(checkouts).where(eq(checkouts.id, legacyOk.checkoutId)))[0].status, "expired");
+  assert.equal(fake.transactions.size, txCountBeforePoll);
+
+  // 3. P1-1: Failed base + two non-refused beta.10 legacy 8-hex retries -> quarantined into ambiguous_refund_manual_review!
+  const legacyAmb = await seedBraintreeReversalParent();
+  const ambKeys = [
+    { key: `recon_refund_${legacyAmb.confirmKey}`, state: "refused", at: new Date(Date.now() - 30_000) },
+    { key: `recon_refund_${legacyAmb.confirmKey}_019c7777`, state: "unknown", at: new Date(Date.now() - 20_000) },
+    { key: `recon_refund_${legacyAmb.confirmKey}_019c8888`, state: "unknown", at: new Date(Date.now() - 10_000) },
+  ];
+  for (const row of ambKeys) {
+    const d = digest([route, "refund", row.key]);
+    await db.insert(paymentSnapshots).values({
+      orgId,
+      id: d.slice(0, 32),
+      money: { checkoutId: legacyAmb.checkoutId, sessionId: null, parentId: legacyAmb.paymentId, minor: "2500", currency: "CAD" },
+      currency: "CAD",
+      lines: [],
+      tax: {},
+      createdAt: row.at,
+    });
+    await db.insert(providerOperations).values({
+      orgId,
+      paymentProvider: "braintree",
+      providerAccountId: route.accountId,
+      merchantAccountId: route.merchantAccountId,
+      operationKey: row.key,
+      operation: "refund",
+      requestDigest: d,
+      state: row.state,
+      nextDueAt: row.state === "refused" ? null : new Date(Date.now() + 600_000),
+      createdAt: row.at,
+      updatedAt: row.at,
+    });
+  }
+  await pollBraintreeTransactions(db, gateway, orgId, new Date());
+  const [ambParentAfter] = await db.select().from(providerOperations)
+    .where(and(eq(providerOperations.orgId, orgId), eq(providerOperations.operationKey, legacyAmb.confirmKey)));
+  assert.equal(ambParentAfter.state, "unknown");
+  assert.equal(ambParentAfter.lastErrorCode, BRAINTREE_AMBIGUOUS_REFUND_ERROR);
+  assert.equal(ambParentAfter.nextDueAt, null);
 });
