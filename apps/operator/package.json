@@ -24,12 +24,12 @@
     "eval": "node evals/run.ts"
   },
   "dependencies": {
-    "ai": "7.1.1",
-    "eve": "1.9.0"
+    "ai": "7.1.23",
+    "eve": "1.31.0"
   },
   "devDependencies": {
     "@types/node": "26.6.12",
-    "just-bash": "3.6.2",
+    "just-bash": "3.6.5",
     "typescript": "7.0.2"
   }
 }
