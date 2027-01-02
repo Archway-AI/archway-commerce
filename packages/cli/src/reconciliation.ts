@@ -393,38 +393,86 @@ async function readJsonBody(res: Response, url: string, token: string, retryHint
   }
 }
 
+function isNonEmptyEnvelopeErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasEnvelopeErrorList(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : isNonEmptyEnvelopeErrorValue(value);
+}
+
 function hasReconciliationEnvelopeError(body: Record<string, unknown>): boolean {
-  const err = body.error;
-  if (err !== undefined && err !== null && err !== false) {
-    if (typeof err !== "string" || err.trim().length > 0) return true;
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.ok === false || obj.success === false || obj.applied === false) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.error)) return true;
+    if (hasEnvelopeErrorList(obj.errors)) return true;
+    if (hasEnvelopeErrorList(obj.userErrors)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.errorMessage)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.failureReason)) return true;
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(body, 0);
+}
+
+function extractErrorMessage(value: unknown, depth = 0, visited = new WeakSet<object>()): string | null {
+  if (depth > 5 || value === null || typeof value !== "object") return null;
+  if (visited.has(value)) return null;
+  visited.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractErrorMessage(item, depth + 1, visited);
+      if (found) return found;
+    }
+    return null;
   }
-  if (Array.isArray(body.errors) && body.errors.length > 0) return true;
-  if (Array.isArray(body.userErrors) && body.userErrors.length > 0) return true;
-  return false;
+  const obj = value as Record<string, unknown>;
+  for (const key of ["error", "errorMessage", "failureReason", "message"] as const) {
+    const candidate = obj[key];
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    if (isPlainObject(candidate) && typeof candidate.message === "string" && candidate.message.trim()) {
+      return candidate.message.trim();
+    }
+  }
+  for (const listKey of ["userErrors", "errors"] as const) {
+    const list = obj[listKey];
+    if (Array.isArray(list) && list.length > 0) {
+      const first = list[0];
+      if (typeof first === "string" && first.trim()) return first.trim();
+      if (isPlainObject(first) && typeof first.message === "string" && first.message.trim()) {
+        return first.message.trim();
+      }
+    }
+  }
+  for (const child of Object.values(obj)) {
+    if (child !== null && typeof child === "object") {
+      const found = extractErrorMessage(child, depth + 1, visited);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 function errorDetail(body: unknown): string {
-  if (isPlainObject(body)) {
-    const msg = body.error ?? body.message;
-    if (typeof msg === "string" && msg.trim()) return `: ${msg.trim()}`;
-    if (isPlainObject(body.error) && typeof body.error.message === "string" && body.error.message.trim()) {
-      return `: ${body.error.message.trim()}`;
-    }
-    if (Array.isArray(body.userErrors) && body.userErrors.length > 0) {
-      const first = body.userErrors[0];
-      if (isPlainObject(first) && typeof first.message === "string" && first.message.trim()) {
-        return `: ${first.message.trim()}`;
-      }
-    }
-    if (Array.isArray(body.errors) && body.errors.length > 0) {
-      const first = body.errors[0];
-      if (typeof first === "string" && first.trim()) return `: ${first.trim()}`;
-      if (isPlainObject(first) && typeof first.message === "string" && first.message.trim()) {
-        return `: ${first.message.trim()}`;
-      }
-    }
-  }
-  return "";
+  const msg = extractErrorMessage(body);
+  return msg ? `: ${msg}` : "";
 }
 
 export async function listReconciliation(o: ListReconciliationOptions): Promise<ReconciliationListResponse> {

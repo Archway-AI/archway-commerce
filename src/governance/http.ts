@@ -333,14 +333,45 @@ function exactAllowlisted(value: unknown, allowed: ReadonlySet<string>): string 
   return typeof value === "string" && allowed.has(value) ? value : undefined;
 }
 
-function hasBodyError(body: Record<string, unknown>): boolean {
-  const err = body.error;
-  if (err !== undefined && err !== null && err !== false) {
-    if (typeof err !== "string" || err.trim().length > 0) return true;
-  }
-  if (Array.isArray(body.errors) && body.errors.length > 0) return true;
-  if (Array.isArray(body.userErrors) && body.userErrors.length > 0) return true;
-  return false;
+function isNonEmptyErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasErrorListValue(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : isNonEmptyErrorValue(value);
+}
+
+function hasBodyError(body: Record<string, unknown>, includeDetailedMessages = false): boolean {
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.ok === false || obj.success === false || obj.applied === false) return true;
+    if (isNonEmptyErrorValue(obj.error)) return true;
+    if (hasErrorListValue(obj.errors)) return true;
+    if (hasErrorListValue(obj.userErrors)) return true;
+    if (includeDetailedMessages) {
+      if (isNonEmptyErrorValue(obj.errorMessage)) return true;
+      if (isNonEmptyErrorValue(obj.failureReason)) return true;
+    }
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(body, 0);
 }
 
 /**
@@ -665,11 +696,196 @@ function analyzeRefundLegs(body: Record<string, unknown>, refund: Record<string,
   };
 }
 
+const BALANCE_WRAPPER_KEYS: ReadonlySet<string> = new Set([
+  "data",
+  "result",
+  "payload",
+  "response",
+  "body",
+  "detail",
+  "outcome",
+  "collection",
+  "balanceCollection",
+  "paymentCollection",
+  "payment",
+]);
+
+const BALANCE_RECURSIVE_ENVELOPE_KEYS = [
+  "data",
+  "result",
+  "payload",
+  "response",
+  "body",
+  "detail",
+] as const;
+
+const BALANCE_NON_WRAPPER_CHILD_KEYS: ReadonlySet<string> = new Set([
+  "order",
+  "orders",
+  "schedule",
+  "paymentSchedule",
+  "schedules",
+  "paymentSchedules",
+  "error",
+  "errors",
+  "userErrors",
+]);
+
+const BALANCE_COLLECTION_STATUS_KEYS = [
+  "outcome",
+  "status",
+  "state",
+  "collectionStatus",
+  "paymentStatus",
+] as const;
+
+const BALANCE_FAILURE_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "declined",
+  "error",
+  "refused",
+  "rejected",
+  "denied",
+  "canceled",
+  "cancelled",
+  "expired",
+  "provider_failed",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
+  "authorization_expired",
+  "payment_failed",
+]);
+
+const BALANCE_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "processing",
+  "pending",
+  "requires_action",
+  "requires_confirmation",
+  "requires_capture",
+  "requires_payment_method",
+  "authorized",
+  "open",
+  "scheduled",
+  "due",
+  "unpaid",
+  "queued",
+  "reconciling",
+  "accepted",
+  "in_progress",
+  "submitted",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "authorizing",
+  "pending_provider",
+  "pending_settlement",
+  "pendingsettlement",
+  "capturedpendingsettlement",
+  "pending_approval",
+  "needs_manual_resolution",
+  "ownership_bound_pending",
+  "provider_pending",
+  "local_settlement_pending",
+  "checkout_release_pending",
+  "action",
+]);
+
+const BALANCE_ORDER_FAILED_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "error",
+  "refused",
+  "rejected",
+  "denied",
+  "expired",
+  "provider_failed",
+]);
+
+const BALANCE_ORDER_PAID_STATUSES: ReadonlySet<string> = new Set([
+  "paid",
+  "partially_paid",
+]);
+
+const SUMMARY_REFUSED_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "declined",
+  "refused",
+  "cancelled",
+  "canceled",
+  "expired",
+]);
+
+const SUMMARY_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "processing",
+  "requires_action",
+  "reconciling",
+  "needs_manual_resolution",
+  "submitted_for_settlement",
+  "settling",
+]);
+
+function balanceContainersOf(root: Record<string, unknown>): Record<string, unknown>[] {
+  const containers: Record<string, unknown>[] = [];
+  const visited = new WeakSet<object>();
+  const walk = (obj: Record<string, unknown>, depth: number) => {
+    if (depth > 4 || visited.has(obj)) return;
+    visited.add(obj);
+    containers.push(obj);
+    for (const key of BALANCE_WRAPPER_KEYS) {
+      const child = obj[key];
+      if (isPlainObject(child)) walk(child, depth + 1);
+    }
+    for (const listKey of ["payments", "transactions"] as const) {
+      const list = obj[listKey];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (isPlainObject(item)) walk(item, depth + 1);
+      }
+    }
+    for (const key of BALANCE_RECURSIVE_ENVELOPE_KEYS) {
+      const wrapped = obj[key];
+      if (!isPlainObject(wrapped)) continue;
+      for (const [subKey, subVal] of Object.entries(wrapped)) {
+        if (!BALANCE_NON_WRAPPER_CHILD_KEYS.has(subKey) && isPlainObject(subVal)) {
+          walk(subVal, depth + 1);
+        }
+      }
+    }
+  };
+  walk(root, 0);
+  return containers;
+}
+
+function hasUnknownFlag(root: Record<string, unknown>): boolean {
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.unknown === true) return true;
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(root, 0);
+}
+
 type ScheduleAnalysis = {
   present: boolean;
   hasScheduleId: boolean;
   scheduleStatus?: string;
   requestedScheduleMatched: boolean;
+  hasContradiction: boolean;
+  targetScheduleHasFailure: boolean;
 };
 
 function scheduleEntryIdOf(obj: Record<string, unknown>): { id: string | null; conflicting: boolean } {
@@ -683,39 +899,27 @@ function scheduleEntryIdOf(obj: Record<string, unknown>): { id: string | null; c
   return { id: idVal ?? schedVal, conflicting: false };
 }
 
-function analyzePaymentSchedules(
-  body: Record<string, unknown>,
-  order: Record<string, unknown> | undefined,
+function analyzePaymentSchedulesFromHolders(
+  containers: readonly Record<string, unknown>[],
+  orders: readonly Record<string, unknown>[],
   requestedScheduleId: string | null,
   forcedFailed: boolean,
 ): ScheduleAnalysis {
-  const hasSingularKey = "schedule" in body || "paymentSchedule" in body;
-  const hasArrayKey = "schedules" in body || "paymentSchedules" in body
-    || Boolean(order && ("schedules" in order || "paymentSchedules" in order));
-  const hasTopScheduleIdKey = "scheduleId" in body;
-  const present = hasSingularKey || hasArrayKey;
-
-  if (!present) {
-    return {
-      present: false,
-      hasScheduleId: false,
-      requestedScheduleMatched: false,
-    };
+  const holders: Record<string, unknown>[] = [];
+  const seenHolders = new WeakSet<object>();
+  for (const h of [...containers, ...orders]) {
+    if (seenHolders.has(h)) continue;
+    seenHolders.add(h);
+    holders.push(h);
   }
 
+  let present = false;
   let hasContradiction = false;
-  let explicitTopScheduleId: string | null = null;
-  if (hasTopScheduleIdKey && body.scheduleId !== undefined && body.scheduleId !== null) {
-    if (!isNonEmptyString(body.scheduleId)) {
-      hasContradiction = true;
-    } else {
-      explicitTopScheduleId = body.scheduleId.trim();
-    }
-  }
-
+  const explicitTopScheduleIds = new Set<string>();
   const singularEntries: { id: string; status: string | null }[] = [];
   const arrayLists: { ids: Set<string> }[] = [];
   const statusesById = new Map<string, Set<string | null>>();
+  const visitedArrays = new WeakSet<object>();
 
   const recordStatus = (id: string, status: string | null) => {
     let seen = statusesById.get(id);
@@ -726,32 +930,45 @@ function analyzePaymentSchedules(
     seen.add(status);
   };
 
-  for (const key of ["schedule", "paymentSchedule"] as const) {
-    if (!(key in body)) continue;
-    const raw = body[key];
-    if (!isPlainObject(raw)) {
-      hasContradiction = true;
-      continue;
+  for (const c of containers) {
+    if ("scheduleId" in c && c.scheduleId !== undefined && c.scheduleId !== null) {
+      if (!isNonEmptyString(c.scheduleId)) {
+        hasContradiction = true;
+      } else {
+        explicitTopScheduleIds.add(c.scheduleId.trim());
+      }
     }
-    const { id, conflicting } = scheduleEntryIdOf(raw);
-    const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim().toLowerCase() : null;
-    if (conflicting || !id) {
-      hasContradiction = true;
-      continue;
-    }
-    singularEntries.push({ id, status });
-    recordStatus(id, status);
   }
 
-  const arrayContainers: Record<string, unknown>[] = order ? [body, order] : [body];
-  for (const container of arrayContainers) {
+  for (const holder of holders) {
+    for (const key of ["schedule", "paymentSchedule"] as const) {
+      if (!(key in holder)) continue;
+      present = true;
+      const raw = holder[key];
+      if (!isPlainObject(raw)) {
+        hasContradiction = true;
+        continue;
+      }
+      const { id, conflicting } = scheduleEntryIdOf(raw);
+      const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim().toLowerCase() : null;
+      if (conflicting || !id) {
+        hasContradiction = true;
+        continue;
+      }
+      singularEntries.push({ id, status });
+      recordStatus(id, status);
+    }
+
     for (const key of ["schedules", "paymentSchedules"] as const) {
-      if (!(key in container)) continue;
-      const raw = container[key];
+      if (!(key in holder)) continue;
+      present = true;
+      const raw = holder[key];
       if (!Array.isArray(raw) || raw.length === 0) {
         hasContradiction = true;
         continue;
       }
+      if (visitedArrays.has(raw)) continue;
+      visitedArrays.add(raw);
       const seenInList = new Set<string>();
       for (const item of raw) {
         if (!isPlainObject(item)) {
@@ -774,7 +991,19 @@ function analyzePaymentSchedules(
     }
   }
 
-  // Contradiction checks across representations.
+  if (!present) {
+    return {
+      present: false,
+      hasScheduleId: false,
+      requestedScheduleMatched: false,
+      hasContradiction: false,
+      targetScheduleHasFailure: false,
+    };
+  }
+
+  if (explicitTopScheduleIds.size > 1) hasContradiction = true;
+  const explicitTopScheduleId = explicitTopScheduleIds.size === 1 ? [...explicitTopScheduleIds][0]! : null;
+
   for (const statuses of statusesById.values()) {
     if (statuses.size > 1) hasContradiction = true;
   }
@@ -820,6 +1049,11 @@ function analyzePaymentSchedules(
     targetId = [...statusesById.keys()][0] ?? null;
   }
 
+  const targetStatuses = targetId !== null ? statusesById.get(targetId) : undefined;
+  const targetScheduleHasFailure = Boolean(
+    targetStatuses && [...targetStatuses].some((st) => st !== null && BALANCE_FAILURE_STATUSES.has(st)),
+  );
+
   const targetStatus = targetId !== null ? singleStatusOf(targetId) : null;
   const scheduleStatus = !hasContradiction && targetStatus !== null
     ? normalizedAllowlisted(targetStatus, SUMMARY_SCHEDULE_STATUSES)
@@ -847,7 +1081,229 @@ function analyzePaymentSchedules(
     hasScheduleId,
     ...(scheduleStatus !== undefined ? { scheduleStatus } : {}),
     requestedScheduleMatched,
+    hasContradiction,
+    targetScheduleHasFailure,
   };
+}
+
+function populateCollectBalanceSummary(
+  summary: OutcomeSummary,
+  body: Record<string, unknown>,
+  requestedScheduleId: string | null,
+): void {
+  const httpStatus = summary.httpStatus;
+  const envelopeFailed = hasBodyError(body, true);
+  const unknownFlag = hasUnknownFlag(body);
+  const containers = balanceContainersOf(body);
+
+  let embeddedHttpRefused = false;
+  let embeddedHttpPending = false;
+  let embeddedHttpUncertain = false;
+  let hasInvalidCollectionStatus = false;
+
+  const observedOutcomes = new Set<string>();
+  const failureStatuses = new Set<string>();
+  const pendingStatuses = new Set<string>();
+  const otherStatuses = new Set<string>();
+  let sawPaidStatus = false;
+  let sawSucceededStatus = false;
+
+  for (const c of containers) {
+    if (typeof c.status === "number") {
+      if (c.status >= 500 || c.status === 408) embeddedHttpUncertain = true;
+      else if (c.status >= 400) embeddedHttpRefused = true;
+      else if (c.status === 202) embeddedHttpPending = true;
+      else if (c === body && !("body" in c)) hasInvalidCollectionStatus = true;
+      else if (c.status < 200 || c.status >= 300) embeddedHttpRefused = true;
+    }
+    for (const key of BALANCE_COLLECTION_STATUS_KEYS) {
+      if (!(key in c) || c[key] === undefined) continue;
+      if (key === "outcome" && isPlainObject(c[key])) continue;
+      if (key === "status" && typeof c[key] === "number") continue;
+      if (typeof c[key] !== "string" || !c[key].trim()) {
+        hasInvalidCollectionStatus = true;
+        continue;
+      }
+      const val = c[key].trim().toLowerCase();
+      if (key === "outcome") observedOutcomes.add(val);
+      if (BALANCE_FAILURE_STATUSES.has(val)) {
+        failureStatuses.add(val);
+      } else if (BALANCE_PENDING_STATUSES.has(val)) {
+        pendingStatuses.add(val);
+      } else if (val === "paid") {
+        sawPaidStatus = true;
+      } else if (val === "succeeded") {
+        sawSucceededStatus = true;
+      } else {
+        otherStatuses.add(val);
+      }
+    }
+  }
+
+  const orders: Record<string, unknown>[] = [];
+  const visitedOrders = new WeakSet<object>();
+  let hasOrderKey = false;
+  let hasInvalidOrder = false;
+  let hasFailedOrderStatus = false;
+  let hasUnknownOrderStatus = false;
+  let hasInvalidFinancialStatus = false;
+  const financialStatuses = new Set<string>();
+
+  for (const c of containers) {
+    if ("order" in c) {
+      hasOrderKey = true;
+      if (!isPlainObject(c.order)) {
+        hasInvalidOrder = true;
+      } else if (!visitedOrders.has(c.order)) {
+        visitedOrders.add(c.order);
+        orders.push(c.order);
+      }
+    }
+    if ("financialStatus" in c && c.financialStatus !== undefined) {
+      if (!isNonEmptyString(c.financialStatus)) {
+        hasInvalidFinancialStatus = true;
+      } else {
+        financialStatuses.add(c.financialStatus.trim().toLowerCase());
+      }
+    }
+  }
+
+  for (const order of orders) {
+    if (isNonEmptyString(order.status)) {
+      const st = order.status.trim().toLowerCase();
+      if (BALANCE_ORDER_FAILED_STATUSES.has(st)) hasFailedOrderStatus = true;
+      if (st === "unknown") hasUnknownOrderStatus = true;
+    }
+    if (order.financialStatus !== undefined) {
+      if (!isNonEmptyString(order.financialStatus)) {
+        hasInvalidFinancialStatus = true;
+      } else {
+        financialStatuses.add(order.financialStatus.trim().toLowerCase());
+      }
+    }
+  }
+
+  const ordersFinancialOk =
+    !hasInvalidOrder
+    && !hasInvalidFinancialStatus
+    && financialStatuses.size <= 1
+    && [...financialStatuses].every((f) => BALANCE_ORDER_PAID_STATUSES.has(f));
+
+  if (hasInvalidFinancialStatus || financialStatuses.size > 1) {
+    summary.financialStatus = "unknown";
+  } else if (financialStatuses.size === 1) {
+    const onlyFin = [...financialStatuses][0]!;
+    summary.financialStatus = normalizedAllowlisted(onlyFin, SUMMARY_FINANCIAL_STATUSES) ?? "unknown";
+  }
+
+  const scheduleAnalysis = analyzePaymentSchedulesFromHolders(containers, orders, requestedScheduleId, envelopeFailed);
+
+  const http2xxNot202 = httpStatus === undefined || (httpStatus >= 200 && httpStatus < 300 && httpStatus !== 202);
+  let verdict: "applied" | "pending" | "refused" | "uncertain";
+  if (httpStatus !== undefined && (httpStatus >= 500 || httpStatus === 408)) {
+    verdict = "uncertain";
+  } else if (httpStatus !== undefined && (httpStatus < 200 || httpStatus >= 400)) {
+    verdict = "refused";
+  } else if (
+    envelopeFailed
+    || embeddedHttpRefused
+    || failureStatuses.size > 0
+    || hasFailedOrderStatus
+    || scheduleAnalysis.targetScheduleHasFailure
+  ) {
+    verdict = "refused";
+  } else if (httpStatus === 202 || embeddedHttpPending || pendingStatuses.size > 0) {
+    verdict = "pending";
+  } else if (
+    http2xxNot202
+    && !embeddedHttpUncertain
+    && !unknownFlag
+    && !hasUnknownOrderStatus
+    && observedOutcomes.size === 1
+    && observedOutcomes.has("paid")
+    && otherStatuses.size === 0
+    && !hasInvalidCollectionStatus
+    && scheduleAnalysis.present
+    && scheduleAnalysis.requestedScheduleMatched
+    && ordersFinancialOk
+  ) {
+    verdict = "applied";
+  } else {
+    verdict = "uncertain";
+  }
+
+  if (scheduleAnalysis.present) {
+    summary.resourceKind = "payment_schedule";
+    summary.hasResourceId = scheduleAnalysis.hasScheduleId;
+    summary.hasScheduleId = scheduleAnalysis.hasScheduleId;
+    if (scheduleAnalysis.scheduleStatus !== undefined) {
+      summary.scheduleStatus = scheduleAnalysis.scheduleStatus;
+    }
+    summary.requestedScheduleMatched = verdict === "applied";
+  } else if (hasOrderKey) {
+    summary.resourceKind = "order";
+    summary.hasResourceId = !hasInvalidOrder && orders.length > 0 && hasAnyId(orders[0]!, ["id"]);
+    summary.requestedScheduleMatched = false;
+  } else {
+    summary.requestedScheduleMatched = false;
+  }
+
+  if (verdict === "refused") {
+    const cleanSingleFailure =
+      !envelopeFailed
+      && !embeddedHttpRefused
+      && !hasFailedOrderStatus
+      && !scheduleAnalysis.targetScheduleHasFailure
+      && failureStatuses.size === 1
+      && pendingStatuses.size === 0
+      && !sawPaidStatus
+      && !sawSucceededStatus
+      && otherStatuses.size === 0
+      && !hasInvalidCollectionStatus;
+    summary.status = cleanSingleFailure
+      ? (normalizedAllowlisted([...failureStatuses][0]!, SUMMARY_REFUSED_STATUSES) ?? "failed")
+      : "failed";
+  } else if (verdict === "pending") {
+    const cleanSinglePending =
+      !embeddedHttpPending
+      && httpStatus !== 202
+      && pendingStatuses.size === 1
+      && !sawPaidStatus
+      && !sawSucceededStatus
+      && otherStatuses.size === 0
+      && !hasInvalidCollectionStatus;
+    summary.status = cleanSinglePending
+      ? (normalizedAllowlisted([...pendingStatuses][0]!, SUMMARY_PENDING_STATUSES) ?? "pending")
+      : "pending";
+  } else if (verdict === "applied") {
+    summary.status = "paid";
+  } else {
+    const cleanSingleNonConflict =
+      !embeddedHttpUncertain
+      && !unknownFlag
+      && !hasInvalidCollectionStatus
+      && !scheduleAnalysis.hasContradiction
+      && observedOutcomes.size <= 1
+      && (
+        (sawPaidStatus && !sawSucceededStatus && otherStatuses.size === 0)
+        || (!sawPaidStatus && !sawSucceededStatus && otherStatuses.size === 1)
+      );
+    if (cleanSingleNonConflict) {
+      const candidate = sawPaidStatus ? "paid" : [...otherStatuses][0]!;
+      summary.status = normalizedAllowlisted(candidate, SUMMARY_STATUSES) ?? "unknown";
+    } else if (
+      sawPaidStatus
+      || sawSucceededStatus
+      || otherStatuses.size > 0
+      || hasInvalidCollectionStatus
+      || scheduleAnalysis.hasContradiction
+      || embeddedHttpUncertain
+      || unknownFlag
+      || hasUnknownOrderStatus
+    ) {
+      summary.status = "unknown";
+    }
+  }
 }
 
 function requestedParamString(params: unknown, key: string): string | null {
@@ -867,15 +1323,23 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
 
   const body = isPlainObject(detail.body) ? detail.body : undefined;
   if (body) {
+    if (request?.action === "cm.order.collect_balance") {
+      const requestedScheduleId = requestedParamString(request.params, "scheduleId");
+      populateCollectBalanceSummary(summary, body, requestedScheduleId);
+      return Object.keys(summary).length > 0 ? summary : undefined;
+    }
+
     const order = isPlainObject(body.order) ? body.order : undefined;
     const refund = isPlainObject(body.refund) ? body.refund : undefined;
     const payment = firstPaymentEntity(body);
     const legAnalysis = analyzeRefundLegs(body, refund);
-    const forcedFailed = body.ok === false || body.success === false || body.applied === false || hasBodyError(body);
-    const requestedScheduleId = request?.action === "cm.order.collect_balance"
-      ? requestedParamString(request.params, "scheduleId")
-      : null;
-    const scheduleAnalysis = analyzePaymentSchedules(body, order, requestedScheduleId, forcedFailed);
+    const forcedFailed = hasBodyError(body);
+    const scheduleAnalysis = analyzePaymentSchedulesFromHolders(
+      balanceContainersOf(body),
+      order ? [order] : [],
+      null,
+      forcedFailed,
+    );
 
     const isReconStatus2xx = summary.httpStatus === undefined || (summary.httpStatus >= 200 && summary.httpStatus < 300 && summary.httpStatus !== 202);
     const isReconciliation =
@@ -909,11 +1373,6 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
     } else if (isOrder) {
       summary.resourceKind = "order";
       summary.hasResourceId = order !== undefined && hasAnyId(order, ["id"]);
-      if (request?.action === "cm.order.collect_balance") {
-        summary.requestedScheduleMatched = false;
-      }
-    } else if (request?.action === "cm.order.collect_balance") {
-      summary.requestedScheduleMatched = false;
     }
 
     const rawFinancialStatus = order?.financialStatus ?? body.financialStatus;
@@ -978,6 +1437,9 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
         ...(expectedResolution !== null ? { resolution: expectedResolution } : {}),
       });
       summary.contractValid = reconValidation.ok;
+      if (!reconValidation.ok && reconValidation.hasEnvelopeError) {
+        summary.status = "failed";
+      }
 
       if (isNonEmptyString(body.operation)) {
         summary.operation = exactAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS) ?? "unknown";

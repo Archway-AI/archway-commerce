@@ -814,14 +814,43 @@ function reconciliationContradictions(fields: {
   return contradictions;
 }
 
-function hasReconciliationEnvelopeError(obj: Record<string, unknown>): boolean {
-  const err = obj.error;
-  if (err !== undefined && err !== null && err !== false) {
-    if (typeof err !== "string" || err.trim().length > 0) return true;
-  }
-  if (Array.isArray(obj.errors) && obj.errors.length > 0) return true;
-  if (Array.isArray(obj.userErrors) && obj.userErrors.length > 0) return true;
-  return false;
+function isNonEmptyEnvelopeErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasEnvelopeErrorList(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : isNonEmptyEnvelopeErrorValue(value);
+}
+
+function hasReconciliationEnvelopeError(rec: Record<string, unknown>): boolean {
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.ok === false || obj.success === false || obj.applied === false) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.error)) return true;
+    if (hasEnvelopeErrorList(obj.errors)) return true;
+    if (hasEnvelopeErrorList(obj.userErrors)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.errorMessage)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.failureReason)) return true;
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(rec, 0);
 }
 
 function classifyReconciliationWire(
@@ -833,10 +862,7 @@ function classifyReconciliationWire(
     (c) => "resolutionStatus" in c || "resolved" in c || "operationId" in c || "resolution" in c,
   ) ?? body;
 
-  if (containers.some((c) => c.ok === false)) {
-    return { kind: "refused", reason: "ok=false" };
-  }
-  if (containers.some((c) => hasReconciliationEnvelopeError(c))) {
+  if (hasReconciliationEnvelopeError(body)) {
     return { kind: "refused", reason: "reconciliation response contains error" };
   }
 
@@ -1135,21 +1161,256 @@ function scheduleEntryIdOf(obj: Record<string, unknown>): { id: string | null; e
   return id ? { id, error: null } : { id: null, error: "schedule.id is missing" };
 }
 
-function checkCollectBalancePositiveProof(
+const BALANCE_WRAPPER_KEYS: ReadonlySet<string> = new Set([
+  "data",
+  "result",
+  "payload",
+  "response",
+  "body",
+  "detail",
+  "outcome",
+  "collection",
+  "balanceCollection",
+  "paymentCollection",
+  "payment",
+]);
+
+const BALANCE_RECURSIVE_ENVELOPE_KEYS = [
+  "data",
+  "result",
+  "payload",
+  "response",
+  "body",
+  "detail",
+] as const;
+
+const BALANCE_NON_WRAPPER_CHILD_KEYS: ReadonlySet<string> = new Set([
+  "order",
+  "orders",
+  "schedule",
+  "paymentSchedule",
+  "schedules",
+  "paymentSchedules",
+  "error",
+  "errors",
+  "userErrors",
+]);
+
+const BALANCE_COLLECTION_STATUS_KEYS = [
+  "outcome",
+  "status",
+  "state",
+  "collectionStatus",
+  "paymentStatus",
+] as const;
+
+const BALANCE_FAILURE_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "declined",
+  "error",
+  "refused",
+  "rejected",
+  "denied",
+  "canceled",
+  "cancelled",
+  "expired",
+  "provider_failed",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
+  "authorization_expired",
+  "payment_failed",
+]);
+
+const BALANCE_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "processing",
+  "pending",
+  "requires_action",
+  "requires_confirmation",
+  "requires_capture",
+  "requires_payment_method",
+  "authorized",
+  "open",
+  "scheduled",
+  "due",
+  "unpaid",
+  "queued",
+  "reconciling",
+  "accepted",
+  "in_progress",
+  "submitted",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "authorizing",
+  "pending_provider",
+  "pending_settlement",
+  "pendingsettlement",
+  "capturedpendingsettlement",
+  "pending_approval",
+  "needs_manual_resolution",
+  "ownership_bound_pending",
+  "provider_pending",
+  "local_settlement_pending",
+  "checkout_release_pending",
+  "action",
+]);
+
+function balanceContainersOf(root: Record<string, unknown>): Record<string, unknown>[] {
+  const containers: Record<string, unknown>[] = [];
+  const visited = new WeakSet<object>();
+  const walk = (obj: Record<string, unknown>, depth: number) => {
+    if (depth > 4 || visited.has(obj)) return;
+    visited.add(obj);
+    containers.push(obj);
+    for (const key of BALANCE_WRAPPER_KEYS) {
+      const child = obj[key];
+      if (isPlainObject(child)) walk(child, depth + 1);
+    }
+    for (const listKey of ["payments", "transactions"] as const) {
+      const list = obj[listKey];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (isPlainObject(item)) walk(item, depth + 1);
+      }
+    }
+    for (const key of BALANCE_RECURSIVE_ENVELOPE_KEYS) {
+      const wrapped = obj[key];
+      if (!isPlainObject(wrapped)) continue;
+      for (const [subKey, subVal] of Object.entries(wrapped)) {
+        if (!BALANCE_NON_WRAPPER_CHILD_KEYS.has(subKey) && isPlainObject(subVal)) {
+          walk(subVal, depth + 1);
+        }
+      }
+    }
+  };
+  walk(root, 0);
+  return containers;
+}
+
+function hasUnknownFlag(root: Record<string, unknown>): boolean {
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.unknown === true) return true;
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(root, 0);
+}
+
+type CollectBalanceWireClassification =
+  | { kind: "applied" }
+  | { kind: "pending"; reason: string }
+  | { kind: "refused"; reason: string }
+  | { kind: "uncertain"; reason: string };
+
+function classifyCollectBalanceWire(
   body: Record<string, unknown>,
+  httpStatus?: number,
   requestContext?: WriteRequestContext,
-): string | null {
-  const containers = wrapperObjectsOf(body);
-  let outcome: string | null = null;
+): CollectBalanceWireClassification {
+  if (httpStatus !== undefined && (httpStatus >= 500 || httpStatus === 408)) {
+    return { kind: "uncertain", reason: `httpStatus=${httpStatus}` };
+  }
+  if (httpStatus !== undefined && (httpStatus < 200 || httpStatus >= 400)) {
+    return { kind: "refused", reason: `httpStatus=${httpStatus}` };
+  }
+
+  const envelopeFailed = hasReconciliationEnvelopeError(body);
+  const unknownFlag = hasUnknownFlag(body);
+  const containers = balanceContainersOf(body);
+
+  let embeddedHttpRefused = false;
+  let embeddedHttpPending = false;
+  let embeddedHttpUncertain = false;
+  let hasInvalidCollectionStatus = false;
+
+  const observedOutcomes = new Set<string>();
+  const failureStatuses = new Set<string>();
+  const pendingStatuses = new Set<string>();
+  const otherStatuses = new Set<string>();
+
   for (const c of containers) {
-    const candidate = lowerString(c.outcome);
-    if (candidate) {
-      outcome = candidate;
-      break;
+    if (typeof c.status === "number") {
+      if (c.status >= 500 || c.status === 408) embeddedHttpUncertain = true;
+      else if (c.status >= 400) embeddedHttpRefused = true;
+      else if (c.status === 202) embeddedHttpPending = true;
+      else if (c === body && !("body" in c)) hasInvalidCollectionStatus = true;
+      else if (c.status < 200 || c.status >= 300) embeddedHttpRefused = true;
+    }
+    for (const key of BALANCE_COLLECTION_STATUS_KEYS) {
+      if (!(key in c) || c[key] === undefined) continue;
+      if (key === "outcome" && isPlainObject(c[key])) continue;
+      if (key === "status" && typeof c[key] === "number") continue;
+      if (typeof c[key] !== "string" || !c[key].trim()) {
+        hasInvalidCollectionStatus = true;
+        continue;
+      }
+      const val = c[key].trim().toLowerCase();
+      if (key === "outcome") observedOutcomes.add(val);
+      if (BALANCE_FAILURE_STATUSES.has(val)) {
+        failureStatuses.add(val);
+      } else if (BALANCE_PENDING_STATUSES.has(val)) {
+        pendingStatuses.add(val);
+      } else if (val !== "paid" && val !== "succeeded") {
+        otherStatuses.add(val);
+      }
     }
   }
-  if (outcome !== "paid") {
-    return `outcome=${outcome ?? "missing"} (expected paid)`;
+
+  const orders: Record<string, unknown>[] = [];
+  const visitedOrders = new WeakSet<object>();
+  let hasInvalidOrder = false;
+  let hasFailedOrderStatus = false;
+  let hasUnknownOrderStatus = false;
+  let hasInvalidFinancialStatus = false;
+  const financialStatuses = new Set<string>();
+
+  for (const c of containers) {
+    if ("order" in c) {
+      if (!isPlainObject(c.order)) {
+        hasInvalidOrder = true;
+      } else if (!visitedOrders.has(c.order)) {
+        visitedOrders.add(c.order);
+        orders.push(c.order);
+      }
+    }
+    if ("financialStatus" in c && c.financialStatus !== undefined) {
+      const fin = lowerString(c.financialStatus);
+      if (!fin) hasInvalidFinancialStatus = true;
+      else financialStatuses.add(fin);
+    }
+  }
+
+  for (const order of orders) {
+    const orderStatus = lowerString(order.status);
+    if (orderStatus && FAILED_STATUSES.has(orderStatus)) hasFailedOrderStatus = true;
+    if (orderStatus === "unknown") hasUnknownOrderStatus = true;
+    if (order.financialStatus !== undefined) {
+      const fin = lowerString(order.financialStatus);
+      if (!fin) hasInvalidFinancialStatus = true;
+      else financialStatuses.add(fin);
+    }
+  }
+
+  const holders: Record<string, unknown>[] = [];
+  const seenHolders = new WeakSet<object>();
+  for (const h of [...containers, ...orders]) {
+    if (seenHolders.has(h)) continue;
+    seenHolders.add(h);
+    holders.push(h);
   }
 
   const requestedScheduleId = nonEmptyString(requestContext?.scheduleId);
@@ -1158,6 +1419,11 @@ function checkCollectBalancePositiveProof(
   const arrayLists: { ids: Set<string> }[] = [];
   const statusesById = new Map<string, Set<string | null>>();
   const visitedArrays = new WeakSet<object>();
+  let schedulePresent = false;
+  let scheduleError: string | null = null;
+  const noteScheduleError = (reason: string) => {
+    if (!scheduleError) scheduleError = reason;
+  };
 
   const recordStatus = (id: string, status: string | null) => {
     let seen = statusesById.get(id);
@@ -1171,55 +1437,59 @@ function checkCollectBalancePositiveProof(
   for (const c of containers) {
     if ("scheduleId" in c && c.scheduleId !== undefined && c.scheduleId !== null) {
       const topId = nonEmptyString(c.scheduleId);
-      if (!topId) return "scheduleId is invalid";
-      explicitTopScheduleIds.add(topId);
+      if (!topId) noteScheduleError("scheduleId is invalid");
+      else explicitTopScheduleIds.add(topId);
     }
+  }
+
+  for (const holder of holders) {
     for (const key of ["schedule", "paymentSchedule"] as const) {
-      if (!(key in c)) continue;
-      const raw = c[key];
-      if (!isPlainObject(raw)) return `${key} is null or invalid`;
+      if (!(key in holder)) continue;
+      schedulePresent = true;
+      const raw = holder[key];
+      if (!isPlainObject(raw)) {
+        noteScheduleError(`${key} is null or invalid`);
+        continue;
+      }
       const { id, error } = scheduleEntryIdOf(raw);
-      if (error || !id) return error ?? `${key}.id is missing`;
+      if (error || !id) {
+        noteScheduleError(error ?? `${key}.id is missing`);
+        continue;
+      }
       const status = lowerString(raw.status);
       singularEntries.push({ id, status });
       recordStatus(id, status);
     }
 
-    const arrayHolders: Record<string, unknown>[] = isPlainObject(c.order) ? [c, c.order] : [c];
-    for (const holder of arrayHolders) {
-      for (const key of ["schedules", "paymentSchedules"] as const) {
-        if (!(key in holder)) continue;
-        const raw = holder[key];
-        if (!Array.isArray(raw) || raw.length === 0) return `${key} is empty or invalid`;
-        if (visitedArrays.has(raw)) continue;
-        visitedArrays.add(raw);
-        const seenInList = new Set<string>();
-        for (let i = 0; i < raw.length; i++) {
-          const item = raw[i];
-          if (!isPlainObject(item)) return `${key}[${i}] is not an object`;
-          const { id, error } = scheduleEntryIdOf(item);
-          if (error || !id) return `${key}[${i}]: ${error ?? "id is missing"}`;
-          if (seenInList.has(id)) return `duplicate schedule id "${id}" in ${key}`;
-          seenInList.add(id);
-          recordStatus(id, lowerString(item.status));
-        }
-        arrayLists.push({ ids: seenInList });
+    for (const key of ["schedules", "paymentSchedules"] as const) {
+      if (!(key in holder)) continue;
+      schedulePresent = true;
+      const raw = holder[key];
+      if (!Array.isArray(raw) || raw.length === 0) {
+        noteScheduleError(`${key} is empty or invalid`);
+        continue;
       }
-    }
-  }
-
-  if (statusesById.size === 0) {
-    return "missing payment schedule proof";
-  }
-
-  if (explicitTopScheduleIds.size > 1) {
-    return "contradictory scheduleId values in response";
-  }
-  const explicitTopScheduleId = explicitTopScheduleIds.size === 1 ? [...explicitTopScheduleIds][0]! : null;
-
-  for (const [id, statuses] of statusesById.entries()) {
-    if (statuses.size > 1) {
-      return `contradictory statuses for schedule "${id}"`;
+      if (visitedArrays.has(raw)) continue;
+      visitedArrays.add(raw);
+      const seenInList = new Set<string>();
+      for (let i = 0; i < raw.length; i++) {
+        const item = raw[i];
+        if (!isPlainObject(item)) {
+          noteScheduleError(`${key}[${i}] is not an object`);
+          continue;
+        }
+        const { id, error } = scheduleEntryIdOf(item);
+        if (error || !id) {
+          noteScheduleError(`${key}[${i}]: ${error ?? "id is missing"}`);
+          continue;
+        }
+        if (seenInList.has(id)) {
+          noteScheduleError(`duplicate schedule id "${id}" in ${key}`);
+        }
+        seenInList.add(id);
+        recordStatus(id, lowerString(item.status));
+      }
+      arrayLists.push({ ids: seenInList });
     }
   }
 
@@ -1228,19 +1498,65 @@ function checkCollectBalancePositiveProof(
     singularId = singularEntries[0].id;
     for (let i = 1; i < singularEntries.length; i++) {
       if (singularEntries[i].id !== singularId || singularEntries[i].status !== singularEntries[0].status) {
-        return "contradictory schedule representations in response";
+        noteScheduleError("contradictory schedule representations in response");
       }
     }
   }
 
-  if (explicitTopScheduleId !== null && singularId !== null && explicitTopScheduleId !== singularId) {
-    return `contradictory scheduleId="${explicitTopScheduleId}" vs schedule.id="${singularId}"`;
+  let targetId: string | null = null;
+  if (requestedScheduleId !== null) {
+    targetId = statusesById.has(requestedScheduleId) ? requestedScheduleId : singularId;
+  } else if (singularId !== null) {
+    targetId = singularId;
+  } else if (statusesById.size === 1) {
+    targetId = [...statusesById.keys()][0] ?? null;
+  }
+  const targetStatuses = targetId !== null ? statusesById.get(targetId) : undefined;
+  const targetScheduleHasFailure = Boolean(
+    targetStatuses && [...targetStatuses].some((st) => st !== null && BALANCE_FAILURE_STATUSES.has(st)),
+  );
+
+  if (envelopeFailed) return { kind: "refused", reason: "balance collection response contains error" };
+  if (embeddedHttpRefused) return { kind: "refused", reason: "embedded HTTP refusal status" };
+  if (failureStatuses.size > 0) return { kind: "refused", reason: `collection status=${[...failureStatuses][0]}` };
+  if (hasFailedOrderStatus) return { kind: "refused", reason: "order status failed" };
+  if (targetScheduleHasFailure) return { kind: "refused", reason: "payment schedule status failed" };
+
+  if (httpStatus === 202 || embeddedHttpPending) return { kind: "pending", reason: "status=202" };
+  if (pendingStatuses.size > 0) return { kind: "pending", reason: `collection status=${[...pendingStatuses][0]}` };
+
+  if (embeddedHttpUncertain) return { kind: "uncertain", reason: "embedded HTTP server error" };
+  if (unknownFlag) return { kind: "uncertain", reason: "unknown=true" };
+  if (hasUnknownOrderStatus) return { kind: "uncertain", reason: "order.status=unknown" };
+  if (hasInvalidCollectionStatus) return { kind: "uncertain", reason: "invalid collection status value" };
+  if (otherStatuses.size > 0) return { kind: "uncertain", reason: `unexpected collection status=${[...otherStatuses][0]}` };
+  if (observedOutcomes.size !== 1 || !observedOutcomes.has("paid")) {
+    const label = observedOutcomes.size === 0 ? "missing" : [...observedOutcomes].join("|");
+    return { kind: "uncertain", reason: `outcome=${label} (expected paid)` };
   }
 
+  if (!schedulePresent || statusesById.size === 0) {
+    return { kind: "uncertain", reason: scheduleError ?? "missing payment schedule proof" };
+  }
+  if (scheduleError) return { kind: "uncertain", reason: scheduleError };
+
+  if (explicitTopScheduleIds.size > 1) {
+    return { kind: "uncertain", reason: "contradictory scheduleId values in response" };
+  }
+  const explicitTopScheduleId = explicitTopScheduleIds.size === 1 ? [...explicitTopScheduleIds][0]! : null;
+
+  for (const [id, statuses] of statusesById.entries()) {
+    if (statuses.size > 1) {
+      return { kind: "uncertain", reason: `contradictory statuses for schedule "${id}"` };
+    }
+  }
+  if (explicitTopScheduleId !== null && singularId !== null && explicitTopScheduleId !== singularId) {
+    return { kind: "uncertain", reason: `contradictory scheduleId="${explicitTopScheduleId}" vs schedule.id="${singularId}"` };
+  }
   if (singularId !== null && arrayLists.length > 0) {
     for (const list of arrayLists) {
       if (!list.ids.has(singularId)) {
-        return `contradictory schedule list missing primary schedule "${singularId}"`;
+        return { kind: "uncertain", reason: `contradictory schedule list missing primary schedule "${singularId}"` };
       }
     }
   }
@@ -1253,57 +1569,62 @@ function checkCollectBalancePositiveProof(
 
   if (requestedScheduleId !== null) {
     if (singularId !== null && singularId !== requestedScheduleId) {
-      return `schedule.id="${singularId}" does not match requested scheduleId="${requestedScheduleId}"`;
+      return { kind: "uncertain", reason: `schedule.id="${singularId}" does not match requested scheduleId="${requestedScheduleId}"` };
     }
     if (explicitTopScheduleId !== null && explicitTopScheduleId !== requestedScheduleId) {
-      return `scheduleId="${explicitTopScheduleId}" does not match requested scheduleId="${requestedScheduleId}"`;
+      return { kind: "uncertain", reason: `scheduleId="${explicitTopScheduleId}" does not match requested scheduleId="${requestedScheduleId}"` };
     }
-    if (arrayLists.length > 0) {
-      for (const list of arrayLists) {
-        if (!list.ids.has(requestedScheduleId)) {
-          return `contradictory schedule list missing requested schedule "${requestedScheduleId}"`;
-        }
+    for (const list of arrayLists) {
+      if (!list.ids.has(requestedScheduleId)) {
+        return { kind: "uncertain", reason: `contradictory schedule list missing requested schedule "${requestedScheduleId}"` };
       }
     }
     if (!statusesById.has(requestedScheduleId)) {
-      return `requested scheduleId="${requestedScheduleId}" missing from payment schedule response`;
+      return { kind: "uncertain", reason: `requested scheduleId="${requestedScheduleId}" missing from payment schedule response` };
     }
     const reqStatus = statusOf(requestedScheduleId);
     if (reqStatus !== "paid") {
-      return `requested schedule "${requestedScheduleId}" status=${reqStatus ?? "missing"} (expected paid)`;
+      return { kind: "uncertain", reason: `requested schedule "${requestedScheduleId}" status=${reqStatus ?? "missing"} (expected paid)` };
     }
   } else if (singularId !== null) {
     const sStatus = statusOf(singularId);
     if (sStatus !== "paid") {
-      return `schedule.status=${sStatus ?? "missing"} (expected paid)`;
+      return { kind: "uncertain", reason: `schedule.status=${sStatus ?? "missing"} (expected paid)` };
     }
   } else {
     if (statusesById.size !== 1) {
-      return "ambiguous multi-schedule response without requested scheduleId";
+      return { kind: "uncertain", reason: "ambiguous multi-schedule response without requested scheduleId" };
     }
     const onlyId = [...statusesById.keys()][0]!;
     if (explicitTopScheduleId !== null && explicitTopScheduleId !== onlyId) {
-      return `contradictory scheduleId="${explicitTopScheduleId}" vs schedule "${onlyId}"`;
+      return { kind: "uncertain", reason: `contradictory scheduleId="${explicitTopScheduleId}" vs schedule "${onlyId}"` };
     }
     const onlyStatus = statusOf(onlyId);
     if (onlyStatus !== "paid") {
-      return `schedule.status=${onlyStatus ?? "missing"} (expected paid)`;
+      return { kind: "uncertain", reason: `schedule.status=${onlyStatus ?? "missing"} (expected paid)` };
     }
   }
 
-  for (const c of containers) {
-    if ("order" in c) {
-      if (!isPlainObject(c.order)) return "order is null or invalid";
-      if (c.order.financialStatus !== undefined) {
-        const fin = lowerString(c.order.financialStatus);
-        if (!fin || !COLLECT_BALANCE_ORDER_STATUSES.has(fin)) {
-          return `order.financialStatus=${fin ?? "missing"} (expected paid|partially_paid)`;
-        }
-      }
+  if (hasInvalidOrder) return { kind: "uncertain", reason: "order is null or invalid" };
+  if (hasInvalidFinancialStatus) return { kind: "uncertain", reason: "order.financialStatus is invalid" };
+  if (financialStatuses.size > 1) {
+    return { kind: "uncertain", reason: `contradictory order.financialStatus values (${[...financialStatuses].join("|")})` };
+  }
+  for (const fin of financialStatuses) {
+    if (!COLLECT_BALANCE_ORDER_STATUSES.has(fin)) {
+      return { kind: "uncertain", reason: `order.financialStatus=${fin} (expected paid|partially_paid)` };
     }
   }
 
-  return null;
+  return { kind: "applied" };
+}
+
+function checkCollectBalancePositiveProof(
+  body: Record<string, unknown>,
+  requestContext?: WriteRequestContext,
+): string | null {
+  const result = classifyCollectBalanceWire(body, 200, requestContext);
+  return result.kind === "applied" ? null : result.reason;
 }
 
 function checkCaptureOrVoidPositiveProof(body: Record<string, unknown>, kind: "capture" | "void"): string | null {
@@ -1531,6 +1852,34 @@ export function classifyWriteAnswer(
           next: "The engine accepted the write, but it has not settled yet. Poll status (or commerce_approval_status if a receipt id is present) before assuming completion, and reuse the same idempotencyKey on any retry.",
         }),
       };
+    }
+    return { content: text({ outcome: "applied", action, receipt, result: body }) };
+  }
+
+  if (financialActionKindOf(action) === "collect_balance") {
+    const bal = classifyCollectBalanceWire(body, a.status, requestContext);
+    if (bal.kind === "refused") {
+      return failure({ outcome: "refused", action, status: a.status, receipt, idempotencyKey, error: body });
+    }
+    if (bal.kind === "pending") {
+      return {
+        content: text({
+          outcome: "pending",
+          action,
+          status: a.status,
+          receipt,
+          idempotencyKey,
+          result: body,
+          next: "The engine accepted the write, but it has not settled yet. Poll status (or commerce_approval_status if a receipt id is present) before assuming completion, and reuse the same idempotencyKey on any retry.",
+        }),
+      };
+    }
+    if (bal.kind === "uncertain") {
+      return uncertainWrite(engine, action, idempotencyKey, {
+        status: a.status,
+        governanceRequest: a.governanceRequest,
+        message: `the engine answered HTTP ${a.status} without positive completion proof for ${action} (${bal.reason}); the write outcome could not be confirmed.`,
+      });
     }
     return { content: text({ outcome: "applied", action, receipt, result: body }) };
   }
@@ -1995,6 +2344,42 @@ function classifyExecutedApprovalOutcome(
     return {
       outcome: "uncertain",
       next: `The approval for ${action} is marked executed, but the engine returned no execution summary or detail. Inspect the underlying payment operation before assuming completion.`,
+    };
+  }
+
+  if (financialActionKindOf(action) === "collect_balance") {
+    if (hasDetailedTopResult || hasDetailedOutcome) {
+      const detailContainer = (hasDetailedTopResult ? topResult : outcomeObj) as Record<string, unknown>;
+      const detailHttpStatus = isPlainObject(detailContainer.detail) && typeof detailContainer.detail.status === "number"
+        ? detailContainer.detail.status
+        : typeof detailContainer.status === "number"
+          ? detailContainer.status
+          : undefined;
+      const detailBody = unwrapBody(detailContainer);
+      const bal = classifyCollectBalanceWire(detailBody, detailHttpStatus, requestContext);
+      if (bal.kind === "refused") return { outcome: "refused" };
+      if (bal.kind === "pending") {
+        return {
+          outcome: "pending",
+          next: "The approved action ran, but settlement or downstream processing is still pending. Inspect the resource or reconciliation queue before assuming completion.",
+        };
+      }
+      if (bal.kind === "uncertain") {
+        return {
+          outcome: "uncertain",
+          next: `The approval is marked executed, but positive completion proof for ${action} is missing (${bal.reason}).`,
+        };
+      }
+      if (summaryObj) {
+        const summaryClass = classifyOutcomeSummary(action, summaryObj, requestContext);
+        if (summaryClass.outcome !== "applied") return summaryClass;
+      }
+      return { outcome: "applied" };
+    }
+    if (summaryObj) return classifyOutcomeSummary(action, summaryObj, requestContext);
+    return {
+      outcome: "uncertain",
+      next: `The approval for ${action} is marked executed, but the engine returned no execution summary or detail. Inspect the underlying order and payment schedule before assuming completion.`,
     };
   }
 

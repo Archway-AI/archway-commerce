@@ -1359,7 +1359,7 @@ describe("payment reconciliation helpers", () => {
     ).toMatchObject({ ok: false });
   });
 
-  it("P1-16: rejects HTTP 200 envelope errors (userErrors, error, errors) and mismatched resolution/operationId in validator and HTTP client", async () => {
+  it("P1-16: rejects HTTP 200 envelope errors (top-level and nested userErrors, error, errors, success=false, applied=false) and mismatched resolution/operationId in validator and HTTP client", async () => {
     const validBase = {
       ok: true,
       operationId: "op-admin-1",
@@ -1377,6 +1377,14 @@ describe("payment reconciliation helpers", () => {
       ["non-empty userErrors", { userErrors: [{ field: null, message: "Operation locked", code: "CONFLICT" }] }],
       ["non-empty error", { error: "downstream write failed" }],
       ["non-empty errors", { errors: [{ message: "ledger failed" }] }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["nested data.userErrors", { data: { userErrors: [{ field: null, message: "Nested lock", code: "CONFLICT" }] } }],
+      ["nested result.error", { result: { error: "nested capture failure" } }],
+      ["nested payload.error", { payload: { error: "payload capture failure" } }],
+      ["nested response.userErrors", { response: { userErrors: [{ field: null, message: "response conflict", code: "CONFLICT" }] } }],
+      ["nested data.ok=false", { data: { ok: false } }],
+      ["nested result.success=false", { result: { success: false } }],
     ] as const) {
       const payload = { ...validBase, ...extra };
       expect(parseResolveReconciliationResponse(payload, "op-admin-1", "confirm", "confirm"), label).toBeNull();

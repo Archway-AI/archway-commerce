@@ -240,14 +240,43 @@ export type ReconciliationResolveExpectedIdentity = {
   resolution?: string | null;
 };
 
+function isNonEmptyEnvelopeErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasEnvelopeErrorList(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : isNonEmptyEnvelopeErrorValue(value);
+}
+
 export function hasReconciliationEnvelopeError(rec: Record<string, unknown>): boolean {
-  const err = rec.error;
-  if (err !== undefined && err !== null && err !== false) {
-    if (typeof err !== "string" || err.trim().length > 0) return true;
-  }
-  if (Array.isArray(rec.errors) && rec.errors.length > 0) return true;
-  if (Array.isArray(rec.userErrors) && rec.userErrors.length > 0) return true;
-  return false;
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.ok === false || obj.success === false || obj.applied === false) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.error)) return true;
+    if (hasEnvelopeErrorList(obj.errors)) return true;
+    if (hasEnvelopeErrorList(obj.userErrors)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.errorMessage)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.failureReason)) return true;
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(rec, 0);
 }
 
 export function allowedResolutionsForReconciliationItem(
@@ -579,17 +608,17 @@ export function validateReconciliationResolveResponse(
     return { ok: false, error: "Incoherent reconciliation resolve response: response must be an object", hasEnvelopeError: false };
   }
   const rec = raw as Record<string, unknown>;
-  if (hasReconciliationEnvelopeError(rec)) {
-    return {
-      ok: false,
-      error: "Incoherent reconciliation resolve response: response contains error, errors, or userErrors",
-      hasEnvelopeError: true,
-    };
-  }
   if (rec.ok === false) {
     return {
       ok: false,
       error: "Incoherent reconciliation resolve response: ok must be true",
+      hasEnvelopeError: true,
+    };
+  }
+  if (hasReconciliationEnvelopeError(rec)) {
+    return {
+      ok: false,
+      error: "Incoherent reconciliation resolve response: response contains error, errors, or userErrors",
       hasEnvelopeError: true,
     };
   }

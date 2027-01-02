@@ -479,14 +479,107 @@ export function isUnsettledConfirmedItem(item: ReconciliationItem): boolean {
   );
 }
 
+function isNonEmptyEnvelopeErrorValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+function hasEnvelopeErrorList(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : isNonEmptyEnvelopeErrorValue(value);
+}
+
 function hasReconciliationEnvelopeError(rec: Record<string, unknown>): boolean {
-  const err = rec.error;
-  if (err !== undefined && err !== null && err !== false) {
-    if (typeof err !== "string" || err.trim().length > 0) return true;
+  const visited = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 5 || value === null || typeof value !== "object") return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (walk(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if (obj.ok === false || obj.success === false || obj.applied === false) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.error)) return true;
+    if (hasEnvelopeErrorList(obj.errors)) return true;
+    if (hasEnvelopeErrorList(obj.userErrors)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.errorMessage)) return true;
+    if (isNonEmptyEnvelopeErrorValue(obj.failureReason)) return true;
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object" && walk(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(rec, 0);
+}
+
+function extractNestedEnvelopeError(
+  value: unknown,
+  depth = 0,
+  visited = new WeakSet<object>(),
+): { message: string | null; userErrors: UserError[] } {
+  if (depth > 5 || value === null || typeof value !== "object") {
+    return { message: null, userErrors: [] };
   }
-  if (Array.isArray(rec.errors) && rec.errors.length > 0) return true;
-  if (Array.isArray(rec.userErrors) && rec.userErrors.length > 0) return true;
-  return false;
+  if (visited.has(value)) return { message: null, userErrors: [] };
+  visited.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractNestedEnvelopeError(item, depth + 1, visited);
+      if (found.message || found.userErrors.length > 0) return found;
+    }
+    return { message: null, userErrors: [] };
+  }
+  const obj = value as Record<string, unknown>;
+  const userErrors = Array.isArray(obj.userErrors) ? (obj.userErrors as UserError[]) : [];
+  if (userErrors.length > 0) {
+    const firstMsg = typeof userErrors[0]?.message === "string" && userErrors[0].message.trim()
+      ? userErrors[0].message.trim()
+      : null;
+    return { message: firstMsg, userErrors };
+  }
+  for (const key of ["error", "errorMessage", "failureReason"] as const) {
+    const candidate = obj[key];
+    if (typeof candidate === "string" && candidate.trim()) {
+      return { message: candidate.trim(), userErrors: [] };
+    }
+    if (
+      candidate &&
+      typeof candidate === "object" &&
+      !Array.isArray(candidate) &&
+      typeof (candidate as Record<string, unknown>).message === "string" &&
+      String((candidate as Record<string, unknown>).message).trim()
+    ) {
+      return { message: String((candidate as Record<string, unknown>).message).trim(), userErrors: [] };
+    }
+  }
+  if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+    const first = obj.errors[0];
+    if (typeof first === "string" && first.trim()) return { message: first.trim(), userErrors: [] };
+    if (
+      first &&
+      typeof first === "object" &&
+      typeof (first as Record<string, unknown>).message === "string" &&
+      String((first as Record<string, unknown>).message).trim()
+    ) {
+      return { message: String((first as Record<string, unknown>).message).trim(), userErrors: [] };
+    }
+  }
+  for (const child of Object.values(obj)) {
+    if (child !== null && typeof child === "object") {
+      const found = extractNestedEnvelopeError(child, depth + 1, visited);
+      if (found.message || found.userErrors.length > 0) return found;
+    }
+  }
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    return { message: obj.message.trim(), userErrors: [] };
+  }
+  return { message: null, userErrors: [] };
 }
 
 /**
@@ -1373,33 +1466,11 @@ export async function resolveReconciliationOperation(
   if (interpreted.kind !== "ok") return interpreted;
 
   if (json.ok === false || hasReconciliationEnvelopeError(json)) {
-    const userErrors = Array.isArray(json.userErrors) ? (json.userErrors as UserError[]) : [];
-    const errorMsg =
-      typeof json.error === "string" && json.error.trim()
-        ? json.error.trim()
-        : json.error && typeof json.error === "object" && !Array.isArray(json.error)
-            && typeof (json.error as Record<string, unknown>).message === "string"
-            && String((json.error as Record<string, unknown>).message).trim()
-          ? String((json.error as Record<string, unknown>).message).trim()
-          : null;
-    const firstErrorsMsg =
-      Array.isArray(json.errors) && json.errors.length > 0
-        ? (typeof json.errors[0] === "string" && json.errors[0].trim()
-            ? json.errors[0].trim()
-            : json.errors[0] && typeof json.errors[0] === "object"
-                && typeof (json.errors[0] as Record<string, unknown>).message === "string"
-                && String((json.errors[0] as Record<string, unknown>).message).trim()
-              ? String((json.errors[0] as Record<string, unknown>).message).trim()
-              : null)
-        : null;
+    const extracted = extractNestedEnvelopeError(json);
     const msg =
-      userErrors[0]?.message ??
-      errorMsg ??
-      firstErrorsMsg ??
-      (typeof json.message === "string" && json.message.trim()
-        ? json.message.trim()
-        : "The reconciliation resolution was not accepted. The operation remains open.");
-    return { kind: "error", message: msg, userErrors };
+      extracted.message ??
+      "The reconciliation resolution was not accepted. The operation remains open.";
+    return { kind: "error", message: msg, userErrors: extracted.userErrors };
   }
 
   const parsed = parseResolveReconciliationResponse(json, operationId, expectedOperation, body.resolution);
