@@ -206,11 +206,12 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
     await signIn(page, fx.keys.staff);
     // A staff key sending a secret is a change that needs an owner: the screen says so in plain words, shows no policy code, and keeps the key out of the page.
     await page.goto("/settings/archway/payment-provider");
+    const main = page.getByRole("main");
     const secret = "sk_test_staff" + "q".repeat(16);
-    await page.getByRole("button", { name: "Replace secret key" }).click();
-    await page.getByLabel("Secret key").fill(secret);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Needs approval from an owner. Nothing has changed yet." })).toBeVisible();
+    await main.getByRole("button", { name: "Replace secret key" }).click();
+    await main.getByLabel("Secret key", { exact: true }).fill(secret);
+    await main.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(main.getByRole("status").filter({ hasText: "Needs approval from an owner. Nothing has changed yet." })).toBeVisible();
     expect(await page.content()).not.toContain(secret);
     expect(await page.locator("body").innerText()).not.toMatch(/\bcm\.|Level \d|governed/i);
 

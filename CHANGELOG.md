@@ -7,6 +7,28 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.20] - 2027-01-02
+
+### Fixed
+
+- Hardened Playwright E2E strict-mode locator determinism in
+  `apps/admin/tests/e2e/custui1.spec.ts` (exact text match on persisted
+  `Data export recorded` privacy request row so fast `router.refresh()` never
+  collides with the `Privacy data export recorded.` feedback banner) and
+  `apps/admin/tests/e2e/set2.spec.ts` / `setx.spec.ts` (scoped secret
+  replacement controls to `<main>` with `{ exact: true }` on `"Secret key"`
+  so Next.js streaming SSR `<div hidden id="S:0">` templates never collide
+  with `"Replace secret key"`).
+
+### Changed
+
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.20`.
+
 ## [0.1.0-beta.19] - 2027-01-02
 
 ### Fixed
@@ -806,7 +828,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.19...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.20...HEAD
+[0.1.0-beta.20]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.19...v0.1.0-beta.20
 [0.1.0-beta.19]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.18...v0.1.0-beta.19
 [0.1.0-beta.18]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.17...v0.1.0-beta.18
 [0.1.0-beta.17]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...v0.1.0-beta.17

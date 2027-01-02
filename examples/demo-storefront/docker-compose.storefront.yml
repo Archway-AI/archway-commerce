@@ -5,7 +5,7 @@
 #   ARCHWAY_ENGINE_IMAGE=archway-commerce:local docker compose -f docker-compose.yml -f examples/demo-storefront/docker-compose.storefront.yml up -d
 services:
   storefront:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.19}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.20}}}"
     restart: unless-stopped
     command: ["node", "/app/examples/demo-storefront/server.ts"]
     depends_on:
