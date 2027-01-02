@@ -122,6 +122,7 @@ export function subscriptionExecutors(write: Write, stripe: StripePort | undefin
       body: await billCycle(db, stripe, orgId, {
         contractId: text(p, "contractId"), idempotencyKey: text(p, "idempotencyKey"), originTime: nullable<string>(p.originTime, "string"),
         bulkTarget: p.bulkTarget as BulkCycleTarget | undefined,
+        expectedInvoiceId: nullable<string>(p.expectedInvoiceId, "string"),
         selector: index === null && date === null ? null : { index, date }, app: appOf(requester),
       }, new Date(), checkout?.registry, checkout?.tax),
     };

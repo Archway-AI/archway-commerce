@@ -403,6 +403,47 @@ function validateWarrantStructure(token: string, opts: WarrantClaimExpectations)
 }
 
 /**
+ * Checks whether an unverified `war_v1` token is structurally valid, bound to the exact expected
+ * org/agent/action/digest, and already expired (`expiresAt <= now`). Used ONLY during cold-cache
+ * outcome recovery after an authenticated `GET /v1/actions/:id` lookup already verified the action
+ * envelope, so queued outcomes can still settle via `/outcome` after a retired signing key is removed.
+ */
+function isExpiredBoundWarrant(token: string, opts: WarrantClaimExpectations): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== WARRANT_PREFIX || !parts[1] || !parts[2]) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const raw = parsed as Record<string, unknown>;
+  for (const key of [
+    "warrantId",
+    "actionId",
+    "orgId",
+    "agentId",
+    "action",
+    "payloadSha256",
+    "issuedAt",
+    "expiresAt",
+  ] as const) {
+    if (typeof raw[key] !== "string" || raw[key].length === 0) return false;
+  }
+  if (raw.kid !== undefined && (typeof raw.kid !== "string" || !WARRANT_KID_RE.test(raw.kid))) return false;
+  const claims = raw as unknown as WarrantClaims;
+  if (!DIGEST_RE.test(claims.payloadSha256)) return false;
+  if (opts.expectedOrgId !== undefined && claims.orgId !== opts.expectedOrgId) return false;
+  if (opts.expectedAgentId !== undefined && claims.agentId !== opts.expectedAgentId) return false;
+  if (opts.expectedActionId !== undefined && claims.actionId !== opts.expectedActionId) return false;
+  if (opts.expectedAction !== undefined && claims.action !== opts.expectedAction) return false;
+  if (opts.expectedPayloadSha256 !== undefined && claims.payloadSha256 !== opts.expectedPayloadSha256) return false;
+  const expMs = Date.parse(claims.expiresAt);
+  return !Number.isNaN(expMs) && (opts.now ?? new Date()).getTime() >= expMs;
+}
+
+/**
  * Verifies a signed `war_v1` warrant offline against an ordered keyring `[active, ...previous]`
  * using constant-time HMAC-SHA256 checks, expiry validation, and exact action/digest bindings.
  */
@@ -781,11 +822,17 @@ async function resolveMoneyImpact(
         typeof params.cycleIndex === "number" && Number.isSafeInteger(params.cycleIndex) && params.cycleIndex >= 0
           ? params.cycleIndex
           : null;
+      const expectedInvoiceId =
+        typeof params.expectedInvoiceId === "string" && params.expectedInvoiceId.trim()
+          ? params.expectedInvoiceId.trim()
+          : null;
       const bulkInvoiceId =
         isObject(params.bulkTarget) && typeof params.bulkTarget.invoiceId === "string" && params.bulkTarget.invoiceId.trim()
           ? params.bulkTarget.invoiceId.trim()
           : null;
-      if (!contractId || (cycleIndex === null && !bulkInvoiceId)) return null;
+      if (expectedInvoiceId && bulkInvoiceId && expectedInvoiceId !== bulkInvoiceId) return null;
+      const pinnedInvoiceId = expectedInvoiceId ?? bulkInvoiceId;
+      if (!contractId || (cycleIndex === null && !pinnedInvoiceId)) return null;
       const [contract] = await db
         .select({ currency: subscriptionContracts.currency })
         .from(subscriptionContracts)
@@ -816,7 +863,7 @@ async function resolveMoneyImpact(
           : undefined;
 
       if (charge?.snapshotId) {
-        if (bulkInvoiceId && charge.stripeInvoiceId !== bulkInvoiceId) return null;
+        if (pinnedInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) return null;
         const [snapshot] = await db
           .select({ currency: paymentSnapshots.currency, money: paymentSnapshots.money })
           .from(paymentSnapshots)
@@ -830,14 +877,17 @@ async function resolveMoneyImpact(
         return amount !== undefined ? { amountCents: amount, currency: snapCurrency } : null;
       }
 
-      if (charge && bulkInvoiceId && charge.stripeInvoiceId && charge.stripeInvoiceId !== bulkInvoiceId) {
+      if (charge && pinnedInvoiceId && charge.stripeInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) {
         return null;
       }
 
       const attemptFilters = [];
-      if (charge) attemptFilters.push(eq(subscriptionBillingAttempts.cycleChargeId, charge.id));
-      const targetInvoiceId = bulkInvoiceId ?? charge?.stripeInvoiceId ?? null;
-      if (targetInvoiceId) attemptFilters.push(eq(subscriptionBillingAttempts.stripeInvoiceId, targetInvoiceId));
+      if (pinnedInvoiceId) {
+        attemptFilters.push(eq(subscriptionBillingAttempts.stripeInvoiceId, pinnedInvoiceId));
+      } else if (charge) {
+        attemptFilters.push(eq(subscriptionBillingAttempts.cycleChargeId, charge.id));
+        if (charge.stripeInvoiceId) attemptFilters.push(eq(subscriptionBillingAttempts.stripeInvoiceId, charge.stripeInvoiceId));
+      }
       if (attemptFilters.length === 0) return null;
 
       const [attempt] = await db
@@ -850,7 +900,7 @@ async function resolveMoneyImpact(
           and(
             eq(subscriptionBillingAttempts.orgId, orgId),
             eq(subscriptionBillingAttempts.contractId, contractId),
-            or(...attemptFilters),
+            attemptFilters.length === 1 ? attemptFilters[0]! : or(...attemptFilters),
           ),
         )
         .orderBy(desc(subscriptionBillingAttempts.attemptedAt), desc(subscriptionBillingAttempts.createdAt))
@@ -1675,7 +1725,7 @@ export function actionLedgerGovernance(
         message: "Outcome report does not carry a valid Action Ledger reference",
       };
     }
-    const { actionId } = parsedRef;
+    const { actionId, payloadSha256: expectedPayloadSha256 } = parsedRef;
     const deadlineMs = Date.now() + timeoutMs;
     const remainingMs = () => deadlineMs - Date.now();
     const postDelayedOutcome = async () => {
@@ -1692,7 +1742,13 @@ export function actionLedgerGovernance(
     try {
       const cached = warrantCache.get(actionId);
       if (cached) {
-        const checked = verifyWarrant(cached, { now: now(), expectedActionId: actionId });
+        const checked = verifyWarrant(cached, {
+          now: now(),
+          ...(cfg.expectedOrgId ? { expectedOrgId: cfg.expectedOrgId } : {}),
+          ...(cfg.expectedAgentId ? { expectedAgentId: cfg.expectedAgentId } : {}),
+          expectedActionId: actionId,
+          expectedPayloadSha256,
+        });
         if (checked.ok) {
           try {
             await call(
@@ -1723,6 +1779,23 @@ export function actionLedgerGovernance(
       const { json } = await call("GET", `/v1/actions/${encodeURIComponent(actionId)}`, undefined, undefined, remainingMs());
       const actionObj = isObject(json.action) ? json.action : null;
       if (!actionObj) throw unavailable("the action lookup reply had no action object");
+
+      const { expectedOrgId, expectedAgentId } = resolveExpectedIdentity(actionObj);
+      if (actionObj.id !== actionId) {
+        return {
+          kind: "refused",
+          code: "action_id_mismatch",
+          message: `Action Ledger lookup returned mismatched action id for ${actionId}`,
+        };
+      }
+      if (actionObj.payloadSha256 !== expectedPayloadSha256) {
+        return {
+          kind: "refused",
+          code: "payload_digest_mismatch",
+          message: `Action Ledger lookup payloadSha256 does not match persisted digest for ${actionId}`,
+        };
+      }
+
       const status = typeof actionObj.status === "string" ? actionObj.status : "";
 
       if (status === "succeeded" || status === "failed" || status === "reconciled") {
@@ -1747,13 +1820,14 @@ export function actionLedgerGovernance(
       if (status === "approved" || status === "executing") {
         const warrant = typeof json.warrant === "string" && json.warrant.trim() ? json.warrant.trim() : null;
         if (warrant) {
-          const { expectedOrgId, expectedAgentId } = resolveExpectedIdentity(actionObj);
-          const verified = verifyWarrant(warrant, {
+          const warrantOpts = {
             now: now(),
             expectedOrgId,
             expectedAgentId,
             expectedActionId: actionId,
-          });
+            expectedPayloadSha256,
+          };
+          const verified = verifyWarrant(warrant, warrantOpts);
           if (verified.ok) {
             cacheWarrant(actionId, warrant);
             try {
@@ -1780,7 +1854,10 @@ export function actionLedgerGovernance(
               return null;
             }
           }
-          if (verified.reason === "warrant_expired") {
+          if (
+            verified.reason === "warrant_expired" ||
+            (verified.reason === "invalid_signature" && isExpiredBoundWarrant(warrant, warrantOpts))
+          ) {
             await postDelayedOutcome();
             return null;
           }

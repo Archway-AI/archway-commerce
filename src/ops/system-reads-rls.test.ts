@@ -63,6 +63,9 @@ test("bound to one shop, the health counts, the outcome claim and the reconcile 
   await assert.rejects(withOrg(a, () => app.db.execute(sql`select * from base.cm_gov_outcome_claim(gen_random_uuid(), now(), now() + interval '100 years', 1000, ${b}::uuid)`)),
     refused, "a hand-made claim on another shop");
   await assert.rejects(withOrg(a, () => app.db.execute(sql`select * from base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, null)`)), refused, "a NULL org (every shop) claim");
+  await assert.rejects(withOrg(a, () => app.db.execute(sql`select * from base.cm_gov_outcome_claim_for_mode(gen_random_uuid(), now(), now() + interval '100 years', 1000, ${b}::uuid, 'action_ledger')`)),
+    refused, "a hand-made mode claim on another shop");
+  await assert.rejects(withOrg(a, () => app.db.execute(sql`select * from base.cm_gov_outcome_claim_for_mode(gen_random_uuid(), now(), now(), 1, null, 'action_ledger')`)), refused, "a NULL org (every shop) mode claim");
   await assert.rejects(withOrg(a, () => app.db.execute(sql`select * from base.cm_ops_health(null, null, 10, 10, 12)`)), refused, "NULL org (every shop) counts");
   const [row] = (await admin.db.execute<{ next_attempt_at: Date; claim_id: string | null }>(
     sql`select next_attempt_at, claim_id from base.cm__gov_outcome_outbox where org_id = ${b} and request_id = ${bReport}`)).rows;
@@ -167,6 +170,7 @@ test("each function refuses, rather than answering zeros or nothing, when its ow
     "base.cm_preorg_customer_token_org('x')", "base.cm_preorg_cart_orgs('x', 'x', null)", "base.cm_preorg_checkout_session_orgs('x', null)",
     "base.cm_preorg_checkout_handle_orgs('x')", "base.cm_preorg_domain_owner('a.test')", "base.cm_preorg_console_binding('org', 'store')", "base.cm_reconcile_shop_order()", "base.cm_ops_health(null, null, 10, 10, 12)", `base.cm_ops_health('${randomUUID()}', null, 10, 10, 12)`,
     "base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, null)", `base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, '${randomUUID()}')`,
+    "base.cm_gov_outcome_claim_for_mode(gen_random_uuid(), now(), now(), 1, null, 'action_ledger')", `base.cm_gov_outcome_claim_for_mode(gen_random_uuid(), now(), now(), 1, '${randomUUID()}', 'base')`,
   ];
   assert.equal(new Set(calls.map((c) => c.slice(0, c.indexOf("(")))).size, rows.length, "every SECURITY DEFINER function is called");
   await owner(role);

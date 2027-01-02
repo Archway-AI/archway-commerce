@@ -12,6 +12,7 @@ import type { Params } from "../governance/port.ts";
 import { shownBody } from "../governance/run.ts";
 import { addInterval } from "../subscriptions/contracts.ts";
 import type { ContractRow } from "../subscriptions/contracts.ts";
+import { planCycleForContract } from "../subscriptions/cycle-charges.ts";
 import { cycleNode, cyclesOf, selectNextCycle, selectSkippedCycle } from "../subscriptions/customer-api.ts";
 import type { Cycle } from "../subscriptions/customer-api.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
@@ -161,9 +162,40 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
     const c = await findContract(ctx, subscriptionContractId);
     if (!c) return refused([error(["subscriptionContractId"], "Subscription contract does not exist", "CONTRACT_NOT_FOUND")]);
     const pick = input.billingCycleSelector;
-    const ran = await runGoverned(ctx, "cm.subscription.billing_attempt_create", {
-      contractId: c.id, idempotencyKey: input.idempotencyKey, originTime: input.originTime ?? null, cycleIndex: pick?.index ?? (c.billingEngine === "archway_mit" ? c.cyclesBilled : null), cycleDate: pick?.date ?? null,
-    }, { field: ["subscriptionContractId"], allowedCodes: BILLING_ATTEMPT_CODES });
+    const selector = pick ? { index: pick.index ?? null, date: pick.date ?? null } : null;
+    const requestDigest = paramsDigest({
+      contractId: c.id,
+      idempotencyKey: input.idempotencyKey,
+      originTime: input.originTime ?? null,
+      selector,
+    });
+    const prior = await findPriorGovRequest(ctx, "cm.subscription.billing_attempt_create");
+    let params: Params;
+    if (prior?.contractId === c.id && prior.idempotencyKey === input.idempotencyKey && prior.requestDigest === requestDigest) {
+      params = prior;
+    } else {
+      let cycleIndex: number | null = pick?.index ?? (c.billingEngine === "archway_mit" ? c.cyclesBilled : null);
+      let expectedInvoiceId: string | undefined;
+      if (c.billingEngine === "stripe_billing") {
+        const planned = await planCycleForContract(ctx.db, ctx.orgId, c, selector, new Date());
+        if (planned.kind === "pay") {
+          cycleIndex = planned.index;
+          expectedInvoiceId = planned.invoiceId;
+        } else if (planned.kind === "claimed" && planned.claim.stripeInvoiceId) {
+          cycleIndex = planned.claim.cycleIndex;
+          expectedInvoiceId = planned.claim.stripeInvoiceId;
+        }
+      }
+      params = {
+        contractId: c.id,
+        idempotencyKey: input.idempotencyKey,
+        originTime: input.originTime ?? null,
+        cycleIndex,
+        cycleDate: pick?.date ?? null,
+        ...(expectedInvoiceId !== undefined ? { expectedInvoiceId, requestDigest } : {}),
+      };
+    }
+    const ran = await runGoverned(ctx, "cm.subscription.billing_attempt_create", params, { field: ["subscriptionContractId"], allowedCodes: BILLING_ATTEMPT_CODES });
     if (!ran.ok) return refused(ran.userErrors);
     const made = shownBody(ran.result) as { claimId: string } | { attemptId: string };
     const shown = await findShownAttempt(ctx, "claimId" in made ? made.claimId : made.attemptId);

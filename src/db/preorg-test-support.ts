@@ -21,6 +21,7 @@ export const LOOKUP_CALLS = [
   "select * from base.cm_preorg_paypal_merchant('seller_test', false)",
   "select base.cm_preorg_shipping_account_org('easypost_managed', 'test', 'user_test')",
   "select base.cm_reconcile_shop_order()", "select base.cm_gov_outcome_claim(gen_random_uuid(), now(), now(), 1, null)",
+  "select base.cm_gov_outcome_claim_for_mode(gen_random_uuid(), now(), now(), 1, null, 'base')",
   "select base.cm_ops_health(null, now(), 15, 15, 5)",
 ];
 

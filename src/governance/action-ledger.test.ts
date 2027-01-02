@@ -7,6 +7,7 @@ import { text } from "node:stream/consumers";
 import { after, before, describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, sql } from "drizzle-orm";
+import { WriteError } from "../admin/input.ts";
 import { testDatabase } from "../checkout/test-support.ts";
 import {
   customers,
@@ -23,9 +24,12 @@ import {
   refunds,
   shippingLabels,
   shops,
+  subscriptionBillingAttempts,
   subscriptionContracts,
   subscriptionCycleCharges,
 } from "../db/schema.ts";
+import { billCycle, planCycleForContract } from "../subscriptions/cycle-charges.ts";
+import { baseGovernance } from "./base.ts";
 import {
   actionLedgerGovernance,
   actionPayloadDigest,
@@ -1302,6 +1306,81 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(subBill.kind, "executed");
 
+    // 6b. Normal Stripe renewal retry with expectedInvoiceId resolves recorded unpaid invoice amount without a pre-existing cycle claim,
+    // and billCycle() refuses execution (409) if expectedInvoiceId no longer matches the contract's unpaid invoice
+    const stripeAccountId = randomUUID();
+    const stripeMerchantAccountId = randomUUID();
+    const stripeContractId = randomUUID();
+    await t.db.insert(paymentAccounts).values({
+      orgId,
+      id: stripeAccountId,
+      paymentProvider: "stripe",
+      merchantRef: "acct_stripe_retry_1",
+      live: false,
+    });
+    await t.db.insert(paymentMerchantAccounts).values({
+      orgId,
+      id: stripeMerchantAccountId,
+      paymentProvider: "stripe",
+      providerAccountId: stripeAccountId,
+      externalRef: "acct_stripe_retry_1",
+      currency: "CAD",
+    });
+    await t.db.insert(subscriptionContracts).values({
+      orgId,
+      id: stripeContractId,
+      legacyId: 3000000000001002n,
+      customerId,
+      status: "active",
+      billingEngine: "stripe_billing",
+      paymentProvider: "stripe",
+      providerAccountId: stripeAccountId,
+      merchantAccountId: stripeMerchantAccountId,
+      stripeSubscriptionId: `sub_retry_${randomUUID().slice(0, 8)}`,
+      currency: "CAD",
+      billingInterval: "MONTH",
+      billingIntervalCount: 1,
+      deliveryInterval: "MONTH",
+      deliveryIntervalCount: 1,
+      nextBillingAt: new Date(clock.getTime() + 7 * 86_400_000),
+      deliveryPriceMinor: 0n,
+      lines: [],
+    });
+    await t.db.insert(subscriptionBillingAttempts).values({
+      orgId,
+      id: randomUUID(),
+      contractId: stripeContractId,
+      eventId: `evt_fail_${randomUUID().slice(0, 8)}`,
+      stripeInvoiceId: "in_unpaid_retry_1",
+      status: "failure",
+      amountMinor: 4999n,
+      currency: "CAD",
+      attemptedAt: clock,
+    });
+    const [stripeContract] = await t.db
+      .select()
+      .from(subscriptionContracts)
+      .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, stripeContractId)));
+    const planned = await planCycleForContract(t.db, orgId, stripeContract!, null, clock);
+    assert.deepEqual(planned, { kind: "pay", index: 0, invoiceId: "in_unpaid_retry_1" });
+    const stripeRetry = await governed(rt, {
+      action: "cm.subscription.billing_attempt_create",
+      params: { contractId: stripeContractId, cycleIndex: planned.index, expectedInvoiceId: planned.invoiceId, idempotencyKey: "sub_retry_1" },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(stripeRetry.kind, "executed");
+    await assert.rejects(
+      billCycle(t.db, undefined, orgId, {
+        contractId: stripeContractId,
+        idempotencyKey: "sub_retry_mismatch",
+        originTime: null,
+        selector: { index: 0, date: null },
+        expectedInvoiceId: "in_stale_other_invoice",
+      }, clock),
+      (e: unknown) => e instanceof WriteError && e.status === 409,
+    );
+
     // 7. cm.payment.reconciliation_resolve resolves rf_... refund amount and order currency
     const encodedRefundOpId = `rf_${Buffer.from(JSON.stringify({ r: refundId }), "utf8").toString("base64url")}`;
     const recon = await governed(rt, {
@@ -1321,15 +1400,16 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(bareRecon.kind, "executed");
 
-    assert.equal(mock.proposals.length, 8);
+    assert.equal(mock.proposals.length, 9);
     assert.deepEqual([mock.proposals[0]!.body.amountCents, mock.proposals[0]!.body.currency], [5000, "USD"]);
     assert.deepEqual([mock.proposals[1]!.body.amountCents, mock.proposals[1]!.body.currency], [7500, "CAD"]);
     assert.deepEqual([mock.proposals[2]!.body.amountCents, mock.proposals[2]!.body.currency], [12500, "CAD"]);
     assert.deepEqual([mock.proposals[3]!.body.amountCents, mock.proposals[3]!.body.currency], [1000000, "CAD"]);
     assert.deepEqual([mock.proposals[4]!.body.amountCents, mock.proposals[4]!.body.currency], [5000, "CAD"]);
     assert.deepEqual([mock.proposals[5]!.body.amountCents, mock.proposals[5]!.body.currency], [11000, "CAD"]);
-    assert.deepEqual([mock.proposals[6]!.body.amountCents, mock.proposals[6]!.body.currency], [3300, "CAD"]);
-    assert.deepEqual([mock.proposals[7]!.body.amountCents, mock.proposals[7]!.body.currency], [8850, "CAD"]);
+    assert.deepEqual([mock.proposals[6]!.body.amountCents, mock.proposals[6]!.body.currency], [4999, "CAD"]);
+    assert.deepEqual([mock.proposals[7]!.body.amountCents, mock.proposals[7]!.body.currency], [3300, "CAD"]);
+    assert.deepEqual([mock.proposals[8]!.body.amountCents, mock.proposals[8]!.body.currency], [8850, "CAD"]);
 
     // 9. Unquoted subscription cycle (no frozen snapshot / known invoice) fails closed instead of under-reporting exclusive tax
     await assert.rejects(
@@ -1359,7 +1439,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       governed(rt, { action: "cm.payment.reconciliation_resolve", params: unresolvedParams, actor: owner, idempotencyKey: key() }),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
-    assert.equal(mock.proposals.length, 8, "Action Ledger was not called for unquoted, unbound, or unresolvable money actions");
+    assert.equal(mock.proposals.length, 9, "Action Ledger was not called for unquoted, unbound, or unresolvable money actions");
   });
 
   test("(q) preview() honors never-throws contract when money-impact DB lookup fails", async () => {
@@ -1613,34 +1693,39 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(ran.length, 1, "none of the rejected requests executed");
   });
 
-  test("(t) deliverOutcomes() only delivers Action Ledger reports and leaves queued legacy Base reports pending and recoverable", async () => {
+  test("(t) mode-filtered claiming prevents legacy Base backlog starvation and inline reportOutcome rejects cross-mode reports without corrupting outbox", async () => {
     await fresh();
-    const baseReq = await insertRequest(t.db, "base", {
-      orgId,
-      action: "cm.product.create",
-      params: productParams(),
-      paramsSha256: "b".repeat(64),
-      movesMoney: false,
-      level: 2,
-      requester: agent,
-      idempotencyKey: key(),
-      status: "approved",
-      executor: "commerce",
-      approval: "policy",
-      reason: "base approved",
-      baseRequestId: "base_req_legacy_1",
-      now: clock,
-    });
-    await t.db.insert(govOutcomeOutbox).values({
-      orgId,
-      requestId: baseReq.id,
-      outcome: { ok: true, detail: { status: 201, body: { id: "prod_base" } } },
-      state: "pending",
-      attempts: 0,
-      nextAttemptAt: clock,
-      createdAt: clock,
-      updatedAt: clock,
-    });
+    const baseReqIds: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      const legacyTime = new Date(clock.getTime() - (60_000 + i * 1_000));
+      const baseReq = await insertRequest(t.db, "base", {
+        orgId,
+        action: "cm.product.create",
+        params: productParams(),
+        paramsSha256: "b".repeat(64),
+        movesMoney: false,
+        level: 2,
+        requester: agent,
+        idempotencyKey: key(),
+        status: "approved",
+        executor: "commerce",
+        approval: "policy",
+        reason: "base approved",
+        baseRequestId: `base_req_legacy_${i}`,
+        now: legacyTime,
+      });
+      baseReqIds.push(baseReq.id);
+      await t.db.insert(govOutcomeOutbox).values({
+        orgId,
+        requestId: baseReq.id,
+        outcome: { ok: true, detail: { status: 201, body: { id: `prod_base_${i}` } } },
+        state: "pending",
+        attempts: 0,
+        nextAttemptAt: legacyTime,
+        createdAt: legacyTime,
+        updatedAt: legacyTime,
+      });
+    }
 
     const gov = makeGov();
     mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
@@ -1652,20 +1737,32 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(alOut.kind, "executed");
 
+    // Inline cross-mode report() refuses without touching either outbox row
+    const baseGov = baseGovernance(t.db, { url: mock.url, key: "fake_base_key", timeoutMs: 2_000 }, { now: () => clock });
+    await assert.rejects(
+      baseGov.report(orgId, alOut.request.id, { ok: true, detail: { status: 201, body: { id: "prod_1" } } }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_base",
+    );
+    await assert.rejects(
+      gov.report(orgId, baseReqIds[0]!, { ok: true, detail: { status: 201, body: { id: "prod_base_0" } } }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_action_ledger",
+    );
+
+    // Even with 30 older due legacy Base reports and limit=5, ONE Action Ledger delivery immediately claims & delivers the Action Ledger row
     mock.force = null;
     clock = new Date(clock.getTime() + 60_000);
-    const delivered = await gov.deliverOutcomes!({ orgId });
+    const delivered = await gov.deliverOutcomes!({ orgId, limit: 5 });
     assert.deepEqual(delivered, { claimed: 1, delivered: 1, retrying: 0, refused: 0 });
     assert.equal(mock.completions.length, 1);
     assert.equal(mock.completions[0]!.actionId, ledgerIdOf(alOut.request.baseRequestId));
 
-    const [legacyRow] = await t.db
+    const legacyRows = await t.db
       .select()
       .from(govOutcomeOutbox)
-      .where(and(eq(govOutcomeOutbox.orgId, orgId), eq(govOutcomeOutbox.requestId, baseReq.id)));
-    assert.equal(legacyRow.state, "pending", "legacy Base report stays pending and recoverable");
-    assert.equal(legacyRow.claimId, null);
-    assert.equal(legacyRow.attempts, 0);
+      .where(and(eq(govOutcomeOutbox.orgId, orgId), eq(govOutcomeOutbox.requestId, baseReqIds[0]!)));
+    assert.equal(legacyRows[0]!.state, "pending", "legacy Base report stays pending and recoverable");
+    assert.equal(legacyRows[0]!.claimId, null);
+    assert.equal(legacyRows[0]!.attempts, 0);
   });
 
   test("(u) two shops sharing the same Idempotency-Key do not collide on a deployment-wide Action Ledger credential", async () => {
@@ -1838,6 +1935,130 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.deepEqual(delivered, { claimed: 1, delivered: 1, retrying: 0, refused: 0 });
     assert.equal(mock.completions.length, 1);
     assert.equal(mock.completions[0]!.actionId, ledgerIdOf(out.request.baseRequestId));
+  });
+
+  test("(x) retired signing key removed after warrant TTL still allows delayed /outcome recovery, while active unknown-key warrant fails closed", async () => {
+    await fresh();
+    // 1. Issue & execute under PREVIOUS_SECRET during an outage on /complete
+    mock.signingSecret = PREVIOUS_SECRET;
+    mock.warrantTtlMs = 60_000;
+    mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
+    const oldGov = makeGov({ warrantSecret: ACTIVE_SECRET, warrantPreviousSecrets: [PREVIOUS_SECRET] });
+    const out = await governed(runtime(oldGov), {
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(out.kind, "executed");
+
+    // 2. Warrant TTL elapses and operator retires PREV_SECRET completely from Commerce config (fresh cold-cache instance)
+    mock.force = null;
+    clock = new Date(clock.getTime() + 120_000);
+    const rotatedGov = makeGov({ warrantSecret: ACTIVE_SECRET, warrantPreviousSecrets: [] });
+    const delivered = await rotatedGov.deliverOutcomes!({ orgId });
+    assert.deepEqual(delivered, { claimed: 1, delivered: 1, retrying: 0, refused: 0 });
+    assert.equal(mock.delayedOutcomes.length, 1);
+    assert.equal(mock.delayedOutcomes[0]!.actionId, ledgerIdOf(out.request.baseRequestId));
+    assert.equal(mock.delayedOutcomes[0]!.body.status, "succeeded");
+
+    // 3. Contrast: an ACTIVE (non-expired) warrant signed by an unknown key STILL fails closed (refused)
+    mock.signingSecret = ACTIVE_SECRET;
+    mock.warrantTtlMs = 300_000;
+    mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
+    const activeOut = await governed(runtime(rotatedGov), {
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(activeOut.kind, "executed");
+    const activeRec = mock.actions.get(ledgerIdOf(activeOut.request.baseRequestId))!;
+    // Re-sign the active warrant with an unknown secret while keeping it unexpired
+    activeRec.warrant = signWarrantToken(
+      {
+        warrantId: "war_unknown_active",
+        actionId: activeRec.id,
+        orgId: LEDGER_ORG_ID,
+        agentId: LEDGER_AGENT_ID,
+        action: activeRec.action,
+        payloadSha256: activeRec.payloadSha256,
+        issuedAt: clock.toISOString(),
+        expiresAt: new Date(clock.getTime() + 300_000).toISOString(),
+      },
+      UNKNOWN_SECRET,
+    );
+    mock.force = null;
+    clock = new Date(clock.getTime() + 30_000);
+    const coldRotated = makeGov({ warrantSecret: ACTIVE_SECRET, warrantPreviousSecrets: [] });
+    const activeDelivered = await coldRotated.deliverOutcomes!({ orgId });
+    assert.deepEqual(activeDelivered, { claimed: 1, delivered: 0, retrying: 0, refused: 1 });
+  });
+
+  test("(y) cold-cache outcome recovery enforces org/agent pins and payloadSha256 BEFORE branching on status", async () => {
+    await fresh();
+    const pinnedGov = () =>
+      makeGov({ expectedOrgId: LEDGER_ORG_ID, expectedAgentId: LEDGER_AGENT_ID });
+
+    // Helper: execute with /complete failing 503 to queue an outbox row, then mutate mock state before cold-cache delivery
+    const queueOne = async () => {
+      mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
+      const out = await governed(runtime(pinnedGov()), {
+        action: "cm.product.create",
+        params: productParams(),
+        actor: agent,
+        idempotencyKey: key(),
+      });
+      assert.equal(out.kind, "executed");
+      mock.force = null;
+      return { requestId: out.request.id, actionId: ledgerIdOf(out.request.baseRequestId) };
+    };
+
+    // 1. Mismatched orgId on an `expired` lookup envelope is REFUSED (never posts /outcome)
+    const q1 = await queueOne();
+    const rec1 = mock.actions.get(q1.actionId)!;
+    rec1.status = "expired";
+    rec1.orgId = "org_wrong";
+    clock = new Date(clock.getTime() + 60_000);
+    assert.deepEqual(await pinnedGov().deliverOutcomes!({ orgId }), { claimed: 1, delivered: 0, retrying: 0, refused: 1 });
+    assert.equal(mock.delayedOutcomes.length, 0);
+
+    // 2. Mismatched agentId on a `succeeded` lookup envelope is REFUSED (never treated as already_settled)
+    const q2 = await queueOne();
+    const rec2 = mock.actions.get(q2.actionId)!;
+    rec2.status = "succeeded";
+    rec2.agentId = "agt_wrong";
+    clock = new Date(clock.getTime() + 60_000);
+    assert.deepEqual(await pinnedGov().deliverOutcomes!({ orgId }), { claimed: 1, delivered: 0, retrying: 0, refused: 1 });
+
+    // 3. Mismatched payloadSha256 on an `outcome_unknown` lookup envelope is REFUSED (never posts /outcome)
+    const q3 = await queueOne();
+    const rec3 = mock.actions.get(q3.actionId)!;
+    rec3.status = "outcome_unknown";
+    rec3.payloadSha256 = "f".repeat(64);
+    clock = new Date(clock.getTime() + 60_000);
+    assert.deepEqual(await pinnedGov().deliverOutcomes!({ orgId }), { claimed: 1, delivered: 0, retrying: 0, refused: 1 });
+    assert.equal(mock.delayedOutcomes.length, 0);
+
+    // 4. Lookup envelope matches, but recovered signed warrant carries a different payloadSha256 -> REFUSED
+    const q4 = await queueOne();
+    const rec4 = mock.actions.get(q4.actionId)!;
+    rec4.warrant = signWarrantToken(
+      {
+        warrantId: "war_diff_digest",
+        actionId: rec4.id,
+        orgId: LEDGER_ORG_ID,
+        agentId: LEDGER_AGENT_ID,
+        action: rec4.action,
+        payloadSha256: "e".repeat(64),
+        issuedAt: clock.toISOString(),
+        expiresAt: new Date(clock.getTime() + 300_000).toISOString(),
+      },
+      ACTIVE_SECRET,
+    );
+    clock = new Date(clock.getTime() + 60_000);
+    assert.deepEqual(await pinnedGov().deliverOutcomes!({ orgId }), { claimed: 1, delivered: 0, retrying: 0, refused: 1 });
+    assert.equal(mock.completions.length, 0);
   });
 
   test("RFC 8785 canonicalization is key-order independent and preview uses dryRun=true", async () => {

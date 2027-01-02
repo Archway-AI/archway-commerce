@@ -111,11 +111,22 @@ async function sendClaim(db: Db, claim: ReportClaim, send: Send, now: () => Date
 
 export async function reportOutcome(db: Db, key: ReportKey, outcome: Outcome, send: Send, now: () => Date, sendTimeoutMs: number, mode: GovernanceMode = "base"): Promise<GovRequest> {
   const lease = leaseMs(1, sendTimeoutMs);
+  const targetMode: "base" | "action_ledger" = mode === "action_ledger" ? "action_ledger" : "base";
   // The customers' rows first, then the request's, as everywhere (an erasure holds a customer until it commits). What is queued, sent to Base and settled is the outcome after the check that the settle
   // makes (`checkedOutcome`): an erasure that committed before this transaction, or ran while it waited, leaves the status and no body.
   const claim = await withCustomerLocks(outcome, (outcome, lockCustomers) => withTx<ReportClaim | GovRequest>(db, async (tx) => {
     if (lockCustomers) await lockOutcomeCustomers(tx, key.orgId, key.requestId, outcome);
     const current = await requireRequest(tx, key.orgId, key.requestId, true);
+    if (current.baseRequestId !== null) {
+      const originMode: "base" | "action_ledger" = isActionLedgerRef(current.baseRequestId) ? "action_ledger" : "base";
+      if (originMode !== targetMode) {
+        throw new GovernanceError(
+          409,
+          targetMode === "action_ledger" ? "not_authorized_by_action_ledger" : "not_authorized_by_base",
+          `request ${current.id} originated in ${originMode} mode and cannot be reported in ${targetMode} mode`,
+        );
+      }
+    }
     if (current.status === "closed" || (current.executor === "commerce" && (current.status === "executed" || current.status === "failed"))) return current;
     outcome = await checkedOutcome(tx, current, outcome);
     const row = await lockReport(tx, key);
@@ -163,14 +174,14 @@ export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { 
   const now = clock();
   const claimId = randomUUID();
   const leasedUntil = new Date(now.getTime() + leaseMs(MAX_SENDS_PER_CLAIM * limit, sendTimeoutMs));
-  // The claim spans every org, or only `opts.orgId` when one is given (a SECURITY DEFINER function, db/0749_rls_lookups.sql), so row-level
-  // security cannot hide due reports from it; each claimed report is then sent bound to its own org.
+  const targetMode: "base" | "action_ledger" = (opts.mode ?? "base") === "action_ledger" ? "action_ledger" : "base";
+  // The claim spans every org, or only `opts.orgId` when one is given (a SECURITY DEFINER function, db/0947_gov_outcome_claim_mode.sql), filtering
+  // by originating governance mode before applying LIMIT so legacy reports cannot starve current-mode delivery.
   const claimed = await db.execute<ReportKey>(sql`
     select org_id as "orgId", request_id as "requestId"
-    from base.cm_gov_outcome_claim(${claimId}::uuid, ${now}::timestamptz, ${leasedUntil}::timestamptz, ${limit}::bigint, ${opts.orgId ?? null}::uuid)`);
+    from base.cm_gov_outcome_claim_for_mode(${claimId}::uuid, ${now}::timestamptz, ${leasedUntil}::timestamptz, ${limit}::bigint, ${opts.orgId ?? null}::uuid, ${targetMode}::text)`);
   const result: DeliveryResult = { claimed: claimed.rows.length, delivered: 0, retrying: 0, refused: 0 };
 
-  const targetMode: "base" | "action_ledger" = (opts.mode ?? "base") === "action_ledger" ? "action_ledger" : "base";
   for (const key of claimed.rows) {
     const claim = await withTx(db, async (tx): Promise<ReportClaim | "wrong_mode" | null> => {
       const request = await requireRequest(tx, key.orgId, key.requestId, true);

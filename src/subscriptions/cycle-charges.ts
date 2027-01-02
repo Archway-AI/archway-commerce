@@ -40,6 +40,8 @@ export type BillCycleInput = {
   app?: string;
   /** Bind a bulk action to the selected version, date and invoice even if it runs after approval. */
   bulkTarget?: cm.BulkCycleTarget;
+  /** Bind a single-contract Stripe renewal retry to the unpaid invoice quoted before approval. */
+  expectedInvoiceId?: string | null;
 };
 
 /** How far ahead a cycle may be named: the cycles the Admin API lists (subscription-billing.ts). */
@@ -150,6 +152,12 @@ async function contractRows(q: Queryable, orgId: string, contractId: string) {
   const attempts = await q.select().from(a).where(and(eq(a.orgId, orgId), eq(a.contractId, contractId))).orderBy(asc(a.createdAt), asc(a.id));
   const claims = await q.select().from(s).where(and(eq(s.orgId, orgId), eq(s.contractId, contractId)));
   return { attempts, claims };
+}
+
+/** Plans a Stripe subscription cycle read-only so governance can pin the selected unpaid invoice before approval. */
+export async function planCycleForContract(q: Queryable, orgId: string, c: ContractRow, selector: CycleSelector | null, now = new Date()): Promise<CyclePlan> {
+  const { attempts, claims } = await contractRows(q, orgId, c.id);
+  return planCycle(c, attempts, claims, selector, now);
 }
 
 const idOf = (ref: string | { id: string } | null | undefined) => (typeof ref === "string" ? ref : ref?.id ?? null);
@@ -329,6 +337,15 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     // Never turn a second bulk submission into a retry of an unanswered payment or a newly outstanding invoice.
     if (target && plan.kind !== "refuse" && (plan.kind === "claimed" || plan.kind === "paid"
       || target.invoiceId !== (plan.kind === "pay" ? plan.invoiceId : null))) throw changed();
+    if (input.expectedInvoiceId != null && plan.kind !== "refuse") {
+      const matched =
+        (plan.kind === "pay" && plan.invoiceId === input.expectedInvoiceId) ||
+        (plan.kind === "claimed" && plan.claim.stripeInvoiceId === input.expectedInvoiceId) ||
+        (plan.kind === "paid" && plan.attempt.stripeInvoiceId === input.expectedInvoiceId);
+      if (!matched) {
+        throw new WriteError(409, "The subscription's unpaid invoice changed while this attempt was made. Try again.");
+      }
+    }
     return { plan, attempts };
   };
 
@@ -338,7 +355,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     const [row] = await tx.select().from(t).where(and(eq(t.orgId, orgId), eq(t.id, input.contractId)));
     if (row?.billingEngine === "archway_mit") {
       requireOwner(input.app, row);
-      if (changedBulkCycle(row, input, now)) throw changed();
+      if (changedBulkCycle(row, input, now) || input.expectedInvoiceId != null) throw changed();
       if (originTime && originTime < row.createdAt) throw new WriteError(422, "Origin time is before the contract was created");
       return { seen: row, plan: null };
     }
