@@ -1,4 +1,4 @@
-import { createElement } from "react";
+import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup as html } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { PaymentProviderPanel, type PaymentProviderStatus } from "../../src/app/(admin)/settings/archway/[page]/payment-provider-panel.tsx";
@@ -18,6 +18,8 @@ vi.mock("../../src/components/frame-page.tsx", () => ({
     frameCalls.push(props);
     return null;
   },
+  // Static rendering has no title bar, where the real TitleSlot also returns its children.
+  TitleSlot: ({ children }: { children?: ReactNode }) => children,
 }));
 
 const ready = { configured: true, usable: true, mode: "test" as const, problems: [] };

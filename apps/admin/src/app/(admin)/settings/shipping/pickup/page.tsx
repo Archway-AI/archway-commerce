@@ -15,9 +15,14 @@ export default async function PickupPage() {
   const back = { label: "Shipping and delivery", href: "/settings?section=shipping" };
   if (!shipping.ok) return <SettingsFrame title="Pickup in store" back={back}><LoadError what="The pickup options" /></SettingsFrame>;
   const pickup = shipping.data.pickup;
+  const description = pickup.some((r) => r.active)
+    ? "On. Active pickup options apply to the whole store."
+    : pickup.length > 0
+      ? "Off. Edit an option to turn it on or add a new one for the whole store."
+      : "Off. Add a pickup option for the whole store.";
   return (
     <SettingsFrame title="Pickup in store" back={back}>
-      <SectionCard title="Pickup options" description={pickup.some((r) => r.active) ? "On. Customers can choose these options at checkout." : "Off. Add a pickup option to turn it on."}
+      <SectionCard title="Pickup options" description={description}
         actions={<AddPickupButton currency={currency} />}>
         {pickup.length === 0 ? (
           <EmptyNote title="No pickup options">Add an option to let customers collect their orders from you.</EmptyNote>

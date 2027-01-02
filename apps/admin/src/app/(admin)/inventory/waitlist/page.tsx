@@ -3,6 +3,7 @@ import Link from "next/link";
 import { InventoryTabs } from "../../../../components/inv-ui/inventory-tabs.tsx";
 import { ListToolbar } from "../../../../components/inv-ui/list-toolbar.tsx";
 import { PageFrame } from "../../../../components/inv-ui/page-frame.tsx";
+import { ProductThumb } from "../../../../components/inv-ui/product-thumb.tsx";
 import { card } from "../../../../components/inv-ui/styles.ts";
 import { plural } from "../../../../lib/inv/format.ts";
 import { getWaitlist } from "../../../../lib/inv/reads.ts";
@@ -39,10 +40,10 @@ export default async function WaitlistPage({ searchParams }: { searchParams: Pro
                 <thead className="border-b border-line text-left text-xs text-muted">
                   <tr>
                     <th scope="col" className="px-3 py-2 font-medium">Product</th>
-                    <th scope="col" className="px-3 py-2 font-medium">SKU</th>
-                    <th scope="col" className="px-3 py-2 text-right font-medium">Waiting</th>
-                    <th scope="col" className="px-3 py-2 text-right font-medium">Notified</th>
-                    <th scope="col" className="px-3 py-2 text-right font-medium">In stock</th>
+                    <th scope="col" className="hidden sm:table-cell px-3 py-2 font-medium">SKU</th>
+                    <th scope="col" className="hidden sm:table-cell px-3 py-2 text-right font-medium">Waiting</th>
+                    <th scope="col" className="hidden sm:table-cell px-3 py-2 text-right font-medium">Notified</th>
+                    <th scope="col" className="hidden sm:table-cell px-3 py-2 text-right font-medium">In stock</th>
                     <th scope="col" className="px-3 py-2 text-right font-medium">Manage</th>
                   </tr>
                 </thead>
@@ -52,17 +53,27 @@ export default async function WaitlistPage({ searchParams }: { searchParams: Pro
                     return (
                       <tr key={r.variantId} className="border-b border-line last:border-0">
                         <td className="px-3 py-2">
-                          <span className="font-medium">{r.productTitle}</span>
-                          {variant && <span className="ml-2 rounded-full border border-line px-2 py-0.5 text-xs text-muted">{variant}</span>}
+                          <div className="flex items-center gap-2">
+                            <ProductThumb url={null} showPlaceholderIcon={false} />
+                            <div className="min-w-0 wrap-anywhere">
+                              <span className="font-medium">{r.productTitle}</span>
+                              {variant && <span className="block text-[13px] leading-[18px] text-muted">{variant}</span>}
+                            </div>
+                          </div>
+                          <div className="wrap-anywhere text-[13px] leading-[18px] tabular-nums sm:hidden">
+                            <p className="text-muted">{r.sku ?? "No SKU"}</p>
+                            <p>{r.waitingCount} waiting · {r.notifiedCount} notified</p>
+                            <p className={r.available <= 0 ? "text-danger" : "text-muted"}>{r.available} ready to sell</p>
+                          </div>
                         </td>
-                        <td className="px-3 py-2 text-muted">{r.sku ?? "No SKU"}</td>
-                        <td className="px-3 py-2 text-right font-medium tabular-nums">{r.waitingCount}</td>
-                        <td className="px-3 py-2 text-right tabular-nums text-muted">{r.notifiedCount}</td>
-                        <td className={`px-3 py-2 text-right tabular-nums ${r.available <= 0 ? "text-danger" : ""}`}>{r.available}</td>
+                        <td className="hidden px-3 py-2 sm:table-cell text-muted">{r.sku ?? "No SKU"}</td>
+                        <td className="hidden px-3 py-2 sm:table-cell text-right font-medium tabular-nums">{r.waitingCount}</td>
+                        <td className="hidden px-3 py-2 sm:table-cell text-right tabular-nums text-muted">{r.notifiedCount}</td>
+                        <td className={`hidden px-3 py-2 sm:table-cell text-right tabular-nums ${r.available <= 0 ? "text-danger" : ""}`}>{r.available}</td>
                         <td className="px-3 py-2 text-right">
-                          <Link href={`/inventory/items/${encodeURIComponent(r.variantId)}`} className="text-primary hover:underline">Adjust stock</Link>
-                          <span aria-hidden className="mx-1 text-dim">·</span>
-                          <Link href={`/products/${encodeURIComponent(r.productId)}`} className="text-primary hover:underline">Product</Link>
+                          <Link href={`/inventory/items/${encodeURIComponent(r.variantId)}`} className="text-primary hover:underline max-sm:flex max-sm:min-h-11 max-sm:items-center max-sm:justify-end">Adjust stock</Link>
+                          <span aria-hidden className="mx-1 hidden text-dim sm:inline">·</span>
+                          <Link href={`/products/${encodeURIComponent(r.productId)}`} className="text-primary hover:underline max-sm:flex max-sm:min-h-11 max-sm:items-center max-sm:justify-end">Product</Link>
                         </td>
                       </tr>
                     );

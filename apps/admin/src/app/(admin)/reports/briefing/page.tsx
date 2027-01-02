@@ -4,7 +4,7 @@ import { Page } from "../../../../components/page.tsx";
 import { LiveUpdates, ReportsFilterBar } from "./reports-filter.tsx";
 import { engineOrgFetch } from "../../../../lib/engine.ts";
 import type { MetricValue, MetricsResponse } from "../../../../lib/engine-types.ts";
-import { formatDateShort, formatDateTime, formatMoney } from "../../../../lib/format.ts";
+import { formatDateTime, formatInt, formatMoney } from "../../../../lib/format.ts";
 import { requireServerSession } from "../../../../lib/principal.ts";
 import { getShopTimezone } from "../../../../lib/shop-timezone.ts";
 
@@ -21,6 +21,13 @@ const RANGES = {
   "30d": { label: "Last 30 days", minutes: 30 * 24 * 60 },
   "90d": { label: "Last 90 days", minutes: 90 * 24 * 60 },
 };
+
+const QUALITY = {
+  ok: "Available",
+  count: "Count",
+  "low-sample": "Small sample",
+  "zero-denominator": "No denominator",
+} satisfies Record<MetricValue["state"], string>;
 
 function formatMetricLabel(name: string): string {
   const short = name.replace(/^site_traffic\//, "");
@@ -64,9 +71,11 @@ export default async function TrafficAndOrdersPage({
 
   const metrics = metricsRes.ok ? metricsRes.data.metrics : [];
   const operations = metricsRes.ok ? metricsRes.data.operations : null;
+  const currency = operations?.currency;
+  const end = formatDateTime(to.toISOString(), timeZone);
   const subtitle = live
-    ? `${range.label} · Updated ${formatDateTime(to.toISOString(), timeZone)}`
-    : `${formatDateShort(from.toISOString(), timeZone)} – ${formatDateShort(to.toISOString(), timeZone)}`;
+    ? `${range.label} · Ending ${end}`
+    : `${range.label} · ${formatDateTime(from.toISOString(), timeZone)} to ${end}`;
 
   return (
     <Page
@@ -88,20 +97,24 @@ export default async function TrafficAndOrdersPage({
 
       {!metricsRes.ok && (
         <div role="alert" className="banner banner-err">
-          Could not load traffic metrics: {metricsRes.error}
+          Could not load traffic and orders. {metricsRes.error}
         </div>
+      )}
+
+      {metricsRes.ok && !operations && (
+        <p role="status" className="banner banner-warn">Order totals are unavailable for this window.</p>
       )}
 
       {operations && (
         <div className="grid gap-4 sm:grid-cols-3">
-          <StatCard label="Orders placed" value={String(operations.orders)} href="/orders" />
-          <StatCard label="Revenue" hint={`After refunds · ${operations.currency}`} value={formatMoney(operations.revenueMinor, operations.currency)} />
-          <StatCard label="Total refunded" value={formatMoney(operations.refundedMinor, operations.currency)} />
+          <StatCard label="Orders placed" value={formatInt(operations.orders)} href="/orders" />
+          <StatCard label="Revenue" hint={currency ? `After refunds · ${currency}` : "Currency unavailable"} value={currency ? formatMoney(operations.revenueMinor, currency) : "—"} />
+          <StatCard label="Total refunded" value={currency ? formatMoney(operations.refundedMinor, currency) : "—"} />
         </div>
       )}
 
       {metricsRes.ok && <Card
-        title="Site traffic & funnel metrics"
+        title="Site traffic and conversion"
         description="Sessions and visitors are counted once per UTC day. Rates based on small samples are flagged."
       >
         {metrics.length === 0 ? (
@@ -111,33 +124,34 @@ export default async function TrafficAndOrdersPage({
           />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-sm">
+            <table aria-label="Traffic and conversion" className="w-full border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-line text-xs text-muted">
+                <tr className="border-b border-line text-xs text-muted [&_th]:font-normal">
                   <th className="pb-2 pr-4">Metric</th>
                   <th className="pb-2 pr-4 text-right">Value</th>
-                  <th className="pb-2 pr-4 text-right">Numerator / Denominator</th>
+                  <th className="pb-2 pr-4 text-right">Sample</th>
                   <th className="pb-2 text-right">Quality</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
                 {metrics.map((m) => (
                   <tr key={m.metric}>
-                    <td className="py-2.5 pr-4">
-                      <p className="font-medium text-fg">{formatMetricLabel(m.metric)}</p>
-                      <p className="font-mono text-xs text-muted">{m.metric}</p>
-                    </td>
+                    <th scope="row" className="py-2.5 pr-4 text-left font-medium text-fg">
+                      {formatMetricLabel(m.metric)}
+                    </th>
                     <td className="py-2.5 pr-4 text-right tabular-nums font-semibold text-fg">
                       {formatMetricValue(m)}
                     </td>
-                    <td className="py-2.5 pr-4 text-right tabular-nums text-xs text-muted">
-                      {m.denominator !== null ? `${m.numerator ?? 0} / ${m.denominator}` : `${m.numerator ?? 0}`}
+                    <td className="py-2.5 pr-4 text-right tabular-nums text-muted">
+                      {m.numerator?.toLocaleString("en-US") ?? "—"}
+                      {m.denominator !== null && ` of ${m.denominator.toLocaleString("en-US")}`}
                     </td>
                     <td className="py-2.5 text-right">
                       <StatusBadge
-                        label={m.state}
+                        label={m.value === null && m.state === "ok" ? "Unavailable" : QUALITY[m.state]}
+                        capitalize={false}
                         tone={
-                          m.state === "ok" || m.state === "count"
+                          m.value !== null && (m.state === "ok" || m.state === "count")
                             ? "success"
                             : m.state === "low-sample"
                               ? "warning"

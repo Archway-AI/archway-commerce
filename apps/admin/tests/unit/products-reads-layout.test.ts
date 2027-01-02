@@ -103,9 +103,9 @@ describe("AdminGroupLayout uncapped Orders badge", () => {
     expect(element.props.consoleStoreId).toBe("store_shadow_1");
   });
 
-  it("omits the Orders sidebar badge when openUnfulfilledCount is zero", async () => {
+  it("forwards a known Orders count of zero, so the menu does not show it as still loading", async () => {
     openUnfulfilledCount = 0;
     const element = await AdminGroupLayout({ children: null });
-    expect(element.props.openOrdersCount).toBeUndefined();
+    expect(element.props.openOrdersCount).toBe(0);
   });
 });

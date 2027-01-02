@@ -40,7 +40,7 @@ export function BackupsPanel({ view }: { view: BackupsView }) {
           <Field id="backup-retention" label="Retention days" help="Kept for 7 to 365 days, then removed." error={daysError}><TextInput id="backup-retention" type="number" value={days} onChange={setDays} error={daysError} /></Field>
         </fieldset>
         <p className="text-xs text-muted">
-          {view.schedule.enabled && view.schedule.nextRunAt ? `Next backup ${formatDateTime(view.schedule.nextRunAt)}.` : "Scheduled backups are off."}
+          {!view.schedule.enabled ? "Scheduled backups are off." : view.schedule.nextRunAt ? `Next backup ${formatDateTime(view.schedule.nextRunAt)}.` : "Next backup time unavailable."}
           {view.schedule.lastRunAt ? ` Last scheduled backup ${formatDateTime(view.schedule.lastRunAt)}.` : ""}
         </p>
         <div className="flex flex-wrap gap-2">

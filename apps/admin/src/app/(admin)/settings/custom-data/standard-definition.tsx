@@ -59,7 +59,7 @@ export function StandardDefinition({ definition, owner, readOnly, write }: {
             );
           })}
         </dl>
-        <p className="text-xs text-muted">The standard definition sets the name, description, type and rules for all {owner.plural.toLowerCase()}.</p>
+        <p className="text-[13px] text-muted">The standard definition sets the name, description, type and rules for all {owner.plural.toLowerCase()}.</p>
       </SectionCard>
       {unavailable ? (
         <div role="status" className="banner banner-info">

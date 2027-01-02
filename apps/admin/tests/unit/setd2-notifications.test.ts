@@ -22,7 +22,7 @@ describe("Customer notification groups", () => {
       "Draft order invoice": "draft_orders/update",
       "Shipping confirmation": "fulfillments/create",
       "Order invoice": "orders/edited",
-      "Order status link": null,
+      "Order status link": "orders/link_sent",
       "Order edited": "orders/edited",
       "Order canceled": "orders/cancelled",
       "Order refund": "refunds/create",
@@ -30,7 +30,7 @@ describe("Customer notification groups", () => {
       "Payment receipt": "orders/paid",
       "Pending payment succeeded": "orders/paid",
       "Pending payment failed": "orders/cancelled",
-      "Payment reminder": null,
+      "Payment reminder": "orders/payment_reminder",
       "Shipping update": "fulfillments/update",
       "Out for delivery": "fulfillments/update",
       "Delivered": "fulfillments/update",
@@ -46,17 +46,17 @@ describe("Customer notification groups", () => {
       "Return label": "shipping_labels/return_purchased",
       "Exchange created": "returns/approve",
       "New gift card": "gift_cards/create",
-      "Gift card receipt": null,
+      "Gift card receipt": "gift_cards/receipt",
       "Store credit issued": "store_credit/credit",
       "Back in stock": "back_in_stock/notify",
       "Customer account invite": "customer_invites/create",
       "Customer account welcome": "customers/enable",
       "Customer password reset": null,
-      "Email change confirmation": null,
-      "Marketing confirmation": null,
-      "Contact customer": null,
+      "Email change confirmation": "customers/email_changed",
+      "Marketing confirmation": "customers/marketing_confirmed",
+      "Contact customer": "customers/contacted",
       "Add a payment method": null,
-      "Update a payment method": null,
+      "Update a payment method": "customer_payment_methods/update_requested",
       "Restore a payment method": null,
       "Abandoned checkout": "checkouts/abandoned",
     });
@@ -71,7 +71,7 @@ describe("Customer notification groups", () => {
 
   it("only names topics the engine sends emails for", () => {
     const source = engineSource("email/topics.ts");
-    const engineTopics = [...listed(source, "EMAIL_TOPICS"), ...listed(source, "DISPATCHED_TOPICS")];
+    const engineTopics = [...listed(source, "EMAIL_TOPICS"), ...listed(source, "DISPATCHED_TOPICS"), ...listed(source, "TRIGGERED_TOPICS")];
     expect(engineTopics.length).toBeGreaterThan(5);
     expect(engineTopics).toContain("checkouts/payment_failed");
     for (const g of CUSTOMER_NOTIFICATION_GROUPS) for (const r of g.rows) if (r.topic !== null) expect(engineTopics).toContain(r.topic);

@@ -70,6 +70,7 @@ export function NotificationEditor({
 
   const [busy, setBusy] = useState<"save" | "revert" | "test" | null>(null);
   const [confirmRevert, setConfirmRevert] = useState(false);
+  const [versionToLoad, setVersionToLoad] = useState<NotificationVersion | null>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
 
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
@@ -239,11 +240,21 @@ export function NotificationEditor({
   }
 
   function loadVersionIntoDraft(v: NotificationVersion) {
-    setSubject(v.subject ?? saved.defaultSubject);
-    if (editable) setBody(v.body ?? saved.defaultBody);
-    if (saved.canDisable) setEnabled(v.enabled);
-    setCopy(copyDraft(v.copy));
-    setFeedback({ kind: "ok", message: "Loaded past version into the editor. Save to apply it." });
+    const next = {
+      subject: v.subject ?? saved.defaultSubject,
+      body: editable ? v.body ?? saved.defaultBody : body,
+      enabled: saved.canDisable ? v.enabled : enabled,
+    };
+    const nextCopy = copyDraft(v.copy);
+    const changed = hasUnsavedChanges(saved, next) || JSON.stringify(nextCopy) !== JSON.stringify(copyDraft(saved.copy));
+    setSubject(next.subject);
+    if (editable) setBody(next.body);
+    if (saved.canDisable) setEnabled(next.enabled);
+    setCopy(nextCopy);
+    setFeedback({
+      kind: "ok",
+      message: changed ? "Loaded past version into the editor. Save to apply it." : "The editor matches the saved template.",
+    });
   }
 
   const renderedPreview = preview?.ok ? preview : preview?.fallback ?? null;
@@ -334,6 +345,22 @@ export function NotificationEditor({
         busy={busy !== null}
         onConfirm={handleRevert}
       />
+      {versionToLoad && versions.includes(versionToLoad) && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => { if (!open) setVersionToLoad(null); }}
+          title="Replace unsaved changes?"
+          description={`Loading version ${versionToLoad.version} of ${saved.title} will discard your unsaved edits. The saved template will stay unchanged until you save.`}
+          confirmLabel="Replace unsaved edits"
+          danger
+          busy={busy !== null}
+          onConfirm={() => {
+            if (busy !== null) return;
+            setVersionToLoad(null);
+            loadVersionIntoDraft(versionToLoad);
+          }}
+        />
+      )}
 
       {/* Feedback banners (plain language) */}
       {feedback?.kind === "ok" && (
@@ -603,7 +630,7 @@ export function NotificationEditor({
                     <button
                       type="button"
                       disabled={busy !== null}
-                      onClick={() => loadVersionIntoDraft(v)}
+                      onClick={() => dirty ? setVersionToLoad(v) : loadVersionIntoDraft(v)}
                       className="rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
                     >
                       Load into editor

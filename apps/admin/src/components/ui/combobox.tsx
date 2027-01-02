@@ -1,12 +1,12 @@
 "use client";
 
 import { useId, useMemo, useState } from "react";
-import { Check, ChevronsUpDown, Plus, Search, X } from "lucide-react";
+import { Check, ChevronDown, Plus, Search, X } from "lucide-react";
 import { cn } from "../../lib/cn.ts";
 import { Badge } from "./badge.tsx";
 import { Popover, PopoverContent, PopoverTrigger } from "./popover.tsx";
 
-export type ComboboxOption = { value: string; label: string; hint?: string | undefined };
+export type ComboboxOption = { leading?: React.ReactNode; value: string; label: string; hint?: string | undefined };
 
 function optionLabel(wrap: boolean) {
   return wrap ? "min-w-0 whitespace-normal wrap-anywhere" : "min-w-0 truncate";
@@ -85,15 +85,15 @@ export function Combobox({
           aria-label={ariaLabel}
           disabled={disabled}
           className={cn(
-            "flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-left text-[13px] text-fg transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
-            wrapLabels && "h-auto min-h-8",
+            "flex h-9 max-sm:min-h-11 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-left text-sm text-fg transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
+            wrapLabels && "h-auto min-h-9",
             className,
           )}
         >
           <span className={cn(optionLabel(wrapLabels), !currentLabel && "text-dim")}>
             {currentLabel || placeholder}
           </span>
-          <ChevronsUpDown className="size-3.5 shrink-0 text-muted" aria-hidden />
+          <ChevronDown className="size-3.5 shrink-0 text-muted" aria-hidden />
         </button>
       </PopoverTrigger>
       <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-[220px] p-1.5" align="start">
@@ -139,7 +139,8 @@ export function Combobox({
                   active && "bg-surface-strong font-medium",
                 )}
               >
-                <span className={optionLabel(wrapLabels)}>
+                {opt.leading}
+                <span className={cn("flex-1", optionLabel(wrapLabels))}>
                   {opt.label}
                   {opt.hint && <span className="ml-1.5 text-xs text-muted">{opt.hint}</span>}
                 </span>
@@ -216,12 +217,12 @@ export function MultiCombobox({
             aria-controls={multiListId}
             aria-label={ariaLabel}
             disabled={disabled}
-            className="flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-left text-[13px] text-fg transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+            className="flex h-9 max-sm:min-h-11 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-bg px-2.5 py-1 text-left text-sm text-fg transition-colors outline-none focus-visible:border-fg focus-visible:ring-2 focus-visible:ring-focus/25 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
           >
             <span className="truncate text-dim">
               {values.length > 0 ? `${values.length} selected` : placeholder}
             </span>
-            <ChevronsUpDown className="size-3.5 shrink-0 text-muted" aria-hidden />
+            <ChevronDown className="size-3.5 shrink-0 text-muted" aria-hidden />
           </button>
         </PopoverTrigger>
         <PopoverContent className="w-[var(--radix-popover-trigger-width)] min-w-[220px] p-1.5" align="start">

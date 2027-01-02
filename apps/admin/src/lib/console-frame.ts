@@ -40,12 +40,16 @@ export function useConsoleFrame(sessionKey: string | null): ConsoleFrameState {
   useEffect(() => {
     if (!sessionKey) return;
     const controller = new AbortController();
+    // The server gives Console two seconds. Also bound the trip to the server and the response body.
+    const deadline = setTimeout(() => controller.abort(), 5_000);
     let current = true;
     void loadConsoleFrame(controller.signal).then((next) => {
+      clearTimeout(deadline);
       if (current) setRead({ key: sessionKey, state: next });
     });
     return () => {
       current = false;
+      clearTimeout(deadline);
       controller.abort();
     };
   }, [sessionKey]);

@@ -120,12 +120,12 @@ describe("Wave UX-1 pure helpers", () => {
       .flatMap((g) => g.items)
       .find((item) => item.id === "content");
     expect(contentNav?.children?.some((c) => c.href === "/content/metaobjects")).toBe(true);
-    expect(breadcrumbsForPath("/content/metaobjects").map((c) => c.label)).toEqual(["Home", "Content", "Metaobjects"]);
+    expect(breadcrumbsForPath("/content/metaobjects").map((c) => c.label)).toEqual(["Home", "Content", "Content types"]);
     expect(breadcrumbsForPath("/settings/custom-data/metaobjects").map((c) => c.label)).toEqual([
       "Home",
       "Settings",
-      "Metafields and metaobjects",
-      "Metaobject definitions",
+      "Custom fields",
+      "Content types",
     ]);
   });
 });

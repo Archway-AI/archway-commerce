@@ -4,9 +4,10 @@ import { Page } from "../../../components/page.tsx";
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { FulfillmentBadge, PaymentBadge, PlainBadge } from "../../../components/badges.tsx";
+import { OrderMetrics } from "./order-metrics.tsx";
 import { MetricsStrip } from "../../../components/metrics-strip.tsx";
 import { engineOrgFetch } from "../../../lib/engine.ts";
-import type { OrderListResponse, OrderPeriodSummaryResponse } from "../../../lib/engine-types.ts";
+import type { ApprovalsListResponse, OrderListResponse, OrderPeriodSummaryResponse, OrderSummary, PaymentsCheckResponse } from "../../../lib/engine-types.ts";
 import { formatInt, formatMoney } from "../../../lib/format.ts";
 import { HOME_RANGES, buildTrailingDailySpark, dayInZone, resolveRange } from "../../../lib/home-range.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
@@ -24,6 +25,23 @@ const FULFILLMENT = ["unfulfilled", "partial", "fulfilled"] as const;
 const STATUS = [["open", "Open"], ["closed", "Archived"], ["cancelled", "Canceled"]] as const;
 const label = (s: string) => s.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 const RANGES = Object.entries(HOME_RANGES).map(([key, v]) => ({ key, label: v.label }));
+
+function orderCue(order: OrderSummary) {
+  if (order.status === "cancelled") return "Cancelled";
+  if (order.attentionReason) return "Needs attention";
+  if (order.riskLevel === "HIGH" || order.riskLevel === "MEDIUM") return "Review risk";
+  if (order.status === "closed") return "Archived";
+  if (order.financialStatus === "pending") return "Check payment";
+  if (order.financialStatus === "partially_paid") return "Partially paid";
+  if (order.financialStatus === "authorized") return "Authorized";
+  if (order.financialStatus === "refunded") return "Refunded";
+  if (order.financialStatus === "partially_refunded") return "Partly refunded";
+  if (order.financialStatus === "voided") return "Voided";
+  if (order.fulfillmentStatus === "fulfilled") return "Fulfilled";
+  if (order.fulfillmentStatus === "partial") return "Partly fulfilled";
+  if (order.fulfillmentStatus === "unfulfilled") return "Unfulfilled";
+  return null;
+}
 
 export default async function OrdersPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const session = await requireServerSession();
@@ -49,10 +67,24 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       .then((summaryRes) => ({ timeZone, range, summaryRes }));
   });
 
-  const [res, { timeZone, range, summaryRes }, views] = await Promise.all([
-    engineOrgFetch<OrderListResponse>(session, `/orders?${query.toString()}`),
+  const list = engineOrgFetch<OrderListResponse>(session, `/orders?${query.toString()}`);
+  const tasks = list.then(async result => {
+    if (!result.ok || result.data.orders.length === 0) return null;
+    const { role, scopes } = session.principal;
+    const [approvals, approvalCount, payments] = await Promise.all([
+      engineOrgFetch<ApprovalsListResponse>(session, "/approvals?status=pending"),
+      engineOrgFetch<{ count: number }>(session, "/approvals/count?status=pending"),
+      role === "owner" || scopes?.includes("finance")
+        ? engineOrgFetch<PaymentsCheckResponse>(session, "/payments-check?first=1")
+        : null,
+    ]);
+    return { approvals, approvalCount, payments };
+  });
+  const [res, { timeZone, range, summaryRes }, views, orderTasks] = await Promise.all([
+    list,
     summaryPromise,
     savedViewsFor(session, "orders"),
+    tasks,
   ]);
 
   const orders = res.ok ? res.data.orders : [];
@@ -64,10 +96,14 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
     sort: { order: o.number, date: o.created, customer: o.customerName ?? o.email, total: Number(o.totals.totalMinor) },
     cells: {
       order: (
-        <span className="inline-flex items-center gap-2 whitespace-nowrap">
-          <RowLink href={`/orders/${o.number}`}>#{o.number}</RowLink>
-          {o.hold && !o.hold.resolution && <PlainBadge label="Held" tone="warning" />}
-        </span>
+        <RowLink href={`/orders/${o.number}`}>
+          <span className="inline-flex items-center gap-2 whitespace-nowrap max-sm:min-h-11 max-sm:flex-col max-sm:items-start max-sm:justify-center max-sm:gap-0.5">
+            <span>#{o.number}</span>
+            {o.hold && !o.hold.resolution ? <PlainBadge label="Held" tone="warning" /> : (
+              <span className="text-[13px] font-normal text-muted">{orderCue(o)}</span>
+            )}
+          </span>
+        </RowLink>
       ),
       date: <span className="whitespace-nowrap">{relativeDate(o.created, now, timeZone)}</span>,
       customer: (
@@ -85,7 +121,9 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       fulfillment: <FulfillmentBadge status={o.fulfillmentStatus} />,
       items: (
         <span className="whitespace-nowrap tabular-nums">
-          {formatInt(o.itemCount ?? o.lineCount)} {(o.itemCount ?? o.lineCount) === 1 ? "item" : "items"}
+          {o.itemCount == null
+            ? `${formatInt(o.lineCount)} ${o.lineCount === 1 ? "line" : "lines"}`
+            : `${formatInt(o.itemCount)} ${o.itemCount === 1 ? "item" : "items"}`}
         </span>
       ),
       delivery: o.shippingMethodTitle ? (
@@ -130,6 +168,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
       ]}
       primary={{ label: "Create order", action: "cm.draft_order.create", href: "/drafts/new" }}
     >
+      {orderTasks && <OrderMetrics summary={summary} range={range.label} {...orderTasks} />}
       <MetricsStrip range={range.key} ranges={RANGES} basePath="/orders" params={params} metrics={metrics} />
       <IndexTable
         key={tableScope}
@@ -139,14 +178,14 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
         defaultSort="date_desc"
         columns={[
           { key: "order", label: "Order", sortable: true },
-          { key: "date", label: "Date", sortable: true },
-          { key: "customer", label: "Customer", sortable: true },
-          { key: "channel", label: "Channel" },
           { key: "total", label: "Total", align: "right", sortable: true },
+          { key: "customer", label: "Customer", sortable: true },
+          { key: "date", label: "Date", sortable: true },
           { key: "payment", label: "Payment status" },
           { key: "fulfillment", label: "Fulfillment status" },
           { key: "items", label: "Items" },
           { key: "delivery", label: "Delivery method" },
+          { key: "channel", label: "Channel" },
           { key: "tags", label: "Tags" },
         ]}
         rows={rows}

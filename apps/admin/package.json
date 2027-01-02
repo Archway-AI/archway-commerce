@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "@archwayai/console-kit": "0.2.0",
-    "@archwayai/ui": "0.14.0",
+    "@archwayai/ui": "0.15.0",
     "@base-ui/react": "1.9.0",
     "@tiptap/extension-link": "^3.35.1",
     "@tiptap/extension-underline": "^3.35.1",

@@ -194,10 +194,11 @@ for (const width of [1440, 1280, 640]) {
       await expect(row).toContainText("Needs analytics consent");
       await expect(row).toContainText("Connected");
       const before = Number((await row.innerText()).match(/(\d+) events? in the last 7 days/)?.[1]);
-      const about = button(page, "About Pixels");
+      const about = button(page, "About Provider pixels");
       await about.press("Enter");
       await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
       await page.keyboard.press("Escape");
+      await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeHidden();
       const fx = loadFixture() as ReturnType<typeof loadFixture> & { storefrontToken: string };
       const events = [{ event_id: crypto.randomUUID(), name: "page_viewed", timestamp: new Date().toISOString() }];
       const send = (analytics: boolean) => request.post(`${ENGINE}/api/collect`, {
@@ -215,7 +216,10 @@ for (const width of [1440, 1280, 640]) {
       expect((await (await send(true)).json()).duplicates).toBe(1);
       await page.reload();
       await expect(row).toContainText(activity(before + 1));
-      await expect(page.getByText("page_viewed", { exact: true })).toBeVisible();
+      const browserEvents = page.getByRole("region", { name: "Browser events, last 7 days", exact: true });
+      await expect(browserEvents.getByRole("cell", { name: "Page viewed", exact: true })).toBeVisible();
+      await expect(browserEvents.getByText("page_viewed", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("region", { name: "Custom pixels", exact: true })).toContainText("Only an owner can add or change a pixel");
       await expect(page.getByRole("region", { name: "Custom pixels" }).getByRole("link", { name: "Add custom pixel" })).toBeVisible();
       await expect(row).toContainText("Last event");
       await about.click();
@@ -252,7 +256,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByRole("region", { name: "Order processing" })).toContainText("Order confirmation");
       await expect(exactLink(page, "Email templates")).toHaveAttribute("href", "/settings/notifications/templates");
       await exactLink(page, "Email templates").press("Enter");
-      const search = page.getByRole("searchbox", { name: "Search notifications" });
+      const search = page.getByRole("searchbox", { name: "Search email templates" });
       await search.fill("impossible result");
       await button(page, "Show all notifications").click();
       await expect(search).toHaveValue("");
@@ -382,14 +386,14 @@ for (const width of [1440, 1280, 640]) {
       await page.goto("/settings/custom-data");
       const products = page.getByRole("list", { name: "Metafield definitions" }).getByRole("link", { name: /^Products/ });
       await products.press("Enter");
-      await expect(title(page, "Product metafield definitions")).toBeVisible();
+      await expect(title(page, "Product fields")).toBeVisible();
       await exactLink(page, "Add definition").click();
       await page.getByLabel("List of values").check();
       await page.getByRole("combobox", { name: "Type", exact: true }).selectOption("multi_line_text_field");
       await expect(page.getByLabel("List of values")).toHaveCount(0);
       await expect(page.getByRole("switch", { name: /^Unique values/ })).toBeVisible();
       await exactLink(page, "Cancel").click();
-      await expect(title(page, "Product metafield definitions")).toBeVisible();
+      await expect(title(page, "Product fields")).toBeVisible();
       await page.goto("/settings/custom-data");
       await exactLink(page, "Add definition").click();
       const name = `Maker ${Date.now()}`;
@@ -425,7 +429,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(remove).toBeFocused();
       await remove.press("Enter");
       await button(page, "Delete").click();
-      await expect(title(page, "Metafields and metaobjects")).toBeVisible();
+      await expect(title(page, "Custom fields")).toBeVisible();
       await expect(row).toHaveCount(0);
     });
 
@@ -474,7 +478,7 @@ for (const width of [1440, 1280, 640]) {
       await link.click();
       await button(page, "Delete definition").click();
       await button(page, "Delete").click();
-      await expect(title(page, "Product metafield definitions")).toBeVisible();
+      await expect(title(page, "Product fields")).toBeVisible();
       await expect(row).toHaveCount(0);
     });
 

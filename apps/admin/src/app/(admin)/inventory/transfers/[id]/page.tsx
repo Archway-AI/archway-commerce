@@ -86,7 +86,7 @@ export default async function TransferPage({ params }: { params: Promise<{ id: s
         <section className={`${card} lg:col-span-2`}>
           <div className="flex items-center justify-between border-b border-line px-4 py-3">
             <h2 className="text-sm font-semibold text-fg">Items</h2>
-            <p className="text-xs text-muted">
+            <p className="text-[13px] text-muted">
               {shipped ? `${transfer.receivedQuantity} of ${plural(transfer.totalQuantity, "unit")} received` : plural(transfer.totalQuantity, "unit")}
             </p>
           </div>

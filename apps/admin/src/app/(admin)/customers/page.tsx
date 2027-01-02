@@ -1,16 +1,17 @@
+import { createHash } from "node:crypto";
 import type { Metadata } from "next";
 import { Page } from "../../../components/page.tsx";
 import { CsvImportDialogButton } from "../../../components/csv-import-dialog.tsx";
 import { ExportDialogButton } from "../../../components/export-dialog.tsx";
 import { IndexTable, type IndexRow } from "../../../components/index-table.tsx";
 import { PlainBadge } from "../../../components/badges.tsx";
-import { formatInt, formatMoney } from "../../../lib/format.ts";
+import { formatInt, supportedCurrencyCode } from "../../../lib/format.ts";
 import { pageHrefs } from "../../../lib/index-query.ts";
 import { RowLink, dash, flat } from "../../../lib/list-page.tsx";
 import { requireServerSession } from "../../../lib/principal.ts";
 import { loadList, pagingQuery } from "../../../lib/reads.ts";
 import { savedViewsFor } from "../../../lib/views.ts";
-import { fullName, locationOf, type EngineCustomer } from "./customer-data.ts";
+import { customerAmount, customerMinor, fullName, locationOf, type EngineCustomer } from "./customer-data.ts";
 
 export const metadata: Metadata = { title: "Customers" };
 export const dynamic = "force-dynamic";
@@ -31,34 +32,47 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
     })),
     savedViewsFor(session, "customers"),
   ]);
-  const countOf = (c: EngineCustomer) => c.ordersCount ?? 0;
+  const orderFilter = params.orders?.trim();
+  const invalidFilter = Boolean(orderFilter) && !ORDER_COUNTS.some(option => option.value === orderFilter);
+  const countOf = (c: EngineCustomer) =>
+    typeof c.ordersCount === "number" && Number.isSafeInteger(c.ordersCount) && c.ordersCount >= 0 ? c.ordersCount : null;
+  const items = loaded.items.filter(c => {
+    if (!orderFilter) return true;
+    const count = countOf(c);
+    return !invalidFilter && count !== null && (orderFilter === "2" ? count >= 2 : count === Number(orderFilter));
+  });
 
-  let items = loaded.items;
-  if (params.orders === "0") items = items.filter((c) => countOf(c) === 0);
-  if (params.orders === "1") items = items.filter((c) => countOf(c) === 1);
-  if (params.orders === "2") items = items.filter((c) => countOf(c) >= 2);
-
-  const rows: IndexRow[] = items.map((c) => {
+  const { principal } = session;
+  const currency = supportedCurrencyCode(principal.currency);
+  // IndexTable sorts this page by number. Rank exact minor units before crossing the client boundary.
+  const amounts = items.map(c => customerMinor(c.totalSpentMinor));
+  const ranked = amounts.filter(n => n !== null).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  const rows: IndexRow[] = items.map((c, index) => {
     const name = fullName(c);
     const location = locationOf(c.defaultAddress ?? null, c);
-    const orders = c.ordersCount ?? 0;
-    const spent = c.totalSpentMinor ?? "0";
-    const currency = c.currency ?? session.principal.currency;
+    const orders = countOf(c);
+    const spent = amounts[index] ?? null;
     return {
       id: c.id,
       label: name,
-      sort: { name, orders, spent: Number(spent) },
+      sort: { name, ...(orders === null ? {} : { orders }), ...(!currency || spent === null ? {} : { spent: ranked.indexOf(spent) }) },
       cells: {
         name: <RowLink href={`/customers/${c.id}`}>{name}</RowLink>,
         subscription: c.acceptsMarketing === undefined ? dash : <PlainBadge label={c.acceptsMarketing ? "Subscribed" : "Not subscribed"} tone={c.acceptsMarketing ? "success" : "neutral"} />,
         location: location || dash,
-        orders: <span className="tabular-nums">{formatInt(orders)}</span>,
-        spent: <span className="tabular-nums">{formatMoney(spent, currency)}</span>,
+        orders: <span className="tabular-nums">{orders === null ? "Unavailable" : formatInt(orders)}</span>,
+        spent: <span className="tabular-nums">{customerAmount(spent, currency)}</span>,
         tags: c.tags && c.tags.length > 0 ? c.tags.join(", ") : dash,
       },
     };
   });
   const { prevHref, nextHref } = pageHrefs("/customers", params, loaded.nextCursor);
+
+  // Keep the result through row refreshes. A different operator, access scope or query starts fresh.
+  const selectionScope = createHash("sha256").update(JSON.stringify([
+    principal.orgId, principal.consoleStoreId, principal.id, principal.role, principal.scopes,
+    Object.keys(params).sort().map(key => [key, params[key]]),
+  ])).digest("hex");
 
   return (
     <Page
@@ -81,8 +95,17 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
         />,
       ]}
     >
+      {!loaded.error && orderFilter && (
+        <p role="status" className="mb-3 text-sm text-muted">
+          {invalidFilter ? "Choose a valid number of orders." : (
+            <>The order count filter and selection apply to this page only. Exports ignore this filter.
+              {loaded.items.some(c => countOf(c) === null) && " Customers with unavailable order counts are excluded."}
+            </>
+          )}
+        </p>
+      )}
       <IndexTable
-        key={params.orders ?? ""}
+        key={selectionScope}
         resource="customers"
         staffId={session.principal.id}
         columns={[
@@ -90,7 +113,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
           { key: "subscription", label: "Email subscription" },
           { key: "location", label: "Location" },
           { key: "orders", label: "Orders", align: "right", sortable: true },
-          { key: "spent", label: "Amount spent", align: "right", sortable: true },
+          { key: "spent", label: "Net amount spent", align: "right", sortable: true },
           { key: "tags", label: "Tags", defaultHidden: true },
         ]}
         rows={rows}
@@ -102,7 +125,7 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
         params={params}
         views={views}
         availableTags={[...new Set(items.flatMap((c) => c.tags ?? []))]}
-        selectAllConfig={params.orders ? undefined : {
+        selectAllConfig={orderFilter ? undefined : {
           listPath: "/customers",
           responseKey: "customers",
           query: {
@@ -157,7 +180,11 @@ export default async function CustomersPage({ searchParams }: { searchParams: Pr
         ]}
         prevHref={prevHref}
         nextHref={nextHref}
-        empty={{ icon: "customers", text: "Customers appear here after their first order." }}
+        empty={{
+          icon: "customers",
+          text: "Customers appear here after their first order.",
+          filteredText: orderFilter ? "No customers match on this page." : undefined,
+        }}
         searchPlaceholder="Search customers"
         error={loaded.error}
       />

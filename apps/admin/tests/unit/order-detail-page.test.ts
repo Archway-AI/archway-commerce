@@ -41,9 +41,16 @@ let metafieldError: number | null = null;
 let orderAttributes: Attribute[] = [];
 let source: "shopify" | null = null;
 let orderStatus: "open" | "cancelled" = "open";
+let summary: Record<string, unknown> = {};
+let details: Record<string, unknown> = {};
+let scheduleError: number | null = null;
 
 vi.mock("../../src/lib/engine.ts", () => ({
   engineOrgFetch: vi.fn(async (_s: unknown, path: string) => {
+    if (path === "/orders/ord-1/payment-schedules") {
+      if (scheduleError) return { ok: false, status: scheduleError, error: "Private schedule error" };
+      return { ok: true, status: 200, data: { schedules: [], currency: "USD", remainingBalanceMinor: "1000" } };
+    }
     if (path === "/orders/ord-1/fulfillments?includeEvents=true") return { ok: true, status: 200, data: { fulfillments } };
     if (path === "/fulfillment-services") return { ok: true, status: 200, data: { fulfillmentServices: [] } };
     if (path === "/fulfillments/f3/events") return { ok: true, status: 200, data: { events: [{ ...event, id: "legacy" }] } };
@@ -69,9 +76,11 @@ vi.mock("../../src/lib/engine.ts", () => ({
             shippingAddress: address, billingAddress: { ...address, provinceCode: null, phone: null }, shippingMethod: null, version: 3, source,
             totals: { subtotalMinor: "2000", discountMinor: "0", shippingMinor: "0", taxMinor: "0", totalMinor: "2000", capturedMinor: "2000", refundedMinor: "0" },
             stripe: { checkoutSessionId: null, paymentIntentId: null, chargeId: null },
+            ...summary,
           },
           lines,
           discounts: [], paymentTransactions: [], refunds: [], customer: { id: "cus-1", firstName: "Ada", lastName: "Lovelace", email, legacyId: "1", phone: null, acceptsMarketing: true, created: "2026-12-01T12:00:00Z" }, edits: [], fulfillments,
+          ...details,
         },
       };
     }
@@ -349,5 +358,128 @@ describe("order page, a cancelled order", () => {
     expect(out).toContain(">Unfulfilled<");
     expect(out).toContain("Mark as fulfilled");
     expect(out).not.toContain(">Cancelled<");
+  });
+});
+
+describe("Existing order warnings and phone navigation", () => {
+  const edit = { changes: [], created: "2026-12-09T00:00:00Z", balanceMinor: "-350", by: "Store owner" };
+
+  beforeEach(() => {
+    vi.mocked(engineOrgFetch).mockClear();
+    lines = [line()];
+    fulfillments = [];
+    orderStatus = "open";
+    source = null;
+  });
+  afterEach(() => { summary = {}; details = {}; scheduleError = null; });
+
+  it("keeps shipping and taxes on the same basis as the original and edited totals", async () => {
+    summary = { currentTotalMinor: "2250", currentShippingMinor: "200", currentTaxMinor: "50" };
+    details = { edits: [edit] };
+    const out = await render();
+    expect(out).toContain("Original shipping");
+    expect(out).toContain("Original taxes</dt><dd>$0.00");
+    expect(out).toContain("Original total</dt><dd>$20.00");
+    expect(out).toContain("Shipping after edits</dt><dd>$2.00");
+    expect(out).toContain("Taxes after edits</dt><dd>$0.50");
+    expect(out).toContain("Current order total</dt><dd>$22.50");
+    expect(out).toContain("Paid</dt><dd>$20.00");
+  });
+
+  it("does not infer an order total from an edit balance or a pending refund", async () => {
+    summary = { amountRefundableByEditMinor: "350", currentShippingMinor: "0" };
+    details = { edits: [edit] };
+    const out = await render();
+    expect(out).toContain("Original total</dt><dd>$20.00");
+    expect(out).toContain("Current order total</dt><dd>Unavailable");
+    expect(out).toContain("Amount to refund: $3.50");
+    expect(out).not.toContain("Current order total</dt><dd>$16.50");
+  });
+
+  it("shows a fully refunded item with a zero current total in yen", async () => {
+    summary = { currency: "JPY", currentTotalMinor: "0", totals: {
+      subtotalMinor: "2000", discountMinor: "0", shippingMinor: "0", taxMinor: "0",
+      totalMinor: "2000", capturedMinor: "2000", refundedMinor: "2000",
+    } };
+    const out = await render();
+    expect(out).toContain("Original total</dt><dd>¥2,000");
+    expect(out).toContain("Current order total</dt><dd>¥0");
+    expect(out).toContain("Net payment</dt><dd>¥0");
+    expect(out).not.toContain("¥0.00");
+  });
+
+  it("leaves the total supplied on a historical import intact without rebuilding it from the visible charges", async () => {
+    source = "shopify";
+    summary = { totals: {
+      subtotalMinor: "2000", discountMinor: "0", shippingMinor: "0", taxMinor: "0",
+      totalMinor: "2099", capturedMinor: "2099", refundedMinor: "0",
+    } };
+    const out = await render();
+    expect(out).toContain("Total</dt><dd>$20.99");
+    expect(out).not.toContain("Current order total");
+    expect(out).toContain("This imported order is read-only.");
+  });
+
+  it("makes the edit balance visible before items and keeps local payment, history and customer destinations", async () => {
+    summary = { amountRefundableByEditMinor: "350" };
+    details = { edits: [edit] };
+    const out = await render();
+    expect(out).toContain("Refund due from edit.");
+    expect(out.indexOf("Refund due from edit.")).toBeLessThan(out.indexOf(">Tee<"));
+    expect(out).toContain("Amount to refund: $3.50");
+    for (const anchor of ["order-payment", "order-history", "order-customer"]) {
+      expect(out.split(`href="#${anchor}"`)).toHaveLength(2);
+      expect(out.split(`id="${anchor}"`)).toHaveLength(2);
+    }
+    expect(out).toContain('aria-label="Order details"');
+    expect(out).toContain("min-h-11");
+    expect(vi.mocked(engineOrgFetch).mock.calls.map(([, path]) => path)).not.toContain("/orders/ord-1/payment-schedules");
+  });
+
+  it("puts an unsettled refund ahead of an edit balance and preserves the existing pending figure", async () => {
+    summary = { amountRefundableByEditMinor: "350" };
+    details = { edits: [edit], refunds: [{ status: "pending", amountMinor: "125", created: "2026-12-10T00:00:00Z" }] };
+    const out = await render();
+    expect(out).toContain("Check whether it settles");
+    expect(out).not.toContain("Refund due from edit.");
+    expect(out).toContain("Not settled yet, and not counted as refunded");
+    expect(out).toContain("-$1.25");
+    expect(out).not.toContain("send it back");
+  });
+
+  it.each([401, 403, 503])("limits schedule warnings to eligible readers after HTTP %i", async status => {
+    summary = { financialStatus: "partially_paid" };
+    scheduleError = status;
+    const out = await render();
+    expect(out.includes("Payment schedule unavailable.")).toBe(status === 503);
+    expect(out).not.toContain("Private schedule error");
+    expect(vi.mocked(engineOrgFetch).mock.calls.filter(([, path]) => path.endsWith("/payment-schedules"))).toHaveLength(1);
+  });
+
+  it("preserves the existing part-paid schedule and amount when available", async () => {
+    summary = { financialStatus: "partially_paid" };
+    const out = await render();
+    expect(out).not.toContain("Payment schedule unavailable.");
+    expect(out).toContain('data-testid="remaining-balance">$10.00');
+  });
+
+  it("shows the engine restriction even when no return link is offered", async () => {
+    details = { fence: { edits: null, unitRefunds: "Refund an amount instead." } };
+    const out = await render();
+    expect(out).toContain("Item refunds and returns unavailable. Refund an amount instead.");
+    expect(out).not.toContain('href="/orders/ord-1/return"');
+    expect(out).toContain('href="/orders/ord-1/refund"');
+  });
+
+  it("combines the same tax review reason and keeps imported orders read-only", async () => {
+    details = { edits: [edit], fence: { edits: "Tax review required.", unitRefunds: "Tax review required." } };
+    const out = await render();
+    expect(out).toContain("Tax review needed.");
+    expect(out).toContain("Editing, item refunds and returns are unavailable");
+    summary = { source: "shopify", amountRefundableByEditMinor: "350" };
+    const imported = await render();
+    expect(imported).toContain("This imported order is read-only.");
+    expect(imported).not.toContain("Refund due from edit.");
+    expect(imported).not.toContain('href="/orders/ord-1/refund"');
   });
 });

@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { dangerButton, inputClass, NoticeBanner, Pill, primaryButton, secondaryButton, SectionCard } from "../../../../components/settings-screen.tsx";
+import { NativeSelect } from "../../../../components/ui/native-select.tsx";
 import { useSettingsWrite } from "../../../../components/use-settings-write.ts";
 import type { TaxModeResponse } from "../../../../lib/engine-types.ts";
 import type { SettingsRetry } from "../../../../lib/settings-write.ts";
@@ -16,7 +17,7 @@ type DraftRoutes = {
   shippingCountry: string;
 };
 
-function RuleFields({
+export function RoutingRuleFields({
   targets,
   draft,
   onDraftChange,
@@ -25,13 +26,13 @@ function RuleFields({
   onDraftChange: (patch: Partial<DraftRoutes>) => void;
 }) {
   return (
-    <div className="grid gap-3 text-xs sm:grid-cols-2">
+    <div className="grid gap-3 text-[13px] leading-[18px] sm:grid-cols-2">
       <label>Rule name<input className={inputClass} name="name" required maxLength={255} pattern=".*\S.*" /></label>
       <label>Priority (1–1000)<input className={inputClass} name="priority" required type="number" min={1} max={1000} /></label>
       {(["primary", "first", "second"] as const).map((key, i) => (
         <label key={key}>
           {["Primary merchant account", "First fallback", "Second fallback"][i]}
-          <select
+          <NativeSelect
             className={inputClass}
             name={key}
             required={i === 0}
@@ -42,14 +43,14 @@ function RuleFields({
             {targets.map((t) => (
               <option key={t.merchantAccountId} value={t.merchantAccountId}>{t.live ? "Live" : "Test"} · {t.paymentProvider} · {t.name} · {t.merchantAccountId}</option>
             ))}
-          </select>
+          </NativeSelect>
         </label>
       ))}
       <label>If the primary is inactive
-        <select className={inputClass} name="onInactiveTarget">
+        <NativeSelect className={inputClass} name="onInactiveTarget">
           <option value="skip_to_next">Try the next rule</option>
           <option value="refuse">Refuse checkout</option>
-        </select>
+        </NativeSelect>
       </label>
       <p className="text-muted sm:col-span-2">Rules created here apply to new checkout sessions. Leave a condition blank to match any value.</p>
       {checkoutConditions.map((key) => (
@@ -159,7 +160,7 @@ export function RoutingRules({
             setAcknowledged(false);
           }
         }}>
-          <fieldset disabled={busy}><RuleFields targets={targets} draft={draft} onDraftChange={updateDraft} /></fieldset>
+          <fieldset disabled={busy}><RoutingRuleFields targets={targets} draft={draft} onDraftChange={updateDraft} /></fieldset>
           <CompatibilityIssueList issues={draftValidation.issues} testId="routing-compatibility-alerts" />
           {draftValidation.requiresAcknowledgment && (
             <label className="flex items-start gap-2 rounded-[var(--radius-md)] border border-line bg-bg px-3 py-2 text-xs text-fg">

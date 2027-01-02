@@ -83,8 +83,8 @@ describe("Settings layout and navigation", () => {
     for (const gone of ["app/api/set2", "components/set2-ui", "lib/set2"]) expect(() => statSync(join(src, gone)), gone).toThrow();
   });
 
-  it("breadcrumbs name Payments, Domains, Customer events and custom data", () => {
-    const pages = { payments: "Payments", domains: "Domains", "customer-events": "Customer events", "custom-data": "Metafields and metaobjects" };
+  it("breadcrumbs name Payments, Domains, Events and pixels and Custom fields", () => {
+    const pages = { payments: "Payments", domains: "Domains", "customer-events": "Events and pixels", "custom-data": "Custom fields" };
     for (const [dir, title] of Object.entries(pages)) {
       expect(breadcrumbsForPath(`/settings/${dir}`).map((c) => c.label)).toEqual(["Home", "Settings", title]);
     }
@@ -101,11 +101,11 @@ describe("Staff navigation and access", () => {
     expect(read("archway/[page]/page.tsx")).toContain('href="/settings/migrate-from-shopify"');
   });
 
-  it("only Users and permissions and Finance stay an owner's", () => {
+  it("only Finance and its pages are in an owner's menu and not a plain staff member's", () => {
     const owner = new Set(hrefs("owner"));
     const staff = new Set(hrefs("staff"));
     // Finance needs an owner or a key with the finance scope (src/finance/routes.ts), so a plain staff key does not see it.
-    expect([...owner].filter((h) => !staff.has(h))).toEqual(["/finance", "/finance/payouts"]);
+    expect([...owner].filter((h) => !staff.has(h))).toEqual(["/finance", "/finance/payouts", "/finance/transactions", "/finance/disputes"]);
   });
 
   it("people enter Settings through the gear in the primary navigation", () => {

@@ -1,4 +1,4 @@
-// Test Custom data, Payments, Domains and Customer events with scripts/e2e-set2-engine.mjs.
+// Test Custom data, Payments, Domains and Events and pixels with scripts/e2e-set2-engine.mjs.
 // Writes through the screens, refusals shown in plain words, no secret in the page, and screenshots at 1440 and 390 px.
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -33,12 +33,12 @@ async function shoot(page: Page, name: string) {
 
 test.describe.configure({ mode: "serial" });
 
-test.describe("Custom data, Payments, Domains and Customer events", () => {
+test.describe("Custom data, Payments, Domains and Events and pixels", () => {
   test("Settings links to the four areas", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings");
     const nav = page.getByRole("navigation", { name: "Settings", exact: true });
-    for (const name of ["Payments", "Domains", "Customer events", "Metafields and metaobjects"]) {
+    for (const name of ["Payments", "Domains", "Events and pixels", "Custom fields"]) {
       await expect(nav.getByRole("link", { name, exact: true })).toBeVisible();
     }
     await shoot(page, "settings-index");
@@ -47,7 +47,7 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
   test("Custom data: the index counts definitions per resource", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/custom-data");
-    await expect(page.getByRole("heading", { name: "Metafields and metaobjects" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Custom fields" })).toBeVisible();
     const owners = page.getByRole("list", { name: "Metafield definitions" });
     await expect(owners.getByRole("link", { name: /^Products/ })).toContainText("4");
     await expect(owners.getByRole("link", { name: /^Collections/ })).toContainText("1");
@@ -57,7 +57,7 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
   test("Metafield definitions: list shows pinned first, then add, refuse, pin and delete through the screen", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/custom-data/metafields/products");
-    await expect(page.getByRole("heading", { name: "Product metafield definitions" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Product fields" })).toBeVisible();
     const names = await page.locator("tbody tr td:first-child").allInnerTexts();
     expect(names[0]).toContain("SKU code");
     expect(names[1]).toContain("Fabric");
@@ -120,7 +120,7 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
   test("Metaobject definitions: list, add with fields, and edit", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/custom-data/metaobjects");
-    // The metaobject definitions are a table on the Metafields and metaobjects page (name and entries); the old address redirects there.
+    // The metaobject definitions are a table on the Custom fields page (name and entries); the old address redirects there.
     await expect(page).toHaveURL(/\/settings\/custom-data$/);
     await expect(page.getByRole("row", { name: /Size chart/ }).getByRole("cell").last()).toHaveText("2");
     await shoot(page, "metaobject-definitions-list");
@@ -189,7 +189,7 @@ test.describe("Custom data, Payments, Domains and Customer events", () => {
     await shoot(page, "domains");
   });
 
-  test("Customer events: the pixel and the consent it needs; server destinations are Archway Commerce's", async ({ page }) => {
+  test("Events and pixels: the pixel and the consent it needs; server destinations are Archway Commerce's", async ({ page }) => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings/customer-events");
     const main = page.getByRole("main");

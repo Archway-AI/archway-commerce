@@ -1,6 +1,6 @@
 "use client";
 
-// The customer form groups overview, marketing, address and tax on the left and notes and tags on the right.
+// The customer form groups overview, marketing, and address on the left and tax, notes and tags on the right.
 // A bar with Discard and Save shows only while the form has unsaved changes. The engine's field errors appear under the field they name.
 
 import { useRouter } from "next/navigation";
@@ -202,14 +202,14 @@ export function CustomerForm(props: CustomerFormProps) {
 
   return (
     <form ref={formRef} onSubmit={save} noValidate aria-label={create ? "Add customer" : "Edit customer"}>
-      <div className="mb-4 space-y-3">
+      <div className="mb-4 space-y-3 empty:hidden">
         <GovernedFeedback feedback={feedback} />
         <ErrorList messages={[...summary, ...general]} />
         {conflict && (
           <div role="alert" className="banner banner-warn flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="font-medium text-fg">This customer changed since you opened it.</p>
-              <p className="mt-0.5 text-xs text-muted">Reload to see the latest details. Your unsaved changes will be lost.</p>
+              <p className="mt-0.5 text-[13px] text-muted">Reload to see the latest details. Your unsaved changes will be lost.</p>
             </div>
             <button type="button" className={btnSecondary} onClick={() => window.location.reload()}>
               Reload
@@ -218,12 +218,12 @@ export function CustomerForm(props: CustomerFormProps) {
         )}
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-3">
-        <div className="space-y-6 lg:col-span-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="min-w-0 space-y-5">
           <Card title="Customer overview">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <TextField label="First name" value={values.firstName} onChange={(v) => update({ firstName: v })} error={errors.firstName} autoComplete="off" />
-              <TextField label="Last name" value={values.lastName} onChange={(v) => update({ lastName: v })} error={errors.lastName} autoComplete="off" />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <TextField label="First name" placeholder="First name" value={values.firstName} onChange={(v) => update({ firstName: v })} error={errors.firstName} autoComplete="off" />
+              <TextField label="Last name" placeholder="Last name" value={values.lastName} onChange={(v) => update({ lastName: v })} error={errors.lastName} autoComplete="off" />
               <div className="sm:col-span-2">
                 <SelectField
                   label="Language"
@@ -232,10 +232,10 @@ export function CustomerForm(props: CustomerFormProps) {
                   options={localeOptions(values.locale || (props.mode === "edit" ? props.customer.locale : null)).slice(1)}
                   placeholder="Default language"
                   error={errors.locale}
-                  hint="This is the language of the notifications this customer receives."
+                  hint="The language of the messages this customer gets."
                 />
               </div>
-              <TextField label="Email" type="email" value={values.email} onChange={(v) => update({ email: v })} error={errors.email} autoComplete="off" />
+              <TextField label="Email" placeholder="name@example.com" type="email" value={values.email} onChange={(v) => update({ email: v })} error={errors.email} autoComplete="off" />
               <TextField
                 label="Phone number"
                 type="tel"
@@ -244,13 +244,14 @@ export function CustomerForm(props: CustomerFormProps) {
                 onChange={(v) => update({ phone: v })}
                 error={errors.phone}
                 hint={PHONE_HINT}
+                placeholder="+1 555 010 0100"
                 autoComplete="off"
               />
             </div>
           </Card>
 
           <Card title="Marketing">
-            <div className="space-y-4">
+            <div className="space-y-3 max-sm:space-y-1">
               <CheckboxField
                 label="Customer agreed to receive marketing emails"
                 checked={values.emailMarketing}
@@ -275,35 +276,40 @@ export function CustomerForm(props: CustomerFormProps) {
                   />
                 </div>
               )}
-              <p className="text-xs text-dim">You should ask your customers for permission before you subscribe them to your marketing emails or texts.</p>
+              <p className="text-[13px] text-muted">Ask for permission before subscribing customers to marketing emails or texts.</p>
             </div>
           </Card>
 
-          {create && (
-            <Card title="Default address" description="The primary address for this customer. Leave it empty to add one later.">
-              <AddressFields values={values.address} onChange={updateAddress} errors={errors} errorPrefix="address." countries={countries} loaded={loaded} />
+          {create ? (
+            <Card title="Default address" description="Leave it empty to add one later.">
+              <AddressFields compact values={values.address} onChange={updateAddress} errors={errors} errorPrefix="address." countries={countries} loaded={loaded} />
+            </Card>
+          ) : (
+            <Card title="Addresses">
+              <p className="text-sm text-muted">Manage the default address under Addresses on the customer page.</p>
             </Card>
           )}
+        </div>
 
+        <div className="min-w-0 space-y-5">
           <Card title="Tax settings">
             <div className="space-y-3">
               <SwitchField
                 label="Collect tax"
+                error={errors.collectTax}
                 checked={values.collectTax}
                 onChange={(c) => update({ collectTax: c })}
                 description="Turn this off for a customer who does not pay tax, such as a reseller. It applies at checkout once the customer is signed in to their account."
               />
-              <p className="text-xs text-muted">
-                Tax exemption certificates, such as a reseller number, are only a record of what the customer holds. They do not change any price.{" "}
+              <p className="text-[13px] text-muted">
+                Tax exemption certificates alone do not change prices.{" "}
                 {create ? "You can add them after you save the customer." : "You can manage them under Marketing and tax on the customer page."}
               </p>
             </div>
           </Card>
-        </div>
 
-        <div className="space-y-6">
           <Card title="Notes">
-            <TextAreaField label="Notes" hideLabel value={values.note} onChange={(v) => update({ note: v })} error={errors.note} maxLength={5000} hint="Only you and other staff can see notes." />
+            <TextAreaField label="Notes" hideLabel rows={3} value={values.note} onChange={(v) => update({ note: v })} error={errors.note} maxLength={5000} hint="Only you and other staff can see notes." />
           </Card>
 
           <Card title="Tags">
@@ -334,13 +340,13 @@ export function CustomerForm(props: CustomerFormProps) {
               {values.tags.length > 0 && (
                 <ul className="flex flex-wrap gap-1.5" aria-label="Tags on this customer">
                   {values.tags.map((tag) => (
-                    <li key={tag} className="inline-flex items-center gap-1 rounded-full border border-line bg-surface-strong py-0.5 pl-2.5 pr-1 text-xs text-fg">
-                      {tag}
+                    <li key={tag} className="inline-flex max-w-full items-center gap-1 rounded-[var(--radius-sm)] bg-surface-strong pl-2 text-xs text-fg">
+                      <span className="min-w-0 wrap-anywhere">{tag}</span>
                       <button
                         type="button"
                         aria-label={`Remove tag ${tag}`}
                         onClick={() => update({ tags: values.tags.filter((t) => t !== tag) })}
-                        className="rounded-full px-1.5 py-0.5 text-muted hover:bg-hover hover:text-fg"
+                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-muted hover:bg-hover hover:text-fg focus-visible:ring-2 focus-visible:ring-focus max-sm:size-11"
                       >
                         <span aria-hidden="true">×</span>
                       </button>
@@ -357,7 +363,7 @@ export function CustomerForm(props: CustomerFormProps) {
         <div
           role="region"
           aria-label="Unsaved changes"
-          className="sticky bottom-4 z-30 mx-auto mt-6 flex w-full max-w-xl items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-line-strong bg-surface px-4 py-2.5 shadow-lg"
+          className="sticky bottom-4 z-30 mx-auto mt-6 flex w-full max-w-xl flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-line-strong bg-surface px-4 py-2.5 shadow-lg"
         >
           <p className="text-sm font-medium text-fg">Unsaved changes</p>
           <div className="flex items-center gap-2">

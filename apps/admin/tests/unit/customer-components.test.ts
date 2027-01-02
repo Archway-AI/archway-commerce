@@ -2,11 +2,12 @@
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { CustomerRecord } from "../../src/lib/customer-form-helpers.ts";
+import { emptyAddress, type CustomerRecord } from "../../src/lib/customer-form-helpers.ts";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => undefined, refresh: () => undefined }) }));
 
 const { CustomerForm } = await import("../../src/app/(admin)/customers/customer-form.tsx");
+const { AddressFields, CheckboxField, SwitchField } = await import("../../src/app/(admin)/customers/customer-ui.tsx");
 const { AddressBook } = await import("../../src/app/(admin)/customers/[id]/address-book.tsx");
 const { ConsentTaxCard, EmailConsentDialog } = await import("../../src/app/(admin)/customers/[id]/consent-tax-card.tsx");
 const { AccountCard } = await import("../../src/app/(admin)/customers/[id]/account-card.tsx");
@@ -47,6 +48,70 @@ describe("customer form", () => {
       expect(html).toContain(text);
     }
     expect(html).not.toContain("Unsaved changes");
+  });
+
+  it("keeps the original consent and country defaults and groups extra address fields after the postal code", () => {
+    const html = render(createElement(CustomerForm, { mode: "create" }));
+    const checks = html.match(/<input[^>]+type="checkbox"[^>]*>/g) ?? [];
+    expect(checks).toHaveLength(2);
+    expect(checks.join("")).not.toContain("checked");
+    expect(checks[1]).toContain("disabled");
+    expect(html).toContain("Add a phone number in international format to turn this on.");
+    expect(html).toMatch(/role="switch"[^>]*aria-checked="true"/);
+    expect(html).toMatch(/<option[^>]*value=""[^>]*selected[^>]*>Select a country or region/);
+    expect(html.indexOf("Postal code")).toBeGreaterThan(html.indexOf("Street and number"));
+    expect(html.indexOf("More address details")).toBeGreaterThan(html.indexOf("Postal code"));
+    expect(html.indexOf("Company")).toBeGreaterThan(html.indexOf("More address details"));
+    expect(html.indexOf("Tax settings")).toBeGreaterThan(html.indexOf("More address details"));
+  });
+
+  it("summarizes hidden address fields without repeating the recipient or contact details", () => {
+    const html = render(createElement(AddressFields, {
+      compact: true,
+      values: { ...emptyAddress(), firstName: "Sample", company: "   ", address2: "Unit 4" },
+      onChange: () => {},
+      errors: {},
+      countries: [],
+      loaded: true,
+    }));
+    const summary = html.match(/<summary[^>]*>(.*?)<\/summary>/s)?.[1];
+    expect(summary).toContain("More address details (2 filled in)");
+    expect(summary).toContain("Recipient, company, apartment and phone");
+    expect(summary).not.toMatch(/Sample|Unit 4/);
+  });
+
+  it("keeps address edits on the customer page without copying the saved address into the edit form", () => {
+    const customer = {
+      ...CUSTOMER,
+      addresses: [{
+        id: ADDRESS_ID, firstName: null, lastName: null, company: null, address1: "56 Sample Lane",
+        address2: null, city: "Ottawa", provinceCode: "ON", countryCode: "CA", zip: "K1A 0B1", phone: null, isDefault: true,
+      }],
+    };
+    const html = render(createElement(CustomerForm, { mode: "edit", customer }));
+    expect(html).toContain("Manage the default address under Addresses on the customer page.");
+    expect(html).not.toContain("56 Sample Lane");
+    expect(html).not.toContain(ADDRESS_ID);
+    expect(html).not.toContain("Street and number");
+    expect(html).toMatch(/role="switch"[^>]*aria-checked="false"/);
+    expect(html).toContain("SMS opt-in level");
+    expect(html.match(/<input[^>]+type="checkbox"[^>]*checked/g)).toHaveLength(2);
+  });
+
+  it("exposes both field errors and guidance to users of the tax switch and consent checkbox", () => {
+    const props = { label: "Setting", checked: true, onChange: vi.fn(), error: "Check this value." };
+    const fields = [
+      render(createElement(SwitchField, { ...props, description: "Guidance" })),
+      render(createElement(CheckboxField, { ...props, hint: "Guidance" })),
+    ];
+    for (const html of fields) {
+      expect(html).toContain('aria-invalid="true"');
+      const ids = html.match(/aria-describedby="([^"]+)"/)?.[1]?.split(" ") ?? [];
+      expect(ids).toHaveLength(2);
+      for (const id of ids) expect(html).toContain(`id="${id}"`);
+      expect(html).toContain("Guidance");
+      expect(html).toContain("Check this value.");
+    }
   });
 
   it("shows the edit layout filled in, without the address block, the id or the version", () => {

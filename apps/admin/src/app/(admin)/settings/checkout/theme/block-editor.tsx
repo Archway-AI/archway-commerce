@@ -3,6 +3,8 @@ import { ArrowDown, ArrowUp, GripVertical, Plus } from "lucide-react";
 import { CheckboxRow, Field, SelectInput, TextInput } from "../../../../../components/settings-kit.tsx";
 import { SectionCard } from "../../../../../components/settings-screen.tsx";
 import { Button } from "../../../../../components/ui/button.tsx";
+import { ConfirmDialog } from "../../../../../components/ui/dialog.tsx";
+import { experimentConfirmation, trafficProblem, type ExperimentChoice } from "./experiment-confirmation.ts";
 import { allowedSlotsForBlock, blockNames, iconNames, moveBlock, newContent, slots, upsellOfferModes, type CheckoutBlock, type Content, type Highlight, type Slot, type UpsellOfferMode } from "./checkout-blocks.ts";
 import { ColorField } from "./color-field.tsx";
 import { UpsellVariantPicker } from "./upsell-variant-picker.tsx";
@@ -158,9 +160,14 @@ function ContentFields({ content, onChange }: { content: Content; onChange: (val
   }
 }
 
-function BlockFields({ block, update, onPlacement, variant, selectVariant }: {
+function BlockFields({ block, update, onPlacement, variant, selectVariant, remove }: {
+  remove: () => void;
   block: CheckoutBlock; update: (block: CheckoutBlock) => void; onPlacement: (slot: Slot) => void; variant: number; selectVariant: (index: number) => void;
 }) {
+  const [choice, setChoice] = useState<ExperimentChoice | null>(null);
+  const index = "variants" in block && block.variants[variant] ? variant : 0;
+  // Undo or a different selection must not carry a confirmation into another draft.
+  if (choice && (choice.block !== block || choice.variant !== index)) setChoice(null);
   if ("source" in block) {
     return (
       <>
@@ -186,8 +193,12 @@ function BlockFields({ block, update, onPlacement, variant, selectVariant }: {
     );
   }
   if ("variants" in block) {
-    const index = block.variants[variant] ? variant : 0;
     const current = block.variants[index]!;
+    const problem = trafficProblem(block.variants);
+    const keep = () => {
+      selectVariant(0);
+      update({ id: block.id, slot: block.slot, enabled: block.enabled, order: block.order, ...current.block });
+    };
     const change = (edit: Partial<typeof current>, nextSlot?: Slot) => {
       update({ ...block, slot: nextSlot ?? block.slot, variants: block.variants.toSpliced(index, 1, { ...current, ...edit }) });
       if (nextSlot) onPlacement(nextSlot);
@@ -204,11 +215,15 @@ function BlockFields({ block, update, onPlacement, variant, selectVariant }: {
         <Field id="weight" label="Traffic (%)" help="Use whole percentages that total 100 across variants.">
           <TextInput id="weight" type="number" value={String(current.weight)} onChange={(value) => change({ weight: Number(value) })} />
         </Field>
+        {problem && <p role="alert" className="text-sm text-danger">{problem}</p>}
         <ContentFields content={current.block} onChange={(value, nextSlot) => change({ block: value }, nextSlot)} />
-        <Button type="button" variant="secondary" onClick={() => {
-          selectVariant(0);
-          update({ id: block.id, slot: block.slot, enabled: block.enabled, order: block.order, ...current.block });
-        }}>Use this variant for everyone</Button>
+        <Button type="button" variant="secondary" onClick={event => setChoice({ action: "keep", block, variant: index, trigger: event.currentTarget })}>
+          {block.enabled && current.block.type === "control_holdout" ? "Hide this block for everyone" : "Keep this variant"}
+        </Button>
+        <Button type="button" variant="destructive-outline" onClick={event => setChoice({ action: "remove", block, variant: index, trigger: event.currentTarget })}>
+          Remove experiment
+        </Button>
+        {choice && <ConfirmDialog open danger {...experimentConfirmation(choice, () => setChoice(null), keep, remove)} />}
       </>
     );
   }
@@ -259,6 +274,9 @@ export function BlockEditor({ blocks, setBlocks, onPlacement, variants, selectVa
   const [announcement, announce] = useState("");
   const active = blocks.find((block) => block.id === selected);
   const update = (next: CheckoutBlock) => setBlocks(blocks.map((block) => block.id === next.id ? next : block));
+  const remove = () => {
+    if (active) setBlocks(blocks.filter((block) => block.id !== active.id));
+  };
   function select(block: CheckoutBlock) {
     setSelected(block.id);
     onPlacement(block.slot);
@@ -321,12 +339,15 @@ export function BlockEditor({ blocks, setBlocks, onPlacement, variants, selectVa
             <SelectInput id="placement" value={active.slot} options={allowedSlotsForBlock(active).map((value) => ({ value, label: slots[value] }))}
               onChange={(slot) => { update({ ...active, slot: slot as Slot }); onPlacement(slot as Slot); }} />
           </Field>
-          <BlockFields block={active} update={update} onPlacement={onPlacement} variant={variants[active.id] ?? 0} selectVariant={(index) => selectVariant(active.id, index)} />
-          <div className="border-t border-line pt-3">
-            <Button type="button" variant="destructive-outline" onClick={() => setBlocks(blocks.filter((block) => block.id !== active.id))}>
-              Remove block
-            </Button>
-          </div>
+          <BlockFields block={active} update={update} onPlacement={onPlacement} variant={variants[active.id] ?? 0}
+            selectVariant={(index) => selectVariant(active.id, index)} remove={remove} />
+          {!("variants" in active) && (
+            <div className="border-t border-line pt-3">
+              <Button type="button" variant="destructive-outline" onClick={remove}>
+                Remove block
+              </Button>
+            </div>
+          )}
         </SectionCard>
       )}
     </>

@@ -148,7 +148,7 @@ function Progress({ received, rejected, total }: { received: number; rejected: n
   const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
   return (
     <div className="min-w-[7rem]">
-      <p className="text-xs tabular-nums text-fg">
+      <p className="text-[13px] tabular-nums text-fg">
         {received} of {total}
         {rejected > 0 ? <span className="text-muted"> · {rejected} rejected</span> : null}
       </p>

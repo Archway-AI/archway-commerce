@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
   usePathname: () => state.pathname,
   useSearchParams: () => new URLSearchParams(state.search),
 }));
@@ -173,7 +174,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     await mountAt("/settings", 800, 20);
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: false,
       inlineNav: true,
     });
@@ -192,7 +193,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     await mountAt("/settings", 960, 20);
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: true,
       inlineNav: false,
     });
@@ -204,7 +205,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     });
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: false,
       inlineNav: true,
     });
@@ -214,7 +215,7 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     await mountAt("/settings", 320, 16);
     expect(inspect()).toEqual({
       title: "Settings",
-      backLabel: "Back to admin",
+      backLabel: "Commerce",
       listInColumn: false,
       inlineNav: true,
     });
@@ -274,10 +275,128 @@ describe("Settings layout follows the 48rem breakpoint at every text size", () =
     state.search = "selected=data";
     await act(async () => { root!.render(renderWithMenu(true)); });
 
-    // Navigating into sibling layout /approvals resolves selected=approvals immediately, even before its SettingsMenu mounts.
+    // Approvals is a workspace page of the shared frame, not a Settings page: the workspace menu with Home marked, and no link back to Settings.
+    const appFrame = vi.spyOn(await import("@archwayai/ui/frame"), "AppFrame");
     state.pathname = "/approvals";
     state.search = "";
     await act(async () => { root!.render(renderWithMenu(false)); });
-    expect(backHref()).toBe("/settings?selected=approvals");
+    expect(appFrame.mock.lastCall![0].nav).toMatchObject({ kind: "menu", currentId: "home" });
+    expect(appFrame.mock.lastCall![0].back).toBeUndefined();
+    expect(backHref()).toBe("");
+    appFrame.mockRestore();
+  });
+});
+
+// /users and /keys carry their own copy of the Settings layout, with its own list. A phone gets the right Back to Settings target there from
+// the first paint only when staff come from another Settings page: until the page's own list arrives, the shell works the target out from the
+// list the page before it reported. Opened directly, either page has no earlier list, and its first draw can show another target.
+describe("Back to Settings on the Users and API keys pages on a phone", () => {
+  const general: MenuItem = { id: "general", label: "General", href: "/settings/general", scope: "store" };
+  const users: MenuItem = { id: "users", label: "Users and permissions", href: "/users", scope: "store" };
+  const data: MenuItem = { id: "data", label: "Data", href: "/settings/archway/data", scope: "platform" };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(["/users", "/keys"])("leads from %s to Users and permissions from the first paint on", async (path) => {
+    const items = [general, users, data];
+    // A new key is a new list, as when the other layout mounts. No key is the moment before it has: the page is still loading.
+    const render = (list: string | null) =>
+      createElement(
+        AdminShell,
+        {
+          hasSettings: true,
+          consoleSession: null,
+          accountName: "Sam Staff",
+          storeName: "Fieldwork Goods",
+          storeAction: { label: "General settings", href: "/settings/general" },
+          nav: navForRole("owner"),
+          signOutAction: "/api/auth/sign-out",
+        } as never,
+        list
+          ? createElement(
+              SettingsMenu,
+              { key: list, items, loadFailed: false, storeName: "Fieldwork Goods", domain: "shop.example.com" } as never,
+              createElement("p", null, "Page content"),
+            )
+          : createElement("p", null, "Loading sibling layout"),
+      );
+    const appFrame = vi.spyOn(await import("@archwayai/ui/frame"), "AppFrame");
+    const backLinks = () => appFrame.mock.calls.map(([frame]) => (frame.nav.kind === "list" ? frame.nav.back : undefined));
+
+    state.pathname = "/settings/archway/data";
+    setViewport(390, 16);
+    root = createRoot(container as never);
+    await act(async () => { root!.render(render("before")); });
+    expect(backLinks().at(-1)).toEqual({ label: "Back to Settings", href: "/settings?selected=data" });
+    appFrame.mockClear();
+
+    const wanted = { label: "Back to Settings", href: "/settings?selected=users" };
+    state.pathname = path;
+    await act(async () => { root!.render(render(null)); });
+    expect(backLinks()[0]).toEqual(wanted);
+
+    await act(async () => { root!.render(render("after")); });
+    expect(container.textContent).toContain("Page content");
+    // Every draw since leaving the earlier page, so the earlier page's target never shows again.
+    expect(backLinks()).toEqual(backLinks().map(() => wanted));
+  });
+
+  const apiAccess: MenuItem = { id: "api-access", label: "API and MCP access", href: "/settings/archway/api-access", scope: "platform" };
+
+  /** The shell around a Settings page with this list, or around a page that is still loading. The same key keeps the same list component. */
+  const shell = (items: MenuItem[] | null, key = "list") =>
+    createElement(
+      AdminShell,
+      {
+        hasSettings: true,
+        consoleSession: null,
+        accountName: "Sam Staff",
+        storeName: "Fieldwork Goods",
+        storeAction: { label: "General settings", href: "/settings/general" },
+        nav: navForRole("owner"),
+        signOutAction: "/api/auth/sign-out",
+      } as never,
+      items
+        ? createElement(
+            SettingsMenu,
+            { key, items, loadFailed: false, storeName: "Fieldwork Goods", domain: "shop.example.com" } as never,
+            createElement("p", null, "Page content"),
+          )
+        : createElement("p", null, "Loading sibling layout"),
+    );
+
+  it("leads from /keys to API and MCP access when the Settings list has no Users entry", async () => {
+    const items = [general, data, apiAccess];
+    const appFrame = vi.spyOn(await import("@archwayai/ui/frame"), "AppFrame");
+    const backLinks = () => appFrame.mock.calls.map(([frame]) => (frame.nav.kind === "list" ? frame.nav.back : undefined));
+
+    state.pathname = "/settings/archway/data";
+    setViewport(390, 16);
+    root = createRoot(container as never);
+    await act(async () => { root!.render(shell(items, "before")); });
+    appFrame.mockClear();
+
+    const wanted = { label: "Back to Settings", href: "/settings?selected=api-access" };
+    state.pathname = "/keys";
+    await act(async () => { root!.render(shell(null)); });
+    expect(backLinks()[0]).toEqual(wanted);
+
+    await act(async () => { root!.render(shell(items, "after")); });
+    expect(container.textContent).toContain("Page content");
+    expect(backLinks()).toEqual(backLinks().map(() => wanted));
+  });
+
+  it("follows a Settings list that changes to another list of the same length", async () => {
+    const backHref = () => container.descendants().find((n) => n.getAttribute("data-testid") === "frame")!.getAttribute("data-back-href");
+    state.pathname = "/keys";
+    setViewport(390, 16);
+    root = createRoot(container as never);
+    await act(async () => { root!.render(shell([general, users, data])); });
+    expect(backHref()).toBe("/settings?selected=users");
+
+    await act(async () => { root!.render(shell([general, apiAccess, data])); });
+    expect(backHref()).toBe("/settings?selected=api-access");
   });
 });

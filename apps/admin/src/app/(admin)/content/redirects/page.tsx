@@ -43,10 +43,10 @@ export default async function RedirectsPage({ searchParams }: { searchParams: Pr
     label: `redirect ${redirect.path}`,
     cells: {
       path: <>
-        <span className="break-all font-mono text-xs">{redirect.path}</span>
-        {redirect.warning && <p className="my-1 text-xs text-warning">{redirect.warning}</p>}
+        <span className="break-all font-mono text-[13px]">{redirect.path}</span>
+        {redirect.warning && <p className="my-1 text-[13px] text-warning">{redirect.warning}</p>}
       </>,
-      target: <span className="break-all font-mono text-xs text-muted">{redirect.target}</span>,
+      target: <span className="break-all font-mono text-[13px] text-muted">{redirect.target}</span>,
       created: <time dateTime={redirect.createdAt} className="whitespace-nowrap tabular-nums">{redirect.createdAt.slice(0, 10)}</time>,
       action: <div className="flex items-start justify-end gap-1.5">
         <EditRedirect redirect={redirect} />

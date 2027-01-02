@@ -105,8 +105,8 @@ describe("role-filtered shell nav, commands, and breadcrumbs", () => {
     const kids = (label: string) => main.items.find((i) => i.label === label)?.children?.map((c) => c.label);
     expect(kids("Orders")).toEqual(["Drafts", "Abandoned checkouts", "Returns", "Payments check"]);
     expect(kids("Products")).toEqual(["Collections", "Inventory", "Gift cards", "Subscriptions", "Bundles"]);
-    expect(kids("Customers")).toEqual(["Segments"]);
-    expect(kids("Content")).toEqual(["Pages", "Blog posts", "Landing pages", "Menus", "Metaobjects", "Files", "URL redirects"]);
+    expect(kids("Customers")).toEqual(["Groups"]);
+    expect(kids("Content")).toEqual(["Pages", "Blog posts", "Landing pages", "Menus", "Content types", "Files", "Redirects"]);
     expect(kids("Analytics")).toEqual(["Reports"]);
   });
 
@@ -166,7 +166,7 @@ describe("role-filtered shell nav, commands, and breadcrumbs", () => {
     expect(breadcrumbsForPath("/settings/custom-data/metafields/products/0197c0de-1234-7abc-8def-0123456789ab")).toEqual([
       { label: "Home", href: "/" },
       { label: "Settings", href: "/settings" },
-      { label: "Metafields and metaobjects", href: "/settings/custom-data" },
+      { label: "Custom fields", href: "/settings/custom-data" },
       { label: "Metafield definitions", href: "/settings/custom-data/metafields" },
       { label: "Products", href: "/settings/custom-data/metafields/products" },
       { label: "Details" },

@@ -1,14 +1,11 @@
-import { Circle, CircleDot } from "lucide-react";
 import type { ReactNode } from "react";
 import { Badge as UiBadge } from "./ui/badge.tsx";
 
-// Apply the admin status colors to the shadcn Badge.
 type Tone = "neutral" | "warning" | "success" | "info" | "critical";
 
-function Badge({ tone, icon, children }: { tone: Tone; icon?: ReactNode; children: ReactNode }) {
+function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
     <UiBadge variant={tone}>
-      {icon}
       {children}
     </UiBadge>
   );
@@ -27,21 +24,20 @@ const PAYMENT: Record<string, { label: string; tone: Tone }> = {
 };
 export function PaymentBadge({ status }: { status: string }) {
   const p = PAYMENT[status] ?? { label: words(status), tone: "neutral" as Tone };
-  return <Badge tone={p.tone} icon={<Circle className="size-2 fill-current" aria-hidden />}>{p.label}</Badge>;
+  return <Badge tone={p.tone}>{p.label}</Badge>;
 }
 
-const FULFILLMENT: Record<string, { label: string; tone: Tone; icon: "open" | "half" | "none" }> = {
-  unfulfilled: { label: "Unfulfilled", tone: "warning", icon: "open" },
-  partial: { label: "Partially fulfilled", tone: "warning", icon: "half" },
-  partially_fulfilled: { label: "Partially fulfilled", tone: "warning", icon: "half" },
-  fulfilled: { label: "Fulfilled", tone: "neutral", icon: "none" },
-  restocked: { label: "Restocked", tone: "neutral", icon: "none" },
-  cancelled: { label: "Cancelled", tone: "critical", icon: "none" },
+const FULFILLMENT: Record<string, { label: string; tone: Tone }> = {
+  unfulfilled: { label: "Unfulfilled", tone: "warning" },
+  partial: { label: "Partially fulfilled", tone: "warning" },
+  partially_fulfilled: { label: "Partially fulfilled", tone: "warning" },
+  fulfilled: { label: "Fulfilled", tone: "neutral" },
+  restocked: { label: "Restocked", tone: "neutral" },
+  cancelled: { label: "Cancelled", tone: "critical" },
 };
 export function FulfillmentBadge({ status }: { status: string }) {
-  const f = FULFILLMENT[status] ?? { label: words(status), tone: "neutral" as Tone, icon: "none" as const };
-  const icon = f.icon === "open" ? <Circle className="size-3" aria-hidden /> : f.icon === "half" ? <CircleDot className="size-3" aria-hidden /> : null;
-  return <Badge tone={f.tone} icon={icon}>{f.label}</Badge>;
+  const f = FULFILLMENT[status] ?? { label: words(status), tone: "neutral" as Tone };
+  return <Badge tone={f.tone}>{f.label}</Badge>;
 }
 
 const PRODUCT: Record<string, { label: string; tone: Tone }> = {

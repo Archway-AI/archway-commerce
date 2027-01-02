@@ -55,7 +55,7 @@ test.describe("Archway Commerce settings", () => {
     await signIn(page, fixture().keys.owner);
     await page.goto("/settings");
     const nav = page.getByRole("navigation", { name: "Settings", exact: true });
-    const storeLinks = ["General", "Users and permissions", "Plan", "Billing", "Payments", "Payouts", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Bulk operations", "Sales channels", "Domains", "Customer events", "Notifications", "Metafields and metaobjects", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2; Partner billing hidden in standalone mode (5d1e1611)
+    const storeLinks = ["General", "Users and permissions", "Plan", "Billing", "Payments", "Payouts", "Checkout", "Customer accounts", "Shipping and delivery", "Taxes and duties", "Locations", "Apps", "Bulk operations", "Sales channels", "Domains", "Events and pixels", "Notifications", "Custom fields", "Languages", "Customer privacy", "Return rules", "Policies"]; // Return rules: 824725d2; Partner billing hidden in standalone mode (5d1e1611)
     await expect(nav.getByRole("link")).toHaveText([
       "Back to admin", ...storeLinks, ...PAGES.map(([, title]) => title), "Approvals", "Storefront filters", "Search and discovery",
     ]);
