@@ -184,7 +184,7 @@ const FUNCTION_EXTENSION_TYPES = new Set([
 ]);
 
 export const WRITE_TOKEN_GUIDANCE =
-  "ARCHWAY_ADMIN_TOKEN is read-only by default; use an OAuth cmat_ token or shop owner cmk_ key for writes, or set ARCHWAY_ADMIN_TOKEN_WRITES=1 for trusted local dev.";
+  "ARCHWAY_ADMIN_TOKEN is read-only by default; generated config uses ARCHWAY_OWNER_KEY (use an OAuth cmat_ token or shop owner cmk_ key for writes, or set ARCHWAY_ADMIN_TOKEN_WRITES=1 for trusted local dev).";
 
 export function writeAccessSummary(app: AppScan): { writeScopes: string[]; mutations: string[] } {
   const writeScopes = [...new Set([...app.requiredScopes, ...app.optionalScopes].filter((scope) => scope.startsWith("write_")))];

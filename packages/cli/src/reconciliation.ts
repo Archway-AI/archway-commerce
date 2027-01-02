@@ -652,12 +652,42 @@ export async function resolveReconciliation(
   }
 }
 
-function formatAmount(amountMinor: number | string | null | undefined, currency: string | null | undefined): string | null {
+const ZERO_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+const THREE_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND",
+]);
+const FOUR_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set(["CLF", "UYW"]);
+
+function currencyDecimals(code: string): number {
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
+  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
+  if (FOUR_DECIMAL_CURRENCIES.has(code)) return 4;
+  return 2;
+}
+
+function formatMinorUnits(rawMinor: string, decimals: number): string {
+  const negative = rawMinor.startsWith("-");
+  const digits = (negative ? rawMinor.slice(1) : rawMinor).replace(/^0+(?=\d)/, "");
+  const sign = negative && digits !== "0" ? "-" : "";
+  if (decimals === 0) return `${sign}${digits}`;
+  const padded = digits.padStart(decimals + 1, "0");
+  return `${sign}${padded.slice(0, -decimals)}.${padded.slice(-decimals)}`;
+}
+
+export function formatReconciliationAmount(
+  amountMinor: number | string | null | undefined,
+  currency: string | null | undefined,
+): string | null {
   if (amountMinor === undefined || amountMinor === null) return null;
   const minor = typeof amountMinor === "string" ? amountMinor.trim() : String(amountMinor);
   if (!minor) return null;
-  const code = currency?.trim();
-  return code ? `${minor} ${code}` : minor;
+  const code = currency?.trim().toUpperCase();
+  if (!/^-?\d+$/.test(minor)) return code ? `${minor} ${code}` : minor;
+  if (!code) return `${minor} minor`;
+  const major = formatMinorUnits(minor, currencyDecimals(code));
+  return `${major} ${code} (${minor} minor)`;
 }
 
 export function formatReconciliationList(payload: ReconciliationListResponse): string {
@@ -688,7 +718,7 @@ export function formatReconciliationList(payload: ReconciliationListResponse): s
     const kind = op.kind ?? op.operation ?? "operation";
     const state = op.state ?? op.status ?? "unresolved";
     const head = [`- ${id}`, `[${provider}/${kind}]`, `state=${state}`];
-    const amount = formatAmount(op.amountMinor, op.currency);
+    const amount = formatReconciliationAmount(op.amountMinor, op.currency);
     if (amount) head.push(`amount=${amount}`);
     lines.push(head.join(" "));
     const providerRef = op.providerOperationId ?? op.providerReferenceId ?? op.remoteId;
@@ -708,7 +738,7 @@ export function formatReconciliationList(payload: ReconciliationListResponse): s
       lines.push(`  candidates (${candidates.length}):`);
       for (const c of candidates) {
         const ref = c.id ?? c.providerReferenceId ?? c.remoteId ?? "(unknown)";
-        const candidateAmount = formatAmount(c.amountMinor, c.currency);
+        const candidateAmount = formatReconciliationAmount(c.amountMinor, c.currency);
         const parts = [
           `    * ${ref}`,
           c.status ? `status=${c.status}` : null,

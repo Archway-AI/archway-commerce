@@ -47,9 +47,17 @@ export function parseEnv(text: string): Map<string, string> {
   return values;
 }
 
-function nodeCheck(version: string): Check {
+function nodeCheck(version: string, opts: { demo?: boolean; dockerStack?: boolean } = {}): Check {
   const major = Number(version.replace(/^v/, "").split(".")[0]);
-  return major >= 26 ? { name: "node", status: "ok", detail: `Node ${version}` } : { name: "node", status: "fail", detail: `Node ${version}; Archway Commerce needs Node 26 or later` };
+  if (major >= 26) return { name: "node", status: "ok", detail: `Node ${version}` };
+  if (opts.demo && opts.dockerStack && major >= 22) {
+    return {
+      name: "node",
+      status: "ok",
+      detail: `Node ${version} (host Node 22/24 LTS works for the CLI and Docker demo tour; local source development uses Node 26+)`,
+    };
+  }
+  return { name: "node", status: "fail", detail: `Node ${version}; Archway Commerce needs Node 26 or later` };
 }
 
 function envChecks(cwd: string, dotenv: Map<string, string> | null): Check[] {
@@ -191,7 +199,9 @@ export async function doctor(o: DoctorOptions): Promise<Check[]> {
     ? strip(playground)
     : { name: "engine /playground", status: "skip", detail: "NODE_ENV is production; the engine serves it only with ARCHWAY_ENABLE_PLAYGROUND=1" };
   const version = await engineVersionCheck(o, apiUrl, health, ready, playground);
-  return [nodeCheck(o.nodeVersion), ...envChecks(o.cwd, dotenv), strip(health), strip(ready), playgroundRow, version, strip(admin), storefront];
+  const hostNodeOnly = Boolean(dotenv?.has("DATABASE_URL") && !(dotenv.has("POSTGRES_PASSWORD") && dotenv.has("POSTGRES_APP_PASSWORD")));
+  const dockerStack = health.status === "ok" && !hostNodeOnly;
+  return [nodeCheck(o.nodeVersion, { demo: o.demo, dockerStack }), ...envChecks(o.cwd, dotenv), strip(health), strip(ready), playgroundRow, version, strip(admin), storefront];
 }
 
 const MARK = { ok: "ok  ", warn: "warn", fail: "FAIL", skip: "skip" } as const;
