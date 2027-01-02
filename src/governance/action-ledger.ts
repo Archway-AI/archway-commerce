@@ -1411,6 +1411,37 @@ export function actionLedgerGovernance(
     }, { orgId });
   }
 
+  function validateLookupEnvelope(
+    actionObj: Json,
+    expectedActionId: string,
+    expectedPayloadSha256: string,
+    expectedAction?: string,
+  ): { expectedOrgId: string; expectedAgentId: string } {
+    const identity = resolveExpectedIdentity(actionObj);
+    if (actionObj.id !== expectedActionId) {
+      throw new GovernanceError(
+        403,
+        "action_id_mismatch",
+        `Action Ledger lookup returned mismatched action id for ${expectedActionId}`,
+      );
+    }
+    if (actionObj.payloadSha256 !== expectedPayloadSha256) {
+      throw new GovernanceError(
+        403,
+        "payload_digest_mismatch",
+        `Action Ledger lookup payloadSha256 does not match persisted digest for ${expectedActionId}`,
+      );
+    }
+    if (expectedAction !== undefined && actionObj.action !== expectedAction) {
+      throw new GovernanceError(
+        403,
+        "action_mismatch",
+        `Action Ledger lookup returned mismatched action for ${expectedActionId}`,
+      );
+    }
+    return identity;
+  }
+
   /**
    * Revalidates a runnable, unclaimed `approved` request live against Action Ledger before execution
    * (on `get()` or `submit()` replay), ensuring standalone requests, revocations, or expired warrants fail closed.
@@ -1430,6 +1461,7 @@ export function actionLedgerGovernance(
     const { json } = await call("GET", `/v1/actions/${encodeURIComponent(actionId)}`);
     const actionObj = isObject(json.action) ? json.action : null;
     if (!actionObj) throw unavailable("the action lookup reply had no action object");
+    validateLookupEnvelope(actionObj, actionId, expectedPayloadSha256, current.action);
     const status = typeof actionObj.status === "string" ? actionObj.status : "";
     if (status === "expired") {
       warrantCache.delete(actionId);
@@ -1780,21 +1812,7 @@ export function actionLedgerGovernance(
       const actionObj = isObject(json.action) ? json.action : null;
       if (!actionObj) throw unavailable("the action lookup reply had no action object");
 
-      const { expectedOrgId, expectedAgentId } = resolveExpectedIdentity(actionObj);
-      if (actionObj.id !== actionId) {
-        return {
-          kind: "refused",
-          code: "action_id_mismatch",
-          message: `Action Ledger lookup returned mismatched action id for ${actionId}`,
-        };
-      }
-      if (actionObj.payloadSha256 !== expectedPayloadSha256) {
-        return {
-          kind: "refused",
-          code: "payload_digest_mismatch",
-          message: `Action Ledger lookup payloadSha256 does not match persisted digest for ${actionId}`,
-        };
-      }
+      const { expectedOrgId, expectedAgentId } = validateLookupEnvelope(actionObj, actionId, expectedPayloadSha256);
 
       const status = typeof actionObj.status === "string" ? actionObj.status : "";
 
@@ -1928,8 +1946,10 @@ export function actionLedgerGovernance(
     }
 
     const actionObj = isObject(json.action) ? json.action : null;
-    const status = typeof actionObj?.status === "string" ? actionObj.status : "";
-    if (!actionObj || status === "pending_approval") return current;
+    if (!actionObj) return current;
+    validateLookupEnvelope(actionObj, pendingActionId, expectedPayloadSha256, current.action);
+    const status = typeof actionObj.status === "string" ? actionObj.status : "";
+    if (status === "pending_approval") return current;
 
     if (status === "expired") {
       return markExpiredLocally(orgId, requestId, pendingActionId);

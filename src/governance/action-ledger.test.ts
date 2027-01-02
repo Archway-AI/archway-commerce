@@ -1763,6 +1763,37 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(legacyRows[0]!.state, "pending", "legacy Base report stays pending and recoverable");
     assert.equal(legacyRows[0]!.claimId, null);
     assert.equal(legacyRows[0]!.attempts, 0);
+
+    // Switching from action_ledger to base refuses unclaimed Action Ledger approvals BEFORE claiming or executing
+    const unclaimedKey = key();
+    const unclaimedParams = productParams();
+    const unclaimedAl = await gov.submit({
+      action: "cm.product.create",
+      params: unclaimedParams,
+      actor: agent,
+      idempotencyKey: unclaimedKey,
+    });
+    assert.equal(unclaimedAl.status, "approved");
+    const ranBefore = ran.length;
+    await assert.rejects(
+      governed(runtime(baseGov), {
+        action: "cm.product.create",
+        params: unclaimedParams,
+        actor: agent,
+        idempotencyKey: unclaimedKey,
+      }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_base",
+    );
+    await assert.rejects(
+      runApproved(runtime(baseGov), orgId, unclaimedAl.id),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_base",
+    );
+    assert.equal(ran.length, ranBefore, "executor never ran under base mode for an Action Ledger approval");
+    const [unclaimedRow] = await t.db
+      .select({ status: govRequests.status, claimedAt: govRequests.claimedAt })
+      .from(govRequests)
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, unclaimedAl.id)));
+    assert.deepEqual(unclaimedRow, { status: "approved", claimedAt: null });
   });
 
   test("(u) two shops sharing the same Idempotency-Key do not collide on a deployment-wide Action Ledger credential", async () => {
@@ -2059,6 +2090,49 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     clock = new Date(clock.getTime() + 60_000);
     assert.deepEqual(await pinnedGov().deliverOutcomes!({ orgId }), { claimed: 1, delivered: 0, retrying: 0, refused: 1 });
     assert.equal(mock.completions.length, 0);
+
+    // 5. Runnable approval revalidation validates envelope identity & digest BEFORE closing local request on `expired` or `denied`
+    const unclaimed = await pinnedGov().submit({
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(unclaimed.status, "approved");
+    const unclaimedRec = mock.actions.get(ledgerIdOf(unclaimed.baseRequestId))!;
+    unclaimedRec.status = "expired";
+    unclaimedRec.orgId = "org_wrong";
+    await assert.rejects(
+      pinnedGov().get(orgId, unclaimed.id),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "org_mismatch",
+    );
+    const [stillApproved] = await t.db
+      .select({ status: govRequests.status })
+      .from(govRequests)
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, unclaimed.id)));
+    assert.equal(stillApproved!.status, "approved", "mismatched expired envelope never expired local approval");
+
+    // 6. Pending refresh validates envelope digest BEFORE marking local pending request denied
+    mock.defaultDecision = "require_approval";
+    const pendingReq = await pinnedGov().submit({
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(pendingReq.status, "pending");
+    const pendingRec = mock.actions.get(ledgerIdOf(pendingReq.baseRequestId))!;
+    pendingRec.status = "denied";
+    pendingRec.payloadSha256 = "d".repeat(64);
+    await assert.rejects(
+      pinnedGov().get(orgId, pendingReq.id),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "payload_digest_mismatch",
+    );
+    const [stillPending] = await t.db
+      .select({ status: govRequests.status })
+      .from(govRequests)
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, pendingReq.id)));
+    assert.equal(stillPending!.status, "pending", "mismatched denied envelope never rejected local pending request");
   });
 
   test("RFC 8785 canonicalization is key-order independent and preview uses dryRun=true", async () => {

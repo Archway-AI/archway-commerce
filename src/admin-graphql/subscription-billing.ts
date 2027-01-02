@@ -192,7 +192,8 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
         originTime: input.originTime ?? null,
         cycleIndex,
         cycleDate: pick?.date ?? null,
-        ...(expectedInvoiceId !== undefined ? { expectedInvoiceId, requestDigest } : {}),
+        requestDigest,
+        ...(expectedInvoiceId !== undefined ? { expectedInvoiceId } : {}),
       };
     }
     const ran = await runGoverned(ctx, "cm.subscription.billing_attempt_create", params, { field: ["subscriptionContractId"], allowedCodes: BILLING_ATTEMPT_CODES });
