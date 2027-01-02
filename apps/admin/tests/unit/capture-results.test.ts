@@ -128,6 +128,30 @@ it("shows a timeout or an unreadable reply as unconfirmed", () => {
   }
 });
 
+it("shows a reply whose data code is outcome_unknown as unconfirmed", () => {
+  // Without the code the first reply reads as accepted and the second as declined.
+  for (const reply of [
+    { ...accepted, data: { order: { id: "internal-a" }, code: "outcome_unknown" } },
+    { ...declined, data: { ...(declined.data as object), code: "outcome_unknown" } },
+  ]) {
+    const html = renderOne(reply);
+    expect(html).toMatch(/Order #20460.*Unconfirmed/);
+    expect(html).not.toMatch(/Request declined|Request accepted/);
+  }
+});
+
+it.each([
+  [400, "Invalid request"],
+  [404, "Order not found"],
+  [422, "No authorization remaining."],
+])("shows a %i reply as unconfirmed, also with a sentence that declines at 409", (status, sentence) => {
+  for (const error of [sentence, "Authorization expired"]) {
+    const html = renderOne({ ...conflict(error), status });
+    expect(html).toContain("Unconfirmed");
+    expect(html).not.toContain("Request declined");
+  }
+});
+
 it("uses only the selected order numbers and escapes the original warning", () => {
   const report = captureReport("staff", [{ id: "private-id" }, { id: "private-id2", linkValue: "undefined" }], [
     { ...declined, error: "Check <order> first" }, declined,
