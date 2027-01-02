@@ -90,7 +90,7 @@
     "@types/pg": "8.23.1",
     "cloudinary": "^2.11.0",
     "rolldown": "1.4.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "license": "Apache-2.0"
 }
