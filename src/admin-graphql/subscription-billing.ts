@@ -205,7 +205,7 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
           cycleIndex = planned.claim.cycleIndex;
           expectedInvoiceId = planned.claim.stripeInvoiceId;
         }
-      } else if (c.billingEngine === "archway_mit" && cycleIndex !== null) {
+      } else if (c.billingEngine === "archway_mit" && cycleIndex !== null && ctx.runtime.gov.mode === "action_ledger") {
         const foundTarget = await findMitCycleTarget(ctx.db, ctx.orgId, c, cycleIndex);
         if (foundTarget) mitTarget = foundTarget;
       }

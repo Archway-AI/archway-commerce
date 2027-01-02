@@ -31,6 +31,7 @@ import {
 import { billCycle, planCycleForContract } from "../subscriptions/cycle-charges.ts";
 import { claimMitCycle } from "../subscriptions/mit-scheduler.ts";
 import { baseGovernance } from "./base.ts";
+import { paramsDigest } from "./canonical.ts";
 import {
   actionLedgerGovernance,
   actionPayloadDigest,
@@ -1228,7 +1229,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       currency: "CAD",
       money: { contractId, cycleIndex: 0, subtotalMinor: "10000", discountMinor: "0", shippingMinor: "0", totalMinor: "11000" },
       lines: [],
-      tax: { taxMinor: "1000" },
+      tax: { provider: "stripe_tax", expiresAt: new Date(clock.getTime() + 60_000).toISOString(), taxMinor: "1000" },
     });
     await t.db.insert(subscriptionCycleCharges).values({
       orgId,
@@ -1351,6 +1352,27 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       (e: unknown) => e instanceof WriteError && e.status === 409,
     );
 
+    // 6a-ii. Expired pinned tax quote fails closed with 409 instead of returning silently, while an already-paid past cycle still replays cleanly
+    await t.db
+      .update(subscriptionContracts)
+      .set({ billingRevision: 1 })
+      .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)));
+    const mockTax = { id: "stripe_tax" } as unknown as Parameters<typeof claimMitCycle>[4];
+    await assert.rejects(
+      claimMitCycle(t.db, orgId, contractId, new Date(clock.getTime() + 120_000), mockTax, undefined, 0, undefined, mitTarget),
+      (e: unknown) => e instanceof WriteError && e.status === 409,
+    );
+    await t.db
+      .update(subscriptionContracts)
+      .set({ cyclesBilled: 1 })
+      .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)));
+    await t.db
+      .update(subscriptionCycleCharges)
+      .set({ claimState: "paid" })
+      .where(and(eq(subscriptionCycleCharges.orgId, orgId), eq(subscriptionCycleCharges.id, cycleChargeId)));
+    const replayedPaid = await claimMitCycle(t.db, orgId, contractId, clock, undefined, undefined, 0, undefined, mitTarget);
+    assert.equal(replayedPaid?.id, cycleChargeId, "already-paid past MIT cycle replays cleanly");
+
     // 6b. Normal Stripe renewal retry with expectedInvoiceId resolves recorded unpaid invoice amount without a pre-existing cycle claim,
     // and billCycle() refuses execution (409) if expectedInvoiceId no longer matches the contract's unpaid invoice
     const stripeAccountId = randomUUID();
@@ -1452,7 +1474,9 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.deepEqual([mock.proposals[3]!.body.amountCents, mock.proposals[3]!.body.currency], [1000000, "CAD"]);
     assert.deepEqual([mock.proposals[4]!.body.amountCents, mock.proposals[4]!.body.currency], [5000, "CAD"]);
     assert.deepEqual([mock.proposals[5]!.body.amountCents, mock.proposals[5]!.body.currency], [11000, "CAD"]);
+    assert.equal(mock.proposals[5]!.body.target, `subscription:${contractId}`);
     assert.deepEqual([mock.proposals[6]!.body.amountCents, mock.proposals[6]!.body.currency], [4999, "CAD"]);
+    assert.equal(mock.proposals[6]!.body.target, `subscription:${stripeContractId}`);
     assert.deepEqual([mock.proposals[7]!.body.amountCents, mock.proposals[7]!.body.currency], [3300, "CAD"]);
     assert.deepEqual([mock.proposals[8]!.body.amountCents, mock.proposals[8]!.body.currency], [8850, "CAD"]);
 
@@ -1834,6 +1858,37 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_base",
     );
     assert.equal(ran.length, ranBefore, "executor never ran under base mode for an Action Ledger approval");
+
+    // Rolling-switch insert race: if a Base worker wins the same-key insert while Action Ledger POST /v1/actions is in flight,
+    // Action Ledger's submit() rejects the foreign Base winner instead of executing it
+    const raceKey = key();
+    const raceParams = productParams();
+    mock.defaultDecision = "require_approval";
+    mock.routeDelays = [{ match: /^POST \/v1\/actions$/, delayMs: 80 }];
+    const raceSubmit = gov.submit({ action: "cm.product.create", params: raceParams, actor: agent, idempotencyKey: raceKey });
+    await delay(20);
+    await insertRequest(t.db, "base", {
+      orgId,
+      action: "cm.product.create",
+      params: raceParams,
+      paramsSha256: paramsDigest(raceParams),
+      movesMoney: false,
+      level: 2,
+      requester: agent,
+      idempotencyKey: raceKey,
+      status: "approved",
+      executor: "commerce",
+      approval: "policy",
+      reason: "base won insert race",
+      baseRequestId: "base_req_race_winner",
+      now: clock,
+    });
+    await assert.rejects(
+      raceSubmit,
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "not_authorized_by_action_ledger",
+    );
+    mock.routeDelays = [];
+    mock.defaultDecision = "auto";
     const [unclaimedRow] = await t.db
       .select({ status: govRequests.status, claimedAt: govRequests.claimedAt })
       .from(govRequests)

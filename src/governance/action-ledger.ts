@@ -158,6 +158,7 @@ const TARGET_PARAM_KEYS: readonly (readonly [key: string, prefix: string])[] = [
   ["customerId", "customer"],
   ["draftOrderId", "draft_order"],
   ["operationId", "operation"],
+  ["contractId", "subscription"],
   ["subscriptionContractId", "subscription"],
   ["idOrNumber", "order"],
   ["id", "resource"],
@@ -1622,28 +1623,30 @@ export function actionLedgerGovernance(
     }
   }
 
+  async function guardRunnableReplay(existing: GovRequest): Promise<GovRequest> {
+    if (!isRunnable(existing.status)) return existing;
+    if (existing.status === "approved" && existing.claimedAt === null) {
+      return revalidateRunnableApproved(existing);
+    }
+    if (await isStaleReclaimableApproved(existing)) {
+      return revalidateRunnableApproved(existing, { staleClaim: true });
+    }
+    if (!parseActionLedgerRef(existing.baseRequestId)) {
+      throw new GovernanceError(
+        409,
+        "not_authorized_by_action_ledger",
+        `request ${existing.id} was not authorized by Action Ledger and cannot execute in action_ledger mode`,
+      );
+    }
+    return existing;
+  }
+
   async function submit(input: { action: string; params: Params; actor: Actor; idempotencyKey: string }): Promise<GovRequest> {
     const { action, params, actor, idempotencyKey } = input;
     assertCommerceOrgAllowed(actor.orgId);
     const digest = paramsDigest(params);
     const replay = await findByKey(db, actor.orgId, idempotencyKey, action, digest);
-    if (replay) {
-      if (!isRunnable(replay.status)) return replay;
-      if (replay.status === "approved" && replay.claimedAt === null) {
-        return revalidateRunnableApproved(replay);
-      }
-      if (await isStaleReclaimableApproved(replay)) {
-        return revalidateRunnableApproved(replay, { staleClaim: true });
-      }
-      if (!parseActionLedgerRef(replay.baseRequestId)) {
-        throw new GovernanceError(
-          409,
-          "not_authorized_by_action_ledger",
-          `request ${replay.id} was not authorized by Action Ledger and cannot execute in action_ledger mode`,
-        );
-      }
-      return replay;
-    }
+    if (replay) return guardRunnableReplay(replay);
 
     const apart = separately(action, params);
     if (apart) throw new GovernanceError(409, "separate_approvals", apart);
@@ -1715,7 +1718,7 @@ export function actionLedgerGovernance(
         await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, "Action Ledger returned a mismatched payloadSha256", "payload_digest_mismatch");
         throw new GovernanceError(403, "payload_digest_mismatch", "Action Ledger returned a payloadSha256 that does not match the submitted action");
       }
-      return insertRequest(db, "action_ledger", {
+      const inserted = await insertRequest(db, "action_ledger", {
         orgId: actor.orgId,
         action,
         params,
@@ -1732,6 +1735,7 @@ export function actionLedgerGovernance(
         receiptDetail,
         now: now(),
       });
+      return inserted.baseRequestId === encodedRef ? inserted : guardRunnableReplay(inserted);
     }
 
     if (status === "approved") {
@@ -1752,7 +1756,7 @@ export function actionLedgerGovernance(
         throw error;
       }
       const decisionMeta = hasHumanApproval ? decisionMetaOf(actionObj) : null;
-      return insertRequest(db, "action_ledger", {
+      const inserted = await insertRequest(db, "action_ledger", {
         orgId: actor.orgId,
         action,
         params,
@@ -1771,6 +1775,7 @@ export function actionLedgerGovernance(
         receiptDetail,
         now: now(),
       });
+      return inserted.baseRequestId === encodedRef ? inserted : guardRunnableReplay(inserted);
     }
 
     throw unavailable(`the reply had an unexpected action status (${status})`);

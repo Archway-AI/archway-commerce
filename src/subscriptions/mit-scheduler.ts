@@ -44,15 +44,15 @@ const due = (c: ContractRow, now: Date) => c.status === "active" && c.nextBillin
 const challengeLifetimeMs = 15 * 60_000;
 const invalid = () => new WriteError(409, "MIT cycle is unavailable or has changed");
 
-/** Reads a ready/existing frozen MIT snapshot for a cycle so governance can pin its revision and total before approval. */
+/** Reads a ready/existing frozen MIT snapshot for the current unbilled cycle so governance can pin its revision and total before approval. */
 export async function findMitCycleTarget(q: Queryable, orgId: string, c: ContractRow, cycleIndex: number): Promise<MitCycleTarget | null> {
-  if (c.billingEngine !== engine) return null;
+  if (c.billingEngine !== engine || cycleIndex !== c.cyclesBilled) return null;
   const [existing] = await q
-    .select({ snapshotId: claims.snapshotId, billingRevision: claims.billingRevision })
+    .select({ snapshotId: claims.snapshotId, billingRevision: claims.billingRevision, claimState: claims.claimState })
     .from(claims)
     .where(and(eq(claims.orgId, orgId), eq(claims.contractId, c.id), eq(claims.cycleIndex, cycleIndex), eq(claims.billingEngine, engine)))
     .limit(1);
-  if (!existing?.snapshotId || existing.billingRevision !== c.billingRevision) return null;
+  if (!existing?.snapshotId || existing.claimState === "paid" || existing.billingRevision !== c.billingRevision) return null;
   const [snapshot] = await q
     .select()
     .from(paymentSnapshots)
@@ -69,7 +69,7 @@ export async function findMitCycleTarget(q: Queryable, orgId: string, c: Contrac
   };
 }
 
-async function assertMitTargetMatches(tx: Tx, c: ContractRow, claim: Claim | undefined, mitTarget: MitCycleTarget, now: Date): Promise<void> {
+async function assertMitTargetMatches(tx: Tx, c: ContractRow, claim: Claim | undefined, mitTarget: MitCycleTarget, now: Date, tax?: TaxProviderPort): Promise<void> {
   if (
     !claim ||
     claim.snapshotId !== mitTarget.snapshotId ||
@@ -81,6 +81,9 @@ async function assertMitTargetMatches(tx: Tx, c: ContractRow, claim: Claim | und
   }
   const snapshot = await snapshotOf({ tx, c, claim, now });
   if (snapshot.currency !== mitTarget.currency || mitTotal(snapshot).toString() !== mitTarget.totalMinor) {
+    throw invalid();
+  }
+  if (claim.claimState !== "paid" && !mitQuoteUsable(snapshot, tax, now)) {
     throw invalid();
   }
 }
@@ -155,18 +158,21 @@ async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, 
           eq(claims.contractId, id), eq(claims.cycleIndex, c.cyclesBilled)));
         if (current) throw invalid();
       }
-      if (mitTarget) {
-        if (cycleIndex !== undefined && cycleIndex !== c.cyclesBilled) throw invalid();
-        const [existing] = await tx.select().from(claims).where(and(eq(claims.orgId, orgId),
-          eq(claims.contractId, id), eq(claims.cycleIndex, c.cyclesBilled), eq(claims.billingEngine, engine))).for("update");
-        await assertMitTargetMatches(tx, c, existing, mitTarget, now);
-        if (!due(c, now)) throw invalid();
-        return existing!;
-      }
       if (cycleIndex !== undefined && cycleIndex !== c.cyclesBilled) {
         const [prior] = await tx.select().from(claims).where(and(eq(claims.orgId, orgId), eq(claims.contractId, id),
           eq(claims.cycleIndex, cycleIndex), eq(claims.billingEngine, engine), eq(claims.claimState, "paid")));
-        return prior ?? null;
+        if (prior && (!mitTarget || (prior.snapshotId === mitTarget.snapshotId && prior.billingRevision === mitTarget.billingRevision))) {
+          return prior;
+        }
+        if (mitTarget) throw invalid();
+        return null;
+      }
+      if (mitTarget) {
+        const [existing] = await tx.select().from(claims).where(and(eq(claims.orgId, orgId),
+          eq(claims.contractId, id), eq(claims.cycleIndex, c.cyclesBilled), eq(claims.billingEngine, engine))).for("update");
+        await assertMitTargetMatches(tx, c, existing, mitTarget, now, tax);
+        if (!due(c, now)) throw invalid();
+        return existing!;
       }
     }
     return unchanged(c) ? prepare(tx, c, now, tax, quote) : null;
@@ -439,7 +445,8 @@ export async function dispatchMitClaim(db: Db, gateway: PaymentGatewayPort, orgI
       if (bulk.version !== l.c.version) throw invalid();
     }
     if (mitTarget) {
-      await assertMitTargetMatches(l.tx, l.c, l.claim, mitTarget, now);
+      if (l.claim.claimState === "paid") return null;
+      await assertMitTargetMatches(l.tx, l.c, l.claim, mitTarget, now, tax);
     }
     return acquire(l, gateway, tax);
   });

@@ -201,11 +201,13 @@ export function baseGovernance(db: Db, cfg: BaseConfig, opts: { now?: () => Date
       throw new GovernanceError(409, "approval_hold_unavailable", `Base did not hold ${action} for a person, as it was asked to: Commerce did not run it`);
     }
     const executor = executorOf(r, status, ACTIONS[action].movesMoney);
-    return insertRequest(db, "base", {
+    const inserted = await insertRequest(db, "base", {
       orgId: actor.orgId, action, params, paramsSha256: digest, movesMoney: ACTIONS[action].movesMoney, level: level(r.level), requester: actor, idempotencyKey,
       status, executor, approval: status === "pending" ? null : "policy",
       reason: text(r.reason, "reason"), baseRequestId: text(r.id, "id"), now: now(), askedAt, askedSeq,
     });
+    if (isRunnable(inserted.status)) assertNotActionLedgerRequest(inserted);
+    return inserted;
   }
 
   async function decide(orgId: string, requestId: string, approver: Actor, verdict: "approve" | "reject", note?: string): Promise<GovRequest> {
