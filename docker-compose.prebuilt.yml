@@ -1,6 +1,6 @@
 # Prebuilt GHCR Compose stack for Archway Commerce (see docs/self-hosting.md).
 # Set ARCHWAY_IMAGE_TAG (or COMMERCE_IMAGE_TAG) in .env to pin a release tag without a leading `v`
-# (for example 0.1.0-beta.16). To pin immutable image digests instead, set ARCHWAY_ENGINE_IMAGE
+# (for example 0.1.0-beta.17). To pin immutable image digests instead, set ARCHWAY_ENGINE_IMAGE
 # and ARCHWAY_ADMIN_IMAGE to full `@sha256:...` references (engine and admin have distinct digests).
 services:
   db:
@@ -21,7 +21,7 @@ services:
   # One-shot migrator & least-privilege bootstrapper. Runs as the database owner to apply migrations,
   # force tenant RLS, provision the NOSUPERUSER NOBYPASSRLS runtime login, and revoke PUBLIC access.
   db-init:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.16}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.17}}}"
     restart: "no"
     command: ["node", "scripts/db-bootstrap-runtime.ts", "--expect-db", "commerce", "--expect-host", "db"]
     depends_on:
@@ -35,7 +35,7 @@ services:
       disable: true
 
   app:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.16}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.17}}}"
     restart: unless-stopped
     depends_on:
       db:
@@ -96,7 +96,7 @@ services:
       - "127.0.0.1:${COMMERCE_PORT:-4318}:4318"
 
   admin:
-    image: "${ARCHWAY_ADMIN_IMAGE:-ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.16}}}"
+    image: "${ARCHWAY_ADMIN_IMAGE:-ghcr.io/archway-ai/archway-commerce-admin:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.17}}}"
     restart: unless-stopped
     depends_on:
       app:
@@ -117,7 +117,7 @@ services:
       - "127.0.0.1:${ADMIN_PORT:-3713}:3713"
 
   cron:
-    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.16}}}"
+    image: "${ARCHWAY_ENGINE_IMAGE:-ghcr.io/archway-ai/archway-commerce:${ARCHWAY_IMAGE_TAG:-${COMMERCE_IMAGE_TAG:-0.1.0-beta.17}}}"
     command: ["node", "scripts/docker-cron.ts"]
     restart: on-failure
     depends_on:

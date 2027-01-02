@@ -303,27 +303,12 @@ function buildResolveResponse(input: {
   });
 }
 
-const ORDINARY_BRAINTREE_REFUND_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze([
-  "bind_candidate",
-  "mark_failed",
-]);
-
 function allowedResolutionsForListItem(
   provider: string,
   operation: string,
   lastErrorCode: string | null,
 ): readonly ReconciliationResolution[] {
-  const base = allowedResolutionsForReconciliationItem(provider, operation);
-  const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
-  const normalizedOperation = typeof operation === "string" ? operation.trim() : "";
-  if (
-    normalizedProvider === "braintree"
-    && normalizedOperation === "refund"
-    && lastErrorCode !== LATE_CREDIT_AFTER_FAILED_REFUND_ERROR
-  ) {
-    return ORDINARY_BRAINTREE_REFUND_RESOLUTIONS;
-  }
-  return base;
+  return allowedResolutionsForReconciliationItem(provider, operation, { lastErrorCode });
 }
 
 function classifyOp(
@@ -2492,7 +2477,21 @@ export function paymentReconciliationExecutors(deps: ExecutorDeps): Executors {
       if (!baseOpSpec) {
         throw new WriteError(409, `Operation kind ${op.operation} cannot be resolved through payment reconciliation`);
       }
-      if (!allowedResolutionsForReconciliationItem(route.paymentProvider, op.operation).includes(resolution)) {
+      if (
+        !allowedResolutionsForReconciliationItem(route.paymentProvider, op.operation, {
+          lastErrorCode: op.lastErrorCode,
+        }).includes(resolution)
+      ) {
+        if (
+          route.paymentProvider === "braintree"
+          && op.operation === "refund"
+          && resolution === "confirm"
+        ) {
+          throw new WriteError(
+            409,
+            "Cannot generically confirm a Braintree refund operation; use bind_candidate to verify and settle the refund",
+          );
+        }
         throw new WriteError(409, `${resolution} is not valid for ${route.paymentProvider} ${op.operation} operations`);
       }
       if (op.state === "refused") {

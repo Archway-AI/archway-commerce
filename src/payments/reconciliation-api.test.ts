@@ -3934,6 +3934,7 @@ test("PG18: H4 & M3 reject cross-refund mark_failed reuse (two $20 refunds on $1
       resourceKind: "reconciliation",
       hasResourceId: true,
       status: "refused",
+      contractValid: true,
       provider: "paypal",
       operation: "refund",
       resolution: "mark_failed",
