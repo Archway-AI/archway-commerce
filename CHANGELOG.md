@@ -7,6 +7,33 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.15] - 2027-01-02
+
+### Fixed
+
+- Selected an open packable order (skipping cancelled, closed, fulfilled,
+  refunded, and voided orders) for the `/settings/packing-slips` template
+  preview in `apps/admin/src/app/(admin)/settings/packing-slips/page.tsx` and
+  `preview-order.ts`, preventing `"nothing left to pack"` preview errors when
+  the shop's newest order has already shipped or been cancelled.
+- Isolated the marketing-consent mutation test in
+  `apps/admin/tests/e2e/admin.spec.ts` onto a dedicated throwaway customer so
+  the full shared-shop `main` Playwright family keeps seeded customer state
+  clean across all 35 spec files.
+
+### Changed
+
+- Refreshed measured Apple Silicon benchmark observations in `README.md` and
+  `docs/architecture.md` with `v0.1.0-beta.14` (`bf4920d6`) measurements
+  (`19.9 s` prebuilt quickstart, `1.40 s` cold / `0.66 s` warm strict refund
+  tour, `123 ms` zero-warning `doctor --demo`).
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.15`.
+
 ## [0.1.0-beta.14] - 2027-01-02
 
 ### Added
@@ -605,7 +632,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...HEAD
+[0.1.0-beta.15]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [0.1.0-beta.14]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.12...v0.1.0-beta.13
 [0.1.0-beta.12]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.11...v0.1.0-beta.12

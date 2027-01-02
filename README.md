@@ -18,7 +18,7 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 
 Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or launch in one click with [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1).
 
-1. Clone the repository, boot the prebuilt GHCR stack (`29.7 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)), and run the live Order `#1001` checkout-to-refund tour automatically.
+1. Clone the repository, boot the prebuilt GHCR stack (`19.9 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)), and run the live Order `#1001` checkout-to-refund tour automatically.
 
 ```sh
 git clone https://github.com/Archway-AI/archway-commerce.git
@@ -188,9 +188,9 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 
 | Metric | Measured result | Conditions |
 | --- | --- | --- |
-| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `29.7 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.13` (`d5af8ec6`, 2027-01-01), prebuilt `linux/arm64` GHCR app and admin pull with warm local `postgres:18`, empty volume through PostgreSQL 18 migrations, forced tenant RLS proof, `mock.shop` seed, and owner key mint. See the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
-| Live strict tour with refund (`node examples/tour.ts --strict --refund`) | `1.73 s` cold, `1.16 s` warm (`n=1` each) | Apple Silicon, `v0.1.0-beta.13` (`d5af8ec6`, 2027-01-01), against the prebuilt Docker stack with PostgreSQL 18 forced tenant RLS; discovery, `/ready`, catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `GET` zero-due review, `POST` confirm, `/orders/thanks`, Admin GraphQL `PAID` check, and `refundCreate` to `REFUNDED`. |
-| Zero-warning stack check (`pnpm doctor --demo`) | `229 ms` (`n=1`) | Apple Silicon, `v0.1.0-beta.13` (`d5af8ec6`, 2027-01-01), against the running prebuilt Docker stack; verifies Node 26, `.env`, `/health`, `/ready`, `/playground`, version match, and admin `/api/health`. |
+| `./scripts/quickstart.sh --prebuilt` (warm `postgres:18`) | `19.9 s` (`n=1`) | Apple Silicon, `v0.1.0-beta.14` (`bf4920d6`, 2027-01-02), prebuilt `linux/arm64` GHCR app and admin pull with warm local `postgres:18`, empty volume through PostgreSQL 18 migrations, forced tenant RLS proof, `mock.shop` seed, and owner key mint. See the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown). |
+| Live strict tour with refund (`node examples/tour.ts --strict --refund`) | `1.40 s` cold, `0.66 s` warm (`n=1` each) | Apple Silicon, `v0.1.0-beta.14` (`bf4920d6`, 2027-01-02), against the prebuilt Docker stack with PostgreSQL 18 forced tenant RLS; discovery, `/ready`, catalog, cart with `WELCOME10` and `DEMO-GIFT-CARD-2026`, `GET` zero-due review, `POST` confirm, `/orders/thanks`, Admin GraphQL `PAID` check, and `refundCreate` to `REFUNDED`. |
+| Zero-warning stack check (`pnpm doctor --demo`) | `123 ms` (`n=1`) | Apple Silicon, `v0.1.0-beta.14` (`bf4920d6`, 2027-01-02), against the running prebuilt Docker stack; verifies Node 26, `.env`, `/health`, `/ready`, `/playground`, version match, and admin `/api/health`. |
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`). |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop with lazy Admin GraphQL schema and lazy Wasm compilation. |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7 with identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`). |
