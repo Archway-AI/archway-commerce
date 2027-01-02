@@ -3,7 +3,7 @@ import { and, eq, lte } from "drizzle-orm";
 import { WriteError } from "../admin/input.ts";
 import { recordSaleTax } from "../checkout/tax-sale.ts";
 import { lockHolders } from "../customer/holders.ts";
-import type { Db, Tx } from "../db/client.ts";
+import type { Db, Queryable, Tx } from "../db/client.ts";
 import { withOrg } from "../db/org-scope.ts";
 import {
   type BulkCycleTarget, subscriptionContracts as contracts, subscriptionCycleCharges as claims, subscriptionCycleChargeAttempts as retries,
@@ -22,6 +22,13 @@ import { type MitQuote, previewMitTax, quoteMitTax, prepareMitSnapshot, hasMitSt
 import { requireOwner } from "./ownership.ts";
 
 export type ClaimState = "ready" | "claimed" | "sent" | "unknown" | "challenged" | "retry_due" | "paid" | "failed" | "skipped";
+/** Pinned MIT cycle snapshot, billing revision, and monetary total carried from governance approval into payment dispatch. */
+export type MitCycleTarget = {
+  readonly snapshotId: string;
+  readonly billingRevision: number;
+  readonly totalMinor: string;
+  readonly currency: string;
+};
 type Claim = typeof claims.$inferSelect;
 type Locked = {
   tx: Tx; c: ContractRow; claim: Claim; now: Date;
@@ -36,6 +43,47 @@ const due = (c: ContractRow, now: Date) => c.status === "active" && c.nextBillin
   !skipHeld(c, now) && !c.skippedDates.some(date => date.getTime() === c.nextBillingAt?.getTime());
 const challengeLifetimeMs = 15 * 60_000;
 const invalid = () => new WriteError(409, "MIT cycle is unavailable or has changed");
+
+/** Reads a ready/existing frozen MIT snapshot for a cycle so governance can pin its revision and total before approval. */
+export async function findMitCycleTarget(q: Queryable, orgId: string, c: ContractRow, cycleIndex: number): Promise<MitCycleTarget | null> {
+  if (c.billingEngine !== engine) return null;
+  const [existing] = await q
+    .select({ snapshotId: claims.snapshotId, billingRevision: claims.billingRevision })
+    .from(claims)
+    .where(and(eq(claims.orgId, orgId), eq(claims.contractId, c.id), eq(claims.cycleIndex, cycleIndex), eq(claims.billingEngine, engine)))
+    .limit(1);
+  if (!existing?.snapshotId || existing.billingRevision !== c.billingRevision) return null;
+  const [snapshot] = await q
+    .select()
+    .from(paymentSnapshots)
+    .where(and(eq(paymentSnapshots.orgId, orgId), eq(paymentSnapshots.id, existing.snapshotId)))
+    .limit(1);
+  if (!snapshot || snapshot.currency !== c.currency) return null;
+  const money = snapshot.money as { contractId?: unknown; cycleIndex?: unknown; totalMinor?: unknown } | null;
+  if (!money || money.contractId !== c.id || money.cycleIndex !== cycleIndex) return null;
+  return {
+    snapshotId: existing.snapshotId,
+    billingRevision: existing.billingRevision,
+    totalMinor: mitTotal(snapshot).toString(),
+    currency: snapshot.currency,
+  };
+}
+
+async function assertMitTargetMatches(tx: Tx, c: ContractRow, claim: Claim | undefined, mitTarget: MitCycleTarget, now: Date): Promise<void> {
+  if (
+    !claim ||
+    claim.snapshotId !== mitTarget.snapshotId ||
+    claim.billingRevision !== mitTarget.billingRevision ||
+    c.billingRevision !== mitTarget.billingRevision ||
+    c.currency !== mitTarget.currency
+  ) {
+    throw invalid();
+  }
+  const snapshot = await snapshotOf({ tx, c, claim, now });
+  if (snapshot.currency !== mitTarget.currency || mitTotal(snapshot).toString() !== mitTarget.totalMinor) {
+    throw invalid();
+  }
+}
 
 async function existingCycle(tx: Tx, c: ContractRow, now: Date, tax: TaxProviderPort | undefined, mode: "preview" | "lock") {
   const query = tx.select().from(claims).where(and(eq(claims.orgId, c.orgId), eq(claims.contractId, c.id),
@@ -73,13 +121,13 @@ type Candidate = { id: string; customerId: string; revision: number; index: numb
 const elapsed = (deadline?: number) => deadline !== undefined && Date.now() >= deadline;
 
 async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, tax: TaxProviderPort | undefined,
-  options: { scheduled: true; deadline?: number } | { scheduled: false; app?: string; cycleIndex?: number; bulkTarget?: BulkCycleTarget }) {
+  options: { scheduled: true; deadline?: number } | { scheduled: false; app?: string; cycleIndex?: number; bulkTarget?: BulkCycleTarget; mitTarget?: MitCycleTarget }) {
   const { id, customerId, revision, index } = row;
   const deadline = options.scheduled ? options.deadline : undefined;
   const where = and(contractWhere(orgId, id), eq(contracts.customerId, customerId));
   const unchanged = (c: ContractRow) => c.billingRevision === revision && c.cyclesBilled === index;
   let quote: MitQuote | undefined;
-  if (tax && tax.id !== "none") {
+  if (tax && tax.id !== "none" && (options.scheduled || !options.mitTarget)) {
     const invoice = await db.transaction(async tx => {
       const [c] = await tx.select().from(contracts).where(where);
       if (!c || !unchanged(c) || !due(c, now)) return;
@@ -100,12 +148,20 @@ async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, 
     if (!c || elapsed(deadline)) return null;
     if (!options.scheduled) {
       requireOwner(options.app, c);
-      const { cycleIndex, bulkTarget } = options;
+      const { cycleIndex, bulkTarget, mitTarget } = options;
       if (bulkTarget) {
         if (bulkTarget.version !== c.version || bulkTarget.expectedAt !== c.nextBillingAt?.toISOString() || cycleIndex !== c.cyclesBilled) throw invalid();
         const [current] = await tx.select({ id: claims.id }).from(claims).where(and(eq(claims.orgId, orgId),
           eq(claims.contractId, id), eq(claims.cycleIndex, c.cyclesBilled)));
         if (current) throw invalid();
+      }
+      if (mitTarget) {
+        if (cycleIndex !== undefined && cycleIndex !== c.cyclesBilled) throw invalid();
+        const [existing] = await tx.select().from(claims).where(and(eq(claims.orgId, orgId),
+          eq(claims.contractId, id), eq(claims.cycleIndex, c.cyclesBilled), eq(claims.billingEngine, engine))).for("update");
+        await assertMitTargetMatches(tx, c, existing, mitTarget, now);
+        if (!due(c, now)) throw invalid();
+        return existing!;
       }
       if (cycleIndex !== undefined && cycleIndex !== c.cyclesBilled) {
         const [prior] = await tx.select().from(claims).where(and(eq(claims.orgId, orgId), eq(claims.contractId, id),
@@ -117,10 +173,10 @@ async function claimCandidate(db: Db, orgId: string, row: Candidate, now: Date, 
   });
 }
 
-export function claimMitCycle(db: Db, orgId: string, contractId: string, now: Date, tax?: TaxProviderPort, app?: string, cycleIndex?: number, bulkTarget?: BulkCycleTarget) {
+export function claimMitCycle(db: Db, orgId: string, contractId: string, now: Date, tax?: TaxProviderPort, app?: string, cycleIndex?: number, bulkTarget?: BulkCycleTarget, mitTarget?: MitCycleTarget) {
   return withOrg(orgId, async () => {
     const [row] = await db.select(candidate).from(contracts).where(contractWhere(orgId, contractId));
-    return row ? claimCandidate(db, orgId, row, now, tax, { scheduled: false, app, cycleIndex, bulkTarget }) : null;
+    return row ? claimCandidate(db, orgId, row, now, tax, { scheduled: false, app, cycleIndex, bulkTarget, mitTarget }) : null;
   });
 }
 
@@ -375,12 +431,15 @@ const CHARGE_TIMEOUT_MS = 30_000;
 const unsentDelayMinutes = new Map<string, 15 | 30>();
 
 export async function dispatchMitClaim(db: Db, gateway: PaymentGatewayPort, orgId: string, claimId: string, now: Date, tax?: TaxProviderPort,
-  deadline?: number, bulk?: { app?: string; version: number }) {
+  deadline?: number, bulk?: { app?: string; version: number }, mitTarget?: MitCycleTarget) {
   const send = await locked(db, orgId, claimId, now, async l => {
     if (deadline !== undefined && deadline - Date.now() < CHARGE_TIMEOUT_MS) return null;
     if (bulk) {
       requireOwner(bulk.app, l.c);
       if (bulk.version !== l.c.version) throw invalid();
+    }
+    if (mitTarget) {
+      await assertMitTargetMatches(l.tx, l.c, l.claim, mitTarget, now);
     }
     return acquire(l, gateway, tax);
   });
@@ -499,9 +558,9 @@ export function reconcileUnknownMitClaim(db: Db, gateway: PaymentGatewayPort, or
 }
 
 export async function billMitCycle(db: Db, orgId: string, contractId: string, gateway: PaymentGatewayPort, now: Date,
-  app?: string, cycleIndex?: number, tax?: TaxProviderPort, bulkTarget?: BulkCycleTarget) {
-  const claim = await claimMitCycle(db, orgId, contractId, now, tax, app, cycleIndex, bulkTarget);
+  app?: string, cycleIndex?: number, tax?: TaxProviderPort, bulkTarget?: BulkCycleTarget, mitTarget?: MitCycleTarget) {
+  const claim = await claimMitCycle(db, orgId, contractId, now, tax, app, cycleIndex, bulkTarget, mitTarget);
   if (!claim) throw invalid();
-  await dispatchMitClaim(db, gateway, orgId, claim.id, now, tax, undefined, bulkTarget && { app, version: bulkTarget.version });
+  await dispatchMitClaim(db, gateway, orgId, claim.id, now, tax, undefined, bulkTarget && { app, version: bulkTarget.version }, mitTarget);
   return { claimId: claim.id };
 }

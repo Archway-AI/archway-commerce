@@ -13,6 +13,8 @@ import { shownBody } from "../governance/run.ts";
 import { addInterval } from "../subscriptions/contracts.ts";
 import type { ContractRow } from "../subscriptions/contracts.ts";
 import { planCycleForContract } from "../subscriptions/cycle-charges.ts";
+import { findMitCycleTarget } from "../subscriptions/mit-scheduler.ts";
+import type { MitCycleTarget } from "../subscriptions/mit-scheduler.ts";
 import { cycleNode, cyclesOf, selectNextCycle, selectSkippedCycle } from "../subscriptions/customer-api.ts";
 import type { Cycle } from "../subscriptions/customer-api.ts";
 import type { AdminGraphqlCtx } from "./context.ts";
@@ -170,12 +172,30 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
       selector,
     });
     const prior = await findPriorGovRequest(ctx, "cm.subscription.billing_attempt_create");
+    const matchesLegacyPrior =
+      prior !== null &&
+      prior.requestDigest === undefined &&
+      prior.expectedInvoiceId === undefined &&
+      prior.mitTarget === undefined &&
+      (prior.originTime ?? null) === (input.originTime ?? null) &&
+      (prior.cycleDate ?? null) === (pick?.date ?? null) &&
+      (pick?.index != null
+        ? prior.cycleIndex === pick.index
+        : c.billingEngine === "archway_mit"
+          ? typeof prior.cycleIndex === "number"
+          : (prior.cycleIndex ?? null) === null);
     let params: Params;
-    if (prior?.contractId === c.id && prior.idempotencyKey === input.idempotencyKey && prior.requestDigest === requestDigest) {
+    if (
+      prior !== null &&
+      prior.contractId === c.id &&
+      prior.idempotencyKey === input.idempotencyKey &&
+      (prior.requestDigest === requestDigest || matchesLegacyPrior)
+    ) {
       params = prior;
     } else {
       let cycleIndex: number | null = pick?.index ?? (c.billingEngine === "archway_mit" ? c.cyclesBilled : null);
       let expectedInvoiceId: string | undefined;
+      let mitTarget: MitCycleTarget | undefined;
       if (c.billingEngine === "stripe_billing") {
         const planned = await planCycleForContract(ctx.db, ctx.orgId, c, selector, new Date());
         if (planned.kind === "pay") {
@@ -185,6 +205,9 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
           cycleIndex = planned.claim.cycleIndex;
           expectedInvoiceId = planned.claim.stripeInvoiceId;
         }
+      } else if (c.billingEngine === "archway_mit" && cycleIndex !== null) {
+        const foundTarget = await findMitCycleTarget(ctx.db, ctx.orgId, c, cycleIndex);
+        if (foundTarget) mitTarget = foundTarget;
       }
       params = {
         contractId: c.id,
@@ -194,6 +217,7 @@ export const subscriptionBillingMutationResolvers: Record<string, (parent: unkno
         cycleDate: pick?.date ?? null,
         requestDigest,
         ...(expectedInvoiceId !== undefined ? { expectedInvoiceId } : {}),
+        ...(mitTarget !== undefined ? { mitTarget } : {}),
       };
     }
     const ran = await runGoverned(ctx, "cm.subscription.billing_attempt_create", params, { field: ["subscriptionContractId"], allowedCodes: BILLING_ATTEMPT_CODES });

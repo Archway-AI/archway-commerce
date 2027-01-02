@@ -20,7 +20,7 @@ import type { Db, Queryable, Tx } from "../db/client.ts";
 import * as cm from "../db/schema.ts";
 import { routeColumns } from "../payments/events.ts";
 import { logger } from "../ops/log.ts";
-import { billMitCycle } from "./mit-scheduler.ts";
+import { billMitCycle, type MitCycleTarget } from "./mit-scheduler.ts";
 import type { PaymentGatewayPort } from "../payments/port.ts";
 import type { TaxProviderPort } from "../tax/port.ts";
 import { addInterval, skipHeld, requireStripeBilling } from "./contracts.ts";
@@ -42,6 +42,8 @@ export type BillCycleInput = {
   bulkTarget?: cm.BulkCycleTarget;
   /** Bind a single-contract Stripe renewal retry to the unpaid invoice quoted before approval. */
   expectedInvoiceId?: string | null;
+  /** Bind an Archway MIT cycle to the approved snapshot, billing revision, and monetary total. */
+  mitTarget?: MitCycleTarget | null;
 };
 
 /** How far ahead a cycle may be named: the cycles the Admin API lists (subscription-billing.ts). */
@@ -332,6 +334,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
     if (originTime && originTime < c.createdAt) {
       return { plan: refuse(["subscriptionBillingAttemptInput", "originTime"], "Origin time is before the contract was created", "ORIGIN_TIME_BEFORE_CONTRACT_CREATION"), attempts: [] };
     }
+    if (input.mitTarget != null) throw changed();
     const { attempts, claims } = await contractRows(q, orgId, c.id);
     const plan = planCycle(c, attempts, claims, input.selector, now);
     // Never turn a second bulk submission into a retry of an unanswered payment or a newly outstanding invoice.
@@ -370,7 +373,7 @@ export async function billCycle(db: Db, stripe: StripePort | undefined, orgId: s
         throw new WriteError(409, "The billing cycle date changed");
       }
     }
-    return billMitCycle(db, orgId, seen.id, selected, now, input.app, input.selector?.index ?? seen.cyclesBilled, tax, target);
+    return billMitCycle(db, orgId, seen.id, selected, now, input.app, input.selector?.index ?? seen.cyclesBilled, tax, target, input.mitTarget ?? undefined);
   }
   requireStripeBilling(stripe);
   if (first.kind === "refuse") thrown(first);

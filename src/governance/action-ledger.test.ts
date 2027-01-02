@@ -29,6 +29,7 @@ import {
   subscriptionCycleCharges,
 } from "../db/schema.ts";
 import { billCycle, planCycleForContract } from "../subscriptions/cycle-charges.ts";
+import { claimMitCycle } from "../subscriptions/mit-scheduler.ts";
 import { baseGovernance } from "./base.ts";
 import {
   actionLedgerGovernance,
@@ -42,7 +43,7 @@ import {
   verifyWarrantToken,
 } from "./action-ledger.ts";
 import type { WarrantClaims } from "./action-ledger.ts";
-import { insertRequest } from "./ledger.ts";
+import { insertRequest, STALE_CLAIM_MS } from "./ledger.ts";
 import { GovernanceError } from "./port.ts";
 import type { Actor, Governance } from "./port.ts";
 import { governed, runApproved } from "./run.ts";
@@ -1171,13 +1172,34 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       status: "purchased",
       currency: "CAD",
     });
+    await t.db.insert(paymentAccounts).values({
+      orgId,
+      id: accountId,
+      paymentProvider: "braintree",
+      merchantRef: "bt_merch_1",
+      live: false,
+    });
+    await t.db.insert(paymentMerchantAccounts).values({
+      orgId,
+      id: merchantAccountId,
+      paymentProvider: "braintree",
+      providerAccountId: accountId,
+      externalRef: "bt_sub_1",
+      currency: "CAD",
+    });
     await t.db.insert(subscriptionContracts).values({
       orgId,
       id: contractId,
       legacyId: 3000000000001001n,
       customerId,
       status: "cancelled",
-      stripeSubscriptionId: `sub_test_${contractId.slice(0, 8)}`,
+      billingEngine: "archway_mit",
+      billingRevision: 1,
+      paymentProvider: "braintree",
+      providerAccountId: accountId,
+      merchantAccountId,
+      providerCustomerId: "bt_cust_1",
+      providerPaymentMethodId: "bt_pm_1",
       currency: "CAD",
       billingInterval: "MONTH",
       billingIntervalCount: 1,
@@ -1213,6 +1235,8 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       id: cycleChargeId,
       contractId,
       cycleIndex: 0,
+      billingEngine: "archway_mit",
+      billingRevision: 1,
       idempotencyKey: "sub_k_0",
       snapshotId,
     });
@@ -1222,21 +1246,6 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       orderId,
       amountMinor: 3300n,
       status: "pending",
-    });
-    await t.db.insert(paymentAccounts).values({
-      orgId,
-      id: accountId,
-      paymentProvider: "braintree",
-      merchantRef: "bt_merch_1",
-      live: false,
-    });
-    await t.db.insert(paymentMerchantAccounts).values({
-      orgId,
-      id: merchantAccountId,
-      paymentProvider: "braintree",
-      providerAccountId: accountId,
-      externalRef: "bt_sub_1",
-      currency: "CAD",
     });
     await t.db.insert(providerOperations).values({
       orgId,
@@ -1297,14 +1306,50 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(gcImport.kind, "executed");
 
-    // 6. cm.subscription.billing_attempt_create uses frozen snapshot totalMinor (including exclusive tax) for bound cycleIndex
+    // 6. cm.subscription.billing_attempt_create uses frozen snapshot totalMinor (including exclusive tax) when mitTarget pins snapshot/revision/total
+    const mitTarget = { snapshotId, billingRevision: 1, totalMinor: "11000", currency: "CAD" };
     const subBill = await governed(rt, {
       action: "cm.subscription.billing_attempt_create",
-      params: { contractId, cycleIndex: 0, idempotencyKey: "sub_k_0" },
+      params: { contractId, cycleIndex: 0, idempotencyKey: "sub_k_0", mitTarget },
       actor: owner,
       idempotencyKey: key(),
     });
     assert.equal(subBill.kind, "executed");
+
+    // 6a. Omitting mitTarget or passing a drifted revision/total fails closed, and claimMitCycle rejects a drifted revision with 409
+    await assert.rejects(
+      governed(rt, {
+        action: "cm.subscription.billing_attempt_create",
+        params: { contractId, cycleIndex: 0, idempotencyKey: "sub_k_0_unpinned" },
+        actor: owner,
+        idempotencyKey: key(),
+      }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
+    );
+    await assert.rejects(
+      governed(rt, {
+        action: "cm.subscription.billing_attempt_create",
+        params: { contractId, cycleIndex: 0, idempotencyKey: "sub_k_0_stale_rev", mitTarget: { ...mitTarget, billingRevision: 2 } },
+        actor: owner,
+        idempotencyKey: key(),
+      }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
+    );
+    await t.db
+      .update(subscriptionContracts)
+      .set({
+        billingRevision: 2,
+        status: "active",
+        paymentProvider: "braintree",
+        providerAccountId: accountId,
+        merchantAccountId,
+        nextBillingAt: new Date(clock.getTime() - 60_000),
+      })
+      .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)));
+    await assert.rejects(
+      claimMitCycle(t.db, orgId, contractId, clock, undefined, undefined, 0, undefined, mitTarget),
+      (e: unknown) => e instanceof WriteError && e.status === 409,
+    );
 
     // 6b. Normal Stripe renewal retry with expectedInvoiceId resolves recorded unpaid invoice amount without a pre-existing cycle claim,
     // and billCycle() refuses execution (409) if expectedInvoiceId no longer matches the contract's unpaid invoice
@@ -2133,6 +2178,70 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       .from(govRequests)
       .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, pendingReq.id)));
     assert.equal(stillPending!.status, "pending", "mismatched denied envelope never rejected local pending request");
+  });
+
+  test("(z) stale-claim recovery requires live Action Ledger authorization before reclaiming, while preserving result replay and outcome_unknown reconciliation", async () => {
+    await fresh();
+    const gov = makeGov();
+    const refundParams = { orderId: randomUUID(), amountMinor: 1500, currency: "USD" };
+
+    // 1. Stale claim on a resumable action (`cm.payment.refund`) with NO executionResult: if warrant expired, BOTH submit() replay and runApproved() refuse without executing
+    const k1 = key();
+    const approved1 = await gov.submit({ action: "cm.payment.refund", params: refundParams, actor: agent, idempotencyKey: k1 });
+    assert.equal(approved1.status, "approved");
+    const staleAt = new Date(clock.getTime() - STALE_CLAIM_MS - 60_000);
+    await t.db
+      .update(govRequests)
+      .set({ claimedAt: staleAt })
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, approved1.id)));
+    clock = new Date(clock.getTime() + mock.warrantTtlMs + 60_000);
+    const ranBefore = ran.length;
+    await assert.rejects(
+      governed(runtime(gov), { action: "cm.payment.refund", params: refundParams, actor: agent, idempotencyKey: k1 }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "warrant_expired",
+    );
+    await assert.rejects(
+      runApproved(runtime(gov), orgId, approved1.id),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "warrant_expired",
+    );
+    assert.equal(ran.length, ranBefore, "stale claim never executed after warrant expiry");
+    const [row1] = await t.db
+      .select({ status: govRequests.status, claimedAt: govRequests.claimedAt })
+      .from(govRequests)
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, approved1.id)));
+    assert.equal(row1!.status, "approved", "stale claimed row is not overwritten as expired");
+    assert.ok(row1!.claimedAt);
+
+    // 2. Same stale-claim check when remote action is denied
+    const k2 = key();
+    const approved2 = await gov.submit({ action: "cm.payment.refund", params: refundParams, actor: agent, idempotencyKey: k2 });
+    await t.db
+      .update(govRequests)
+      .set({ claimedAt: new Date(clock.getTime() - STALE_CLAIM_MS - 60_000) })
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, approved2.id)));
+    mock.declineInCockpit(ledgerIdOf(approved2.baseRequestId), "revoked", "Revoked after crash");
+    await assert.rejects(
+      runApproved(runtime(gov), orgId, approved2.id),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "action_not_executable",
+    );
+    assert.equal(ran.length, ranBefore, "stale claim never executed after remote denial");
+
+    // 3. Preserves delivery of already-performed effects: when executionResult IS stored on a stale claim, runApproved replays and delivers it even after warrant expiry
+    const k3 = key();
+    const approved3 = await gov.submit({ action: "cm.payment.refund", params: refundParams, actor: agent, idempotencyKey: k3 });
+    await t.db
+      .update(govRequests)
+      .set({
+        claimedAt: new Date(clock.getTime() - STALE_CLAIM_MS - 60_000),
+        executionResult: { status: 200, body: { id: "re_already_done" } },
+      })
+      .where(and(eq(govRequests.orgId, orgId), eq(govRequests.id, approved3.id)));
+    clock = new Date(clock.getTime() + mock.warrantTtlMs + 60_000);
+    const replayed = await runApproved(runtime(gov), orgId, approved3.id);
+    assert.equal(replayed.kind, "executed");
+    assert.equal(replayed.request.status, "executed");
+    assert.deepEqual(replayed.result, { status: 200, body: { id: "re_already_done" } });
+    assert.equal(ran.length, ranBefore, "replayed stored result without re-running executor");
   });
 
   test("RFC 8785 canonicalization is key-order independent and preview uses dryRun=true", async () => {

@@ -40,7 +40,7 @@ import { logger } from "../ops/log.ts";
 import { paypalPostCaptureObservationSnapshotId, paypalRequestSnapshotId } from "../payments/paypal-adapter.ts";
 import type { PaymentProviderId } from "../payments/port.ts";
 import { parseOrderAuthorizationOpKey } from "../payments/reconciliation-contract.ts";
-import { ACTIONS, currencyOfParams, isAction, isOwnerOnly } from "./actions.ts";
+import { ACTIONS, actionDef, currencyOfParams, isAction, isOwnerOnly } from "./actions.ts";
 import { paramsDigest } from "./canonical.ts";
 import {
   appendReceipt,
@@ -53,6 +53,7 @@ import {
   recordDecision,
   recordDenied,
   requireRequest,
+  STALE_CLAIM_MS,
   toRequest,
 } from "./ledger.ts";
 import { orgBound } from "./org-bound.ts";
@@ -834,12 +835,15 @@ async function resolveMoneyImpact(
       const pinnedInvoiceId = expectedInvoiceId ?? bulkInvoiceId;
       if (!contractId || (cycleIndex === null && !pinnedInvoiceId)) return null;
       const [contract] = await db
-        .select({ currency: subscriptionContracts.currency })
+        .select({
+          currency: subscriptionContracts.currency,
+          billingRevision: subscriptionContracts.billingRevision,
+        })
         .from(subscriptionContracts)
         .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)))
         .limit(1);
       const contractCurrency = normalizeCurrency(contract?.currency);
-      if (!contractCurrency) return null;
+      if (!contract || !contractCurrency) return null;
 
       const charge =
         cycleIndex !== null
@@ -848,6 +852,7 @@ async function resolveMoneyImpact(
                 .select({
                   id: subscriptionCycleCharges.id,
                   snapshotId: subscriptionCycleCharges.snapshotId,
+                  billingRevision: subscriptionCycleCharges.billingRevision,
                   stripeInvoiceId: subscriptionCycleCharges.stripeInvoiceId,
                 })
                 .from(subscriptionCycleCharges)
@@ -864,6 +869,25 @@ async function resolveMoneyImpact(
 
       if (charge?.snapshotId) {
         if (pinnedInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) return null;
+        if (!isObject(params.mitTarget)) return null;
+        const mitTarget = params.mitTarget;
+        const targetSnapshotId = typeof mitTarget.snapshotId === "string" ? mitTarget.snapshotId.trim() : "";
+        const targetRevision =
+          typeof mitTarget.billingRevision === "number" && Number.isSafeInteger(mitTarget.billingRevision)
+            ? mitTarget.billingRevision
+            : null;
+        const targetTotal = parseNonNegativeSafeInt(mitTarget.totalMinor);
+        const targetCurrency = normalizeCurrency(mitTarget.currency);
+        if (
+          targetSnapshotId !== charge.snapshotId ||
+          targetRevision === null ||
+          targetRevision !== contract.billingRevision ||
+          charge.billingRevision !== targetRevision ||
+          targetTotal === undefined ||
+          targetCurrency !== contractCurrency
+        ) {
+          return null;
+        }
         const [snapshot] = await db
           .select({ currency: paymentSnapshots.currency, money: paymentSnapshots.money })
           .from(paymentSnapshots)
@@ -874,7 +898,7 @@ async function resolveMoneyImpact(
         if (snapCurrency !== contractCurrency) return null;
         if (snapshot.money.contractId !== contractId || snapshot.money.cycleIndex !== cycleIndex) return null;
         const amount = parseNonNegativeSafeInt(snapshot.money.totalMinor);
-        return amount !== undefined ? { amountCents: amount, currency: snapCurrency } : null;
+        return amount !== undefined && amount === targetTotal ? { amountCents: amount, currency: snapCurrency } : null;
       }
 
       if (charge && pinnedInvoiceId && charge.stripeInvoiceId && charge.stripeInvoiceId !== pinnedInvoiceId) {
@@ -1443,11 +1467,32 @@ export function actionLedgerGovernance(
   }
 
   /**
-   * Revalidates a runnable, unclaimed `approved` request live against Action Ledger before execution
-   * (on `get()` or `submit()` replay), ensuring standalone requests, revocations, or expired warrants fail closed.
-   * Uses the erasure-proof `baseRequestId` (`al:<actionId>:<payloadSha256>`) so customer erasure never loses provenance.
+   * Returns true when a claimed `approved` resumable request has no stored execution result and its claim
+   * is old enough for `claimRequest()` to reclaim (using either PostgreSQL's `now()` or the adapter clock).
+   * Preserves result replay (`executionResult !== null`) and `outcome_unknown` reconciliation without blocking.
    */
-  async function revalidateRunnableApproved(current: GovRequest): Promise<GovRequest> {
+  async function isStaleReclaimableApproved(current: GovRequest): Promise<boolean> {
+    if (current.status !== "approved" || current.claimedAt === null) return false;
+    if (!actionDef(current.action).resumable) return false;
+    const [state] = await db
+      .select({
+        hasResult: sql<boolean>`${govRequests.executionResult} is not null`,
+        isDbStale: sql<boolean>`${govRequests.claimedAt} <= now() - ${`${STALE_CLAIM_MS} milliseconds`}::interval`,
+      })
+      .from(govRequests)
+      .where(and(eq(govRequests.orgId, current.orgId), eq(govRequests.id, current.id)))
+      .limit(1);
+    if (!state || state.hasResult) return false;
+    return opts.now ? now().getTime() - current.claimedAt.getTime() >= STALE_CLAIM_MS : state.isDbStale;
+  }
+
+  /**
+   * Revalidates a runnable `approved` request live against Action Ledger before execution or stale-claim
+   * takeover (on `get()` or `submit()` replay), ensuring standalone requests, revocations, or expired
+   * warrants fail closed. For stale claims (`staleClaim: true`), refuses recovery without overwriting the
+   * local status so already-performed effects or concurrent completions remain reconcilable.
+   */
+  async function revalidateRunnableApproved(current: GovRequest, opts: { staleClaim?: boolean } = {}): Promise<GovRequest> {
     const ref = parseActionLedgerRef(current.baseRequestId);
     if (!ref) {
       throw new GovernanceError(
@@ -1465,10 +1510,16 @@ export function actionLedgerGovernance(
     const status = typeof actionObj.status === "string" ? actionObj.status : "";
     if (status === "expired") {
       warrantCache.delete(actionId);
+      if (opts.staleClaim) {
+        throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${actionId} expired before stale-claim recovery`);
+      }
       return markExpiredLocally(current.orgId, current.id, actionId);
     }
     if (status === "denied") {
       warrantCache.delete(actionId);
+      if (opts.staleClaim) {
+        throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${actionId} was denied before stale-claim recovery`);
+      }
       const { approverId, note } = decisionMetaOf(actionObj);
       return withTx(db, async (tx) => {
         const locked = await requireRequest(tx, current.orgId, current.id, true);
@@ -1484,6 +1535,9 @@ export function actionLedgerGovernance(
     }
     if (status !== "approved") {
       warrantCache.delete(actionId);
+      if (opts.staleClaim) {
+        throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${actionId} is ${status || "unknown"}, not approved`);
+      }
       const latest = await requireRequest(db, current.orgId, current.id);
       if (latest.claimedAt !== null || !isRunnable(latest.status)) return latest;
       throw new GovernanceError(409, "action_not_executable", `Action Ledger action ${actionId} is ${status || "unknown"}, not approved`);
@@ -1505,7 +1559,7 @@ export function actionLedgerGovernance(
       });
     } catch (error) {
       warrantCache.delete(actionId);
-      if (error instanceof GovernanceError && error.code === "warrant_expired") {
+      if (!opts.staleClaim && error instanceof GovernanceError && error.code === "warrant_expired") {
         return markExpiredLocally(current.orgId, current.id, actionId);
       }
       throw error;
@@ -1577,6 +1631,9 @@ export function actionLedgerGovernance(
       if (!isRunnable(replay.status)) return replay;
       if (replay.status === "approved" && replay.claimedAt === null) {
         return revalidateRunnableApproved(replay);
+      }
+      if (await isStaleReclaimableApproved(replay)) {
+        return revalidateRunnableApproved(replay, { staleClaim: true });
       }
       if (!parseActionLedgerRef(replay.baseRequestId)) {
         throw new GovernanceError(
@@ -1915,6 +1972,10 @@ export function actionLedgerGovernance(
 
     if (current.status === "approved" && current.claimedAt === null) {
       return revalidateRunnableApproved(current);
+    }
+
+    if (await isStaleReclaimableApproved(current)) {
+      return revalidateRunnableApproved(current, { staleClaim: true });
     }
 
     if (isRunnable(current.status)) {
