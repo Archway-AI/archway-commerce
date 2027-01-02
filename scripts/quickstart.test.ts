@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const QUICKSTART_SH = fileURLToPath(new URL("./quickstart.sh", import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const SHELLS = [
   ...(existsSync("/bin/bash") ? ["/bin/bash"] : []),
   "bash",
@@ -38,7 +39,8 @@ test("quickstart.sh prints usage on --help and exits 2 on unknown options", () =
   for (const shell of SHELLS) {
     const help = spawnSync(shell, [QUICKSTART_SH, "--help"], { encoding: "utf8" });
     assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--mcp\] \[--allow-legacy-image\]/);
+    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--tour\] \[--mcp\] \[--allow-legacy-image\]/);
+    assert.match(help.stdout, /--tour\s+Run the strict checkout-to-refund tour/);
     assert.match(help.stdout, /--mcp\s+Also mint a 30-day agent key/);
     assert.match(help.stdout, /--allow-legacy-image\s+Permit HTTP 404 from \/ready/);
 
@@ -133,14 +135,43 @@ test("validate_compose_env rejects an existing .env with empty Compose secrets o
   }
 });
 
-function runQuickstartWithStubs(args: string[], envFileContent: string, readyStatus = "200") {
+type StubRunOptions = {
+  readyStatus?: string;
+  /** string => stub host node returning this version; null => PATH with no node binary; undefined => inherit host PATH. */
+  nodeStubVersion?: string | null;
+  tourExitCode?: number;
+};
+
+function buildPathWithoutNode(binDir: string): string {
+  const safeBin = join(binDir, "posix");
+  mkdirSync(safeBin, { recursive: true });
+  for (const cmd of ["awk", "bash", "cat", "chmod", "dirname", "env", "mkdir", "openssl", "rm", "tr"]) {
+    const resolved = spawnSync("bash", ["-c", 'command -v "$1"', "_", cmd], { encoding: "utf8" });
+    const target = resolved.stdout.trim();
+    if (resolved.status === 0 && target) {
+      symlinkSync(target, join(safeBin, cmd));
+    }
+  }
+  return `${binDir}:${safeBin}`;
+}
+
+function runQuickstartWithStubs(args: string[], envFileContent: string, readyStatusOrOpts: string | StubRunOptions = "200") {
+  const opts: StubRunOptions = typeof readyStatusOrOpts === "string"
+    ? { readyStatus: readyStatusOrOpts }
+    : readyStatusOrOpts;
+  const readyStatus = opts.readyStatus ?? "200";
+  const tourExitCode = opts.tourExitCode ?? 0;
   const root = mkdtempSync(join(tmpdir(), "quickstart-run-test-"));
   try {
     mkdirSync(join(root, "scripts"));
     mkdirSync(join(root, "bin"));
+    mkdirSync(join(root, "examples"));
     copyFileSync(QUICKSTART_SH, join(root, "scripts", "quickstart.sh"));
+    writeFileSync(join(root, "examples", "tour.ts"), "// tour fixture marker\nconsole.log('tour ok');\n", "utf8");
     writeFileSync(join(root, ".env"), envFileContent, "utf8");
     const log = join(root, "calls.log");
+    const envLog = join(root, "env.log");
+    const stdinLog = join(root, "stdin.log");
     const stub = (name: string, body: string) => {
       writeFileSync(join(root, "bin", name), `#!/usr/bin/env bash\nprintf '${name} %s\\n' "$*" >> "$STUB_LOG"\n${body}\n`, "utf8");
       chmodSync(join(root, "bin", name), 0o755);
@@ -149,6 +180,11 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
       'case "$*" in',
       `  *"gov-keys.ts create"*"--kind person"*) printf 'id   ${OWNER_ID}\\nkey  ${OWNER_KEY}\\n' ;;`,
       `  *"gov-keys.ts create"*"--kind agent"*) printf 'id   agent-id\\nkey  ${AGENT_KEY}\\n' ;;`,
+      '  *"--input-type=module-typescript - --strict --refund"*)',
+      '    printf \'docker_env ARCHWAY_OWNER_KEY=%s ARCHWAY_API_URL=%s ADMIN_BASE_URL=%s ARCHWAY_STOREFRONT_TOKEN=%s\\n\' "${ARCHWAY_OWNER_KEY:-}" "${ARCHWAY_API_URL:-}" "${ADMIN_BASE_URL:-}" "${ARCHWAY_STOREFRONT_TOKEN:-}" >> "$ENV_LOG"',
+      '    cat > "$STDIN_LOG"',
+      '    printf \'6. Cleanup       Refunded 27.50 CAD back to gift card ...2026 (order #1001 REFUNDED)\\n\'',
+      '    exit "$TOUR_EXIT_CODE" ;;',
       "esac",
       "exit 0",
     ].join("\n"));
@@ -158,11 +194,40 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
       "esac",
       "exit 0",
     ].join("\n"));
-    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, STUB_LOG: log, READY_STATUS: readyStatus };
-    for (const name of ["COMMERCE_PORT", "ADMIN_PORT", "POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD", "POSTGRES_APP_USER", "ADMIN_SESSION_SECRET"]) delete env[name];
+
+    let pathValue = `${join(root, "bin")}:${process.env.PATH}`;
+    if (opts.nodeStubVersion === null) {
+      pathValue = buildPathWithoutNode(join(root, "bin"));
+    } else if (typeof opts.nodeStubVersion === "string") {
+      stub("node", [
+        'if [ "${1:-}" = "--version" ]; then',
+        `  printf '%s\\n' '${opts.nodeStubVersion}'`,
+        "  exit 0",
+        "fi",
+        'printf \'node_env ARCHWAY_OWNER_KEY=%s ARCHWAY_API_URL=%s ADMIN_BASE_URL=%s ARCHWAY_STOREFRONT_TOKEN=%s\\n\' "${ARCHWAY_OWNER_KEY:-}" "${ARCHWAY_API_URL:-}" "${ADMIN_BASE_URL:-}" "${ARCHWAY_STOREFRONT_TOKEN:-}" >> "$ENV_LOG"',
+        'printf \'6. Cleanup       Refunded 27.50 CAD back to gift card ...2026 (order #1001 REFUNDED)\\n\'',
+        'exit "$TOUR_EXIT_CODE"',
+      ].join("\n"));
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: pathValue,
+      STUB_LOG: log,
+      ENV_LOG: envLog,
+      STDIN_LOG: stdinLog,
+      READY_STATUS: readyStatus,
+      TOUR_EXIT_CODE: String(tourExitCode),
+    };
+    for (const name of ["COMMERCE_PORT", "ADMIN_PORT", "ARCHWAY_PUBLIC_URL", "POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD", "POSTGRES_APP_USER", "ADMIN_SESSION_SECRET", "ARCHWAY_OWNER_KEY", "ARCHWAY_ADMIN_KEY"]) {
+      delete env[name];
+    }
     const result = spawnSync("bash", [join(root, "scripts", "quickstart.sh"), ...args], { cwd: root, encoding: "utf8", env });
     const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
-    return { ...result, calls, root };
+    const envTrace = existsSync(envLog) ? readFileSync(envLog, "utf8") : "";
+    const stdinTrace = existsSync(stdinLog) ? readFileSync(stdinLog, "utf8") : "";
+    const envFileAfter = existsSync(join(root, ".env")) ? readFileSync(join(root, ".env"), "utf8") : "";
+    return { ...result, calls, envTrace, stdinTrace, envFileAfter, root };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -306,4 +371,152 @@ test("quickstart.sh --prebuilt keeps --prebuilt in the MCP next step", () => {
   assert.match(run.stdout, /4\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
   assert.match(run.stdout, /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m);
   assert.match(run.stdout, /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml down/);
+});
+
+test("node_tour_mode classifies Node 22/23/24/26 versions accurately across bash versions", () => {
+  const cases: ReadonlyArray<[string, string]> = [
+    ["v26.14.0", "native"],
+    ["v25.0.0", "native"],
+    ["v24.22.3", "native"],
+    ["v24.0.0", "native"],
+    ["v23.6.0", "native"],
+    ["v23.5.0", "strip-types-flag"],
+    ["v22.18.0", "native"],
+    ["v22.17.1", "strip-types-flag"],
+    ["v22.6.0", "strip-types-flag"],
+    ["v22.5.1", "unsupported:v22.5.1"],
+    ["v20.19.0", "unsupported:v20.19.0"],
+    ["v18.20.0", "unsupported:v18.20.0"],
+    ["v24", "unsupported:24"],
+    ["", "unsupported:unknown"],
+  ];
+
+  for (const shell of SHELLS) {
+    for (const [ver, expected] of cases) {
+      const actual = execFileSync(
+        shell,
+        ["-c", 'source "$1" && node_tour_mode "$2"', "_", QUICKSTART_SH, ver],
+        { encoding: "utf8" },
+      );
+      assert.equal(actual, expected, `${shell}: node_tour_mode(${JSON.stringify(ver)})`);
+    }
+  }
+});
+
+test("quickstart.sh --prebuilt --tour runs strict refund tour on host Node 24/26 via env only and prints clear next steps", () => {
+  for (const nodeVersion of ["v26.14.0", "v24.22.3", "v22.18.0"]) {
+    const run = runQuickstartWithStubs(["--prebuilt", "--tour"], FILLED_ENV, { nodeStubVersion: nodeVersion });
+    assert.equal(run.status, 0, `${nodeVersion}: ${run.stdout}${run.stderr}`);
+    assert.match(run.calls, new RegExp(`^node ${run.root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/examples/tour\\.ts --strict --refund$`, "m"));
+    assert.doesNotMatch(run.calls, /--experimental-strip-types/);
+    assert.equal(run.calls.includes(OWNER_KEY), false, `${nodeVersion}: owner key must never appear in process argv`);
+    assert.equal(run.envFileAfter.includes(OWNER_KEY), false, `${nodeVersion}: owner key must never be written to .env`);
+    assert.match(
+      run.envTrace,
+      new RegExp(`^node_env ARCHWAY_OWNER_KEY=${OWNER_KEY} ARCHWAY_API_URL=http://127\\.0\\.0\\.1:4318 ADMIN_BASE_URL=http://127\\.0\\.0\\.1:3713 ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret$`, "m"),
+    );
+    assert.match(run.stdout, /1\. Open Merchant Admin:\s+http:\/\/127\.0\.0\.1:3713\/sign-in$/m);
+    assert.match(run.stdout, /2\. Open GraphQL Playground:\s+http:\/\/127\.0\.0\.1:4318\/playground$/m);
+    assert.match(run.stdout, /3\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
+    assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+  }
+});
+
+test("quickstart.sh --prebuilt --tour adds --experimental-strip-types on Node 22.6-22.17 without leaking owner key", () => {
+  const run = runQuickstartWithStubs(["--prebuilt", "--tour"], FILLED_ENV, { nodeStubVersion: "v22.17.1" });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(
+    run.calls,
+    new RegExp(`^node --experimental-strip-types ${run.root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/examples/tour\\.ts --strict --refund$`, "m"),
+  );
+  assert.equal(run.calls.includes(OWNER_KEY), false, "owner key must never appear in process argv");
+  assert.equal(run.envFileAfter.includes(OWNER_KEY), false, "owner key must never be written to .env");
+  assert.match(run.envTrace, new RegExp(`ARCHWAY_OWNER_KEY=${OWNER_KEY}`));
+});
+
+test("quickstart.sh --prebuilt --tour falls back to Node 26 inside app container when host node is missing or < 22.6", () => {
+  for (const nodeStubVersion of [null, "v20.19.0"] as const) {
+    const label = nodeStubVersion ?? "missing";
+    const run = runQuickstartWithStubs(["--prebuilt", "--tour"], FILLED_ENV, { nodeStubVersion });
+    assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
+    assert.match(run.stdout, /running the strict checkout-to-refund tour inside the app container \(Node 26\)/);
+    assert.match(
+      run.calls,
+      /^docker compose -f docker-compose\.prebuilt\.yml exec -T -e ARCHWAY_OWNER_KEY -e ARCHWAY_API_URL -e ADMIN_BASE_URL -e ARCHWAY_STOREFRONT_TOKEN app node --input-type=module-typescript - --strict --refund$/m,
+    );
+    assert.equal(run.calls.includes(OWNER_KEY), false, `${label}: owner key must never appear in docker compose exec argv`);
+    assert.equal(run.envFileAfter.includes(OWNER_KEY), false, `${label}: owner key must never be written to .env`);
+    assert.match(
+      run.envTrace,
+      new RegExp(`^docker_env ARCHWAY_OWNER_KEY=${OWNER_KEY} ARCHWAY_API_URL=http://127\\.0\\.0\\.1:4318 ADMIN_BASE_URL=http://127\\.0\\.0\\.1:3713 ARCHWAY_STOREFRONT_TOKEN=prototype-not-a-secret$`, "m"),
+    );
+    assert.match(run.stdinTrace, /\/\/ tour fixture marker/);
+    assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+  }
+});
+
+test("quickstart.sh --prebuilt --tour fails clearly when host node is unavailable and COMMERCE_PORT differs from 4318", () => {
+  const run = runQuickstartWithStubs(["--prebuilt", "--tour"], `${FILLED_ENV}COMMERCE_PORT=4400\n`, { nodeStubVersion: null });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /host Node\.js >= 22\.6 is required when COMMERCE_PORT \(4400\)/);
+  assert.doesNotMatch(run.stdout, /Archway Commerce is running\./);
+});
+
+test("quickstart.sh --prebuilt --tour --mcp runs tour, mints MCP key, and avoids leaking owner key", () => {
+  const run = runQuickstartWithStubs(["--prebuilt", "--tour", "--mcp"], FILLED_ENV, { nodeStubVersion: "v24.22.3" });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.calls, /examples\/tour\.ts --strict --refund/);
+  assert.match(run.calls, /--kind agent/);
+  assert.equal(run.calls.includes(OWNER_KEY), false, "owner key must never appear in process argv");
+  assert.match(run.stdout, /3\. Paste the MCP config below into your agent client$/m);
+  assert.match(run.stdout, /claude mcp add archway-commerce/);
+  assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+});
+
+test("quickstart.sh --tour fails closed without printing running banner or minting MCP agent key when tour fails", () => {
+  const run = runQuickstartWithStubs(["--prebuilt", "--tour", "--mcp"], FILLED_ENV, {
+    nodeStubVersion: "v24.22.3",
+    tourExitCode: 1,
+  });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /The --tour verification failed/);
+  assert.doesNotMatch(run.calls, /--kind agent/, "must not mint orphaned MCP key after tour failure");
+  assert.doesNotMatch(run.stdout, /Archway Commerce is running\./);
+});
+
+test("quickstart.sh --tour --allow-legacy-image fails clearly when /ready returns 404", () => {
+  const run = runQuickstartWithStubs(["--prebuilt", "--tour", "--allow-legacy-image"], FILLED_ENV, {
+    readyStatus: "404",
+    nodeStubVersion: "v24.22.3",
+  });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /--tour requires a current image that exposes \/ready/);
+  assert.doesNotMatch(run.calls, /examples\/tour\.ts/);
+});
+
+test(".devcontainer/devcontainer.json is valid JSON matching the prebuilt ports, Node 26, pnpm, and quickstart --tour", () => {
+  const devcontainerPath = join(REPO_ROOT, ".devcontainer", "devcontainer.json");
+  const config = JSON.parse(readFileSync(devcontainerPath, "utf8")) as {
+    image?: string;
+    features?: Record<string, Record<string, unknown>>;
+    forwardPorts?: number[];
+    portsAttributes?: Record<string, { label?: string; onAutoForward?: string }>;
+    postAttachCommand?: string;
+  };
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { packageManager?: string };
+  const compose = readFileSync(join(REPO_ROOT, "docker-compose.prebuilt.yml"), "utf8");
+
+  assert.ok(config.features?.["ghcr.io/devcontainers/features/docker-in-docker:2"], "docker-in-docker:2 feature required");
+  const nodeFeature = config.features?.["ghcr.io/devcontainers/features/node:2"] ?? config.features?.["ghcr.io/devcontainers/features/node:1"];
+  assert.ok(nodeFeature, "devcontainer node feature required");
+  assert.equal(nodeFeature.version, "26");
+  const expectedPnpm = pkg.packageManager?.replace(/^pnpm@/, "");
+  assert.equal(nodeFeature.pnpmVersion, expectedPnpm);
+
+  assert.match(compose, /127\.0\.0\.1:\$\{COMMERCE_PORT:-4318\}:4318/);
+  assert.match(compose, /127\.0\.0\.1:\$\{ADMIN_PORT:-3713\}:3713/);
+  assert.deepEqual(config.forwardPorts, [4318, 3713]);
+  assert.ok(config.portsAttributes?.["4318"]?.label?.includes("Commerce API"));
+  assert.ok(config.portsAttributes?.["3713"]?.label?.includes("Merchant Admin"));
+  assert.match(config.postAttachCommand ?? "", /\.\/scripts\/quickstart\.sh --prebuilt --tour/);
 });
