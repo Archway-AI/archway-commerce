@@ -552,6 +552,33 @@ describe("an empty zero-total placement through the database (step 2A condition 
     }));
     assert.ok("refused" in s6Mid && s6Mid.refused.code === "P4_line", json(s6Mid));
 
+    // Booking the quantity-holding leg first on a two-zero-amount-Stripe-leg return refund keeps a pending cm__refunds row clean under P1c_refund_cells_without_refund while the zero-amount sibling reservation remains open, and flags it once the sibling is released while still pending.
+    const o6b = await insertOrder(t.pool, { lines: ["F"] });
+    const ret6b = randomUUID();
+    const ref6b = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "place", key: "place", lines: [{ line: o6b.lineIds.F, qty: 1n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "pay", key: "pay:a", ref: "pi_a", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "pay", key: "pay:b", ref: "pi_b", tender: "stripe", amount: 0n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, { type: "return_receive", key: "recv", returnId: ret6b, gen: 0, lines: [{ line: o6b.lineIds.F, qty: 1n }] }));
+    const s6b = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, {
+      type: "refund", key: "r1", refundId: ref6b, lines: [{ line: o6b.lineIds.F, qty: 1n }],
+      legs: [{ tender: "stripe", ref: "pi_a", amount: 0n }, { tender: "stripe", ref: "pi_b", amount: 0n }], G: 0n,
+    }));
+    assert.ok(!("refused" in s6b), json(s6b));
+    await t.pool.query(
+      "insert into base.cm__refunds (org_id, id, order_id, amount_minor, status) values ($1, $2, $3, 0, 'pending')",
+      [o6b.orgId, ref6b, o6b.orderId],
+    );
+    const s6bBookA = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, {
+      type: "book_refund", key: "r1:book-a", scope: s6b.entries[0].group_seq, ref: "pi_a", refundId: ref6b, amount: 0n,
+    }));
+    assert.ok(!("refused" in s6bBookA), json(s6bBookA));
+    assert.deepEqual((await ruleRows(t.pool, o6b.orgId, o6b.orderId)).filter((r) => r.rule === "P1c_refund_cells_without_refund"), []);
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o6b.orgId, o6b.orderId, {
+      type: "release", key: "r1:fail-b", scope: s6b.entries[0].group_seq, ref: "pi_b", failedLeg: true,
+    }));
+    assert.equal((await ruleRows(t.pool, o6b.orgId, o6b.orderId)).filter((r) => r.rule === "P1c_refund_cells_without_refund").length, 1);
+
     const o7 = await insertOrder(t.pool, { lines: ["B"] });
     const ret7 = randomUUID();
     const ref7a = randomUUID();

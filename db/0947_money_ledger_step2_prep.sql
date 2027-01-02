@@ -116,10 +116,14 @@ having (sum(e.amount_minor) <> 0 or coalesce(sum(e.quantity), 0) <> 0)
     select 1 from base.cm__refunds r
     where r.org_id = e.org_id and r.order_id = e.order_id and r.id::text = e.source_id
       and (r.status = 'succeeded'
-           or (r.status = 'pending' and coalesce((select sum(x.amount_minor) from e x
-                                                  where x.org_id = e.org_id and x.order_id = e.order_id
-                                                    and x.book = 'reservation' and x.source_kind = 'refund'
-                                                    and x.source_id = e.source_id), 0) > 0)))
+           or (r.status = 'pending' and exists (
+                 select 1 from e x
+                 where x.org_id = e.org_id and x.order_id = e.order_id
+                   and x.kind = 'reserve' and x.source_kind = 'refund'
+                   and x.source_id = e.source_id
+                   and not exists (select 1 from e u
+                                   where u.org_id = x.org_id and u.order_id = x.order_id
+                                     and u.reverses_seq = x.seq)))))
 ) q
 union all
 select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
