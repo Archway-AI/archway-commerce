@@ -884,9 +884,14 @@ a { color: inherit; }
   display: flex;
   flex-direction: column;
   transform: translateX(100%);
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  visibility: hidden;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 200ms;
 }
-.cart-drawer.open { transform: translateX(0); }
+.cart-drawer.open {
+  transform: translateX(0);
+  visibility: visible;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+}
 .drawer-head {
   padding: 16px 20px;
   border-bottom: 1px solid var(--line);
@@ -1161,9 +1166,14 @@ a { color: inherit; }
   display: flex;
   flex-direction: column;
   transform: translateY(100%);
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  visibility: hidden;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 180ms;
 }
-.wire-panel.open { transform: translateY(0); }
+.wire-panel.open {
+  transform: translateY(0);
+  visibility: visible;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+}
 .wire-head {
   padding: 8px 16px;
   background: var(--rail);
@@ -1429,7 +1439,7 @@ a { color: inherit; }
 </main>
 
 <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
-<aside id="cart-drawer" class="cart-drawer" role="dialog" aria-modal="true" aria-labelledby="cart-drawer-title" aria-hidden="true">
+<aside id="cart-drawer" class="cart-drawer" role="dialog" aria-modal="true" aria-labelledby="cart-drawer-title" aria-hidden="true" inert>
   <div class="drawer-head">
     <div class="drawer-title-wrap">
       <h2 id="cart-drawer-title">Cart</h2>
@@ -1475,7 +1485,7 @@ a { color: inherit; }
   </div>
 </aside>
 
-<section id="wire-panel" class="wire-panel" aria-label="Shopify 2026-10 GraphQL Wire Inspector" aria-hidden="true">
+<section id="wire-panel" class="wire-panel" aria-label="Shopify 2026-10 GraphQL Wire Inspector" aria-hidden="true" inert>
   <div class="wire-head">
     <div class="wire-title">
       <span>Shopify ${safeApiVersion} Wire Inspector</span>
@@ -1852,28 +1862,66 @@ a { color: inherit; }
     renderCart();
   }
 
+  let lastFocusedBeforeCart = null;
+  let lastFocusedBeforeWire = null;
+
+  function focusableElementsIn(container) {
+    return Array.from(container.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter((el) => !el.classList.contains("hidden") && el.getClientRects().length > 0);
+  }
+
   function openCartDrawer() {
+    if (!els.cartDrawer.classList.contains("open")) {
+      lastFocusedBeforeCart = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     els.drawerBackdrop.classList.add("open");
     els.cartDrawer.classList.add("open");
+    els.cartDrawer.inert = false;
+    els.cartDrawer.removeAttribute("inert");
     els.drawerBackdrop.setAttribute("aria-hidden", "false");
     els.cartDrawer.setAttribute("aria-hidden", "false");
     els.cartTrigger.setAttribute("aria-expanded", "true");
     els.cartClose.focus();
   }
 
-  function closeCartDrawer() {
+  function closeCartDrawer(options = {}) {
+    const restoreFocus = options.restoreFocus !== false;
     els.drawerBackdrop.classList.remove("open");
     els.cartDrawer.classList.remove("open");
+    els.cartDrawer.inert = true;
+    els.cartDrawer.setAttribute("inert", "");
     els.drawerBackdrop.setAttribute("aria-hidden", "true");
     els.cartDrawer.setAttribute("aria-hidden", "true");
     els.cartTrigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus) {
+      const target = lastFocusedBeforeCart && lastFocusedBeforeCart.isConnected ? lastFocusedBeforeCart : els.cartTrigger;
+      lastFocusedBeforeCart = null;
+      if (target && typeof target.focus === "function") target.focus();
+    } else {
+      lastFocusedBeforeCart = null;
+    }
   }
 
   function setWireOpen(open) {
+    const wasOpen = els.wirePanel.classList.contains("open");
+    if (open && !wasOpen) {
+      lastFocusedBeforeWire = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     els.wirePanel.classList.toggle("open", open);
+    els.wirePanel.inert = !open;
+    if (open) els.wirePanel.removeAttribute("inert");
+    else els.wirePanel.setAttribute("inert", "");
     els.wirePanel.setAttribute("aria-hidden", String(!open));
     els.wireToggle.setAttribute("aria-expanded", String(open));
     document.body.classList.toggle("inspector-open", open);
+    if (open) {
+      els.wireClose.focus();
+    } else if (wasOpen && (els.wirePanel.contains(document.activeElement) || document.activeElement === document.body)) {
+      const target = lastFocusedBeforeWire && lastFocusedBeforeWire.isConnected ? lastFocusedBeforeWire : els.wireToggle;
+      lastFocusedBeforeWire = null;
+      if (target && typeof target.focus === "function") target.focus();
+    }
   }
 
   function setDrawerError(message) {
@@ -2148,84 +2196,116 @@ a { color: inherit; }
     }
   }
 
+  let pendingCartCreate = null;
+  let cartMutationQueue = Promise.resolve();
+
+  function enqueueCartMutation(task) {
+    const run = cartMutationQueue.then(task, task);
+    cartMutationQueue = run.catch(() => {});
+    return run;
+  }
+
   async function ensureCart() {
     if (state.cart && state.cart.id) return state.cart;
-    const data = await storefrontRequest(CART_CREATE, { input: {} });
-    checkUserErrors("cartCreate", data.cartCreate && data.cartCreate.userErrors);
-    if (!data.cartCreate || !data.cartCreate.cart) throw new Error("cartCreate returned no cart");
-    setCart(data.cartCreate.cart);
-    return data.cartCreate.cart;
-  }
-
-  async function addToCart(merchandiseId, quantity) {
-    setDrawerError("");
-    const cart = await ensureCart();
-    const data = await storefrontRequest(CART_LINES_ADD, {
-      cartId: cart.id,
-      lines: [{ merchandiseId, quantity }],
-    });
-    checkUserErrors("cartLinesAdd", data.cartLinesAdd && data.cartLinesAdd.userErrors);
-    if (!data.cartLinesAdd || !data.cartLinesAdd.cart) throw new Error("cartLinesAdd returned no cart");
-    setCart(data.cartLinesAdd.cart);
-    return data.cartLinesAdd.cart;
-  }
-
-  async function updateLineQuantity(lineId, nextQuantity) {
-    if (!state.cart) return;
-    setDrawerError("");
+    if (pendingCartCreate) return pendingCartCreate;
+    pendingCartCreate = (async () => {
+      const data = await storefrontRequest(CART_CREATE, { input: {} });
+      checkUserErrors("cartCreate", data.cartCreate && data.cartCreate.userErrors);
+      if (!data.cartCreate || !data.cartCreate.cart) throw new Error("cartCreate returned no cart");
+      setCart(data.cartCreate.cart);
+      return data.cartCreate.cart;
+    })();
     try {
-      if (nextQuantity <= 0) {
-        await removeLine(lineId);
-        return;
+      return await pendingCartCreate;
+    } finally {
+      pendingCartCreate = null;
+    }
+  }
+
+  function addToCart(merchandiseId, quantity) {
+    return enqueueCartMutation(async () => {
+      setDrawerError("");
+      const cart = await ensureCart();
+      const data = await storefrontRequest(CART_LINES_ADD, {
+        cartId: cart.id,
+        lines: [{ merchandiseId, quantity }],
+      });
+      checkUserErrors("cartLinesAdd", data.cartLinesAdd && data.cartLinesAdd.userErrors);
+      if (!data.cartLinesAdd || !data.cartLinesAdd.cart) throw new Error("cartLinesAdd returned no cart");
+      setCart(data.cartLinesAdd.cart);
+      return data.cartLinesAdd.cart;
+    });
+  }
+
+  async function removeLineUnlocked(lineId) {
+    if (!state.cart) return;
+    const data = await storefrontRequest(CART_LINES_REMOVE, {
+      cartId: state.cart.id,
+      lineIds: [lineId],
+    });
+    checkUserErrors("cartLinesRemove", data.cartLinesRemove && data.cartLinesRemove.userErrors);
+    if (data.cartLinesRemove && data.cartLinesRemove.cart) setCart(data.cartLinesRemove.cart);
+  }
+
+  function updateLineQuantity(lineId, nextQuantity) {
+    return enqueueCartMutation(async () => {
+      if (!state.cart) return;
+      setDrawerError("");
+      try {
+        if (nextQuantity <= 0) {
+          await removeLineUnlocked(lineId);
+          return;
+        }
+        const data = await storefrontRequest(CART_LINES_UPDATE, {
+          cartId: state.cart.id,
+          lines: [{ id: lineId, quantity: nextQuantity }],
+        });
+        checkUserErrors("cartLinesUpdate", data.cartLinesUpdate && data.cartLinesUpdate.userErrors);
+        if (data.cartLinesUpdate && data.cartLinesUpdate.cart) setCart(data.cartLinesUpdate.cart);
+      } catch (err) {
+        setDrawerError(err instanceof Error ? err.message : String(err));
       }
-      const data = await storefrontRequest(CART_LINES_UPDATE, {
-        cartId: state.cart.id,
-        lines: [{ id: lineId, quantity: nextQuantity }],
-      });
-      checkUserErrors("cartLinesUpdate", data.cartLinesUpdate && data.cartLinesUpdate.userErrors);
-      if (data.cartLinesUpdate && data.cartLinesUpdate.cart) setCart(data.cartLinesUpdate.cart);
-    } catch (err) {
-      setDrawerError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function removeLine(lineId) {
-    if (!state.cart) return;
-    setDrawerError("");
-    try {
-      const data = await storefrontRequest(CART_LINES_REMOVE, {
-        cartId: state.cart.id,
-        lineIds: [lineId],
-      });
-      checkUserErrors("cartLinesRemove", data.cartLinesRemove && data.cartLinesRemove.userErrors);
-      if (data.cartLinesRemove && data.cartLinesRemove.cart) setCart(data.cartLinesRemove.cart);
-    } catch (err) {
-      setDrawerError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function updateDiscountCodes(codes) {
-    setDrawerError("");
-    const cart = await ensureCart();
-    const data = await storefrontRequest(CART_DISCOUNTS_UPDATE, {
-      cartId: cart.id,
-      discountCodes: codes,
     });
-    checkUserErrors("cartDiscountCodesUpdate", data.cartDiscountCodesUpdate && data.cartDiscountCodesUpdate.userErrors);
-    if (data.cartDiscountCodesUpdate && data.cartDiscountCodesUpdate.cart) setCart(data.cartDiscountCodesUpdate.cart);
-    return data.cartDiscountCodesUpdate && data.cartDiscountCodesUpdate.cart;
   }
 
-  async function updateGiftCardCodes(codes) {
-    setDrawerError("");
-    const cart = await ensureCart();
-    const data = await storefrontRequest(CART_GIFTCARDS_UPDATE, {
-      cartId: cart.id,
-      giftCardCodes: codes,
+  function removeLine(lineId) {
+    return enqueueCartMutation(async () => {
+      if (!state.cart) return;
+      setDrawerError("");
+      try {
+        await removeLineUnlocked(lineId);
+      } catch (err) {
+        setDrawerError(err instanceof Error ? err.message : String(err));
+      }
     });
-    checkUserErrors("cartGiftCardCodesUpdate", data.cartGiftCardCodesUpdate && data.cartGiftCardCodesUpdate.userErrors);
-    if (data.cartGiftCardCodesUpdate && data.cartGiftCardCodesUpdate.cart) setCart(data.cartGiftCardCodesUpdate.cart);
-    return data.cartGiftCardCodesUpdate && data.cartGiftCardCodesUpdate.cart;
+  }
+
+  function updateDiscountCodes(codes) {
+    return enqueueCartMutation(async () => {
+      setDrawerError("");
+      const cart = await ensureCart();
+      const data = await storefrontRequest(CART_DISCOUNTS_UPDATE, {
+        cartId: cart.id,
+        discountCodes: codes,
+      });
+      checkUserErrors("cartDiscountCodesUpdate", data.cartDiscountCodesUpdate && data.cartDiscountCodesUpdate.userErrors);
+      if (data.cartDiscountCodesUpdate && data.cartDiscountCodesUpdate.cart) setCart(data.cartDiscountCodesUpdate.cart);
+      return data.cartDiscountCodesUpdate && data.cartDiscountCodesUpdate.cart;
+    });
+  }
+
+  function updateGiftCardCodes(codes) {
+    return enqueueCartMutation(async () => {
+      setDrawerError("");
+      const cart = await ensureCart();
+      const data = await storefrontRequest(CART_GIFTCARDS_UPDATE, {
+        cartId: cart.id,
+        giftCardCodes: codes,
+      });
+      checkUserErrors("cartGiftCardCodesUpdate", data.cartGiftCardCodesUpdate && data.cartGiftCardCodesUpdate.userErrors);
+      if (data.cartGiftCardCodesUpdate && data.cartGiftCardCodesUpdate.cart) setCart(data.cartGiftCardCodesUpdate.cart);
+      return data.cartGiftCardCodesUpdate && data.cartGiftCardCodesUpdate.cart;
+    });
   }
 
   function pickDemoVariant() {
@@ -2268,19 +2348,23 @@ a { color: inherit; }
 
       setDemoStatus("Setting demo buyer identity via cartBuyerIdentityUpdate...");
       const countryCode = state.shop.countryCode || "CA";
-      const buyerData = await storefrontRequest(CART_BUYER_UPDATE, {
-        cartId: cart.id,
-        buyerIdentity: {
-          email: CONFIG.demoBuyerEmail,
-          countryCode,
-          deliveryAddressPreferences: [{ deliveryAddress: demoAddressFor(countryCode) }],
-        },
+      cart = await enqueueCartMutation(async () => {
+        const currentCart = await ensureCart();
+        const buyerData = await storefrontRequest(CART_BUYER_UPDATE, {
+          cartId: currentCart.id,
+          buyerIdentity: {
+            email: CONFIG.demoBuyerEmail,
+            countryCode,
+            deliveryAddressPreferences: [{ deliveryAddress: demoAddressFor(countryCode) }],
+          },
+        });
+        checkUserErrors("cartBuyerIdentityUpdate", buyerData.cartBuyerIdentityUpdate && buyerData.cartBuyerIdentityUpdate.userErrors);
+        if (buyerData.cartBuyerIdentityUpdate && buyerData.cartBuyerIdentityUpdate.cart) {
+          setCart(buyerData.cartBuyerIdentityUpdate.cart);
+          return buyerData.cartBuyerIdentityUpdate.cart;
+        }
+        return currentCart;
       });
-      checkUserErrors("cartBuyerIdentityUpdate", buyerData.cartBuyerIdentityUpdate && buyerData.cartBuyerIdentityUpdate.userErrors);
-      if (buyerData.cartBuyerIdentityUpdate && buyerData.cartBuyerIdentityUpdate.cart) {
-        cart = buyerData.cartBuyerIdentityUpdate.cart;
-        setCart(cart);
-      }
 
       if (cart && isZeroMoney(cart.cost && cart.cost.totalAmount)) {
         setDemoStatus("Ready: total due is 0.00. Click Open Hosted Checkout to place your live order.");
@@ -2625,7 +2709,7 @@ a { color: inherit; }
   els.wireToggle.addEventListener("click", () => setWireOpen(!els.wirePanel.classList.contains("open")));
   els.heroWireBtn.addEventListener("click", () => setWireOpen(true));
   els.drawerOpenWire.addEventListener("click", () => {
-    closeCartDrawer();
+    closeCartDrawer({ restoreFocus: false });
     setWireOpen(true);
   });
   els.wireClose.addEventListener("click", () => setWireOpen(false));
@@ -2682,6 +2766,21 @@ a { color: inherit; }
     if (e.key === "Escape") {
       if (els.cartDrawer.classList.contains("open")) closeCartDrawer();
       else if (els.wirePanel.classList.contains("open")) setWireOpen(false);
+    } else if (e.key === "Tab" && els.cartDrawer.classList.contains("open")) {
+      const focusables = focusableElementsIn(els.cartDrawer);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !els.cartDrawer.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !els.cartDrawer.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 

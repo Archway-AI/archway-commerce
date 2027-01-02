@@ -182,18 +182,23 @@ The default [`docker-compose.yml`](../docker-compose.yml) builds from your local
 
 Keep an encrypted backup of `.env` (especially `ARCHWAY_SECRETS_KEY`) separate from PostgreSQL backups. Encrypted shop credentials in `cm__shop_secrets` cannot be decrypted without `ARCHWAY_SECRETS_KEY`.
 
-Take logical PostgreSQL backups with `pg_dump` in custom format and verify restores against a clean database with `scripts/runtime-proof.ts` and `scripts/check-invariants.ts`.
+Take logical PostgreSQL backups with `pg_dump` in custom format and verify restores against a separate throwaway database (never overwrite the live `commerce` database while `app` and `cron` are running).
 
 ```sh
-# Logical backup of the commerce database
+# 1. Logical backup of the commerce database
 docker compose -f docker-compose.prebuilt.yml exec -T db \
   pg_dump -U postgres -Fc commerce > "commerce-$(date -u +%Y%m%dT%H%M%SZ).dump"
 
-# Restore into a fresh database and verify forced tenant RLS
+# 2. Verify the dump against a separate throwaway database without touching live data
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  pg_restore -U postgres -d commerce --clean --if-exists < commerce-backup.dump
-docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts
+  createdb -U postgres commerce_restore_check
+docker compose -f docker-compose.prebuilt.yml exec -T db \
+  pg_restore -U postgres -d commerce_restore_check --no-owner --no-privileges < commerce-backup.dump
+docker compose -f docker-compose.prebuilt.yml exec -T db \
+  dropdb -U postgres commerce_restore_check
 ```
+
+For an in-place disaster recovery restore into `commerce`, stop writers first (`docker compose -f docker-compose.prebuilt.yml stop app admin cron`), restore with `pg_restore --clean --if-exists -d commerce`, restart the stack so `db-init` reapplies grants and RLS checks, and verify with `docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts` and `scripts/check-invariants.ts`.
 
 To export a single shop's non-secret business data as deterministic NDJSON plus a SHA-256 `manifest.json` (`archway.commerce.tenant_export.v1`), run `scripts/export-tenant.ts`. It executes inside one read-only `REPEATABLE READ` transaction as `commerce_app`, requires no `BYPASSRLS` privilege, and omits credentials, sessions, and delivery queues. See [export a shop's data](multi-shop.md#export-a-shops-data).
 

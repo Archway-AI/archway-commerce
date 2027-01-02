@@ -81,6 +81,18 @@ describe("create-shop CLI", () => {
       (error: Error) => error.message.includes("--api-url") && !error.message.includes("hunter2"),
     );
     assert.throws(
+      () => parseCreateShopArgs(["--name", "Acme", "--handle", "acme", "--api-url", "http://api.example.com"], { ARCHWAY_PLATFORM_ADMIN_KEY: PLATFORM_KEY }),
+      /--api-url must use https for non-loopback hosts/,
+    );
+    assert.equal(
+      parseCreateShopArgs(["--name", "Acme", "--handle", "acme", "--api-url", "http://127.0.0.1:4318"], { ARCHWAY_PLATFORM_ADMIN_KEY: PLATFORM_KEY }).kind,
+      "create",
+    );
+    assert.equal(
+      parseCreateShopArgs(["--name", "Acme", "--handle", "acme", "--api-url", "http://localhost:4318"], { ARCHWAY_PLATFORM_ADMIN_KEY: PLATFORM_KEY }).kind,
+      "create",
+    );
+    assert.throws(
       () => parseCreateShopArgs(["--name", "Acme", "--handle", "acme", "--token", "bad token with space"]),
       (error: Error) => error.message.includes("printable ASCII") && !error.message.includes("bad token"),
     );

@@ -65,6 +65,8 @@ Options:
 `;
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
 function normalizeApiUrl(raw: string | undefined): string {
   const value = raw?.trim() || DEFAULT_API_URL;
   const parsed = URL.parse(value);
@@ -73,6 +75,9 @@ function normalizeApiUrl(raw: string | undefined): string {
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error("--api-url must not include credentials, query parameters, or a fragment.");
+  }
+  if (parsed.protocol !== "https:" && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error("--api-url must use https for non-loopback hosts (plain http is allowed only for 127.0.0.1, localhost, or [::1]).");
   }
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }

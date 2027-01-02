@@ -40,7 +40,7 @@ export function detectMcpRepoRoot(startDir: string): string | undefined {
   }
 }
 
-function validateEndpointUrl(raw: string, flag: string): { href: string; isLoopback: boolean; origin: string } {
+function validateEndpointUrl(raw: string, flag: string): { href: string; isLoopback: boolean; origin: string; port: string } {
   let url: URL;
   try {
     url = new URL(raw);
@@ -54,7 +54,7 @@ function validateEndpointUrl(raw: string, flag: string): { href: string; isLoopb
   if (url.protocol !== "https:" && !isLoopback) {
     throw new Error(`${flag} must be https (plain http only to 127.0.0.1 or localhost)`);
   }
-  return { href: url.href.replace(/\/+$/, ""), isLoopback, origin: url.origin };
+  return { href: url.href.replace(/\/+$/, ""), isLoopback, origin: url.origin, port: url.port };
 }
 
 export function mcpConfig(o: McpConfigOptions): string {
@@ -95,7 +95,7 @@ export function mcpConfig(o: McpConfigOptions): string {
       : `claude mcp add --transport http ${NAME} ${shellQuote(endpoint.href)}`;
     const snippets: Record<Exclude<Client, "all">, string> = { "claude-code": claudeCode, cursor: json, "claude-desktop": json };
     if (o.client !== "all") return snippets[o.client];
-    const startCmd = [command, ...args, "--http"].map(shellQuote).join(" ");
+    const startCmd = [command, ...args, "--http", ...(endpoint.port ? ["--port", endpoint.port] : [])].map(shellQuote).join(" ");
     const authNotes = needsBearer
       ? [
         `# Remote HTTPS endpoint: export ARCHWAY_MCP_TOKEN="your-bearer-token" before running Claude Code.`,

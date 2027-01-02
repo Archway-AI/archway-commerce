@@ -81,8 +81,13 @@ describe("archway mcp config", () => {
 
     const httpAll = mcpConfig({ ...base, client: "all", transport: "http" });
     assert.match(httpAll, /Transport: Streamable HTTP \(http:\/\/127\.0\.0\.1:4715\/mcp\)/);
+    assert.match(httpAll, /--http --port 4715/);
     assert.match(httpAll, /claude mcp add --transport http archway-commerce/);
     assert.match(httpAll, /"type": "http"/);
+
+    const httpCustomPort = mcpConfig({ ...base, client: "all", transport: "http", mcpUrl: "http://127.0.0.1:5000/mcp" });
+    assert.match(httpCustomPort, /--http --port 5000/);
+    assert.match(httpCustomPort, /curl -sf http:\/\/127\.0\.0\.1:5000\/health/);
 
     assert.throws(() => mcpConfig({ ...base, transport: "http", mcpUrl: "http://mcp.example.com/mcp" }), /--mcp-url must be https/);
     assert.throws(() => mcpConfig({ ...base, transport: "stdio", mcpUrl: DEFAULT_MCP_URL }), /--mcp-url can only be used with --transport http/);

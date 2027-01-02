@@ -576,3 +576,61 @@ test("escapeHtml and safeJsonForScript neutralize HTML and script breakout seque
   assert.ok(!encoded.includes(">"));
   assert.ok(!encoded.includes("&"));
 });
+
+test("closed cart drawer and wire inspector start inert and hidden, and client script serializes concurrent cart creations", async () => {
+  const storefront = await listenLoopback(
+    createDemoStorefrontServer({
+      apiUrl: "http://127.0.0.1:4318",
+      publicApiUrl: "http://127.0.0.1:4318",
+      adminUrl: "http://127.0.0.1:3713",
+      storefrontToken: "prototype-not-a-secret",
+    }),
+  );
+  try {
+    const res = await fetch(`${storefront.url}/`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /<aside id="cart-drawer"[^>]*aria-hidden="true"[^>]*\binert\b/);
+    assert.match(html, /<section id="wire-panel"[^>]*aria-hidden="true"[^>]*\binert\b/);
+    assert.match(html, /\.cart-drawer\s*\{[^}]*visibility:\s*hidden;/);
+    assert.match(html, /\.wire-panel\s*\{[^}]*visibility:\s*hidden;/);
+
+    const queueMatch = /(let pendingCartCreate = null;[\s\S]+?function addToCart[\s\S]+?\n  \})/.exec(html);
+    assert.ok(queueMatch, "expected cart queue and addToCart implementation");
+    const calls: string[] = [];
+    let cartCreateCount = 0;
+    const lines: Array<{ merchandiseId: string; quantity: number }> = [];
+    const sandbox: Record<string, unknown> = {
+      state: { cart: null },
+      CART_CREATE: "CART_CREATE",
+      CART_LINES_ADD: "CART_LINES_ADD",
+      setDrawerError: () => {},
+      checkUserErrors: () => {},
+      setCart: (cart: unknown) => {
+        (sandbox.state as { cart: unknown }).cart = cart;
+      },
+      storefrontRequest: async (query: string, vars: { lines?: Array<{ merchandiseId: string; quantity: number }> }) => {
+        calls.push(query);
+        if (query === "CART_CREATE") {
+          cartCreateCount += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return { cartCreate: { cart: { id: "cart-1", lines: { nodes: [] } }, userErrors: [] } };
+        }
+        if (query === "CART_LINES_ADD") {
+          lines.push(...(vars.lines ?? []));
+          return { cartLinesAdd: { cart: { id: "cart-1", lines: { nodes: [...lines] } }, userErrors: [] } };
+        }
+        throw new Error(`unexpected query ${query}`);
+      },
+    };
+    vm.runInNewContext(`${queueMatch[1]}\nthis.addToCart = addToCart;`, sandbox);
+    const addToCart = sandbox.addToCart as (id: string, qty: number) => Promise<{ id: string; lines: { nodes: Array<{ merchandiseId: string }> } }>;
+    const [first, second] = await Promise.all([addToCart("v1", 1), addToCart("v2", 1)]);
+    assert.equal(cartCreateCount, 1, "concurrent first-time adds must share one cartCreate");
+    assert.deepEqual(calls, ["CART_CREATE", "CART_LINES_ADD", "CART_LINES_ADD"]);
+    assert.deepEqual(first.lines.nodes.map((n) => n.merchandiseId), ["v1"]);
+    assert.deepEqual(second.lines.nodes.map((n) => n.merchandiseId), ["v1", "v2"]);
+  } finally {
+    await storefront.close();
+  }
+});

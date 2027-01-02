@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { compressBuffer, matchesIfNoneMatch } from "../http/compression.ts";
 import { negotiateEncoding } from "../http/content-negotiation.ts";
+import { escapeHtml } from "../http/html.ts";
 
 const MAX_SEGMENT_LENGTH = 80;
 const MAX_TITLE_LENGTH = 44;
@@ -113,13 +114,7 @@ export function isValidDemoPlaceholderParams(folder: string, slug: string): bool
 
 /** Escapes text for safe inclusion inside XML/SVG attributes and text nodes. */
 export function escapeXml(value: string): string {
-  return value
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+  return escapeHtml(value.replace(/[\u0000-\u001f\u007f]/g, ""));
 }
 
 /** Classifies a slug or product title into a clean-room retail artwork category, or null when opaque. */

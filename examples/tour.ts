@@ -8,6 +8,9 @@
 // Compatible with Node.js 22.18+, 24 LTS, and 26 (or Node.js 22.6-22.17 with --experimental-strip-types); zero npm dependencies.
 
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const DEFAULT_API_VERSION = "2026-10";
@@ -708,7 +711,23 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.main) {
+function isDirectEntry(): boolean {
+  const meta = import.meta as ImportMeta & { main?: boolean };
+  if (typeof meta.main === "boolean") return meta.main;
+  const url = import.meta.url;
+  if (!url || !url.startsWith("file:") || url.endsWith("/[stdin]") || url.endsWith("/[eval1]")) {
+    return true;
+  }
+  const entry = process.argv[1];
+  if (!entry) return true;
+  try {
+    return realpathSync(resolve(entry)) === realpathSync(fileURLToPath(url));
+  } catch {
+    return resolve(entry) === fileURLToPath(url);
+  }
+}
+
+if (isDirectEntry()) {
   try {
     await main();
   } catch (error) {
