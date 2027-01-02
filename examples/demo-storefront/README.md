@@ -4,7 +4,21 @@ A zero-dependency headless storefront that talks live over **Shopify `2026-10` S
 
 ## Quick Start
 
-### Option 1: Run directly with Node 26 (no `pnpm install`)
+### Option 1: One command with Quickstart (Docker Compose, no host Node required)
+
+```sh
+./scripts/quickstart.sh --prebuilt --storefront
+```
+
+Combine with `--tour` and `--mcp` to run the checkout-to-refund verification tour and print agent MCP configs in the same boot:
+
+```sh
+./scripts/quickstart.sh --prebuilt --tour --storefront
+```
+
+Open **http://127.0.0.1:4321**. Stop the stack with `docker compose -f docker-compose.prebuilt.yml -f examples/demo-storefront/docker-compose.storefront.yml down`.
+
+### Option 2: Run directly with Node 26 (no `pnpm install`)
 
 ```sh
 ./scripts/quickstart.sh --prebuilt
@@ -13,7 +27,7 @@ node examples/demo-storefront/server.ts
 
 Open **http://127.0.0.1:4321**.
 
-### Option 2: Run with Docker Compose (no host Node required)
+### Option 3: Attach the Compose overlay manually
 
 ```sh
 ./scripts/quickstart.sh --prebuilt
@@ -22,7 +36,7 @@ docker compose -f docker-compose.prebuilt.yml -f examples/demo-storefront/docker
 
 Open **http://127.0.0.1:4321**.
 
-Using a locally built image from `docker-compose.yml`? Prefix the Compose command with `ARCHWAY_ENGINE_IMAGE=archway-commerce:local`.
+Using a locally built image from `docker-compose.yml`? Run `./scripts/quickstart.sh --storefront`, or prefix the manual Compose command with `ARCHWAY_ENGINE_IMAGE=archway-commerce:local`.
 
 ## What to Try in 30 Seconds
 

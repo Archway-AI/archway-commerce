@@ -4,9 +4,11 @@ umask 077
 
 DEMO_ORG_ID="00000000-0000-4000-8000-000000000001"
 COMPOSE_FILE="docker-compose.yml"
+STOREFRONT_COMPOSE_FILE="examples/demo-storefront/docker-compose.storefront.yml"
 PREBUILT=0
 WITH_TOUR=0
 WITH_MCP=0
+WITH_STOREFRONT=0
 ALLOW_LEGACY_IMAGE=0
 API_VERSION="2026-10"
 DEMO_STOREFRONT_TOKEN="prototype-not-a-secret"
@@ -14,7 +16,7 @@ REQUIRED_COMPOSE_VARS=(POSTGRES_PASSWORD POSTGRES_APP_PASSWORD ADMIN_SESSION_SEC
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--prebuilt] [--tour] [--mcp] [--allow-legacy-image] [-h|--help]
+Usage: ./scripts/quickstart.sh [--prebuilt] [--tour] [--mcp] [--storefront] [--allow-legacy-image] [-h|--help]
 
 Boot Archway Commerce locally with Docker Compose, PostgreSQL 18 forced tenant
 RLS, seeded mock.shop catalog data, tenant-isolation proof, and a demo owner key.
@@ -25,6 +27,8 @@ Options:
                         demo owner key in memory (never written to disk or process arguments).
   --mcp                 Also mint a 30-day agent key and print ready-to-paste MCP configs
                         (claude mcp add, Cursor and Claude Desktop) with --toolsets core.
+  --storefront          Also start the zero-dependency Demo Storefront with live GraphQL Wire
+                        inspector on http://127.0.0.1:4321 (uses STOREFRONT_PORT if set).
   --allow-legacy-image  Permit HTTP 404 from /ready when running an older image tag that predates /ready.
   -h, --help            Show this help text and exit.
 EOF
@@ -135,6 +139,9 @@ validate_compose_env() {
   if [ "${WITH_MCP:-0}" -eq 1 ]; then
     retry_cmd="${retry_cmd} --mcp"
   fi
+  if [ "${WITH_STOREFRONT:-0}" -eq 1 ]; then
+    retry_cmd="${retry_cmd} --storefront"
+  fi
   missing="$(missing_compose_vars)"
   if [ -n "$missing" ]; then
     {
@@ -166,6 +173,36 @@ validate_compose_env() {
 
 key_field() {
   awk -v f="$1" '$1 == f { print $2; exit }'
+}
+
+resolve_storefront_engine_image() {
+  local explicit tag
+  if [ "${PREBUILT:-0}" -eq 1 ]; then
+    explicit="$(compose_var_value ARCHWAY_ENGINE_IMAGE)"
+    if [ -n "$explicit" ]; then
+      printf '%s' "$explicit"
+      return 0
+    fi
+    tag="$(compose_var_value ARCHWAY_IMAGE_TAG)"
+    if [ -z "$tag" ]; then
+      tag="$(compose_var_value COMMERCE_IMAGE_TAG)"
+    fi
+    if [ -z "$tag" ] && [ -f docker-compose.prebuilt.yml ]; then
+      tag="$(awk '
+        /ghcr\.io\/archway-ai\/archway-commerce:/ {
+          if (match($0, /COMMERCE_IMAGE_TAG:-[^}]+/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^COMMERCE_IMAGE_TAG:-/, "", s)
+            print s
+            exit
+          }
+        }
+      ' docker-compose.prebuilt.yml)"
+    fi
+    printf 'ghcr.io/archway-ai/archway-commerce:%s' "${tag:-0.1.0-beta.20}"
+  else
+    printf '%s' "archway-commerce:local"
+  fi
 }
 
 json_string() {
@@ -397,6 +434,10 @@ main() {
         WITH_MCP=1
         shift
         ;;
+      --storefront)
+        WITH_STOREFRONT=1
+        shift
+        ;;
       --allow-legacy-image)
         ALLOW_LEGACY_IMAGE=1
         shift
@@ -435,9 +476,19 @@ main() {
 
   commerce_port="${COMMERCE_PORT:-$(read_env_value COMMERCE_PORT 4318)}"
   admin_port="${ADMIN_PORT:-$(read_env_value ADMIN_PORT 3713)}"
+  storefront_port="${STOREFRONT_PORT:-$(read_env_value STOREFRONT_PORT 4321)}"
   app_user="${POSTGRES_APP_USER:-$(read_env_value POSTGRES_APP_USER commerce_app)}"
 
   compose_cmd=(docker compose -f "$COMPOSE_FILE")
+  if [ "$WITH_STOREFRONT" -eq 1 ]; then
+    if [ ! -f "$STOREFRONT_COMPOSE_FILE" ]; then
+      echo "Demo storefront Compose overlay not found at ${STOREFRONT_COMPOSE_FILE}." >&2
+      exit 1
+    fi
+    compose_cmd+=(-f "$STOREFRONT_COMPOSE_FILE")
+    storefront_engine_image="$(resolve_storefront_engine_image)"
+    export ARCHWAY_ENGINE_IMAGE="$storefront_engine_image"
+  fi
 
   if [ "$PREBUILT" -eq 1 ]; then
     echo "Pulling prebuilt images (${COMPOSE_FILE})..."
@@ -471,6 +522,7 @@ main() {
 
   api_url="http://127.0.0.1:${commerce_port}"
   admin_url="http://127.0.0.1:${admin_port}"
+  storefront_url="http://127.0.0.1:${storefront_port}"
 
   echo "Checking ${api_url}/health and ${api_url}/ready..."
   if ! curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "${api_url}/health" >/dev/null; then
@@ -495,6 +547,20 @@ main() {
       exit 1
       ;;
   esac
+
+  if [ "$WITH_STOREFRONT" -eq 1 ]; then
+    echo "Checking ${storefront_url}/health and ${storefront_url}/..."
+    storefront_health_status="$(curl -sS -o /dev/null -w '%{http_code}' --retry 10 --retry-connrefused --retry-delay 1 "${storefront_url}/health" || true)"
+    if [ "$storefront_health_status" != "200" ]; then
+      echo "The demo storefront did not answer ${storefront_url}/health (HTTP ${storefront_health_status:-000}). Check: ${compose_cmd[*]} logs storefront app" >&2
+      exit 1
+    fi
+    storefront_root_status="$(curl -sS -o /dev/null -w '%{http_code}' --retry 10 --retry-connrefused --retry-delay 1 "${storefront_url}/" || true)"
+    if [ "$storefront_root_status" != "200" ]; then
+      echo "The demo storefront answered /health, but ${storefront_url}/ returned HTTP ${storefront_root_status:-000}. Check: ${compose_cmd[*]} logs storefront app" >&2
+      exit 1
+    fi
+  fi
 
   if [ "$WITH_TOUR" -eq 1 ]; then
     if [ "$ready_missing" -eq 1 ]; then
@@ -535,6 +601,9 @@ main() {
     stop_cmd="docker compose -f docker-compose.prebuilt.yml down"
     container_tour_cmd="docker compose -f docker-compose.prebuilt.yml exec -T ${container_tour_env}-e ARCHWAY_OWNER_KEY=\"\$ARCHWAY_OWNER_KEY\" app node examples/tour.ts"
   fi
+  if [ "$WITH_STOREFRONT" -eq 1 ]; then
+    stop_cmd="docker compose -f ${COMPOSE_FILE} -f ${STOREFRONT_COMPOSE_FILE} down"
+  fi
 
   if [ "$commerce_port" != "4318" ]; then
     tour_step="${host_api_prefix}node examples/tour.ts  # 5-second end-to-end \$0 order + Admin GraphQL verification (no pnpm install)"
@@ -547,14 +616,25 @@ main() {
      ${container_tour_cmd}"
   fi
 
-  mcp_cmd="./scripts/quickstart.sh --mcp"
+  mcp_cmd="./scripts/quickstart.sh"
   if [ "$PREBUILT" -eq 1 ]; then
-    mcp_cmd="./scripts/quickstart.sh --prebuilt --mcp"
+    mcp_cmd="${mcp_cmd} --prebuilt"
   fi
+  if [ "$WITH_STOREFRONT" -eq 1 ]; then
+    mcp_cmd="${mcp_cmd} --storefront"
+  fi
+  mcp_cmd="${mcp_cmd} --mcp"
   mcp_step="${mcp_cmd}     # print an MCP config for Claude Code, Cursor and Claude Desktop"
   if [ "$WITH_MCP" -eq 1 ]; then
     mcp_step="Paste the MCP config below into your agent client"
   fi
+
+  storefront_cmd="./scripts/quickstart.sh --storefront"
+  if [ "$PREBUILT" -eq 1 ]; then
+    storefront_cmd="./scripts/quickstart.sh --prebuilt --storefront"
+  fi
+  storefront_host_cmd="${host_api_prefix}node examples/demo-storefront/server.ts"
+  storefront_hint="${storefront_cmd}  # live Demo Storefront with GraphQL Wire inspector (or: ${storefront_host_cmd})"
 
   discovery_lines="  Discovery:            ${api_url}/
   GraphQL Playground:   ${api_url}/playground"
@@ -563,25 +643,44 @@ main() {
   GraphQL Playground:   not available in this image tag"
   fi
 
+  storefront_summary_block=""
+  if [ "$WITH_STOREFRONT" -eq 1 ]; then
+    storefront_summary_block=$'\n'"  Demo Storefront:      ${storefront_url}  (live GraphQL Wire inspector)"
+  fi
+
   owner_key_export="export ARCHWAY_OWNER_KEY=$(shell_single_quote "$owner_key")"
 
-  if [ "$WITH_TOUR" -eq 1 ]; then
+  if [ "$WITH_TOUR" -eq 1 ] && [ "$WITH_STOREFRONT" -eq 1 ]; then
+    next_steps="  1. Open Demo Storefront:     ${storefront_url}  (live GraphQL Wire inspector)
+  2. Open Merchant Admin:      ${admin_url}/sign-in
+  3. Open GraphQL Playground:  ${api_url}/playground
+  4. ${mcp_step}
+  5. pnpm install --frozen-lockfile && pnpm doctor --demo"
+  elif [ "$WITH_TOUR" -eq 1 ]; then
     next_steps="  1. Open Merchant Admin:      ${admin_url}/sign-in
   2. Open GraphQL Playground:  ${api_url}/playground
   3. ${mcp_step}
-  4. pnpm install --frozen-lockfile && pnpm doctor --demo"
+  4. pnpm install --frozen-lockfile && pnpm doctor --demo
+  5. ${storefront_hint}"
+  elif [ "$WITH_STOREFRONT" -eq 1 ]; then
+    next_steps="  1. Open Demo Storefront:     ${storefront_url}  (live GraphQL Wire inspector)
+  2. ${tour_step}
+  3. pnpm install --frozen-lockfile && pnpm doctor --demo
+  4. ${host_api_prefix}node examples/storefront-graphql/cart-checkout.ts
+  5. ${mcp_step}"
   else
     next_steps="  1. ${tour_step}
   2. pnpm install --frozen-lockfile && pnpm doctor --demo
   3. ${host_api_prefix}node examples/storefront-graphql/cart-checkout.ts
-  4. ${mcp_step}"
+  4. ${mcp_step}
+  5. ${storefront_hint}"
   fi
 
   cat <<EOF
 
 Archway Commerce is running.
 
-${discovery_lines}
+${discovery_lines}${storefront_summary_block}
   Storefront GraphQL:   ${api_url}/api/${API_VERSION}/graphql.json
   Storefront token:     ${DEMO_STOREFRONT_TOKEN}  (public demo token)
   Admin GraphQL:        ${api_url}/admin/api/${API_VERSION}/graphql.json

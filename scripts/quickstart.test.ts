@@ -42,9 +42,10 @@ test("quickstart.sh prints usage on --help and exits 2 on unknown options", () =
   for (const shell of SHELLS) {
     const help = spawnSync(shell, [QUICKSTART_SH, "--help"], { encoding: "utf8" });
     assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--tour\] \[--mcp\] \[--allow-legacy-image\]/);
+    assert.match(help.stdout, /Usage: \.\/scripts\/quickstart\.sh \[--prebuilt\] \[--tour\] \[--mcp\] \[--storefront\] \[--allow-legacy-image\]/);
     assert.match(help.stdout, /--tour\s+Run the strict checkout-to-refund tour/);
     assert.match(help.stdout, /--mcp\s+Also mint a 30-day agent key/);
+    assert.match(help.stdout, /--storefront\s+Also start the zero-dependency Demo Storefront/);
     assert.match(help.stdout, /--allow-legacy-image\s+Permit HTTP 404 from \/ready/);
 
     const bad = spawnSync(shell, [QUICKSTART_SH, "--nope"], { encoding: "utf8" });
@@ -158,9 +159,12 @@ test("validate_compose_env rejects an existing .env with empty Compose secrets o
 
 type StubRunOptions = {
   readyStatus?: string;
+  storefrontHealthStatus?: string;
+  storefrontRootStatus?: string;
   /** string => stub host node returning this version; null => PATH with no node binary; undefined => inherit host PATH. */
   nodeStubVersion?: string | null;
   tourExitCode?: number;
+  extraEnv?: Record<string, string>;
 };
 
 function buildPathWithoutNode(binDir: string): string {
@@ -181,13 +185,20 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
     ? { readyStatus: readyStatusOrOpts }
     : readyStatusOrOpts;
   const readyStatus = opts.readyStatus ?? "200";
+  const storefrontHealthStatus = opts.storefrontHealthStatus ?? "200";
+  const storefrontRootStatus = opts.storefrontRootStatus ?? "200";
   const tourExitCode = opts.tourExitCode ?? 0;
   const root = mkdtempSync(join(tmpdir(), "quickstart-run-test-"));
   try {
     mkdirSync(join(root, "scripts"));
     mkdirSync(join(root, "bin"));
-    mkdirSync(join(root, "examples"));
+    mkdirSync(join(root, "examples", "demo-storefront"), { recursive: true });
     copyFileSync(QUICKSTART_SH, join(root, "scripts", "quickstart.sh"));
+    copyFileSync(join(REPO_ROOT, "docker-compose.prebuilt.yml"), join(root, "docker-compose.prebuilt.yml"));
+    copyFileSync(
+      join(REPO_ROOT, "examples", "demo-storefront", "docker-compose.storefront.yml"),
+      join(root, "examples", "demo-storefront", "docker-compose.storefront.yml"),
+    );
     writeFileSync(join(root, "examples", "tour.ts"), "// tour fixture marker\nconsole.log('tour ok');\n", "utf8");
     writeFileSync(join(root, ".env"), envFileContent, "utf8");
     const log = join(root, "calls.log");
@@ -199,6 +210,8 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
     };
     stub("docker", [
       'case "$*" in',
+      '  *" up -d --wait"*)',
+      '    printf \'compose_env ARCHWAY_ENGINE_IMAGE=%s\\n\' "${ARCHWAY_ENGINE_IMAGE:-}" >> "$ENV_LOG" ;;',
       `  *"gov-keys.ts create"*"--kind person"*) printf 'id   ${OWNER_ID}\\nkey  ${OWNER_KEY}\\n' ;;`,
       `  *"gov-keys.ts create"*"--kind agent"*) printf 'id   agent-id\\nkey  ${AGENT_KEY}\\n' ;;`,
       '  *"--input-type=module-typescript - --strict --refund"*)',
@@ -212,6 +225,8 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
     stub("curl", [
       'case "$*" in',
       '  *"%{http_code}"*/ready) printf \'%s\' "$READY_STATUS" ;;',
+      '  *"%{http_code}"*/health) printf \'%s\' "$STOREFRONT_HEALTH_STATUS" ;;',
+      '  *"%{http_code}"*/) printf \'%s\' "$STOREFRONT_ROOT_STATUS" ;;',
       "esac",
       "exit 0",
     ].join("\n"));
@@ -238,11 +253,28 @@ function runQuickstartWithStubs(args: string[], envFileContent: string, readySta
       ENV_LOG: envLog,
       STDIN_LOG: stdinLog,
       READY_STATUS: readyStatus,
+      STOREFRONT_HEALTH_STATUS: storefrontHealthStatus,
+      STOREFRONT_ROOT_STATUS: storefrontRootStatus,
       TOUR_EXIT_CODE: String(tourExitCode),
     };
-    for (const name of ["COMMERCE_PORT", "ADMIN_PORT", "ARCHWAY_PUBLIC_URL", "POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD", "POSTGRES_APP_USER", "ADMIN_SESSION_SECRET", "ARCHWAY_OWNER_KEY", "ARCHWAY_ADMIN_KEY"]) {
+    for (const name of [
+      "COMMERCE_PORT",
+      "ADMIN_PORT",
+      "STOREFRONT_PORT",
+      "ARCHWAY_PUBLIC_URL",
+      "ARCHWAY_ENGINE_IMAGE",
+      "ARCHWAY_IMAGE_TAG",
+      "COMMERCE_IMAGE_TAG",
+      "POSTGRES_PASSWORD",
+      "POSTGRES_APP_PASSWORD",
+      "POSTGRES_APP_USER",
+      "ADMIN_SESSION_SECRET",
+      "ARCHWAY_OWNER_KEY",
+      "ARCHWAY_ADMIN_KEY",
+    ]) {
       delete env[name];
     }
+    Object.assign(env, opts.extraEnv ?? {});
     const result = spawnSync("bash", [join(root, "scripts", "quickstart.sh"), ...args], { cwd: root, encoding: "utf8", env });
     const calls = existsSync(log) ? readFileSync(log, "utf8") : "";
     const envTrace = existsSync(envLog) ? readFileSync(envLog, "utf8") : "";
@@ -288,6 +320,7 @@ test("quickstart.sh probes /health and /ready and prints the day-1 banner", () =
     /2\. pnpm install --frozen-lockfile && pnpm doctor --demo$/m,
     /3\. node examples\/storefront-graphql\/cart-checkout\.ts$/m,
     /4\. \.\/scripts\/quickstart\.sh --mcp /m,
+    /5\. \.\/scripts\/quickstart\.sh --storefront  # live Demo Storefront with GraphQL Wire inspector \(or: node examples\/demo-storefront\/server\.ts\)$/m,
   ]) assert.match(run.stdout, line);
   assert.doesNotMatch(run.stdout, /ARCHWAY_OWNER_KEY=</, "must not print shell redirection placeholders");
   assert.doesNotMatch(run.stdout, /claude mcp add/);
@@ -421,6 +454,10 @@ test("quickstart.sh --prebuilt keeps --prebuilt in the container tour, MCP, and 
   );
   assert.match(run.stdout, /2\. pnpm install --frozen-lockfile && pnpm doctor --demo$/m);
   assert.match(run.stdout, /4\. \.\/scripts\/quickstart\.sh --prebuilt --mcp /m);
+  assert.match(
+    run.stdout,
+    /5\. \.\/scripts\/quickstart\.sh --prebuilt --storefront  # live Demo Storefront with GraphQL Wire inspector \(or: node examples\/demo-storefront\/server\.ts\)$/m,
+  );
   assert.match(run.stdout, /Discovery: +http:\/\/127\.0\.0\.1:4318\/$/m);
   assert.match(run.stdout, /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml down/);
 });
@@ -572,6 +609,137 @@ test("quickstart.sh --tour --allow-legacy-image fails clearly when /ready return
   assert.equal(run.status, 1, run.stdout + run.stderr);
   assert.match(run.stderr, /--tour requires a current image that exposes \/ready/);
   assert.doesNotMatch(run.calls, /examples\/tour\.ts/);
+});
+
+test("resolve_storefront_engine_image matches prebuilt tag, overrides, and local source builds across bash versions", () => {
+  const prebuiltCompose = readFileSync(join(REPO_ROOT, "docker-compose.prebuilt.yml"), "utf8");
+  const defaultTagMatch = /COMMERCE_IMAGE_TAG:-([^}]+)\}/.exec(prebuiltCompose);
+  assert.ok(defaultTagMatch, "expected default tag in docker-compose.prebuilt.yml");
+  const defaultTag = defaultTagMatch[1]!;
+
+  for (const shell of SHELLS) {
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of ["ARCHWAY_ENGINE_IMAGE", "ARCHWAY_IMAGE_TAG", "COMMERCE_IMAGE_TAG"]) delete baseEnv[key];
+
+    const sourceMode = execFileSync(
+      shell,
+      ["-c", 'source "$1" && PREBUILT=0 && resolve_storefront_engine_image', "_", QUICKSTART_SH],
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...baseEnv, ARCHWAY_ENGINE_IMAGE: "ghcr.io/archway-ai/archway-commerce:stale" } },
+    );
+    assert.equal(sourceMode, "archway-commerce:local", `${shell}: source mode must always match local image`);
+
+    const prebuiltDefault = execFileSync(
+      shell,
+      ["-c", 'source "$1" && PREBUILT=1 && resolve_storefront_engine_image', "_", QUICKSTART_SH],
+      { cwd: REPO_ROOT, encoding: "utf8", env: baseEnv },
+    );
+    assert.equal(prebuiltDefault, `ghcr.io/archway-ai/archway-commerce:${defaultTag}`, `${shell}: prebuilt default tag`);
+
+    const prebuiltTag = execFileSync(
+      shell,
+      ["-c", 'source "$1" && PREBUILT=1 && resolve_storefront_engine_image', "_", QUICKSTART_SH],
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...baseEnv, ARCHWAY_IMAGE_TAG: "0.9.9-test" } },
+    );
+    assert.equal(prebuiltTag, "ghcr.io/archway-ai/archway-commerce:0.9.9-test", `${shell}: ARCHWAY_IMAGE_TAG override`);
+
+    const prebuiltDigest = execFileSync(
+      shell,
+      ["-c", 'source "$1" && PREBUILT=1 && resolve_storefront_engine_image', "_", QUICKSTART_SH],
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...baseEnv, ARCHWAY_ENGINE_IMAGE: "ghcr.io/archway-ai/archway-commerce@sha256:deadbeef" } },
+    );
+    assert.equal(prebuiltDigest, "ghcr.io/archway-ai/archway-commerce@sha256:deadbeef", `${shell}: explicit digest pin`);
+  }
+});
+
+test("quickstart.sh --prebuilt --storefront overlays demo storefront, probes :4321, prints summary and exact shutdown command", () => {
+  const prebuiltCompose = readFileSync(join(REPO_ROOT, "docker-compose.prebuilt.yml"), "utf8");
+  const defaultTagMatch = /COMMERCE_IMAGE_TAG:-([^}]+)\}/.exec(prebuiltCompose);
+  assert.ok(defaultTagMatch);
+  const expectedImage = `ghcr.io/archway-ai/archway-commerce:${defaultTagMatch[1]!}`;
+
+  const run = runQuickstartWithStubs(["--prebuilt", "--storefront"], FILLED_ENV);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(
+    run.calls,
+    /^docker compose -f docker-compose\.prebuilt\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml pull$/m,
+  );
+  assert.match(
+    run.calls,
+    /^docker compose -f docker-compose\.prebuilt\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml up -d --wait$/m,
+  );
+  assert.match(run.envTrace, new RegExp(`^compose_env ARCHWAY_ENGINE_IMAGE=${expectedImage.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+  assert.match(run.calls, /^curl .*http:\/\/127\.0\.0\.1:4321\/health$/m);
+  assert.match(run.calls, /^curl .*http:\/\/127\.0\.0\.1:4321\/$/m);
+  assert.match(run.stdout, /Demo Storefront:\s+http:\/\/127\.0\.0\.1:4321  \(live GraphQL Wire inspector\)$/m);
+  assert.match(run.stdout, /1\. Open Demo Storefront:\s+http:\/\/127\.0\.0\.1:4321  \(live GraphQL Wire inspector\)$/m);
+  assert.match(run.stdout, /5\. \.\/scripts\/quickstart\.sh --prebuilt --storefront --mcp /m);
+  assert.match(
+    run.stdout,
+    /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml down$/m,
+  );
+  assert.doesNotMatch(run.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+});
+
+test("quickstart.sh --storefront in source mode uses archway-commerce:local, respects STOREFRONT_PORT, and works with --tour and --mcp", () => {
+  const localRun = runQuickstartWithStubs(["--storefront"], `${FILLED_ENV}STOREFRONT_PORT=4421\n`);
+  assert.equal(localRun.status, 0, localRun.stdout + localRun.stderr);
+  assert.match(
+    localRun.calls,
+    /^docker compose -f docker-compose\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml build app admin$/m,
+  );
+  assert.match(localRun.envTrace, /^compose_env ARCHWAY_ENGINE_IMAGE=archway-commerce:local$/m);
+  assert.match(localRun.calls, /^curl .*http:\/\/127\.0\.0\.1:4421\/health$/m);
+  assert.match(localRun.calls, /^curl .*http:\/\/127\.0\.0\.1:4421\/$/m);
+  assert.match(localRun.stdout, /Demo Storefront:\s+http:\/\/127\.0\.0\.1:4421  \(live GraphQL Wire inspector\)$/m);
+  assert.match(
+    localRun.stdout,
+    /Stop the stack: docker compose -f docker-compose\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml down$/m,
+  );
+
+  const combined = runQuickstartWithStubs(["--prebuilt", "--tour", "--mcp", "--storefront"], FILLED_ENV, {
+    nodeStubVersion: "v24.22.3",
+  });
+  assert.equal(combined.status, 0, combined.stdout + combined.stderr);
+  assert.match(combined.calls, /examples\/tour\.ts --strict --refund/);
+  assert.match(combined.calls, /--kind agent/);
+  assert.equal(combined.calls.includes(OWNER_KEY), false, "owner key must never appear in process argv");
+  assert.match(combined.stdout, /Demo Storefront:\s+http:\/\/127\.0\.0\.1:4321  \(live GraphQL Wire inspector\)$/m);
+  assert.match(combined.stdout, /1\. Open Demo Storefront:\s+http:\/\/127\.0\.0\.1:4321  \(live GraphQL Wire inspector\)$/m);
+  assert.match(combined.stdout, /2\. Open Merchant Admin:\s+http:\/\/127\.0\.0\.1:3713\/sign-in$/m);
+  assert.match(combined.stdout, /4\. Paste the MCP config below into your agent client$/m);
+  assert.match(combined.stdout, /claude mcp add archway-commerce/);
+  assert.match(
+    combined.stdout,
+    /Stop the stack: docker compose -f docker-compose\.prebuilt\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml down$/m,
+  );
+  assert.doesNotMatch(combined.stdout, /[\u2013\u2014]/, "no en or em dashes in output");
+});
+
+test("quickstart.sh --storefront fails closed with diagnostics when storefront readiness fails and preserves --storefront in env error hint", () => {
+  const healthFail = runQuickstartWithStubs(["--prebuilt", "--storefront", "--mcp"], FILLED_ENV, {
+    storefrontHealthStatus: "503",
+  });
+  assert.equal(healthFail.status, 1, healthFail.stdout + healthFail.stderr);
+  assert.match(healthFail.stderr, /demo storefront did not answer http:\/\/127\.0\.0\.1:4321\/health \(HTTP 503\)/);
+  assert.match(
+    healthFail.stderr,
+    /docker compose -f docker-compose\.prebuilt\.yml -f examples\/demo-storefront\/docker-compose\.storefront\.yml logs storefront app/,
+  );
+  assert.doesNotMatch(healthFail.calls, /--kind agent/, "must not mint MCP agent key when storefront fails");
+  assert.doesNotMatch(healthFail.stdout, /Archway Commerce is running\./);
+
+  const rootFail = runQuickstartWithStubs(["--prebuilt", "--storefront", "--tour"], FILLED_ENV, {
+    storefrontHealthStatus: "200",
+    storefrontRootStatus: "500",
+    nodeStubVersion: "v24.22.3",
+  });
+  assert.equal(rootFail.status, 1, rootFail.stdout + rootFail.stderr);
+  assert.match(rootFail.stderr, /http:\/\/127\.0\.0\.1:4321\/ returned HTTP 500/);
+  assert.doesNotMatch(rootFail.calls, /examples\/tour\.ts/, "must fail before running tour when storefront fails");
+
+  const emptyEnv = runQuickstartWithStubs(["--prebuilt", "--storefront"], EXAMPLE_ENV);
+  assert.equal(emptyEnv.status, 1, emptyEnv.stdout + emptyEnv.stderr);
+  assert.match(emptyEnv.stderr, /mv \.env \.env\.bak && \.\/scripts\/quickstart\.sh --prebuilt --storefront$/m);
 });
 
 test(".devcontainer/devcontainer.json is valid JSON matching the prebuilt ports, Node 26, pnpm, and quickstart --tour", () => {
