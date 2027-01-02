@@ -8,16 +8,31 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { testDatabase } from "../checkout/test-support.ts";
-import { govOutcomeOutbox, govReceipts, govRequests, orderPaymentSchedules, orders, orgs, shippingLabels, shops } from "../db/schema.ts";
+import {
+  customers,
+  govOutcomeOutbox,
+  govReceipts,
+  govRequests,
+  orderPaymentSchedules,
+  orders,
+  orgs,
+  refunds,
+  shippingLabels,
+  shops,
+  subscriptionContracts,
+} from "../db/schema.ts";
 import {
   actionLedgerGovernance,
   actionPayloadDigest,
   buildActionLedgerProposal,
   canonicalizeRfc8785,
+  parsePreviousWarrantSecrets,
+  remoteIdempotencyKey,
   signWarrantToken,
   verifyWarrantToken,
 } from "./action-ledger.ts";
 import type { WarrantClaims } from "./action-ledger.ts";
+import { insertRequest } from "./ledger.ts";
 import { GovernanceError } from "./port.ts";
 import type { Actor, Governance } from "./port.ts";
 import { governed, runApproved } from "./run.ts";
@@ -90,6 +105,9 @@ class MockActionLedger {
   apiKey = API_KEY;
   signingSecret = ACTIVE_SECRET;
   acceptedSecrets: readonly string[] = [ACTIVE_SECRET, PREVIOUS_SECRET];
+  actionOrgId = LEDGER_ORG_ID;
+  actionAgentId = LEDGER_AGENT_ID;
+  warrantKid: string | undefined = undefined;
   defaultDecision: "auto" | "require_approval" | "deny" = "auto";
   warrantTtlMs = 5 * 60_000;
   clock = () => new Date("2027-01-02T12:00:00Z");
@@ -127,6 +145,9 @@ class MockActionLedger {
   reset(): void {
     this.signingSecret = ACTIVE_SECRET;
     this.acceptedSecrets = [ACTIVE_SECRET, PREVIOUS_SECRET];
+    this.actionOrgId = LEDGER_ORG_ID;
+    this.actionAgentId = LEDGER_AGENT_ID;
+    this.warrantKid = undefined;
     this.defaultDecision = "auto";
     this.warrantTtlMs = 5 * 60_000;
     this.force = null;
@@ -154,6 +175,7 @@ class MockActionLedger {
       payloadSha256: action.payloadSha256,
       issuedAt: issuedAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
+      ...(this.warrantKid !== undefined ? { kid: this.warrantKid } : {}),
       ...overrideClaims,
     };
     const token = signWarrantToken(claims, secret);
@@ -279,8 +301,8 @@ class MockActionLedger {
       const status = decision === "auto" ? "approved" : decision === "deny" ? "denied" : "pending_approval";
       const record: MockActionState = {
         id,
-        orgId: LEDGER_ORG_ID,
-        agentId: LEDGER_AGENT_ID,
+        orgId: this.actionOrgId,
+        agentId: this.actionAgentId,
         action: String(body.action),
         target: String(body.target),
         input: (body.input ?? {}) as Record<string, unknown>,
@@ -481,6 +503,14 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       ran.push("cm.shipping_label.record_adjustment");
       return { status: 201, body: { adjusted: true } };
     },
+    "cm.gift_card.import": async () => {
+      ran.push("cm.gift_card.import");
+      return { status: 200, body: { imported: true } };
+    },
+    "cm.subscription.billing_attempt_create": async () => {
+      ran.push("cm.subscription.billing_attempt_create");
+      return { status: 200, body: { billed: true } };
+    },
     "cm.payment.reconciliation_resolve": async () => {
       ran.push("cm.payment.reconciliation_resolve");
       return { status: 200, body: { resolved: true } };
@@ -514,7 +544,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
 
     assert.equal(mock.proposals.length, 1);
     const sent = mock.proposals[0]!;
-    assert.equal(sent.idempotencyKey, k);
+    assert.equal(sent.idempotencyKey, remoteIdempotencyKey(orgId, k));
     assert.equal(sent.body.action, "cm.payment.refund");
     assert.equal(sent.body.target, "order:ord_99");
     assert.equal(sent.body.risk, "high");
@@ -793,7 +823,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(mock.actions.get(row.baseRequestId!)?.status, "outcome_unknown");
   });
 
-  test("(h) runtime env boot validation enforces required vars, URL scheme, secret lengths, rotation rules, timeout bounds, and standalone default", () => {
+  test("(h) runtime env boot validation enforces required vars, warrant secret default, production guard, JSON/CSV rotation secrets, identity pins, and standalone default", () => {
     assert.equal(governanceFromEnv({}, t.db).mode, "standalone");
     assert.equal(governanceFromEnv({ ARCHWAY_GOVERNANCE: "standalone" }, t.db).mode, "standalone");
     assert.throws(() => governanceFromEnv({ ARCHWAY_GOVERNANCE: "unknown_mode" }, t.db), /standalone, base, or action_ledger/);
@@ -802,8 +832,42 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       /ACTION_LEDGER_URL and ACTION_LEDGER_API_KEY/,
     );
     assert.throws(
-      () => governanceFromEnv({ ARCHWAY_GOVERNANCE: "action_ledger", ACTION_LEDGER_URL: "ftp://bad.example", ACTION_LEDGER_API_KEY: API_KEY }, t.db),
+      () => governanceFromEnv({ ARCHWAY_GOVERNANCE: "action_ledger", ACTION_LEDGER_URL: "ftp://bad.example", ACTION_LEDGER_API_KEY: API_KEY, ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET }, t.db),
       /http or https/,
+    );
+    // Omitting ACTION_LEDGER_WARRANT_SECRET must fail closed unless explicit non-production opt-in is set
+    assert.throws(
+      () => governanceFromEnv({ ARCHWAY_GOVERNANCE: "action_ledger", ACTION_LEDGER_URL: "https://ledger.example.com", ACTION_LEDGER_API_KEY: API_KEY }, t.db),
+      /ACTION_LEDGER_WARRANT_SECRET is required/,
+    );
+    // Explicit opt-in is forbidden in production
+    assert.throws(
+      () =>
+        governanceFromEnv(
+          {
+            NODE_ENV: "production",
+            ARCHWAY_GOVERNANCE: "action_ledger",
+            ACTION_LEDGER_URL: "https://ledger.example.com",
+            ACTION_LEDGER_API_KEY: API_KEY,
+            ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS: "1",
+          },
+          t.db,
+        ),
+      /forbidden in production/,
+    );
+    // Explicit opt-in works outside production
+    assert.equal(
+      governanceFromEnv(
+        {
+          NODE_ENV: "test",
+          ARCHWAY_GOVERNANCE: "action_ledger",
+          ACTION_LEDGER_URL: "https://ledger.example.com",
+          ACTION_LEDGER_API_KEY: API_KEY,
+          ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS: "1",
+        },
+        t.db,
+      ).mode,
+      "action_ledger",
     );
     assert.throws(
       () =>
@@ -838,6 +902,49 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
             ARCHWAY_GOVERNANCE: "action_ledger",
             ACTION_LEDGER_URL: "https://ledger.example.com",
             ACTION_LEDGER_API_KEY: API_KEY,
+            ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET,
+            ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS: "[not-valid-json",
+          },
+          t.db,
+        ),
+      /valid JSON array/,
+    );
+    assert.throws(
+      () =>
+        governanceFromEnv(
+          {
+            ARCHWAY_GOVERNANCE: "action_ledger",
+            ACTION_LEDGER_URL: "https://ledger.example.com",
+            ACTION_LEDGER_API_KEY: API_KEY,
+            ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET,
+            ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS: "[123]",
+          },
+          t.db,
+        ),
+      /non-empty strings/,
+    );
+    assert.throws(
+      () =>
+        governanceFromEnv(
+          {
+            ARCHWAY_GOVERNANCE: "action_ledger",
+            ACTION_LEDGER_URL: "https://ledger.example.com",
+            ACTION_LEDGER_API_KEY: API_KEY,
+            ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET,
+            ACTION_LEDGER_COMMERCE_ORG_ID: "not-a-uuid",
+          },
+          t.db,
+        ),
+      /valid shop UUID/,
+    );
+    assert.throws(
+      () =>
+        governanceFromEnv(
+          {
+            ARCHWAY_GOVERNANCE: "action_ledger",
+            ACTION_LEDGER_URL: "https://ledger.example.com",
+            ACTION_LEDGER_API_KEY: API_KEY,
+            ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET,
             ACTION_LEDGER_TIMEOUT_MS: "not-a-number",
           },
           t.db,
@@ -851,6 +958,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
             ARCHWAY_GOVERNANCE: "action_ledger",
             ACTION_LEDGER_URL: "https://ledger.example.com",
             ACTION_LEDGER_API_KEY: API_KEY,
+            ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET,
             ACTION_LEDGER_TIMEOUT_MS: "50",
           },
           t.db,
@@ -858,13 +966,20 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       /ACTION_LEDGER_TIMEOUT_MS/,
     );
 
+    const commaSecret = "prev-secret,with,commas-0123456789abcdef";
+    assert.deepEqual(parsePreviousWarrantSecrets(JSON.stringify([commaSecret, PREVIOUS_SECRET])), [commaSecret, PREVIOUS_SECRET]);
+    assert.deepEqual(parsePreviousWarrantSecrets(` ${PREVIOUS_SECRET} , `), [PREVIOUS_SECRET]);
+
     const configured = governanceFromEnv(
       {
         ARCHWAY_GOVERNANCE: "action_ledger",
         ACTION_LEDGER_URL: "https://ledger.example.com",
         ACTION_LEDGER_API_KEY: API_KEY,
         ACTION_LEDGER_WARRANT_SECRET: ACTIVE_SECRET,
-        ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS: ` ${PREVIOUS_SECRET} , `,
+        ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS: JSON.stringify([commaSecret, PREVIOUS_SECRET]),
+        ACTION_LEDGER_ORG_ID: LEDGER_ORG_ID,
+        ACTION_LEDGER_AGENT_ID: LEDGER_AGENT_ID,
+        ACTION_LEDGER_COMMERCE_ORG_ID: randomUUID(),
         ACTION_LEDGER_TIMEOUT_MS: "4000",
       },
       t.db,
@@ -872,9 +987,13 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     assert.equal(configured.mode, "action_ledger");
   });
 
-  test("(i) approved response without war_v1 warrant fails closed even when ACTION_LEDGER_WARRANT_SECRET is omitted", async () => {
+  test("(i) omitting warrantSecret throws without allowUnverifiedWarrants, and explicit opt-in still fails closed on missing warrant", async () => {
     await fresh();
-    const noSecretGov = makeGov({ warrantSecret: undefined, warrantPreviousSecrets: undefined });
+    assert.throws(
+      () => makeGov({ warrantSecret: undefined, warrantPreviousSecrets: undefined }),
+      /ACTION_LEDGER_WARRANT_SECRET is required/,
+    );
+    const noSecretGov = makeGov({ warrantSecret: undefined, warrantPreviousSecrets: undefined, allowUnverifiedWarrants: true });
     mock.omitWarrant = true;
 
     await assert.rejects(
@@ -991,7 +1110,16 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     const orderId = randomUUID();
     const scheduleId = randomUUID();
     const labelId = randomUUID();
+    const customerId = randomUUID();
+    const contractId = randomUUID();
+    const refundId = randomUUID();
     await t.db.insert(shops).values({ orgId, name: "North Shop", currency: "CAD", storefrontTokenSha256: "a".repeat(64) });
+    await t.db.insert(customers).values({
+      orgId,
+      id: customerId,
+      legacyId: 2000000000001001n,
+      email: "buyer@example.com",
+    });
     await t.db.insert(orders).values({
       orgId,
       id: orderId,
@@ -1022,6 +1150,42 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       provider: "easypost",
       status: "purchased",
       currency: "CAD",
+    });
+    await t.db.insert(subscriptionContracts).values({
+      orgId,
+      id: contractId,
+      legacyId: 3000000000001001n,
+      customerId,
+      status: "cancelled",
+      stripeSubscriptionId: `sub_test_${contractId.slice(0, 8)}`,
+      currency: "CAD",
+      billingInterval: "MONTH",
+      billingIntervalCount: 1,
+      deliveryInterval: "MONTH",
+      deliveryIntervalCount: 1,
+      deliveryPriceMinor: 500n,
+      lines: [
+        {
+          variantId: randomUUID(),
+          productId: randomUUID(),
+          productTitle: "Beans",
+          variantTitle: "1kg",
+          sku: "BEANS-1KG",
+          quantity: 2,
+          unitMinor: "1800",
+          requiresShipping: true,
+          attributes: [],
+          sellingPlanId: randomUUID(),
+          sellingPlanName: "Monthly",
+        },
+      ],
+    });
+    await t.db.insert(refunds).values({
+      orgId,
+      id: refundId,
+      orderId,
+      amountMinor: 3300n,
+      status: "pending",
     });
 
     const gov = makeGov();
@@ -1063,13 +1227,44 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     });
     assert.equal(adjust.kind, "executed");
 
-    assert.equal(mock.proposals.length, 4);
+    // 5. cm.gift_card.import resolves initialValueMinor and currency from body.data
+    const gcImport = await governed(rt, {
+      action: "cm.gift_card.import",
+      params: { body: { kind: "giftCard", sourceId: "gc_ext_1", data: { initialValueMinor: 5000, balanceMinor: 4200, currency: "CAD" } } },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(gcImport.kind, "executed");
+
+    // 6. cm.subscription.billing_attempt_create sums contract lines + deliveryPriceMinor and currency
+    const subBill = await governed(rt, {
+      action: "cm.subscription.billing_attempt_create",
+      params: { contractId, idempotencyKey: "sub_k_1" },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(subBill.kind, "executed");
+
+    // 7. cm.payment.reconciliation_resolve resolves rf_... refund amount and order currency
+    const encodedRefundOpId = `rf_${Buffer.from(JSON.stringify({ r: refundId }), "utf8").toString("base64url")}`;
+    const recon = await governed(rt, {
+      action: "cm.payment.reconciliation_resolve",
+      params: { operationId: encodedRefundOpId, resolution: "confirm", reason: "verified in gateway" },
+      actor: owner,
+      idempotencyKey: key(),
+    });
+    assert.equal(recon.kind, "executed");
+
+    assert.equal(mock.proposals.length, 7);
     assert.deepEqual([mock.proposals[0]!.body.amountCents, mock.proposals[0]!.body.currency], [5000, "USD"]);
     assert.deepEqual([mock.proposals[1]!.body.amountCents, mock.proposals[1]!.body.currency], [7500, "CAD"]);
     assert.deepEqual([mock.proposals[2]!.body.amountCents, mock.proposals[2]!.body.currency], [12500, "CAD"]);
     assert.deepEqual([mock.proposals[3]!.body.amountCents, mock.proposals[3]!.body.currency], [1000000, "CAD"]);
+    assert.deepEqual([mock.proposals[4]!.body.amountCents, mock.proposals[4]!.body.currency], [5000, "CAD"]);
+    assert.deepEqual([mock.proposals[5]!.body.amountCents, mock.proposals[5]!.body.currency], [4100, "CAD"]);
+    assert.deepEqual([mock.proposals[6]!.body.amountCents, mock.proposals[6]!.body.currency], [3300, "CAD"]);
 
-    // 5. cm.order.collect_balance without an explicit bound scheduleId fails closed (prevents schedule substitution)
+    // 8. cm.order.collect_balance without an explicit bound scheduleId fails closed (prevents schedule substitution)
     const unboundCollect = { idOrNumber: orderId };
     const unboundPreview = await gov.preview("cm.order.collect_balance", unboundCollect, owner);
     assert.deepEqual([unboundPreview.decision, unboundPreview.code], ["deny", "money_amount_unavailable"]);
@@ -1078,7 +1273,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
 
-    // 6. Unresolvable money action fails closed before contacting Action Ledger
+    // 9. Unresolvable money action fails closed before contacting Action Ledger
     const unresolvedParams = { operationId: "op_missing", resolution: "confirm", reason: "verified" };
     const previewRes = await gov.preview("cm.payment.reconciliation_resolve", unresolvedParams, owner);
     assert.deepEqual([previewRes.decision, previewRes.code], ["deny", "money_amount_unavailable"]);
@@ -1086,7 +1281,7 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
       governed(rt, { action: "cm.payment.reconciliation_resolve", params: unresolvedParams, actor: owner, idempotencyKey: key() }),
       (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "money_amount_unavailable",
     );
-    assert.equal(mock.proposals.length, 4, "Action Ledger was not called for unbound or unresolvable money actions");
+    assert.equal(mock.proposals.length, 7, "Action Ledger was not called for unbound or unresolvable money actions");
   });
 
   test("(q) preview() honors never-throws contract when money-impact DB lookup fails", async () => {
@@ -1254,6 +1449,254 @@ describe("Action Ledger governance adapter (ARCHWAY_GOVERNANCE=action_ledger)", 
     const after2 = await getPromise2;
     assert.equal(after2.status, "approved", "claimed execution is not overwritten as rejected");
     assert.ok(after2.claimedAt);
+  });
+
+  test("(s) pinned expectedOrgId/expectedAgentId/commerceOrgId, optional kid validation, and comma-containing JSON rotation secrets", async () => {
+    await fresh();
+    const commaSecret = "prev-secret,with,commas-0123456789abcdef";
+    mock.signingSecret = commaSecret;
+    mock.acceptedSecrets = [ACTIVE_SECRET, commaSecret];
+    mock.warrantKid = "k-2027-01.rot";
+
+    const pinnedGov = makeGov({
+      warrantSecret: ACTIVE_SECRET,
+      warrantPreviousSecrets: parsePreviousWarrantSecrets(JSON.stringify([commaSecret])),
+      expectedOrgId: LEDGER_ORG_ID,
+      expectedAgentId: LEDGER_AGENT_ID,
+      commerceOrgId: orgId,
+    });
+
+    // 1. Matching pinned orgId/agentId/commerceOrgId + valid kid + comma-containing rotation secret succeeds
+    const ok = await governed(runtime(pinnedGov), {
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(ok.kind, "executed");
+    assert.equal(ran.length, 1);
+
+    // 2. Mismatched Action Ledger orgId fails closed even when warrant self-consistently matches the forged action envelope
+    mock.actionOrgId = "org_DIFFERENT_TENANT";
+    await assert.rejects(
+      governed(runtime(pinnedGov), { action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "org_mismatch",
+    );
+    mock.actionOrgId = LEDGER_ORG_ID;
+
+    // 3. Mismatched Action Ledger agentId fails closed even when warrant matches the forged action envelope
+    mock.actionAgentId = "agt_OTHER_DEPLOY";
+    await assert.rejects(
+      governed(runtime(pinnedGov), { action: "cm.product.create", params: productParams(), actor: agent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "agent_id_mismatch",
+    );
+    mock.actionAgentId = LEDGER_AGENT_ID;
+
+    // 4. Different Commerce shop orgId is refused before calling Action Ledger
+    const otherOrgId = randomUUID();
+    const otherAgent: Actor = { ...agent, orgId: otherOrgId };
+    const prevOther = await pinnedGov.preview("cm.product.create", productParams(), otherAgent);
+    assert.deepEqual([prevOther.decision, prevOther.code], ["deny", "org_mismatch"]);
+    await assert.rejects(
+      pinnedGov.submit({ action: "cm.product.create", params: productParams(), actor: otherAgent, idempotencyKey: key() }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 403 && e.code === "org_mismatch",
+    );
+
+    // 5. Invalid kid is rejected by signWarrantToken and by verifyWarrantToken
+    const baseClaims: WarrantClaims = {
+      warrantId: "war_kid",
+      actionId: "act_kid",
+      orgId: LEDGER_ORG_ID,
+      agentId: LEDGER_AGENT_ID,
+      action: "cm.product.create",
+      payloadSha256: "a".repeat(64),
+      issuedAt: clock.toISOString(),
+      expiresAt: new Date(clock.getTime() + 60_000).toISOString(),
+    };
+    assert.throws(() => signWarrantToken({ ...baseClaims, kid: "bad kid" }, ACTIVE_SECRET), /warrant kid/);
+    assert.throws(() => signWarrantToken({ ...baseClaims, kid: "" }, ACTIVE_SECRET), /warrant kid/);
+    assert.throws(() => signWarrantToken({ ...baseClaims, kid: "a".repeat(129) }, ACTIVE_SECRET), /warrant kid/);
+    const validKidToken = signWarrantToken({ ...baseClaims, kid: "k_2027-01" }, ACTIVE_SECRET);
+    const verifiedValid = verifyWarrantToken(validKidToken, [ACTIVE_SECRET], { now: clock });
+    assert.equal(verifiedValid.ok, true);
+    if (verifiedValid.ok) assert.equal(verifiedValid.claims.kid, "k_2027-01");
+
+    // Craft a signed token whose payload carries an invalid kid (with whitespace) and verify offline verifier rejects it
+    const badEncoded = Buffer.from(canonicalizeRfc8785({ ...baseClaims, kid: "bad kid" }), "utf8").toString("base64url");
+    const { createHmac } = await import("node:crypto");
+    const badSig = createHmac("sha256", ACTIVE_SECRET).update(`war_v1.${badEncoded}`, "utf8").digest("base64url");
+    assert.deepEqual(verifyWarrantToken(`war_v1.${badEncoded}.${badSig}`, [ACTIVE_SECRET], { now: clock }), {
+      ok: false,
+      reason: "invalid_kid",
+    });
+
+    assert.equal(ran.length, 1, "none of the rejected requests executed");
+  });
+
+  test("(t) deliverOutcomes() only delivers Action Ledger reports and leaves queued legacy Base reports pending and recoverable", async () => {
+    await fresh();
+    const baseReq = await insertRequest(t.db, "base", {
+      orgId,
+      action: "cm.product.create",
+      params: productParams(),
+      paramsSha256: "b".repeat(64),
+      movesMoney: false,
+      level: 2,
+      requester: agent,
+      idempotencyKey: key(),
+      status: "approved",
+      executor: "commerce",
+      approval: "policy",
+      reason: "base approved",
+      baseRequestId: "base_req_legacy_1",
+      now: clock,
+    });
+    await t.db.insert(govOutcomeOutbox).values({
+      orgId,
+      requestId: baseReq.id,
+      outcome: { ok: true, detail: { status: 201, body: { id: "prod_base" } } },
+      state: "pending",
+      attempts: 0,
+      nextAttemptAt: clock,
+      createdAt: clock,
+      updatedAt: clock,
+    });
+
+    const gov = makeGov();
+    mock.force = { match: /\/complete$/, status: 503, body: { code: "unavailable" } };
+    const alOut = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params: productParams(),
+      actor: agent,
+      idempotencyKey: key(),
+    });
+    assert.equal(alOut.kind, "executed");
+
+    mock.force = null;
+    clock = new Date(clock.getTime() + 60_000);
+    const delivered = await gov.deliverOutcomes!({ orgId });
+    assert.deepEqual(delivered, { claimed: 1, delivered: 1, retrying: 0, refused: 0 });
+    assert.equal(mock.completions.length, 1);
+    assert.equal(mock.completions[0]!.actionId, alOut.request.baseRequestId);
+
+    const [legacyRow] = await t.db
+      .select()
+      .from(govOutcomeOutbox)
+      .where(and(eq(govOutcomeOutbox.orgId, orgId), eq(govOutcomeOutbox.requestId, baseReq.id)));
+    assert.equal(legacyRow.state, "pending", "legacy Base report stays pending and recoverable");
+    assert.equal(legacyRow.claimId, null);
+    assert.equal(legacyRow.attempts, 0);
+  });
+
+  test("(u) two shops sharing the same Idempotency-Key do not collide on a deployment-wide Action Ledger credential", async () => {
+    await fresh();
+    const orgB = randomUUID();
+    await t.db.insert(orgs).values({ id: orgB, name: `org ${orgB}` });
+    const agentB: Actor = { kind: "agent", id: randomUUID(), display: "Shop B Bot", role: "agent", orgId: orgB };
+
+    const sharedKey = `shared-idem-${randomUUID()}`;
+    const gov = makeGov();
+    const outA = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params: { title: "Shop A Jacket", handle: "shop-a-jacket" },
+      actor: agent,
+      idempotencyKey: sharedKey,
+    });
+    const outB = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params: { title: "Shop B Boots", handle: "shop-b-boots" },
+      actor: agentB,
+      idempotencyKey: sharedKey,
+    });
+    assert.equal(outA.kind, "executed");
+    assert.equal(outB.kind, "executed");
+    assert.notEqual(outA.request.baseRequestId, outB.request.baseRequestId);
+    assert.equal(mock.proposals.length, 2);
+    assert.notEqual(mock.proposals[0]!.idempotencyKey, mock.proposals[1]!.idempotencyKey);
+    assert.equal(outA.request.idempotencyKey, sharedKey);
+    assert.equal(outB.request.idempotencyKey, sharedKey);
+  });
+
+  test("(v) human-approved requireApproval replay recovers with person metadata while unheld auto-approval still fails closed", async () => {
+    await fresh();
+    const gov = makeGov();
+    const actorReqApproval: Actor = { ...agent, requireApproval: true };
+    const k = key();
+    const params = productParams();
+
+    // 1. Simulate Action Ledger accepting pending_approval (Commerce crashed before saving locally), then human approves in Cockpit
+    const proposal = buildActionLedgerProposal("cm.product.create", params, actorReqApproval);
+    const remoteKey = remoteIdempotencyKey(orgId, k);
+    const preRes = await fetch(`${mock.url}/v1/actions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${API_KEY}`,
+        "content-type": "application/json",
+        "idempotency-key": remoteKey,
+      },
+      body: JSON.stringify(proposal),
+    });
+    assert.equal(preRes.status, 202);
+    const preJson = (await preRes.json()) as { action: { id: string } };
+    mock.approveInCockpit(preJson.action.id, { approverUserId: "usr_human_reviewer", note: "Verified after crash" });
+
+    // 2. Commerce retries with the same local Idempotency-Key -> recovers approved human decision & executes
+    const recovered = await governed(runtime(gov), {
+      action: "cm.product.create",
+      params,
+      actor: actorReqApproval,
+      idempotencyKey: k,
+    });
+    assert.equal(recovered.kind, "executed");
+    assert.equal(recovered.request.approval, "person");
+    assert.equal(recovered.request.approverId, "usr_human_reviewer");
+    assert.equal(recovered.request.level, 1);
+
+    // 3. Unheld policy auto-approval (no human decision) on a requireApproval request STILL fails closed with 409
+    const kUnheld = key();
+    const pUnheld = productParams();
+    const unheldProposal = buildActionLedgerProposal("cm.product.create", pUnheld, actorReqApproval);
+    const unheldDigest = actionPayloadDigest(unheldProposal);
+    const unheldRecordId = "act_unheld_99";
+    const unheldWarrant = signWarrantToken(
+      {
+        warrantId: "war_unheld_99",
+        actionId: unheldRecordId,
+        orgId: LEDGER_ORG_ID,
+        agentId: LEDGER_AGENT_ID,
+        action: "cm.product.create",
+        payloadSha256: unheldDigest,
+        issuedAt: clock.toISOString(),
+        expiresAt: new Date(clock.getTime() + 60_000).toISOString(),
+      },
+      ACTIVE_SECRET,
+    );
+    mock.force = {
+      match: /^POST \/v1\/actions$/,
+      status: 200,
+      times: 1,
+      body: {
+        action: {
+          id: unheldRecordId,
+          orgId: LEDGER_ORG_ID,
+          agentId: LEDGER_AGENT_ID,
+          action: "cm.product.create",
+          payloadSha256: unheldDigest,
+          status: "approved",
+          policyReason: "policy_auto_allowed",
+        },
+        warrant: unheldWarrant,
+      },
+    };
+    await assert.rejects(
+      governed(runtime(gov), {
+        action: "cm.product.create",
+        params: pUnheld,
+        actor: actorReqApproval,
+        idempotencyKey: kUnheld,
+      }),
+      (e: unknown) => e instanceof GovernanceError && e.status === 409 && e.code === "approval_hold_unavailable",
+    );
   });
 
   test("RFC 8785 canonicalization is key-order independent and preview uses dryRun=true", async () => {

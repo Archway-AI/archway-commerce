@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
-import { govOutcomeOutbox } from "../db/schema.ts";
+import { govOutcomeOutbox, govReceipts } from "../db/schema.ts";
 import { logger } from "../ops/log.ts";
 import { paramsDigest } from "./canonical.ts";
 import { checkedOutcome, isRunnable, lockOutcomeCustomers, requireRequest, settleLockedRequest, withCustomerLocks } from "./ledger.ts";
@@ -170,11 +170,22 @@ export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { 
     from base.cm_gov_outcome_claim(${claimId}::uuid, ${now}::timestamptz, ${leasedUntil}::timestamptz, ${limit}::bigint, ${opts.orgId ?? null}::uuid)`);
   const result: DeliveryResult = { claimed: claimed.rows.length, delivered: 0, retrying: 0, refused: 0 };
 
+  const targetMode: "base" | "action_ledger" = (opts.mode ?? "base") === "action_ledger" ? "action_ledger" : "base";
   for (const key of claimed.rows) {
-    const claim = await withTx(db, async (tx): Promise<ReportClaim | null> => {
+    const claim = await withTx(db, async (tx): Promise<ReportClaim | "wrong_mode" | null> => {
       const request = await requireRequest(tx, key.orgId, key.requestId, true);
       const row = await lockReport(tx, key);
       if (row?.state !== "pending" || row.claimId !== claimId || row.nextAttemptAt <= clock()) return null;
+      const [originReceipt] = await tx
+        .select({ decider: sql<string | null>`${govReceipts.detail}->>'decider'` })
+        .from(govReceipts)
+        .where(and(eq(govReceipts.orgId, key.orgId), eq(govReceipts.requestId, key.requestId), eq(govReceipts.event, "requested")))
+        .limit(1);
+      const originMode: "base" | "action_ledger" = originReceipt?.decider === "action_ledger" ? "action_ledger" : "base";
+      if (originMode !== targetMode) {
+        await tx.update(govOutcomeOutbox).set({ claimId: null, nextAttemptAt: new Date(now.getTime() + 1_000), updatedAt: now }).where(reportKey(key));
+        return "wrong_mode";
+      }
       const outcome = row.outcome as Outcome;
       if (isUnknownOutcome(outcome) && request.status !== "outcome_unknown") {
         await tx.update(govOutcomeOutbox).set({ state: "delivered", claimId: null, deliveredAt: now, lastError: "superseded: the request ended here", updatedAt: now }).where(reportKey(key));
@@ -184,6 +195,10 @@ export async function deliverDue(db: Db, send: Send, clock: () => Date, opts: { 
       await tx.update(govOutcomeOutbox).set({ attempts }).where(reportKey(key));
       return { ...key, outcome, attempts, claimId, baseRequestId: request.baseRequestId };
     }, { orgId: key.orgId });
+    if (claim === "wrong_mode") {
+      result.claimed--;
+      continue;
+    }
     if (!claim) continue;
     const finished = await sendClaim(db, claim, send, clock, leaseMs(1, sendTimeoutMs), opts.mode ?? "base");
     if (finished.status) result[finished.status]++;

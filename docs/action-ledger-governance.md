@@ -10,7 +10,7 @@ Commerce keeps its own PostgreSQL database, provider credentials, and executors 
 | --- | --- | --- |
 | Policy and approval authority | Local `src/governance/policy.ts` and `base.cm__gov_policy` | Remote Action Ledger (`POST /v1/actions`) |
 | Human approvals | Local `/approvals/:id/approve` and `/reject` | Action Ledger Cockpit or Slack, refreshed via `GET /approvals/:id` |
-| Warrant verification | Not used | Required `war_v1` claim and expiry check plus optional offline HMAC-SHA256 signature verification with rotation keys |
+| Warrant verification | Not used | Required offline HMAC-SHA256 `war_v1` signature verification with rotation keys and optional `kid` (non-production opt-out requires `ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS=1`) |
 | Execution | Commerce executors | Commerce executors after live warrant verification |
 | Shared `ARCHWAY_ADMIN_TOKEN` writes | Optional (`ARCHWAY_ADMIN_TOKEN_WRITES=1`) | Refused (`403 shared_token_refused`) |
 | Agent owner-only requests | Held for local shop owner approval | Refused (`403 owner_only`); submit directly with a shop owner key |
@@ -18,20 +18,24 @@ Commerce keeps its own PostgreSQL database, provider credentials, and executors 
 
 ## Environment variables
 
-The engine validates governance settings once at startup (`src/governance/runtime.ts`) and logs a `governance.mode` event without logging secrets.
+The engine validates governance settings once at startup (`src/governance/runtime.ts`) and logs a `governance.mode` event without logging secrets. Environment-variable `action_ledger` mode is single-org / single-deployment until per-shop `cm__shop_secrets` credentials are wired; pin `ACTION_LEDGER_ORG_ID`, `ACTION_LEDGER_AGENT_ID`, and `ACTION_LEDGER_COMMERCE_ORG_ID` to bind warrants and refuse cross-shop traffic.
 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `ARCHWAY_GOVERNANCE` | Yes (`action_ledger`) | `standalone` (default), `action_ledger`, or legacy `base`. Unknown values stop startup. |
 | `ACTION_LEDGER_URL` | Yes | Action Ledger HTTP or HTTPS origin (for example `https://ledger.archwayai.com`). |
 | `ACTION_LEDGER_API_KEY` | Yes | Action Ledger agent key (`al_...`) with `actions:read` and `actions:write` scopes. |
-| `ACTION_LEDGER_WARRANT_SECRET` | Recommended | Active HMAC-SHA256 signing secret (at least 32 UTF-8 bytes) for offline `war_v1` signature verification. |
-| `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS` | Optional | Comma-separated previous HMAC-SHA256 secrets accepted during key rotation (each at least 32 UTF-8 bytes). Requires `ACTION_LEDGER_WARRANT_SECRET`. |
+| `ACTION_LEDGER_WARRANT_SECRET` | Yes | Active HMAC-SHA256 signing secret (at least 32 UTF-8 bytes) for offline `war_v1` signature verification. Required by default so deployments cannot silently downgrade to unverified warrants. |
+| `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS` | Optional | Previous HMAC-SHA256 secrets accepted during key rotation (each at least 32 UTF-8 bytes). Pass a JSON string array (`["secret1","secret2"]`) when secrets contain commas, or comma-separated plain values. Requires `ACTION_LEDGER_WARRANT_SECRET`. |
+| `ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS` | Optional (dev only) | Set to `1` only for local dev or testing without `ACTION_LEDGER_WARRANT_SECRET`. Forbidden when `NODE_ENV=production`. |
+| `ACTION_LEDGER_ORG_ID` | Recommended | Pinned Action Ledger organization ID required on every action envelope and `war_v1` warrant (`403 org_mismatch` on mismatch). |
+| `ACTION_LEDGER_AGENT_ID` | Recommended | Pinned Action Ledger agent ID required on every action envelope and `war_v1` warrant (`403 agent_id_mismatch` on mismatch). |
+| `ACTION_LEDGER_COMMERCE_ORG_ID` | Recommended | Single-shop Commerce org UUID bound to this deployment credential (`403 org_mismatch` for any other shop). |
 | `ACTION_LEDGER_TIMEOUT_MS` | Optional | Total per-operation timeout budget in milliseconds (`100` to `120000`, default `5000`). |
 
 ## Offline `war_v1` verification and key rotation
 
-Commerce always requires a non-empty `war_v1` warrant on every approved response and checks its claims (`orgId`, `agentId`, `actionId`, `action`), expiry, and domain-separated RFC 8785 digest `sha256("action_ledger.action_payload.v1" || 0x00 || canonicalJson({ action, target, input, amountCents, currency }))`. When `ACTION_LEDGER_WARRANT_SECRET` is configured, Commerce also checks the HMAC-SHA256 signature offline in constant time against `ACTION_LEDGER_WARRANT_SECRET` and then each entry in `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS`. Missing, tampered, expired, cross-org, cross-agent, wrong-action, or mismatched-digest warrants fail closed with HTTP `403`.
+Commerce always requires a non-empty `war_v1` warrant on every approved response and checks its HMAC-SHA256 signature offline in constant time against `ACTION_LEDGER_WARRANT_SECRET` and then each entry in `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS`. Verification validates `orgId`, `agentId` (against configured `ACTION_LEDGER_ORG_ID` and `ACTION_LEDGER_AGENT_ID` pins when set), `actionId`, `action`, optional `kid` (`/^[\x21-\x7e]{1,128}$/`), expiry, and domain-separated RFC 8785 digest `sha256("action_ledger.action_payload.v1" || 0x00 || canonicalJson({ action, target, input, amountCents, currency }))`. Missing, tampered, expired, cross-org, cross-agent, invalid-`kid`, wrong-action, or mismatched-digest warrants fail closed with HTTP `403`.
 
 Money-moving actions (`movesMoney: true`) resolve their minor-unit amount and ISO-4217 currency before calling Action Ledger so spend caps evaluate exact monetary values, and fail closed with `403 money_amount_unavailable` if either value cannot be established (including `cm.order.collect_balance` without an explicit `scheduleId`).
 

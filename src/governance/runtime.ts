@@ -6,6 +6,7 @@ import {
   DEFAULT_ACTION_LEDGER_TIMEOUT_MS,
   MAX_ACTION_LEDGER_TIMEOUT_MS,
   MIN_ACTION_LEDGER_TIMEOUT_MS,
+  parsePreviousWarrantSecrets,
 } from "./action-ledger.ts";
 import { baseGovernance } from "./base.ts";
 import { buildExecutors } from "./executors.ts";
@@ -55,23 +56,41 @@ export function governanceFromEnv(env: NodeJS.ProcessEnv, db: Db): Governance {
       throw new Error("ACTION_LEDGER_URL must use http or https");
     }
     const warrantSecret = env.ACTION_LEDGER_WARRANT_SECRET?.trim() || undefined;
-    const warrantPreviousSecrets = (env.ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const allowUnverifiedWarrants = env.ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS?.trim() === "1";
+    if (allowUnverifiedWarrants && env.NODE_ENV?.trim() === "production") {
+      throw new Error("ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS=1 is forbidden in production");
+    }
+    const warrantPreviousSecrets = parsePreviousWarrantSecrets(env.ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS);
+    const expectedOrgId = env.ACTION_LEDGER_ORG_ID?.trim() || undefined;
+    const expectedAgentId = env.ACTION_LEDGER_AGENT_ID?.trim() || undefined;
+    const commerceOrgId = env.ACTION_LEDGER_COMMERCE_ORG_ID?.trim() || undefined;
     const timeoutMs = parseTimeoutMs(env.ACTION_LEDGER_TIMEOUT_MS);
     const gov = actionLedgerGovernance(db, {
       url,
       apiKey,
       ...(warrantSecret ? { warrantSecret } : {}),
       ...(warrantPreviousSecrets.length ? { warrantPreviousSecrets } : {}),
+      ...(allowUnverifiedWarrants ? { allowUnverifiedWarrants: true } : {}),
+      ...(expectedOrgId ? { expectedOrgId } : {}),
+      ...(expectedAgentId ? { expectedAgentId } : {}),
+      ...(commerceOrgId ? { commerceOrgId } : {}),
       timeoutMs: timeoutMs ?? DEFAULT_ACTION_LEDGER_TIMEOUT_MS,
     });
+    if (!warrantSecret && allowUnverifiedWarrants) {
+      logger.warn("governance.action_ledger_unverified_warrants_enabled", {
+        mode,
+        actionLedgerHost: parsedUrl.host,
+        reason: "ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS=1 skips offline HMAC verification; do not use in production",
+      });
+    }
     logger.info("governance.mode", {
       mode,
       actionLedgerHost: parsedUrl.host,
       warrantVerification: Boolean(warrantSecret),
       warrantRotationKeys: warrantPreviousSecrets.length,
+      pinnedOrg: Boolean(expectedOrgId),
+      pinnedAgent: Boolean(expectedAgentId),
+      pinnedCommerceOrg: Boolean(commerceOrgId),
     });
     return gov;
   }

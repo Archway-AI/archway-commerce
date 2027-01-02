@@ -14,13 +14,30 @@
 // Fail closed: any transport error, timeout, 401/429/5xx, malformed JSON, digest mismatch, or
 // invalid/expired war_v1 warrant refuses execution and never falls back to standalone rules.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { withTx } from "../db/client.ts";
-import { govReceipts, govRequests, orderEdits, orderEditSessions, orderPaymentSchedules, orders, returns, shippingLabels, shops } from "../db/schema.ts";
+import {
+  checkouts,
+  govReceipts,
+  govRequests,
+  orderEdits,
+  orderEditSessions,
+  orderPaymentSchedules,
+  orders,
+  paymentSnapshots,
+  providerOperations,
+  refunds,
+  returns,
+  shippingLabels,
+  shops,
+  subscriptionContracts,
+} from "../db/schema.ts";
 import { CurrencyError } from "../money/currencies.ts";
-import { minorAsNumber, negateMinor, toMinor } from "../money/money.ts";
+import { minorAsNumber, multiplyMinor, negateMinor, subtractMinor, sumMinor, toMinor } from "../money/money.ts";
 import { logger } from "../ops/log.ts";
+import { paypalPostCaptureObservationSnapshotId, paypalRequestSnapshotId } from "../payments/paypal-adapter.ts";
+import type { PaymentProviderId } from "../payments/port.ts";
 import { ACTIONS, currencyOfParams, isAction, isOwnerOnly } from "./actions.ts";
 import { paramsDigest } from "./canonical.ts";
 import {
@@ -48,10 +65,18 @@ export type ActionLedgerConfig = {
   url: string;
   /** Action Ledger agent API key (`al_...`). Never logged. */
   apiKey: string;
-  /** Optional active HMAC-SHA256 secret (>= 32 UTF-8 bytes) for offline `war_v1` signature verification. */
+  /** Active HMAC-SHA256 secret (>= 32 UTF-8 bytes) for offline `war_v1` signature verification. Required unless `allowUnverifiedWarrants` is true. */
   warrantSecret?: string;
   /** Optional previous HMAC-SHA256 secrets accepted during key rotation (each >= 32 UTF-8 bytes). */
   warrantPreviousSecrets?: readonly string[];
+  /** Explicit non-production opt-in to allow structure-only warrant checks when `warrantSecret` is omitted. */
+  allowUnverifiedWarrants?: boolean;
+  /** Optional pinned Action Ledger organization ID required on every action envelope and `war_v1` warrant. */
+  expectedOrgId?: string;
+  /** Optional pinned Action Ledger agent ID required on every action envelope and `war_v1` warrant. */
+  expectedAgentId?: string;
+  /** Optional single-shop Commerce org UUID bound to this deployment-level credential (refuses requests for other shops). */
+  commerceOrgId?: string;
   /** HTTP request timeout in milliseconds (default 5000). */
   timeoutMs?: number;
 };
@@ -65,6 +90,7 @@ export type WarrantClaims = {
   readonly payloadSha256: string;
   readonly issuedAt: string;
   readonly expiresAt: string;
+  readonly kid?: string;
 };
 
 export type WarrantVerifyResult =
@@ -96,6 +122,7 @@ export const MIN_ACTION_LEDGER_TIMEOUT_MS = 100;
 export const MAX_ACTION_LEDGER_TIMEOUT_MS = 120_000;
 
 const WARRANT_PREFIX = "war_v1";
+const WARRANT_KID_RE = /^[\x21-\x7e]{1,128}$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const CURRENCY_RE = /^[A-Za-z]{3}$/;
@@ -106,8 +133,16 @@ const MAX_ACTION_LEDGER_AMOUNT = 100_000_000_00;
 const MAX_TARGET_LEN = 256;
 const MAX_SUMMARY_LEN = 280;
 const MAX_WARRANT_CACHE_SIZE = 10_000;
+const RECONCILIATION_PROVIDERS = new Set<string>(["stripe", "braintree", "adyen", "nmi", "authorizenet", "paypal"]);
+const ORDER_AUTH_OP_KEY_RE = /^order:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(?:capture|void):(\d+):/i;
 const OWNER_ONLY_AGENT_REASON =
   "Owner-only actions in action_ledger mode must be requested directly by a shop owner key, not an agent.";
+
+/** Derives a shop-scoped Action Ledger `Idempotency-Key` so two shops sharing a key never collide remotely. */
+export function remoteIdempotencyKey(orgId: string, idempotencyKey: string): string {
+  const hash = createHash("sha256").update(`${orgId.toLowerCase()}\0${idempotencyKey}`, "utf8").digest("hex");
+  return `cm_${hash}`;
+}
 
 type Json = Record<string, unknown>;
 
@@ -224,13 +259,59 @@ function signWarrantBody(encodedPayload: string, secret: string): string {
     .digest("base64url");
 }
 
+/**
+ * Parses `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS`: when the trimmed value starts with `[`,
+ * parses a JSON array of non-empty strings (preserving commas inside secrets); otherwise splits on commas.
+ */
+export function parsePreviousWarrantSecrets(raw: string | undefined): string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error("ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS starting with '[' must be a valid JSON array of non-empty strings");
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error("ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS JSON must be an array of non-empty strings");
+    }
+    const secrets: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new Error("ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS JSON must contain only non-empty strings");
+      }
+      secrets.push(item);
+    }
+    return secrets;
+  }
+  return trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 /** Signs a `war_v1` execution warrant token matching `@archwayai/action-ledger-core`. */
 export function signWarrantToken(claims: WarrantClaims, secret: string): string {
   assertSecretLength(secret, "warrant secret");
   if (!DIGEST_RE.test(claims.payloadSha256)) {
     throw new RangeError("warrant payloadSha256 must be 64 lowercase hex chars");
   }
-  const encodedPayload = Buffer.from(canonicalizeRfc8785(claims), "utf8").toString("base64url");
+  if (claims.kid !== undefined && (typeof claims.kid !== "string" || !WARRANT_KID_RE.test(claims.kid))) {
+    throw new RangeError("warrant kid must be 1 to 128 printable non-whitespace ASCII characters");
+  }
+  const canonicalClaims: Record<string, unknown> = {
+    warrantId: claims.warrantId,
+    actionId: claims.actionId,
+    orgId: claims.orgId,
+    agentId: claims.agentId,
+    action: claims.action,
+    payloadSha256: claims.payloadSha256,
+    issuedAt: claims.issuedAt,
+    expiresAt: claims.expiresAt,
+    ...(claims.kid !== undefined ? { kid: claims.kid } : {}),
+  };
+  const encodedPayload = Buffer.from(canonicalizeRfc8785(canonicalClaims), "utf8").toString("base64url");
   const signature = signWarrantBody(encodedPayload, secret);
   return `${WARRANT_PREFIX}.${encodedPayload}.${signature}`;
 }
@@ -271,6 +352,9 @@ function parseAndCheckWarrantClaims(
     if (typeof raw[key] !== "string" || raw[key].length === 0) {
       return { ok: false, reason: `missing_${key}` };
     }
+  }
+  if (raw.kid !== undefined && (typeof raw.kid !== "string" || !WARRANT_KID_RE.test(raw.kid))) {
+    return { ok: false, reason: "invalid_kid" };
   }
   const claims = raw as unknown as WarrantClaims;
   if (!DIGEST_RE.test(claims.payloadSha256)) {
@@ -678,6 +762,208 @@ async function resolveMoneyImpact(
       return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
     }
 
+    case "cm.gift_card.import": {
+      if (!isObject(params.body) || params.body.kind !== "giftCard" || !isObject(params.body.data)) return null;
+      const data = params.body.data;
+      const initial = parseNonNegativeSafeInt(data.initialValueMinor);
+      const balance = parseNonNegativeSafeInt(data.balanceMinor);
+      const currency = normalizeCurrency(data.currency);
+      if (initial === undefined || initial <= 0 || balance === undefined || balance > initial || !currency) return null;
+      return { amountCents: initial, currency };
+    }
+
+    case "cm.subscription.billing_attempt_create": {
+      const contractId = uuidParam(params, ["contractId"]);
+      if (!contractId) return null;
+      const [contract] = await db
+        .select({
+          currency: subscriptionContracts.currency,
+          lines: subscriptionContracts.lines,
+          deliveryPriceMinor: subscriptionContracts.deliveryPriceMinor,
+        })
+        .from(subscriptionContracts)
+        .where(and(eq(subscriptionContracts.orgId, orgId), eq(subscriptionContracts.id, contractId)))
+        .limit(1);
+      if (!contract) return null;
+      const currency = normalizeCurrency(contract.currency);
+      if (!currency) return null;
+      const parts: bigint[] = [contract.deliveryPriceMinor];
+      for (const line of contract.lines) {
+        if (!line || typeof line.unitMinor !== "string" || !NON_NEG_INT_STRING_RE.test(line.unitMinor.trim())) return null;
+        if (typeof line.quantity !== "number" || !Number.isSafeInteger(line.quantity) || line.quantity < 0) return null;
+        parts.push(multiplyMinor(BigInt(line.unitMinor.trim()), BigInt(line.quantity)));
+      }
+      const total = sumMinor(parts);
+      if (total < 0n) return null;
+      const value = minorAsNumber(total);
+      if (!Number.isSafeInteger(value) || value < 0 || value > MAX_ACTION_LEDGER_AMOUNT) return null;
+      return { amountCents: value, currency };
+    }
+
+    case "cm.payment.reconciliation_resolve": {
+      const rawOpId = typeof params.operationId === "string" ? params.operationId.trim() : "";
+      if (!rawOpId) return null;
+      if (rawOpId.startsWith("rf_")) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(Buffer.from(rawOpId.slice(3), "base64url").toString("utf8"));
+        } catch {
+          return null;
+        }
+        const refundId = isObject(parsed) && typeof parsed.r === "string" && UUID_RE.test(parsed.r) ? parsed.r.toLowerCase() : null;
+        if (!refundId) return null;
+        const [row] = await db
+          .select({ valueText: sql<string>`${refunds.amountMinor}::text`, currency: orders.currency })
+          .from(refunds)
+          .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+          .where(and(eq(refunds.orgId, orgId), eq(refunds.id, refundId)))
+          .limit(1);
+        if (!row) return null;
+        const amount = parseNonNegativeSafeInt(row.valueText);
+        const currency = normalizeCurrency(row.currency);
+        return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
+      }
+      if (rawOpId.startsWith("op_")) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(Buffer.from(rawOpId.slice(3), "base64url").toString("utf8"));
+        } catch {
+          return null;
+        }
+        if (
+          !isObject(parsed) ||
+          typeof parsed.p !== "string" ||
+          !RECONCILIATION_PROVIDERS.has(parsed.p) ||
+          typeof parsed.a !== "string" ||
+          !UUID_RE.test(parsed.a) ||
+          typeof parsed.m !== "string" ||
+          !UUID_RE.test(parsed.m) ||
+          typeof parsed.k !== "string" ||
+          parsed.k.length === 0 ||
+          parsed.k.length > 255
+        ) {
+          return null;
+        }
+        const [op] = await db
+          .select()
+          .from(providerOperations)
+          .where(
+            and(
+              eq(providerOperations.orgId, orgId),
+              eq(providerOperations.paymentProvider, parsed.p as PaymentProviderId),
+              eq(providerOperations.providerAccountId, parsed.a.toLowerCase()),
+              eq(providerOperations.merchantAccountId, parsed.m.toLowerCase()),
+              eq(providerOperations.operationKey, parsed.k),
+            ),
+          )
+          .limit(1);
+        if (!op) return null;
+
+        let amount: number | undefined;
+        let currency: string | undefined;
+        let reqMoney: Json | undefined;
+        let obsMoney: Json | undefined;
+
+        const snapIds: string[] = [];
+        if (/^[0-9a-f]{32}/i.test(op.requestDigest)) snapIds.push(paypalRequestSnapshotId(op.requestDigest));
+        if (op.paymentProvider === "paypal") snapIds.push(paypalPostCaptureObservationSnapshotId(op.requestDigest));
+        if (snapIds.length > 0) {
+          const snaps = await db
+            .select({ id: paymentSnapshots.id, money: paymentSnapshots.money })
+            .from(paymentSnapshots)
+            .where(and(eq(paymentSnapshots.orgId, orgId), inArray(paymentSnapshots.id, snapIds)));
+          const byId = new Map(snaps.map((s) => [s.id.toLowerCase(), s.money]));
+          if (/^[0-9a-f]{32}/i.test(op.requestDigest)) {
+            const m = byId.get(paypalRequestSnapshotId(op.requestDigest).toLowerCase());
+            if (isObject(m)) reqMoney = m;
+          }
+          if (op.paymentProvider === "paypal") {
+            const m = byId.get(paypalPostCaptureObservationSnapshotId(op.requestDigest).toLowerCase());
+            if (isObject(m)) obsMoney = m;
+          }
+        }
+
+        const extractSnapshotMoney = (rec: Json | undefined) => {
+          if (!rec) return;
+          if (isObject(rec.amount)) {
+            amount ??= parseNonNegativeSafeInt(rec.amount.minor);
+            currency ??= normalizeCurrency(rec.amount.currency);
+          }
+          amount ??= parseNonNegativeSafeInt(rec.minor);
+          currency ??= normalizeCurrency(rec.currency);
+          if (isObject(rec.payment) && isObject(rec.payment.amount)) {
+            amount ??= parseNonNegativeSafeInt(rec.payment.amount.minor);
+            currency ??= normalizeCurrency(rec.payment.amount.currency);
+          }
+        };
+        extractSnapshotMoney(reqMoney);
+        extractSnapshotMoney(obsMoney);
+
+        const orderAuthMatch = ORDER_AUTH_OP_KEY_RE.exec(op.operationKey);
+        if (orderAuthMatch) {
+          amount ??= parseNonNegativeSafeInt(orderAuthMatch[2]);
+        }
+
+        if (amount === undefined || currency === undefined) {
+          const refundFilters = [];
+          if (UUID_RE.test(op.operationKey)) refundFilters.push(eq(refunds.id, op.operationKey.toLowerCase()));
+          if (op.remoteId) refundFilters.push(eq(refunds.providerRefundId, op.remoteId));
+          if (refundFilters.length > 0) {
+            const [linkedRefund] = await db
+              .select({ valueText: sql<string>`${refunds.amountMinor}::text`, currency: orders.currency })
+              .from(refunds)
+              .innerJoin(orders, and(eq(orders.orgId, refunds.orgId), eq(orders.id, refunds.orderId)))
+              .where(and(eq(refunds.orgId, orgId), or(...refundFilters)))
+              .limit(1);
+            if (linkedRefund) {
+              amount ??= parseNonNegativeSafeInt(linkedRefund.valueText);
+              currency ??= normalizeCurrency(linkedRefund.currency);
+            }
+          }
+        }
+
+        const reqOrderId =
+          orderAuthMatch?.[1]?.toLowerCase() ??
+          (typeof reqMoney?.orderId === "string" && UUID_RE.test(reqMoney.orderId) ? reqMoney.orderId.toLowerCase() : null);
+        if (reqOrderId && (amount === undefined || currency === undefined)) {
+          const order = await orderMoneyOf(db, orgId, reqOrderId);
+          amount ??= order.totalAmount;
+          currency ??= order.currency;
+        }
+
+        const reqCheckoutId =
+          typeof reqMoney?.checkoutId === "string" && UUID_RE.test(reqMoney.checkoutId)
+            ? reqMoney.checkoutId.toLowerCase()
+            : typeof obsMoney?.checkoutId === "string" && UUID_RE.test(obsMoney.checkoutId)
+              ? obsMoney.checkoutId.toLowerCase()
+              : null;
+        if (reqCheckoutId && (amount === undefined || currency === undefined)) {
+          const [chk] = await db
+            .select({
+              totalMinor: checkouts.totalMinor,
+              giftCardMinor: checkouts.giftCardMinor,
+              currency: checkouts.currency,
+            })
+            .from(checkouts)
+            .where(and(eq(checkouts.orgId, orgId), eq(checkouts.id, reqCheckoutId)))
+            .limit(1);
+          if (chk) {
+            currency ??= normalizeCurrency(chk.currency);
+            if (amount === undefined && chk.totalMinor !== null) {
+              const due = subtractMinor(chk.totalMinor, chk.giftCardMinor ?? 0n);
+              if (due >= 0n) {
+                const dueNum = minorAsNumber(due);
+                if (Number.isSafeInteger(dueNum) && dueNum <= MAX_ACTION_LEDGER_AMOUNT) amount = dueNum;
+              }
+            }
+          }
+        }
+
+        return amount !== undefined && currency !== undefined ? { amountCents: amount, currency } : null;
+      }
+      return null;
+    }
+
     default:
       return null;
   }
@@ -789,7 +1075,14 @@ function decisionMetaOf(actionObj: Json): { approverId: string; note?: string } 
   return { approverId, ...(noteParts.length ? { note: noteParts.join(": ").slice(0, 500) } : {}) };
 }
 
-function validateConfig(cfg: ActionLedgerConfig): { baseUrl: string; keys: readonly string[]; timeoutMs: number } {
+function validateConfig(cfg: ActionLedgerConfig): {
+  baseUrl: string;
+  keys: readonly string[];
+  timeoutMs: number;
+  pinnedOrgId?: string;
+  pinnedAgentId?: string;
+  commerceOrgId?: string;
+} {
   let parsed: URL;
   try {
     parsed = new URL(cfg.url);
@@ -800,20 +1093,35 @@ function validateConfig(cfg: ActionLedgerConfig): { baseUrl: string; keys: reado
     throw new Error("ACTION_LEDGER_URL must use http or https");
   }
   if (!cfg.apiKey.trim()) throw new Error("ACTION_LEDGER_API_KEY must not be empty");
-  const prev = (cfg.warrantPreviousSecrets ?? []).map((s) => s.trim()).filter(Boolean);
+  const prev = (cfg.warrantPreviousSecrets ?? []).filter((s) => s.trim().length > 0);
   const active = cfg.warrantSecret?.trim();
   if (prev.length > 0 && !active) {
     throw new Error("ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS requires ACTION_LEDGER_WARRANT_SECRET");
+  }
+  if (!active && cfg.allowUnverifiedWarrants !== true) {
+    throw new Error(
+      "ACTION_LEDGER_WARRANT_SECRET is required when ARCHWAY_GOVERNANCE=action_ledger (set ACTION_LEDGER_ALLOW_UNVERIFIED_WARRANTS=1 only for local dev/testing)",
+    );
   }
   const keys = active ? [active, ...prev] : [];
   for (let i = 0; i < keys.length; i++) {
     assertSecretLength(keys[i]!, i === 0 ? "ACTION_LEDGER_WARRANT_SECRET" : `ACTION_LEDGER_WARRANT_PREVIOUS_SECRETS[${i - 1}]`);
   }
+  const pinnedOrgId = cfg.expectedOrgId?.trim() || undefined;
+  const pinnedAgentId = cfg.expectedAgentId?.trim() || undefined;
+  let commerceOrgId: string | undefined;
+  if (cfg.commerceOrgId !== undefined && cfg.commerceOrgId.trim() !== "") {
+    const normalized = cfg.commerceOrgId.trim().toLowerCase();
+    if (!UUID_RE.test(normalized)) {
+      throw new Error("ACTION_LEDGER_COMMERCE_ORG_ID must be a valid shop UUID");
+    }
+    commerceOrgId = normalized;
+  }
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_ACTION_LEDGER_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < MIN_ACTION_LEDGER_TIMEOUT_MS || timeoutMs > MAX_ACTION_LEDGER_TIMEOUT_MS) {
     throw new Error(`ACTION_LEDGER_TIMEOUT_MS must be an integer between ${MIN_ACTION_LEDGER_TIMEOUT_MS} and ${MAX_ACTION_LEDGER_TIMEOUT_MS}`);
   }
-  return { baseUrl: cfg.url.replace(/\/+$/, ""), keys, timeoutMs };
+  return { baseUrl: cfg.url.replace(/\/+$/, ""), keys, timeoutMs, pinnedOrgId, pinnedAgentId, commerceOrgId };
 }
 
 export function actionLedgerGovernance(
@@ -821,10 +1129,40 @@ export function actionLedgerGovernance(
   cfg: ActionLedgerConfig,
   opts: { now?: () => Date; fetch?: typeof fetch } = {},
 ): Governance {
-  const { baseUrl, keys: verificationKeys, timeoutMs } = validateConfig(cfg);
+  const { baseUrl, keys: verificationKeys, timeoutMs, pinnedOrgId, pinnedAgentId, commerceOrgId } = validateConfig(cfg);
   const now = opts.now ?? (() => new Date());
   const doFetch = opts.fetch ?? fetch;
   const warrantCache = new Map<string, string>();
+
+  function assertCommerceOrgAllowed(orgId: string): void {
+    if (commerceOrgId && orgId.toLowerCase() !== commerceOrgId) {
+      throw new GovernanceError(
+        403,
+        "org_mismatch",
+        `this deployment's Action Ledger credential is pinned to Commerce shop ${commerceOrgId}, not ${orgId}`,
+      );
+    }
+  }
+
+  function resolveExpectedIdentity(actionObj: Json): { expectedOrgId: string; expectedAgentId: string } {
+    const returnedOrgId = textField(actionObj.orgId, "action.orgId");
+    const returnedAgentId = textField(actionObj.agentId, "action.agentId");
+    if (pinnedOrgId && returnedOrgId !== pinnedOrgId) {
+      throw new GovernanceError(
+        403,
+        "org_mismatch",
+        `Action Ledger returned orgId ${returnedOrgId}, expected pinned ${pinnedOrgId}`,
+      );
+    }
+    if (pinnedAgentId && returnedAgentId !== pinnedAgentId) {
+      throw new GovernanceError(
+        403,
+        "agent_id_mismatch",
+        `Action Ledger returned agentId ${returnedAgentId}, expected pinned ${pinnedAgentId}`,
+      );
+    }
+    return { expectedOrgId: pinnedOrgId ?? returnedOrgId, expectedAgentId: pinnedAgentId ?? returnedAgentId };
+  }
 
   function cacheWarrant(actionId: string, token: string): void {
     warrantCache.delete(actionId);
@@ -903,8 +1241,7 @@ export function actionLedgerGovernance(
     if (!warrant) {
       throw new GovernanceError(403, "missing_warrant", "Action Ledger approved the action without a war_v1 warrant");
     }
-    const expectedOrgId = textField(actionObj.orgId, "action.orgId");
-    const expectedAgentId = textField(actionObj.agentId, "action.agentId");
+    const { expectedOrgId, expectedAgentId } = resolveExpectedIdentity(actionObj);
     const verified = verifyWarrant(warrant, {
       now: now(),
       expectedOrgId,
@@ -1026,12 +1363,13 @@ export function actionLedgerGovernance(
 
   async function preview(action: string, params: Params, actor: Actor): Promise<Decision> {
     const movesMoney = isAction(action) ? ACTIONS[action].movesMoney : false;
-    if (isOwnerOnly(action) && actor.kind === "agent") {
-      return { decision: "deny", reason: OWNER_ONLY_AGENT_REASON, level: 0, movesMoney, code: "owner_only" };
-    }
-    const apart = separately(action, params);
-    if (apart) return { decision: "deny", reason: apart, level: 0, movesMoney, code: "separate_approvals" };
     try {
+      assertCommerceOrgAllowed(actor.orgId);
+      if (isOwnerOnly(action) && actor.kind === "agent") {
+        return { decision: "deny", reason: OWNER_ONLY_AGENT_REASON, level: 0, movesMoney, code: "owner_only" };
+      }
+      const apart = separately(action, params);
+      if (apart) return { decision: "deny", reason: apart, level: 0, movesMoney, code: "separate_approvals" };
       const money = await resolveMoneyImpact(db, actor.orgId, action, params);
       if (money === null) {
         return {
@@ -1080,6 +1418,7 @@ export function actionLedgerGovernance(
 
   async function submit(input: { action: string; params: Params; actor: Actor; idempotencyKey: string }): Promise<GovRequest> {
     const { action, params, actor, idempotencyKey } = input;
+    assertCommerceOrgAllowed(actor.orgId);
     const digest = paramsDigest(params);
     const replay = await findByKey(db, actor.orgId, idempotencyKey, action, digest);
     if (replay) {
@@ -1118,7 +1457,9 @@ export function actionLedgerGovernance(
 
     let json: Json;
     try {
-      ({ json } = await call("POST", "/v1/actions", proposal, { "idempotency-key": idempotencyKey }));
+      ({ json } = await call("POST", "/v1/actions", proposal, {
+        "idempotency-key": remoteIdempotencyKey(actor.orgId, idempotencyKey),
+      }));
     } catch (error) {
       if (error instanceof ActionLedgerRefusal) {
         await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, error.message, error.code);
@@ -1147,6 +1488,14 @@ export function actionLedgerGovernance(
     };
 
     if (status === "pending_approval") {
+      try {
+        resolveExpectedIdentity(actionObj);
+      } catch (error) {
+        if (error instanceof GovernanceError && error.status === 403) {
+          await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, error.message, error.code);
+        }
+        throw error;
+      }
       if (actionObj.payloadSha256 !== expectedPayloadSha256) {
         await recordDenied(db, "action_ledger", actor.orgId, action, actor, digest, "Action Ledger returned a mismatched payloadSha256", "payload_digest_mismatch");
         throw new GovernanceError(403, "payload_digest_mismatch", "Action Ledger returned a payloadSha256 that does not match the submitted action");
@@ -1171,7 +1520,12 @@ export function actionLedgerGovernance(
     }
 
     if (status === "approved") {
-      if (proposal.requireApproval) {
+      const decision = isObject(actionObj.decision) ? actionObj.decision : null;
+      const hasHumanApproval =
+        decision?.verdict === "approve" &&
+        typeof decision.approverUserId === "string" &&
+        decision.approverUserId.trim().length > 0;
+      if (proposal.requireApproval && !hasHumanApproval) {
         throw new GovernanceError(
           409,
           "approval_hold_unavailable",
@@ -1186,18 +1540,21 @@ export function actionLedgerGovernance(
         }
         throw error;
       }
+      const decisionMeta = hasHumanApproval ? decisionMetaOf(actionObj) : null;
       return insertRequest(db, "action_ledger", {
         orgId: actor.orgId,
         action,
         params,
         paramsSha256: digest,
         movesMoney: ACTIONS[action].movesMoney,
-        level: 2,
+        level: hasHumanApproval ? 1 : 2,
         requester: actor,
         idempotencyKey,
         status: "approved",
         executor: "commerce",
-        approval: "policy",
+        approval: hasHumanApproval ? "person" : "policy",
+        approverId: decisionMeta?.approverId ?? null,
+        note: decisionMeta?.note ?? null,
         reason,
         baseRequestId: actionId,
         receiptDetail,
@@ -1209,6 +1566,7 @@ export function actionLedgerGovernance(
   }
 
   async function decide(orgId: string, requestId: string, approver: Actor): Promise<GovRequest> {
+    assertCommerceOrgAllowed(orgId);
     if (approver.orgId !== orgId) throw new GovernanceError(403, "approver_wrong_org", "the approver belongs to another org");
     await expireDue(db, orgId, "action_ledger", now());
     const current = await requireRequest(db, orgId, requestId);
@@ -1308,8 +1666,7 @@ export function actionLedgerGovernance(
       if (status === "approved" || status === "executing") {
         const warrant = typeof json.warrant === "string" && json.warrant.trim() ? json.warrant.trim() : null;
         if (warrant) {
-          const expectedOrgId = textField(actionObj.orgId, "action.orgId");
-          const expectedAgentId = textField(actionObj.agentId, "action.agentId");
+          const { expectedOrgId, expectedAgentId } = resolveExpectedIdentity(actionObj);
           const verified = verifyWarrant(warrant, {
             now: now(),
             expectedOrgId,
@@ -1360,13 +1717,23 @@ export function actionLedgerGovernance(
     }
   }
 
-  const report = (orgId: string, requestId: string, outcome: Outcome) =>
-    reportOutcome(db, { orgId, requestId }, outcome, send, now, timeoutMs, "action_ledger");
+  const report = (orgId: string, requestId: string, outcome: Outcome) => {
+    assertCommerceOrgAllowed(orgId);
+    return reportOutcome(db, { orgId, requestId }, outcome, send, now, timeoutMs, "action_ledger");
+  };
 
-  const deliverOutcomes = (deliverOpts: { orgId?: string; limit?: number } = {}) =>
-    deliverDue(db, send, now, { ...deliverOpts, sendTimeoutMs: timeoutMs, mode: "action_ledger" });
+  const deliverOutcomes = (deliverOpts: { orgId?: string; limit?: number } = {}) => {
+    if (deliverOpts.orgId) assertCommerceOrgAllowed(deliverOpts.orgId);
+    return deliverDue(db, send, now, {
+      ...deliverOpts,
+      ...(commerceOrgId && !deliverOpts.orgId ? { orgId: commerceOrgId } : {}),
+      sendTimeoutMs: timeoutMs,
+      mode: "action_ledger",
+    });
+  };
 
   async function get(orgId: string, requestId: string): Promise<GovRequest> {
+    assertCommerceOrgAllowed(orgId);
     await expireDue(db, orgId, "action_ledger", now());
     const current = await requireRequest(db, orgId, requestId);
 
