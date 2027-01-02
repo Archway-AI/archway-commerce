@@ -100,4 +100,30 @@ describe("order money ledger tables", () => {
       assert.ok(!(await rules()).includes("old_rules"), `replay ${i + 1} installed the current rules`);
     }
   });
+
+  // Step 2A (db/0947): return-tied line reserve/unreserve/refund cells must carry quantity (zero amount allowed); non-return cells must keep quantity null; replay is idempotent.
+  test("db/0947 cm_ome_quantity enforces quantity on return-tied line cells and replays cleanly", async () => {
+    const sql0947 = readFileSync(new URL("../../db/0947_money_ledger_step2_prep.sql", import.meta.url), "utf8");
+    for (let i = 0; i < 2; i++) {
+      const c = await t.pool.connect();
+      try { await runMigrationFile(c, sql0947); } finally { c.release(); }
+    }
+    const { orgId: o2, orderId: ord2, lineIds } = await insertOrder(t.pool, { lines: ["F"] });
+    const retId = randomUUID();
+    // Missing quantity on return-tied line refund cell is refused by cm_ome_quantity.
+    await assert.rejects(t.pool.query(`
+      insert into base.cm__order_money_entries (org_id, order_id, seq, id, group_seq, group_kind, group_key, command_hash, kind, target, line_id, quantity, amount_minor, currency, tender, scope_seq, return_id, replay_key)
+      values ($1, $2, 1, $3, 1, 'refund_plan', 'r1', '\\x00', 'refund', 'line', $4, null, 0, 'EUR', 'manual', 1, $5, 'refund:r1:line:f:nullqty')`,
+      [o2, ord2, randomUUID(), lineIds.F, retId]), /cm_ome_quantity/);
+    // Quantity on a non-return line refund cell is refused by cm_ome_quantity.
+    await assert.rejects(t.pool.query(`
+      insert into base.cm__order_money_entries (org_id, order_id, seq, id, group_seq, group_kind, group_key, command_hash, kind, target, line_id, quantity, amount_minor, currency, tender, scope_seq, return_id, replay_key)
+      values ($1, $2, 1, $3, 1, 'refund_plan', 'r1', '\\x00', 'refund', 'line', $4, -1, -100, 'EUR', 'manual', 1, null, 'refund:r1:line:f:extraqty')`,
+      [o2, ord2, randomUUID(), lineIds.F]), /cm_ome_quantity/);
+    // Zero-amount return-tied line refund cell with explicit quantity succeeds.
+    await t.pool.query(`
+      insert into base.cm__order_money_entries (org_id, order_id, seq, id, group_seq, group_kind, group_key, command_hash, kind, target, line_id, quantity, amount_minor, currency, tender, scope_seq, return_id, replay_key)
+      values ($1, $2, 1, $3, 1, 'refund_plan', 'r1', '\\x00', 'refund', 'line', $4, -1, 0, 'EUR', 'manual', 1, $5, 'refund:r1:line:f:zero')`,
+      [o2, ord2, randomUUID(), lineIds.F, retId]);
+  });
 });

@@ -281,3 +281,108 @@ describe("Shopify's per-line percentage discount (a documented difference, not a
     assert.deepEqual(r.entries!.map((e) => e.amount_minor), [1530n, 2125n, 1063n]);
   });
 });
+
+describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
+  test("condition 1: zero-total market order refuses non-zero edit without rate/anchor, and converts cleanly with exchangeRate or shopTotal", () => {
+    const noRate = newOrder("c1-none", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n });
+    assert.equal(append(noRate, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }] }).refused, undefined);
+    const bad = append(noRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
+    assert.equal(bad.refused?.code, "shop_rate_required");
+    assert.equal(noRate.entries.length, 1);
+
+    const badRate = append(noRate, { type: "edit", key: "e1b", editId: "e1b", changes: [{ line: "B", qty: 1n, amount: 100n }], exchangeRate: "0" });
+    assert.equal(badRate.refused?.code, "shop_rate_required");
+
+    const withRate = newOrder("c1-rate", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    append(withRate, { type: "place", key: "place", lines: [] });
+    const e = append(withRate, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }] });
+    assert.equal(e.refused, undefined);
+    assert.deepEqual(e.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+
+    // Cross-exponent market pair (JPY presentment -> USD shop at 150 JPY/USD): 1500 JPY = 1000 USD cents ($10.00).
+    const jpy = newOrder("c1-jpy", { currency: "JPY", shopCurrency: "USD", shopTotal: 0n, exchangeRate: "150" });
+    append(jpy, { type: "place", key: "place", lines: [] });
+    const ej = append(jpy, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 1500n }] });
+    assert.deepEqual(ej.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[1500n, 1000n]]);
+
+    // Explicit first-edit shopTotal anchor when no exchangeRate is supplied.
+    const anchored = newOrder("c1-anchor", { currency: "EUR", shopCurrency: "USD", shopTotal: 0n });
+    append(anchored, { type: "place", key: "place", lines: [] });
+    const ea = append(anchored, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }], shopTotal: 74n });
+    assert.deepEqual(ea.entries!.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+    const pa = append(anchored, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n });
+    assert.deepEqual(pa.entries!.map((x) => x.shop_amount_minor), [74n]);
+  });
+
+  test("condition 2: cancel and tax_refused are refused placement_required before placement, and succeed after an empty or lined placement", () => {
+    const fresh = newOrder("c2-preledger");
+    assert.equal(append(fresh, { type: "cancel", key: "cancel" }).refused?.code, "placement_required");
+    assert.equal(append(fresh, { type: "tax_refused", key: "tr" }).refused?.code, "placement_required");
+    assert.equal(fresh.commands.size, 0);
+    assert.equal(fresh.flags.length, 0);
+
+    // Empty placement still establishes placement (total === 0n), allowing cancel and tax_refused.
+    assert.equal(append(fresh, { type: "place", key: "place", lines: [], origin: "first_touch" }).refused, undefined);
+    assert.equal(append(fresh, { type: "cancel", key: "cancel" }).refused, undefined);
+    assert.equal(append(fresh, { type: "tax_refused", key: "tr" }).refused, undefined);
+  });
+
+  test("condition 5: quantity-based return claims prevent zero-value double-claims and split partial payouts across returns", () => {
+    const zero = newOrder("c5-zero");
+    append(zero, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 2n, amount: 200n }] });
+    append(zero, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n });
+    append(zero, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const r1 = append(zero, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(r1.refused, undefined);
+    assert.deepEqual(r1.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]),
+      [["F", "retF", 0n, -1n], ["B", null, -100n, null]]);
+    const r2 = append(zero, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(r2.refused?.code, "P4_line");
+    // Reversing r1 frees F's return unit so a retry succeeds.
+    append(zero, { type: "refund_failed", key: "r1:fail", refundId: "r1" });
+    const r3 = append(zero, { type: "refund", key: "r3", refundId: "r3", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(r3.refused, undefined);
+
+    // Partial payouts across R1 (3 units) and R2 (1 unit): second refund of 2 B paying 500 splits 1 from R1 and 1 from R2.
+    const two = newOrder("c5-split");
+    append(two, { type: "place", key: "place", lines: [{ line: "B", qty: 4n, amount: 4000n }] });
+    append(two, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 4000n });
+    append(two, { type: "return_receive", key: "recv1", returnId: "R1", gen: 0, lines: [{ line: "B", qty: 3n }] });
+    append(two, { type: "return_receive", key: "recv2", returnId: "R2", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const a = append(two, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 2n }], legs: [{ tender: "manual", ref: "m_1", amount: 500n }], G: 0n });
+    const b = append(two, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "B", qty: 2n }], legs: [{ tender: "manual", ref: "m_1", amount: 500n }], G: 0n });
+    assert.deepEqual(a.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["R1", -500n, -2n]]);
+    assert.deepEqual(b.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["R1", -250n, -1n], ["R2", -250n, -1n]]);
+  });
+
+  test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {
+    // 7(a): default planner spreads 700 over B(1000) and shipping(500) as 467 / 233; writer targets place shipping first (500 / 200).
+    const aDefault = newOrder("c7a-def");
+    append(aDefault, { type: "place", key: "place", lines: [{ line: "B", qty: 3n, amount: 3000n }], shipping: { amount: 500n } });
+    append(aDefault, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3500n });
+    const d1 = append(aDefault, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }], shippingRefund: { amount: 500n }, legs: [{ tender: "manual", ref: "m_1", amount: 700n }], G: 0n });
+    assert.deepEqual(d1.entries!.filter((e) => e.kind === "refund").map((e) => [e.target, e.amount_minor]), [["line", -467n], ["shipping", -233n]]);
+
+    const aWriter = newOrder("c7a-writer");
+    append(aWriter, { type: "place", key: "place", lines: [{ line: "B", qty: 3n, amount: 3000n }], shipping: { amount: 500n } });
+    append(aWriter, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3500n });
+    const w1 = append(aWriter, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }], shippingRefund: { amount: 500n },
+      targets: [{ target: "shipping", amount: 500n }, { target: "line", line: "B", amount: 200n }], legs: [{ tender: "manual", ref: "m_1", amount: 700n }], G: 0n });
+    assert.deepEqual(w1.entries!.filter((e) => e.kind === "refund").map((e) => [e.target, e.amount_minor]), [["shipping", -500n], ["line", -200n]]);
+
+    // 7(b): default planner breaks 3-way tie on first line (334, 333, 333); writer targets preserve cumulative rounding (333, 334, 333).
+    const bDefault = newOrder("c7b-def");
+    append(bDefault, { type: "place", key: "place", lines: [{ line: "A", qty: 1n, amount: 1000n }, { line: "B", qty: 1n, amount: 1000n }, { line: "C", qty: 1n, amount: 1000n }] });
+    append(bDefault, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3000n });
+    const d2 = append(bDefault, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "A", qty: 1n }, { line: "B", qty: 1n }, { line: "C", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 1000n }], G: 0n });
+    assert.deepEqual(d2.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.amount_minor]), [["A", -334n], ["B", -333n], ["C", -333n]]);
+
+    const bWriter = newOrder("c7b-writer");
+    append(bWriter, { type: "place", key: "place", lines: [{ line: "A", qty: 1n, amount: 1000n }, { line: "B", qty: 1n, amount: 1000n }, { line: "C", qty: 1n, amount: 1000n }] });
+    append(bWriter, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 3000n });
+    const w2 = append(bWriter, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "A", qty: 1n }, { line: "B", qty: 1n }, { line: "C", qty: 1n }],
+      targets: [{ target: "line", line: "A", amount: 333n }, { target: "line", line: "B", amount: 334n }, { target: "line", line: "C", amount: 333n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 1000n }], G: 0n });
+    assert.deepEqual(w2.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.amount_minor]), [["A", -333n], ["B", -334n], ["C", -333n]]);
+  });
+});

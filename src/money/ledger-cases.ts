@@ -545,12 +545,92 @@ export const CORRECT: Record<string, Case> = {
   "4 x B at 1000, R1 receives 3 and R2 1: two refunds of 2 B paying 2000 each": (t) => { const c = twoReturns("tworet");
     lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 2000n }]); const p = lined(c, "r2", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 2000n }]);
     t.check("the second refund's cells name both returns", p.entries.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor]), [["ret1", -1000n], ["ret2", -1000n]]); return c; },
-  // A unit worth 0, received on a return and refunded once, is valid.
+  // A unit worth 0, received on a return and refunded once, is valid and records its claimed unit quantity on the return cell.
   "a unit worth 0 received on a return and refunded once": (t) => { const c = makeCtx("zero1");
     run(c, { type: "place", key: "place", lines: [{ line: "B", qty: 1n, amount: 1000n }, { line: "Z", qty: 1n, amount: 0n }] }); run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 1000n });
     run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "Z", qty: 1n }] });
-    lined(c, "r1", [["Z", 1n]], []);
+    const p = lined(c, "r1", [["Z", 1n]], []);
+    t.check("zero-amount return cell carries claimed quantity", p.entries.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]), [["Z", "ret1", 0n, -1n]]);
     t.check("today's refund line (quantity, amount, subtotal)", c.stored.refundLines.map((l) => [l.quantity, l.amount_minor, l.subtotal_minor]), [[1n, 0n, 0n]]); return c; },
+  // Step 2A condition 1: zero-total market orders anchor shop money via frozen exchangeRate or first non-zero edit shopTotal.
+  "zero-total market order anchored by frozen exchange rate, edited to add paid line, paid and refunded (step 2A condition 1)": (t) => {
+    const c = makeCtx("free-edit-rate", { shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    run(c, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }] });
+    const e = edit(c, "e1", { line: "B", qty: 1n, amount: 13500n });
+    t.check("edit shop amount from frozen rate", e.entries.map((x) => [x.amount_minor, x.shop_amount_minor]), [[13500n, 10000n]]);
+    const pay = run(c, { type: "pay", key: "pay", ref: "pi_1", amount: 13500n });
+    t.check("payment shop amount", pay.entries.map((x) => x.shop_amount_minor), [10000n]);
+    const ref = run(c, { type: "outside_refund", key: "o1", refundId: "o1", ref: "pi_1", amount: 13500n });
+    t.check("refund shop amount", ref.entries.filter((x) => x.kind === "refund").map((x) => x.shop_amount_minor), [-10000n]);
+    return c;
+  },
+  "zero-total market order anchored by first non-zero edit shopTotal, paid and refunded (step 2A condition 1)": (t) => {
+    const c = makeCtx("free-edit-anchor", { shopCurrency: "USD", shopTotal: 0n });
+    run(c, { type: "place", key: "place", lines: [] });
+    t.check("edit without rate or shopTotal is refused", refused(c, { type: "edit", key: "e0", editId: "e0", changes: [{ line: "B", qty: 1n, amount: 100n }] }), "shop_rate_required");
+    const e = run(c, { type: "edit", key: "e1", editId: "e1", changes: [{ line: "B", qty: 1n, amount: 100n }], shopTotal: 74n });
+    t.check("edit shop amount anchored", e.entries.map((x) => [x.amount_minor, x.shop_amount_minor]), [[100n, 74n]]);
+    const pay = run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n });
+    t.check("payment uses anchored shop ratio", pay.entries.map((x) => x.shop_amount_minor), [74n]);
+    const ref = lined(c, "r1", [["B", 1n]], [{ tender: "manual", ref: "m_1", amount: 100n }]);
+    t.check("refund uses anchored shop ratio", ref.entries.filter((x) => x.kind === "refund").map((x) => x.shop_amount_minor), [-74n]);
+    return c;
+  },
+  // Step 2A condition 5: quantity-based return claims fix both wrong-return attribution and zero-value double-claims.
+  "4 x B at 1000, R1 receives 3 and R2 1: two refunds of 2 B paying 500 each split across R1 and R2 (step 2A condition 5)": (t) => {
+    const c = twoReturns("tworet-partial");
+    const p1 = lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 500n }]);
+    const p2 = lined(c, "r2", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 500n }]);
+    t.check("first refund claims 2 units from ret1", p1.entries.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["ret1", -500n, -2n]]);
+    t.check("second refund claims 1 from ret1 and 1 from ret2", p2.entries.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.amount_minor, e.quantity]), [["ret1", -250n, -1n], ["ret2", -250n, -1n]]);
+    return c;
+  },
+  "zero-value returned unit beside a paid line: first refund claims it, second refund is refused P4_line (step 2A condition 5)": (t) => {
+    const c = makeCtx("zero-beside-paid");
+    run(c, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 2n, amount: 200n }] });
+    run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n });
+    run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const p1 = lined(c, "r1", [["F", 1n], ["B", 1n]], [{ tender: "manual", ref: "m_1", amount: 100n }]);
+    t.check("first refund emits zero-amount return cell on F and cash cell on B",
+      p1.entries.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]),
+      [["F", "ret1", 0n, -1n], ["B", null, -100n, null]]);
+    t.check("second refund claiming F again is refused", refused(c, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n }), "P4_line");
+    return c;
+  },
+  "zero-value returned unit beside a paid line on Stripe: book_refund copies return quantity and refuses double-claim (step 2A condition 5)": (t) => {
+    const c = makeCtx("zero-beside-stripe");
+    run(c, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 2n, amount: 200n }] });
+    run(c, { type: "pay", key: "pay", ref: "pi_1", amount: 200n });
+    run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const p1 = lined(c, "r1", [["F", 1n], ["B", 1n]], [{ tender: "stripe", ref: "pi_1", amount: 100n }]);
+    t.check("reserve carries F return quantity", p1.entries.filter((e) => e.kind === "reserve").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]), [["F", "ret1", 0n, 1n], ["B", null, 100n, null]]);
+    const b1 = run(c, { type: "book_refund", key: "r1:book", scope: p1.entries[0].group_seq, ref: "pi_1", refundId: "r1" });
+    t.check("book_refund preserves F return quantity", b1.entries.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]), [["F", "ret1", 0n, -1n], ["B", null, -100n, null]]);
+    t.check("second refund claiming F again is refused", refused(c, { type: "refund", key: "r2", refundId: "r2", lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }], legs: [{ tender: "stripe", ref: "pi_1", amount: 100n }], G: 0n }), "P4_line");
+    return c;
+  },
+  // Step 2A condition 7(a) & 7(b): writer-target splits match today's refund lines and pass P1d with zero rule rows.
+  "writer targets (step 2A condition 7a): 3 x 1000 plus shipping 500, refund 1 B plus shipping paying 700 (shipping 500, line B 200)": (t) => {
+    const c = probe("cond7a");
+    const p = run(c, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "B", qty: 1n }], shippingRefund: { amount: 500n },
+      targets: [{ target: "shipping", amount: 500n }, { target: "line", line: "B", amount: 200n }], legs: [{ tender: "stripe", ref: "pi_1", amount: 700n }], G: 0n });
+    const b = run(c, { type: "book_refund", key: "r1:book", scope: p.entries[0].group_seq, ref: "pi_1", refundId: "r1" });
+    t.check("booked cells match writer split (shipping 500, B 200)", b.entries.filter((e) => e.kind === "refund").map((e) => [e.target, e.line_id, e.amount_minor]), [["shipping", null, -500n], ["line", "B", -200n]]);
+    t.check("today's refund line (quantity, amount, subtotal)", c.stored.refundLines.map((l) => [l.quantity, l.amount_minor, l.subtotal_minor]), [[1n, 200n, 1000n]]);
+    return c;
+  },
+  "writer targets (step 2A condition 7b): three untaxed lines of 1000, refund all three paying 1000 (cumulative 333, 334, 333)": (t) => {
+    const c = makeCtx("cond7b");
+    run(c, { type: "place", key: "place", lines: [{ line: "A", qty: 1n, amount: 1000n }, { line: "B", qty: 1n, amount: 1000n }, { line: "C", qty: 1n, amount: 1000n }] });
+    run(c, { type: "pay", key: "pay", ref: "pi_1", amount: 3000n });
+    const p = run(c, { type: "refund", key: "r1", refundId: "r1", lines: [{ line: "A", qty: 1n }, { line: "B", qty: 1n }, { line: "C", qty: 1n }],
+      targets: [{ target: "line", line: "A", amount: 333n }, { target: "line", line: "B", amount: 334n }, { target: "line", line: "C", amount: 333n }],
+      legs: [{ tender: "stripe", ref: "pi_1", amount: 1000n }], G: 0n });
+    const b = run(c, { type: "book_refund", key: "r1:book", scope: p.entries[0].group_seq, ref: "pi_1", refundId: "r1" });
+    t.check("booked cells match cumulative writer split (333, 334, 333)", b.entries.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.amount_minor]), [["A", -333n], ["B", -334n], ["C", -333n]]);
+    t.check("today's refund lines", c.stored.refundLines.map((l) => [l.order_line_id, l.amount_minor]), [["A", 333n], ["B", 334n], ["C", 333n]]);
+    return c;
+  },
 };
 
 // ---------- faulty sequences: the named rule must return its row ----------
@@ -684,9 +764,15 @@ export const FAULTY: Record<string, { rule: string; build: () => Ctx; detail?: (
     lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 999n }]);
     return mut(c, (x) => { x.stored.refundLines[0].quantity = 3n; }, "refund line 3 / 999"); } },
   // LEDGERFIX3 finding 2 (VLEDGER3 live-two-returns): both refunds' cells name only R1, which received 3, yet they claim 4.
+  // Condition 5 fixed the planner, so we inject the broken R1-only cell on r2 to verify P1d still catches it.
   "two refunds of 2 B paying 500 each whose cells name only the return that received 3": { rule: "P1d_claims_beyond_return_credit", build: () => { const c = twoReturns("tworetf");
-    lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 500n }]); lined(c, "r2", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 500n }]);
-    return mut(c, () => {}, "the planner named only R1"); } },
+    lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 500n }]);
+    const s = c.o.entries.length + 1;
+    inject(c, "refund_plan", "r2", [cell(500n, s, { target: "line", line_id: "B", tender: "manual", tender_ref: "m_1", quantity: -2n, return_id: "ret1", return_generation: 0, source_id: "r2", destination: "same_tender" })]);
+    return mut(c, (x) => {
+      x.stored.refunds.push({ id: "r2", amount_minor: 500n, shipping_minor: 0n, status: "succeeded", legs: {} });
+      x.stored.refundLines.push({ refund_id: "r2", order_line_id: "B", quantity: 2n, amount_minor: 500n, subtotal_minor: 2000n, tax_minor: 0n });
+    }, "broken writer named only R1 on r2"); } },
   "a refund line of 2 units valued 999 where the ordinary refunded unit alone is 1000": { rule: "P1d_refund_line_without_entry", build: () => { const c = makeCtx("feevalf");
     run(c, { type: "place", key: "place", lines: [{ line: "B", qty: 2n, amount: 2000n }] }); run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 2000n });
     run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "B", qty: 1n }] });
@@ -718,6 +804,66 @@ export const FAULTY: Record<string, { rule: string; build: () => Ctx; detail?: (
     run(c, { type: "release", key: "q1:expired", scope: p.entries[0].group_seq });
     return mut(c, (x) => { const i = x.o.entries.findIndex((e) => e.kind === "unreserve"); x.o.entries[i] = { ...x.o.entries[i], base_request_id: "b_other" }; }, "unreserve base_request_id"); } },
   "line cash cap exceeded": { rule: "P4_cash_cap", build: () => { const c = probe(); const s = c.o.entries.length + 1; inject(c, "outside_refund", "o1", [cell(3100n, s, { target: "line", line_id: "B" }), conc(3100n, s, "outside_refund")]); return c; } },
+  // Step 2A condition 5: return-tied line cash/reserve cells must carry quantity (cm_ome_quantity).
+  "CHECK quantity: return-tied line refund cell without quantity": { rule: "CHECK_quantity", build: () => {
+    const c = probe("retqtyf", 1n, 1000n, 0n);
+    run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    const s = c.o.entries.length + 1;
+    inject(c, "refund_plan", "r1", [cell(1000n, s, { target: "line", line_id: "B", return_id: "ret1", return_generation: 0, quantity: null, source_id: "r1" })]);
+    return c;
+  } },
+  // Step 2A condition 5/8: refund line's claimed return units must match the quantity booked on its return cells.
+  "P1d: refund line claims 2 returned units while its return cell carries quantity -1": { rule: "P1d_refund_line_without_entry", build: () => {
+    const c = makeCtx("rqs-mismatch");
+    run(c, { type: "place", key: "place", lines: [{ line: "B", qty: 2n, amount: 2000n }] }); run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 2000n });
+    run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "B", qty: 2n }] });
+    lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 2000n }]);
+    return mut(c, (x) => { const i = x.o.entries.findIndex((e) => e.kind === "refund" && e.return_id === "ret1"); x.o.entries[i] = { ...x.o.entries[i], quantity: -1n }; }, "cell quantity -1 vs line 2");
+  } },
+  "P1d: refund line return-claimed value exceeds return credit while claimed quantity matches": { rule: "P1d_refund_line_without_entry", build: () => {
+    const c = makeCtx("rc-credit-cap");
+    run(c, { type: "place", key: "place", lines: [{ line: "B", qty: 2n, amount: 2000n }] }); run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 2000n });
+    run(c, { type: "return_receive", key: "recv", returnId: "ret1", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    lined(c, "r1", [["B", 2n]], [{ tender: "manual", ref: "m_1", amount: 2000n }]);
+    return mut(c, (x) => { x.stored.refundLines[0].subtotal_minor = 2500n; }, "subtotal 2500 vs 1000 ordinary + 1000 return credit");
+  } },
+  // Step 2A condition 8: overlapping return sets (R1+R2 and R2+R3) overclaim R2 (4 of 3) while R4's unit masks the whole-line total.
+  "Condition 8: 6 units, 4 returns (1, 3, 1, 1); two refunds of 3 B paying 500 claim R1(1)+R2(2) and R2(2)+R3(1)": { rule: "P1d_claims_beyond_return_credit", build: () => {
+    const c = makeCtx("overlap-returns");
+    run(c, { type: "place", key: "place", lines: [{ line: "B", qty: 6n, amount: 6000n }] });
+    run(c, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 6000n });
+    run(c, { type: "return_receive", key: "recv1", returnId: "ret1", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    run(c, { type: "return_receive", key: "recv2", returnId: "ret2", gen: 0, lines: [{ line: "B", qty: 3n }] });
+    run(c, { type: "return_receive", key: "recv3", returnId: "ret3", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    run(c, { type: "return_receive", key: "recv4", returnId: "ret4", gen: 0, lines: [{ line: "B", qty: 1n }] });
+    lined(c, "r1", [["B", 3n]], [{ tender: "manual", ref: "m_1", amount: 500n }]);
+    const s = c.o.entries.length + 1;
+    inject(c, "refund_plan", "r2", [
+      cell(333n, s, { target: "line", line_id: "B", tender: "manual", tender_ref: "m_1", quantity: -2n, return_id: "ret2", return_generation: 0, source_id: "r2", destination: "same_tender", replay_key: "refund:r2:line:B:m_1:rret2" }),
+      cell(167n, s, { target: "line", line_id: "B", tender: "manual", tender_ref: "m_1", quantity: -1n, return_id: "ret3", return_generation: 0, source_id: "r2", destination: "same_tender", replay_key: "refund:r2:line:B:m_1:rret3" }),
+    ]);
+    return mut(c, (x) => {
+      x.stored.refunds.push({ id: "r2", amount_minor: 500n, shipping_minor: 0n, status: "succeeded", legs: {} });
+      x.stored.refundLines.push({ refund_id: "r2", order_line_id: "B", quantity: 3n, amount_minor: 500n, subtotal_minor: 3000n, tax_minor: 0n });
+    }, "overlapping R2 overclaim (2+2 > 3)");
+  } },
+  // Step 2A reverse-direction monitoring rules (P1b, P1c, P1e).
+  "P1b reverse: edit_change entry with no cm__order_edits row": { rule: "P1b_edit_entry_without_edit", build: () => {
+    const c = probe(); edit(c, "e1", B(-1n)); return mut(c, (x) => { x.stored.edits = []; }, "stored edit removed");
+  } },
+  "P1c reverse: refund cell whose cm__refunds row is missing": { rule: "P1c_refund_cells_without_refund", build: () => {
+    const c = probe(); run(c, { type: "outside_refund", key: "o1", refundId: "o1", ref: "pi_1", amount: 1000n }); return mut(c, (x) => { x.stored.refunds = []; }, "stored refund removed");
+  } },
+  "P1c reverse: refund cell whose cm__refunds row is pending with no open reservation": { rule: "P1c_refund_cells_without_refund", build: () => {
+    const c = probe(); refundStripe(c, "r1", 1000n); return mut(c, (x) => { x.stored.refunds[0].status = "pending"; }, "stored refund stuck pending");
+  } },
+  "P1c reverse: refund cell whose cm__refunds row is failed": { rule: "P1c_refund_cells_without_refund", build: () => {
+    const c = probe(); run(c, { type: "outside_refund", key: "o1", refundId: "o1", ref: "pi_1", amount: 1000n }); return mut(c, (x) => { x.stored.refunds[0].status = "failed"; }, "stored refund failed");
+  } },
+  "P1e reverse: payment entry with no cm__payment_transactions row": { rule: "P1e_payment_entry_without_txn", build: () =>
+    mut(probe(), (x) => { x.stored.paymentTxns = []; }, "stored payment removed") },
+  "P1e reverse: payment entry whose cm__payment_transactions row is pending": { rule: "P1e_payment_entry_without_txn", build: () =>
+    mut(probe(), (x) => { x.stored.paymentTxns[0].status = "pending"; }, "stored payment pending") },
 };
 
 // ---------- shop drift over 3600 splits, both reversal orders (change 8) ----------

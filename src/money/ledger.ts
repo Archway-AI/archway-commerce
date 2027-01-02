@@ -2,6 +2,7 @@
 // A TypeScript port of the ledger-v32 exit-check model (ledger.mjs), line for line: bigint money, the same entry order, field values, replay keys and refusal codes.
 // The rules are SQL in this repo and are not ported; the cases in ledger-cases.ts hold the model's expected literals.
 import { createHash } from "node:crypto";
+import { exponentsOf, parseRate, toShopMinor } from "../markets/convert.ts";
 import { share } from "../orders/refund-calc.ts";
 
 // One ledger entry, every column of BLANK. The identity fields (seq, group_*, kind, currency) are filled when a group is composed.
@@ -17,6 +18,10 @@ type Unfilled = "seq" | "group_seq" | "group_kind" | "group_key" | "kind" | "cur
 export type Draft = { [K in keyof Entry]?: K extends Unfilled ? Entry[K] | null : Entry[K] };
 export interface Header {
   orderId: string; currency: string; taxesIncluded: boolean; shopCurrency: string | null; shopTotal?: bigint; total?: bigint;
+  /** Frozen checkout exchange rate (presentment units per 1 major shop unit, db/0283 cm__orders.exchange_rate). */
+  exchangeRate?: string | null;
+  /** Explicit shop ratio anchor for a zero-total market order when no exchangeRate is supplied. */
+  shopAnchor?: { total: bigint; shopTotal: bigint } | null;
   authorizedMinor?: bigint; cancelled?: boolean; imported?: boolean; importedStatus?: string;
   /** A pre-order's balance is still to collect (db/0895 cm__order_payment_schedules pending or overdue): a payment short of the charge is partial. */
   deferredBalance?: boolean;
@@ -36,10 +41,11 @@ export interface Command {
   editId?: string; changes?: { line: string; qty?: bigint; amount: bigint; tax?: bigint; incl?: bigint }[];
   refundId?: string; requestId?: string; returnId?: string; gen?: number; G?: bigint; scope?: number;
   legs?: { tender: string; ref: string; amount: bigint }[];
-  targets?: { target: string; line?: string; amount: bigint; returnId?: string; gen?: number }[];
+  targets?: { target: string; line?: string; amount: bigint; qty?: bigint; returnId?: string; gen?: number }[];
   back?: { line: string; qty: bigint }[]; add?: { line: string; qty: bigint; amount: bigint; tax?: bigint }[]; fees?: { line: string; amount: bigint }[];
   failedLeg?: boolean; disputeId?: string; outcome?: string;
   facts?: { owner: string; txn: string; ref?: string; amount: bigint; tax: bigint; id: string }[];
+  exchangeRate?: string; shopTotal?: bigint; origin?: "live" | "first_touch" | "backfill" | "import";
   changed?: number;
 }
 
@@ -146,7 +152,7 @@ export const keptTaxLowering = (gross: bigint, bucket: Bucket): bigint => divRou
 
 // ---------- planner (2.2, 3.1) ----------
 interface Leg { tender: string | null; ref: string | null | undefined; amount: bigint; reserve?: boolean }
-interface Target { target: string; line?: string; amount: bigint; credit?: { amount: bigint; tax: bigint }; returnId?: string | null; gen?: number | null }
+interface Target { target: string; line?: string; amount: bigint; qty?: bigint; credit?: { amount: bigint; tax: bigint }; returnId?: string | null; gen?: number | null }
 interface RestContext { pBefore: bigint; dL: bigint; creditAfterL: bigint; stateAfterL: State; groupSeq: number; cur: () => Entry[] }
 interface ComposeOpt {
   restFn?: (ctx: RestContext) => Draft[]; scope?: number | null; reason?: string; failedLines?: { line: string | null | undefined; target?: string; weight: bigint }[]; commerce?: boolean; G?: bigint;
@@ -397,7 +403,7 @@ export function lineShares(es: Draft[], line: string) {
   // Past the base, positions keep their per-unit share, so taking more units than the line holds lowers more than it holds (P4_line).
   const free = (n: bigint) => { const out: bigint[] = []; for (let p = 1n; BigInt(out.length) < n; p++) if (p > qty || !taken.includes(p)) out.push(p); return out; };
   for (const e of es) {
-    if (e.target !== "line" || e.line_id !== line || e.quantity == null) continue;
+    if (bookOf(e.kind!) !== "value" || e.target !== "line" || e.line_id !== line || e.quantity == null) continue;
     if (e.reverses_seq != null) { const ps = by.get(e.reverses_seq); if (ps) { taken = taken.filter((p) => !ps.includes(p)); by.delete(e.reverses_seq); } continue; }
     if (BASE_KINDS.has(e.kind!)) {
       qty += e.quantity; tax += e.tax_minor ?? 0n; incl += e.included_tax_minor ?? 0n; net += (e.amount_minor ?? 0n) - (e.tax_minor ?? 0n) - (e.included_tax_minor ?? 0n);
@@ -430,13 +436,16 @@ const ITEM: Record<string, string[]> = {
   lines: ["line", "qty"], legs: ["tender", "ref", "amount"], changes: ["line", "amount"], back: ["line", "qty"], add: ["line", "qty", "amount"],
   fees: ["line", "amount"], facts: ["owner", "txn", "amount", "tax", "id"], targets: ["target", "amount"], shipping: ["amount"], shippingRefund: ["amount"],
 };
-const BIG_FIELDS = new Set(["tipMinor", "amount", "tax", "incl", "G", "qty"]);
+const BIG_FIELDS = new Set(["tipMinor", "amount", "tax", "incl", "G", "qty", "shopTotal"]);
 const NUM_FIELDS = new Set(["gen", "scope", "changed"]);
 const BOOL_FIELDS = new Set(["stripeRefundable", "failedLeg"]);
+const ORIGINS = new Set(["live", "first_touch", "backfill", "import"]);
 function shapeError(cmd: Command): string | null {
   if (typeof cmd !== "object" || cmd == null) return "the command is not an object";
   if (typeof cmd.type !== "string" || !Object.hasOwn(REQUIRED, cmd.type)) return `type ${String(cmd.type)} is not a command`;
   if (typeof cmd.key !== "string" || cmd.key === "") return "key is missing";
+  if (cmd.origin != null && (typeof cmd.origin !== "string" || !ORIGINS.has(cmd.origin))) return `origin ${String(cmd.origin)} is not valid`;
+  if (cmd.exchangeRate != null && typeof cmd.exchangeRate !== "string") return "exchangeRate is not a string";
   const at = (v: Record<string, unknown>, need: string[], path: string): string | null => {
     for (const k of need) if (v[k] == null) return `${path}${k} is missing`;
     for (const [k, x] of Object.entries(v)) {
@@ -479,9 +488,10 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
     if (negative) refuse("negative_amount", `${negative} is negative`);
     switch (cmd.type) {
       case "place": {
-        const own: Draft[] = cmd.lines!.map((l) => ({ kind: "sale", target: "line", line_id: l.line, quantity: l.qty, amount_minor: l.amount, tax_minor: l.tax ?? 0n, included_tax_minor: l.incl ?? 0n, source_kind: "order", source_id: header.orderId, replay_key: `sale:${l.line}` }));
-        if (cmd.tipMinor) own.push({ kind: "sale", target: "order", amount_minor: cmd.tipMinor, source_kind: "order", source_id: header.orderId, replay_key: "sale:tip" });
-        if (cmd.shipping != null) own.push({ kind: "sale", target: "shipping", amount_minor: cmd.shipping.amount, ...shippingTax(cmd.shipping.tax, cmd.shipping.incl), source_kind: "order", source_id: header.orderId, replay_key: "sale:shipping" });
+        const origin = cmd.origin ?? "live";
+        const own: Draft[] = cmd.lines!.map((l) => ({ kind: "sale", target: "line", line_id: l.line, quantity: l.qty, amount_minor: l.amount, tax_minor: l.tax ?? 0n, included_tax_minor: l.incl ?? 0n, source_kind: "order", source_id: header.orderId, replay_key: `sale:${l.line}`, origin }));
+        if (cmd.tipMinor) own.push({ kind: "sale", target: "order", amount_minor: cmd.tipMinor, source_kind: "order", source_id: header.orderId, replay_key: "sale:tip", origin });
+        if (cmd.shipping != null) own.push({ kind: "sale", target: "shipping", amount_minor: cmd.shipping.amount, ...shippingTax(cmd.shipping.tax, cmd.shipping.incl), source_kind: "order", source_id: header.orderId, replay_key: "sale:shipping", origin });
         r = compose(header, prior, "placement", cmd.key, own); break;
       }
       case "pay": {
@@ -502,9 +512,9 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
       case "refund": case "request_refund": case "outside_refund": {
         // refund: Commerce-started (G required). request_refund: a Base request (outside, never refused, flag). outside_refund: a Stripe fact (dashboard).
         const outside = cmd.type !== "refund";
-        // P5 (INV1): units a received return already credited, with that credit not yet paid out, are taken from the return first
-        // (oldest return first). They get no units_refunded; the refund's cells on the line carry the return's id.
-        // A take is valued by its return's own credit (cumulative shares over the return's units), after the units its cash already paid.
+        // P5 (INV1): units a received return already credited, with that credit not yet claimed, are taken from the return first
+        // (oldest return first). They get no units_refunded; the refund's cells on the line carry the return's id and claimed quantity.
+        // A take is valued by its return's own credit (cumulative shares over the return's units), after the units already claimed.
         const returnBalance = (line: string, id: string | null) => {
           const entries = prior.filter((e) => e.target === "line" && e.line_id === line && e.return_id === id);
           const credits = entries.filter((e) => e.kind === "return_credit");
@@ -512,7 +522,8 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
           const refunds = entries.filter((e) => e.kind === "refund");
           const reservations = entries.filter((e) => RESERVATION.has(e.kind));
           return { amount: -amountOf(credits), tax: -sum(credits, taxOf), units: -sum(credits, (e) => e.quantity!), gen: credits[0].return_generation,
-            used: -amountOf(refunds) + amountOf(reservations), usedTax: -sum(refunds, taxOf) + sum(reservations, taxOf) };
+            used: -amountOf(refunds) + amountOf(reservations), usedTax: -sum(refunds, taxOf) + sum(reservations, taxOf),
+            claimed: -sum(refunds, (e) => e.quantity ?? 0n) + sum(reservations, (e) => e.quantity ?? 0n) };
         };
         const fromReturns = (line: string, qty: bigint) => {
           const takes: Target[] = [];
@@ -522,13 +533,13 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
           for (const id of new Set(prior.filter((e) => e.kind === "return_credit" && e.line_id === line).map((e) => e.return_id))) {
             if (left === 0n) break;
             if (!selected.has(undefined) && (id == null || !selected.has(id))) continue;
-            const { amount, tax, units, gen, used } = returnBalance(line, id)!;
-            let paid = 0n; while (paid < units && cumShare(amount, paid, units) < used) paid++;
-            const n = min(left, units - paid);
-            const part = (x: bigint) => cumShare(x, paid + n, units) - cumShare(x, paid, units);
+            const { amount, tax, units, gen, claimed } = returnBalance(line, id)!;
+            const avail = max(0n, units - claimed);
+            const n = min(left, avail);
+            const part = (x: bigint) => cumShare(x, claimed + n, units) - cumShare(x, claimed, units);
             if (n > 0n) {
               const credit = { amount: part(amount), tax: part(tax) };
-              takes.push({ target: "line", line, amount: credit.amount, credit, returnId: id, gen });
+              takes.push({ target: "line", line, amount: credit.amount, qty: n, credit, returnId: id, gen });
               left -= n;
             }
           }
@@ -563,8 +574,22 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
             return matches.map((x, k) => ({ ...x, amount: amounts[k], returnId: t.returnId ?? x.returnId, gen: t.gen ?? x.gen }));
           }
           const balance = id && t.line ? returnBalance(t.line, id) : null;
-          return [balance ? { ...t, returnId: id, gen: t.gen ?? balance.gen,
-            credit: { amount: max(0n, balance.amount - balance.used), tax: max(0n, balance.tax - balance.usedTax) } } : t];
+          if (balance) {
+            let qty = t.qty;
+            if (qty == null) {
+              const avail = max(0n, balance.units - balance.claimed);
+              if (t.amount === 0n || avail === 0n) qty = 0n;
+              else {
+                let n = 0n;
+                const base = cumShare(balance.amount, balance.claimed, balance.units);
+                while (n < avail && cumShare(balance.amount, balance.claimed + n, balance.units) - base < t.amount) n++;
+                qty = n;
+              }
+            }
+            return [{ ...t, qty, returnId: id, gen: t.gen ?? balance.gen,
+              credit: { amount: max(0n, balance.amount - balance.used), tax: max(0n, balance.tax - balance.usedTax) } }];
+          }
+          return [id != null ? { ...t, returnId: id, qty: t.qty ?? 0n } : t];
         }) ?? inferred;
         const legs: Leg[] = cmd.type === "request_refund" ? [{ tender: null, ref: null, amount: cmd.amount!, reserve: true }] : cmd.type === "outside_refund" ? [{ tender: "stripe", ref: cmd.ref, amount: cmd.amount! }] : cmd.legs!.map((l) => ({ ...l, reserve: l.tender === "stripe" }));
         const restFn = ({ creditAfterL, stateAfterL, groupSeq }: RestContext): Draft[] => {
@@ -624,20 +649,41 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
           const estimatedParts = allocate(estimatedTax, estimated);
           const targetTaxes = [...allocate(ownTax, known).map((tax, k) => tax + estimatedParts[k] + extra[k]), orderTax];
           const matrix = refundCells(byPayment, taxes, [...gross, orderCash], targetTaxes, tg.map(keyOf), d0);
+          // Partition each return-tied line target's claimed unit count across legs in payment order (leg-order invariant).
+          const cellQty: (bigint | null)[][] = legs.map(() => tg.map(() => null));
+          if (legs.length > 0) {
+            tg.forEach((t, k) => {
+              if (t.target !== "line" || t.returnId == null) return;
+              const q = t.qty ?? 0n;
+              const weights = byPayment.map((leg) => matrix[leg.index].gross[k]);
+              const qParts = sum(weights, (w) => w) > 0n ? allocate(q, weights) : byPayment.map((_, idx) => (idx === 0 ? q : 0n));
+              byPayment.forEach((leg, idx) => { cellQty[leg.index][k] = qParts[idx]; });
+            });
+          }
           const out: Draft[] = [];
           legs.forEach((leg, i) => {
             const { gross: parts, tax: y } = matrix[i];
-            const cells = tg.map((t, k) => ({ target: t.target, line_id: t.line ?? null, amount: parts[k], tax: y[k], returnId: t.returnId ?? cmd.returnId ?? null, gen: t.gen ?? cmd.gen ?? 0 })).filter((c) => c.amount > 0n);
-            if (parts[tg.length] > 0n || !cells.length) cells.push({ target: "order", line_id: null, amount: parts[tg.length], tax: y[tg.length], returnId: cmd.returnId ?? null, gen: cmd.gen ?? 0 });
+            const cells = tg.map((t, k) => ({ target: t.target, line_id: t.line ?? null, amount: parts[k], tax: y[k], qty: cellQty[i][k], returnId: t.returnId ?? null, gen: t.gen ?? cmd.gen ?? 0 }))
+              .filter((c) => c.amount > 0n || (c.qty != null && c.qty > 0n));
+            if (parts[tg.length] > 0n || !cells.length) cells.push({ target: "order", line_id: null, amount: parts[tg.length], tax: y[tg.length], qty: null, returnId: cmd.returnId ?? null, gen: cmd.gen ?? 0 });
             const incl = header.taxesIncluded;
             cells.forEach((c) => {
               const common = { target: c.target, line_id: c.line_id, tender: leg.tender, tender_ref: leg.ref, tax_minor: incl ? 0n : c.tax, included_tax_minor: incl ? c.tax : 0n,
                 scope_seq: groupSeq, source_kind: cmd.type === "request_refund" ? "gov_request" : "refund", source_id: cmd.refundId ?? cmd.requestId, request_id: cmd.requestId ?? null, return_id: c.returnId ?? null, return_generation: c.returnId ? c.gen : null };
               const r = c.returnId ? `:r${c.returnId}` : "";
-              if (leg.reserve) out.push({ ...common, kind: "reserve", amount_minor: c.amount, replay_key: `res:${cmd.type === "request_refund" ? "gov_request" : "refund"}:${cmd.refundId ?? cmd.requestId}:g${cmd.gen ?? 0}:${leg.ref ?? "-"}:${c.line_id ?? c.target}${r}` });
-              else out.push({ ...common, kind: "refund", amount_minor: -c.amount, tax_minor: -common.tax_minor, included_tax_minor: -common.included_tax_minor, destination: "same_tender", replay_key: `refund:${cmd.refundId}:${c.target}:${c.line_id ?? "-"}:${leg.ref}${r}` });
+              if (leg.reserve) out.push({ ...common, kind: "reserve", quantity: c.qty, amount_minor: c.amount, replay_key: `res:${cmd.type === "request_refund" ? "gov_request" : "refund"}:${cmd.refundId ?? cmd.requestId}:g${cmd.gen ?? 0}:${leg.ref ?? "-"}:${c.line_id ?? c.target}${r}` });
+              else out.push({ ...common, kind: "refund", quantity: c.qty == null ? null : -c.qty, amount_minor: -c.amount, tax_minor: -common.tax_minor, included_tax_minor: -common.included_tax_minor, destination: "same_tender", replay_key: `refund:${cmd.refundId}:${c.target}:${c.line_id ?? "-"}:${leg.ref}${r}` });
             });
           });
+          if (!legs.length) {
+            for (const t of tg) {
+              if (t.target !== "line" || t.returnId == null || (t.qty ?? 0n) <= 0n) continue;
+              out.push({ target: "line", line_id: t.line ?? null, kind: "refund", quantity: -t.qty!, amount_minor: 0n, tax_minor: 0n, included_tax_minor: 0n,
+                tender: "manual", tender_ref: null, destination: "same_tender", scope_seq: groupSeq,
+                source_kind: cmd.type === "request_refund" ? "gov_request" : "refund", source_id: cmd.refundId ?? cmd.requestId, request_id: cmd.requestId ?? null,
+                return_id: t.returnId, return_generation: t.gen ?? cmd.gen ?? 0, replay_key: `refund:${cmd.refundId}:line:${t.line}:-:r${t.returnId}` });
+            }
+          }
           if (cmd.type === "outside_refund") out.push(...keptLowering(header, prior, out.filter((e) => e.kind === "refund"), cmd.refundId));
           return out;
         };
@@ -657,9 +703,9 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
         const own: Draft[] = res.map((x) => reverseOf(x));
         const cells: Draft[] = res.map((x, i): Draft => {
           const taxPart = x.amount_minor === 0n ? 0n : divRound((x.tax_minor + x.included_tax_minor) * parts[i], x.amount_minor);
-          return { ...BLANK, ...pick(x), kind: "refund", tender: "stripe", tender_ref: cmd.ref, amount_minor: -parts[i], tax_minor: header.taxesIncluded ? 0n : -taxPart, included_tax_minor: header.taxesIncluded ? -taxPart : 0n,
+          return { ...BLANK, ...pick(x), kind: "refund", quantity: x.quantity == null ? null : -x.quantity, tender: "stripe", tender_ref: cmd.ref, amount_minor: -parts[i], tax_minor: header.taxesIncluded ? 0n : -taxPart, included_tax_minor: header.taxesIncluded ? -taxPart : 0n,
             destination: "same_tender", base_request_id: x.request_id ? x.request_id : null, source_kind: "refund", source_id: cmd.refundId, replay_key: `refund:${cmd.refundId}:${x.target}:${x.line_id ?? "-"}:${cmd.ref}${x.return_id ? `:r${x.return_id}` : ""}` };
-        }).filter((c) => c.amount_minor !== 0n);
+        }).filter((c) => c.amount_minor !== 0n || (c.quantity != null && c.quantity !== 0n));
         if (booked > reservedAmt) cells.push({ ...BLANK, kind: "refund", target: "order", tender: "stripe", tender_ref: cmd.ref, amount_minor: -(booked - reservedAmt), scope_seq: cmd.scope, destination: "same_tender", source_kind: "refund", source_id: cmd.refundId, replay_key: `refund:${cmd.refundId}:order:-:${cmd.ref}:beyond` });
         own.push(...cells, ...keptLowering(header, prior, cells, cmd.refundId));
         r = compose(header, prior, "refund_booking", cmd.key, own, { reason: "outside_refund", scope: cmd.scope });
@@ -730,10 +776,46 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
         const own: Draft[] = cmd.facts!.map((f) => ({ kind: "stripe_tax", tax_owner: f.owner, tax_txn: f.txn, tax_ref: f.ref ?? null, amount_minor: f.amount, tax_minor: f.tax, source_kind: f.amount >= 0n ? "tax_txn" : "tax_reversal", source_id: f.id, replay_key: `tax:${f.owner}:${f.id}:${f.ref ?? "-"}` }));
         r = compose(header, prior, "tax", cmd.key, own); break;
       }
-      case "tax_refused": return { entries: [], flags: [{ op: "open", rule: "stripe_tax_refused" }] };
-      case "cancel": return { entries: [], flags: [], header: { cancelled: true } };
+      case "tax_refused": {
+        if (header.total === undefined && !prior.some((e) => e.kind === "sale")) refuse("placement_required", "tax_refused requires a prior placement so P1a_order_total has the order's sale entries");
+        return { entries: [], flags: [{ op: "open", rule: "stripe_tax_refused" }] };
+      }
+      case "cancel": {
+        if (header.total === undefined && !prior.some((e) => e.kind === "sale")) refuse("placement_required", "cancel requires a prior placement so P1a_order_total has the order's sale entries");
+        return { entries: [], flags: [], header: { cancelled: true } };
+      }
       case "debt": r = compose(header, prior, "debt", cmd.key, [{ kind: "debt", amount_minor: cmd.amount, request_id: cmd.requestId, source_kind: "gov_request", source_id: cmd.requestId, replay_key: `debt:${cmd.requestId}` }]); break;
       default: throw new Error(`unknown command ${cmd.type}`);
+    }
+    let headerPatch: Partial<Header> | undefined;
+    if (header.shopCurrency != null) {
+      const salesTotal = cmd.type === "place" ? amountOf(r.entries.filter((e) => e.kind === "sale")) : (header.total ?? amountOf(prior.filter((e) => e.kind === "sale")));
+      if (cmd.exchangeRate != null) {
+        try { parseRate(cmd.exchangeRate); } catch { refuse("shop_rate_required", `invalid exchange rate ${cmd.exchangeRate}`); }
+        headerPatch = { ...headerPatch, exchangeRate: cmd.exchangeRate };
+      }
+      if (salesTotal === 0n && cmd.shopTotal != null) {
+        const anchorAmt = amountOf(r.entries.filter((e) => e.kind === "edit_change"));
+        if (anchorAmt === 0n || cmd.shopTotal === 0n || (cmd.shopTotal < 0n) !== (anchorAmt < 0n)) {
+          refuse("shop_rate_required", `shopTotal ${cmd.shopTotal} cannot anchor edit amount ${anchorAmt}`);
+        }
+        headerPatch = { ...headerPatch, shopAnchor: { total: anchorAmt, shopTotal: cmd.shopTotal } };
+      }
+      const eff: Header = { ...header, ...headerPatch, total: salesTotal };
+      const needsConversion = r.entries.some((e) => e.reverses_seq == null && (e.amount_minor !== 0n || taxOf(e) !== 0n));
+      if (needsConversion && salesTotal === 0n && !eff.shopAnchor?.total) {
+        const firstEdit = prior.find((e) => e.kind === "edit_change" && e.amount_minor !== 0n && e.shop_amount_minor != null && e.shop_amount_minor !== 0n);
+        const priorGroup = firstEdit ? prior.filter((e) => e.kind === "edit_change" && e.group_seq === firstEdit.group_seq) : [];
+        const priorAmt = amountOf(priorGroup);
+        const priorShop = sum(priorGroup, (e) => e.shop_amount_minor ?? 0n);
+        if (eff.exchangeRate != null) {
+          try { parseRate(eff.exchangeRate); } catch { refuse("shop_rate_required", `invalid exchange rate ${eff.exchangeRate}`); }
+        } else if (priorAmt !== 0n && priorShop !== 0n) {
+          headerPatch = { ...headerPatch, shopAnchor: { total: priorAmt, shopTotal: priorShop } };
+        } else {
+          refuse("shop_rate_required", `zero-total market order ${header.orderId} (${header.currency}/${header.shopCurrency}) needs an exchangeRate or shopTotal to book non-zero entries`);
+        }
+      }
     }
     const all = [...prior, ...r.entries];
     const d = guard(header, all, commerce, flags);
@@ -743,7 +825,7 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
     if (d.stripeTax === d.cashTax) for (const rule of ["stripe_tax_due", "stripe_tax_refused"]) if (open(rule)) flags.push({ op: "close", rule, resolution: "corrected" });
     for (const f of flagsBefore.filter((x) => x.rule === "failed_refund_leg" && x.closed_seq == null))
       if (!openConcessions(all, (c) => c.concession_reason === "failed_leg").length && cmd.type === "refund") flags.push({ op: "close", rule: "failed_refund_leg", resolution: "refunded" });
-    return { entries: r.entries, flags, issued: r.issued, cap: r.cap };
+    return { entries: r.entries, flags, issued: r.issued, cap: r.cap, ...(headerPatch ? { header: headerPatch } : {}) };
   } catch (err) {
     if (err instanceof Refusal) return { refused: { code: err.code, message: err.message } };
     throw err;
@@ -758,6 +840,7 @@ function keptLowering(header: Header, prior: Entry[], cells: Draft[], refundId: 
     const b = Object.values(d.buckets).find((x) => x.owner === "stripe_kept" && x.txn === ref);
     if (!b) continue;
     const gross = -amountOf(cells.filter((c) => c.tender_ref === ref));
+    if (gross === 0n) continue;
     const refunded = b.recNet + b.recTax - (b.net + b.tax);
     const tax = keptTaxLowering(refunded + gross, b) - keptTaxLowering(refunded, b);
     out.push({ kind: "stripe_tax", tax_owner: "stripe_kept", tax_txn: ref, amount_minor: -gross, tax_minor: -tax, source_kind: "refund", source_id: refundId, replay_key: `tax:stripe_kept:${refundId}:-:${ref}` });
@@ -766,8 +849,15 @@ function keptLowering(header: Header, prior: Entry[], cells: Draft[], refundId: 
 }
 
 // ---------- shop money (2.5, change 8): share(net run sum after) - stored run shop sum before; reversals copy the negated shop amounts ----------
-// A zero-total order has no ratio to convert by: its shop amounts are 0, as the SQL anchor rule (P8_shop_anchor) skips sale_total = 0.
-export const shopShare = (x: bigint, header: Header): bigint => (header.total === 0n ? 0n : divRound(x * header.shopTotal!, header.total!));
+// A zero-total market order has no placed ratio (total === 0): zero amounts stay 0, and non-zero amounts use the anchored ratio
+// (shopAnchor from the first non-zero edit) or the frozen exchange rate (matching src/markets/convert.ts:shopShare); missing rate refuses.
+export function shopShare(x: bigint, header: Header): bigint {
+  if (x === 0n) return 0n;
+  if (header.total != null && header.total !== 0n) return divRound(x * header.shopTotal!, header.total);
+  if (header.shopAnchor && header.shopAnchor.total !== 0n) return divRound(x * header.shopAnchor.shopTotal, header.shopAnchor.total);
+  if (header.exchangeRate != null) return toShopMinor(x, parseRate(header.exchangeRate), exponentsOf(header.currency, header.shopCurrency!));
+  return refuse("shop_rate_required", `zero-total market order ${header.orderId} (${header.currency}/${header.shopCurrency}) has no exchange rate or shop anchor for amount ${x}`);
+}
 // shop_run is stored (1.1): a reversal takes the run of the entry it reverses; otherwise book and sign, and concession_return joins value_minus.
 const runOf = (e: Entry, bySeq: Map<number, Entry>): string | null => (e.reverses_seq != null ? bySeq.get(e.reverses_seq)!.shop_run : e.kind === "concession_return" ? "value_minus" : `${bookOf(e.kind)}_${e.amount_minor < 0n ? "minus" : "plus"}`);
 export function shopAmounts(header: Header, prior: Entry[], fresh: Entry[]): Entry[] {

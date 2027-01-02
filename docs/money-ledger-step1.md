@@ -24,13 +24,15 @@ With the optional forced tenant policies (`db/activation/tenant_rls.sql`), a tra
 
 Step 1 records these and does not fix them. Step 2 starts only when each one is settled.
 
-1. **A zero-total market order later edited to add paid lines books shop amount 0.** `shopShare` (`ledger.ts`) converts by the order's
-   placed total. A zero total has no ratio, so every later entry gets shop amount 0. Input: a placement with no line, or one line worth 0,
-   in a USD shop of an EUR order, then an edit adding a line worth 100. The appender reads total 0 there, as the planner does. Options:
-   anchor the shop ratio at the first non-zero value, or refuse such an edit until the order has a shop ratio.
-2. **P1a reports an old order whose first ledger row is `cancel` or `tax_refused`.** P1a compares the order's stored total with the sale
-   entries for every order the ledger has touched. An order placed before the ledger has no sale entry. Step 2 must book the placement
-   (first touch) before any other command of such an order.
+1. **Closed (Step 2A): zero-total market order later edited to add paid lines.** `shopShare` (`src/money/ledger.ts`) and `readHeader`
+   (`src/money/append.ts`) keep zero amounts at `0`, and convert non-zero entries on a zero-total market order using the anchored shop
+   ratio from the first non-zero edit (`shopTotal` / `shopAnchor`) or the order's frozen `exchange_rate` (matching
+   `src/markets/convert.ts:toShopMinor`), refusing `shop_rate_required` when neither is supplied rather than booking shop amount `0`.
+   Tests: `src/money/ledger.test.ts`, `src/money/ledger-cases.ts`, `src/money/ledger-db.test.ts`.
+2. **Closed (Step 2A): first-touch placement before `cancel` or `tax_refused`.** `plan` (`src/money/ledger.ts`) refuses `cancel` and
+   `tax_refused` with `placement_required` when an order has no prior placement, and `ensurePlaced` (`src/money/append.ts`) idempotently
+   books a `first_touch` placement under the order lock before pre-ledger commands run, preventing orphan `P1a_order_total` alerts.
+   Tests: `src/money/ledger.test.ts`, `src/money/ledger-db.test.ts`.
 3. **Closed: tax-inclusive shipping.** Shipping is booked the way a line is: `amount_minor` is the gross price, and `included_tax_minor`
    is the tax inside it. Tax in the wrong column is refused by name: `shipping_incl_missing` on a tax-inclusive order,
    `shipping_incl_excluded` on a tax-exclusive one. Test: `src/money/shipping-incl-db.test.ts`.
@@ -41,22 +43,13 @@ Step 1 records these and does not fix them. Step 2 starts only when each one is 
    is the correct one (the line's units sum to its value), and today's count-based `alreadyRefundedQty` is what overruns. The fix is in
    `src/orders/refund.ts` and `refund-calc.ts`: the step 2 writer takes each unit's value from `lineShares(entries, line).take(qty)`. The
    ledger values a unit with refund-calc's own `share`, so the two use one rounding rule.
-5. **A received return unit can be claimed by more than one refund.** The planner infers how many units of a return a refund has
-   already paid from the cash on the return's cells (`fromReturns`, `ledger.ts`). A unit with zero credit leaves no cell, so nothing
-   records its claim. Input: line F, one unit, fully discounted (0), received on a return; line B, two units worth 200. Two refunds of
-   F x 1 and B x 1 for 100 each are both accepted, each claiming the same F unit. P1d reports the second claim
-   (`P1d_claims_beyond_return_credit`), but the planner still accepts it. The same cash-based inference can also name the wrong return:
-   R1 receives 3 units of B and R2 receives 1, each worth 1000; two refunds of 2 B paying 500 each are accepted, and both name only R1.
-   P1d counts each claim against the returns its cells name and reports 4 units against R1's 3. The fix needs SQL, because a cash cell
-   may not carry a quantity (`cm_ome_quantity`). As a new migration (next free number, db/0723 untouched):
-   ```sql
-   ALTER TABLE base.cm__order_money_entries DROP CONSTRAINT cm_ome_quantity;
-   ALTER TABLE base.cm__order_money_entries ADD CONSTRAINT cm_ome_quantity CHECK ((quantity IS NOT NULL) = (target = 'line' AND (
-     kind IN ('sale','edit_change','units_refunded','return_credit','expected_return_credit','exchange_line')
-     OR (kind IN ('reserve','unreserve','refund') AND return_id IS NOT NULL))));
-   ```
-   The planner then writes the claimed units on each return cell (zero amount allowed), `fromReturns` counts claims from that quantity
-   instead of inferring them from cash, `book_refund` copies the quantity from the reserve, and P1d counts units per named return.
+5. **Closed (Step 2A): quantity-based return claims (`db/0947_money_ledger_step2_prep.sql`).** Migration `0947` widens `cm_ome_quantity`
+   on `base.cm__order_money_entries` (leaving `db/0723` untouched) so return-tied line `reserve`, `unreserve`, and `refund` cells carry
+   explicit claimed `quantity` (allowing `amount_minor = 0` for 100%-discounted returned units). `fromReturns` (`src/money/ledger.ts`)
+   counts remaining return units from cell `quantity` instead of inferring from cash, `book_refund` copies `quantity` from reserves, and
+   P1d verifies claimed units match return cell quantities. Both zero-value double-claims (refused `P4_line`) and partial-payout wrong-return
+   attribution are fixed. Tests: `src/money/ledger.test.ts`, `src/money/ledger-cases.ts`, `src/money/ledger-db.test.ts`,
+   `src/money/ledger-schema.test.ts`.
 6. **Refund tax across legs and targets.** The planner puts a refund leg's tax part on the targets that hold the tax, never on a line or
    on shipping that holds none (`spreadTax` and `legTaxes`, `ledger.ts`). It orders the legs by the payment they refund, so the same
    legs in any order give the same cells. A declared target keeps its own tax, and the declared amounts only split the cash. A return
@@ -96,24 +89,15 @@ Step 1 records these and does not fix them. Step 2 starts only when each one is 
    **Open.** Partial shipping rounds a cent apart from today's writer in 34 to 49 of about 47,700 refunds per seed. A failed-leg
    concession can leave shipping value tax above cash tax while shipping still has a balance. Condition 5 covers claims on zero-value
    return units.
-7. **The planner does not split a refund the way today's writer does. A writer must pass the writer's split as `targets`.** P1d
-   compares each refund line's stored amount with the cash the ledger booked on that line, so any difference in the split shows as
-   `P1d_refund_line_without_entry` on a valid history. Three known differences, all in planner code (`src/money/ledger.ts`), none in SQL:
-   (a) today's writer gives shipping and tax first and the lines the rest (`src/orders/refund.ts`), while the planner spreads the cash
-   over a line and shipping by their open amounts: 3 x 1000 plus shipping 500, refund 1 unit plus all shipping with a payout of 700
-   (stored line amount 200, planner books 467). (b) The writer rounds cumulative shares per line (line B gets
-   `round(2000/3) - round(1000/3) = 334`), while the planner gives the remaining cent to the first line when all remainders tie: three
-   untaxed lines of 1000, an item refund of all three with a payout of 1000, stored 333, 334, 333, booked 334, 333, 333. (c) The tie cent
-   follows the command's line order. With `targets` built from today's stored refund rows the class disappears. Step 2 passes `targets`
-   from the stored rows (or the planner places shipping and tax first and rounds cumulatively) and adds cases (a) and (b) as correct
-   cases of `ledger-cases.ts`.
-8. **P1d can miss an overclaim that is spread over different sets of named returns.** The SQL tests each refund's set of named return ids
-   and the total over the whole order line. Six units sold and shipped, four returns receive 1, 3, 1 and 1 units, two item refunds each claim
-   three units worth 3000 and pay 500. The first refund's booked cash names R1 (167) and R2 (333), the second names R2 (333) and R3 (167).
-   Together they name R1 to R3, which received five units, and the two refunds claim six. Neither refund names the combined set, and the
-   whole-line check counts R4's unit too (six received), so no row. This is a detection gap in a monitoring rule, not a path that moves
-   money: no production code writes the ledger. Step 2 must close it with per-return unit accounting in the rule (units claimed through a
-   return, summed over all refunds that name it, never above what it received) before the first writer.
+7. **Closed (Step 2A): writer-target splits and cumulative rounding.** Passing today's split via `targets` overrides the planner's
+   open-amount spread (7a: shipping + tax first — 3 x 1000 plus shipping 500, refund 1 B + shipping paying 700 books shipping 500 and
+   line B 200) and tie-break order (7b: cumulative line rounding `333, 334, 333`). Both cases are verified end-to-end against P1d in
+   PostgreSQL 18. Tests: `src/money/ledger-cases.ts`, `src/money/ledger.test.ts`, `src/money/ledger-db.test.ts`.
+8. **Closed (Step 2A): per-return unit overclaim accounting in P1d (`db/0947_money_ledger_step2_prep.sql`).** `base.cm_money_rule_rows`
+   now sums claimed units per `(org_id, order_id, line_id, return_id)` across all return-tied `refund`/`reserve`/`unreserve` cells and
+   flags `P1d_claims_beyond_return_credit` whenever any return's total exceeds its `return_credit` units (or goes negative), catching
+   overlapping-set overclaims (`R1+R2` and `R2+R3` overclaiming `R2` even when an unused `R4` masks the whole-line total). Tests:
+   `src/money/ledger-cases.ts`, `src/money/ledger-db.test.ts`, `scripts/money-mutate.ts`.
 9. **P1d treats refund lines written before `subtotal_minor` and `tax_minor` existed only approximately.** Lines from before db/0710 hold 0
    in both columns (and lines from before db/0712 may hold the value where a part was paid). The rule falls back to `amount_minor` as the
    units' value when `subtotal_minor` is 0 and `amount_minor` is positive. That is sound only for an untaxed line paid in full. It reports a
@@ -133,29 +117,15 @@ Step 1 records these and does not fix them. Step 2 starts only when each one is 
 
 ## Rules that read one direction only
 
-P1b, P1c, P1e and P11 each start from today's table and left-join the ledger. Each reports a today row that the ledger lacks or books differently, never a ledger entry that today lacks.
+**Closed (Step 2A, `db/0947_money_ledger_step2_prep.sql`) for P1b, P1c, and P1e.** Migration `0947` adds all three reverse-direction
+branches to `base.cm_money_rule_rows` (leaving `db/0723` untouched) and pins `SET search_path = pg_catalog, pg_temp`:
 
-- P1b_edit: every `cm__order_edits` row against its `edit_change` entries. Not covered: an `edit_change` whose `source_id` names no edit.
-- P1c_refund: every succeeded `cm__refunds` row against its `refund` cells. Not covered: refund cells whose refund is missing, pending
-  or failed today.
-- P1e_payment: every succeeded sale, capture or manual `cm__payment_transactions` row against its `payment` entries. Not covered: a
-  `payment` entry whose transaction is missing or not succeeded.
-- P11_status: `append` writes `financial_status` from the planner's derivation (`derive`, `ledger.ts`), and P11 derives the status again
-  in SQL from the stored entries. So P11 catches a status that `append` wrote wrongly where the two derivations disagree, and a later
-  write by other code. It cannot catch a mistake both derivations share.
+- `P1b_edit_entry_without_edit`: flags any `edit_change` (`source_kind = 'edit'`) whose `source_id` names no `cm__order_edits` row.
+- `P1c_refund_cells_without_refund`: flags any non-zero net refund cash or return-unit claim (`kind = 'refund'`, `source_kind = 'refund'`)
+  whose `cm__refunds` row is missing, failed, or pending with no open reservation.
+- `P1e_payment_entry_without_txn`: flags any `payment` (`source_kind = 'payment_txn'`) whose `cm__payment_transactions` row is missing,
+  not `succeeded`, or not in `('sale','capture','manual')`.
+- `P11_status` (unchanged limitation): `append` writes `financial_status` from `derive` (`ledger.ts`), and P11 derives the status again
+  in SQL from the stored entries. So P11 catches divergence between the two derivations and external overwrites, not a shared defect.
 
-The reverse direction needs SQL. db/0723 is frozen, so a new migration adds these branches to `cm_money_rule_rows`:
-
-```sql
-select 'P1b_edit_entry_without_edit', e.org_id, e.order_id, e.source_id from e
- where e.kind = 'edit_change' and e.source_kind = 'edit'
-   and not exists (select 1 from base.cm__order_edits d where d.org_id = e.org_id and d.order_id = e.order_id and d.id::text = e.source_id);
-select 'P1c_refund_cells_without_refund', e.org_id, e.order_id, e.source_id from e
- where e.kind = 'refund' and e.source_kind = 'refund'
- group by e.org_id, e.order_id, e.source_id having sum(e.amount_minor) <> 0
-   and not exists (select 1 from base.cm__refunds r where r.org_id = e.org_id and r.order_id = e.order_id and r.id::text = e.source_id and r.status = 'succeeded');
-select 'P1e_payment_entry_without_txn', e.org_id, e.order_id, e.source_id from e
- where e.kind = 'payment' and e.source_kind = 'payment_txn'
-   and not exists (select 1 from base.cm__payment_transactions p where p.org_id = e.org_id and p.order_id = e.order_id and p.id::text = e.source_id
-                     and p.status = 'succeeded' and p.kind in ('sale','capture','manual'));
-```
+Tests: `src/money/ledger-cases.ts`, `src/money/ledger-db.test.ts`, `scripts/money-mutate.ts`.

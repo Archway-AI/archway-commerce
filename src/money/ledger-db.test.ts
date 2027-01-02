@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { testDatabase } from "../checkout/test-support.ts";
-import { append, lockOrdersMoney, readEntries, ReplayConflict, type Sql } from "./append.ts";
+import { append, ensurePlaced, lockOrdersMoney, readEntries, ReplayConflict, type Sql } from "./append.ts";
 import { append as appendModel, derive, newOrder, plan, type Command, type Entry } from "./ledger.ts";
 import { CORRECT, driftCase, FAULTY, type Ctx } from "./ledger-cases.ts";
 import { insertOrder, insertRequest, mapCommand, namedEntry, Names, ruleRows, writeToday } from "./ledger-test-support.ts";
@@ -47,7 +47,8 @@ async function orderFor(pool: pg.Pool, c: Ctx) {
   const h = c.o.header;
   const { lines, requests } = namesOf(c);
   const o = await insertOrder(pool, { lines, currency: h.currency as string, taxesIncluded: !!h.taxesIncluded,
-    shopCurrency: (h.shopCurrency as string | null) ?? null, shopTotal: h.shopTotal as bigint | undefined });
+    shopCurrency: (h.shopCurrency as string | null) ?? null, shopTotal: h.shopTotal as bigint | undefined,
+    exchangeRate: h.exchangeRate ?? undefined });
   const names = new Names({ ...o.lineIds, [h.orderId as string]: o.orderId }); // the model's order id names the sale entries' source
   for (const r of requests) await insertRequest(pool, o.orgId, names.id(r));
   return { ...o, names };
@@ -378,24 +379,70 @@ describe("model cases through the database: faulty inputs", () => {
   }
 });
 
-// LEDGERFIX2 G (Codex append.ts:65): a placement with no line writes a command row and no sale. The appender then read an undefined total,
-// and the next append threw a TypeError; the in-memory planner keeps the total at 0. The shop amount of 0 that follows is a known Step 2
-// entry condition (docs/money-ledger-step1.md), not checked here.
-describe("an empty zero-total placement through the database", () => {
+// Step 2A condition 1: an empty zero-total placement on a foreign-currency market order uses the order's frozen exchange_rate
+// (or an explicit shopTotal anchor on the first non-zero edit) rather than booking shop amount 0.
+describe("an empty zero-total placement through the database (step 2A condition 1)", () => {
   let t: Awaited<ReturnType<typeof testDatabase>>;
   before(async () => { t = await testDatabase("money_empty"); });
   after(async () => { await t?.drop(); });
-  test("an edit adding a line worth 100 after it is appended as the planner plans it", async () => {
-    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n });
-    const cmds: Command[] = [{ type: "place", key: "place", lines: [] }, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] }];
-    const model = newOrder(orderId, { shopCurrency: "USD", shopTotal: 0n });
+  test("an edit adding a line worth 100 converts at the order's frozen exchange rate, matching the planner", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
+    const cmds: Command[] = [
+      { type: "place", key: "place", lines: [] },
+      { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }] },
+      { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n },
+    ];
+    const model = newOrder(orderId, { shopCurrency: "USD", shopTotal: 0n, exchangeRate: "1.35" });
     for (const cmd of cmds) {
       const r = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, cmd));
       const m = appendModel(model, cmd);
       assert.ok(!("refused" in r) && !m.refused, json([r, m]));
     }
     const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 100n, 74n]]);
     assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), model.entries.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]));
+  });
+  test("an explicit shopTotal anchor on the first non-zero edit persists across transactions", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"], shopCurrency: "USD", shopTotal: 0n });
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "place", key: "place", lines: [] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "edit", key: "e1", editId: "e1", changes: [{ line: lineIds.B, qty: 1n, amount: 100n }], shopTotal: 74n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 100n }));
+    const db = await readEntries(t.pool as unknown as Sql, orgId, orderId);
+    assert.deepEqual(db.map((e) => [e.kind, e.amount_minor, e.shop_amount_minor]), [["edit_change", 100n, 74n], ["payment", 100n, 74n]]);
+  });
+});
+
+// Step 2A condition 2: pre-ledger orders cannot produce orphan P1a alerts from cancel or tax_refused; ensurePlaced books first-touch placement once.
+describe("first-touch placement before cancel and tax_refused through the database (step 2A condition 2)", () => {
+  let t: Awaited<ReturnType<typeof testDatabase>>;
+  before(async () => { t = await testDatabase("money_first_touch"); });
+  after(async () => { await t?.drop(); });
+  test("cancel and tax_refused are refused placement_required before placement and leave P1a clean", async () => {
+    const { orgId, orderId } = await insertOrder(t.pool, { lines: ["B"] });
+    await t.pool.query("update base.cm__orders set subtotal_minor = 1000, total_minor = 1000 where org_id = $1 and id = $2", [orgId, orderId]);
+    for (const cmd of [{ type: "cancel", key: "cancel" }, { type: "tax_refused", key: "tax_refused" }] as Command[]) {
+      const r = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, cmd));
+      assert.ok("refused" in r && r.refused.code === "placement_required", json(r));
+    }
+    assert.deepEqual(await ruleRows(t.pool, orgId, orderId), [], "refused commands leave no command row and no P1a alert");
+  });
+  test("ensurePlaced books a first_touch placement idempotently so cancel and tax_refused succeed with zero P1a rows", async () => {
+    const { orgId, orderId, lineIds } = await insertOrder(t.pool, { lines: ["B"] });
+    await t.pool.query("update base.cm__orders set subtotal_minor = 1000, total_minor = 1000, status = 'cancelled' where org_id = $1 and id = $2", [orgId, orderId]);
+    const first = await inTx(t.pool, (tx) => ensurePlaced(tx as unknown as Sql, orgId, orderId, () => ({
+      type: "place", key: "first-touch:place", lines: [{ line: lineIds.B, qty: 1n, amount: 1000n }],
+    })));
+    assert.ok(first && !("refused" in first) && !first.replayed);
+    assert.deepEqual(first.entries.map((e) => [e.kind, e.origin, e.amount_minor]), [["sale", "first_touch", 1000n]]);
+    const second = await inTx(t.pool, (tx) => ensurePlaced(tx as unknown as Sql, orgId, orderId, () => {
+      throw new Error("should not rebuild placement when already placed");
+    }));
+    assert.equal(second, null);
+    const cancelRes = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "cancel", key: "cancel" }));
+    assert.ok(!("refused" in cancelRes), json(cancelRes));
+    const trRes = await inTx(t.pool, (tx) => append(tx as unknown as Sql, orgId, orderId, { type: "tax_refused", key: "tax_refused" }));
+    assert.ok(!("refused" in trRes), json(trRes));
+    assert.deepEqual(await ruleRows(t.pool, orgId, orderId), []);
   });
 });
 

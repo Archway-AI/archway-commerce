@@ -1489,7 +1489,7 @@ END),
     CONSTRAINT cm_ome_line_id CHECK (((line_id IS NOT NULL) = (target = 'line'::text))),
     CONSTRAINT cm_ome_of_seq_cause CHECK ((((of_seq IS NOT NULL) = (kind = 'concession_return'::text)) AND ((cause IS NOT NULL) = (kind = 'concession_return'::text)))),
     CONSTRAINT cm_ome_one_tax_column CHECK (((tax_minor = 0) OR (included_tax_minor = 0))),
-    CONSTRAINT cm_ome_quantity CHECK (((quantity IS NOT NULL) = ((target = 'line'::text) AND (kind = ANY (ARRAY['sale'::text, 'edit_change'::text, 'units_refunded'::text, 'return_credit'::text, 'expected_return_credit'::text, 'exchange_line'::text]))))),
+    CONSTRAINT cm_ome_quantity CHECK (((quantity IS NOT NULL) = ((target = 'line'::text) AND ((kind = ANY (ARRAY['sale'::text, 'edit_change'::text, 'units_refunded'::text, 'return_credit'::text, 'expected_return_credit'::text, 'exchange_line'::text])) OR ((kind = ANY (ARRAY['reserve'::text, 'unreserve'::text, 'refund'::text])) AND (return_id IS NOT NULL)))))),
     CONSTRAINT cm_ome_replay_key CHECK (((replay_key ~ '^(sale|edit|units|return|xret|xline|fee|conc|cret|debt|pay|refund|dispute|res|tax|rev):[A-Za-z0-9_.:-]+$'::text) AND (group_key ~ '^[A-Za-z0-9_.:-]+$'::text))),
     CONSTRAINT cm_ome_scope_seq CHECK (((scope_seq IS NOT NULL) = ((kind = ANY (ARRAY['reserve'::text, 'unreserve'::text, 'refund'::text, 'dispute_loss'::text])) OR ((kind = 'concession'::text) AND (concession_reason = ANY (ARRAY['goodwill'::text, 'outside_refund'::text, 'base_request'::text, 'dispute'::text, 'failed_leg'::text])))))),
     CONSTRAINT cm_ome_sign CHECK (((reverses_seq IS NOT NULL) OR
@@ -1556,6 +1556,7 @@ $$;
 
 CREATE FUNCTION base.cm_money_rule_rows(p_org uuid, p_order uuid) RETURNS TABLE(rule text, org_id uuid, order_id uuid, detail jsonb)
     LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 select v.rule, v.org_id, v.order_id, v.detail from (
 select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
@@ -1602,11 +1603,39 @@ union all
 select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
 from (
 with e as (select * from base.cm_money_entries_of(p_org, p_order))
+select 'P1b_edit_entry_without_edit' as rule, e.org_id, e.order_id, e.source_id
+from e
+where e.kind = 'edit_change' and e.source_kind = 'edit'
+  and not exists (select 1 from base.cm__order_edits d where d.org_id = e.org_id and d.order_id = e.order_id and d.id::text = e.source_id)
+group by e.org_id, e.order_id, e.source_id
+) q
+union all
+select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
+from (
+with e as (select * from base.cm_money_entries_of(p_org, p_order))
 select 'P1c_refund' as rule, r.org_id, r.order_id, r.id as refund_id, coalesce(-sum(e.amount_minor), 0) as ledger, r.amount_minor as stored
 from base.cm__refunds r left join e on e.org_id = r.org_id and e.order_id = r.order_id and e.kind = 'refund'
                                     and e.source_kind = 'refund' and e.source_id = r.id::text
 where r.status = 'succeeded'
 group by r.org_id, r.order_id, r.id, r.amount_minor having coalesce(-sum(e.amount_minor), 0) <> r.amount_minor
+) q
+union all
+select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
+from (
+with e as (select * from base.cm_money_entries_of(p_org, p_order))
+select 'P1c_refund_cells_without_refund' as rule, e.org_id, e.order_id, e.source_id
+from e
+where e.kind = 'refund' and e.source_kind = 'refund'
+group by e.org_id, e.order_id, e.source_id
+having (sum(e.amount_minor) <> 0 or coalesce(sum(e.quantity), 0) <> 0)
+  and not exists (
+    select 1 from base.cm__refunds r
+    where r.org_id = e.org_id and r.order_id = e.order_id and r.id::text = e.source_id
+      and (r.status = 'succeeded'
+           or (r.status = 'pending' and coalesce((select sum(x.amount_minor) from e x
+                                                  where x.org_id = e.org_id and x.order_id = e.order_id
+                                                    and x.book = 'reservation' and x.source_kind = 'refund'
+                                                    and x.source_id = e.source_id), 0) > 0)))
 ) q
 union all
 select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
@@ -1633,6 +1662,13 @@ cs as (select c.org_id, c.order_id, c.source_id, c.line_id,
               sum(case when c.kind = 'refund' then -c.amount_minor else c.amount_minor end) as cash
        from e c where c.kind in ('refund','reserve','unreserve') and c.target = 'line'
        group by 1, 2, 3, 4),
+-- the units each refund's return-tied cells claim per return (step 2A entry conditions 5 & 8)
+rq as (select c.org_id, c.order_id, c.source_id, c.line_id, c.return_id,
+              sum(case when c.kind = 'refund' then -c.quantity else c.quantity end) as units
+       from e c where c.kind in ('refund','reserve','unreserve') and c.target = 'line' and c.return_id is not null
+       group by 1, 2, 3, 4, 5),
+rqs as (select org_id, order_id, source_id, line_id, sum(units) as units
+        from rq group by 1, 2, 3, 4),
 -- the returns a refund's cells on a line name
 nr as (select distinct c.org_id, c.order_id, c.source_id, c.line_id, c.return_id
        from e c where c.kind in ('refund','reserve') and c.target = 'line' and c.return_id is not null),
@@ -1648,15 +1684,16 @@ rc as (select m.org_id, m.order_id, m.refund_id, m.order_line_id,
 -- A refund line claims units: its ordinary units_refunded entry (at most one) and, for the rest, units a return received that the
 -- refund's cells on the line name. The line is right when:
 --   every claimed unit has a booked entry: the ordinary entry's units and value match the line's, or the units beyond it fit in the
---   units of the returns the cells name, and their value (v less the entry's) in those returns' credit; a claim worth 0 that paid
---   nothing needs no cell to name its return (a unit of no value received and refunded);
+--   units of the returns the cells name, and their value (v less the entry's) in those returns' credit, and the return-tied cells carry
+--   quantity summing to the units beyond the ordinary entry (even when amount_minor is 0);
 --   the amount paid matches the booked cash: amount_minor plus tax_minor equals the cash the refund has on the line;
 --   the amount paid never exceeds the value of the claimed units: amount_minor <= v.
 select 'P1d_refund_line_without_entry' as rule, m.org_id, m.order_id, m.refund_id, m.order_line_id, m.n as matches
 from m left join cs on cs.org_id = m.org_id and cs.order_id = m.order_id and cs.source_id = m.refund_id::text and cs.line_id = m.order_line_id
+left join rqs on rqs.org_id = m.org_id and rqs.order_id = m.order_id and rqs.source_id = m.refund_id::text and rqs.line_id = m.order_line_id
 where not (m.n <= 1 and m.q <= m.quantity and m.amount_minor + m.t = coalesce(cs.cash, 0) and m.amount_minor <= m.v
+           and m.quantity - m.q = coalesce(rqs.units, 0)
            and ((m.q = m.quantity and m.v = m.a)
-                or (m.q < m.quantity and m.v = m.a and m.amount_minor = 0)
                 or (m.q < m.quantity and m.v - m.a >= 0
                     and exists (select 1 from rc where rc.org_id = m.org_id and rc.order_id = m.order_id and rc.refund_id = m.refund_id
                        and rc.order_line_id = m.order_line_id
@@ -1691,6 +1728,17 @@ cross join lateral (
                           and y.source_id = a.refund_id::text and y.line_id = a.order_line_id)) r
 where k.units > r.units or k.value > r.credit
 union all
+-- per-return unit accounting (step 2A entry condition 8): units claimed through each return, summed over all refunds
+-- that name it, never exceed what that return received on the line (nor go negative).
+select 'P1d_claims_beyond_return_credit', rq.org_id, rq.order_id, null::uuid, rq.line_id, sum(rq.units)
+from rq
+group by rq.org_id, rq.order_id, rq.line_id, rq.return_id
+having sum(rq.units) < 0
+    or sum(rq.units) > (select coalesce(-sum(x.quantity), 0) from e x
+                        where x.org_id = rq.org_id and x.order_id = rq.order_id
+                          and x.kind = 'return_credit' and x.line_id = rq.line_id
+                          and x.return_id = rq.return_id)
+union all
 select 'P1d_entry_without_refund_line', u.org_id, u.order_id, null, u.line_id, u.seq
 from u where not exists (select 1 from l where l.org_id = u.org_id and l.order_id = u.order_id
                          and l.refund_id::text = u.source_id and l.order_line_id = u.line_id)
@@ -1718,6 +1766,18 @@ from base.cm__payment_transactions p left join e on e.org_id = p.org_id and e.or
                                                 and e.source_kind = 'payment_txn' and e.source_id = p.id::text
 where p.status = 'succeeded' and p.kind in ('sale','capture','manual')
 group by p.org_id, p.order_id, p.id, p.amount_minor having coalesce(sum(e.amount_minor), 0) <> p.amount_minor
+) q
+union all
+select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
+from (
+with e as (select * from base.cm_money_entries_of(p_org, p_order))
+select 'P1e_payment_entry_without_txn' as rule, e.org_id, e.order_id, e.source_id
+from e
+where e.kind = 'payment' and e.source_kind = 'payment_txn'
+  and not exists (select 1 from base.cm__payment_transactions p
+                  where p.org_id = e.org_id and p.order_id = e.order_id and p.id::text = e.source_id
+                    and p.status = 'succeeded' and p.kind in ('sale','capture','manual'))
+group by e.org_id, e.order_id, e.source_id
 ) q
 union all
 select q.rule::text, q.org_id, q.order_id, to_jsonb(q) - 'rule' - 'org_id' - 'order_id'
