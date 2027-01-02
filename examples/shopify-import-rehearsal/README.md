@@ -19,10 +19,32 @@ The defaults target the quickstart shop on `http://127.0.0.1:4318`. Set `ARCHWAY
 
 For a full production store export, use the [Shopify importer](../../docs/shopify-import.md). Passwords never transfer from Shopify, and subscription payment tokens require a separate PCI-compliant migration with your payment providers.
 
-## Test without a shop
+## 10,000-SKU migration benchmark
 
-Run the in-process HTTP and canonical NDJSON parser tests without a key or engine.
+Rehearse a larger Shopify export and measure generation, RFC 4180 CSV and NDJSON parsing, batched HTTP throughput, p50 and p95 batch latency, SHA-256 integrity, and a full field compatibility diff without installing dependencies or running PostgreSQL.
 
 ```sh
-node --test examples/shopify-import-rehearsal/index.test.ts
+node examples/shopify-import-rehearsal/benchmark.ts --skus 10000 --format markdown
+```
+
+The default `dry-run` mode generates a deterministic seeded export (`3,326` products, `10,000` SKUs, `40` collections, `500` customers, and `1,000` historical orders with `167` refunds) including UTF-8 titles, multi-option variants, zero-inventory and non-taxable SKUs, and unsupported Shopify Liquid, POS, Flow, B2B, Shop Pay, and App Bridge fields. It sends every batch through an in-process loopback HTTP server, verifies source and destination SHA-256 checksums (`0` silent drops), and prints a Markdown or `--format json` report.
+
+Measured on `linux/x64` (Node `v24.22.3`, `--skus 10000 --orders 1000 --batch-size 250`, `n=5`, dry-run loopback HTTP without PostgreSQL writes): median total time `1.18 s` (`0.98` to `1.39 s`), median import throughput `25,709 SKUs/sec` (`21,277` to `28,938 SKUs/sec`), median batch latency `6.70 ms` p50 and `9.69 ms` p95 (`47` batches), bound by single-core CSV parsing and JSON serialization.
+
+To benchmark against a running Archway Commerce engine (writes real draft products and canonical NDJSON history to PostgreSQL), pass `--mode live` with `ARCHWAY_OWNER_KEY`:
+
+```sh
+export ARCHWAY_OWNER_KEY='cmk_...'
+node examples/shopify-import-rehearsal/benchmark.ts \
+  --skus 1000 --orders 200 --mode live --api-url http://127.0.0.1:4318
+```
+
+Run `node examples/shopify-import-rehearsal/benchmark.ts --help` to see all flags (`--skus`, `--orders`, `--customers`, `--collections`, `--batch-size`, `--concurrency`, `--seed`, `--currency`, `--mode`, `--api-url`, `--org-id`, `--format`).
+
+## Test without a shop
+
+Run the in-process HTTP, canonical NDJSON parser, and 10,000-SKU benchmark suites without a key or engine.
+
+```sh
+node --test examples/shopify-import-rehearsal/index.test.ts examples/shopify-import-rehearsal/benchmark.test.ts
 ```

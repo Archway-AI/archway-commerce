@@ -28,9 +28,12 @@ cd archway-commerce
 
 `--prebuilt --tour` pulls the published GHCR images, bootstraps PostgreSQL 18 with forced tenant RLS, seeds `mock.shop`, proves tenant isolation, mints a one-time demo owner key, and runs [`examples/tour.ts --strict --refund`](examples/tour.ts) in memory (without writing the key to disk or process arguments) to verify Order `#1001` from `$0` hosted checkout (`PAID`) through full refund (`REFUNDED`) and gift-card restoration.
 
-Add `--mcp` to also mint a 30-day agent key and print ready-to-paste MCP configs for Claude Code, Cursor, and Claude Desktop, omit `--tour` to boot without running the tour, or omit `--prebuilt` to build locally.
+Add `--storefront` to boot the live Demo Storefront with GraphQL Wire inspector on `http://127.0.0.1:4321`, add `--mcp` to also mint a 30-day agent key and print ready-to-paste MCP configs for Claude Code, Cursor, and Claude Desktop, omit `--tour` to boot without running the tour, or omit `--prebuilt` to build locally.
 
 ```sh
+# Boot + live Order #1001 checkout-to-refund tour + live Demo Storefront (:4321)
+./scripts/quickstart.sh --prebuilt --tour --storefront
+
 # Boot + live Order #1001 checkout-to-refund tour + ready-to-paste MCP configs
 ./scripts/quickstart.sh --prebuilt --tour --mcp
 
@@ -59,14 +62,14 @@ docker compose -f docker-compose.prebuilt.yml exec -T \
 3. Optionally start the browsable demo storefront on `http://127.0.0.1:4321` to browse the seeded catalog, inspect live Storefront GraphQL wire traffic, and complete checkout in a browser.
 
 ```sh
-# With Node 26 on the host
-node examples/demo-storefront/server.ts
+# One command with Docker Compose (no host Node required)
+./scripts/quickstart.sh --prebuilt --storefront
 
-# Or with Docker Compose only
-docker compose -f docker-compose.prebuilt.yml -f examples/demo-storefront/docker-compose.storefront.yml up -d
+# Or directly on the host with Node 26
+node examples/demo-storefront/server.ts
 ```
 
-`scripts/quickstart.sh` writes a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It runs `db-init` once to apply PostgreSQL 18 migrations, enforce tenant RLS, and provision `commerce_app`, then seeds `mock.shop`, runs `scripts/runtime-proof.ts`, mints a demo owner key, verifies `/health` and `/ready`, and prints the discovery, GraphQL Playground, and Merchant Admin URLs. Stop the stack with `docker compose -f docker-compose.prebuilt.yml down` (or `docker compose down` for local builds).
+`scripts/quickstart.sh` writes a private `.env` (mode `600`) with random local secrets when one does not exist, without overwriting an existing `.env`. It runs `db-init` once to apply PostgreSQL 18 migrations, enforce tenant RLS, and provision `commerce_app`, then seeds `mock.shop`, runs `scripts/runtime-proof.ts`, mints a demo owner key, verifies `/health` and `/ready` (plus `:4321/health` and `:4321/` when `--storefront` is passed), and prints the discovery, GraphQL Playground, Demo Storefront, and Merchant Admin URLs. Stop the stack with `docker compose -f docker-compose.prebuilt.yml down` (add `-f examples/demo-storefront/docker-compose.storefront.yml` when started with `--storefront`, or use `docker compose down` for local builds).
 
 Ready to deploy beyond localhost? See the single-VPS automatic-HTTPS Caddy stack in [deploy/vps/README.md](deploy/vps/README.md), the Render Blueprint in [deploy/render/README.md](deploy/render/README.md), or the [self-hosting guide](docs/self-hosting.md).
 
@@ -194,6 +197,7 @@ Full conditions and reproduction commands live in [docs/architecture.md](docs/ar
 | Alpine container sizes | Engine `347 MB` (`81.7 MB` pull), Admin `308 MB` (`74.7 MB` pull) | Multi-stage `node:26-alpine` runtime images (`Dockerfile`, `apps/admin/Dockerfile`). |
 | Engine container cold module import | Median `992.5 ms` (`882.0` to `1,178.9 ms`, `n=5`) | Apple Silicon, Docker Desktop with lazy Admin GraphQL schema and lazy Wasm compilation. |
 | Admin GraphQL SQL batching (`first: 50`) | `15` queries (`products`), `21` (`orders`), `5` (`customers`) | PostgreSQL 18.7 with identical counts at `first: 20` and `first: 50` (`query-batching.test.ts`). |
+| 10,000-SKU Shopify migration dry-run (`examples/shopify-import-rehearsal/benchmark.ts`) | Median `1.18 s` total (`25,709 SKUs/sec` import, `6.70 ms` p50 / `9.69 ms` p95 batch, `n=5`) | `linux/x64`, Node `v24.22.3`, deterministic seed `20261001` (`10,000` SKUs, `500` customers, `1,000` orders, `47` batches), in-process loopback HTTP mock and real RFC 4180 CSV parser (no PostgreSQL writes), `0` errors, `0` silent drops, range `0.98` to `1.39 s` total, bound by single-core CSV parsing and JSON serialization. |
 
 ## Try a workflow
 
@@ -202,6 +206,8 @@ Use a disposable demo shop with `ARCHWAY_OWNER_KEY` exported. These examples wri
 | Try | Command or URL |
 | --- | --- |
 | [Review, confirm, and refund a zero-balance order](examples/tour.ts) | `node examples/tour.ts --strict --refund` |
+| [Browse the live Demo Storefront and inspect Storefront GraphQL wire traffic](examples/demo-storefront/README.md) | `./scripts/quickstart.sh --prebuilt --storefront` (or `node examples/demo-storefront/server.ts`) |
+| [Benchmark a deterministic 10,000-SKU Shopify export and inspect the field compatibility diff](examples/shopify-import-rehearsal/README.md#10000-sku-migration-benchmark) | `node examples/shopify-import-rehearsal/benchmark.ts --skus 10000 --format markdown` |
 | [Subscribe a local webhook receiver, verify live HMAC delivery, deduplicate repeats, and retry the write](examples/shopify-app-webhook-loop/README.md) | `ARCHWAY_WEBHOOK_CALLBACK_HOST=host.docker.internal node examples/shopify-app-webhook-loop/index.ts` (see Docker note below) |
 | [Buy 2 units (gift card or `--stripe-test`), fulfill 1 unit, and partially refund the unshipped unit](examples/storefront-to-refund/README.md) | `node examples/storefront-to-refund/index.ts` |
 | [Import a Shopify catalog, inventory, and canonical NDJSON history, invite customers, and reconcile to the cent](examples/shopify-import-rehearsal/README.md) | `node examples/shopify-import-rehearsal/index.ts` |

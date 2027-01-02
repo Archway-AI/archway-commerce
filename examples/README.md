@@ -13,10 +13,11 @@ Use a disposable shop. Export the [owner key](#keys) before running write workfl
 | Example | What it shows | Run |
 | --- | --- | --- |
 | [Tour](tour.ts) | Check discovery and `/ready`, place a demo order with `WELCOME10` and `DEMO-GIFT-CARD-2026`, confirm on POST, check `PAID`, and refund back to `REFUNDED` (Node 22.18+, 24 LTS, or 26; or run via `./scripts/quickstart.sh --prebuilt --tour`). | `node examples/tour.ts --strict --refund` |
-| [Demo storefront](demo-storefront/README.md) | Zero-dependency live headless storefront on `http://127.0.0.1:4321` backed by Shopify `2026-10` Storefront GraphQL with a live GraphQL Wire Inspector and one-click `$0` demo checkout. | `node examples/demo-storefront/server.ts` |
+| [Demo storefront](demo-storefront/README.md) | Zero-dependency live headless storefront on `http://127.0.0.1:4321` backed by Shopify `2026-10` Storefront GraphQL with a live GraphQL Wire Inspector and one-click `$0` demo checkout. | `./scripts/quickstart.sh --prebuilt --storefront` or `node examples/demo-storefront/server.ts` |
 | [Shopify app and live webhook loop](shopify-app-webhook-loop/README.md) | Start a local HTTP webhook receiver on `127.0.0.1:0`, subscribe via `webhookSubscriptionCreate`, create one draft product, verify live `X-Shopify-Hmac-Sha256` delivery and `X-Shopify-Event-Id`, reject tampered bodies (`401`), deduplicate repeat `X-Shopify-Webhook-Id` deliveries, and verify idempotent mutation retry. Pass `--allow-http-skip` on remote HTTPS-only hosts. | `ARCHWAY_WEBHOOK_CALLBACK_HOST=host.docker.internal node examples/shopify-app-webhook-loop/index.ts` (see Docker note below) |
 | [Storefront to partial fulfillment and refund](storefront-to-refund/README.md) | Buy 2 units in zero-key gift-card mode or `--stripe-test` mode, fulfill 1 of 2 units (`PARTIALLY_FULFILLED`), cancel and refund the 1 unshipped unit with `@idempotent(key: $key)` (`PARTIALLY_REFUNDED`), leave 1 shipped unit fulfilled, and verify exact integer minor-unit money conservation. | `node examples/storefront-to-refund/index.ts` |
 | [Shopify import rehearsal](shopify-import-rehearsal/README.md) | Import sample catalog CSV and variant inventory levels, bulk-import historical customers plus paid, partially refunded, and fully refunded orders via `archway.migration.v1` canonical NDJSON, trigger real customer account invitations, and reconcile every count and cent against the source fixtures. | `node examples/shopify-import-rehearsal/index.ts` |
+| [10,000-SKU Shopify migration benchmark](shopify-import-rehearsal/README.md#10000-sku-migration-benchmark) | Generate a deterministic 10,000-SKU synthetic Shopify export with products, variants, collections, customers, and orders, benchmark dry-run or live import throughput and p50/p95 batch latency, verify SHA-256 checksums with zero silent drops, and print a Markdown or JSON field compatibility diff. | `node examples/shopify-import-rehearsal/benchmark.ts --skus 10000 --format markdown` |
 | [storefront-graphql](storefront-graphql) | Catalog query, `cartCreate`, `cartLinesAdd`, and `checkoutUrl` (pass `--demo-gift-card` for a `$0` cart). | `node examples/storefront-graphql/cart-checkout.ts` |
 | [admin-graphql](admin-graphql) | `X-Shopify-Access-Token`, `Idempotency-Key`, and `extensions.cost`. | `node examples/admin-graphql/products-orders.ts` |
 | [shopify-sdk-drop-in](shopify-sdk-drop-in) | Shopify's unmodified `@shopify/admin-api-client` against a local engine. | `node examples/shopify-sdk-drop-in/index.ts` |
@@ -52,9 +53,11 @@ Inside this repository checkout, run `pnpm archway <command>` after `pnpm instal
 Each suite starts its own loopback HTTP servers and needs no shop credentials, payment accounts, or external services.
 
 ```sh
+node --test examples/demo-storefront/index.test.ts
 node --test examples/shopify-app-webhook-loop/index.test.ts
 node --test examples/storefront-to-refund/index.test.ts
 node --test examples/shopify-import-rehearsal/index.test.ts
+node --test examples/shopify-import-rehearsal/benchmark.test.ts
 ```
 
 ## Keys
