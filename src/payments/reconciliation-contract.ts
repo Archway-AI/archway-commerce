@@ -231,11 +231,29 @@ const EMPTY_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze([])
 const CONFIRM_AND_FAIL_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "mark_failed"]);
 const CHECKOUT_CONFIRM_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "refund_or_void", "mark_failed"]);
 const BINDABLE_REFUND_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["confirm", "bind_candidate", "mark_failed"]);
+const BRAINTREE_ORDINARY_REFUND_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["bind_candidate", "mark_failed"]);
 const MARK_FAILED_ONLY_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["mark_failed"]);
+const LATE_CREDIT_AFTER_FAILED_REFUND_ERROR = "late_credit_after_failed_refund";
+
+export type ReconciliationResolveExpectedIdentity = {
+  operationId?: string | null;
+  resolution?: string | null;
+};
+
+export function hasReconciliationEnvelopeError(rec: Record<string, unknown>): boolean {
+  const err = rec.error;
+  if (err !== undefined && err !== null && err !== false) {
+    if (typeof err !== "string" || err.trim().length > 0) return true;
+  }
+  if (Array.isArray(rec.errors) && rec.errors.length > 0) return true;
+  if (Array.isArray(rec.userErrors) && rec.userErrors.length > 0) return true;
+  return false;
+}
 
 export function allowedResolutionsForReconciliationItem(
   provider: string,
   operation: string,
+  options?: { lastErrorCode?: string | null },
 ): readonly ReconciliationResolution[] {
   const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
   const normalizedOperation = typeof operation === "string" ? operation.trim() : "";
@@ -251,9 +269,13 @@ export function allowedResolutionsForReconciliationItem(
   if (!spec) return EMPTY_RESOLUTIONS;
   if (normalizedOperation === "confirm") return CHECKOUT_CONFIRM_RESOLUTIONS;
   if (normalizedOperation === "refund") {
-    return BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
-      ? BINDABLE_REFUND_RESOLUTIONS
-      : MARK_FAILED_ONLY_RESOLUTIONS;
+    if (normalizedProvider === "paypal") return BINDABLE_REFUND_RESOLUTIONS;
+    if (normalizedProvider === "braintree") {
+      return options?.lastErrorCode === LATE_CREDIT_AFTER_FAILED_REFUND_ERROR
+        ? BINDABLE_REFUND_RESOLUTIONS
+        : BRAINTREE_ORDINARY_REFUND_RESOLUTIONS;
+    }
+    return MARK_FAILED_ONLY_RESOLUTIONS;
   }
   if (spec.family === "refund") return MARK_FAILED_ONLY_RESOLUTIONS;
   return CONFIRM_AND_FAIL_RESOLUTIONS;
@@ -400,16 +422,59 @@ const RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION: Readonly<
   }),
 });
 
-export function assertCoherentResolveResponse(response: ReconciliationResolveResponse): ReconciliationResolveResponse {
+export function assertCoherentResolveResponse(
+  response: ReconciliationResolveResponse,
+  expected?: ReconciliationResolveExpectedIdentity,
+): ReconciliationResolveResponse {
   const fail = (detail: string): never => {
     throw new Error(`Incoherent reconciliation resolve response: ${detail}`);
   };
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    fail("response must be an object");
+  }
+  const rec = response as unknown as Record<string, unknown>;
+  if (hasReconciliationEnvelopeError(rec)) {
+    fail("response contains error, errors, or userErrors");
+  }
   if (response.ok !== true) fail("ok must be true");
-  if (!VALID_RESOLUTIONS.has(response.resolution)) {
+  if (typeof response.operationId !== "string" || !response.operationId.trim()) {
+    fail("operationId must be a non-empty string");
+  }
+  const expectedOpId = typeof expected?.operationId === "string" && expected.operationId.trim()
+    ? expected.operationId.trim()
+    : null;
+  if (expectedOpId !== null && response.operationId.trim() !== expectedOpId) {
+    fail(`operationId=${JSON.stringify(response.operationId)} does not match requested operationId=${JSON.stringify(expectedOpId)}`);
+  }
+  if (typeof response.resolution !== "string" || !VALID_RESOLUTIONS.has(response.resolution)) {
     fail(`unknown resolution=${JSON.stringify(response.resolution)}`);
   }
-  if (!VALID_RESOLVE_STATES.has(response.state)) {
+  const expectedRes = typeof expected?.resolution === "string" && expected.resolution.trim()
+    ? expected.resolution.trim()
+    : null;
+  if (expectedRes !== null && response.resolution !== expectedRes) {
+    fail(`resolution=${JSON.stringify(response.resolution)} does not match requested resolution=${JSON.stringify(expectedRes)}`);
+  }
+  if (typeof response.state !== "string" || !VALID_RESOLVE_STATES.has(response.state)) {
     fail(`unknown state=${JSON.stringify(response.state)}`);
+  }
+  if (typeof response.resolved !== "boolean") {
+    fail(`resolved must be boolean, got ${JSON.stringify(response.resolved)}`);
+  }
+  if (
+    !("providerStatus" in rec)
+    || (response.providerStatus !== null && (typeof response.providerStatus !== "string" || !response.providerStatus.trim()))
+  ) {
+    fail(`forbids providerStatus=${JSON.stringify(response.providerStatus)}`);
+  }
+  if (
+    !("nextDueAt" in rec)
+    || (response.nextDueAt !== null && (typeof response.nextDueAt !== "string" || !response.nextDueAt.trim()))
+  ) {
+    fail(`invalid nextDueAt=${JSON.stringify(response.nextDueAt)}`);
+  }
+  if ("checkoutReleased" in rec && response.checkoutReleased !== undefined && typeof response.checkoutReleased !== "boolean") {
+    fail(`invalid checkoutReleased=${JSON.stringify(response.checkoutReleased)}`);
   }
   const hasProvider = response.provider !== undefined;
   const normalizedProvider = typeof response.provider === "string" ? response.provider.trim().toLowerCase() : "";
@@ -422,7 +487,7 @@ export function assertCoherentResolveResponse(response: ReconciliationResolveRes
   const normalizedOp = response.operation === undefined
     ? undefined
     : typeof response.operation === "string"
-      ? response.operation.trim()
+      ? response.operation
       : "";
   if (normalizedOp !== undefined && !Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, normalizedOp)) {
     fail(`unknown operation=${JSON.stringify(response.operation)}`);
@@ -432,7 +497,12 @@ export function assertCoherentResolveResponse(response: ReconciliationResolveRes
     if (!opAllowlists[response.resolution]) {
       fail(`resolution=${response.resolution} is not allowed for operation=${normalizedOp}`);
     }
-    if (hasProvider && !allowedResolutionsForReconciliationItem(normalizedProvider, normalizedOp).includes(response.resolution)) {
+    if (
+      hasProvider
+      && !allowedResolutionsForReconciliationItem(normalizedProvider, normalizedOp, {
+        lastErrorCode: LATE_CREDIT_AFTER_FAILED_REFUND_ERROR,
+      }).includes(response.resolution)
+    ) {
       fail(`resolution=${response.resolution} is not allowed for provider=${normalizedProvider} operation=${normalizedOp}`);
     }
   }
@@ -495,4 +565,42 @@ export function assertCoherentResolveResponse(response: ReconciliationResolveRes
       fail(`unknown resolutionStatus=${JSON.stringify(response.resolutionStatus)}`);
   }
   return response;
+}
+
+export type ValidateReconciliationResolveResult =
+  | { ok: true; response: ReconciliationResolveResponse }
+  | { ok: false; error: string; hasEnvelopeError: boolean };
+
+export function validateReconciliationResolveResponse(
+  raw: unknown,
+  expected?: ReconciliationResolveExpectedIdentity,
+): ValidateReconciliationResolveResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "Incoherent reconciliation resolve response: response must be an object", hasEnvelopeError: false };
+  }
+  const rec = raw as Record<string, unknown>;
+  if (hasReconciliationEnvelopeError(rec)) {
+    return {
+      ok: false,
+      error: "Incoherent reconciliation resolve response: response contains error, errors, or userErrors",
+      hasEnvelopeError: true,
+    };
+  }
+  if (rec.ok === false) {
+    return {
+      ok: false,
+      error: "Incoherent reconciliation resolve response: ok must be true",
+      hasEnvelopeError: true,
+    };
+  }
+  try {
+    const validated = assertCoherentResolveResponse(raw as ReconciliationResolveResponse, expected);
+    return { ok: true, response: validated };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      hasEnvelopeError: false,
+    };
+  }
 }

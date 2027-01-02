@@ -393,10 +393,36 @@ async function readJsonBody(res: Response, url: string, token: string, retryHint
   }
 }
 
+function hasReconciliationEnvelopeError(body: Record<string, unknown>): boolean {
+  const err = body.error;
+  if (err !== undefined && err !== null && err !== false) {
+    if (typeof err !== "string" || err.trim().length > 0) return true;
+  }
+  if (Array.isArray(body.errors) && body.errors.length > 0) return true;
+  if (Array.isArray(body.userErrors) && body.userErrors.length > 0) return true;
+  return false;
+}
+
 function errorDetail(body: unknown): string {
   if (isPlainObject(body)) {
     const msg = body.error ?? body.message;
     if (typeof msg === "string" && msg.trim()) return `: ${msg.trim()}`;
+    if (isPlainObject(body.error) && typeof body.error.message === "string" && body.error.message.trim()) {
+      return `: ${body.error.message.trim()}`;
+    }
+    if (Array.isArray(body.userErrors) && body.userErrors.length > 0) {
+      const first = body.userErrors[0];
+      if (isPlainObject(first) && typeof first.message === "string" && first.message.trim()) {
+        return `: ${first.message.trim()}`;
+      }
+    }
+    if (Array.isArray(body.errors) && body.errors.length > 0) {
+      const first = body.errors[0];
+      if (typeof first === "string" && first.trim()) return `: ${first.trim()}`;
+      if (isPlainObject(first) && typeof first.message === "string" && first.message.trim()) {
+        return `: ${first.message.trim()}`;
+      }
+    }
   }
   return "";
 }
@@ -467,10 +493,16 @@ function isPendingApprovalResponse(value: ReconciliationResolveResponse): value 
   return !("resolutionStatus" in value) && (value.status === "pending_approval" || value.status === "approved");
 }
 
+export type ExpectedReconciliationIdentity = {
+  operationId?: string | null;
+  resolution?: string | null;
+};
+
 export function parseReconciliationResolveResponse(
   body: unknown,
   httpStatus = 200,
   retryHint?: string,
+  expected?: ExpectedReconciliationIdentity,
 ): ReconciliationResolveResponse {
   const suffix = retryHint ? ` ${retryHint}` : "";
   if (!isPlainObject(body)) {
@@ -478,6 +510,9 @@ export function parseReconciliationResolveResponse(
   }
   if (body.ok === false) {
     throw new Error(`the engine rejected the reconciliation resolution (ok=false)${errorDetail(body)}.${suffix}`);
+  }
+  if (hasReconciliationEnvelopeError(body)) {
+    throw new Error(`the engine rejected the reconciliation resolution (response contains error)${errorDetail(body)}.${suffix}`);
   }
   if (httpStatus === 202 || body.status === "pending_approval" || body.status === "approved") {
     if (body.status !== "pending_approval" && body.status !== "approved") {
@@ -490,11 +525,12 @@ export function parseReconciliationResolveResponse(
     return body as ReconciliationPendingApprovalResponse;
   }
 
-  const rawState = nonEmptyString(body.state)?.toLowerCase() ?? null;
+  const rawState = typeof body.state === "string" ? body.state : null;
   const nonTerminalResolvedState = body.resolved === true && rawState !== null && NON_TERMINAL_STATES.has(rawState);
   const missingOrInvalid: string[] = [];
   if (body.ok !== true) missingOrInvalid.push("ok=true");
-  if (!nonEmptyString(body.operationId)) missingOrInvalid.push("operationId (non-empty string)");
+  const operationId = nonEmptyString(body.operationId);
+  if (!operationId) missingOrInvalid.push("operationId (non-empty string)");
   if (typeof body.resolution !== "string" || !(RESOLUTIONS as readonly string[]).includes(body.resolution)) {
     missingOrInvalid.push(`resolution (${RESOLUTIONS.join("|")})`);
   }
@@ -526,7 +562,7 @@ export function parseReconciliationResolveResponse(
   if ("checkoutReleased" in body && body.checkoutReleased !== undefined && typeof body.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased (boolean)");
   }
-  if ("operation" in body && body.operation !== undefined && !nonEmptyString(body.operation)) {
+  if ("operation" in body && body.operation !== undefined && (typeof body.operation !== "string" || !body.operation.trim())) {
     missingOrInvalid.push("operation (non-empty string)");
   }
   if ("provider" in body && body.provider !== undefined && !nonEmptyString(body.provider)) {
@@ -545,13 +581,21 @@ export function parseReconciliationResolveResponse(
   const providerStatus = body.providerStatus as string | null;
   const nextDueAt = body.nextDueAt as string | null;
   const checkoutReleased = body.checkoutReleased as boolean | undefined;
-  const operation = nonEmptyString(body.operation);
+  const operation = typeof body.operation === "string" ? body.operation : null;
   const provider = nonEmptyString(body.provider);
 
   const normalizedProviderStatus = providerStatus === null ? null : providerStatus.trim().toLowerCase();
   const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
   const normalizedProvider = provider === null ? null : provider.toLowerCase();
   const contradictions: string[] = [];
+  const expectedOperationId = nonEmptyString(expected?.operationId);
+  const expectedResolution = nonEmptyString(expected?.resolution);
+  if (expectedOperationId && operationId !== expectedOperationId) {
+    contradictions.push(`operationId=${operationId} does not match requested operationId=${expectedOperationId}`);
+  }
+  if (expectedResolution && resolution !== expectedResolution) {
+    contradictions.push(`resolution=${resolution} does not match requested resolution=${expectedResolution}`);
+  }
   if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
     contradictions.push(`unknown provider=${provider}`);
   }
@@ -690,7 +734,7 @@ export async function resolveReconciliation(
     throw new Error(scrub(`the engine answered ${res.status}${errorDetail(body)}${suffix}`, o.token));
   }
   try {
-    const parsed = parseReconciliationResolveResponse(body, res.status, retryHint);
+    const parsed = parseReconciliationResolveResponse(body, res.status, retryHint, { operationId, resolution });
     return { idempotencyKey, httpStatus: res.status, response: parsed };
   } catch (e) {
     throw new Error(scrub((e as Error).message, o.token));
@@ -815,7 +859,10 @@ export function formatReconciliationResolution(
   result: { idempotencyKey: string; httpStatus?: number; response: ReconciliationResolveResponse },
   fallback: { operationId: string; resolution: string; providerReferenceId?: string },
 ): string {
-  const parsed = parseReconciliationResolveResponse(result.response, result.httpStatus ?? 200);
+  const parsed = parseReconciliationResolveResponse(result.response, result.httpStatus ?? 200, undefined, {
+    operationId: fallback.operationId,
+    resolution: fallback.resolution,
+  });
 
   if (isPendingApprovalResponse(parsed)) {
     const id = parsed.operationId ?? parsed.operationKey ?? fallback.operationId;

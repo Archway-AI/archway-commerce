@@ -11,10 +11,34 @@
     },
     {
       "id": "allow-braintree-refund",
-      "description": "Braintree refund allows confirm, bind_candidate, and mark_failed",
+      "description": "Ordinary Braintree refund allows bind_candidate and mark_failed only (generic confirm unsupported)",
       "provider": "braintree",
       "operation": "refund",
+      "expected": ["bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-refund-late-credit",
+      "description": "Braintree late-credit refund exception allows confirm, bind_candidate, and mark_failed",
+      "provider": "braintree",
+      "operation": "refund",
+      "lastErrorCode": "late_credit_after_failed_refund",
       "expected": ["confirm", "bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-braintree-refund-ambiguous-error-code",
+      "description": "Braintree ambiguous refund with non-late-credit lastErrorCode allows bind_candidate and mark_failed only",
+      "provider": "braintree",
+      "operation": "refund",
+      "lastErrorCode": "braintree_ambiguous_refund",
+      "expected": ["bind_candidate", "mark_failed"]
+    },
+    {
+      "id": "allow-stripe-refund-late-credit",
+      "description": "Stripe refund stays mark_failed only even with late_credit_after_failed_refund",
+      "provider": "stripe",
+      "operation": "refund",
+      "lastErrorCode": "late_credit_after_failed_refund",
+      "expected": ["mark_failed"]
     },
     {
       "id": "allow-stripe-refund",
@@ -1637,6 +1661,154 @@
         "providerStatus": "paid",
         "nextDueAt": null,
         "providerReferenceId": "pi_case_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-success-with-user-errors",
+      "description": "HTTP 200 coherent success with non-empty userErrors must be rejected across all layers",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_user_errors_1",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_ue_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "userErrors": [
+          {
+            "field": null,
+            "message": "Operation locked by another actor",
+            "code": "CONFLICT"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invalid-coherent-success-with-error",
+      "description": "HTTP 200 coherent success with non-empty error field must be rejected across all layers",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_error_field_1",
+        "operation": "confirm",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "completed",
+        "nextDueAt": null,
+        "providerReferenceId": "CAP-ERR-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "error": "downstream settlement failed"
+      }
+    },
+    {
+      "id": "invalid-coherent-success-with-errors-array",
+      "description": "HTTP 200 coherent success with non-empty errors array must be rejected across all layers",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_errors_arr_1",
+        "operation": "capture",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "settled",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_err_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "errors": [
+          {
+            "message": "ledger append failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invalid-mismatched-operation-id",
+      "description": "HTTP 200 coherent success identifying a different operationId than requested must be rejected",
+      "expectValid": false,
+      "request": {
+        "operationId": "op_requested_1",
+        "resolution": "confirm"
+      },
+      "payload": {
+        "ok": true,
+        "operationId": "op_different_2",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_diff_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-mismatched-resolution",
+      "description": "HTTP 200 coherent success returning a different resolution than requested must be rejected",
+      "expectValid": false,
+      "request": {
+        "operationId": "op_res_mismatch_1",
+        "resolution": "confirm"
+      },
+      "payload": {
+        "ok": true,
+        "operationId": "op_res_mismatch_1",
+        "operation": "confirm",
+        "provider": "stripe",
+        "resolution": "mark_failed",
+        "state": "refused",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "failed",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_res_mm_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-pending-mismatched-operation-id",
+      "description": "HTTP 200 non-resolved response identifying a different operationId than requested must be rejected",
+      "expectValid": false,
+      "request": {
+        "operationId": "op_req_pending_1",
+        "resolution": "confirm"
+      },
+      "payload": {
+        "ok": true,
+        "operationId": "op_other_pending_2",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_pend_diff",
         "resolvedBy": "person:owner",
         "resolvedAt": "2026-01-01T00:00:00.000Z"
       }
