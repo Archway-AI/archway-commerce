@@ -13,7 +13,7 @@ services:
     name: archway-commerce-engine
     runtime: image
     image:
-      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.15
+      url: ghcr.io/archway-ai/archway-commerce:0.1.0-beta.16
     plan: starter
     healthCheckPath: /health
     envVars:
@@ -104,7 +104,7 @@ services:
     name: archway-commerce-admin
     runtime: image
     image:
-      url: ghcr.io/archway-ai/archway-commerce-admin:0.1.0-beta.15
+      url: ghcr.io/archway-ai/archway-commerce-admin:0.1.0-beta.16
     plan: starter
     healthCheckPath: /api/health
     envVars:
@@ -133,7 +133,7 @@ services:
 # Render Blueprints here provision the engine and admin web services. To run the scheduled
 # maintenance and delivery routes listed in vercel.json (email delivery, outbox delivery,
 # checkout/tax sweeps, Stripe reconciliation, store backups), add either:
-#   1. A Render Background Worker using the same engine image (`ghcr.io/archway-ai/archway-commerce:0.1.0-beta.15`)
+#   1. A Render Background Worker using the same engine image (`ghcr.io/archway-ai/archway-commerce:0.1.0-beta.16`)
 #      with dockerCommand `node scripts/docker-cron.ts`, setting `COMMERCE_API_URL` to the engine's
 #      internal or public URL and `CRON_SECRET` to the engine's generated `CRON_SECRET`, or
 #   2. Render Cron Jobs sending authenticated POST requests (`Authorization: Bearer $CRON_SECRET`)

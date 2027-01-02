@@ -3,10 +3,12 @@ import {
   addExternalVideo,
   addMediaUrl,
   commitProductMedia,
+  createMediaCommitQueue,
   featuredIndex,
   isExternalVideoUrl,
   mediaPayload,
   mediaThumbUrl,
+  mergePersistedMediaIds,
   moveMedia,
   posterUrl,
   setMediaAlt,
@@ -14,6 +16,8 @@ import {
   uploadAndAttachMedia,
   uploadProblem,
   type MediaApiCaller,
+  type MediaCommitOutcome,
+  type MediaCommitResolution,
 } from "../../src/lib/media-list.ts";
 import type { AdminApiResult } from "../../src/lib/product-save.ts";
 import type { ProductMediaItem } from "../../src/lib/engine-types.ts";
@@ -260,5 +264,99 @@ describe("product media immediate commit & upload error handling", () => {
     if (outcome.kind === "error") {
       expect(outcome.message).toContain("Could not upload bad.png.");
     }
+  });
+
+  it("serializes rapid add, alt-text edit, and reorder commits in FIFO order without clobbering newer edits", async () => {
+    const queue = createMediaCommitQueue([a]);
+    let uiItems: ProductMediaItem[] = [a];
+    const settled: Array<{ outcome: MediaCommitOutcome; resolution: MediaCommitResolution }> = [];
+    const sentAlts: string[] = [];
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    // 1. Add image 2 with default alt text ("Dirty Title") -> in-flight
+    const afterAdd = [a, { url: b.url, alt: "Dirty Title" }];
+    uiItems = afterAdd;
+    queue.noteLocalChange();
+    const p1 = queue.enqueue(
+      async () => {
+        sentAlts.push(afterAdd[1]!.alt ?? "");
+        await firstGate;
+        const saved = [a, { id: "m-2", url: b.url, alt: "Dirty Title" }];
+        return { kind: "ok", items: saved, savedItems: saved, message: "Saved product media." };
+      },
+      (outcome, resolution) => {
+        settled.push({ outcome, resolution });
+        if (resolution.isLatest) uiItems = outcome.items;
+        else if (outcome.kind === "ok") uiItems = mergePersistedMediaIds(uiItems, outcome.savedItems);
+      },
+      () => {},
+    );
+
+    // 2. User edits alt text before commit #1 returns, then blurs -> queued commit #2
+    const afterAlt = setMediaAlt(uiItems, 1, "Studio back view");
+    uiItems = afterAlt;
+    queue.noteLocalChange();
+    const p2 = queue.enqueue(
+      async () => {
+        sentAlts.push(afterAlt[1]!.alt ?? "");
+        const saved = [a, { id: "m-2", url: b.url, alt: "Studio back view" }];
+        return { kind: "ok", items: saved, savedItems: saved, message: "Saved product media." };
+      },
+      (outcome, resolution) => {
+        settled.push({ outcome, resolution });
+        if (resolution.isLatest) uiItems = outcome.items;
+        else if (outcome.kind === "ok") uiItems = mergePersistedMediaIds(uiItems, outcome.savedItems);
+      },
+      () => {},
+    );
+
+    // Release commit #1 -> must NOT overwrite "Studio back view" or mark latest
+    releaseFirst();
+    await Promise.all([p1, p2]);
+
+    expect(sentAlts).toEqual(["Dirty Title", "Studio back view"]);
+    expect(settled).toHaveLength(2);
+    expect(settled[0]?.resolution).toEqual({ isLatest: false, hasQueued: true });
+    expect(settled[1]?.resolution).toEqual({ isLatest: true, hasQueued: false });
+    expect(uiItems[1]?.alt).toBe("Studio back view");
+    expect(uiItems[1]?.id).toBe("m-2");
+    expect(queue.getSaved()[1]?.alt).toBe("Studio back view");
+  });
+
+  it("preserves an unblurred local alt edit while hydrating persisted ids from an earlier commit", async () => {
+    const queue = createMediaCommitQueue([a]);
+    let uiItems: ProductMediaItem[] = [a, { url: b.url, alt: "Dirty Title" }];
+    let resolutionSeen: MediaCommitResolution | null = null;
+
+    let releaseAdd!: () => void;
+    const addGate = new Promise<void>((resolve) => { releaseAdd = resolve; });
+
+    queue.noteLocalChange();
+    const p1 = queue.enqueue(
+      async () => {
+        await addGate;
+        const saved = [a, { id: "m-2", url: b.url, alt: "Dirty Title" }];
+        return { kind: "ok", items: saved, savedItems: saved, message: "Saved product media." };
+      },
+      (outcome, resolution) => {
+        resolutionSeen = resolution;
+        if (resolution.isLatest) uiItems = outcome.items;
+        else if (outcome.kind === "ok") uiItems = mergePersistedMediaIds(uiItems, outcome.savedItems);
+      },
+      () => {},
+    );
+
+    // User types alt text without blurring yet
+    uiItems = setMediaAlt(uiItems, 1, "In-progress caption");
+    queue.noteLocalChange();
+
+    releaseAdd();
+    await p1;
+
+    expect(resolutionSeen).toEqual({ isLatest: false, hasQueued: false });
+    expect(uiItems[1]).toEqual({ id: "m-2", url: b.url, alt: "In-progress caption" });
+    expect(queue.hasPending()).toBe(false);
   });
 });

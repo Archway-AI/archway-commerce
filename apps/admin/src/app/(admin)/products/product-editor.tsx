@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Image as ImageIcon, MoreHorizontal, Plus, Trash2, X } from "lucide-react";
@@ -20,7 +20,17 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input, Label, Textarea } from "../../../components/ui/input.tsx";
 import { MediaThumb, ProductMedia } from "./product-media.tsx";
 import { ProductActivityDialog } from "./[id]/product-activity-dialog.tsx";
-import { commitProductMedia, mediaKindName, mediaPayload, uploadAndAttachMedia, uploadProblem } from "../../../lib/media-list.ts";
+import {
+  commitProductMedia,
+  createMediaCommitQueue,
+  mediaKindName,
+  mediaPayload,
+  mergePersistedMediaIds,
+  uploadAndAttachMedia,
+  uploadProblem,
+  type MediaCommitOutcome,
+  type MediaCommitResolution,
+} from "../../../lib/media-list.ts";
 import { RichTextEditor } from "../../../components/ui/rich-text-editor.tsx";
 import { SimpleSelect } from "../../../components/ui/select.tsx";
 import { Switch } from "../../../components/ui/switch.tsx";
@@ -461,6 +471,13 @@ export function ProductEditor({
   const [version, setVersion] = useRecordVersion(initial?.version ?? 1);
   const [mediaItems, setMediaItems] = useState<ProductMediaItem[]>(initialMediaList);
   const [savedMediaItems, setSavedMediaItems] = useState<ProductMediaItem[]>(initialMediaList);
+  const mediaQueueRef = useRef<ReturnType<typeof createMediaCommitQueue> | null>(null);
+  function getMediaQueue() {
+    if (!mediaQueueRef.current) {
+      mediaQueueRef.current = createMediaCommitQueue(savedMediaItems);
+    }
+    return mediaQueueRef.current;
+  }
   const [uploading, setUploading] = useState(false);
 
   const [options, setOptions] = useState<OptionDef[]>(startOptions);
@@ -526,8 +543,12 @@ export function ProductEditor({
   }
 
   // ---- Media upload & removal ------------------------------------------------------------------
-  function applyMediaOutcome(outcome: Awaited<ReturnType<typeof commitProductMedia>>) {
-    setMediaItems(outcome.items);
+  function handleMediaChange(next: ProductMediaItem[]) {
+    getMediaQueue().noteLocalChange();
+    setMediaItems(next);
+  }
+
+  function applyMediaOutcome(outcome: MediaCommitOutcome, resolution: MediaCommitResolution) {
     setSavedMediaItems(outcome.savedItems);
     if (outcome.kind === "ok") {
       const validIds = new Set(outcome.savedItems.map((m) => m.id).filter((id): id is string => Boolean(id)));
@@ -536,6 +557,23 @@ export function ProductEditor({
       setRows(prune);
       setSavedRows(prune);
     }
+
+    if (!resolution.isLatest) {
+      if (outcome.kind === "ok") {
+        setMediaItems((prev) => mergePersistedMediaIds(prev, outcome.savedItems));
+        return;
+      }
+      if (resolution.hasQueued) return;
+      setMediaItems(outcome.savedItems);
+      if (outcome.kind === "pending") {
+        setFeedback({ kind: "pending", requestId: outcome.requestId, reason: outcome.reason });
+      } else {
+        setFeedback({ kind: "error", message: outcome.message });
+      }
+      return;
+    }
+
+    setMediaItems(outcome.items);
     if (outcome.kind === "pending") {
       setFeedback({ kind: "pending", requestId: outcome.requestId, reason: outcome.reason });
     } else if (outcome.kind === "error") {
@@ -550,33 +588,42 @@ export function ProductEditor({
     const picked = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = "";
     if (picked.length === 0) return;
+    const queue = getMediaQueue();
+    const currentTitle = f.title;
+    const createBaseline = mediaItems;
     setUploading(true);
     setFeedback(null);
     try {
-      const outcome = await uploadAndAttachMedia({
-        files: picked,
-        savedItems: mode === "edit" ? savedMediaItems : mediaItems,
-        title: f.title,
-        mode,
-        productId: initial?.id,
-        api: callAdminApi,
-        upload: async (file) => {
-          const problem = uploadProblem(file);
-          if (problem) return { ok: false, error: problem };
-          const form = new FormData();
-          form.set("file", file);
-          form.set("alt", f.title || file.name);
-          const res = await fetch("/api/admin/media/upload", { method: "POST", body: form });
-          const json = (await res.json().catch(() => null)) as { url?: string; id?: string; error?: string; mimeType?: string } | null;
-          if (!res.ok || !json?.url) {
-            return { ok: false, error: json?.error ?? `Could not upload ${file.name}.` };
+      await queue.enqueue(
+        async (latestSaved) =>
+          uploadAndAttachMedia({
+            files: picked,
+            savedItems: mode === "edit" ? latestSaved : createBaseline,
+            title: currentTitle,
+            mode,
+            productId: initial?.id,
+            api: callAdminApi,
+            upload: async (file) => {
+              const problem = uploadProblem(file);
+              if (problem) return { ok: false, error: problem };
+              const form = new FormData();
+              form.set("file", file);
+              form.set("alt", currentTitle || file.name);
+              const res = await fetch("/api/admin/media/upload", { method: "POST", body: form });
+              const json = (await res.json().catch(() => null)) as { url?: string; id?: string; error?: string; mimeType?: string } | null;
+              if (!res.ok || !json?.url) {
+                return { ok: false, error: json?.error ?? `Could not upload ${file.name}.` };
+              }
+              return { ok: true, fileId: json.id, url: json.url, mimeType: json.mimeType };
+            },
+          }),
+        (outcome, resolution) => applyMediaOutcome(outcome, resolution),
+        (_latestSaved, resolution) => {
+          if (!resolution.hasQueued) {
+            setFeedback({ kind: "error", message: "Could not upload media. Check your connection and try again." });
           }
-          return { ok: true, fileId: json.id, url: json.url, mimeType: json.mimeType };
         },
-      });
-      applyMediaOutcome(outcome);
-    } catch {
-      setFeedback({ kind: "error", message: "Could not upload media. Check your connection and try again." });
+      );
     } finally {
       setUploading(false);
     }
@@ -584,20 +631,30 @@ export function ProductEditor({
 
   /** An add, move, removal or caption: a saved product saves its list now; a new product sends it with the first save. */
   async function commitMedia(list: ProductMediaItem[]) {
+    const queue = getMediaQueue();
     if (mode !== "edit" || !initial?.id) {
+      queue.setSaved(list);
       setSavedMediaItems(list);
       return;
     }
-    if (JSON.stringify(mediaPayload(list, f.title)) === JSON.stringify(mediaPayload(savedMediaItems, f.title))) {
-      return;
-    }
+    const productId = initial.id;
+    const currentTitle = f.title;
     setFeedback(null);
-    try {
-      applyMediaOutcome(await commitProductMedia(callAdminApi, initial.id, list, savedMediaItems, f.title));
-    } catch {
-      setMediaItems(savedMediaItems);
-      setFeedback({ kind: "error", message: "Could not confirm media changes. Check your connection and reload this product." });
-    }
+    await queue.enqueue(
+      async (latestSaved) => {
+        if (JSON.stringify(mediaPayload(list, currentTitle)) === JSON.stringify(mediaPayload(latestSaved, currentTitle))) {
+          return null;
+        }
+        return commitProductMedia(callAdminApi, productId, list, latestSaved, currentTitle);
+      },
+      (outcome, resolution) => applyMediaOutcome(outcome, resolution),
+      (latestSaved, resolution) => {
+        if (!resolution.hasQueued) {
+          setMediaItems(latestSaved);
+          setFeedback({ kind: "error", message: "Could not confirm media changes. Check your connection and reload this product." });
+        }
+      },
+    );
   }
 
   // ---- Option & Variant Grid Editor ------------------------------------------------------------
@@ -683,7 +740,10 @@ export function ProductEditor({
     setOptions(savedOptions);
     setRows(savedRows);
     setCollectionIds(savedCollectionIds);
-    setMediaItems(savedMediaItems);
+    const queue = getMediaQueue();
+    if (!queue.hasPending()) {
+      setMediaItems(queue.getSaved());
+    }
     setCheckedKeys(new Set());
     setBulkField(null);
   }
@@ -948,7 +1008,7 @@ export function ProductEditor({
               uploading={uploading}
               saveMode={mode === "edit" ? "immediate" : "deferred"}
               onFiles={(e) => void handleFileSelect(e)}
-              onChange={setMediaItems}
+              onChange={handleMediaChange}
               onCommit={(list) => void commitMedia(list)}
               onError={(message) => setFeedback({ kind: "error", message })}
             />
