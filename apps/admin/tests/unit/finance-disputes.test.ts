@@ -62,6 +62,11 @@ describe("Finance disputes", () => {
     for (const text of ["Adyen", "Stripe", "dp_1", "8826123456789012"]) expect(list).toContain(`>${text}<`);
     await detail(disputes[0]!);
     expect(financeRead).toHaveBeenLastCalledWith(expect.anything(), `disputes/${encodeURIComponent(dispute.id)}`);
+
+    // Next.js passes dynamic route segments with encoded slashes still percent-encoded; the page must not double-encode them.
+    vi.mocked(financeRead).mockResolvedValueOnce({ kind: "ok", data: { dispute: disputes[0]! } });
+    await DisputePage({ params: Promise.resolve({ disputeId: encodeURIComponent(dispute.id) }) });
+    expect(financeRead).toHaveBeenLastCalledWith(expect.anything(), `disputes/${encodeURIComponent(dispute.id)}`);
   });
 
   it.each(["adyen", "braintree", "paypal"] as const)("shows the enabled %s form", async paymentProvider => {

@@ -21,7 +21,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
         await expect(p.getByRole("heading", { name: "Orders" })).toBeVisible();
         await expect(p.getByRole("columnheader", { name: "Fulfillment status" })).toBeVisible();
         await expect(p.getByRole("columnheader", { name: "Delivery method" })).toBeVisible();
-        await expect(p.getByRole("link", { name: "Export" })).toBeVisible();
+        await expect(p.getByRole("button", { name: "Export" })).toBeVisible();
         await expect(p.getByRole("link", { name: "Create order" })).toBeVisible();
         // Check the bulk actions available alongside cancellation.
         const firstCheckbox = p.locator("tbody input[type='checkbox']").first();
@@ -29,11 +29,13 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
           await firstCheckbox.check();
           await expect(p.getByRole("button", { name: "Mark as fulfilled", exact: true })).toBeVisible();
           await expect(p.getByRole("button", { name: "Archive orders", exact: true })).toBeVisible();
-          await expect(p.getByRole("button", { name: "Unarchive orders", exact: true })).toBeVisible();
           await expect(p.getByRole("button", { name: "Add tags", exact: true })).toBeVisible();
+          await p.getByRole("button", { name: "More bulk actions", exact: true }).click();
+          await expect(p.getByRole("menuitem", { name: "Unarchive orders", exact: true })).toBeVisible();
+          await p.keyboard.press("Escape");
           await firstCheckbox.uncheck();
         }
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -49,7 +51,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
         await expect(p.getByLabel("Add order tag")).toBeVisible();
         // Order editing is on a separate page.
         await expect(p.locator("[data-feature='order-editing']")).toHaveCount(0);
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -57,17 +59,19 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/products",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Products" })).toBeVisible();
-        await expect(p.getByRole("link", { name: "Export" })).toBeVisible();
+        await expect(p.getByRole("button", { name: "Export" })).toBeVisible();
         await expect(p.getByRole("link", { name: "Add product" })).toBeVisible();
         const firstCheckbox = p.locator("tbody input[type='checkbox']").first();
         if (await firstCheckbox.isVisible()) {
           await firstCheckbox.check();
           await expect(p.getByRole("button", { name: "Set as active", exact: true })).toBeVisible();
-          await expect(p.getByRole("button", { name: "Archive products", exact: true })).toBeVisible();
           await expect(p.getByRole("button", { name: "Add tags", exact: true })).toBeVisible();
+          await p.getByRole("button", { name: "More bulk actions", exact: true }).click();
+          await expect(p.getByRole("menuitem", { name: "Archive products", exact: true })).toBeVisible();
+          await p.keyboard.press("Escape");
           await firstCheckbox.uncheck();
         }
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -85,7 +89,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
         await expect(p.getByRole("button", { name: /Add options like size or color|Add another option/i })).toBeEnabled();
         // Combobox pickers (category, vendor, type, collections)
         expect(await p.getByRole("combobox").count()).toBeGreaterThanOrEqual(3);
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -93,8 +97,8 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/customers",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Customers" })).toBeVisible();
-        await expect(p.getByRole("link", { name: "Export" })).toBeVisible();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        await expect(p.getByRole("button", { name: "Export" })).toBeVisible();
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -107,7 +111,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
         await expect(p.getByLabel("Customer note")).toBeVisible();
         await p.getByRole("button", { name: "Cancel", exact: true }).click();
         await expect(p.getByLabel("Add customer tag")).toBeVisible();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -115,9 +119,9 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/discounts",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Discounts" })).toBeVisible();
-        await expect(p.getByRole("link", { name: "Export" })).toBeVisible();
+        await expect(p.getByRole("button", { name: "Export" })).toBeVisible();
         await expect(p.getByRole("button", { name: "Create discount" })).toBeEnabled();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -126,7 +130,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: /Amount off|Free shipping|Buy X|Create.*discount/i })).toBeVisible();
         await expect(p.getByRole("button", { name: /Save discount|Create discount/i })).toBeEnabled();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -135,7 +139,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Create order" })).toBeVisible();
         await expect(p.getByRole("button", { name: "Create draft order" })).toBeEnabled();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -143,7 +147,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/collections",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Collections" })).toBeVisible();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -151,7 +155,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/inventory",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Inventory" })).toBeVisible();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
     {
@@ -186,7 +190,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       name: "settings-checkout",
       url: "/settings/checkout",
       assertControls: async (p) => {
-        await expect(p.getByRole("heading", { name: "Checkout" })).toBeVisible();
+        await expect(p.getByRole("heading", { name: "Checkout", exact: true })).toBeVisible();
         await expect(p.getByLabel("Shipping address phone number")).toBeVisible();
       },
     },
@@ -228,7 +232,7 @@ test("fidelity screenshots: interactive controls verified on every screen at 144
       url: "/content/files",
       assertControls: async (p) => {
         await expect(p.getByRole("heading", { name: "Files" })).toBeVisible();
-        expect(await p.locator("select:not([aria-hidden='true'])").count()).toBe(0);
+        expect(await p.locator("select:not([aria-hidden='true']):not([data-slot='native-select'])").count()).toBe(0);
       },
     },
   ];

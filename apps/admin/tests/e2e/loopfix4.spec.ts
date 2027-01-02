@@ -58,12 +58,13 @@ async function openRefund(page: Page, orderId: string, amount: string) {
   await fillRefund(page, amount);
 }
 async function fillRefund(page: Page, amount: string) {
-  await page.getByLabel("Reason for refund").fill("Return");
-  await page.getByRole("textbox", { name: /^Refund amount/ }).fill(amount);
+  const main = page.getByRole("main");
+  await main.getByLabel("Reason for refund").fill("Return");
+  await main.getByRole("textbox", { name: /^Refund amount/ }).fill(amount);
 }
 /** Presses "Refund $<amount>" and confirms it in the dialog. */
 async function sendRefund(page: Page) {
-  await page.locator('button[data-archway-action="cm.payment.refund"]').click();
+  await page.getByRole("main").locator('button[data-archway-action="cm.payment.refund"]').click();
   await page.getByRole("dialog").getByRole("button", { name: /^Refund \$/ }).click();
 }
 /** A refund the engine confirmed takes the page back to the order. */
@@ -185,8 +186,9 @@ test.describe("an unknown outcome belongs to the order, not to the dialog (findi
   test("F2c Cancel and Return keep their key across close and reopen too", async ({ page, request }) => {
     const fx = loadFixture();
     await signIn(page, fx.keys.owner);
+    // Cancel uses "late" (not yet applied on engine): once an order is cancelled on the engine, the page hides the Cancel panel by design.
     const cancelled = await freshPaidOrder(request, fx, 1);
-    const cancelKeys = await interceptFirst(page, `**/api/admin/orders/${cancelled.id}/cancel`, "fwd");
+    const cancelKeys = await interceptFirst(page, `**/api/admin/orders/${cancelled.id}/cancel`, "late");
     await page.goto(`/orders/${cancelled.id}#cancel`);
     let dialog = page.getByRole("dialog");
     await dialog.locator('button[data-archway-action="cm.order.cancel"]').click();
@@ -194,24 +196,36 @@ test.describe("an unknown outcome belongs to the order, not to the dialog (findi
     await closeAndReopen(page, "cancel");
     dialog = page.getByRole("dialog");
     await expect.soft(dialog.getByTestId("outcome-unknown")).toBeVisible({ timeout: 3000 });
+    const secondCancel = page.waitForResponse((r) => r.url().includes(`/orders/${cancelled.id}/cancel`) && r.request().method() === "POST");
     await dialog.locator('button[data-archway-action="cm.order.cancel"]').click();
+    expect((await secondCancel).status()).toBe(200);
     await expect.poll(() => cancelKeys.keys.length).toBe(2);
     expect.soft(sameKey(cancelKeys.keys), `Cancel sent one key: ${cancelKeys.keys.map((k) => k.slice(-8))}`).toBe(true);
+    await landLate(page, cancelKeys);
+    const afterCancel = (await engine(request, fx.keys.owner, fx.orgId, "get", `/orders/${cancelled.id}`)).json.order;
+    expect(afterCancel.status).toBe("cancelled");
 
+    // Return lives on its own page (/orders/:id/return): leave to the order and open Return again, as Refund does.
     const returned = await freshPaidOrder(request, fx, 1);
     const returnKeys = await interceptFirst(page, `**/api/admin/orders/${returned.number}/returns`, "fwd");
-    await page.goto(`/orders/${returned.id}#return`);
-    dialog = page.getByRole("dialog");
-    await dialog.getByLabel(/^Return quantity for/).fill("1");
-    await dialog.locator('button[data-archway-action="cm.return.request"]').click();
-    await expect(dialog.getByTestId("outcome-unknown")).toBeVisible();
-    await closeAndReopen(page, "return");
-    dialog = page.getByRole("dialog");
-    await expect.soft(dialog.getByTestId("outcome-unknown")).toBeVisible({ timeout: 3000 });
-    await dialog.getByLabel(/^Return quantity for/).fill("1");
-    await dialog.locator('button[data-archway-action="cm.return.request"]').click();
+    await page.goto(`/orders/${returned.id}/return`);
+    const main = page.getByRole("main");
+    await main.getByRole("checkbox", { name: /^Return / }).click();
+    await main.locator('button[data-archway-action="cm.return.request"]').click();
+    await expect(main.getByTestId("outcome-unknown")).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    await page.getByRole("banner").getByRole("link", { name: `#${returned.number}` }).click();
+    await expect(page).toHaveURL(new RegExp(`/orders/${returned.id}$`));
+    await page.goto(`/orders/${returned.id}/return`);
+    await expect.soft(main.getByTestId("outcome-unknown")).toBeVisible({ timeout: 3000 });
+    await main.getByRole("checkbox", { name: /^Return / }).click();
+    const secondReturn = page.waitForResponse((r) => r.url().includes(`/orders/${returned.number}/returns`) && r.request().method() === "POST");
+    await main.locator('button[data-archway-action="cm.return.request"]').click();
+    expect((await secondReturn).status()).toBeLessThan(300);
     await expect.poll(() => returnKeys.keys.length).toBe(2);
     expect.soft(sameKey(returnKeys.keys), `Return sent one key: ${returnKeys.keys.map((k) => k.slice(-8))}`).toBe(true);
+    const orderReturns = ((await engine(request, fx.keys.owner, fx.orgId, "get", `/orders/${returned.id}`)).json.returns ?? []) as unknown[];
+    expect(orderReturns.length, "return rows the engine holds").toBe(1);
   });
 
   test("F3 a page reload after a lost Archive request still holds the key, and says so", async ({ page, request }) => {
@@ -241,9 +255,10 @@ test.describe("a refund the engine has not settled is shown, and taken off what 
     await setRefundStatus(request, "pending");
     try {
       await openRefund(page, order.id, "12.00");
-      await expect(page.getByText("$45.00 available for refund")).toBeVisible();
+      await expect(page.getByRole("main").getByText("$45.00 available for refund")).toBeVisible();
       await sendRefund(page);
-      await backOnOrder(page, order.id);
+      // A refund still pending at the provider stays on the refund page with its recovery panel instead of redirecting away.
+      await expect(page.getByRole("region", { name: "Pending provider refund" })).toBeVisible();
     } finally {
       await setRefundStatus(request, "succeeded");
     }
@@ -252,10 +267,10 @@ test.describe("a refund the engine has not settled is shown, and taken off what 
     // Another tab (another device, in effect: its own sessionStorage) opens the order.
     const tab2 = await context.newPage();
     await tab2.goto(`/orders/${order.id}`);
-    await expect(tab2.getByTestId("refund-pending")).toContainText("$12.00");
+    await expect(tab2.getByRole("main").getByTestId("refund-pending")).toContainText("$12.00");
     // The Refund page names no settling refund itself; the order page's "Refund pending" row above is where the merchant sees it.
     await tab2.goto(`/orders/${order.id}/refund`);
-    await expect(tab2.getByText("$33.00 available for refund")).toBeVisible();
+    await expect(tab2.getByRole("main").getByText("$33.00 available for refund")).toBeVisible();
   });
 });
 
@@ -268,11 +283,12 @@ test.describe("the edit commit (finding 5)", () => {
     page.on("pageerror", (e) => errors.push(e.message));
     const seen = await interceptFirst(page, "**/api/admin/edit-sessions/*/commit", "fwd");
     await page.goto(`/orders/${order.id}/edit`);
-    await expect(page.getByText("New total")).toBeVisible();
-    await page.getByLabel("Add a product").fill("Tee");
-    await page.getByRole("button", { name: /Heavyweight Cotton Tee/ }).first().click();
-    await expect(page.getByText("Amount to collect")).toBeVisible();
-    await page.getByRole("button", { name: "Update order" }).click();
+    const main = page.getByRole("main");
+    await expect(main.getByText("New total")).toBeVisible();
+    await main.getByLabel("Add a product").fill("Tee");
+    await main.getByRole("button", { name: /Heavyweight Cotton Tee/ }).first().click();
+    await expect(main.getByText("Amount to collect")).toBeVisible();
+    await main.getByRole("button", { name: "Update order" }).click();
     await expect.soft(page.getByTestId("outcome-unknown")).toContainText(/could not confirm whether the order update went through/, { timeout: 3000 });
     // The next click sends the same request. The engine looks the key up before it reads the edit's terms (LOOPFIX5 FU1), so it recognises the retry of a
     // commit that already ran and answers with that commit: the page moves on to the edited order, with no conflict to explain.
