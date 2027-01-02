@@ -290,6 +290,7 @@ describe("Settings > Payments and the payment-provider page per provider", () =>
     const s = await makeShop();
     const stripeResponse = (connected: boolean) => ({
       experimentalAdaptersEnabled: false,
+      shopCountry: "US",
       provider: { name: "Stripe", connected, mode: connected ? "test" : null, livePaymentsAllowed: false, usable: connected, problems: [] },
       methods: [
         { id: "stripe", name: "Cards and wallets through Stripe", enabled: connected, detail: "Stripe shows the methods your Stripe account turns on." },

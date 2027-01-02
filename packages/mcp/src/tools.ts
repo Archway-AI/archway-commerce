@@ -98,19 +98,30 @@ function uncertainWrite(
 }
 
 export type WriteRequestContext = {
+  idOrNumber?: string | null;
   scheduleId?: string | null;
   operationId?: string | null;
   resolution?: string | null;
 };
 
+function nonEmptyOrderRefParam(value: unknown): string | null {
+  const s = nonEmptyString(value);
+  if (s !== null) return s;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return null;
+}
+
 function extractRequestContext(input: unknown): WriteRequestContext | undefined {
   if (!isPlainObject(input)) return undefined;
   const body = isPlainObject(input.body) ? input.body : null;
+  const idOrNumber = nonEmptyOrderRefParam(input.idOrNumber)
+    ?? nonEmptyOrderRefParam(input.orderId)
+    ?? (body ? (nonEmptyOrderRefParam(body.idOrNumber) ?? nonEmptyOrderRefParam(body.orderId)) : null);
   const scheduleId = nonEmptyString(input.scheduleId) ?? (body ? nonEmptyString(body.scheduleId) : null);
   const operationId = nonEmptyString(input.operationId) ?? (body ? nonEmptyString(body.operationId) : null);
   const resolution = nonEmptyString(input.resolution) ?? (body ? nonEmptyString(body.resolution) : null);
-  if (!scheduleId && !operationId && !resolution) return undefined;
-  return { scheduleId, operationId, resolution };
+  if (!idOrNumber && !scheduleId && !operationId && !resolution) return undefined;
+  return { idOrNumber, scheduleId, operationId, resolution };
 }
 
 function writeTool(engine: Engine, w: OperatorManifest["writes"][number]): Tool {
@@ -293,21 +304,19 @@ const BINDABLE_REFUND_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = O
 const MARK_FAILED_ONLY_RECON_RESOLUTIONS: readonly ReconciliationResolution[] = Object.freeze(["mark_failed"]);
 
 function allowedResolutionsForReconciliation(provider: string, operation: string): readonly ReconciliationResolution[] {
-  const normalizedProvider = provider.trim().toLowerCase();
-  const normalizedOperation = operation.trim();
-  if (!KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider) || !normalizedOperation) {
+  if (!KNOWN_RECONCILIATION_PROVIDERS.has(provider) || !operation) {
     return EMPTY_RECON_RESOLUTIONS;
   }
-  if (normalizedOperation === "external_refund") {
-    return RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+  if (operation === "external_refund") {
+    return RECON_BIND_CANDIDATE_PROVIDERS.has(provider)
       ? CONFIRM_AND_FAIL_RECON_RESOLUTIONS
       : EMPTY_RECON_RESOLUTIONS;
   }
-  switch (normalizedOperation) {
+  switch (operation) {
     case "confirm":
       return CHECKOUT_CONFIRM_RECON_RESOLUTIONS;
     case "refund":
-      return RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider)
+      return RECON_BIND_CANDIDATE_PROVIDERS.has(provider)
         ? BINDABLE_REFUND_RECON_RESOLUTIONS
         : MARK_FAILED_ONLY_RECON_RESOLUTIONS;
     case "refund_poll":
@@ -409,11 +418,10 @@ function isAllowedResolvedProviderStatus(
     return false;
   }
   if (operation !== undefined && operation !== null) {
-    const op = operation.trim();
-    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, operation)) {
       return false;
     }
-    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution];
+    const opAllowlist = RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation][resolution];
     return Boolean(opAllowlist && opAllowlist.has(normalizedProviderStatus));
   }
   return true;
@@ -450,6 +458,32 @@ const SUCCESS_PAYLOAD_KEYS = new Set([
   "preference", "report", "plan", "rules", "items", "rows", "nodes", "edges", "changes",
   "code", "codes", "line", "lines", "address", "addresses", "handle", "title",
 ]);
+
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const m = ISO_TIMESTAMP_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
+function isCanonicalNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value === value.trim();
+}
 
 function lowerString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
@@ -710,32 +744,33 @@ function reconciliationContradictions(fields: {
   checkoutReleased: boolean | undefined;
 }): string[] {
   const { resolved, resolutionStatus, resolution, operation, provider, state, providerStatus, nextDueAt, checkoutReleased } = fields;
-  const hasNextDueAt = typeof nextDueAt === "string" && nextDueAt.trim().length > 0;
+  const hasValidNextDueAt = isValidIsoTimestamp(nextDueAt);
   const contradictions: string[] = [];
-  const normalizedProvider =
-    provider === undefined || provider === null ? null : provider.trim().toLowerCase();
-  if (normalizedProvider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)) {
+  if (nextDueAt !== null && nextDueAt !== undefined && !hasValidNextDueAt) {
+    contradictions.push(`invalid nextDueAt=${String(nextDueAt)}`);
+  }
+  if (provider !== undefined && provider !== null && !KNOWN_RECONCILIATION_PROVIDERS.has(provider)) {
     contradictions.push(`unknown provider=${provider}`);
   }
   if (
     resolution === "bind_candidate"
-    && (normalizedProvider === null || !RECON_BIND_CANDIDATE_PROVIDERS.has(normalizedProvider))
+    && (provider === undefined || provider === null || !RECON_BIND_CANDIDATE_PROVIDERS.has(provider))
   ) {
     contradictions.push(`bind_candidate is only allowed for paypal/braintree (got provider=${provider ?? "missing"})`);
   }
   if (operation !== undefined && operation !== null) {
-    const op = operation.trim();
-    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, op)) {
-      contradictions.push(`unknown operation=${op}`);
+    if (!Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, operation)) {
+      contradictions.push(`unknown operation=${operation}`);
     } else if (resolution !== null && isReconciliationResolution(resolution)) {
-      if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[op][resolution]) {
-        contradictions.push(`resolution=${resolution} is not allowed for operation=${op}`);
+      if (!RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION[operation][resolution]) {
+        contradictions.push(`resolution=${resolution} is not allowed for operation=${operation}`);
       } else if (
-        normalizedProvider !== null
-        && KNOWN_RECONCILIATION_PROVIDERS.has(normalizedProvider)
-        && !allowedResolutionsForReconciliation(normalizedProvider, op).includes(resolution)
+        provider !== undefined
+        && provider !== null
+        && KNOWN_RECONCILIATION_PROVIDERS.has(provider)
+        && !allowedResolutionsForReconciliation(provider, operation).includes(resolution)
       ) {
-        contradictions.push(`resolution=${resolution} is not allowed for provider=${normalizedProvider} operation=${op}`);
+        contradictions.push(`resolution=${resolution} is not allowed for provider=${provider} operation=${operation}`);
       }
     }
   }
@@ -775,16 +810,16 @@ function reconciliationContradictions(fields: {
         if (state !== "reconciling") {
           contradictions.push(`resolutionStatus=${resolutionStatus} requires state=reconciling (got ${state ?? "missing"})`);
         }
-        if (!hasNextDueAt) {
-          contradictions.push(`resolutionStatus=${resolutionStatus} requires non-null nextDueAt`);
+        if (!hasValidNextDueAt) {
+          contradictions.push(`resolutionStatus=${resolutionStatus} requires valid ISO nextDueAt`);
         }
         break;
       case "checkout_release_pending":
         if (state !== "reconciling") {
           contradictions.push(`resolutionStatus=checkout_release_pending requires state=reconciling (got ${state ?? "missing"})`);
         }
-        if (!hasNextDueAt) {
-          contradictions.push("resolutionStatus=checkout_release_pending requires non-null nextDueAt");
+        if (!hasValidNextDueAt) {
+          contradictions.push("resolutionStatus=checkout_release_pending requires valid ISO nextDueAt");
         }
         if (checkoutReleased !== false) {
           contradictions.push("resolutionStatus=checkout_release_pending requires checkoutReleased=false");
@@ -801,8 +836,8 @@ function reconciliationContradictions(fields: {
       case "local_settlement_pending":
         if (state !== "reconciling" && state !== "needs_manual_resolution") {
           contradictions.push(`resolutionStatus=local_settlement_pending requires state=reconciling|needs_manual_resolution (got ${state ?? "missing"})`);
-        } else if (state === "reconciling" && !hasNextDueAt) {
-          contradictions.push("resolutionStatus=local_settlement_pending with state=reconciling requires non-null nextDueAt");
+        } else if (state === "reconciling" && !hasValidNextDueAt) {
+          contradictions.push("resolutionStatus=local_settlement_pending with state=reconciling requires valid ISO nextDueAt");
         } else if (state === "needs_manual_resolution" && nextDueAt !== null) {
           contradictions.push(`resolutionStatus=local_settlement_pending with state=needs_manual_resolution requires nextDueAt=null (got ${String(nextDueAt)})`);
         }
@@ -813,6 +848,77 @@ function reconciliationContradictions(fields: {
   }
   return contradictions;
 }
+
+const RECON_FAILURE_STATUS_OR_OUTCOME: ReadonlySet<string> = new Set([
+  "failed",
+  "error",
+  "refused",
+  "declined",
+  "rejected",
+  "denied",
+  "cancelled",
+  "canceled",
+  "expired",
+  "provider_failed",
+  "payment_failed",
+  "settlement_declined",
+  "processor_declined",
+  "gateway_rejected",
+  "authorization_expired",
+]);
+
+const RECON_CONTRADICTORY_STATUS_OR_OUTCOME: ReadonlySet<string> = new Set([
+  "pending",
+  "processing",
+  "unknown",
+  "uncertain",
+  "requires_action",
+  "requires_confirmation",
+  "requires_capture",
+  "requires_payment_method",
+  "requires_review",
+  "pending_approval",
+  "needs_approval",
+  "approved",
+  "reconciling",
+  "needs_manual_resolution",
+  "queued",
+  "in_progress",
+  "submitted",
+  "submitted_for_settlement",
+  "settling",
+  "settlement_pending",
+  "pending_settlement",
+  "pending_provider",
+  "ownership_bound_pending",
+  "provider_pending",
+  "local_settlement_pending",
+  "checkout_release_pending",
+  "action",
+  "authorizing",
+  "open",
+  "due",
+  "unpaid",
+  "overdue",
+]);
+
+const RECON_POSITIVE_STATUS_OR_OUTCOME: ReadonlySet<string> = new Set([
+  "resolved",
+  "confirmed",
+  "applied",
+  "succeeded",
+  "paid",
+  "completed",
+  "settled",
+  "captured",
+]);
+
+const RECON_APPROVAL_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "pending_approval",
+  "needs_approval",
+  "required",
+]);
 
 function isNonEmptyEnvelopeErrorValue(value: unknown): boolean {
   if (value === undefined || value === null || value === false) return false;
@@ -853,62 +959,166 @@ function hasReconciliationEnvelopeError(rec: Record<string, unknown>): boolean {
   return walk(rec, 0);
 }
 
+function inspectReconciliationEnvelope(rec: Record<string, unknown>): "none" | "envelope_error" | "contradiction" {
+  const visited = new WeakSet<object>();
+  let sawEnvelopeError = false;
+  let sawContradiction = false;
+  const rootResolved = rec.resolved === true;
+  const rootUnresolved = rec.resolved === false;
+
+  const walk = (value: unknown, depth: number): void => {
+    if (sawEnvelopeError || depth > 5 || value === null || typeof value !== "object") return;
+    if (visited.has(value)) return;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        walk(item, depth + 1);
+        if (sawEnvelopeError) return;
+      }
+      return;
+    }
+    const obj = value as Record<string, unknown>;
+    if (
+      obj.ok === false
+      || obj.success === false
+      || obj.applied === false
+      || obj.failed === true
+      || obj.refused === true
+      || obj.declined === true
+      || obj.rejected === true
+      || isNonEmptyEnvelopeErrorValue(obj.error)
+      || hasEnvelopeErrorList(obj.errors)
+      || hasEnvelopeErrorList(obj.userErrors)
+      || isNonEmptyEnvelopeErrorValue(obj.errorMessage)
+      || isNonEmptyEnvelopeErrorValue(obj.failureReason)
+    ) {
+      sawEnvelopeError = true;
+      return;
+    }
+    if (
+      obj.unknown === true
+      || obj.uncertain === true
+      || obj.requiresApproval === true
+      || obj.approvalRequired === true
+      || (typeof obj.approvalId === "string" && obj.approvalId.trim().length > 0)
+      || ((rootResolved || obj.resolved === true) && obj.pending === true)
+      || (rootResolved && obj.resolved === false)
+      || (rootUnresolved && obj.resolved === true)
+    ) {
+      sawContradiction = true;
+    }
+    if (isPlainObject(obj.approval)) {
+      const appr = obj.approval;
+      const apprStatus = typeof appr.status === "string" ? appr.status.trim().toLowerCase() : null;
+      if (
+        (typeof appr.id === "string" && appr.id.trim().length > 0)
+        || (typeof appr.approvalId === "string" && appr.approvalId.trim().length > 0)
+        || appr.required === true
+        || appr.approvalRequired === true
+        || appr.requiresApproval === true
+        || (apprStatus !== null && RECON_APPROVAL_PENDING_STATUSES.has(apprStatus))
+      ) {
+        sawContradiction = true;
+      }
+    }
+    for (const key of ["status", "outcome"] as const) {
+      if (!(key in obj) || obj[key] === undefined || obj[key] === null) continue;
+      const raw = obj[key];
+      if (typeof raw === "string") {
+        const norm = raw.trim().toLowerCase();
+        if (RECON_FAILURE_STATUS_OR_OUTCOME.has(norm)) {
+          sawEnvelopeError = true;
+          return;
+        }
+        if (
+          RECON_CONTRADICTORY_STATUS_OR_OUTCOME.has(norm)
+          || (rootUnresolved && RECON_POSITIVE_STATUS_OR_OUTCOME.has(norm))
+        ) {
+          sawContradiction = true;
+        }
+      } else if (key === "status" && typeof raw === "number") {
+        if (raw >= 400 && raw < 500 && raw !== 408) {
+          sawEnvelopeError = true;
+          return;
+        }
+        if (raw >= 500 || raw === 408 || raw === 202 || raw < 200 || raw >= 300) {
+          sawContradiction = true;
+        }
+      }
+    }
+    for (const child of Object.values(obj)) {
+      if (child !== null && typeof child === "object") {
+        walk(child, depth + 1);
+        if (sawEnvelopeError) return;
+      }
+    }
+  };
+
+  walk(rec, 0);
+  if (sawEnvelopeError) return "envelope_error";
+  if (sawContradiction) return "contradiction";
+  return "none";
+}
+
 function classifyReconciliationWire(
   body: Record<string, unknown>,
   requestContext?: WriteRequestContext,
 ): ReconciliationWireClassification {
-  const containers = wrapperObjectsOf(body);
-  const target = containers.find(
-    (c) => "resolutionStatus" in c || "resolved" in c || "operationId" in c || "resolution" in c,
-  ) ?? body;
-
-  if (hasReconciliationEnvelopeError(body)) {
+  const envelope = inspectReconciliationEnvelope(body);
+  if (envelope === "envelope_error") {
     return { kind: "refused", reason: "reconciliation response contains error" };
+  }
+  if (envelope === "contradiction") {
+    return {
+      kind: "invalid",
+      contradictory: true,
+      reason: "contradictory reconciliation response (contradictory execution flag, approval metadata, or status/outcome)",
+    };
   }
 
   const missingOrInvalid: string[] = [];
-  if (target.ok !== true) missingOrInvalid.push("ok=true");
-  const operationId = nonEmptyString(target.operationId);
+  if (body.ok !== true) missingOrInvalid.push("ok=true");
+  const operationId = isCanonicalNonEmptyString(body.operationId) ? body.operationId : null;
   if (!operationId) missingOrInvalid.push("operationId");
-  const resolution = typeof target.resolution === "string" ? target.resolution : null;
+  const resolution = typeof body.resolution === "string" ? body.resolution : null;
   if (!resolution || !isReconciliationResolution(resolution)) {
     missingOrInvalid.push(`resolution=${resolution ?? "missing"}`);
   }
-  const state = typeof target.state === "string" ? target.state : null;
-  const nonTerminalResolvedState = target.resolved === true && state !== null && RECONCILIATION_NON_TERMINAL_STATES.has(state);
+  const state = typeof body.state === "string" ? body.state : null;
+  const nonTerminalResolvedState = body.resolved === true && state !== null && RECONCILIATION_NON_TERMINAL_STATES.has(state);
   if (!nonTerminalResolvedState && (!state || !RECONCILIATION_RESULT_STATES.has(state))) {
     missingOrInvalid.push(`state=${state ?? "missing"}`);
   }
-  const resolutionStatus = typeof target.resolutionStatus === "string" ? target.resolutionStatus : null;
+  const resolutionStatus = typeof body.resolutionStatus === "string" ? body.resolutionStatus : null;
   if (!resolutionStatus || !RECONCILIATION_RESOLUTION_STATUSES.has(resolutionStatus)) {
     missingOrInvalid.push(`resolutionStatus=${resolutionStatus ?? "missing"}`);
   }
-  if (typeof target.resolved !== "boolean") missingOrInvalid.push("resolved (boolean)");
-  if (!("providerStatus" in target) || (target.providerStatus !== null && !nonEmptyString(target.providerStatus))) {
+  if (typeof body.resolved !== "boolean") missingOrInvalid.push("resolved (boolean)");
+  if (!("providerStatus" in body) || (body.providerStatus !== null && !isCanonicalNonEmptyString(body.providerStatus))) {
     missingOrInvalid.push("providerStatus");
   }
-  if (!("nextDueAt" in target) || (target.nextDueAt !== null && !nonEmptyString(target.nextDueAt))) {
+  if (!("nextDueAt" in body) || (body.nextDueAt !== null && !isValidIsoTimestamp(body.nextDueAt))) {
     missingOrInvalid.push("nextDueAt");
   }
-  if ("checkoutReleased" in target && target.checkoutReleased !== undefined && typeof target.checkoutReleased !== "boolean") {
+  if ("checkoutReleased" in body && body.checkoutReleased !== undefined && typeof body.checkoutReleased !== "boolean") {
     missingOrInvalid.push("checkoutReleased");
   }
-  if ("operation" in target && target.operation !== undefined && (typeof target.operation !== "string" || !target.operation.trim())) {
+  if ("operation" in body && body.operation !== undefined && (typeof body.operation !== "string" || !Object.hasOwn(RESOLVED_PROVIDER_STATUS_ALLOWLIST_BY_OPERATION, body.operation))) {
     missingOrInvalid.push("operation");
   }
-  if ("provider" in target && target.provider !== undefined && !nonEmptyString(target.provider)) {
+  if ("provider" in body && body.provider !== undefined && (typeof body.provider !== "string" || !KNOWN_RECONCILIATION_PROVIDERS.has(body.provider))) {
     missingOrInvalid.push("provider");
   }
   if (missingOrInvalid.length > 0) {
     return { kind: "invalid", contradictory: false, reason: `invalid reconciliation response (${missingOrInvalid.join(", ")})` };
   }
 
-  const resolved = target.resolved as boolean;
-  const providerStatus = lowerString(target.providerStatus);
-  const nextDueAt = target.nextDueAt as string | null;
-  const checkoutReleased = target.checkoutReleased as boolean | undefined;
-  const operation = typeof target.operation === "string" ? target.operation : null;
-  const provider = lowerString(target.provider);
+  const resolved = body.resolved as boolean;
+  const providerStatus = body.providerStatus === null ? null : (body.providerStatus as string).toLowerCase();
+  const nextDueAt = body.nextDueAt as string | null;
+  const checkoutReleased = body.checkoutReleased as boolean | undefined;
+  const operation = typeof body.operation === "string" ? body.operation : null;
+  const provider = typeof body.provider === "string" ? body.provider : null;
 
   const expectedOperationId = nonEmptyString(requestContext?.operationId);
   const expectedResolution = nonEmptyString(requestContext?.resolution);
@@ -1310,6 +1520,200 @@ function hasUnknownFlag(root: Record<string, unknown>): boolean {
   return walk(root, 0);
 }
 
+const BALANCE_APPROVAL_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "pending_approval",
+  "needs_approval",
+  "required",
+]);
+
+const ORDER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORDER_GID_UUID_RE = /^gid:\/\/(?:shopify|archway)\/Order\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?.*)?$/i;
+const ORDER_GID_NUM_RE = /^gid:\/\/(?:shopify|archway)\/Order\/(\d+)(?:\?.*)?$/i;
+const ORDER_NUMBER_RE = /^#?(\d+)$/;
+const ORDER_NAME_NUMBER_RE = /^(?:order\s*)?#?(\d+)$/i;
+
+type BalanceApprovalMetadata = {
+  needsApproval: boolean;
+  hasApprovalId: boolean;
+  approvalRequired: boolean;
+  approvalId: string | null;
+};
+
+function extractBalanceApprovalMetadata(root: Record<string, unknown>): BalanceApprovalMetadata {
+  let hasApprovalId = false;
+  let approvalRequired = false;
+  let approvalId: string | null = null;
+  for (const c of balanceContainersOf(root)) {
+    const cid = nonEmptyString(c.approvalId);
+    if (cid) {
+      hasApprovalId = true;
+      if (!approvalId) approvalId = cid;
+    }
+    if (c.approvalRequired === true || c.requiresApproval === true) {
+      approvalRequired = true;
+    }
+    for (const key of BALANCE_COLLECTION_STATUS_KEYS) {
+      const raw = c[key];
+      if (typeof raw === "string" && raw.trim().toLowerCase() === "needs_approval") {
+        approvalRequired = true;
+      }
+    }
+    if (isPlainObject(c.approval)) {
+      const aid = nonEmptyString(c.approval.id) ?? nonEmptyString(c.approval.approvalId);
+      if (aid) {
+        hasApprovalId = true;
+        if (!approvalId) approvalId = aid;
+      }
+      if (
+        c.approval.required === true
+        || c.approval.approvalRequired === true
+        || c.approval.requiresApproval === true
+      ) {
+        approvalRequired = true;
+      }
+      const aStatus = lowerString(c.approval.status);
+      if (aStatus && BALANCE_APPROVAL_PENDING_STATUSES.has(aStatus)) {
+        approvalRequired = true;
+      }
+    }
+  }
+  const needsApproval = hasApprovalId || approvalRequired;
+  return { needsApproval, hasApprovalId, approvalRequired: needsApproval, approvalId };
+}
+
+type ParsedOrderIdentityRef =
+  | { kind: "uuid"; value: string }
+  | { kind: "number"; value: string }
+  | { kind: "opaque"; value: string };
+
+function normalizeOrderDigits(raw: string): string {
+  return raw.replace(/^0+(?=\d)/, "");
+}
+
+function parseOrderIdentityRef(raw: unknown): ParsedOrderIdentityRef | null {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) return null;
+    return { kind: "number", value: String(raw) };
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (ORDER_UUID_RE.test(trimmed)) return { kind: "uuid", value: trimmed.toLowerCase() };
+  const gidUuid = ORDER_GID_UUID_RE.exec(trimmed);
+  if (gidUuid) return { kind: "uuid", value: gidUuid[1]!.toLowerCase() };
+  const gidNum = ORDER_GID_NUM_RE.exec(trimmed);
+  if (gidNum) return { kind: "number", value: normalizeOrderDigits(gidNum[1]!) };
+  const num = ORDER_NUMBER_RE.exec(trimmed);
+  if (num) return { kind: "number", value: normalizeOrderDigits(num[1]!) };
+  return { kind: "opaque", value: trimmed };
+}
+
+function parseOrderNumberValue(raw: unknown): string | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const gidNum = ORDER_GID_NUM_RE.exec(trimmed);
+  if (gidNum) return normalizeOrderDigits(gidNum[1]!);
+  const num = ORDER_NUMBER_RE.exec(trimmed);
+  if (num) return normalizeOrderDigits(num[1]!);
+  return null;
+}
+
+function analyzeBalanceOrderIdentity(
+  containers: readonly Record<string, unknown>[],
+  orders: readonly Record<string, unknown>[],
+  scheduleObjects: readonly Record<string, unknown>[],
+  requestedOrderIdOrNumber: string | null,
+): { ok: boolean; reason?: string } {
+  const returnedUuids = new Set<string>();
+  const returnedOpaqueIds = new Set<string>();
+  const returnedNumbers = new Set<string>();
+  let hasInvalidField = false;
+
+  const recordIdValue = (val: unknown) => {
+    const parsed = parseOrderIdentityRef(val);
+    if (!parsed) {
+      hasInvalidField = true;
+      return;
+    }
+    if (parsed.kind === "uuid") returnedUuids.add(parsed.value);
+    else if (parsed.kind === "number") returnedNumbers.add(parsed.value);
+    else returnedOpaqueIds.add(parsed.value);
+  };
+
+  const recordNumberValue = (val: unknown) => {
+    const num = parseOrderNumberValue(val);
+    if (num === null) {
+      hasInvalidField = true;
+      return;
+    }
+    returnedNumbers.add(num);
+  };
+
+  for (const c of containers) {
+    if ("orderId" in c && c.orderId !== undefined && c.orderId !== null) recordIdValue(c.orderId);
+    if ("orderGid" in c && c.orderGid !== undefined && c.orderGid !== null) recordIdValue(c.orderGid);
+    if ("orderNumber" in c && c.orderNumber !== undefined && c.orderNumber !== null) recordNumberValue(c.orderNumber);
+  }
+
+  for (const order of orders) {
+    if ("id" in order && order.id !== undefined && order.id !== null) recordIdValue(order.id);
+    if ("orderId" in order && order.orderId !== undefined && order.orderId !== null) recordIdValue(order.orderId);
+    if ("gid" in order && order.gid !== undefined && order.gid !== null) recordIdValue(order.gid);
+    if ("orderNumber" in order && order.orderNumber !== undefined && order.orderNumber !== null) recordNumberValue(order.orderNumber);
+    if ("number" in order && order.number !== undefined && order.number !== null) recordNumberValue(order.number);
+    if ("name" in order && order.name !== undefined && order.name !== null) {
+      if (typeof order.name !== "string" || !order.name.trim()) {
+        hasInvalidField = true;
+      } else {
+        const m = ORDER_NAME_NUMBER_RE.exec(order.name.trim());
+        if (m) returnedNumbers.add(normalizeOrderDigits(m[1]!));
+      }
+    }
+  }
+
+  for (const sched of scheduleObjects) {
+    if ("orderId" in sched && sched.orderId !== undefined && sched.orderId !== null) recordIdValue(sched.orderId);
+    if ("orderGid" in sched && sched.orderGid !== undefined && sched.orderGid !== null) recordIdValue(sched.orderGid);
+    if ("orderNumber" in sched && sched.orderNumber !== undefined && sched.orderNumber !== null) recordNumberValue(sched.orderNumber);
+  }
+
+  if (hasInvalidField) return { ok: false, reason: "invalid order identifier in response" };
+  if (returnedUuids.size > 1) return { ok: false, reason: "contradictory order UUIDs in response" };
+  if (returnedOpaqueIds.size > 1) return { ok: false, reason: "contradictory order IDs in response" };
+  if (returnedUuids.size > 0 && returnedOpaqueIds.size > 0) {
+    return { ok: false, reason: "contradictory order identifier formats in response" };
+  }
+  if (returnedNumbers.size > 1) return { ok: false, reason: "contradictory order numbers in response" };
+
+  if (requestedOrderIdOrNumber !== null) {
+    const req = parseOrderIdentityRef(requestedOrderIdOrNumber);
+    if (!req) return { ok: false, reason: "invalid requested order identifier" };
+    if (req.kind === "uuid") {
+      if (returnedOpaqueIds.size > 0) {
+        return { ok: false, reason: "returned order id is not a UUID matching requested idOrNumber" };
+      }
+      if (returnedUuids.size !== 1 || !returnedUuids.has(req.value)) {
+        return { ok: false, reason: "returned order UUID does not match requested idOrNumber" };
+      }
+    } else if (req.kind === "number") {
+      if (returnedNumbers.size !== 1 || !returnedNumbers.has(req.value)) {
+        return { ok: false, reason: "returned order number does not match requested idOrNumber" };
+      }
+    } else {
+      if (returnedOpaqueIds.size !== 1 || !returnedOpaqueIds.has(req.value)) {
+        return { ok: false, reason: "returned order id does not match requested idOrNumber" };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 type CollectBalanceWireClassification =
   | { kind: "applied" }
   | { kind: "pending"; reason: string }
@@ -1387,6 +1791,20 @@ function classifyCollectBalanceWire(
         orders.push(c.order);
       }
     }
+    if ("orders" in c && c.orders !== undefined) {
+      if (!Array.isArray(c.orders) || c.orders.length === 0) {
+        hasInvalidOrder = true;
+      } else {
+        for (const item of c.orders) {
+          if (!isPlainObject(item)) {
+            hasInvalidOrder = true;
+          } else if (!visitedOrders.has(item)) {
+            visitedOrders.add(item);
+            orders.push(item);
+          }
+        }
+      }
+    }
     if ("financialStatus" in c && c.financialStatus !== undefined) {
       const fin = lowerString(c.financialStatus);
       if (!fin) hasInvalidFinancialStatus = true;
@@ -1414,15 +1832,23 @@ function classifyCollectBalanceWire(
   }
 
   const requestedScheduleId = nonEmptyString(requestContext?.scheduleId);
+  const requestedOrderIdOrNumber = nonEmptyOrderRefParam(requestContext?.idOrNumber);
   const explicitTopScheduleIds = new Set<string>();
   const singularEntries: { id: string; status: string | null }[] = [];
   const arrayLists: { ids: Set<string> }[] = [];
   const statusesById = new Map<string, Set<string | null>>();
   const visitedArrays = new WeakSet<object>();
+  const scheduleObjects: Record<string, unknown>[] = [];
+  const visitedScheduleObjects = new WeakSet<object>();
   let schedulePresent = false;
   let scheduleError: string | null = null;
   const noteScheduleError = (reason: string) => {
     if (!scheduleError) scheduleError = reason;
+  };
+  const recordScheduleObj = (obj: Record<string, unknown>) => {
+    if (visitedScheduleObjects.has(obj)) return;
+    visitedScheduleObjects.add(obj);
+    scheduleObjects.push(obj);
   };
 
   const recordStatus = (id: string, status: string | null) => {
@@ -1451,6 +1877,7 @@ function classifyCollectBalanceWire(
         noteScheduleError(`${key} is null or invalid`);
         continue;
       }
+      recordScheduleObj(raw);
       const { id, error } = scheduleEntryIdOf(raw);
       if (error || !id) {
         noteScheduleError(error ?? `${key}.id is missing`);
@@ -1478,6 +1905,7 @@ function classifyCollectBalanceWire(
           noteScheduleError(`${key}[${i}] is not an object`);
           continue;
         }
+        recordScheduleObj(item);
         const { id, error } = scheduleEntryIdOf(item);
         if (error || !id) {
           noteScheduleError(`${key}[${i}]: ${error ?? "id is missing"}`);
@@ -1603,6 +2031,11 @@ function classifyCollectBalanceWire(
     if (onlyStatus !== "paid") {
       return { kind: "uncertain", reason: `schedule.status=${onlyStatus ?? "missing"} (expected paid)` };
     }
+  }
+
+  const orderIdentity = analyzeBalanceOrderIdentity(containers, orders, scheduleObjects, requestedOrderIdOrNumber);
+  if (!orderIdentity.ok) {
+    return { kind: "uncertain", reason: orderIdentity.reason ?? "order identity mismatch" };
   }
 
   if (hasInvalidOrder) return { kind: "uncertain", reason: "order is null or invalid" };
@@ -1799,7 +2232,20 @@ export function classifyWriteAnswer(
 
   const body = a.body;
   const topStatus = lowerString(body.status);
-  if (topStatus === "pending_approval") {
+  const isReconciliationWireBody = isReconciliationResolveAction(action)
+    && a.status !== 202
+    && (
+      "resolutionStatus" in body
+      || "resolved" in body
+      || "operationId" in body
+      || "resolution" in body
+      || "data" in body
+      || "result" in body
+      || "payload" in body
+      || "response" in body
+    );
+
+  if (!isReconciliationWireBody && topStatus === "pending_approval") {
     const approvalId = nonEmptyString(body.requestId) ?? nonEmptyString(body.approvalId) ?? nonEmptyString(a.governanceRequest);
     if (!approvalId) {
       return uncertainWrite(engine, action, idempotencyKey, {
@@ -1811,20 +2257,22 @@ export function classifyWriteAnswer(
     return { content: text({ ...pending(engine, action, { ...body, requestId: approvalId }), receipt, idempotencyKey }) };
   }
 
-  const explicitApprovalId = nonEmptyString(body.approvalId);
-  if (topStatus === "needs_approval" || explicitApprovalId) {
-    return {
-      content: text({
-        outcome: "needs_approval",
-        action,
-        status: a.status,
-        approvalId: explicitApprovalId ?? nonEmptyString(body.requestId) ?? nonEmptyString(a.governanceRequest),
-        receipt,
-        idempotencyKey,
-        result: body,
-        next: "Approval is required before this write executes. Poll commerce_approval_status once approved; keep the same idempotencyKey.",
-      }),
-    };
+  if (!isReconciliationWireBody) {
+    const approvalMeta = extractBalanceApprovalMetadata(body);
+    if (topStatus === "needs_approval" || approvalMeta.needsApproval) {
+      return {
+        content: text({
+          outcome: "needs_approval",
+          action,
+          status: a.status,
+          approvalId: approvalMeta.approvalId ?? nonEmptyString(body.requestId) ?? nonEmptyString(a.governanceRequest),
+          receipt,
+          idempotencyKey,
+          result: body,
+          next: "Approval is required before this write executes. Poll commerce_approval_status once approved; keep the same idempotencyKey.",
+        }),
+      };
+    }
   }
 
   if (isReconciliationResolveAction(action) && a.status !== 202) {
@@ -2001,7 +2449,7 @@ function shopifyProfileTool(preview: () => Promise<EngineAnswer>): Tool {
 }
 
 type ApprovalOutcomeClassification = {
-  outcome: "applied" | "pending" | "refused" | "uncertain";
+  outcome: "applied" | "pending" | "refused" | "uncertain" | "needs_approval";
   next?: string;
   invalid?: boolean;
 };
@@ -2030,13 +2478,13 @@ function classifyReconciliationSummary(
   const resourceKind = lowerString(summary.resourceKind);
   const hasResourceId = summary.hasResourceId;
   const operation = typeof summary.operation === "string" && summary.operation.length > 0 ? summary.operation : null;
-  const provider = lowerString(summary.provider);
+  const provider = typeof summary.provider === "string" && summary.provider.length > 0 ? summary.provider : null;
   const resolution = typeof summary.resolution === "string" && summary.resolution.length > 0 ? summary.resolution : null;
   const summaryStatus = lowerString(summary.status);
   const state = typeof summary.state === "string" && summary.state.length > 0 ? summary.state : null;
   const resolutionStatus = typeof summary.resolutionStatus === "string" && summary.resolutionStatus.length > 0 ? summary.resolutionStatus : null;
   const resolved = typeof summary.resolved === "boolean" ? summary.resolved : null;
-  const providerStatus = lowerString(summary.providerStatus);
+  const providerStatus = isCanonicalNonEmptyString(summary.providerStatus) ? summary.providerStatus.toLowerCase() : null;
   const nextDueAt = summary.nextDueAt;
   const hasNextDueAt = nextDueAt !== null && nextDueAt !== undefined;
   const checkoutReleased = typeof summary.checkoutReleased === "boolean" ? summary.checkoutReleased : undefined;
@@ -2156,6 +2604,13 @@ function classifyOutcomeSummary(
     }
   }
 
+  if (summary.hasApprovalId === true || summary.approvalRequired === true) {
+    return {
+      outcome: "needs_approval",
+      next: "Approval is required before this write executes. Poll commerce_approval_status once approved; keep the same idempotencyKey.",
+    };
+  }
+
   const failedLegCount = typeof summary.failedLegCount === "number" && Number.isInteger(summary.failedLegCount) ? summary.failedLegCount : null;
   const pendingLegCount = typeof summary.pendingLegCount === "number" && Number.isInteger(summary.pendingLegCount) ? summary.pendingLegCount : null;
   const refundLegCount = typeof summary.refundLegCount === "number" && Number.isInteger(summary.refundLegCount) ? summary.refundLegCount : null;
@@ -2236,9 +2691,17 @@ function classifyOutcomeSummary(
     const hasScheduleId = summary.hasScheduleId === true
       || (resourceKind === "payment_schedule" && hasResourceId);
     const requestedScheduleMatched = summary.requestedScheduleMatched === true;
+    const requestedOrderMatched = summary.requestedOrderMatched === true;
     const summaryScheduleId = nonEmptyString(summary.scheduleId);
     const requestedScheduleId = nonEmptyString(requestContext?.scheduleId);
     const directScheduleIdMatches = !requestedScheduleId || !summaryScheduleId || summaryScheduleId === requestedScheduleId;
+    const summaryOrderId = nonEmptyOrderRefParam(summary.orderId);
+    const requestedOrderId = nonEmptyOrderRefParam(requestContext?.idOrNumber);
+    const directOrderIdMatches = !requestedOrderId || !summaryOrderId || (() => {
+      const req = parseOrderIdentityRef(requestedOrderId);
+      const got = parseOrderIdentityRef(summaryOrderId);
+      return Boolean(req && got && req.kind === got.kind && req.value === got.value);
+    })();
 
     if (
       scheduleStatus !== null
@@ -2253,14 +2716,16 @@ function classifyOutcomeSummary(
       && hasScheduleId
       && scheduleStatus === "paid"
       && requestedScheduleMatched
+      && requestedOrderMatched
       && directScheduleIdMatches
+      && directOrderIdMatches
       && orderFinancialOk
     ) {
       return { outcome: "applied" };
     }
     return {
       outcome: "uncertain",
-      next: `The approval for ${action} is marked executed, but the execution summary did not confirm payment of the requested payment schedule. Inspect the underlying order and payment schedule.`,
+      next: `The approval for ${action} is marked executed, but the execution summary did not confirm payment of the requested order and payment schedule. Inspect the underlying order and payment schedule.`,
     };
   }
 
@@ -2323,7 +2788,7 @@ function classifyExecutedApprovalOutcome(
       if (recon.kind === "invalid") {
         return {
           outcome: "uncertain",
-          invalid: recon.contradictory,
+          invalid: true,
           next: `The approval is marked executed, but the execution result returned ${recon.reason}. Inspect the underlying payment operation.`,
         };
       }
@@ -2356,6 +2821,21 @@ function classifyExecutedApprovalOutcome(
           ? detailContainer.status
           : undefined;
       const detailBody = unwrapBody(detailContainer);
+      if (detailHttpStatus !== undefined && (detailHttpStatus >= 500 || detailHttpStatus === 408)) {
+        return {
+          outcome: "uncertain",
+          next: `The approval is marked executed, but the recorded HTTP status is ${detailHttpStatus}. Inspect the underlying order and payment schedule before assuming completion.`,
+        };
+      }
+      if (detailHttpStatus !== undefined && (detailHttpStatus < 200 || detailHttpStatus >= 400)) {
+        return { outcome: "refused" };
+      }
+      if (extractBalanceApprovalMetadata(detailBody).needsApproval) {
+        return {
+          outcome: "needs_approval",
+          next: "Approval is required before this write executes. Poll commerce_approval_status once approved; keep the same idempotencyKey.",
+        };
+      }
       const bal = classifyCollectBalanceWire(detailBody, detailHttpStatus, requestContext);
       if (bal.kind === "refused") return { outcome: "refused" };
       if (bal.kind === "pending") {

@@ -671,6 +671,356 @@
         ],
         "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "partially_paid" }
       }
+    },
+    {
+      "id": "positive-matching-order-uuid-case-insensitive",
+      "description": "Positive control: requested uppercase order UUID matches lowercase returned order.id",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "orderId": "00000000-0000-4000-8000-000000000901",
+          "status": "paid"
+        },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "positive-matching-order-number-hash",
+      "description": "Positive control: requested #1042 matches returned order.number=1042 and order.name=#1042",
+      "request": {
+        "idOrNumber": "#1042",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "name": "#1042",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "positive-matching-order-number-plain",
+      "description": "Positive control: requested 1042 without scheduleId matches returned order.number=1042",
+      "request": { "idOrNumber": "1042" },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "positive-matching-shopify-gid",
+      "description": "Positive control: requested Shopify Order GID matches returned order.number and order.gid",
+      "request": {
+        "idOrNumber": "gid://shopify/Order/1042",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "applied",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "gid": "gid://shopify/Order/1042",
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-approval-id-on-paid-balance",
+      "description": "Astra v9 P1-15: explicit approvalId on paid balance response takes precedence and returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approvalId": "appr_123",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-approval-required-true-on-paid-balance",
+      "description": "Astra v9 P1-15: approvalRequired=true on paid balance response returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approvalRequired": true,
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-requires-approval-true-on-paid-balance",
+      "description": "Astra v9 P1-15: requiresApproval=true on paid balance response returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "requiresApproval": true,
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-nested-data-approval-id-on-paid-balance",
+      "description": "Astra v9 P1-15: nested data.approvalId on paid balance response returns needs_approval across all paths",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "data": { "approvalId": "appr_nested_456" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-approval-object-pending-on-paid-balance",
+      "description": "Astra v9 P1-15: approval object with id and status=pending on paid balance response returns needs_approval",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approval": { "id": "appr_obj_789", "status": "pending" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-approval-object-status-pending-only",
+      "description": "Astra v9 P1-15: approval object with status=pending and no id returns needs_approval",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "needs_approval",
+      "payload": {
+        "outcome": "paid",
+        "approval": { "status": "pending" },
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "number": 1042, "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-uuid-with-schedule-id",
+      "description": "Astra v9 P1-15: paid balance response for a different order UUID when scheduleId is provided returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000999",
+          "number": 2099,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-uuid-without-schedule-id",
+      "description": "Astra v9 P1-15: paid balance response for a different order UUID when scheduleId is omitted returns uncertain",
+      "request": { "idOrNumber": "00000000-0000-4000-8000-000000000901" },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000999",
+          "number": 2099,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-number-hash",
+      "description": "Astra v9 P1-15: requested #1001 contradicted by returned order.number=1002 and name=#1002 returns uncertain",
+      "request": {
+        "idOrNumber": "#1001",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1002,
+          "name": "#1002",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrong-order-gid",
+      "description": "Astra v9 P1-15: requested Shopify GID for order 1001 contradicted by returned order 1002 returns uncertain",
+      "request": {
+        "idOrNumber": "gid://shopify/Order/1001",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "gid": "gid://shopify/Order/1002",
+          "number": 1002,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-uuid-requested-order-omits-uuid",
+      "description": "Astra v9 P1-15: requested order UUID when returned order omits id returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "number": 1042,
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-uuid-requested-non-uuid-order-id",
+      "description": "Astra v9 P1-15: requested order UUID when returned order.id is non-UUID returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "ord_other_123",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-nested-order-ids",
+      "description": "Astra v9 P1-15: contradictory order.id across root order and nested data.order returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" },
+        "data": {
+          "order": { "id": "00000000-0000-4000-8000-000000000999", "status": "open", "financialStatus": "paid" }
+        }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-schedule-order-id",
+      "description": "Astra v9 P1-15: schedule.orderId disagrees with order.id and requested idOrNumber returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": {
+          "id": "00000000-0000-4000-8000-000000000501",
+          "orderId": "00000000-0000-4000-8000-000000000999",
+          "status": "paid"
+        },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-body-order-id",
+      "description": "Astra v9 P1-15: top-level orderId disagrees with order.id returns uncertain",
+      "request": {
+        "idOrNumber": "00000000-0000-4000-8000-000000000901",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "orderId": "00000000-0000-4000-8000-000000000999",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": { "id": "00000000-0000-4000-8000-000000000901", "status": "open", "financialStatus": "paid" }
+      }
+    },
+    {
+      "id": "astra-v9-contradictory-order-number-vs-name",
+      "description": "Astra v9 P1-15: order.number disagrees with order.name returns uncertain",
+      "request": {
+        "idOrNumber": "#1001",
+        "scheduleId": "00000000-0000-4000-8000-000000000501"
+      },
+      "expectedOutcome": "uncertain",
+      "payload": {
+        "outcome": "paid",
+        "schedule": { "id": "00000000-0000-4000-8000-000000000501", "status": "paid" },
+        "order": {
+          "id": "00000000-0000-4000-8000-000000000901",
+          "number": 1001,
+          "name": "#1002",
+          "status": "open",
+          "financialStatus": "paid"
+        }
+      }
     }
   ]
 }

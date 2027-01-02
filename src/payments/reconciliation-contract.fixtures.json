@@ -261,7 +261,7 @@
     },
     {
       "id": "valid-confirm-order-capture-settled-case-insensitive",
-      "description": "order_capture confirm normalizes whitespace and casing on settled",
+      "description": "order_capture confirm accepts uppercase SETTLED without padding",
       "expectValid": true,
       "payload": {
         "ok": true,
@@ -272,7 +272,7 @@
         "state": "confirmed",
         "resolutionStatus": "resolved",
         "resolved": true,
-        "providerStatus": "  SETTLED  ",
+        "providerStatus": "SETTLED",
         "nextDueAt": null,
         "providerReferenceId": "bt_cap_1",
         "resolvedBy": "person:owner",
@@ -2223,6 +2223,495 @@
         },
         "result": {
           "userErrors": []
+        }
+      }
+    },
+    {
+      "id": "valid-non-resolved-provider-pending-tz-offset",
+      "description": "P1-16 positive control: ISO-8601 nextDueAt with explicit timezone offset is accepted identically across all 5 paths",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_tz_offset_1",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00+02:00",
+        "providerReferenceId": "bt_tz_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-operation-token",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on operation (' refund ') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_op",
+        "operation": " refund ",
+        "provider": "paypal",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "refunded",
+        "nextDueAt": null,
+        "providerReferenceId": "RF-PAD-1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-provider-token",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on provider (' stripe ') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_prov",
+        "operation": "capture",
+        "provider": " stripe ",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_pad_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-uppercase-provider-token",
+      "description": "Astra v9 P1-16: uppercase provider ('STRIPE') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_upper_prov",
+        "operation": "capture",
+        "provider": "STRIPE",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_upper_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-provider-status-token",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on providerStatus ('  SETTLED  ') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_ps",
+        "operation": "order_capture",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "  SETTLED  ",
+        "nextDueAt": null,
+        "providerReferenceId": "bt_pad_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-padded-operation-id",
+      "description": "Astra v9 P1-16: leading/trailing whitespace on operationId must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": " op_pad_id ",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_pad_id",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-wrapped-data-status-failed",
+      "description": "Astra v9 P1-16: wrapped payload inside data with outer status='failed' must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "status": "failed",
+        "data": {
+          "ok": true,
+          "operationId": "op_wrap_fail",
+          "operation": "capture",
+          "provider": "stripe",
+          "resolution": "confirm",
+          "state": "confirmed",
+          "resolutionStatus": "resolved",
+          "resolved": true,
+          "providerStatus": "paid",
+          "nextDueAt": null,
+          "providerReferenceId": "pi_wrap_1",
+          "resolvedBy": "person:owner",
+          "resolvedAt": "2026-01-01T00:00:00.000Z"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-wrapped-data-clean",
+      "description": "Astra v9 P1-16: wrapped payload inside data without top-level reconciliation fields must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "data": {
+          "ok": true,
+          "operationId": "op_wrap_clean",
+          "operation": "capture",
+          "provider": "stripe",
+          "resolution": "confirm",
+          "state": "confirmed",
+          "resolutionStatus": "resolved",
+          "resolved": true,
+          "providerStatus": "paid",
+          "nextDueAt": null,
+          "providerReferenceId": "pi_wrap_2",
+          "resolvedBy": "person:owner",
+          "resolvedAt": "2026-01-01T00:00:00.000Z"
+        }
+      }
+    },
+    {
+      "id": "astra-v9-invalid-next-due-at-not-a-date",
+      "description": "Astra v9 P1-16: non-ISO nextDueAt ('not-a-date') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_date",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "not-a-date",
+        "providerReferenceId": "bt_bad_date",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-invalid-next-due-at-calendar-overflow",
+      "description": "Astra v9 P1-16: impossible calendar date nextDueAt ('2027-02-30T00:00:00Z') must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_bad_cal",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2027-02-30T00:00:00Z",
+        "providerReferenceId": "bt_bad_cal",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-invalid-next-due-at-padded",
+      "description": "Astra v9 P1-16: whitespace-padded nextDueAt must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pad_date",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": " 2027-01-02T00:00:00Z ",
+        "providerReferenceId": "bt_pad_date",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-unknown-true-on-resolved",
+      "description": "Astra v9 P1-16: unknown=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "unknown": true,
+        "operationId": "op_unknown_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_unk_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-uncertain-true-on-resolved",
+      "description": "Astra v9 P1-16: uncertain=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "uncertain": true,
+        "operationId": "op_uncertain_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_unc_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-failed-true-on-resolved",
+      "description": "Astra v9 P1-16: failed=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "failed": true,
+        "operationId": "op_failed_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_fail_flag",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-pending-true-on-resolved",
+      "description": "Astra v9 P1-16: pending=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "pending": true,
+        "operationId": "op_pending_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_pend_flag",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-approval-id-on-resolved",
+      "description": "Astra v9 P1-16: contradictory approvalId on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "approvalId": "appr_recon_1",
+        "operationId": "op_appr_id",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_appr_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-approval-required-on-resolved",
+      "description": "Astra v9 P1-16: contradictory approvalRequired=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "approvalRequired": true,
+        "operationId": "op_appr_req",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_appr_2",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-status-failed-on-resolved",
+      "description": "Astra v9 P1-16: top-level status='failed' on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "status": "failed",
+        "operationId": "op_status_fail",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_st_fail",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-outcome-pending-on-resolved",
+      "description": "Astra v9 P1-16: top-level outcome='pending' on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "outcome": "pending",
+        "operationId": "op_outcome_pend",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_out_pend",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "astra-v9-nested-data-unknown-true",
+      "description": "Astra v9 P1-16: nested data.unknown=true on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_unk",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_unk",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "unknown": true
+        }
+      }
+    },
+    {
+      "id": "astra-v9-nested-result-status-declined",
+      "description": "Astra v9 P1-16: nested result.status='declined' on a resolved payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_dec",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_dec",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "status": "declined"
+        }
+      }
+    },
+    {
+      "id": "nested-result-resolved-false-contradiction",
+      "description": "Copilot PR 73: nested result.resolved=false on a resolved=true payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_res_false",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_nested_res_false",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "resolved": false
+        }
+      }
+    },
+    {
+      "id": "nested-result-resolved-true-contradiction",
+      "description": "Copilot PR 73: nested result.resolved=true on a resolved=false pending payload must be rejected across all 5 paths",
+      "expectValid": false,
+      "payload": {
+        "ok": true,
+        "operationId": "op_nested_res_true",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "pending",
+        "resolved": false,
+        "providerStatus": "pending",
+        "nextDueAt": "2026-04-01T10:15:00.000Z",
+        "providerReferenceId": null,
+        "resolvedBy": null,
+        "resolvedAt": null,
+        "result": {
+          "resolved": true
         }
       }
     }

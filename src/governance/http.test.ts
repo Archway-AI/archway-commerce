@@ -1125,15 +1125,15 @@ describe("governed admin API", () => {
       assert.equal(JSON.stringify(resolvedView.outcome).includes("olive@example.com"), false);
       assert.equal(JSON.stringify(resolvedView.outcome).includes("op_1"), false);
 
-      // P1-10: allowlisted PaymentProviderId values survive viewOf + sanitizeOutcomeSummary + redactOutcome,
-      // while arbitrary provider strings are dropped with zero leakage.
-      for (const [rawProvider, expectedProvider] of [
-        ["stripe", "stripe"],
-        ["PayPal", "paypal"],
-        ["braintree", "braintree"],
-        ["adyen", "adyen"],
-        ["nmi", "nmi"],
-        ["authorizenet", "authorizenet"],
+      // P1-10 / P1-16: exact lowercase allowlisted PaymentProviderId values survive viewOf + sanitizeOutcomeSummary + redactOutcome,
+      // while mixed-case, whitespace-padded, or arbitrary provider strings fail contractValid and never leak.
+      for (const rawProvider of [
+        "stripe",
+        "paypal",
+        "braintree",
+        "adyen",
+        "nmi",
+        "authorizenet",
       ] as const) {
         const bindView = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
           status: 200,
@@ -1151,8 +1151,29 @@ describe("governed admin API", () => {
           },
         }));
         const redacted = redactOutcome(bindView.outcome) as { ok: true; summary: Record<string, unknown> };
-        assert.equal(redacted.summary.provider, expectedProvider, rawProvider);
+        assert.equal(redacted.summary.provider, rawProvider, rawProvider);
         assert.equal(redacted.summary.resolution, "bind_candidate", rawProvider);
+      }
+
+      for (const badProvider of ["PayPal", "STRIPE", " stripe "] as const) {
+        const badProvView = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
+          status: 200,
+          body: {
+            ok: true,
+            operationId: "op_bad_prov_case",
+            operation: "capture",
+            provider: badProvider,
+            resolution: "confirm",
+            state: "confirmed",
+            resolutionStatus: "resolved",
+            resolved: true,
+            providerStatus: "paid",
+            nextDueAt: null,
+          },
+        }));
+        const badSummary = (badProvView.outcome as { ok: true; summary: Record<string, unknown> }).summary;
+        assert.equal(badSummary.provider, "unknown", badProvider);
+        assert.equal(badSummary.contractValid, false, badProvider);
       }
 
       const arbitraryProvider = viewOf(makeRequest("cm.payment.reconciliation_resolve", {
@@ -1282,6 +1303,7 @@ describe("governed admin API", () => {
             hasScheduleId: true,
             scheduleStatus,
             requestedScheduleMatched: outcome === "paid" && scheduleStatus === "paid",
+            requestedOrderMatched: outcome === "paid" && scheduleStatus === "paid",
             financialStatus,
             status: outcome,
           },
@@ -1307,16 +1329,44 @@ describe("governed admin API", () => {
           resourceKind: "order",
           hasResourceId: true,
           requestedScheduleMatched: false,
+          requestedOrderMatched: false,
           financialStatus: "unpaid",
           status: "paid",
         },
       });
 
-      // P1-15: requested scheduleId binding before redaction (matching, wrong scheduleId, and contradictory schedules).
+      // P1-15: requested scheduleId and order idOrNumber binding before redaction.
       const reqSchedId = randomUUID();
       const otherSchedId = randomUUID();
+      const matchedOrder = sampleOrder({ financialStatus: "paid" });
 
       const matchedScheduleView = viewOf(makeRequest(
+        "cm.order.collect_balance",
+        {
+          status: 200,
+          body: {
+            outcome: "paid",
+            schedule: { id: reqSchedId, status: "paid" },
+            order: orderBrief(matchedOrder),
+          },
+        },
+        { idOrNumber: matchedOrder.id, scheduleId: reqSchedId },
+      ));
+      assert.equal(
+        (matchedScheduleView.outcome as { summary: { requestedScheduleMatched?: boolean } }).summary.requestedScheduleMatched,
+        true,
+      );
+      assert.equal(
+        (matchedScheduleView.outcome as { summary: { requestedOrderMatched?: boolean } }).summary.requestedOrderMatched,
+        true,
+      );
+      assert.equal(
+        (redactOutcome(matchedScheduleView.outcome) as { summary: { requestedScheduleMatched?: boolean } }).summary.requestedScheduleMatched,
+        true,
+      );
+      assert.equal(JSON.stringify(matchedScheduleView.outcome).includes(reqSchedId), false);
+
+      const wrongOrderView = viewOf(makeRequest(
         "cm.order.collect_balance",
         {
           status: 200,
@@ -1326,17 +1376,20 @@ describe("governed admin API", () => {
             order: orderBrief(sampleOrder({ financialStatus: "paid" })),
           },
         },
-        { idOrNumber: randomUUID(), scheduleId: reqSchedId },
+        { idOrNumber: matchedOrder.id, scheduleId: reqSchedId },
       ));
       assert.equal(
-        (matchedScheduleView.outcome as { summary: { requestedScheduleMatched?: boolean } }).summary.requestedScheduleMatched,
-        true,
+        (wrongOrderView.outcome as { summary: { requestedOrderMatched?: boolean } }).summary.requestedOrderMatched,
+        false,
       );
       assert.equal(
-        (redactOutcome(matchedScheduleView.outcome) as { summary: { requestedScheduleMatched?: boolean } }).summary.requestedScheduleMatched,
-        true,
+        (wrongOrderView.outcome as { summary: { requestedScheduleMatched?: boolean } }).summary.requestedScheduleMatched,
+        false,
       );
-      assert.equal(JSON.stringify(matchedScheduleView.outcome).includes(reqSchedId), false);
+      assert.equal(
+        (redactOutcome(wrongOrderView.outcome) as { summary: { requestedOrderMatched?: boolean } }).summary.requestedOrderMatched,
+        false,
+      );
 
       const wrongScheduleView = viewOf(makeRequest(
         "cm.order.collect_balance",
@@ -1345,10 +1398,10 @@ describe("governed admin API", () => {
           body: {
             outcome: "paid",
             schedule: { id: otherSchedId, status: "paid" },
-            order: orderBrief(sampleOrder({ financialStatus: "paid" })),
+            order: orderBrief(matchedOrder),
           },
         },
-        { idOrNumber: randomUUID(), scheduleId: reqSchedId },
+        { idOrNumber: matchedOrder.id, scheduleId: reqSchedId },
       ));
       assert.equal(
         (wrongScheduleView.outcome as { summary: { requestedScheduleMatched?: boolean } }).summary.requestedScheduleMatched,
@@ -1475,15 +1528,16 @@ describe("governed admin API", () => {
       for (const tc of balanceFixtures.cases as Array<{
         id: string;
         description: string;
-        request?: { scheduleId?: string };
-        expectedOutcome: "applied" | "pending" | "refused" | "uncertain";
+        request?: { idOrNumber?: string; scheduleId?: string };
+        expectedOutcome: "applied" | "pending" | "refused" | "uncertain" | "needs_approval";
         payload: Record<string, unknown>;
       }>) {
         assert.equal(seenIds.has(tc.id), false, `duplicate balance-collection fixture id: ${tc.id}`);
         seenIds.add(tc.id);
+        const orderRef = tc.request?.idOrNumber ?? "00000000-0000-4000-8000-000000000901";
         const params: GovRequest["params"] = tc.request?.scheduleId
-          ? { idOrNumber: "00000000-0000-4000-8000-000000000901", scheduleId: tc.request.scheduleId }
-          : { idOrNumber: "00000000-0000-4000-8000-000000000901" };
+          ? { idOrNumber: orderRef, scheduleId: tc.request.scheduleId }
+          : { idOrNumber: orderRef };
         const view = viewOf(makeRequest("cm.order.collect_balance", { status: 200, body: tc.payload }, params));
         const rawSummary = (view.outcome as { ok: true; summary: Record<string, unknown> }).summary;
         const redacted = redactOutcome(view.outcome) as { ok: true; summary: Record<string, unknown> };
@@ -1491,11 +1545,18 @@ describe("governed admin API", () => {
         assert.deepEqual(redacted.summary, rawSummary, `${tc.id}: redactOutcome must preserve allowlisted summary`);
         assert.equal(JSON.stringify(redacted).includes("cs_test_secret"), false, `${tc.id}: must not leak paymentUrl`);
         assert.equal(JSON.stringify(redacted).includes("00000000-0000-4000-8000-000000000501"), false, `${tc.id}: must not leak scheduleId`);
+        assert.equal(JSON.stringify(redacted).includes("appr_"), false, `${tc.id}: must not leak approvalId`);
 
         if (tc.expectedOutcome === "applied") {
           assert.equal(redacted.summary.requestedScheduleMatched, true, `${tc.id}: ${tc.description}`);
+          assert.equal(redacted.summary.requestedOrderMatched, true, `${tc.id}: ${tc.description}`);
           assert.equal(redacted.summary.status, "paid", `${tc.id}: ${tc.description}`);
           assert.equal(redacted.summary.scheduleStatus, "paid", `${tc.id}: ${tc.description}`);
+        } else if (tc.expectedOutcome === "needs_approval") {
+          assert.equal(redacted.summary.approvalRequired, true, `${tc.id}: ${tc.description}`);
+          assert.equal(redacted.summary.requestedScheduleMatched, false, `${tc.id}: ${tc.description}`);
+          assert.notEqual(redacted.summary.status, "paid", `${tc.id}: must never emit paid when approval is required`);
+          assert.notEqual(redacted.summary.status, "succeeded", `${tc.id}: must never emit succeeded when approval is required`);
         } else if (tc.expectedOutcome === "refused") {
           assert.equal(redacted.summary.requestedScheduleMatched, false, `${tc.id}: ${tc.description}`);
           assert.equal(refusedStatuses.has(String(redacted.summary.status)), true, `${tc.id}: expected refused status, got ${String(redacted.summary.status)}`);
@@ -1518,13 +1579,16 @@ describe("governed admin API", () => {
         hasScheduleId: true,
         scheduleStatus: "PAID",
         requestedScheduleMatched: true,
+        requestedOrderMatched: true,
+        hasApprovalId: false,
+        approvalRequired: false,
         status: "requires_action",
         financialStatus: "unpaid",
         refundLegCount: 2,
         pendingLegCount: 1,
         failedLegCount: 0,
         operation: "chargeMit",
-        provider: "Braintree",
+        provider: "braintree",
         resolution: "confirm",
         state: "confirmed",
         resolutionStatus: "resolved",
@@ -1545,6 +1609,9 @@ describe("governed admin API", () => {
         hasScheduleId: true,
         scheduleStatus: "paid",
         requestedScheduleMatched: true,
+        requestedOrderMatched: true,
+        hasApprovalId: false,
+        approvalRequired: false,
         status: "requires_action",
         financialStatus: "unpaid",
         refundLegCount: 2,
@@ -1562,12 +1629,15 @@ describe("governed admin API", () => {
         contractValid: true,
       });
 
-      // Mixed-case reconciliation tokens must NOT be lowercased by sanitizeOutcomeSummary.
+      // Mixed-case or whitespace-padded reconciliation tokens must NOT be lowercased or trimmed by sanitizeOutcomeSummary.
       assert.equal(sanitizeOutcomeSummary({
         operation: "CHARGEMIT",
+        provider: "Braintree",
         resolution: "CONFIRM",
         state: "CONFIRMED",
         resolutionStatus: "RESOLVED",
+        providerStatus: " paid ",
+        nextDueAt: " 2026-04-01T10:15:00.000Z ",
       }), undefined);
 
       // Invalid values in allowlisted keys are dropped cleanly.

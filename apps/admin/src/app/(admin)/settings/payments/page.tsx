@@ -121,7 +121,7 @@ export default async function PaymentsPage({ searchParams }: { searchParams: Pro
         taxMode={taxMode}
       />
 
-      {routing.ok ? <RoutingRules {...routing.data} taxMode={taxMode} /> : <LoadError what="Payment routing rules" />}
+      {routing.ok ? <RoutingRules {...routing.data} taxMode={taxMode} shopCountry={res.data.shopCountry ?? null} /> : <LoadError what="Payment routing rules" />}
       {acceptance.ok ? <Acceptance {...acceptance.data} offset={offset} /> : <LoadError what="Acceptance telemetry" />}
     </SettingsFrame>
   );

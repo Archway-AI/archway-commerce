@@ -2,7 +2,7 @@
 import { randomUUIDv7 } from "node:crypto";
 import type { Context, Handler } from "hono";
 import type { PaymentProviderId } from "../payments/port.ts";
-import { validateReconciliationResolveResponse } from "../payments/reconciliation-contract.ts";
+import { isValidIsoTimestamp, validateReconciliationResolveResponse } from "../payments/reconciliation-contract.ts";
 import { isStripePublishableKey } from "../shop/settings.ts";
 import type { ActionName } from "./actions.ts";
 import { credentialOf } from "./auth.ts";
@@ -279,8 +279,6 @@ const SUMMARY_RESOURCE_KINDS: ReadonlySet<string> = new Set([
   "reconciliation",
 ]);
 
-const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-
 const PAYMENT_BODY_KEYS = ["payment", "payments", "capture", "captures", "void", "voids", "transaction", "transactions"] as const;
 const REFUND_ID_KEYS = ["id", "refundId", "providerRefundId"] as const;
 const PAYMENT_ID_KEYS = ["id", "paymentId", "transactionId", "captureId", "voidId"] as const;
@@ -294,6 +292,9 @@ export type OutcomeSummary = {
   hasScheduleId?: boolean;
   scheduleStatus?: string;
   requestedScheduleMatched?: boolean;
+  requestedOrderMatched?: boolean;
+  hasApprovalId?: boolean;
+  approvalRequired?: boolean;
   financialStatus?: string;
   status?: string;
   refundLegCount?: number;
@@ -316,6 +317,9 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
+
+const isCanonicalNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value === value.trim();
 
 const isNonNegativeInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -402,6 +406,15 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   if (typeof value.requestedScheduleMatched === "boolean") {
     summary.requestedScheduleMatched = value.requestedScheduleMatched;
   }
+  if (typeof value.requestedOrderMatched === "boolean") {
+    summary.requestedOrderMatched = value.requestedOrderMatched;
+  }
+  if (typeof value.hasApprovalId === "boolean") {
+    summary.hasApprovalId = value.hasApprovalId;
+  }
+  if (typeof value.approvalRequired === "boolean") {
+    summary.approvalRequired = value.approvalRequired;
+  }
   const financialStatus = normalizedAllowlisted(value.financialStatus, SUMMARY_FINANCIAL_STATUSES);
   if (financialStatus !== undefined) {
     summary.financialStatus = financialStatus;
@@ -423,7 +436,7 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   if (operation !== undefined) {
     summary.operation = operation;
   }
-  const provider = normalizedAllowlisted(value.provider, SUMMARY_PROVIDERS);
+  const provider = exactAllowlisted(value.provider, SUMMARY_PROVIDERS);
   if (provider !== undefined) {
     summary.provider = provider as PaymentProviderId | "unknown";
   }
@@ -444,7 +457,7 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   }
   if (value.providerStatus === null) {
     summary.providerStatus = null;
-  } else {
+  } else if (isCanonicalNonEmptyString(value.providerStatus)) {
     const providerStatus = normalizedAllowlisted(value.providerStatus, SUMMARY_PROVIDER_STATUSES);
     if (providerStatus !== undefined) {
       summary.providerStatus = providerStatus;
@@ -452,7 +465,7 @@ export function sanitizeOutcomeSummary(value: unknown): OutcomeSummary | undefin
   }
   if (value.nextDueAt === null) {
     summary.nextDueAt = null;
-  } else if (typeof value.nextDueAt === "string" && SUMMARY_ISO_RE.test(value.nextDueAt) && Number.isFinite(Date.parse(value.nextDueAt))) {
+  } else if (isValidIsoTimestamp(value.nextDueAt)) {
     summary.nextDueAt = value.nextDueAt;
   }
   if (typeof value.checkoutReleased === "boolean") {
@@ -879,6 +892,203 @@ function hasUnknownFlag(root: Record<string, unknown>): boolean {
   return walk(root, 0);
 }
 
+const BALANCE_APPROVAL_PENDING_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "pending_approval",
+  "needs_approval",
+  "required",
+]);
+
+const ORDER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORDER_GID_UUID_RE = /^gid:\/\/(?:shopify|archway)\/Order\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?.*)?$/i;
+const ORDER_GID_NUM_RE = /^gid:\/\/(?:shopify|archway)\/Order\/(\d+)(?:\?.*)?$/i;
+const ORDER_NUMBER_RE = /^#?(\d+)$/;
+const ORDER_NAME_NUMBER_RE = /^(?:order\s*)?#?(\d+)$/i;
+
+type ApprovalMetadata = {
+  needsApproval: boolean;
+  hasApprovalId: boolean;
+  approvalRequired: boolean;
+  approvalId: string | null;
+};
+
+function extractBalanceApprovalMetadata(root: Record<string, unknown>): ApprovalMetadata {
+  let hasApprovalId = false;
+  let approvalRequired = false;
+  let approvalId: string | null = null;
+  for (const c of balanceContainersOf(root)) {
+    if (isNonEmptyString(c.approvalId)) {
+      hasApprovalId = true;
+      if (!approvalId) approvalId = c.approvalId.trim();
+    }
+    if (c.approvalRequired === true || c.requiresApproval === true) {
+      approvalRequired = true;
+    }
+    for (const key of BALANCE_COLLECTION_STATUS_KEYS) {
+      const raw = c[key];
+      if (typeof raw === "string" && raw.trim().toLowerCase() === "needs_approval") {
+        approvalRequired = true;
+      }
+    }
+    if (isPlainObject(c.approval)) {
+      const aid = isNonEmptyString(c.approval.id)
+        ? c.approval.id.trim()
+        : isNonEmptyString(c.approval.approvalId)
+          ? c.approval.approvalId.trim()
+          : null;
+      if (aid) {
+        hasApprovalId = true;
+        if (!approvalId) approvalId = aid;
+      }
+      if (
+        c.approval.required === true
+        || c.approval.approvalRequired === true
+        || c.approval.requiresApproval === true
+      ) {
+        approvalRequired = true;
+      }
+      const aStatus = typeof c.approval.status === "string" ? c.approval.status.trim().toLowerCase() : null;
+      if (aStatus && BALANCE_APPROVAL_PENDING_STATUSES.has(aStatus)) {
+        approvalRequired = true;
+      }
+    }
+  }
+  const needsApproval = hasApprovalId || approvalRequired;
+  return { needsApproval, hasApprovalId, approvalRequired: needsApproval, approvalId };
+}
+
+type ParsedOrderIdentityRef =
+  | { kind: "uuid"; value: string }
+  | { kind: "number"; value: string }
+  | { kind: "opaque"; value: string };
+
+function normalizeDigits(raw: string): string {
+  return raw.replace(/^0+(?=\d)/, "");
+}
+
+function parseOrderIdentityRef(raw: unknown): ParsedOrderIdentityRef | null {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) return null;
+    return { kind: "number", value: String(raw) };
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (ORDER_UUID_RE.test(trimmed)) return { kind: "uuid", value: trimmed.toLowerCase() };
+  const gidUuid = ORDER_GID_UUID_RE.exec(trimmed);
+  if (gidUuid) return { kind: "uuid", value: gidUuid[1]!.toLowerCase() };
+  const gidNum = ORDER_GID_NUM_RE.exec(trimmed);
+  if (gidNum) return { kind: "number", value: normalizeDigits(gidNum[1]!) };
+  const num = ORDER_NUMBER_RE.exec(trimmed);
+  if (num) return { kind: "number", value: normalizeDigits(num[1]!) };
+  return { kind: "opaque", value: trimmed };
+}
+
+function parseOrderNumberValue(raw: unknown): string | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const gidNum = ORDER_GID_NUM_RE.exec(trimmed);
+  if (gidNum) return normalizeDigits(gidNum[1]!);
+  const num = ORDER_NUMBER_RE.exec(trimmed);
+  if (num) return normalizeDigits(num[1]!);
+  return null;
+}
+
+function analyzeBalanceOrderIdentity(
+  containers: readonly Record<string, unknown>[],
+  orders: readonly Record<string, unknown>[],
+  scheduleObjects: readonly Record<string, unknown>[],
+  requestedOrderIdOrNumber: string | null,
+): { ok: boolean; reason?: string } {
+  const returnedUuids = new Set<string>();
+  const returnedOpaqueIds = new Set<string>();
+  const returnedNumbers = new Set<string>();
+  let hasInvalidField = false;
+
+  const recordIdValue = (val: unknown) => {
+    const parsed = parseOrderIdentityRef(val);
+    if (!parsed) {
+      hasInvalidField = true;
+      return;
+    }
+    if (parsed.kind === "uuid") returnedUuids.add(parsed.value);
+    else if (parsed.kind === "number") returnedNumbers.add(parsed.value);
+    else returnedOpaqueIds.add(parsed.value);
+  };
+
+  const recordNumberValue = (val: unknown) => {
+    const num = parseOrderNumberValue(val);
+    if (num === null) {
+      hasInvalidField = true;
+      return;
+    }
+    returnedNumbers.add(num);
+  };
+
+  for (const c of containers) {
+    if ("orderId" in c && c.orderId !== undefined && c.orderId !== null) recordIdValue(c.orderId);
+    if ("orderGid" in c && c.orderGid !== undefined && c.orderGid !== null) recordIdValue(c.orderGid);
+    if ("orderNumber" in c && c.orderNumber !== undefined && c.orderNumber !== null) recordNumberValue(c.orderNumber);
+  }
+
+  for (const order of orders) {
+    if ("id" in order && order.id !== undefined && order.id !== null) recordIdValue(order.id);
+    if ("orderId" in order && order.orderId !== undefined && order.orderId !== null) recordIdValue(order.orderId);
+    if ("gid" in order && order.gid !== undefined && order.gid !== null) recordIdValue(order.gid);
+    if ("orderNumber" in order && order.orderNumber !== undefined && order.orderNumber !== null) recordNumberValue(order.orderNumber);
+    if ("number" in order && order.number !== undefined && order.number !== null) recordNumberValue(order.number);
+    if ("name" in order && order.name !== undefined && order.name !== null) {
+      if (typeof order.name !== "string" || !order.name.trim()) {
+        hasInvalidField = true;
+      } else {
+        const m = ORDER_NAME_NUMBER_RE.exec(order.name.trim());
+        if (m) returnedNumbers.add(normalizeDigits(m[1]!));
+      }
+    }
+  }
+
+  for (const sched of scheduleObjects) {
+    if ("orderId" in sched && sched.orderId !== undefined && sched.orderId !== null) recordIdValue(sched.orderId);
+    if ("orderGid" in sched && sched.orderGid !== undefined && sched.orderGid !== null) recordIdValue(sched.orderGid);
+    if ("orderNumber" in sched && sched.orderNumber !== undefined && sched.orderNumber !== null) recordNumberValue(sched.orderNumber);
+  }
+
+  if (hasInvalidField) return { ok: false, reason: "invalid order identifier in response" };
+  if (returnedUuids.size > 1) return { ok: false, reason: "contradictory order UUIDs in response" };
+  if (returnedOpaqueIds.size > 1) return { ok: false, reason: "contradictory order IDs in response" };
+  if (returnedUuids.size > 0 && returnedOpaqueIds.size > 0) {
+    return { ok: false, reason: "contradictory order identifier formats in response" };
+  }
+  if (returnedNumbers.size > 1) return { ok: false, reason: "contradictory order numbers in response" };
+
+  if (requestedOrderIdOrNumber !== null) {
+    const req = parseOrderIdentityRef(requestedOrderIdOrNumber);
+    if (!req) return { ok: false, reason: "invalid requested order identifier" };
+    if (req.kind === "uuid") {
+      if (returnedOpaqueIds.size > 0) {
+        return { ok: false, reason: "returned order id is not a UUID matching requested idOrNumber" };
+      }
+      if (returnedUuids.size !== 1 || !returnedUuids.has(req.value)) {
+        return { ok: false, reason: "returned order UUID does not match requested idOrNumber" };
+      }
+    } else if (req.kind === "number") {
+      if (returnedNumbers.size !== 1 || !returnedNumbers.has(req.value)) {
+        return { ok: false, reason: "returned order number does not match requested idOrNumber" };
+      }
+    } else {
+      if (returnedOpaqueIds.size !== 1 || !returnedOpaqueIds.has(req.value)) {
+        return { ok: false, reason: "returned order id does not match requested idOrNumber" };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 type ScheduleAnalysis = {
   present: boolean;
   hasScheduleId: boolean;
@@ -886,6 +1096,7 @@ type ScheduleAnalysis = {
   requestedScheduleMatched: boolean;
   hasContradiction: boolean;
   targetScheduleHasFailure: boolean;
+  scheduleObjects: Record<string, unknown>[];
 };
 
 function scheduleEntryIdOf(obj: Record<string, unknown>): { id: string | null; conflicting: boolean } {
@@ -920,6 +1131,14 @@ function analyzePaymentSchedulesFromHolders(
   const arrayLists: { ids: Set<string> }[] = [];
   const statusesById = new Map<string, Set<string | null>>();
   const visitedArrays = new WeakSet<object>();
+  const scheduleObjects: Record<string, unknown>[] = [];
+  const visitedScheduleObjects = new WeakSet<object>();
+
+  const recordScheduleObj = (obj: Record<string, unknown>) => {
+    if (visitedScheduleObjects.has(obj)) return;
+    visitedScheduleObjects.add(obj);
+    scheduleObjects.push(obj);
+  };
 
   const recordStatus = (id: string, status: string | null) => {
     let seen = statusesById.get(id);
@@ -949,6 +1168,7 @@ function analyzePaymentSchedulesFromHolders(
         hasContradiction = true;
         continue;
       }
+      recordScheduleObj(raw);
       const { id, conflicting } = scheduleEntryIdOf(raw);
       const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim().toLowerCase() : null;
       if (conflicting || !id) {
@@ -975,6 +1195,7 @@ function analyzePaymentSchedulesFromHolders(
           hasContradiction = true;
           continue;
         }
+        recordScheduleObj(item);
         const { id, conflicting } = scheduleEntryIdOf(item);
         const status = typeof item.status === "string" && item.status.trim() ? item.status.trim().toLowerCase() : null;
         if (conflicting || !id) {
@@ -998,6 +1219,7 @@ function analyzePaymentSchedulesFromHolders(
       requestedScheduleMatched: false,
       hasContradiction: false,
       targetScheduleHasFailure: false,
+      scheduleObjects,
     };
   }
 
@@ -1083,6 +1305,7 @@ function analyzePaymentSchedulesFromHolders(
     requestedScheduleMatched,
     hasContradiction,
     targetScheduleHasFailure,
+    scheduleObjects,
   };
 }
 
@@ -1090,8 +1313,20 @@ function populateCollectBalanceSummary(
   summary: OutcomeSummary,
   body: Record<string, unknown>,
   requestedScheduleId: string | null,
+  requestedOrderIdOrNumber: string | null,
 ): void {
   const httpStatus = summary.httpStatus;
+  if (httpStatus === undefined || (httpStatus >= 200 && httpStatus < 300)) {
+    const approvalMeta = extractBalanceApprovalMetadata(body);
+    if (approvalMeta.needsApproval) {
+      if (approvalMeta.hasApprovalId) summary.hasApprovalId = true;
+      summary.approvalRequired = true;
+      summary.requestedScheduleMatched = false;
+      summary.requestedOrderMatched = false;
+      return;
+    }
+  }
+
   const envelopeFailed = hasBodyError(body, true);
   const unknownFlag = hasUnknownFlag(body);
   const containers = balanceContainersOf(body);
@@ -1159,6 +1394,21 @@ function populateCollectBalanceSummary(
         orders.push(c.order);
       }
     }
+    if ("orders" in c && c.orders !== undefined) {
+      hasOrderKey = true;
+      if (!Array.isArray(c.orders) || c.orders.length === 0) {
+        hasInvalidOrder = true;
+      } else {
+        for (const item of c.orders) {
+          if (!isPlainObject(item)) {
+            hasInvalidOrder = true;
+          } else if (!visitedOrders.has(item)) {
+            visitedOrders.add(item);
+            orders.push(item);
+          }
+        }
+      }
+    }
     if ("financialStatus" in c && c.financialStatus !== undefined) {
       if (!isNonEmptyString(c.financialStatus)) {
         hasInvalidFinancialStatus = true;
@@ -1197,6 +1447,12 @@ function populateCollectBalanceSummary(
   }
 
   const scheduleAnalysis = analyzePaymentSchedulesFromHolders(containers, orders, requestedScheduleId, envelopeFailed);
+  const orderIdentity = analyzeBalanceOrderIdentity(
+    containers,
+    orders,
+    scheduleAnalysis.scheduleObjects,
+    requestedOrderIdOrNumber,
+  );
 
   const http2xxNot202 = httpStatus === undefined || (httpStatus >= 200 && httpStatus < 300 && httpStatus !== 202);
   let verdict: "applied" | "pending" | "refused" | "uncertain";
@@ -1225,6 +1481,7 @@ function populateCollectBalanceSummary(
     && !hasInvalidCollectionStatus
     && scheduleAnalysis.present
     && scheduleAnalysis.requestedScheduleMatched
+    && orderIdentity.ok
     && ordersFinancialOk
   ) {
     verdict = "applied";
@@ -1247,6 +1504,8 @@ function populateCollectBalanceSummary(
   } else {
     summary.requestedScheduleMatched = false;
   }
+
+  summary.requestedOrderMatched = verdict === "applied" && orderIdentity.ok;
 
   if (verdict === "refused") {
     const cleanSingleFailure =
@@ -1283,6 +1542,7 @@ function populateCollectBalanceSummary(
       && !unknownFlag
       && !hasInvalidCollectionStatus
       && !scheduleAnalysis.hasContradiction
+      && orderIdentity.ok
       && observedOutcomes.size <= 1
       && (
         (sawPaidStatus && !sawSucceededStatus && otherStatuses.size === 0)
@@ -1297,6 +1557,7 @@ function populateCollectBalanceSummary(
       || otherStatuses.size > 0
       || hasInvalidCollectionStatus
       || scheduleAnalysis.hasContradiction
+      || !orderIdentity.ok
       || embeddedHttpUncertain
       || unknownFlag
       || hasUnknownOrderStatus
@@ -1313,6 +1574,22 @@ function requestedParamString(params: unknown, key: string): string | null {
   return null;
 }
 
+function nonEmptyOrderRefParam(value: unknown): string | null {
+  if (isNonEmptyString(value)) return value.trim();
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return null;
+}
+
+function requestedOrderRef(params: unknown): string | null {
+  if (!isPlainObject(params)) return null;
+  const direct = nonEmptyOrderRefParam(params.idOrNumber) ?? nonEmptyOrderRefParam(params.orderId);
+  if (direct !== null) return direct;
+  if (isPlainObject(params.body)) {
+    return nonEmptyOrderRefParam(params.body.idOrNumber) ?? nonEmptyOrderRefParam(params.body.orderId);
+  }
+  return null;
+}
+
 function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" | "params">): OutcomeSummary | undefined {
   if (!isPlainObject(detail)) return undefined;
   const summary: OutcomeSummary = {};
@@ -1325,7 +1602,8 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
   if (body) {
     if (request?.action === "cm.order.collect_balance") {
       const requestedScheduleId = requestedParamString(request.params, "scheduleId");
-      populateCollectBalanceSummary(summary, body, requestedScheduleId);
+      const requestedOrderIdOrNumber = requestedOrderRef(request.params);
+      populateCollectBalanceSummary(summary, body, requestedScheduleId, requestedOrderIdOrNumber);
       return Object.keys(summary).length > 0 ? summary : undefined;
     }
 
@@ -1345,6 +1623,16 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
     const isReconciliation =
       "resolutionStatus" in body || "resolved" in body || "operationId" in body || "resolution" in body
       || (request?.action === "cm.payment.reconciliation_resolve" && isReconStatus2xx);
+
+    if (!isReconciliation && (summary.httpStatus === undefined || (summary.httpStatus >= 200 && summary.httpStatus < 300))) {
+      const approvalMeta = extractBalanceApprovalMetadata(body);
+      if (approvalMeta.needsApproval) {
+        if (approvalMeta.hasApprovalId) summary.hasApprovalId = true;
+        summary.approvalRequired = true;
+        return Object.keys(summary).length > 0 ? summary : undefined;
+      }
+    }
+
     const isRefund = "refund" in body || "refunds" in body || "legs" in body || "refundIds" in body;
     const isPayment = PAYMENT_BODY_KEYS.some((key) => key in body);
     const isSchedule = scheduleAnalysis.present;
@@ -1352,7 +1640,7 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
 
     if (isReconciliation) {
       summary.resourceKind = "reconciliation";
-      summary.hasResourceId = isNonEmptyString(body.operationId);
+      summary.hasResourceId = isCanonicalNonEmptyString(body.operationId);
     } else if (isRefund) {
       summary.resourceKind = "refund";
       const refundHasId = "refund" in body
@@ -1445,7 +1733,7 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
         summary.operation = exactAllowlisted(body.operation, SUMMARY_RECONCILIATION_OPERATIONS) ?? "unknown";
       }
       if (isNonEmptyString(body.provider)) {
-        summary.provider = (normalizedAllowlisted(body.provider, SUMMARY_PROVIDERS) ?? "unknown") as PaymentProviderId | "unknown";
+        summary.provider = (exactAllowlisted(body.provider, SUMMARY_PROVIDERS) ?? "unknown") as PaymentProviderId | "unknown";
       }
       const resolution = exactAllowlisted(body.resolution, SUMMARY_RECONCILIATION_RESOLUTIONS);
       if (resolution !== undefined) summary.resolution = resolution;
@@ -1456,10 +1744,12 @@ function outcomeSummaryOf(detail: unknown, request?: Pick<GovRequest, "action" |
       if (typeof body.resolved === "boolean") summary.resolved = body.resolved;
       if (body.providerStatus === null) {
         summary.providerStatus = null;
-      } else if (isNonEmptyString(body.providerStatus)) {
+      } else if (isCanonicalNonEmptyString(body.providerStatus)) {
         summary.providerStatus = normalizedAllowlisted(body.providerStatus, SUMMARY_PROVIDER_STATUSES) ?? "unknown";
+      } else if (isNonEmptyString(body.providerStatus)) {
+        summary.providerStatus = "unknown";
       }
-      if (typeof body.nextDueAt === "string" && SUMMARY_ISO_RE.test(body.nextDueAt) && Number.isFinite(Date.parse(body.nextDueAt))) {
+      if (isValidIsoTimestamp(body.nextDueAt)) {
         summary.nextDueAt = body.nextDueAt;
       } else if (body.nextDueAt === null) {
         summary.nextDueAt = null;
