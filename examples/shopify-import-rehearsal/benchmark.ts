@@ -53,6 +53,7 @@ export type BenchVariant = {
   sku: string;
   priceMinor: number;
   compareAtMinor: number | null;
+  inventoryTracked: boolean;
   inventoryQty: number;
   inventoryPolicy: "deny" | "continue";
   taxable: boolean;
@@ -225,6 +226,7 @@ const DEFAULT_SEED = 20261001;
 const DEFAULT_CURRENCY = "CAD";
 const MAX_CANONICAL_NDJSON_BATCH = 1_000;
 const MAX_METAFIELDS_PER_BATCH = 25;
+const MAX_VERIFIABLE_COLLECTION_PRODUCTS = 500;
 const FIVE_MINUTES_MS = 300_000;
 
 const ZERO_DECIMAL_CURRENCIES = new Set([
@@ -305,7 +307,6 @@ const FIELD_COMPATIBILITY_SPECS: readonly FieldSpec[] = [
   { field: "Vendor", scope: "catalog_csv", status: "supported", action: "Direct 1:1 import" },
   { field: "Type", scope: "catalog_csv", status: "supported", action: "Direct 1:1 import" },
   { field: "Tags", scope: "catalog_csv", status: "supported", action: "Direct 1:1 import" },
-  { field: "Status", scope: "catalog_csv", status: "supported", action: "Direct 1:1 import" },
   { field: "Collection", scope: "catalog_csv", status: "supported", action: "Maps to collection memberships" },
   { field: "Option1 Name", scope: "catalog_csv", status: "supported", action: "Direct 1:1 variant option" },
   { field: "Option1 Value", scope: "catalog_csv", status: "supported", action: "Direct 1:1 variant option" },
@@ -329,6 +330,7 @@ const FIELD_COMPATIBILITY_SPECS: readonly FieldSpec[] = [
   { field: "Material (product.metafields.custom.material)", scope: "catalog_csv", status: "supported", action: "Direct 1:1 product metafield" },
   { field: "Customer Identity & Marketing Consent (archway.migration.v1)", scope: "customers", status: "supported", action: "Silent canonical NDJSON import with watermark protection" },
   { field: "Historical Orders, Line Items & Refunds (archway.migration.v1)", scope: "orders", status: "supported", action: "Silent canonical NDJSON import (zero webhooks or buyer email)" },
+  { field: "Status", scope: "catalog_csv", status: "conditional", action: "Imported safely as draft in live rehearsal; publish active products after cutover validation" },
   { field: "Image Src", scope: "catalog_csv", status: "conditional", action: "Copy product images to your media host or allowlist origin in ARCHWAY_MEDIA_ORIGINS" },
   { field: "Variant Image", scope: "catalog_csv", status: "conditional", action: "Copy variant images to your media host or allowlist origin in ARCHWAY_MEDIA_ORIGINS" },
   { field: "Variant Fulfillment Service", scope: "catalog_csv", status: "conditional", action: "Manual rows map directly; reconnect third-party 3PL fulfillment services for non-manual rows" },
@@ -613,39 +615,281 @@ export function resolveOptions(input: Partial<BenchmarkOptions> = {}): ResolvedB
 }
 
 type CatalogDigestInput = {
-  sku: string;
   handle: string;
-  priceMinor: number;
-  inventoryQty: number;
-  taxable: boolean;
+  title: string;
+  descriptionHtml: string;
+  vendor: string;
+  productType: string;
+  tags: readonly string[];
+  collection: string;
   taxCode: string;
   seoTitle: string;
   seoDescription: string;
   material: string;
-  collection: string;
+  sku: string;
+  options: readonly { name: string; value: string }[];
+  priceMinor: number;
+  compareAtMinor: number | null;
+  inventoryTracked: boolean;
+  inventoryQty: number;
+  inventoryPolicy: "deny" | "continue";
+  taxable: boolean;
+  requiresShipping: boolean;
+  weightGrams: number;
+  barcode: string;
 };
 
 function catalogDigestLine(entry: CatalogDigestInput): string {
-  return [
-    entry.sku,
+  return `${JSON.stringify([
     entry.handle,
-    entry.priceMinor,
-    entry.inventoryQty,
-    entry.taxable ? 1 : 0,
+    entry.title,
+    entry.descriptionHtml,
+    entry.vendor,
+    entry.productType,
+    entry.tags,
+    entry.collection,
     entry.taxCode,
     entry.seoTitle,
     entry.seoDescription,
     entry.material,
-    entry.collection,
-  ].join("|") + "\n";
+    entry.sku,
+    entry.options.map((opt) => [opt.name, opt.value]),
+    entry.priceMinor,
+    entry.compareAtMinor,
+    entry.inventoryTracked,
+    entry.inventoryQty,
+    entry.inventoryPolicy,
+    entry.taxable,
+    entry.requiresShipping,
+    entry.weightGrams,
+    entry.barcode,
+  ])}\n`;
 }
 
-function customerHistoryDigestLine(email: string, firstName: string, lastName: string): string {
-  return `customer|${email.toLowerCase()}|${firstName}|${lastName}\n`;
+function customerHistoryDigestLine(
+  email: string,
+  firstName: string,
+  lastName: string,
+  acceptsMarketing: boolean,
+): string {
+  return `${JSON.stringify(["customer", email.toLowerCase(), firstName, lastName, acceptsMarketing])}\n`;
 }
 
-function orderHistoryDigestLine(externalId: string, currency: string, totalMinor: string, refundedMinor: string): string {
-  return `order|${externalId}|${currency.toUpperCase()}|${totalMinor}|${refundedMinor}\n`;
+type OrderLineDigest = {
+  sku: string;
+  quantity: number;
+  unitPriceMinor: string;
+  discountMinor: string;
+};
+
+type RefundLineDigest = {
+  sku: string;
+  quantity: number;
+  subtotalMinor: string;
+  taxMinor: string;
+  restockType: string;
+};
+
+type OrderRefundDigest = {
+  amountMinor: string;
+  lineItems: readonly RefundLineDigest[];
+};
+
+type OrderHistoryDigestInput = {
+  externalId: string;
+  currency: string;
+  subtotalMinor: string;
+  discountMinor: string;
+  shippingMinor: string;
+  taxMinor: string;
+  totalMinor: string;
+  refundedMinor: string;
+  lines: readonly OrderLineDigest[];
+  refunds: readonly OrderRefundDigest[];
+};
+
+function sortByJson<T>(entries: readonly T[]): T[] {
+  return [...entries].sort((a, b) => {
+    const left = JSON.stringify(a);
+    const right = JSON.stringify(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+}
+
+function orderHistoryDigestLine(entry: OrderHistoryDigestInput): string {
+  const canonicalLines = sortByJson(
+    entry.lines.map((line) => [line.sku, line.quantity, line.unitPriceMinor, line.discountMinor]),
+  );
+  const canonicalRefunds = sortByJson(
+    entry.refunds.map((refund) => [
+      refund.amountMinor,
+      sortByJson(
+        refund.lineItems.map((rl) => [rl.sku, rl.quantity, rl.subtotalMinor, rl.taxMinor, rl.restockType]),
+      ),
+    ]),
+  );
+  return `${JSON.stringify([
+    "order",
+    entry.externalId,
+    entry.currency.toUpperCase(),
+    entry.subtotalMinor,
+    entry.discountMinor,
+    entry.shippingMinor,
+    entry.taxMinor,
+    entry.totalMinor,
+    entry.refundedMinor,
+    canonicalLines,
+    canonicalRefunds,
+  ])}\n`;
+}
+
+function canonicalOrderDigestFromNdjson(parsed: Record<string, unknown>): {
+  digestInput: OrderHistoryDigestInput;
+  refundCount: number;
+  refundedSum: number;
+  error?: string;
+} {
+  const externalId = String(parsed.external_id ?? "");
+  const orderCurrency = String(parsed.currency ?? "").toUpperCase();
+  const subtotal = Number(parsed.subtotal_minor ?? 0);
+  const tax = Number(parsed.tax_minor ?? 0);
+  const shipping = Number(parsed.shipping_minor ?? 0);
+  const discount = Number(parsed.discount_minor ?? 0);
+  const total = Number(parsed.total_minor ?? 0);
+  const payload = parsed.payload_json as {
+    line_items?: { id?: string; sku?: string; quantity?: number; price_minor?: number; discount_minor?: number }[];
+    refunds?: {
+      amount_minor?: number;
+      refund_line_items?: {
+        line_item_id?: string;
+        quantity?: number;
+        subtotal_minor?: number;
+        tax_minor?: number;
+        restock_type?: string;
+      }[];
+    }[];
+  } | null;
+
+  const rawLines = Array.isArray(payload?.line_items) ? payload.line_items : [];
+  const lineSkuById = new Map<string, string>();
+  const lines: OrderLineDigest[] = [];
+  for (const line of rawLines) {
+    const lineId = String(line.id ?? "");
+    const sku = String(line.sku ?? "");
+    const quantity = Number(line.quantity ?? 0);
+    const priceMinor = Number(line.price_minor ?? 0);
+    const lineDiscountMinor = Number(line.discount_minor ?? 0);
+    if (!Number.isInteger(quantity) || quantity <= 0 || !Number.isSafeInteger(priceMinor) || priceMinor < 0 || !Number.isSafeInteger(lineDiscountMinor) || lineDiscountMinor < 0) {
+      return {
+        digestInput: {
+          externalId,
+          currency: orderCurrency,
+          subtotalMinor: String(subtotal),
+          discountMinor: String(discount),
+          shippingMinor: String(shipping),
+          taxMinor: String(tax),
+          totalMinor: String(total),
+          refundedMinor: "0",
+          lines: [],
+          refunds: [],
+        },
+        refundCount: 0,
+        refundedSum: 0,
+        error: `invalid line item on order ${externalId}`,
+      };
+    }
+    if (lineId) lineSkuById.set(lineId, sku);
+    lines.push({
+      sku,
+      quantity,
+      unitPriceMinor: String(priceMinor),
+      discountMinor: String(lineDiscountMinor),
+    });
+  }
+
+  const rawRefunds = Array.isArray(payload?.refunds) ? payload.refunds : [];
+  const refunds: OrderRefundDigest[] = [];
+  let refundedSum = 0;
+  for (const refund of rawRefunds) {
+    const amount = Number(refund.amount_minor ?? 0);
+    if (!Number.isSafeInteger(amount) || amount < 0) {
+      return {
+        digestInput: {
+          externalId,
+          currency: orderCurrency,
+          subtotalMinor: String(subtotal),
+          discountMinor: String(discount),
+          shippingMinor: String(shipping),
+          taxMinor: String(tax),
+          totalMinor: String(total),
+          refundedMinor: "0",
+          lines,
+          refunds: [],
+        },
+        refundCount: 0,
+        refundedSum: 0,
+        error: `invalid refund amount on order ${externalId}`,
+      };
+    }
+    refundedSum += amount;
+    const rawRefundLines = Array.isArray(refund.refund_line_items) ? refund.refund_line_items : [];
+    const refundLineDigests: RefundLineDigest[] = [];
+    for (const rl of rawRefundLines) {
+      const refLineId = String(rl.line_item_id ?? "");
+      const sku = lineSkuById.get(refLineId);
+      const quantity = Number(rl.quantity ?? 0);
+      const rlSubtotal = Number(rl.subtotal_minor ?? 0);
+      const rlTax = Number(rl.tax_minor ?? 0);
+      const restockType = String(rl.restock_type ?? "NO_RESTOCK").toUpperCase();
+      if (sku === undefined || !Number.isInteger(quantity) || quantity < 0 || !Number.isSafeInteger(rlSubtotal) || rlSubtotal < 0 || !Number.isSafeInteger(rlTax) || rlTax < 0) {
+        return {
+          digestInput: {
+            externalId,
+            currency: orderCurrency,
+            subtotalMinor: String(subtotal),
+            discountMinor: String(discount),
+            shippingMinor: String(shipping),
+            taxMinor: String(tax),
+            totalMinor: String(total),
+            refundedMinor: String(refundedSum),
+            lines,
+            refunds: [],
+          },
+          refundCount: 0,
+          refundedSum: 0,
+          error: `invalid refund line item on order ${externalId}`,
+        };
+      }
+      refundLineDigests.push({
+        sku,
+        quantity,
+        subtotalMinor: String(rlSubtotal),
+        taxMinor: String(rlTax),
+        restockType,
+      });
+    }
+    refunds.push({
+      amountMinor: String(amount),
+      lineItems: refundLineDigests,
+    });
+  }
+
+  return {
+    digestInput: {
+      externalId,
+      currency: orderCurrency,
+      subtotalMinor: String(subtotal),
+      discountMinor: String(discount),
+      shippingMinor: String(shipping),
+      taxMinor: String(tax),
+      totalMinor: String(total),
+      refundedMinor: String(refundedSum),
+      lines,
+      refunds,
+    },
+    refundCount: rawRefunds.length,
+    refundedSum,
+  };
 }
 
 /** Generate a deterministic Shopify-format Products CSV and canonical archway.migration.v1 NDJSON dataset. */
@@ -703,11 +947,12 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     const collection = collectionNames[(productIndex - 1) % collectionNames.length]!;
     seenCollections.add(collection);
     const material = pick(rng, MATERIALS);
-    const tags = [
+    const tagList = [
       "bench-migration",
       productType.toLowerCase().replace(/\s+/g, "-"),
       ...(isUtf8 ? ["édition-spéciale"] : ["core"]),
-    ].join(", ");
+    ];
+    const tags = tagList.join(", ");
     const status = productIndex % 10 === 0 ? "draft" : "active";
     const basePriceMinor = randInt(rng, 850, 24_900);
     const taxCode = productIndex % 7 === 0 ? "txcd_00000000" : "txcd_99999999";
@@ -794,17 +1039,32 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
 
       totalInventoryUnits += inventoryQty;
       totalCatalogValueMinor += BigInt(priceMinor);
+      const variantOptions: { name: string; value: string }[] = [{ name: "Size", value: opt1Val }];
+      if (optionArity >= 2) variantOptions.push({ name: "Color", value: opt2Val });
+      if (optionArity >= 3) variantOptions.push({ name: "Finish", value: opt3Val });
       catalogHash.update(catalogDigestLine({
-        sku,
         handle,
-        priceMinor,
-        inventoryQty,
-        taxable,
+        title,
+        descriptionHtml,
+        vendor,
+        productType,
+        tags: tagList,
+        collection,
         taxCode,
         seoTitle,
         seoDescription,
         material,
-        collection,
+        sku,
+        options: variantOptions,
+        priceMinor,
+        compareAtMinor,
+        inventoryTracked: true,
+        inventoryQty,
+        inventoryPolicy,
+        taxable,
+        requiresShipping: true,
+        weightGrams,
+        barcode,
       }));
       skuCatalog.push({ sku, title, priceMinor });
     }
@@ -847,9 +1107,10 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     sku: string;
     quantity: number;
     price_minor: number;
+    discount_minor: number;
   };
 
-  const orderRecords: { record: Record<string, unknown>; refundedMinor: number }[] = [];
+  const orderRecords: { record: Record<string, unknown>; digestInput: OrderHistoryDigestInput }[] = [];
   let expectedRefunds = 0;
   let partiallyRefundedOrders = 0;
   let fullyRefundedOrders = 0;
@@ -872,10 +1133,14 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
         sku: picked.sku,
         quantity,
         price_minor: picked.priceMinor,
+        discount_minor: 0,
       });
     }
 
-    const discountMinor = o % 5 === 0 ? Math.min(500, Math.floor(subtotalMinor / 10)) : 0;
+    const firstLineGross = lineItems[0]!.price_minor * lineItems[0]!.quantity;
+    const discountMinor = o % 5 === 0 ? Math.min(500, Math.floor(firstLineGross / 2)) : 0;
+    lineItems[0]!.discount_minor = discountMinor;
+
     const shippingMinor = o % 4 === 0 ? 0 : 950;
     const taxableBase = subtotalMinor - discountMinor;
     const taxMinor = Math.floor((taxableBase * 5) / 100);
@@ -890,6 +1155,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     let financialStatus: "PAID" | "PARTIALLY_REFUNDED" | "REFUNDED" = "PAID";
     let fulfillmentStatus: "FULFILLED" | "UNFULFILLED" = "FULFILLED";
     const refunds: Record<string, unknown>[] = [];
+    const refundDigests: OrderRefundDigest[] = [];
     let orderRefundedMinor = 0;
 
     if (o % 12 === 0) {
@@ -899,17 +1165,28 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       expectedRefunds++;
       orderRefundedMinor = totalMinor;
       expectedRefundedTotalMinor += BigInt(totalMinor);
+      const refundLines = lineItems.map((line) => ({
+        line_item_id: line.id,
+        quantity: line.quantity,
+        restock_type: "CANCEL",
+        subtotal_minor: line.price_minor * line.quantity - line.discount_minor,
+        tax_minor: 0,
+      }));
       refunds.push({
         id: String(9_000_000 + o),
         created_at: updatedAt,
         note: "Benchmark full cancellation refund",
         amount_minor: totalMinor,
-        refund_line_items: lineItems.map((line) => ({
-          line_item_id: line.id,
+        refund_line_items: refundLines,
+      });
+      refundDigests.push({
+        amountMinor: String(totalMinor),
+        lineItems: lineItems.map((line) => ({
+          sku: line.sku,
           quantity: line.quantity,
-          restock_type: "CANCEL",
-          subtotal_minor: line.price_minor * line.quantity,
-          tax_minor: 0,
+          subtotalMinor: String(line.price_minor * line.quantity - line.discount_minor),
+          taxMinor: "0",
+          restockType: "CANCEL",
         })),
       });
     } else if (o % 8 === 0) {
@@ -918,7 +1195,8 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       partiallyRefundedOrders++;
       expectedRefunds++;
       const firstLine = lineItems[0]!;
-      const refundMinor = Math.min(totalMinor, firstLine.price_minor);
+      const firstLineNet = firstLine.price_minor * firstLine.quantity - firstLine.discount_minor;
+      const refundMinor = Math.min(totalMinor, Math.floor(firstLineNet / firstLine.quantity));
       orderRefundedMinor = refundMinor;
       expectedRefundedTotalMinor += BigInt(refundMinor);
       refunds.push({
@@ -936,6 +1214,18 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
           },
         ],
       });
+      refundDigests.push({
+        amountMinor: String(refundMinor),
+        lineItems: [
+          {
+            sku: firstLine.sku,
+            quantity: 1,
+            subtotalMinor: String(refundMinor),
+            taxMinor: "0",
+            restockType: "RETURN",
+          },
+        ],
+      });
     }
 
     if (o % 10 === 0) sourceFieldHits["Order POS Register Metadata"]!++;
@@ -947,7 +1237,23 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
     expectedOrdersTotalMinor += BigInt(totalMinor);
 
     orderRecords.push({
-      refundedMinor: orderRefundedMinor,
+      digestInput: {
+        externalId,
+        currency: options.currency,
+        subtotalMinor: String(subtotalMinor),
+        discountMinor: String(discountMinor),
+        shippingMinor: String(shippingMinor),
+        taxMinor: String(taxMinor),
+        totalMinor: String(totalMinor),
+        refundedMinor: String(orderRefundedMinor),
+        lines: lineItems.map((line) => ({
+          sku: line.sku,
+          quantity: line.quantity,
+          unitPriceMinor: String(line.price_minor),
+          discountMinor: String(line.discount_minor),
+        })),
+        refunds: refundDigests,
+      },
       record: {
         contract_version: "archway.migration.v1",
         entity_type: "order",
@@ -986,6 +1292,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
 
   for (const customer of customerList) {
     const spentMinor = Number(customer.totalSpentMinor);
+    const acceptsEmailMarketing = Number(customer.externalId) % 2 === 0;
     const record = {
       contract_version: "archway.migration.v1",
       entity_type: "customer",
@@ -998,7 +1305,7 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       phone: null,
       first_name: customer.firstName,
       last_name: customer.lastName,
-      accepts_email_marketing: Number(customer.externalId) % 2 === 0,
+      accepts_email_marketing: acceptsEmailMarketing,
       accepts_sms_marketing: false,
       orders_count: customer.ordersCount,
       total_spent_minor: spentMinor,
@@ -1014,19 +1321,14 @@ export function generateShopifyDataset(rawOptions: Partial<BenchmarkOptions> = {
       payload_json: { note: "Synthetic migration benchmark customer" },
     };
     ndjsonLines.push(JSON.stringify(record));
-    historyHash.update(customerHistoryDigestLine(customer.email, customer.firstName, customer.lastName));
+    historyHash.update(
+      customerHistoryDigestLine(customer.email, customer.firstName, customer.lastName, acceptsEmailMarketing),
+    );
   }
 
-  for (const { record, refundedMinor } of orderRecords) {
+  for (const { record, digestInput } of orderRecords) {
     ndjsonLines.push(JSON.stringify(record));
-    historyHash.update(
-      orderHistoryDigestLine(
-        String(record.external_id),
-        String(record.currency),
-        String(record.total_minor),
-        String(refundedMinor),
-      ),
-    );
+    historyHash.update(orderHistoryDigestLine(digestInput));
   }
 
   return {
@@ -1081,6 +1383,9 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       const value = row[header];
       if (value !== undefined && value.trim() !== "") {
         if (header === "Variant Fulfillment Service" && value.trim().toLowerCase() === "manual") {
+          continue;
+        }
+        if (header === "Status" && value.trim().toLowerCase() === "draft") {
           continue;
         }
         csvFieldHits.set(header, (csvFieldHits.get(header) ?? 0) + 1);
@@ -1142,6 +1447,7 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       }
       const taxable = taxableRaw === "TRUE";
       const requiresShipping = (row["Variant Requires Shipping"] ?? "TRUE").trim().toUpperCase() !== "FALSE";
+      const inventoryTracked = (row["Variant Inventory Tracker"] ?? "").trim() !== "";
       const inventoryPolicy = (row["Variant Inventory Policy"] ?? "").trim().toLowerCase() === "continue" ? "continue" : "deny";
 
       const options: { name: string; value: string }[] = [];
@@ -1152,16 +1458,18 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       }
       if (!options.length) options.push({ name: "Title", value: "Default Title" });
 
+      const barcode = (row["Variant Barcode"] ?? "").trim();
       product.variants.push({
         sku,
         priceMinor,
         compareAtMinor,
+        inventoryTracked,
         inventoryQty,
         inventoryPolicy,
         taxable,
         requiresShipping,
         weightGrams,
-        barcode: (row["Variant Barcode"] ?? "").trim(),
+        barcode,
         options,
       });
 
@@ -1169,16 +1477,28 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       parsedInventoryUnits += inventoryQty;
       parsedCatalogValueMinor += BigInt(priceMinor);
       catalogHash.update(catalogDigestLine({
-        sku,
         handle,
-        priceMinor,
-        inventoryQty,
-        taxable,
+        title: product.title,
+        descriptionHtml: product.descriptionHtml,
+        vendor: product.vendor,
+        productType: product.productType,
+        tags: product.tags,
+        collection: product.collection,
         taxCode: product.taxCode,
         seoTitle: product.seoTitle,
         seoDescription: product.seoDescription,
         material: product.material,
-        collection: product.collection,
+        sku,
+        options,
+        priceMinor,
+        compareAtMinor,
+        inventoryTracked,
+        inventoryQty,
+        inventoryPolicy,
+        taxable,
+        requiresShipping,
+        weightGrams,
+        barcode,
       }));
     } catch (error) {
       errors.push(`catalog row ${i + 2}: ${(error as Error).message}`);
@@ -1220,13 +1540,14 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
       const email = String(parsed.email ?? "");
       const firstName = String(parsed.first_name ?? "");
       const lastName = String(parsed.last_name ?? "");
+      const acceptsMarketing = Boolean(parsed.accepts_email_marketing);
       const totalSpentMinor = Number(parsed.total_spent_minor ?? 0);
       if (!externalId || !email.includes("@") || !Number.isSafeInteger(totalSpentMinor)) {
         errors.push(`ndjson line ${i + 1}: invalid customer record ${externalId}`);
         continue;
       }
       customerLines.push(line);
-      historyHash.update(customerHistoryDigestLine(email, firstName, lastName));
+      historyHash.update(customerHistoryDigestLine(email, firstName, lastName, acceptsMarketing));
     } else if (parsed.entity_type === "order") {
       const externalId = String(parsed.external_id ?? "");
       const orderCurrency = String(parsed.currency ?? "").toUpperCase();
@@ -1239,26 +1560,20 @@ export function parseAndAuditDataset(dataset: GeneratedDataset): ParsedAudit {
         errors.push(`ndjson line ${i + 1}: order ${externalId} fails minor-unit reconciliation`);
         continue;
       }
-      const payload = parsed.payload_json as { refunds?: { amount_minor?: number }[] } | null;
-      const refunds = Array.isArray(payload?.refunds) ? payload.refunds : [];
-      let orderRefundSum = 0;
-      for (const refund of refunds) {
-        const amount = Number(refund.amount_minor ?? 0);
-        if (!Number.isSafeInteger(amount) || amount < 0) {
-          errors.push(`ndjson line ${i + 1}: invalid refund amount on order ${externalId}`);
-          continue;
-        }
-        orderRefundSum += amount;
-        parsedRefunds++;
-        parsedRefundedTotalMinor += BigInt(amount);
+      const parsedOrder = canonicalOrderDigestFromNdjson(parsed);
+      if (parsedOrder.error) {
+        errors.push(`ndjson line ${i + 1}: ${parsedOrder.error}`);
+        continue;
       }
-      if (orderRefundSum > total) {
+      if (parsedOrder.refundedSum > total) {
         errors.push(`ndjson line ${i + 1}: refunded total exceeds order total on ${externalId}`);
         continue;
       }
+      parsedRefunds += parsedOrder.refundCount;
+      parsedRefundedTotalMinor += BigInt(parsedOrder.refundedSum);
       orderLines.push(line);
       parsedOrdersTotalMinor += BigInt(total);
-      historyHash.update(orderHistoryDigestLine(externalId, orderCurrency, String(total), String(orderRefundSum)));
+      historyHash.update(orderHistoryDigestLine(parsedOrder.digestInput));
     } else {
       errors.push(`ndjson line ${i + 1}: unknown entity_type ${String(parsed.entity_type)}`);
     }
@@ -1359,7 +1674,7 @@ function chunkItems<T>(items: readonly T[], maxPerBatch: number): T[][] {
   return batches;
 }
 
-async function runWithConcurrency<T, R>(
+export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number) => Promise<R>,
@@ -1367,14 +1682,25 @@ async function runWithConcurrency<T, R>(
   if (!items.length) return [];
   const results = new Array<R>(items.length);
   let cursor = 0;
+  let hasError = false;
+  let firstError: unknown;
   const workerCount = Math.min(concurrency, items.length);
   await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (true) {
+    while (!hasError) {
       const index = cursor++;
       if (index >= items.length) return;
-      results[index] = await worker(items[index]!, index);
+      try {
+        results[index] = await worker(items[index]!, index);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
     }
   }));
+  if (hasError) throw firstError;
   return results;
 }
 
@@ -1430,16 +1756,28 @@ async function startDryRunLoopbackServer(orgId: string, token: string): Promise<
             batchSkus++;
             importedInventoryUnits += variant.inventoryQty;
             catalogHash.update(catalogDigestLine({
-              sku: variant.sku,
               handle: product.handle,
-              priceMinor: variant.priceMinor,
-              inventoryQty: variant.inventoryQty,
-              taxable: variant.taxable,
+              title: product.title,
+              descriptionHtml: product.descriptionHtml,
+              vendor: product.vendor,
+              productType: product.productType,
+              tags: product.tags,
+              collection: product.collection,
               taxCode: product.taxCode,
               seoTitle: product.seoTitle,
               seoDescription: product.seoDescription,
               material: product.material,
-              collection: product.collection,
+              sku: variant.sku,
+              options: variant.options,
+              priceMinor: variant.priceMinor,
+              compareAtMinor: variant.compareAtMinor,
+              inventoryTracked: variant.inventoryTracked,
+              inventoryQty: variant.inventoryQty,
+              inventoryPolicy: variant.inventoryPolicy,
+              taxable: variant.taxable,
+              requiresShipping: variant.requiresShipping,
+              weightGrams: variant.weightGrams,
+              barcode: variant.barcode,
             }));
           }
         }
@@ -1473,21 +1811,19 @@ async function startDryRunLoopbackServer(orgId: string, token: string): Promise<
                 String(parsed.email ?? ""),
                 String(parsed.first_name ?? ""),
                 String(parsed.last_name ?? ""),
+                Boolean(parsed.accepts_email_marketing),
               ),
             );
           } else if (parsed.entity_type === "order") {
-            const payload = parsed.payload_json as { refunds?: { amount_minor?: number }[] } | null;
-            const refundedSum = (payload?.refunds ?? []).reduce((sum, r) => sum + Number(r.amount_minor ?? 0), 0);
+            const parsedOrder = canonicalOrderDigestFromNdjson(parsed);
+            if (parsedOrder.error) {
+              rejected++;
+              errors.push({ line: i + 1, message: parsedOrder.error });
+              continue;
+            }
             importedOrders++;
             accepted++;
-            historyHash.update(
-              orderHistoryDigestLine(
-                String(parsed.external_id ?? ""),
-                String(parsed.currency ?? ""),
-                String(parsed.total_minor ?? 0),
-                String(refundedSum),
-              ),
-            );
+            historyHash.update(orderHistoryDigestLine(parsedOrder.digestInput));
           } else {
             rejected++;
             errors.push({ line: i + 1, message: `Unknown entity_type ${String(parsed.entity_type)}` });
@@ -1638,13 +1974,25 @@ type SavedAdminProduct = {
   version: number;
   handle: string;
   title: string;
+  descriptionHtml?: string | null;
+  vendor?: string | null;
+  productType?: string | null;
+  tags?: string[];
+  status?: string;
   taxCode?: string | null;
   seo?: { title?: string | null; description?: string | null } | null;
   variants: {
     id: string;
     sku: string | null;
+    options?: { name: string; value: string }[];
     priceMinor: number;
+    compareAtMinor?: number | null;
+    barcode?: string | null;
     taxable: boolean;
+    requiresShipping?: boolean;
+    weightGrams?: number | null;
+    inventoryPolicy?: string;
+    inventoryTracked?: boolean;
     onHand?: number | null;
     onHandAtDefault?: number | null;
   }[];
@@ -1666,12 +2014,46 @@ type SavedAdminCustomer = {
   email?: string;
   firstName?: string | null;
   lastName?: string | null;
+  acceptsMarketing?: boolean;
 };
 
-type SavedAdminOrder = {
+type SavedAdminOrderLine = {
   id: string;
-  currency: string;
-  totals: { totalMinor: string; refundedMinor: string };
+  sku: string | null;
+  quantity: number;
+  unitPriceMinor: string;
+  discountMinor: string;
+};
+
+type SavedAdminRefundLineItem = {
+  lineItemId: string;
+  quantity: number;
+  subtotalMinor: string;
+  taxMinor: string;
+  restockType: string;
+};
+
+type SavedAdminRefund = {
+  id: string;
+  amountMinor: string;
+  refundLineItems?: SavedAdminRefundLineItem[];
+};
+
+type SavedAdminOrderDetail = {
+  order: {
+    id: string;
+    currency: string;
+    totals: {
+      subtotalMinor: string;
+      discountMinor: string;
+      shippingMinor: string;
+      taxMinor: string;
+      totalMinor: string;
+      refundedMinor: string;
+    };
+  } | null;
+  lines?: SavedAdminOrderLine[];
+  refunds?: SavedAdminRefund[];
 };
 
 async function runLiveImport(
@@ -1717,6 +2099,18 @@ async function runLiveImport(
     return (await response.json()) as T;
   }
 
+  // Verify destination shop currency before any writes (new variants inherit shop currency).
+  const shop = await adminJson<{ currencyCode?: string }>("GET", "/shop");
+  const shopCurrency = shop.currencyCode?.trim().toUpperCase();
+  if (!shopCurrency) {
+    throw new Error("Live preflight GET /shop did not return a valid currencyCode.");
+  }
+  if (shopCurrency !== options.currency) {
+    throw new Error(
+      `Destination shop currency is ${shopCurrency}, which does not match --currency ${options.currency}. Pass --currency ${shopCurrency} or target a ${options.currency} shop.`,
+    );
+  }
+
   // Resolve active destination location so POST /products writes real inventoryQuantities atomically.
   const locationRes = await adminJson<{ locations?: SavedAdminLocation[] }>("GET", "/locations");
   const locations = locationRes.locations ?? [];
@@ -1724,6 +2118,20 @@ async function runLiveImport(
     locations.find((loc) => loc.active !== false);
   if (!defaultLocation?.id) {
     throw new Error("Live import requires at least one active location from GET /locations to persist inventory quantities.");
+  }
+
+  // Fail closed before any writes when a collection exceeds GET /collections/:id's 500-product readback cap.
+  const expectedCountsByCollection = new Map<string, number>();
+  for (const product of audit.products) {
+    if (!product.collection) continue;
+    expectedCountsByCollection.set(product.collection, (expectedCountsByCollection.get(product.collection) ?? 0) + 1);
+  }
+  for (const [title, count] of expectedCountsByCollection) {
+    if (count > MAX_VERIFIABLE_COLLECTION_PRODUCTS) {
+      throw new Error(
+        `Collection ${JSON.stringify(title)} has ${count} products, exceeding GET /collections/:id's ${MAX_VERIFIABLE_COLLECTION_PRODUCTS}-product readback cap. Raise --collections so each collection has at most ${MAX_VERIFIABLE_COLLECTION_PRODUCTS} products in live mode.`,
+      );
+    }
   }
 
   const batchLatenciesMs: number[] = [];
@@ -1793,7 +2201,7 @@ async function runLiveImport(
             weightGrams: variant.weightGrams,
             barcode: variant.barcode,
             inventoryPolicy: variant.inventoryPolicy,
-            inventoryTracked: true,
+            inventoryTracked: variant.inventoryTracked,
             options: variant.options,
             inventoryQuantities: [
               { locationId: defaultLocation.id, availableQuantity: variant.inventoryQty },
@@ -1862,22 +2270,15 @@ async function runLiveImport(
     const savedMembers = detail.products ?? [];
     const savedHandles = new Set(savedMembers.map((member) => member.handle));
     const countMatches = detail.productsCount === expected.expectedHandles.size;
-    // GET /collections/:id caps returned products at 500 while productsCount holds the exact total.
     const allListedExpected = savedMembers.every((member) => expected.expectedHandles.has(member.handle));
-    const fullSetVerified = expected.expectedHandles.size <= 500
-      ? expected.expectedHandles.size === savedHandles.size && allListedExpected
-      : countMatches && savedMembers.length === 500 && allListedExpected;
-    if (countMatches && fullSetVerified) {
+    const fullSetVerified = countMatches &&
+      savedMembers.length === expected.expectedHandles.size &&
+      savedHandles.size === expected.expectedHandles.size &&
+      allListedExpected;
+    if (fullSetVerified) {
       verifiedCollections++;
       for (const handle of savedHandles) {
         persistedCollectionByProductHandle.set(handle, detail.title);
-      }
-      if (expected.expectedHandles.size > 500) {
-        for (const handle of expected.expectedHandles) {
-          if (!persistedCollectionByProductHandle.has(handle)) {
-            persistedCollectionByProductHandle.set(handle, detail.title);
-          }
-        }
       }
     }
   }
@@ -1900,13 +2301,22 @@ async function runLiveImport(
   let importedInventoryUnits = 0;
 
   for (const { expected, saved } of persistedProducts) {
+    if (saved.status !== "draft") {
+      throw new Error(`Persisted product ${expected.handle} has status ${JSON.stringify(saved.status)}, expected "draft"`);
+    }
     if (saved.variants.length !== expected.variants.length) {
       throw new Error(
         `Persisted product ${expected.handle} has ${saved.variants.length} variants, expected ${expected.variants.length}`,
       );
     }
+    if (!Array.isArray(saved.tags)) {
+      throw new Error(`Persisted product ${expected.handle} returned no tags array`);
+    }
     importedProducts++;
     const savedBySku = new Map(saved.variants.map((variant) => [variant.sku ?? "", variant]));
+    const savedDescriptionHtml = saved.descriptionHtml ?? "";
+    const savedVendor = saved.vendor ?? "";
+    const savedProductType = saved.productType ?? "";
     const savedTaxCode = saved.taxCode ?? "";
     const savedSeoTitle = saved.seo?.title ?? "";
     const savedSeoDescription = saved.seo?.description ?? "";
@@ -1924,19 +2334,47 @@ async function runLiveImport(
       if (typeof savedQty !== "number") {
         throw new Error(`Persisted variant ${expectedVariant.sku} has no numeric on-hand inventory level`);
       }
+      if (!Array.isArray(savedVariant.options)) {
+        throw new Error(`Persisted variant ${expectedVariant.sku} returned no options array`);
+      }
+      if (savedVariant.inventoryPolicy !== "deny" && savedVariant.inventoryPolicy !== "continue") {
+        throw new Error(`Persisted variant ${expectedVariant.sku} returned invalid inventoryPolicy ${JSON.stringify(savedVariant.inventoryPolicy)}`);
+      }
+      if (typeof savedVariant.inventoryTracked !== "boolean") {
+        throw new Error(`Persisted variant ${expectedVariant.sku} returned no boolean inventoryTracked`);
+      }
+      if (typeof savedVariant.requiresShipping !== "boolean") {
+        throw new Error(`Persisted variant ${expectedVariant.sku} returned no boolean requiresShipping`);
+      }
+      if (typeof savedVariant.weightGrams !== "number") {
+        throw new Error(`Persisted variant ${expectedVariant.sku} returned no numeric weightGrams`);
+      }
+      const savedCompareAt = savedVariant.compareAtMinor ?? null;
       importedSkus++;
       importedInventoryUnits += savedQty;
       catalogHash.update(catalogDigestLine({
-        sku: savedVariant.sku ?? "",
         handle: saved.handle,
-        priceMinor: savedVariant.priceMinor,
-        inventoryQty: savedQty,
-        taxable: savedVariant.taxable,
+        title: saved.title,
+        descriptionHtml: savedDescriptionHtml,
+        vendor: savedVendor,
+        productType: savedProductType,
+        tags: saved.tags,
+        collection: savedCollection,
         taxCode: savedTaxCode,
         seoTitle: savedSeoTitle,
         seoDescription: savedSeoDescription,
         material: savedMaterial,
-        collection: savedCollection,
+        sku: savedVariant.sku ?? "",
+        options: savedVariant.options,
+        priceMinor: savedVariant.priceMinor,
+        compareAtMinor: savedCompareAt,
+        inventoryTracked: savedVariant.inventoryTracked,
+        inventoryQty: savedQty,
+        inventoryPolicy: savedVariant.inventoryPolicy,
+        taxable: savedVariant.taxable,
+        requiresShipping: savedVariant.requiresShipping,
+        weightGrams: savedVariant.weightGrams,
+        barcode: savedVariant.barcode ?? "",
       }));
     }
   }
@@ -1999,6 +2437,9 @@ async function runLiveImport(
     if (!lookup.customer?.id || lookup.customer.redacted || !lookup.customer.email) {
       throw new Error(`Persisted readback GET /customers?email=${customer.email} returned missing or redacted customer`);
     }
+    if (typeof lookup.customer.acceptsMarketing !== "boolean") {
+      throw new Error(`Persisted readback GET /customers?email=${customer.email} returned no boolean acceptsMarketing`);
+    }
     return lookup.customer;
   });
 
@@ -2010,14 +2451,14 @@ async function runLiveImport(
     if (!refLookup.order?.id) {
       throw new Error(`Persisted readback GET /orders-by-source/${order.external_id} returned null`);
     }
-    const detail = await adminJson<{ order: SavedAdminOrder | null }>(
+    const detail = await adminJson<SavedAdminOrderDetail>(
       "GET",
       `/orders/${encodeURIComponent(refLookup.order.id)}`,
     );
-    if (!detail.order?.totals) {
-      throw new Error(`Persisted readback GET /orders/${refLookup.order.id} returned no totals`);
+    if (!detail.order?.totals || !Array.isArray(detail.lines) || !Array.isArray(detail.refunds)) {
+      throw new Error(`Persisted readback GET /orders/${refLookup.order.id} returned incomplete order detail`);
     }
-    return { externalId: order.external_id, saved: detail.order };
+    return { externalId: order.external_id, detail };
   });
 
   const historyHash = createHash("sha256");
@@ -2027,17 +2468,52 @@ async function runLiveImport(
         savedCustomer.email ?? "",
         savedCustomer.firstName ?? "",
         savedCustomer.lastName ?? "",
+        Boolean(savedCustomer.acceptsMarketing),
       ),
     );
   }
-  for (const { externalId, saved } of persistedOrders) {
+  for (const { externalId, detail } of persistedOrders) {
+    const savedOrder = detail.order!;
+    const savedLines = detail.lines!;
+    const savedRefunds = detail.refunds!;
+    const lineById = new Map(savedLines.map((line) => [line.id, line]));
+    const refundDigests: OrderRefundDigest[] = savedRefunds.map((refund) => {
+      const items = refund.refundLineItems ?? [];
+      return {
+        amountMinor: String(refund.amountMinor),
+        lineItems: items.map((rl) => {
+          const line = lineById.get(rl.lineItemId);
+          if (!line) {
+            throw new Error(`Persisted refund ${refund.id} on order ${externalId} references unknown lineItemId ${rl.lineItemId}`);
+          }
+          return {
+            sku: line.sku ?? "",
+            quantity: rl.quantity,
+            subtotalMinor: String(rl.subtotalMinor),
+            taxMinor: String(rl.taxMinor),
+            restockType: String(rl.restockType).toUpperCase(),
+          };
+        }),
+      };
+    });
     historyHash.update(
-      orderHistoryDigestLine(
+      orderHistoryDigestLine({
         externalId,
-        saved.currency,
-        String(saved.totals.totalMinor),
-        String(saved.totals.refundedMinor),
-      ),
+        currency: savedOrder.currency,
+        subtotalMinor: String(savedOrder.totals.subtotalMinor),
+        discountMinor: String(savedOrder.totals.discountMinor),
+        shippingMinor: String(savedOrder.totals.shippingMinor),
+        taxMinor: String(savedOrder.totals.taxMinor),
+        totalMinor: String(savedOrder.totals.totalMinor),
+        refundedMinor: String(savedOrder.totals.refundedMinor),
+        lines: savedLines.map((line) => ({
+          sku: line.sku ?? "",
+          quantity: line.quantity,
+          unitPriceMinor: String(line.unitPriceMinor),
+          discountMinor: String(line.discountMinor),
+        })),
+        refunds: refundDigests,
+      }),
     );
   }
 
