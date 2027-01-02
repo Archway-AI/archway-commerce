@@ -1472,7 +1472,7 @@ describe("payment reconciliation helpers", () => {
     for (const tc of fixtures.resolveResponseCases) {
       expect(seenResolve.has(tc.id), `duplicate resolveResponseCases id: ${tc.id}`).toBe(false);
       seenResolve.add(tc.id);
-      const reqOperationId = tc.request?.operationId ?? tc.payload.operationId;
+      const reqOperationId = tc.request?.operationId ?? (typeof tc.payload.operationId === "string" ? tc.payload.operationId : "op_1");
       const reqResolution = (
         tc.request?.resolution ??
         (typeof tc.payload.resolution === "string" && knownResolutions.has(tc.payload.resolution)
