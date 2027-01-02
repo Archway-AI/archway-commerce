@@ -6,6 +6,7 @@ import { createHash, randomBytes, randomUUIDv7 } from "node:crypto";
 import { serve } from "@hono/node-server";
 import { eq, sql } from "drizzle-orm";
 import { queueAbandonedReminders } from "../../../src/abandoned/queue.ts";
+import { importCategories, parseCategories } from "../../../scripts/import-taxonomy.ts";
 import { adminDepsFromEnv } from "../../../src/admin/routes.ts";
 import {
   FakeStripe,
@@ -129,6 +130,24 @@ await db
   .update(cm.products)
   .set({ title: "Heavyweight Cotton Tee", handle: "heavyweight-cotton-tee", vendor: "Archway Studio", productType: "Apparel" })
   .where(eq(cm.products.orgId, shop.orgId));
+
+// Seed the offline product taxonomy sample so product-category E2E specs run without skips.
+const OFFLINE_TAXONOMY_SAMPLE = [
+  "gid://shopify/TaxonomyCategory/aa : Apparel & Accessories",
+  "gid://shopify/TaxonomyCategory/aa-2 : Apparel & Accessories > Clothing Accessories",
+  "gid://shopify/TaxonomyCategory/aa-2-1 : Apparel & Accessories > Clothing Accessories > Arm Warmers & Sleeves",
+  "gid://shopify/TaxonomyCategory/hg : Home & Garden",
+  "gid://shopify/TaxonomyCategory/hg-3 : Home & Garden > Kitchen & Dining",
+  "gid://shopify/TaxonomyCategory/hg-3-4 : Home & Garden > Kitchen & Dining > Tableware",
+  "gid://shopify/TaxonomyCategory/hg-3-4-12 : Home & Garden > Kitchen & Dining > Tableware > Drinkware",
+  "gid://shopify/TaxonomyCategory/hg-3-4-12-7 : Home & Garden > Kitchen & Dining > Tableware > Drinkware > Mugs & Cups",
+].join("\n");
+const taxonomyClient = await pool.connect();
+try {
+  await importCategories(taxonomyClient, shop.orgId, parseCategories(OFFLINE_TAXONOMY_SAMPLE));
+} finally {
+  taxonomyClient.release();
+}
 
 // 2. Mint owner, staff, and agent governance keys.
 const owner = await createKey(db, { orgId: shop.orgId, kind: "person", role: "owner", display: "Olive Owner" });

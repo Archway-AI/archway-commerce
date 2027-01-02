@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildVerdict } from "./cli.ts";
 import { commandLine } from "./run.ts";
-import { exitCodeOf, overallOf, renderReport, type StepResult } from "./verdict.ts";
+import {
+  attachNestedTests,
+  exitCodeOf,
+  overallOf,
+  parsePlaywrightSummary,
+  renderReport,
+  type StepResult,
+} from "./verdict.ts";
 
 const step = (status: StepResult["status"], extra: Partial<StepResult> = {}): StepResult =>
   ({ suite: "db", name: `step ${status}`, command: "node x.ts", exitCode: status === "skipped" ? null : status === "pass" ? 0 : 1, durationMs: 1500, status, required: true, ...extra });
@@ -49,4 +56,86 @@ test("REPORT.md shows the failing step's tail, how to rerun, and no secret", () 
 test("a step's command line hides values of secret-named variables and URL passwords", () => {
   const line = commandLine({ kind: "run", name: "x", command: ["node", "a b.ts"], env: { ARCHWAY_CUSTOMER_SECRET: "s3cr3t-value", DATABASE_URL: "postgres://u:pw@127.0.0.1/x", GONE: undefined } });
   assert.equal(line, "ARCHWAY_CUSTOMER_SECRET=[redacted] DATABASE_URL=postgres://u:[redacted]@127.0.0.1/x GONE= node 'a b.ts'");
+});
+
+test("parsePlaywrightSummary extracts passed, skipped, failed, and auxiliary counts from Playwright log tails", () => {
+  assert.deepEqual(
+    parsePlaywrightSummary([
+      "  ✓  339 tests/e2e/redirects.spec.ts:203:1 › csv import (1.1s)",
+      "",
+      "  Slow test file: tests/e2e/adminparity5-platform.spec.ts (6.2m)",
+      "  Consider running tests from slow files in parallel. See: https://playwright.dev/docs/test-parallel",
+      "  3 skipped",
+      "  336 passed (20.6m)",
+    ].join("\n")),
+    { passed: 336, skipped: 3, failed: 0 },
+  );
+
+  assert.deepEqual(
+    parsePlaywrightSummary("  ✓  114 tests/e2e/settings-nav.spec.ts:351:1 › 404 (1.0s)\n\n  114 passed (4.6m)\n"),
+    { passed: 114, skipped: 0, failed: 0 },
+  );
+
+  assert.deepEqual(
+    parsePlaywrightSummary([
+      "\u001b[31m  2 failed\u001b[39m",
+      "\u001b[31m    [chromium] › tests/e2e/a.spec.ts:10:5 › first failure\u001b[39m",
+      "\u001b[31m    [chromium] › tests/e2e/b.spec.ts:20:5 › second failure\u001b[39m",
+      "\u001b[33m  1 flaky\u001b[39m",
+      "\u001b[33m    [chromium] › tests/e2e/c.spec.ts:30:5 › retried test\u001b[39m",
+      "\u001b[33m  4 skipped\u001b[39m",
+      "\u001b[33m  1 did not run\u001b[39m",
+      "\u001b[32m  19 passed\u001b[39m\u001b[2m (1.4m)\u001b[22m",
+      "",
+      "ELIFECYCLE Command failed with exit code 1.",
+    ].join("\n")),
+    { passed: 19, skipped: 4, failed: 2, flaky: 1, didNotRun: 1 },
+  );
+
+  assert.equal(
+    parsePlaywrightSummary(" Test Files  208 passed (208)\n      Tests  2142 passed (2142)\n   Duration  23.20s\n"),
+    undefined,
+  );
+  assert.equal(parsePlaywrightSummary(""), undefined);
+});
+
+test("VERDICT.json and REPORT.md surface nested Playwright counts and highlight browser skips", () => {
+  const logs = new Map<string, string>([
+    ["logs/03-ui-admin-unit-tests.log", " Test Files  208 passed (208)\n      Tests  2142 passed (2142)\n"],
+    ["logs/04-ui-family-main.log", "\n  3 skipped\n  336 passed (20.6m)\n"],
+    ["logs/05-ui-family-setx.log", "\n  114 passed (4.6m)\n"],
+  ]);
+  const rawSteps: StepResult[] = [
+    step("pass", { suite: "ui", name: "admin unit tests", log: "logs/03-ui-admin-unit-tests.log" }),
+    step("pass", { suite: "ui", name: "family main", log: "logs/04-ui-family-main.log" }),
+    step("pass", { suite: "ui", name: "family setx", log: "logs/05-ui-family-setx.log" }),
+  ];
+  const steps = attachNestedTests(rawSteps, (log) => logs.get(log) ?? "");
+  assert.equal(steps[0].nestedTests, undefined, "vitest step must not be parsed as Playwright");
+  assert.deepEqual(steps[1].nestedTests, { passed: 336, skipped: 3, failed: 0 });
+  assert.deepEqual(steps[2].nestedTests, { passed: 114, skipped: 0, failed: 0 });
+
+  const verdict = buildVerdict({
+    suite: "ui", runid: "ui123456", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false }, steps,
+  });
+  assert.deepEqual(verdict.nestedTests, { passed: 450, skipped: 3, failed: 0 });
+
+  const report = renderReport(verdict, new Map());
+  assert.match(report, /- Browser tests \(Playwright\): 453 total \(450 passed, 3 skipped, 0 failed\)/);
+  assert.match(report, /\| ui \| family main \| pass \| 0 \| 1\.5 s \| logs\/04-ui-family-main\.log \(336 passed, 3 skipped, 0 failed\) \|/);
+  assert.match(report, /## Browser tests[\s\S]*\| family main \| 339 \| 336 \| 3 \| 0 \|[\s\S]*\| family setx \| 114 \| 114 \| 0 \| 0 \|[\s\S]*\| Total \| 453 \| 450 \| 3 \| 0 \|/);
+  assert.match(report, /Nested browser skips detected: 3 skipped across ui steps\./);
+
+  const zeroSkipSteps = attachNestedTests(
+    [step("pass", { suite: "ui", name: "family setx", log: "logs/05-ui-family-setx.log" })],
+    (log) => logs.get(log) ?? "",
+  );
+  const zeroSkipVerdict = buildVerdict({
+    suite: "ui", runid: "ui123457", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false }, steps: zeroSkipSteps,
+  });
+  const zeroSkipReport = renderReport(zeroSkipVerdict, new Map());
+  assert.match(zeroSkipReport, /- Browser tests \(Playwright\): 114 total \(114 passed, 0 skipped, 0 failed\)/);
+  assert.doesNotMatch(zeroSkipReport, /Nested browser skips detected/);
 });

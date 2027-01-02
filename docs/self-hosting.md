@@ -186,17 +186,24 @@ Take logical PostgreSQL backups with `pg_dump` in custom format and verify resto
 
 ```sh
 # 1. Logical backup of the commerce database
+BACKUP_FILE="commerce-$(date -u +%Y%m%dT%H%M%SZ).dump"
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  pg_dump -U postgres -Fc commerce > "commerce-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  pg_dump -U postgres -Fc commerce > "$BACKUP_FILE"
 
-# 2. Verify the dump against a separate throwaway database without touching live data
+# 2. Verify "$BACKUP_FILE" against a separate throwaway database without touching live data.
+# Only drop commerce_restore_check if pg_restore and the verification query both succeed.
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  createdb -U postgres commerce_restore_check
+  createdb -U postgres commerce_restore_check && \
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  pg_restore -U postgres -d commerce_restore_check --no-owner --no-privileges < commerce-backup.dump
+  pg_restore -U postgres -d commerce_restore_check --no-owner --no-privileges --exit-on-error < "$BACKUP_FILE" && \
 docker compose -f docker-compose.prebuilt.yml exec -T db \
-  dropdb -U postgres commerce_restore_check
+  psql -U postgres -d commerce_restore_check -v ON_ERROR_STOP=1 \
+    -c "SELECT count(*) AS migrations FROM base.cm__schema_migrations; SELECT count(*) AS shops FROM base.cm__shops;" && \
+docker compose -f docker-compose.prebuilt.yml exec -T db \
+  psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE commerce_restore_check;"
 ```
+
+If `pg_restore` or the verification query fails, `commerce_restore_check` remains available for inspection; drop it manually after diagnosing the failure.
 
 For an in-place disaster recovery restore into `commerce`, stop writers first (`docker compose -f docker-compose.prebuilt.yml stop app admin cron`), restore with `pg_restore --clean --if-exists -d commerce`, restart the stack so `db-init` reapplies grants and RLS checks, and verify with `docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/runtime-proof.ts` and `scripts/check-invariants.ts`.
 

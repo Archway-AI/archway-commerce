@@ -582,6 +582,7 @@ test(".devcontainer/devcontainer.json is valid JSON matching the prebuilt ports,
   };
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { packageManager?: string };
   const compose = readFileSync(join(REPO_ROOT, "docker-compose.prebuilt.yml"), "utf8");
+  const storefrontCompose = readFileSync(join(REPO_ROOT, "examples", "demo-storefront", "docker-compose.storefront.yml"), "utf8");
 
   assert.ok(config.features?.["ghcr.io/devcontainers/features/docker-in-docker:2"], "docker-in-docker:2 feature required");
   const nodeFeature = config.features?.["ghcr.io/devcontainers/features/node:2"] ?? config.features?.["ghcr.io/devcontainers/features/node:1"];
@@ -592,8 +593,11 @@ test(".devcontainer/devcontainer.json is valid JSON matching the prebuilt ports,
 
   assert.match(compose, /127\.0\.0\.1:\$\{COMMERCE_PORT:-4318\}:4318/);
   assert.match(compose, /127\.0\.0\.1:\$\{ADMIN_PORT:-3713\}:3713/);
-  assert.deepEqual(config.forwardPorts, [4318, 3713]);
+  assert.match(storefrontCompose, /127\.0\.0\.1:\$\{STOREFRONT_PORT:-4321\}:4321/);
+  assert.deepEqual(config.forwardPorts, [4318, 3713, 4321]);
   assert.ok(config.portsAttributes?.["4318"]?.label?.includes("Commerce API"));
   assert.ok(config.portsAttributes?.["3713"]?.label?.includes("Merchant Admin"));
+  assert.equal(config.portsAttributes?.["4321"]?.label, "Demo Storefront");
+  assert.equal(config.portsAttributes?.["4321"]?.onAutoForward, "silent");
   assert.match(config.postAttachCommand ?? "", /\.\/scripts\/quickstart\.sh --prebuilt --tour/);
 });
