@@ -383,6 +383,23 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
     const t2 = append(tgtZero, { type: "refund", key: "r2", refundId: "r2",
       targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }], legs: [], G: 0n });
     assert.equal(t2.refused?.code, "P4_return_units");
+
+    // Duplicate target replay identities are refused even when enough returned units are available, and lined refunds keep inferred qty.
+    const tgtTwo = newOrder("c5-target-dup-and-lined");
+    append(tgtTwo, { type: "place", key: "place", lines: [{ line: "Z", qty: 2n, amount: 0n }] });
+    append(tgtTwo, { type: "return_receive", key: "recv", returnId: "retZ", gen: 0, lines: [{ line: "Z", qty: 2n }] });
+    const dupAvail = append(tgtTwo, { type: "refund", key: "r-dup", refundId: "r-dup",
+      targets: [{ target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }, { target: "line", line: "Z", amount: 0n, qty: 1n, returnId: "retZ" }],
+      legs: [], G: 0n });
+    assert.equal(dupAvail.refused?.code, "bad_command");
+    const linedKeepQty = append(tgtTwo, { type: "refund", key: "r-lined-1", refundId: "r-lined-1",
+      lines: [{ line: "Z", qty: 1n }], targets: [{ target: "line", line: "Z", amount: 0n, qty: 2n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(linedKeepQty.refused, undefined);
+    assert.deepEqual(linedKeepQty.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.quantity]), [["retZ", -1n]]);
+    const linedKeepQtyZero = append(tgtTwo, { type: "refund", key: "r-lined-2", refundId: "r-lined-2",
+      lines: [{ line: "Z", qty: 1n }], targets: [{ target: "line", line: "Z", amount: 0n, qty: 0n, returnId: "retZ" }], legs: [], G: 0n });
+    assert.equal(linedKeepQtyZero.refused, undefined);
+    assert.deepEqual(linedKeepQtyZero.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.quantity]), [["retZ", -1n]]);
   });
 
   test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {

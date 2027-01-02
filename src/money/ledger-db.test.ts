@@ -441,6 +441,21 @@ describe("an empty zero-total placement through the database (step 2A condition 
       type: "refund", key: "r2", refundId: randomUUID(), targets: [{ target: "line", line: lineIds.Z, amount: 0n, qty: 1n, returnId: retId }], legs: [], G: 0n,
     }));
     assert.ok("refused" in second && second.refused.code === "P4_return_units", json(second));
+
+    // Duplicate target replay identities are refused cleanly before insert rather than colliding on cm_ome_replay.
+    const o2 = await insertOrder(t.pool, { lines: ["Z"] });
+    const ret2 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o2.orgId, o2.orderId, { type: "place", key: "place", lines: [{ line: o2.lineIds.Z, qty: 2n, amount: 0n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o2.orgId, o2.orderId, { type: "return_receive", key: "recv", returnId: ret2, gen: 0, lines: [{ line: o2.lineIds.Z, qty: 2n }] }));
+    const dup = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o2.orgId, o2.orderId, {
+      type: "refund", key: "r-dup", refundId: randomUUID(),
+      targets: [
+        { target: "line", line: o2.lineIds.Z, amount: 0n, qty: 1n, returnId: ret2 },
+        { target: "line", line: o2.lineIds.Z, amount: 0n, qty: 1n, returnId: ret2 },
+      ],
+      legs: [], G: 0n,
+    }));
+    assert.ok("refused" in dup && dup.refused.code === "bad_command", json(dup));
   });
 });
 

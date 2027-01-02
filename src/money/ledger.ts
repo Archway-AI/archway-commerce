@@ -574,13 +574,7 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
             : !cmd.targets!.some((other) => other.line === x.line && other.returnId != null && other.returnId === x.returnId)));
           if (matches.length) {
             const amounts = allocate(t.amount, matches.map((x) => x.amount));
-            return matches.map((x, k) => ({
-              ...x,
-              amount: amounts[k],
-              qty: matches.length === 1 && t.qty != null && (t.returnId ?? x.returnId) != null ? t.qty : x.qty,
-              returnId: t.returnId ?? x.returnId,
-              gen: t.gen ?? x.gen,
-            }));
+            return matches.map((x, k) => ({ ...x, amount: amounts[k], returnId: t.returnId ?? x.returnId, gen: t.gen ?? x.gen }));
           }
           const balance = id && t.line ? returnBalance(t.line, id) : null;
           if (balance) {
@@ -618,6 +612,14 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
             const balance = returnBalance(line, returnId);
             const avail = balance ? max(0n, balance.units - balance.claimed) : 0n;
             if (qty > avail) refuse("P4_return_units", `line ${line} return ${returnId} claims ${qty} units, only ${avail} available`);
+          }
+        }
+        if (cmd.targets) {
+          const seenTargets = new Set<string>();
+          for (const t of tg) {
+            const k = `${t.target}|${t.line ?? ""}|${t.returnId ?? ""}`;
+            if (seenTargets.has(k)) refuse("bad_command", `duplicate refund target ${t.target}:${t.line ?? "-"}${t.returnId ? `:r${t.returnId}` : ""}`);
+            seenTargets.add(k);
           }
         }
         const legs: Leg[] = cmd.type === "request_refund" ? [{ tender: null, ref: null, amount: cmd.amount!, reserve: true }] : cmd.type === "outside_refund" ? [{ tender: "stripe", ref: cmd.ref, amount: cmd.amount! }] : cmd.legs!.map((l) => ({ ...l, reserve: l.tender === "stripe" }));

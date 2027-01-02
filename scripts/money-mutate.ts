@@ -87,7 +87,7 @@ const MUTATIONS: [string, Edit[]][] = [
     [L, "if (header.total === undefined && !prior.some((e) => e.kind === \"sale\")) refuse(\"placement_required\", \"tax_refused requires a prior placement", "if (false) refuse(\"placement_required\", \"tax_refused requires a prior placement"],
     [L, "if (header.total === undefined && !prior.some((e) => e.kind === \"sale\")) refuse(\"placement_required\", \"cancel requires a prior placement", "if (false) refuse(\"placement_required\", \"cancel requires a prior placement"]]],
   ["M61 fromReturns counts return claims by cash instead of claimed quantity", [[L, "const avail = max(0n, units - claimed);", "const avail = max(0n, units - (amount > 0n ? (returnBalance(line, id)!.used * units) / amount : 0n));"]]],
-  ["M62 cm_ome_quantity omits return-tied reserve/unreserve/refund cells", [[SQL, "    OR (kind IN ('reserve','unreserve','refund') AND return_id IS NOT NULL)))) NOT VALID;", "    )))) NOT VALID;"]]],
+  ["M62 cm_ome_quantity omits return-tied reserve/unreserve/refund cells", [[SQL, "    OR (kind IN ('reserve','unreserve','refund') AND return_id IS NOT NULL)))) NOT VALID;", "    ))) NOT VALID;"]]],
   ["M63 P1d drops per-return unit overclaim accounting (condition 8)", [[SQL, "from rq\ngroup by rq.org_id, rq.order_id, rq.line_id, rq.return_id", "from rq where false\ngroup by rq.org_id, rq.order_id, rq.line_id, rq.return_id"]]],
   ["M64 P1b_edit_entry_without_edit disabled", [[SQL, "where e.kind = 'edit_change' and e.source_kind = 'edit'", "where false and e.kind = 'edit_change' and e.source_kind = 'edit'"]]],
   ["M65 P1c_refund_cells_without_refund disabled", [[SQL, "where e.kind = 'refund' and e.source_kind = 'refund'", "where false and e.kind = 'refund' and e.source_kind = 'refund'"]]],
