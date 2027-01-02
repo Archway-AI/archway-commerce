@@ -2385,4 +2385,122 @@ describe("MCP write application-response validation", () => {
       }
     }
   });
+
+  test("P1-15: 100% parity on shared balance-collection-contract.fixtures.json across Direct MCP, writeTool, Governed redacted MCP, and Governed detailed MCP", async (t) => {
+    const repoRootPkg = fileURLToPath(new URL("../../../package.json", import.meta.url));
+    const fixturePath = fileURLToPath(new URL("../../../src/governance/balance-collection-contract.fixtures.json", import.meta.url));
+    if (!existsSync(fixturePath)) {
+      if (!existsSync(repoRootPkg)) {
+        t.skip("shared monorepo fixtures not present in standalone package environment");
+        return;
+      }
+      assert.fail(`shared balance-collection fixtures missing at ${fixturePath}`);
+    }
+
+    const fixtures = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      cases: {
+        id: string;
+        description: string;
+        request?: { scheduleId?: string };
+        expectedOutcome: "applied" | "pending" | "refused" | "uncertain";
+        payload: Record<string, unknown>;
+      }[];
+    };
+
+    assert.ok(fixtures.cases.length >= 35, "expected full shared balance-collection corpus");
+    const approvalId = "00000000-0000-4000-8000-000000000998";
+    const orderId = "00000000-0000-4000-8000-000000000901";
+    const engine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const seenIds = new Set<string>();
+
+    for (const tc of fixtures.cases) {
+      assert.equal(seenIds.has(tc.id), false, `duplicate balance-collection fixture id: ${tc.id}`);
+      seenIds.add(tc.id);
+      const reqCtx = tc.request?.scheduleId ? { scheduleId: tc.request.scheduleId } : undefined;
+      const params: GovRequest["params"] = tc.request?.scheduleId
+        ? { idOrNumber: orderId, scheduleId: tc.request.scheduleId }
+        : { idOrNumber: orderId };
+
+      // 1. Direct MCP classifier
+      const directRes = classifyWriteAnswer(
+        engine,
+        "cm.order.collect_balance",
+        { status: 200, body: tc.payload, governanceRequest: null },
+        `bal-direct-${tc.id}`,
+        reqCtx,
+      );
+      const directOutcome = parse(directRes).outcome;
+      assert.equal(directOutcome, tc.expectedOutcome, `${tc.id} (direct): ${tc.description}`);
+      if (tc.expectedOutcome === "applied" || tc.expectedOutcome === "pending") {
+        assert.equal(directRes.isError, undefined, `${tc.id} (direct isError)`);
+      } else {
+        assert.equal(directRes.isError, true, `${tc.id} (direct isError)`);
+      }
+
+      // 2. Direct MCP through real cm_order_collect_balance writeTool
+      const collectTool = toolWith((async () => Response.json(tc.payload, { status: 200 })) as typeof fetch, "cm_order_collect_balance");
+      const toolRes = await collectTool.run({
+        idOrNumber: orderId,
+        ...(tc.request?.scheduleId ? { scheduleId: tc.request.scheduleId } : {}),
+        idempotencyKey: `bal-tool-${tc.id}`,
+      });
+      const toolOutcome = parse(toolRes).outcome;
+      assert.equal(toolOutcome, tc.expectedOutcome, `${tc.id} (writeTool): ${tc.description}`);
+
+      // 3. Governed MCP through real viewOf -> redactPersonal -> commerce_approval_status
+      const redactedApproval = redactPersonal(viewOf({
+        id: approvalId,
+        orgId: ORG,
+        action: "cm.order.collect_balance",
+        params,
+        paramsSha256: "0".repeat(64),
+        movesMoney: true,
+        level: 2,
+        reason: "balance collection fixture",
+        requester: { id: "agent-1", kind: "agent", role: "agent", display: "Ops Bot", orgId: ORG },
+        idempotencyKey: `idem-bal-${tc.id}`,
+        status: "executed",
+        executor: "commerce",
+        approval: "person",
+        approverId: "owner-1",
+        decisionNote: "approved",
+        decidedAt: new Date("2026-04-01T10:00:00.000Z"),
+        outcome: { ok: true, detail: { status: 200, body: tc.payload } },
+        createdAt: new Date("2026-04-01T09:59:00.000Z"),
+        expiresAt: new Date("2026-04-02T09:59:00.000Z"),
+        claimedAt: null,
+        firstRunAt: new Date("2026-04-01T10:00:00.000Z"),
+        baseRequestId: null,
+      }));
+      const governedTool = toolWith((async () => Response.json({ approval: redactedApproval }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const governedRes = await governedTool.run({ id: approvalId });
+      const governedOutcome = parse(governedRes).outcome;
+      assert.equal(governedOutcome, tc.expectedOutcome, `${tc.id} (governed redacted): ${tc.description}`);
+
+      // 4. Governed MCP with unredacted detailed outcome -> commerce_approval_status
+      const detailedTool = toolWith((async () => Response.json({
+        approval: {
+          id: approvalId,
+          action: "cm.order.collect_balance",
+          status: "executed",
+          level: 2,
+          reason: "balance collection fixture",
+          approverId: "owner-1",
+          decisionNote: "approved",
+          decidedAt: "2026-04-01T10:00:00.000Z",
+          expiresAt: "2026-04-02T10:00:00.000Z",
+          params,
+          outcome: { ok: true, detail: { status: 200, body: tc.payload } },
+        },
+      }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+      const detailedRes = await detailedTool.run({ id: approvalId });
+      const detailedOutcome = parse(detailedRes).outcome;
+      assert.equal(detailedOutcome, tc.expectedOutcome, `${tc.id} (governed detailed): ${tc.description}`);
+
+      // Assert zero discrepancy across all 4 MCP execution paths.
+      assert.equal(governedOutcome, directOutcome, `${tc.id}: governed vs direct discrepancy`);
+      assert.equal(detailedOutcome, directOutcome, `${tc.id}: detailed vs direct discrepancy`);
+      assert.equal(toolOutcome, directOutcome, `${tc.id}: writeTool vs direct discrepancy`);
+    }
+  });
 });

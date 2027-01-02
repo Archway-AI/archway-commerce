@@ -1,6 +1,7 @@
 // What a `pnpm verify` run hands back: VERDICT.json (for machines) and REPORT.md (for people), both in the run's output directory.
-// overall is pass only when every step ran and passed; any failed step makes it fail; a required step that was skipped (a suite that could not run
-// here, for example ui without a browser) makes it incomplete. The exit code is 0 for pass and 1 for anything else.
+// overall is pass only when every step ran and passed with no nested browser failures/skips/interruptions; any failed step (or required step with
+// nested browser failures) makes it fail; a required step that was skipped (for example ui without a browser) or has nested browser skips,
+// interruptions, or unrun tests makes it incomplete. The exit code is 0 for pass and 1 for anything else.
 import { redact } from "./safety.ts";
 
 export type StepStatus = "pass" | "fail" | "skipped";
@@ -146,8 +147,17 @@ export function formatNestedTestCounts(counts: NestedTestCounts): string {
 }
 
 export function overallOf(steps: readonly StepResult[]): Overall {
-  if (steps.some((s) => s.status === "fail")) return "fail";
-  if (!steps.length || steps.some((s) => s.status === "skipped" && s.required)) return "incomplete";
+  if (steps.some((s) => s.status === "fail" || (s.required && (s.nestedTests?.failed ?? 0) > 0))) return "fail";
+  if (
+    !steps.length
+    || steps.some((s) =>
+      s.required && (
+        s.status === "skipped"
+        || (s.nestedTests?.skipped ?? 0) > 0
+        || (s.nestedTests?.interrupted ?? 0) > 0
+        || (s.nestedTests?.didNotRun ?? 0) > 0
+      ))
+  ) return "incomplete";
   return "pass";
 }
 
@@ -162,6 +172,10 @@ export function renderReport(v: Verdict, tails: ReadonlyMap<string, string>): st
   const total = v.steps.reduce((sum, s) => sum + s.durationMs, 0);
   const nestedSteps = v.steps.filter((s): s is StepResult & { nestedTests: NestedTestCounts } => s.nestedTests !== undefined);
   const nestedSummary = v.nestedTests ?? summarizeNestedTests(v.steps);
+  const nestedIncompleteSteps = v.steps.filter(
+    (s) => s.required && s.nestedTests && (s.nestedTests.skipped > 0 || (s.nestedTests.interrupted ?? 0) > 0 || (s.nestedTests.didNotRun ?? 0) > 0),
+  );
+  const nestedFailedSteps = v.steps.filter((s) => s.required && s.nestedTests && s.nestedTests.failed > 0);
   const stepDetail = (s: StepResult) => {
     const base = s.reason ?? s.log ?? "";
     if (!s.nestedTests) return base;
@@ -178,6 +192,12 @@ export function renderReport(v: Verdict, tails: ReadonlyMap<string, string>): st
     `- Node ${v.node}, Postgres ${v.postgres ?? "not reached"}`,
     `- Databases: created ${v.databases.created.length ? v.databases.created.join(", ") : "none"}; ${v.databases.kept ? "KEPT (--keep-db)" : `dropped ${v.databases.dropped.length}`}`,
     ...(nestedSummary ? [`- Browser tests (Playwright): ${nestedTestTotal(nestedSummary)} total (${formatNestedTestCounts(nestedSummary)})`] : []),
+    ...(v.overall === "incomplete" && nestedIncompleteSteps.length
+      ? [`- Incomplete reason: nested browser tests skipped, interrupted, or did not run in ${nestedIncompleteSteps.map((s) => s.name).join(", ")}`]
+      : []),
+    ...(v.overall === "fail" && count("fail") === 0 && nestedFailedSteps.length
+      ? [`- Failure reason: nested browser test failures in ${nestedFailedSteps.map((s) => s.name).join(", ")}`]
+      : []),
     "",
     "| Suite | Step | Status | Exit | Duration | Reason or log |",
     "| --- | --- | --- | --- | --- | --- |",
@@ -207,14 +227,23 @@ export function renderReport(v: Verdict, tails: ReadonlyMap<string, string>): st
       ...nestedSteps.map((s) => `| ${cell(s.name)} | ${nestedTestTotal(s.nestedTests)} | ${s.nestedTests.passed} | ${s.nestedTests.skipped} | ${s.nestedTests.failed} |`),
       `| Total | ${nestedTestTotal(nestedSummary)} | ${nestedSummary.passed} | ${nestedSummary.skipped} | ${nestedSummary.failed} |`,
     );
-    if (nestedSummary.skipped > 0) {
-      lines.push("", `Nested browser skips detected: ${nestedSummary.skipped} skipped across ui steps.`);
+    const nestedNotices: string[] = [];
+    if (nestedSummary.skipped > 0) nestedNotices.push(`Nested browser skips detected: ${nestedSummary.skipped} skipped across ui steps.`);
+    if ((nestedSummary.interrupted ?? 0) > 0) nestedNotices.push(`Nested browser tests interrupted: ${nestedSummary.interrupted} interrupted across ui steps.`);
+    if ((nestedSummary.didNotRun ?? 0) > 0) nestedNotices.push(`Nested browser tests did not run: ${nestedSummary.didNotRun} did not run across ui steps.`);
+    if (nestedSummary.failed > 0) nestedNotices.push(`Nested browser test failures detected: ${nestedSummary.failed} failed across ui steps.`);
+    if (v.overall === "incomplete" && nestedIncompleteSteps.length) {
+      nestedNotices.push(`Verdict marked INCOMPLETE because required browser steps had incomplete nested tests (${nestedIncompleteSteps.map((s) => s.name).join(", ")}).`);
+    } else if (v.overall === "fail" && nestedFailedSteps.length) {
+      nestedNotices.push(`Verdict marked FAIL because required browser steps had failing nested tests (${nestedFailedSteps.map((s) => s.name).join(", ")}).`);
     }
+    if (nestedNotices.length) lines.push("", nestedNotices.join(" "));
   }
+  const exampleStep = v.steps.at(-1);
   lines.push(
     "", "## Rerun", "",
     `- The whole suite: \`pnpm verify ${v.suite}\``,
-    `- One step (its setup steps run first): \`pnpm verify <suite> --only "<step name>"\`, for example \`pnpm verify ${v.steps[0]?.suite ?? v.suite} --only "${v.steps.at(-1)?.name ?? "<step name>"}"\``,
+    `- One step (its setup steps run first): \`pnpm verify <suite> --only "<step name>"\`, for example \`pnpm verify ${exampleStep?.suite ?? v.suite} --only "${exampleStep?.name ?? "<step name>"}"\``,
     "- Keep the databases for debugging: add `--keep-db`. See the plan without running anything: add `--dry-run`.",
     "",
   );

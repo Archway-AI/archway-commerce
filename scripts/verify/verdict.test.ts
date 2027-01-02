@@ -120,12 +120,17 @@ test("VERDICT.json and REPORT.md surface nested Playwright counts and highlight 
     node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false }, steps,
   });
   assert.deepEqual(verdict.nestedTests, { passed: 450, skipped: 3, failed: 0 });
+  assert.equal(verdict.overall, "incomplete");
+  assert.equal(verdict.exitCode, 1);
 
   const report = renderReport(verdict, new Map());
+  assert.match(report, /^# pnpm verify ui: INCOMPLETE/);
   assert.match(report, /- Browser tests \(Playwright\): 453 total \(450 passed, 3 skipped, 0 failed\)/);
+  assert.match(report, /- Incomplete reason: nested browser tests skipped, interrupted, or did not run in family main/);
   assert.match(report, /\| ui \| family main \| pass \| 0 \| 1\.5 s \| logs\/04-ui-family-main\.log \(336 passed, 3 skipped, 0 failed\) \|/);
   assert.match(report, /## Browser tests[\s\S]*\| family main \| 339 \| 336 \| 3 \| 0 \|[\s\S]*\| family setx \| 114 \| 114 \| 0 \| 0 \|[\s\S]*\| Total \| 453 \| 450 \| 3 \| 0 \|/);
   assert.match(report, /Nested browser skips detected: 3 skipped across ui steps\./);
+  assert.match(report, /Verdict marked INCOMPLETE because required browser steps had incomplete nested tests \(family main\)\./);
 
   const zeroSkipSteps = attachNestedTests(
     [step("pass", { suite: "ui", name: "family setx", log: "logs/05-ui-family-setx.log" })],
@@ -135,7 +140,69 @@ test("VERDICT.json and REPORT.md surface nested Playwright counts and highlight 
     suite: "ui", runid: "ui123457", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
     node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false }, steps: zeroSkipSteps,
   });
+  assert.equal(zeroSkipVerdict.overall, "pass");
+  assert.equal(zeroSkipVerdict.exitCode, 0);
   const zeroSkipReport = renderReport(zeroSkipVerdict, new Map());
   assert.match(zeroSkipReport, /- Browser tests \(Playwright\): 114 total \(114 passed, 0 skipped, 0 failed\)/);
   assert.doesNotMatch(zeroSkipReport, /Nested browser skips detected/);
+});
+
+test("multi-suite release rerun example pairs the same step's suite and name, and nested browser outcomes gate overall verdict", () => {
+  const multiSuiteVerdict = buildVerdict({
+    suite: "release", runid: "rel12345", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false },
+    steps: [
+      step("pass", { suite: "fast", name: "typecheck (tsconfig.ci.json)" }),
+      step("pass", { suite: "ui", name: "family inv", nestedTests: { passed: 491, skipped: 0, failed: 0 } }),
+    ],
+  });
+  assert.equal(multiSuiteVerdict.overall, "pass");
+  assert.equal(multiSuiteVerdict.exitCode, 0);
+  const multiReport = renderReport(multiSuiteVerdict, new Map());
+  assert.match(multiReport, /pnpm verify ui --only "family inv"/);
+  assert.doesNotMatch(multiReport, /pnpm verify fast --only "family inv"/);
+
+  const skippedNested = buildVerdict({
+    suite: "ui", runid: "ui999001", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false },
+    steps: [step("pass", { suite: "ui", name: "family main", nestedTests: { passed: 336, skipped: 3, failed: 0 } })],
+  });
+  assert.equal(skippedNested.overall, "incomplete");
+  assert.equal(skippedNested.exitCode, 1);
+
+  const interruptedNested = buildVerdict({
+    suite: "ui", runid: "ui999002", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false },
+    steps: [step("pass", { suite: "ui", name: "family main", nestedTests: { passed: 330, skipped: 0, failed: 0, interrupted: 1 } })],
+  });
+  assert.equal(interruptedNested.overall, "incomplete");
+  assert.equal(interruptedNested.exitCode, 1);
+
+  const didNotRunNested = buildVerdict({
+    suite: "ui", runid: "ui999003", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false },
+    steps: [step("pass", { suite: "ui", name: "family main", nestedTests: { passed: 330, skipped: 0, failed: 0, didNotRun: 2 } })],
+  });
+  assert.equal(didNotRunNested.overall, "incomplete");
+  assert.equal(didNotRunNested.exitCode, 1);
+
+  const failedNested = buildVerdict({
+    suite: "ui", runid: "ui999004", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false },
+    steps: [step("pass", { suite: "ui", name: "family main", nestedTests: { passed: 338, skipped: 0, failed: 1 } })],
+  });
+  assert.equal(failedNested.overall, "fail");
+  assert.equal(failedNested.exitCode, 1);
+  assert.match(renderReport(failedNested, new Map()), /Failure reason: nested browser test failures in family main/);
+
+  const optionalSkipNested = buildVerdict({
+    suite: "ui", runid: "ui999005", startedAt: "s", finishedAt: "f", git: { sha: "a4700f1a", dirty: false },
+    node: "26.14.0", postgres: "18.7", databases: { created: [], dropped: [], kept: false },
+    steps: [
+      step("pass", { suite: "ui", name: "family main", nestedTests: { passed: 491, skipped: 0, failed: 0 } }),
+      step("pass", { suite: "ui", name: "optional smoke", required: false, nestedTests: { passed: 5, skipped: 1, failed: 0 } }),
+    ],
+  });
+  assert.equal(optionalSkipNested.overall, "pass");
+  assert.equal(optionalSkipNested.exitCode, 0);
 });

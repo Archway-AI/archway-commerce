@@ -1,6 +1,6 @@
 # Production Docker Compose stack for Archway Commerce (engine, merchant admin, and cron scheduler).
 #
-# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.17`, or `sha-<short>`)
+# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.18`, or `sha-<short>`)
 # built by `.github/workflows/docker-publish.yml`. Pin `COMMERCE_IMAGE_TAG` (or `ARCHWAY_IMAGE_TAG`, as in
 # `docker-compose.prebuilt.yml`), or set independent digest-pinned references on `ARCHWAY_ENGINE_IMAGE` and
 # `ARCHWAY_ADMIN_IMAGE` (`@sha256:...`). Connects to external PostgreSQL 18 using a least-privilege NOBYPASSRLS runtime role with FORCE RLS.

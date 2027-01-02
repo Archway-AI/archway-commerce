@@ -77,7 +77,7 @@ export const PROVIDER_CAPABILITY_ROWS: readonly CapabilityRow[] = [
     feature: "Card authentication / 3DS",
     stripe: { label: "Full", tone: "success" },
     paypal: { label: "PayPal wallet", tone: "info" },
-    braintree: { label: "Restricted", tone: "warning", detail: "Restricted outside US/CA when 3DS linkage is unproven." },
+    braintree: { label: "Restricted", tone: "warning", detail: "Requires both shop and destination in US or CA while 3DS linkage is unproven." },
   },
 ];
 
@@ -117,6 +117,7 @@ export type PaymentConfigurationInput = {
   enabledProviders?: readonly string[] | undefined;
   routingProviders?: readonly string[] | undefined;
   taxMode?: TaxModeResponse["taxMode"] | string | null | undefined;
+  shopCountry?: string | null | undefined;
   shippingCountry?: string | null | undefined;
   enabledFeatures?: PaymentConfigurationFeatures | undefined;
   require3dsLinkage?: boolean | undefined;
@@ -190,28 +191,32 @@ export function validatePaymentConfiguration(
   }
 
   if (activeProviders.has("braintree")) {
-    const country = (input.shippingCountry ?? "").trim().toUpperCase();
-    const nonUsCaCountry = country.length === 2 && !BRAINTREE_3DS_EXEMPT_COUNTRIES.has(country);
-    if (input.require3dsLinkage || nonUsCaCountry) {
-      const regionNote = nonUsCaCountry
-        ? `shipping destination ${country} requires verified 3DS challenge linkage`
-        : "3DS challenge linkage is required for this store";
+    const shopCountry = (input.shopCountry ?? "").trim().toUpperCase();
+    const shippingCountry = (input.shippingCountry ?? "").trim().toUpperCase();
+    const isUsCa = (code: string) => BRAINTREE_3DS_EXEMPT_COUNTRIES.has(code);
+    const nonUsCaShop = shopCountry.length > 0 && !isUsCa(shopCountry);
+    const nonUsCaShipping = shippingCountry.length > 0 && !isUsCa(shippingCountry);
+    if (input.require3dsLinkage || nonUsCaShop || nonUsCaShipping) {
+      const reasons: string[] = [];
+      if (nonUsCaShop) reasons.push(`shop country ${shopCountry} is outside US/CA`);
+      if (nonUsCaShipping) reasons.push(`shipping destination ${shippingCountry} is outside US/CA`);
+      if (input.require3dsLinkage) reasons.push("3DS challenge linkage is required for this store");
       issues.push({
         code: "braintree_3ds_restriction",
         severity: "block",
         providers: ["braintree"],
-        title: "Braintree is blocked where 3DS challenge linkage is required",
-        message: `Braintree checkouts are restricted outside US and CA (${regionNote}). Customers routed to Braintree will be refused at checkout.`,
-        remediation: "Route this region to Stripe (full 3DS support) or restrict Braintree rules to US or CA.",
+        title: "Braintree requires US or CA shop and shipping destination",
+        message: `Without proven 3DS challenge linkage, Braintree checkouts require both shop country and shipping destination to be in US or CA (${reasons.join("; ")}). Customers routed to Braintree will be refused at checkout.`,
+        remediation: "Route this region to Stripe (full 3DS support) or use Braintree only when both shop country and shipping destination are in US or CA.",
       });
-    } else if (!country) {
+    } else if (!shopCountry || !shippingCountry) {
       issues.push({
         code: "braintree_3ds_restriction",
         severity: "warning",
         providers: ["braintree"],
-        title: "Braintree 3DS restriction outside US and CA",
-        message: "Braintree checkouts are restricted outside US and CA where 3DS challenge linkage is required. Unscoped Braintree routes will block international card buyers.",
-        remediation: "Restrict Braintree routing rules to US or CA, or use Stripe for international card checkouts.",
+        title: "Braintree restricted to US and CA shop and shipping destination",
+        message: "Without proven 3DS challenge linkage, Braintree checkouts require both shop country and shipping destination to be in US or CA. Unscoped Braintree routes or non-US/CA stores will refuse international buyers at checkout.",
+        remediation: "Ensure the store country is US or CA and restrict Braintree routing rules to US or CA, or use Stripe for international checkouts.",
       });
     }
   }
@@ -256,6 +261,8 @@ type PaymentCapabilityInput = {
   payments: PaymentsView;
   routingTargets?: readonly RoutingSettings["targets"][number][];
   taxMode?: TaxModeResponse["taxMode"] | null;
+  shopCountry?: string | null | undefined;
+  shippingCountry?: string | null | undefined;
   enabledFeatures?: PaymentConfigurationFeatures;
   require3dsLinkage?: boolean;
 };
@@ -264,6 +271,8 @@ export function validatePaymentsViewConfiguration({
   payments,
   routingTargets = [],
   taxMode = null,
+  shopCountry,
+  shippingCountry,
   enabledFeatures,
   require3dsLinkage,
 }: PaymentCapabilityInput): PaymentConfigurationValidation {
@@ -290,6 +299,8 @@ export function validatePaymentsViewConfiguration({
     enabledProviders,
     routingProviders: routingTargets.map((t) => t.paymentProvider),
     taxMode: effectiveTaxMode,
+    ...(shopCountry !== undefined ? { shopCountry } : {}),
+    ...(shippingCountry !== undefined ? { shippingCountry } : {}),
     ...(enabledFeatures ? { enabledFeatures } : {}),
     ...(require3dsLinkage !== undefined ? { require3dsLinkage } : {}),
   });

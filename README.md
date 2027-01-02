@@ -176,7 +176,7 @@ Archway Commerce charges no revenue share or GMV fee. Provider fees still apply.
 | --- | --- | --- |
 | Stripe (primary) | Hosted Checkout and Elements, Stripe Tax for taxable and non-taxable variants, gift cards, store credit, subscriptions, preorders, agent checkout, manual capture, partial refunds, and disputes | No gift cards with subscriptions or preorders. No tax-inclusive subscriptions with Stripe Tax. No preorders with calculated tax. No tax-inclusive agent checkouts with calculated tax. |
 | PayPal Complete Payments | Fixed-price checkout with a validated shipping address for physical goods, capture, partial refunds, and recovery of pending refunds as they settle | Fixed-price checkout only (`taxProvider = "none"`). Excludes calculated tax (including Stripe Tax), gift cards, store credit, selling plans, subscriptions, preorders, and agent checkout. |
-| Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement, and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage, both shop and destination must be in the US or Canada. |
+| Braintree | Fixed-price card checkout, vault, manual capture, void before settlement, refund after settlement, and recovery | Same exclusions and address requirement as PayPal. Without proven 3DS linkage (the default in `src/payments/braintree-sdk.ts`), both shop and destination must be in the US or Canada across checkout routing and card selection. |
 
 The [12 checkout currencies](src/money/currencies.ts) are CAD, USD, EUR, GBP, AUD, MXN, BRL, CHF, PLN, SEK, NOK, and DKK. Individual accounts and payment methods can narrow this list.
 
@@ -229,7 +229,7 @@ See [all examples](examples/README.md) for setup and offline tests.
 
 - Check the machine-generated [compatibility matrix](docs/compatibility-matrix.md) and scan your app offline with [`pnpm archway shopify adapt`](docs/shopify-adapt.md).
 - Storefront `customerAccessTokenCreate` returns `UNSUPPORTED_OPERATION`. Use Customer Account OIDC instead.
-- Exchanges and item-level refunds on edited orders are refused. Amount-based refunds remain available.
+- **Order edit, return, refund, and exchange limits ([`src/orders/fence.ts`](src/orders/fence.ts)).** Exchanges are unavailable (return items and place a new order). Item-level refunds and returns are refused on orders with a committed edit, an exchange, or more than one Stripe sale payment; amount-based refunds remain available within the payment balance and approval policy. Order edits are refused when a live item refund, a unit-claiming return, or a pending authorization operation exists on the order, or on DDP orders.
 
 ### Does Stripe Tax respect non-taxable variants, targeted discounts, and refunds?
 
@@ -260,7 +260,7 @@ See [all examples](examples/README.md) for setup and offline tests.
 
 - **Public beta (`v0.1.0-beta.x`, `db/0946`).** Apache-2.0 engine and Merchant Admin running on PostgreSQL 18 with forced tenant row-level security (`ARCHWAY_REQUIRE_TENANT_RLS=1`).
 - **Phase 1 payment and tax adapters.** Stripe, Stripe Tax, PayPal Complete Payments, and Braintree are enabled by default with reproducible contract, PostgreSQL 18, and simulated HTTP provider-matrix verification. Other BYOK preview adapters (Adyen, NMI, Authorize.Net, Avalara, Anrok, Zonos, Signifyd, NoFraud) remain gated behind `ARCHWAY_ENABLE_EXPERIMENTAL_ADAPTERS=1`, and shipping BYOK adapters remain preview. See [adapter verification status](docs/payments-release-runbook.md#adapter-verification-status).
-- **Order money ledger.** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover. Live orders still read and write the established order, transaction, refund, and edit tables. See [ROADMAP.md](ROADMAP.md).
+- **Order money ledger and money fence.** `db/0723` (`cm__order_money_entries`) provides the schema and append writer (`src/money/append.ts`) ahead of dual-write cutover. Live orders still read and write the established order, transaction, refund, and edit tables, and [`src/orders/fence.ts`](src/orders/fence.ts) enforces Phase 1 order restrictions: exchanges are unavailable; item refunds and returns are blocked on edited, exchanged, or multi-sale Stripe orders while amount-based refunds remain available; and order edits are blocked on orders with a live item refund, a unit-claiming return, a pending authorization operation, or DDP landed cost. See [ROADMAP.md](ROADMAP.md).
 
 ## Architecture
 

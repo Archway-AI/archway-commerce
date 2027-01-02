@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FakeStripe } from "../../src/checkout/test-support.ts";
-import { defaultRegistry, REQUIRED, reportProblems, runMixedTaxScenario, runProviderMatrix, writeEvidence, type Registry, type Report } from "./provider-matrix-harness.ts";
+import { defaultRegistry, REQUIRED, REQUIRED_IN_PROCESS, REQUIRED_IN_PROCESS_SIMULATION, REQUIRED_POSTGRES, reportProblems, runMixedTaxScenario, runProviderMatrix, writeEvidence, type Registry, type Report } from "./provider-matrix-harness.ts";
 import { guardedFetch, liveRefusal, main, runScenario, SCENARIOS } from "./stripe-sandbox-harness.ts";
 import { FakeStripeHttp } from "./stripe-http-fake.ts";
 import { CREATE_PATHS, tagStripePort, UNTAGGABLE_PATHS } from "./stripe-tag.ts";
@@ -189,12 +189,16 @@ test("simulated mode runs every provider without credentials and emits a valid s
     const report = JSON.parse(readFileSync(out, "utf8")) as Report;
     assert.equal(report.status, "pass");
     assert.deepEqual(report.missing, []);
-    assert.deepEqual(reportProblems(report), []);
+    assert.deepEqual(reportProblems(report, REQUIRED_IN_PROCESS), []);
+    assert.deepEqual(reportProblems(report, REQUIRED_IN_PROCESS_SIMULATION, { requirePostgres: false }), []);
     assert.deepEqual([...new Set(report.entries.map((e) => e.provider))].sort(), ["braintree", "paypal", "stripe", "stripe-tax"]);
-    assert.equal(REQUIRED.length, 21);
+    assert.equal(REQUIRED_IN_PROCESS.length, 19);
+    assert.equal(REQUIRED_POSTGRES.length, 3);
+    assert.equal(REQUIRED.length, 22);
+    assert.equal(REQUIRED_IN_PROCESS_SIMULATION.length, 21);
     assert.equal(report.entries.length, 21);
     const ids = report.entries.map((e) => `${e.provider}/${e.scenario}`);
-    for (const id of REQUIRED) assert.ok(ids.includes(id), id);
+    for (const id of REQUIRED_IN_PROCESS_SIMULATION) assert.ok(ids.includes(id), id);
     const byId = new Map(report.entries.map((e) => [`${e.provider}/${e.scenario}`, e]));
     assert.match(byId.get("stripe-tax/mixed-taxable-non-taxable-refund")!.terminalProviderState, /txcd_00000000/);
     assert.match(byId.get("stripe-tax/mixed-taxable-non-taxable-refund")!.finalLocalState, /taxable=825, exempt=0, exemptRev=0, taxableRev=-413/);
@@ -211,9 +215,94 @@ test("simulated mode runs every provider without credentials and emits a valid s
     // the states were read back from the providers' fakes and the code's own machines: they differ between scenarios
     assert.ok(new Set(report.entries.map((e) => e.terminalProviderState)).size > 8);
     assert.doesNotMatch(readFileSync(out, "utf8"), /sk_(?:test|live)_|whsec_|Bearer|pm_card_|postgres:\/\//);
+
+    // Default reportProblems(report) enforces the full 22-scenario release contract including all 3 PostgreSQL-backed entries.
+    const defaultProblems = reportProblems(report);
+    assert.ok(defaultProblems.some((p) => p.includes("stripe-tax/checkout-refund-postgres did not pass")), defaultProblems.join("; "));
+    assert.ok(defaultProblems.some((p) => p.includes("braintree/lost-settled-refund-recovers") && p.includes("postgres backing")), defaultProblems.join("; "));
+    assert.ok(defaultProblems.some((p) => p.includes("braintree/unrelated-external-refund-not-adopted") && p.includes("postgres backing")), defaultProblems.join("; "));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("default reportProblems enforces all 22 release scenarios and requires postgres backing on all 3 PG scenarios", async () => {
+  const full22: Report = {
+    schema: "archway.provider-matrix/v1",
+    commit: "0".repeat(40),
+    generatedAt: "2027-01-01T00:00:00.000Z",
+    backing: "postgres+in-process",
+    status: "pass",
+    missing: [],
+    entries: REQUIRED.map((id) => {
+      const slash = id.indexOf("/");
+      const provider = id.slice(0, slash) as Report["entries"][number]["provider"];
+      const scenario = id.slice(slash + 1);
+      const isPg = (REQUIRED_POSTGRES as readonly string[]).includes(id);
+      return {
+        commit: "0".repeat(40),
+        adapterVersion: "test-adapter",
+        provider,
+        scenario,
+        executedAt: "2027-01-01T00:00:00.000Z",
+        terminalProviderState: "ok",
+        finalLocalState: "ok",
+        status: "pass",
+        backing: isPg ? "postgres" : "in-process",
+      };
+    }),
+  };
+  assert.equal(full22.entries.length, 22);
+  assert.deepEqual(reportProblems(full22), []);
+
+  // Dropping any of the 3 PostgreSQL scenarios (Stripe Tax or either Braintree recovery scenario) must fail default reportProblems().
+  for (const pgId of REQUIRED_POSTGRES) {
+    const dropped: Report = {
+      ...full22,
+      entries: full22.entries.filter((e) => `${e.provider}/${e.scenario}` !== pgId),
+    };
+    const problems = reportProblems(dropped);
+    assert.ok(
+      problems.some((p) => p.includes(`${pgId} did not pass`)),
+      `removing ${pgId} must produce a missing-scenario problem, got: ${problems.join("; ")}`,
+    );
+  }
+
+  // Downgrading any of the 3 PostgreSQL scenarios' backing from "postgres" to "in-process" must fail default reportProblems().
+  for (const pgId of REQUIRED_POSTGRES) {
+    const downgraded: Report = {
+      ...full22,
+      entries: full22.entries.map((e) => (`${e.provider}/${e.scenario}` === pgId ? { ...e, backing: "in-process" } : e)),
+    };
+    const problems = reportProblems(downgraded);
+    assert.ok(
+      problems.some((p) => p.includes(pgId) && p.includes("postgres backing")),
+      `downgrading ${pgId} to in-process must fail reportProblems(), got: ${problems.join("; ")}`,
+    );
+  }
+
+  // Running --simulate --require-postgres without DATABASE_URL fails non-zero (in-process main() and CLI subprocess).
+  const outLines: string[] = [];
+  const exitCode = await main(["--simulate", "--require-postgres"], { env: {}, log: (l) => outLines.push(l) });
+  assert.notEqual(exitCode, 0);
+  assert.match(outLines.join("\n"), /--require-postgres requires DATABASE_URL/);
+
+  const cliRun = spawnSync(process.execPath, [HARNESS, "--simulate", "--require-postgres"], {
+    env: { PATH: process.env.PATH! },
+    encoding: "utf8",
+  });
+  assert.notEqual(cliRun.status, 0, cliRun.stdout + cliRun.stderr);
+  assert.match(cliRun.stdout + cliRun.stderr, /--require-postgres requires DATABASE_URL/);
+
+  // Even with a custom in-process registry, --simulate --require-postgres fails non-zero because PG scenarios are missing or in-process.
+  const registryLines: string[] = [];
+  const registryExit = await main(["--simulate", "--require-postgres"], {
+    env: {},
+    registry: defaultRegistry({}),
+    log: (l) => registryLines.push(l),
+  });
+  assert.equal(registryExit, 1, registryLines.join("\n"));
+  assert.match(registryLines.join("\n"), /stripe-tax\/checkout-refund-postgres/);
 });
 
 test("the matrix fails closed when a required scenario is missing, when one fails, and when the report is not sanitized", async () => {
@@ -251,14 +340,26 @@ test("the matrix fails closed when a required scenario is missing, when one fail
 });
 
 test("with DATABASE_URL set, provider matrix runs real Postgres Braintree adapter recovery and webhooks duplicate guard", { skip: !process.env.DATABASE_URL }, async () => {
-  const report = await runProviderMatrix({ env: process.env });
-  assert.equal(report.status, "pass", JSON.stringify(report.entries.filter((e) => e.status !== "pass")));
-  assert.equal(report.backing, "postgres+in-process");
-  const byId = new Map(report.entries.map((e) => [`${e.provider}/${e.scenario}`, e]));
-  assert.equal(byId.get("braintree/lost-settled-refund-recovers")?.backing, "postgres");
-  assert.equal(byId.get("braintree/unrelated-external-refund-not-adopted")?.backing, "postgres");
-  assert.match(byId.get("braintree/lost-settled-refund-recovers")!.finalLocalState, /braintreeGateway \+ pollBraintreeTransactions/);
-  assert.match(byId.get("braintree/unrelated-external-refund-not-adopted")!.finalLocalState, /refused silent adoption/);
+  const log: string[] = [];
+  const dir = tmp();
+  try {
+    const out = join(dir, "provider-matrix.json");
+    assert.equal(await main(["--simulate", "--require-postgres", "--out", out], { env: process.env, log: (l) => log.push(l) }), 0, log.join("\n"));
+    assert.match(log.join("\n"), /\b22\/22 scenarios passed \(0 missing, 3 postgres-backed\b/);
+    const report = JSON.parse(readFileSync(out, "utf8")) as Report;
+    assert.equal(report.status, "pass", JSON.stringify(report.entries.filter((e) => e.status !== "pass")));
+    assert.equal(report.backing, "postgres+in-process");
+    assert.equal(report.entries.length, 22);
+    assert.deepEqual(reportProblems(report), []);
+    const byId = new Map(report.entries.map((e) => [`${e.provider}/${e.scenario}`, e]));
+    assert.equal(byId.get("stripe-tax/checkout-refund-postgres")?.backing, "postgres");
+    assert.equal(byId.get("braintree/lost-settled-refund-recovers")?.backing, "postgres");
+    assert.equal(byId.get("braintree/unrelated-external-refund-not-adopted")?.backing, "postgres");
+    assert.match(byId.get("braintree/lost-settled-refund-recovers")!.finalLocalState, /braintreeGateway \+ pollBraintreeTransactions/);
+    assert.match(byId.get("braintree/unrelated-external-refund-not-adopted")!.finalLocalState, /refused silent adoption/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   const fake = new FakeStripeHttp();
   const wh = await runScenario("webhooks", { env: { ...ENV, DATABASE_URL: process.env.DATABASE_URL }, fetch: fake.fetch as typeof fetch });

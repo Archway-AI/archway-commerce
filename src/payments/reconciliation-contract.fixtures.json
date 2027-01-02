@@ -1812,6 +1812,419 @@
         "resolvedBy": "person:owner",
         "resolvedAt": "2026-01-01T00:00:00.000Z"
       }
+    },
+    {
+      "id": "invalid-coherent-capture-with-success-false",
+      "description": "Astra v8 P1-16: valid capture confirm with top-level success=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "success": false,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-applied-false",
+      "description": "P1-16: valid capture confirm with top-level applied=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "applied": false,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-data-user-errors",
+      "description": "Astra v8 P1-16: valid capture confirm with nested data.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "userErrors": [
+            {
+              "field": null,
+              "message": "capture settlement rejected downstream",
+              "code": "CONFLICT"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-result-error",
+      "description": "Astra v8 P1-16: valid capture confirm with nested result.error must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "error": "capture settlement failed"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-data-errors",
+      "description": "P1-16: valid capture confirm with nested data.errors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "errors": [
+            {
+              "message": "ledger write failed"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-payload-error",
+      "description": "P1-16: valid capture confirm with nested payload.error must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "payload": {
+          "error": "gateway rejected capture"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-response-user-errors",
+      "description": "P1-16: valid capture confirm with nested response.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "response": {
+          "userErrors": [
+            {
+              "message": "provider returned conflict"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-body-error",
+      "description": "P1-16: valid capture confirm with nested body.error must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "body": {
+          "error": "upstream body error"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-data-ok-false",
+      "description": "P1-16: valid capture confirm with nested data.ok=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "ok": false
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-result-success-false",
+      "description": "P1-16: valid capture confirm with nested result.success=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "result": {
+          "success": false
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-outcome-applied-false",
+      "description": "P1-16: valid capture confirm with nested outcome.applied=false must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "outcome": {
+          "applied": false
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-error-message",
+      "description": "P1-16: valid capture confirm with non-empty errorMessage must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "errorMessage": "provider rejected capture"
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-nested-item-failure-reason",
+      "description": "P1-16: valid capture confirm with nested item.failureReason must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "item": {
+          "failureReason": "insufficient_funds"
+        }
+      }
+    },
+    {
+      "id": "invalid-coherent-capture-with-deep-nested-mutation-user-errors",
+      "description": "P1-16: valid capture confirm with deep nested data.captureConfirm.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_paid",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "captureConfirm": {
+            "userErrors": [
+              {
+                "message": "capture already voided"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "invalid-pending-with-nested-data-user-errors",
+      "description": "P1-16: pending response carrying nested data.userErrors must be rejected across all 5 paths",
+      "expectValid": false,
+      "envelopeError": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_pend_err",
+        "operation": "confirm",
+        "provider": "braintree",
+        "resolution": "confirm",
+        "state": "reconciling",
+        "resolutionStatus": "provider_pending",
+        "resolved": false,
+        "providerStatus": "submitted_for_settlement",
+        "nextDueAt": "2026-01-01T00:05:00.000Z",
+        "providerReferenceId": "bt_pend_err",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "data": {
+          "userErrors": [
+            {
+              "message": "reconciliation write aborted"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "valid-coherent-capture-with-empty-nested-error-containers",
+      "description": "P1-16 positive control: empty/null nested error containers must remain valid across all 5 paths",
+      "expectValid": true,
+      "payload": {
+        "ok": true,
+        "operationId": "op_cap_empty_errs",
+        "operation": "capture",
+        "provider": "stripe",
+        "resolution": "confirm",
+        "state": "confirmed",
+        "resolutionStatus": "resolved",
+        "resolved": true,
+        "providerStatus": "paid",
+        "nextDueAt": null,
+        "providerReferenceId": "pi_cap_empty_1",
+        "resolvedBy": "person:owner",
+        "resolvedAt": "2026-01-01T00:00:00.000Z",
+        "error": "",
+        "errors": [],
+        "userErrors": [],
+        "errorMessage": null,
+        "failureReason": "",
+        "data": {
+          "error": null,
+          "errors": [],
+          "userErrors": [],
+          "errorMessage": "",
+          "failureReason": null
+        },
+        "result": {
+          "userErrors": []
+        }
+      }
     }
   ]
 }

@@ -490,12 +490,24 @@ describe("assertCoherentResolveResponse", () => {
     assert.throws(() => assertCoherentResolveResponse(withoutProvider), /bind_candidate is only allowed/);
   });
 
-  test("rejects HTTP 200 envelope errors (error, errors, userErrors) and request-identity mismatches (P1-16)", () => {
+  test("rejects HTTP 200 envelope errors (top-level and nested error, errors, userErrors, success=false, applied=false) and request-identity mismatches (P1-16)", () => {
     for (const [label, extra] of [
       ["non-empty error string", { error: "downstream failure" }],
       ["non-null error object", { error: { code: "ERR", message: "failed" } }],
       ["non-empty errors array", { errors: [{ message: "ledger error" }] }],
       ["non-empty userErrors array", { userErrors: [{ field: null, message: "conflict", code: "CONFLICT" }] }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["non-empty errorMessage", { errorMessage: "capture failed" }],
+      ["non-empty failureReason", { failureReason: "declined" }],
+      ["nested data.userErrors", { data: { userErrors: [{ message: "nested conflict" }] } }],
+      ["nested result.error", { result: { error: "nested error" } }],
+      ["nested data.errors", { data: { errors: [{ message: "nested errors" }] } }],
+      ["nested payload.error", { payload: { error: "payload error" } }],
+      ["nested response.userErrors", { response: { userErrors: [{ message: "response error" }] } }],
+      ["nested data.ok=false", { data: { ok: false } }],
+      ["nested result.success=false", { result: { success: false } }],
+      ["nested outcome.applied=false", { outcome: { applied: false } }],
     ] as const) {
       const payload = { ...base, ...extra } as unknown as ReconciliationResolveResponse;
       assert.throws(() => assertCoherentResolveResponse(payload), /Incoherent/, label);
@@ -504,9 +516,17 @@ describe("assertCoherentResolveResponse", () => {
       if (!checked.ok) assert.equal(checked.hasEnvelopeError, true, label);
     }
 
-    // Empty/falsy error containers remain valid.
+    // Empty/falsy top-level and nested error containers remain valid.
     assert.equal(
-      validateReconciliationResolveResponse({ ...base, error: "", errors: [], userErrors: [] }).ok,
+      validateReconciliationResolveResponse({
+        ...base,
+        error: "",
+        errors: [],
+        userErrors: [],
+        errorMessage: "",
+        failureReason: null,
+        data: { error: null, errors: [], userErrors: [], errorMessage: "", failureReason: null },
+      }).ok,
       true,
     );
 

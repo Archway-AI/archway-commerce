@@ -363,12 +363,20 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
     }
   });
 
-  test("P1-16: rejects HTTP 200 envelope errors (userErrors, error, errors) and request-identity mismatches in parser and HTTP client", async () => {
+  test("P1-16: rejects HTTP 200 envelope errors (top-level and nested userErrors, error, errors, success=false, applied=false) and request-identity mismatches in parser and HTTP client", async () => {
     const base = resolvedPayload({ operationId: "op_cli_1", resolution: "confirm" });
     for (const [label, extra] of [
       ["non-empty userErrors", { userErrors: [{ field: null, message: "conflict", code: "CONFLICT" }] }],
       ["non-empty error", { error: "downstream failure" }],
       ["non-empty errors", { errors: [{ message: "ledger failed" }] }],
+      ["success=false", { success: false }],
+      ["applied=false", { applied: false }],
+      ["nested data.userErrors", { data: { userErrors: [{ message: "nested conflict" }] } }],
+      ["nested result.error", { result: { error: "nested error" } }],
+      ["nested payload.error", { payload: { error: "payload error" } }],
+      ["nested response.userErrors", { response: { userErrors: [{ message: "response error" }] } }],
+      ["nested data.ok=false", { data: { ok: false } }],
+      ["nested result.success=false", { result: { success: false } }],
     ] as const) {
       const badPayload = { ...base, ...extra };
       assert.throws(() => parseReconciliationResolveResponse(badPayload, 200), /contains error/, label);

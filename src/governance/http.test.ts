@@ -1465,6 +1465,51 @@ describe("governed admin API", () => {
       assert.equal(JSON.stringify(unknownFinancial.outcome).includes("CNRY66x"), false);
     });
 
+    test("P1-15: validates every shared balance-collection-contract.fixtures.json case through viewOf and redactOutcome without leaking secrets", async () => {
+      const { default: balanceFixtures } = await import("./balance-collection-contract.fixtures.json", { with: { type: "json" } });
+      assert.ok(balanceFixtures.cases.length >= 35, "expected full balance-collection fixture corpus");
+      const seenIds = new Set<string>();
+      const refusedStatuses = new Set(["failed", "declined", "refused", "cancelled", "canceled", "expired"]);
+      const pendingStatuses = new Set(["pending", "processing", "requires_action", "reconciling", "needs_manual_resolution", "submitted_for_settlement", "settling"]);
+
+      for (const tc of balanceFixtures.cases as Array<{
+        id: string;
+        description: string;
+        request?: { scheduleId?: string };
+        expectedOutcome: "applied" | "pending" | "refused" | "uncertain";
+        payload: Record<string, unknown>;
+      }>) {
+        assert.equal(seenIds.has(tc.id), false, `duplicate balance-collection fixture id: ${tc.id}`);
+        seenIds.add(tc.id);
+        const params: GovRequest["params"] = tc.request?.scheduleId
+          ? { idOrNumber: "00000000-0000-4000-8000-000000000901", scheduleId: tc.request.scheduleId }
+          : { idOrNumber: "00000000-0000-4000-8000-000000000901" };
+        const view = viewOf(makeRequest("cm.order.collect_balance", { status: 200, body: tc.payload }, params));
+        const rawSummary = (view.outcome as { ok: true; summary: Record<string, unknown> }).summary;
+        const redacted = redactOutcome(view.outcome) as { ok: true; summary: Record<string, unknown> };
+
+        assert.deepEqual(redacted.summary, rawSummary, `${tc.id}: redactOutcome must preserve allowlisted summary`);
+        assert.equal(JSON.stringify(redacted).includes("cs_test_secret"), false, `${tc.id}: must not leak paymentUrl`);
+        assert.equal(JSON.stringify(redacted).includes("00000000-0000-4000-8000-000000000501"), false, `${tc.id}: must not leak scheduleId`);
+
+        if (tc.expectedOutcome === "applied") {
+          assert.equal(redacted.summary.requestedScheduleMatched, true, `${tc.id}: ${tc.description}`);
+          assert.equal(redacted.summary.status, "paid", `${tc.id}: ${tc.description}`);
+          assert.equal(redacted.summary.scheduleStatus, "paid", `${tc.id}: ${tc.description}`);
+        } else if (tc.expectedOutcome === "refused") {
+          assert.equal(redacted.summary.requestedScheduleMatched, false, `${tc.id}: ${tc.description}`);
+          assert.equal(refusedStatuses.has(String(redacted.summary.status)), true, `${tc.id}: expected refused status, got ${String(redacted.summary.status)}`);
+        } else if (tc.expectedOutcome === "pending") {
+          assert.equal(redacted.summary.requestedScheduleMatched, false, `${tc.id}: ${tc.description}`);
+          assert.equal(pendingStatuses.has(String(redacted.summary.status)), true, `${tc.id}: expected pending status, got ${String(redacted.summary.status)}`);
+        } else {
+          assert.equal(redacted.summary.requestedScheduleMatched, false, `${tc.id}: ${tc.description}`);
+          assert.equal(refusedStatuses.has(String(redacted.summary.status ?? "")), false, `${tc.id}: uncertain must not look refused`);
+          assert.equal(pendingStatuses.has(String(redacted.summary.status ?? "")), false, `${tc.id}: uncertain must not look pending`);
+        }
+      }
+    });
+
     test("sanitizeOutcomeSummary and redactOutcome keep only strictly allowlisted fields and strip all PII and secrets", () => {
       const sanitized = sanitizeOutcomeSummary({
         httpStatus: 200,
