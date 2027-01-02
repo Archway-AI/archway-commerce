@@ -12,7 +12,7 @@
 // Exit codes: 0 overall pass; 1 fail or incomplete; 2 usage error or refusal (a live Stripe key in the environment).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,17 @@ import { scenarioIds } from "./chaos/scenarios.ts";
 import { RELEASE, SUITES, SUITE_NAMES } from "./suites/index.ts";
 import { resolveDefaultBase, tryResolveDefaultBase } from "./suites/steps.ts";
 import { TOXIPROXY_BIN } from "./suites/chaos.ts";
-import { attachNestedTests, exitCodeOf, overallOf, renderReport, summarizeNestedTests, type StepResult, type Verdict } from "./verdict.ts";
+import {
+  attachComparisons,
+  attachNestedTests,
+  exitCodeOf,
+  overallOf,
+  renderReport,
+  summarizeComparisons,
+  summarizeNestedTests,
+  type StepResult,
+  type Verdict,
+} from "./verdict.ts";
 
 export { resolveDefaultBase, tryResolveDefaultBase };
 
@@ -189,11 +199,30 @@ async function printPlan(opts: Options, runid: string, env: Env) {
   }
 }
 
+function readJsonFile(path: string): unknown | undefined {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 /** An interrupted run records the exit code the process ends with, 130. */
-export function buildVerdict(input: Omit<Verdict, "schema" | "overall" | "exitCode" | "nestedTests">, interrupted = false): Verdict {
+export function buildVerdict(
+  input: Omit<Verdict, "schema" | "overall" | "exitCode" | "nestedTests" | "comparisons">,
+  interrupted = false,
+): Verdict {
   const overall = overallOf(input.steps);
   const nestedTests = summarizeNestedTests(input.steps);
-  return { schema: 1, ...input, ...(nestedTests ? { nestedTests } : {}), overall, exitCode: interrupted ? 130 : exitCodeOf(overall) };
+  const comparisons = summarizeComparisons(input.steps);
+  return {
+    schema: 1,
+    ...input,
+    ...(nestedTests ? { nestedTests } : {}),
+    ...(comparisons ? { comparisons } : {}),
+    overall,
+    exitCode: interrupted ? 130 : exitCodeOf(overall),
+  };
 }
 
 async function run(opts: Options, env: Env): Promise<number> {
@@ -209,7 +238,10 @@ async function run(opts: Options, env: Env): Promise<number> {
   let interrupted: NodeJS.Signals | undefined;
 
   const finish = async (): Promise<number> => {
-    const steps = attachNestedTests(results, (log) => tail(join(out, log), 250));
+    const steps = attachComparisons(
+      attachNestedTests(results, (log) => tail(join(out, log), 2000)),
+      (file) => readJsonFile(join(out, file)),
+    );
     const verdict = buildVerdict({
       suite: opts.suite, runid, startedAt, finishedAt: new Date().toISOString(), git: gitState(), node: process.versions.node,
       postgres: (await serverVersion(env.DATABASE_URL)) ?? null, databases: { created: [...created], dropped, kept: opts.keepDb }, steps,

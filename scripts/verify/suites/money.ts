@@ -9,6 +9,8 @@ import { folderPatterns, invariants, moneyArithmetic, repoTests, resetDatabase }
 export const RELEASE_SAFETY_TESTS = [
   "src/checkout/checkout.test.ts",
   "src/checkout/store-credit.test.ts",
+  "src/checkout/braintree-3ds.test.ts",
+  "src/shop/payments-usable.test.ts",
   "src/payments/paypal-async-refund.test.ts",
   "src/payments/reconciliation-api.test.ts",
   "src/tax/variant-taxable.test.ts",

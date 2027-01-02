@@ -16,7 +16,7 @@ Bring your own Hydrogen, Astro, or Next.js storefront, or start from Archway's f
 
 ## Quickstart
 
-Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or launch in one click with [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1).
+Requires Docker Engine >= 25.0 with BuildKit, Docker Compose >= v2.20.2 (for healthcheck `start_interval`), OpenSSL, and `curl` (no local Node install required for `--prebuilt --tour`). Or open the repository in [GitHub Codespaces](https://codespaces.new/Archway-AI/archway-commerce?quickstart=1) (pre-configured with Node 26 and forwarded ports 4318, 3713, and 4321) and run the printed `./scripts/quickstart.sh --prebuilt --tour` command on attach.
 
 1. Clone the repository, boot the prebuilt GHCR stack (`19.9 s` measured on Apple Silicon with warm `postgres:18`; see the [startup timing breakdown](docs/architecture.md#startup-timing-breakdown)), and run the live Order `#1001` checkout-to-refund tour automatically.
 
@@ -253,7 +253,7 @@ See [all examples](examples/README.md) for setup and offline tests.
 ### How do I verify a release?
 
 - Against a disposable shop with `ARCHWAY_OWNER_KEY` exported, run `node scripts/release-smoke.ts --admin-token "$ARCHWAY_OWNER_KEY" --with-refund --json`.
-- Inspect verification suites with `pnpm verify --list` and run `pnpm verify release` for full qualification (`pnpm verify` resolves the migration base automatically from the latest reachable `v*` tag, then `origin/main`, then `main`, overridable via `--base` or `VERIFY_BASE`).
+- Inspect verification suites with `pnpm verify --list` and run `pnpm verify release` for public release verification (`pnpm verify` resolves the migration base automatically from the latest reachable `v*` tag, then `origin/main`, then `main`, overridable via `--base` or `VERIFY_BASE`). Strict external Shopify oracle comparisons ([conformance/COVERAGE.md](conformance/COVERAGE.md)) and credentialed payment/tax provider qualification ([docs/verification-evidence.md](docs/verification-evidence.md)) run separately.
 - Require exact-commit receipts (`VERDICT.json`, `REPORT.md`, `archway.provider-matrix/v1`, `storefront-conformance-manifest-*.json`, and `GITHUB_STEP_SUMMARY` with both `linux/amd64` and `linux/arm64` anonymous pull checks). See [docs/verification-evidence.md](docs/verification-evidence.md) and [conformance/COVERAGE.md](conformance/COVERAGE.md).
 
 ## Release status
