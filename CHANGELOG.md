@@ -7,6 +7,53 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.19] - 2027-01-02
+
+### Fixed
+
+- Carried `shopCountry` from `base.cm__shops` through `loadPaymentRouteState`,
+  `checkoutPaymentReadiness`, `buildPaymentsView`, `PaymentsView`, and
+  Merchant Admin Settings (`capabilities.ts`, `capabilities.tsx`,
+  `page.tsx`, `routing-rules.tsx`) so Merchant Admin Braintree readiness,
+  card availability, and routing-rule validation match actual checkout
+  geographic and 3DS enforcement across US, Canada, Australia, EEA, UK, and
+  unknown store countries.
+- Prevented explicit mixed-ID lists in approval outcomes or refund plans
+  (`body.refundIds`, `body.legs`, `body.refunds`, `refundPlan.refundIds`)
+  from latching unresolved alias counts into `summaryExpectedLegCount` or
+  `expectedLegCount` in `apps/admin/src/lib/refund-exec.ts`, while keeping
+  missing-row fail-closed guards intact across reloads.
+- Bound `cm.order.collect_balance` response validation to the requested
+  `idOrNumber` order identity across both `src/governance/http.ts` and
+  `packages/mcp/src/tools.ts`, and gave explicit `approvalId` /
+  `approvalRequired` metadata identical precedence ahead of financial success
+  classification across direct and governed paths (0 discrepancies across 69
+  shared fixtures and 114 adversarial mutations).
+- Unified flat wire-payload parsing, untrimmed exact enum/identifier
+  matching, strict ISO-8601 `nextDueAt` validation, and deep contradictory
+  flag/envelope inspection across Server, Governance, Admin, CLI, Direct MCP,
+  and Governed MCP reconciliation validators (0 discrepancies across 118
+  shared resolve fixtures, 25 option fixtures, and 2,500+ adversarial
+  mutations).
+- Surfaced executed/passed/skipped/failed conformance comparison counts in
+  `VERDICT.json` and `REPORT.md`, required nonempty parseable Playwright
+  summaries across separated summary lines for every required browser family,
+  and added `src/checkout/braintree-3ds.test.ts`,
+  `src/shop/payments-usable.test.ts`, and `src/shop/payments-admin.test.ts`
+  to `RELEASE_SAFETY_TESTS` in `scripts/verify/suites/money.ts`.
+
+### Changed
+
+- Narrowed `README.md` wording for GitHub Codespaces startup and
+  `pnpm verify release` public release verification vs separate external
+  Shopify oracle and credentialed provider qualification.
+- Updated `package.json`, `docker-compose.prebuilt.yml`,
+  `deploy/vps/docker-compose.caddy.yml`, `deploy/render/render.yaml`,
+  `deploy/render/README.md`, `deploy/production/README.md`,
+  `deploy/production/docker-compose.production.yml`,
+  `examples/demo-storefront/docker-compose.storefront.yml`, and
+  `docs/self-hosting.md` to pin `0.1.0-beta.19`.
+
 ## [0.1.0-beta.18] - 2027-01-02
 
 ### Fixed
@@ -759,7 +806,8 @@ Initial Apache-2.0 public developer preview of Archway Commerce.
   PostgreSQL 18 forced tenant RLS activation scripts, deterministic tenant export,
   envelope shop secret rotation, `pnpm check:cleanroom`, and CI secret scanning.
 
-[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.18...HEAD
+[Unreleased]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.19...HEAD
+[0.1.0-beta.19]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.18...v0.1.0-beta.19
 [0.1.0-beta.18]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.17...v0.1.0-beta.18
 [0.1.0-beta.17]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.16...v0.1.0-beta.17
 [0.1.0-beta.16]: https://github.com/Archway-AI/archway-commerce/compare/v0.1.0-beta.15...v0.1.0-beta.16
