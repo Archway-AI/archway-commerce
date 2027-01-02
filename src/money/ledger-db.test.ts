@@ -456,6 +456,28 @@ describe("an empty zero-total placement through the database (step 2A condition 
       legs: [], G: 0n,
     }));
     assert.ok("refused" in dup && dup.refused.code === "bad_command", json(dup));
+
+    // Explicit cash targets omitting a zero-value returned line still book its return-unit cell so a second claim is refused.
+    const o3 = await insertOrder(t.pool, { lines: ["F", "B"] });
+    const ret3 = randomUUID();
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, { type: "place", key: "place", lines: [{ line: o3.lineIds.F, qty: 1n, amount: 0n }, { line: o3.lineIds.B, qty: 2n, amount: 200n }] }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n }));
+    await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, { type: "return_receive", key: "recv", returnId: ret3, gen: 0, lines: [{ line: o3.lineIds.F, qty: 1n }] }));
+    const keep1 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, {
+      type: "refund", key: "r1", refundId: randomUUID(),
+      lines: [{ line: o3.lineIds.F, qty: 1n }, { line: o3.lineIds.B, qty: 1n }],
+      targets: [{ target: "line", line: o3.lineIds.B, amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n,
+    }));
+    assert.ok(!("refused" in keep1), json(keep1));
+    assert.ok(keep1.entries.some((e) => e.kind === "refund" && e.line_id === o3.lineIds.F && e.return_id === ret3 && e.quantity === -1n && e.amount_minor === 0n));
+    const keep2 = await inTx(t.pool, (tx) => append(tx as unknown as Sql, o3.orgId, o3.orderId, {
+      type: "refund", key: "r2", refundId: randomUUID(),
+      lines: [{ line: o3.lineIds.F, qty: 1n }, { line: o3.lineIds.B, qty: 1n }],
+      targets: [{ target: "line", line: o3.lineIds.B, amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n,
+    }));
+    assert.ok("refused" in keep2 && keep2.refused.code === "P4_line", json(keep2));
   });
 });
 

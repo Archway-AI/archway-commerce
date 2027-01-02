@@ -597,6 +597,15 @@ export function plan(cmd: Command, header: Header, prior: Entry[], flagsBefore: 
           }
           return [id != null ? { ...t, returnId: id, qty: t.qty ?? 0n } : t];
         }) ?? inferred;
+        if (cmd.targets) {
+          const present = new Set(tg.filter((t) => t.target === "line" && t.returnId != null).map((t) => `${t.line}|${t.returnId}`));
+          for (const x of inferred) {
+            if (x.target === "line" && x.returnId != null && (x.qty ?? 0n) > 0n && !present.has(`${x.line}|${x.returnId}`)) {
+              tg.push({ ...x, amount: 0n, credit: undefined });
+              present.add(`${x.line}|${x.returnId}`);
+            }
+          }
+        }
         if (!outside) {
           const claimedByReturn = new Map<string, { line: string; returnId: string; qty: bigint }>();
           for (const t of tg) {

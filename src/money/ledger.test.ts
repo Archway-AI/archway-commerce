@@ -400,6 +400,24 @@ describe("step 2A entry conditions (conditions 1, 2, 5, 7)", () => {
       lines: [{ line: "Z", qty: 1n }], targets: [{ target: "line", line: "Z", amount: 0n, qty: 0n, returnId: "retZ" }], legs: [], G: 0n });
     assert.equal(linedKeepQtyZero.refused, undefined);
     assert.deepEqual(linedKeepQtyZero.entries!.filter((e) => e.kind === "refund").map((e) => [e.return_id, e.quantity]), [["retZ", -1n]]);
+
+    // Explicit cash targets omitting a zero-value returned line still preserve its return-unit claim so it cannot be claimed twice.
+    const omitZero = newOrder("c5-omit-zero-target");
+    append(omitZero, { type: "place", key: "place", lines: [{ line: "F", qty: 1n, amount: 0n }, { line: "B", qty: 2n, amount: 200n }] });
+    append(omitZero, { type: "pay", key: "pay", ref: "m_1", tender: "manual", amount: 200n });
+    append(omitZero, { type: "return_receive", key: "recv", returnId: "retF", gen: 0, lines: [{ line: "F", qty: 1n }] });
+    const o1 = append(omitZero, { type: "refund", key: "r1", refundId: "r1",
+      lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      targets: [{ target: "line", line: "B", amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(o1.refused, undefined);
+    assert.deepEqual(o1.entries!.filter((e) => e.kind === "refund").map((e) => [e.line_id, e.return_id, e.amount_minor, e.quantity]),
+      [["B", null, -100n, null], ["F", "retF", 0n, -1n]]);
+    const o2 = append(omitZero, { type: "refund", key: "r2", refundId: "r2",
+      lines: [{ line: "F", qty: 1n }, { line: "B", qty: 1n }],
+      targets: [{ target: "line", line: "B", amount: 100n }],
+      legs: [{ tender: "manual", ref: "m_1", amount: 100n }], G: 0n });
+    assert.equal(o2.refused?.code, "P4_line");
   });
 
   test("condition 7(a) & 7(b): writer targets override default open-amount spread and tie-break order", () => {
