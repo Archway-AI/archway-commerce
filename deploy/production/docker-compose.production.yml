@@ -1,8 +1,9 @@
 # Production Docker Compose stack for Archway Commerce (engine, merchant admin, and cron scheduler).
 #
-# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.13`, or `sha-<short>`)
+# Pulls immutable version- or SHA-tagged images (`X.Y.Z` without a leading `v`, e.g. `0.1.0-beta.14`, or `sha-<short>`)
 # built by `.github/workflows/docker-publish.yml`. Pin `COMMERCE_IMAGE_TAG` (or `ARCHWAY_IMAGE_TAG`, as in
-# `docker-compose.prebuilt.yml`). Connects to external PostgreSQL 18 using a least-privilege NOBYPASSRLS runtime role with FORCE RLS.
+# `docker-compose.prebuilt.yml`), or set independent digest-pinned references on `ARCHWAY_ENGINE_IMAGE` and
+# `ARCHWAY_ADMIN_IMAGE` (`@sha256:...`). Connects to external PostgreSQL 18 using a least-privilege NOBYPASSRLS runtime role with FORCE RLS.
 # Pre-deploy migrations live in `deploy/production/docker-compose.migrate.yml` so runtime secret
 # stores never hold schema-owner credentials.
 #
@@ -13,7 +14,7 @@ name: archway-commerce-prod
 
 services:
   app:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
+    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG}}}"
     restart: unless-stopped
     stop_grace_period: 30s
     security_opt:
@@ -120,7 +121,7 @@ services:
       - commerce_internal
 
   admin:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}-admin:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
+    image: "${ARCHWAY_ADMIN_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}-admin:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ADMIN_IMAGE or COMMERCE_IMAGE_TAG}}}"
     depends_on:
       app:
         condition: service_healthy
@@ -159,7 +160,7 @@ services:
       - commerce_internal
 
   cron:
-    image: ${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set immutable COMMERCE_IMAGE_TAG}}
+    image: "${ARCHWAY_ENGINE_IMAGE:-${COMMERCE_IMAGE_REPO:-ghcr.io/archway-ai/archway-commerce}:${COMMERCE_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:?set ARCHWAY_ENGINE_IMAGE or COMMERCE_IMAGE_TAG}}}"
     command: ["node", "scripts/docker-cron.ts"]
     depends_on:
       app:
@@ -188,6 +189,7 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 120s
+      start_interval: 2s
       retries: 3
     networks:
       - commerce_internal

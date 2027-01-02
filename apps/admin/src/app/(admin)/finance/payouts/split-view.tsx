@@ -32,13 +32,28 @@ function failure(reads: readonly FinanceRead<unknown>[]): "forbidden" | "notfoun
 export async function PayoutsSplitView({ params, selectedId }: { params: Record<string, string>; selectedId: string | null }) {
   const session = await requireServerSession();
   const filters = Object.fromEntries(FILTER_KEYS.map((k) => [k, params[k] ?? ""]));
-  const [list, summary, detail, pendingTx, timeZone] = await Promise.all([
+  const [rawList, rawSummary, rawDetail, rawPendingTx, timeZone] = await Promise.all([
     financeRead<FinancePayoutListResponse>(session, "payouts", { ...filters, limit: "50" }),
     financeRead<FinanceSummaryResponse>(session, "summary"),
     selectedId ? financeRead<FinancePayoutDetailResponse>(session, `payouts/${encodeURIComponent(selectedId)}`) : Promise.resolve(null),
     selectedId ? Promise.resolve(null) : financeRead<FinanceTransactionListResponse>(session, "transactions", { payoutId: "none", limit: "100" }),
     getShopTimezone(session),
   ]);
+
+  // Cold-cache finance sync holds one lease per shop: if one sibling won the sync (stale: false) while another got "busy" (stale: true / 404),
+  // re-read only the stale siblings once against the now-warm cache.
+  const isFresh = (r: FinanceRead<{ stale?: boolean }> | null) => r?.kind === "ok" && r.data.stale === false;
+  const isStale = (r: FinanceRead<{ stale?: boolean }> | null) => r?.kind === "ok" && r.data.stale === true;
+  const anyFresh = [rawList, rawSummary, rawPendingTx].some(isFresh);
+  const retryDetail = Boolean(selectedId) && anyFresh && rawDetail?.kind === "notfound";
+  const [list, summary, detail, pendingTx] = anyFresh && ([rawList, rawSummary, rawPendingTx].some(isStale) || retryDetail)
+    ? await Promise.all([
+        isStale(rawList) ? financeRead<FinancePayoutListResponse>(session, "payouts", { ...filters, limit: "50" }) : Promise.resolve(rawList),
+        isStale(rawSummary) ? financeRead<FinanceSummaryResponse>(session, "summary") : Promise.resolve(rawSummary),
+        retryDetail ? financeRead<FinancePayoutDetailResponse>(session, `payouts/${encodeURIComponent(selectedId!)}`) : Promise.resolve(rawDetail),
+        !selectedId && isStale(rawPendingTx) ? financeRead<FinanceTransactionListResponse>(session, "transactions", { payoutId: "none", limit: "100" }) : Promise.resolve(rawPendingTx),
+      ])
+    : [rawList, rawSummary, rawDetail, rawPendingTx];
 
   const actions = [
     { label: "Export", action: "finance.payouts.export", href: financeExportHref("payouts/export.csv", filters) },

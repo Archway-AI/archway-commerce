@@ -10,13 +10,13 @@ const pages = [
   ["Billing", "Billing"],
   ["Payments", "Payments"],
   ["Payouts", "Payouts"],
-  ["Partner billing", "Partner billing"],
   ["Checkout", "Checkout"],
   ["Customer accounts", "Customer accounts"],
   ["Shipping and delivery", "Shipping and delivery"],
   ["Taxes and duties", "Taxes and duties"],
   ["Locations", "Locations"],
   ["Apps", "Apps"],
+  ["Bulk operations", "Bulk operations"],
   ["Sales channels", "Sales channels"],
   ["Domains", "Domains"],
   ["Customer events", "Customer events"],
@@ -38,6 +38,7 @@ const pages = [
   ["Data", "Data"],
   ["Approvals", "Approvals"],
   ["Storefront filters", "Storefront filters"],
+  ["Search and discovery", "Search and discovery"],
 ] as const;
 
 const pageContent: Partial<Record<string, string>> = {

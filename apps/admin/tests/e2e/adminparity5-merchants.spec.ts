@@ -212,7 +212,7 @@ for (const width of [1440, 1280, 640]) {
       await page.keyboard.press("Enter");
       const description = page.getByLabel("Description", { exact: true });
       await description.fill("Soft wool");
-      await description.press("Control+a");
+      await description.press("ControlOrMeta+a");
       await page.getByRole("button", { name: "Bold", exact: true }).click();
       await box("Status").click();
       await page.getByRole("option", { name: "Draft", exact: true }).click();
@@ -443,7 +443,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(page.getByRole("textbox", { name: "Country codes", exact: true })).toHaveValue("CA, US");
 
       await open("Amount off order");
-      const code = await page.locator("#disc-code").inputValue();
+      const code = await page.getByRole("main").locator("#disc-code").inputValue();
       await page.getByLabel("Discount value").fill("10");
       await page.getByRole("radio", { name: /Minimum purchase amount/ }).check();
       await page.getByLabel("Minimum amount").fill("30");
@@ -476,22 +476,27 @@ for (const width of [1440, 1280, 640]) {
       const issued = await proxy(page.request, "post", "/gift-cards", { initialValue: "37.00", note: "Parity balance" });
       expect(issued.status).toBe(201);
       const id = issued.json.giftCard.id;
+      const main = page.getByRole("main");
       const link = page.locator(`a[href="/gift-cards/${id}"]`);
-      const row = page.getByRole("row").filter({ has: link });
+      const row = main.getByRole("row").filter({ has: link });
       await page.goto("/gift-cards?enabled=true");
       await expect(row).toContainText("Enabled");
       const control = `http://127.0.0.1:${Number(new URL(ENGINE).port) + 100}`;
       const expired = await page.request.post(`${control}/expire-gift-card?id=${encodeURIComponent(id)}`);
       expect(expired.status()).toBe(200);
       await page.reload();
-      await expect(link).toHaveCount(0);
+      await expect(main.locator(`a[href="/gift-cards/${id}"]`)).toHaveCount(0);
       await page.goto("/gift-cards?enabled=expired");
       await expect(row).toContainText("Expired");
       await expect(row).toContainText("$37.00");
       await row.getByRole("link").press("Enter");
-      await expect(page.getByText("Expired", { exact: true })).toBeVisible();
-      const balance = page.getByRole("paragraph").filter({ hasText: /^Balance: \$37\.00$/ });
-      await expect(balance).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`/gift-cards/${id}$`));
+      const summaryField = (term: string) =>
+        main.locator("dl div").filter({ has: page.getByRole("term").filter({ hasText: new RegExp(`^${term}$`) }) }).getByRole("definition");
+      const balance = summaryField("Current balance");
+      const statusDef = summaryField("Status");
+      await expect(statusDef).toContainText("Expired");
+      await expect(balance).toHaveText("$37.00");
       const details = await proxy(page.request, "get", `/gift-cards/${id}`);
       expect(details.json.giftCard.enabled).toBe(true);
       const disabled = await proxy(page.request, "post", `/gift-cards/${id}/disable`, { expectedVersion: details.json.giftCard.version });
@@ -500,11 +505,10 @@ for (const width of [1440, 1280, 640]) {
       await expect(row).toContainText("Disabled");
       await row.getByRole("link").click();
       await expect(page).toHaveURL(new RegExp(`/gift-cards/${id}$`));
-      const disabledBadge = page.getByText("Disabled", { exact: true }).filter({ visible: true });
-      await expect(disabledBadge).toBeVisible();
+      await expect(statusDef).toContainText("Disabled");
       await page.reload();
-      await expect(balance).toBeVisible();
-      await expect(disabledBadge).toBeVisible();
+      await expect(balance).toHaveText("$37.00");
+      await expect(statusDef).toContainText("Disabled");
     });
 
     test("28 the seeded contract pauses and resumes, and a validated plan persists", async ({ page }) => {
@@ -546,19 +550,23 @@ for (const width of [1440, 1280, 640]) {
       const save = page.getByRole("button", { name: "Save", exact: true });
       const preview = page.getByRole("button", { name: "Preview", exact: true });
       const visibility = page.getByRole("combobox", { name: "Visibility", exact: true });
+      const main = page.getByRole("main");
       for (const kind of ["page", "blog post"]) {
         const post = kind === "blog post";
         const handle = `${post ? "story" : "guide"}-${tag}`;
         if (post) await page.goto("/content/blog-posts");
-        await page.getByRole("link", { name: `Add ${kind}`, exact: true }).first().click();
+        await expect(async () => {
+          await main.getByRole("link", { name: `Add ${kind}`, exact: true }).click();
+          await expect(page).toHaveURL(/\/new$/, { timeout: 2000 });
+        }).toPass();
         await expect(save).toBeDisabled();
         await title.fill(handle);
-        await page.getByLabel("Content", { exact: true }).fill("<p>Summer sale</p>");
+        await main.getByLabel("Content", { exact: true }).fill("<p>Summer sale</p>");
         if (post) {
-          await page.getByLabel("Blog", { exact: true }).selectOption({ label: "News" });
-          await page.getByLabel("Tags", { exact: true }).fill("summer, sale");
+          await main.getByLabel("Blog", { exact: true }).selectOption({ label: "News" });
+          await main.getByLabel("Tags", { exact: true }).fill("summer, sale");
           await visibility.selectOption("Scheduled");
-          await page.getByLabel("Publish at (UTC)").fill("2036-05-02T13:15");
+          await main.getByLabel("Publish at (UTC)").fill("2036-05-02T13:15");
         }
         await save.click();
         await expect(page.getByRole("heading", { name: handle })).toBeVisible();
@@ -632,17 +640,17 @@ for (const width of [1440, 1280, 640]) {
       const file = await proxy(page.request, "post", "/files", { url, alt, mimeType: "image/svg+xml" });
       expect(file.status).toBe(201);
       await page.goto("/content/files");
-      const search = page.getByRole("searchbox", { name: "Search", exact: true });
+      const filesRegion = page.getByRole("main").getByRole("region", { name: "Files library" });
+      const search = filesRegion.getByRole("searchbox", { name: "Search files", exact: true });
       await expect(search).toHaveAttribute("placeholder", /alt text/i);
       await search.fill(alt);
-      await search.press("Enter");
-      await expect(page).toHaveURL(/files\?q=/);
-      const image = page.getByRole("img", { name: alt, exact: true });
+      const image = filesRegion.getByRole("img", { name: alt, exact: true });
       await expect(image).toBeVisible();
       await expect(image).toHaveJSProperty("naturalWidth", 32);
-      await expect(page.getByText(alt, { exact: true }).filter({ visible: true }).first()).toBeVisible();
+      await expect(filesRegion.getByRole("cell", { name: alt, exact: true })).toBeVisible();
       await page.reload();
-      await expect(page.getByRole("img", { name: alt, exact: true })).toBeVisible();
+      await search.fill(alt);
+      await expect(filesRegion.getByRole("img", { name: alt, exact: true })).toBeVisible();
       await page.goto("/content/menus");
       await page.getByRole("link", { name: "Manage URL redirects" }).click();
       const path = `/spring-${tag}`;

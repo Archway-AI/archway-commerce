@@ -30,8 +30,8 @@ test.describe("Finance on real engine data", () => {
     await expect(page).toHaveURL(/range=7d/);
     await expect(main.getByTestId("total-charges")).toHaveText("$70.00");
     await page.goto("/finance?from=2020-01-01&to=2020-01-31");
-    await expect(page.getByText("No payments in this period.")).toBeVisible();
-    await expect(page.getByRole("textbox", { name: "From" })).toHaveValue("2020-01-01");
+    await expect(main.getByText("No payments in this period.")).toBeVisible();
+    await expect(main.getByRole("textbox", { name: "From" })).toHaveValue("2020-01-01");
 
     // The menu: Finance with Payouts as its only child.
     const nav = menuColumn(page);
@@ -49,10 +49,10 @@ test.describe("Finance on real engine data", () => {
     await page.goto("/finance/payouts");
     await expect(main.getByTestId("payout-title")).toHaveText("Pending");
     await expect(main.getByTestId("payout-total")).toHaveText("$23.97");
-    await expect(page.getByText("Pending balances may change as payments, fees, refunds, or adjustments are processed")).toBeVisible();
+    await expect(main.getByText("Pending balances may change as payments, fees, refunds, or adjustments are processed")).toBeVisible();
     await expect(main.getByTestId("transactions-table")).toContainText("#1002");
-    await expect(page.getByRole("link", { name: "View transactions" })).toHaveAttribute("href", "/finance/transactions");
-    await expect(page.getByRole("link", { name: "Export", exact: true })).toHaveAttribute("href", /\/api\/admin\/finance\/payouts\/export\.csv/);
+    await expect(main.getByRole("link", { name: "View transactions" })).toHaveAttribute("href", "/finance/transactions");
+    await expect(main.getByRole("link", { name: "Export", exact: true })).toHaveAttribute("href", /\/api\/admin\/finance\/payouts\/export\.csv/);
 
     // Select the paid payout from the list.
     const rows = main.getByTestId("payout-row");
@@ -74,8 +74,8 @@ test.describe("Finance on real engine data", () => {
     await expect(table).toContainText("$45.00");
 
     // Search narrows, a tab narrows (both transactions are older than a week's start only on some days, so use Today, which they never are).
-    await page.getByLabel("Search transactions").fill("refund");
-    await page.getByLabel("Search transactions").press("Enter");
+    await main.getByLabel("Search transactions").fill("refund");
+    await main.getByLabel("Search transactions").press("Enter");
     await expect(table.getByRole("row")).toHaveCount(2);
     await page.goto(payoutUrl);
     await page.getByRole("tab", { name: "Today" }).click();

@@ -46,9 +46,11 @@ export default async function DraftDetailPage({ params }: { params: Promise<{ id
   const options: VariantOption[] = (productsRes?.ok ? productsRes.data.products : []).flatMap((p) =>
     (p.variants ?? []).map((v) => ({ id: v.id, label: `${p.title} / ${v.title ?? "Default"}`, priceMinor: Number(v.priceMinor ?? 0) })),
   );
-  const customers: CustomerOption[] = (customersRes?.ok ? customersRes.data.customers : []).map((c) => ({
-    id: c.id, email: c.email, name: [c.firstName, c.lastName].filter(Boolean).join(" "),
-  }));
+  const customers: CustomerOption[] = (customersRes?.ok ? customersRes.data.customers : [])
+    .filter((c) => typeof c.email === "string" && c.email.trim().length > 0)
+    .map((c) => ({
+      id: c.id, email: c.email, name: [c.firstName, c.lastName].filter(Boolean).join(" "),
+    }));
   const money = (minor: string | number) => formatMoney(minor, d.currency);
   const tax = taxLine(d, money);
   const shipTo = addressLines(d.shippingAddress);

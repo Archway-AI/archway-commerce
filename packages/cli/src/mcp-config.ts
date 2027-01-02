@@ -6,11 +6,16 @@ export const CLIENTS = ["claude-code", "cursor", "claude-desktop", "all"] as con
 export type Client = (typeof CLIENTS)[number];
 export const MCP_CONFIG_MODES = ["auto", "repo", "binary"] as const;
 export type McpConfigMode = (typeof MCP_CONFIG_MODES)[number];
+export const MCP_TRANSPORTS = ["stdio", "http"] as const;
+export type McpTransport = (typeof MCP_TRANSPORTS)[number];
+export const DEFAULT_MCP_URL = "http://127.0.0.1:4715/mcp";
 export type McpConfigOptions = {
   apiUrl: string;
   orgId: string;
   toolsets: string;
   client: Client;
+  transport?: McpTransport;
+  mcpUrl?: string;
   repoRoot?: string;
   mode?: McpConfigMode;
   cwd?: string;
@@ -18,7 +23,8 @@ export type McpConfigOptions = {
 };
 
 const NAME = "archway-commerce";
-const KEY = "$ARCHWAY_MCP_KEY";
+const KEY = "$ARCHWAY_AGENT_KEY";
+const HTTP_TOKEN = "$ARCHWAY_MCP_TOKEN";
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const MCP_REPO_ENTRYPOINT = ["packages", "mcp", "src", "cli.ts"] as const;
 
@@ -34,13 +40,36 @@ export function detectMcpRepoRoot(startDir: string): string | undefined {
   }
 }
 
+function validateEndpointUrl(raw: string, flag: string): { href: string; isLoopback: boolean; origin: string; port: string } {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`${flag} must be an absolute HTTP or HTTPS URL`);
+  }
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${flag} must be an HTTP or HTTPS URL without credentials, a query or a fragment`);
+  }
+  const isLoopback = LOOPBACK.has(url.hostname);
+  if (url.protocol !== "https:" && !isLoopback) {
+    throw new Error(`${flag} must be https (plain http only to 127.0.0.1 or localhost)`);
+  }
+  return { href: url.href.replace(/\/+$/, ""), isLoopback, origin: url.origin, port: url.port };
+}
+
 export function mcpConfig(o: McpConfigOptions): string {
-  const url = new URL(o.apiUrl);
-  if (url.protocol !== "https:" && !LOOPBACK.has(url.hostname)) throw new Error("--api-url must be https (plain http only to 127.0.0.1 or localhost)");
+  const apiEndpoint = validateEndpointUrl(o.apiUrl, "--api-url");
   const mode = o.mode ?? "auto";
   if (!(MCP_CONFIG_MODES as readonly string[]).includes(mode)) {
     throw new Error(`--mode must be ${MCP_CONFIG_MODES.join(", ")}`);
   }
+  if (o.transport !== undefined && !(MCP_TRANSPORTS as readonly string[]).includes(o.transport)) {
+    throw new Error(`--transport must be ${MCP_TRANSPORTS.join(", ")}`);
+  }
+  if (o.transport === "stdio" && o.mcpUrl !== undefined) {
+    throw new Error("--mcp-url can only be used with --transport http");
+  }
+  const transport: McpTransport = o.transport ?? (o.mcpUrl !== undefined ? "http" : "stdio");
   const detectedRepoRoot = o.repoRoot ?? (o.cwd ? detectMcpRepoRoot(o.cwd) : undefined);
   if (mode === "repo" && !detectedRepoRoot) {
     throw new Error("Repo-checkout mode requires a repoRoot containing packages/mcp/src/cli.ts");
@@ -49,11 +78,54 @@ export function mcpConfig(o: McpConfigOptions): string {
   const toolsets = parseToolsets(o.toolsets).join(",");
   const command = useRepo ? o.node : "archway-commerce-mcp";
   const args = useRepo ? [join(detectedRepoRoot!, ...MCP_REPO_ENTRYPOINT), "--toolsets", toolsets] : ["--toolsets", toolsets];
-  const env = { ARCHWAY_API_URL: o.apiUrl, ARCHWAY_ORG_ID: o.orgId, ARCHWAY_AGENT_KEY: KEY };
+
+  if (transport === "http") {
+    const endpoint = validateEndpointUrl(o.mcpUrl ?? DEFAULT_MCP_URL, "--mcp-url");
+    const needsBearer = !endpoint.isLoopback;
+    const serverConfig = needsBearer
+      ? { type: "http", url: endpoint.href, headers: { Authorization: `Bearer ${HTTP_TOKEN}` } }
+      : { type: "http", url: endpoint.href };
+    const json = JSON.stringify({ mcpServers: { [NAME]: serverConfig } }, null, 2);
+    const claudeCode = needsBearer
+      ? [
+        `claude mcp add --transport http ${NAME} \\`,
+        `  --header "Authorization: Bearer ${HTTP_TOKEN}" \\`,
+        `  ${shellQuote(endpoint.href)}`,
+      ].join("\n")
+      : `claude mcp add --transport http ${NAME} ${shellQuote(endpoint.href)}`;
+    const snippets: Record<Exclude<Client, "all">, string> = { "claude-code": claudeCode, cursor: json, "claude-desktop": json };
+    if (o.client !== "all") return snippets[o.client];
+    const startCmd = [command, ...args, "--http", ...(endpoint.port ? ["--port", endpoint.port] : [])].map(shellQuote).join(" ");
+    const authNotes = needsBearer
+      ? [
+        `# Remote HTTPS endpoint: export ARCHWAY_MCP_TOKEN="your-bearer-token" before running Claude Code.`,
+        `# JSON configs for Cursor and Claude Desktop do NOT expand shell variables; replace "${HTTP_TOKEN}" in JSON with the literal token.`,
+      ]
+      : [
+        `# Loopback HTTP endpoint needs no bearer token; start the MCP server once (or via ./scripts/quickstart.sh --mcp):`,
+        `#   ARCHWAY_API_URL=${shellQuote(apiEndpoint.href)} ARCHWAY_ORG_ID=${o.orgId} ARCHWAY_AGENT_KEY="${KEY}" ${startCmd}`,
+      ];
+    return [
+      `# Transport: Streamable HTTP (${endpoint.href}) — connects clients without cloning the repo or installing an MCP binary locally.`,
+      ...authNotes,
+      `# Verify the MCP HTTP server is up: curl -sf ${shellQuote(`${endpoint.origin}/health`)}`,
+      "",
+      "# Claude Code",
+      claudeCode,
+      "",
+      "# Cursor: ~/.cursor/mcp.json or the project's .cursor/mcp.json",
+      json,
+      "",
+      "# Claude Desktop: Settings -> Connectors (add URL) or ~/Library/Application Support/Claude/claude_desktop_config.json (macOS)",
+      json,
+    ].join("\n");
+  }
+
+  const env = { ARCHWAY_API_URL: apiEndpoint.href, ARCHWAY_ORG_ID: o.orgId, ARCHWAY_AGENT_KEY: KEY };
   const json = JSON.stringify({ mcpServers: { [NAME]: { command, args, env } } }, null, 2);
   const claudeCode = [
     `claude mcp add ${NAME} \\`,
-    `  --env ARCHWAY_API_URL=${shellQuote(o.apiUrl)} \\`,
+    `  --env ARCHWAY_API_URL=${shellQuote(apiEndpoint.href)} \\`,
     `  --env ARCHWAY_ORG_ID=${o.orgId} \\`,
     `  --env "ARCHWAY_AGENT_KEY=${KEY}" \\`,
     `  -- ${[command, ...args].map(shellQuote).join(" ")}`,
@@ -65,18 +137,19 @@ export function mcpConfig(o: McpConfigOptions): string {
       `# Mode: repo-checkout (${join(detectedRepoRoot!, ...MCP_REPO_ENTRYPOINT)}, matching ./scripts/quickstart.sh --mcp; install host dependencies once with pnpm install --frozen-lockfile).`,
       `# The command is the Node that ran this (${o.node}), so desktop apps without your shell's PATH find it; update it after upgrading Node.`,
       `# Standalone binary alternative: archway-commerce-mcp (note: @archway-ai/mcp is currently private and installed from a repo checkout until published to npm).`,
+      `# Zero-clone HTTP alternative: archway mcp config --transport http`,
     ]
     : [
       `# Mode: standalone binary (archway-commerce-mcp). Note: @archway-ai/mcp is currently private and installed from a repo checkout until published to npm.`,
       `# Repo-checkout setup (matching ./scripts/quickstart.sh --mcp): run pnpm install --frozen-lockfile in an archway-commerce checkout, then run:`,
-      `#   node <repo>/packages/mcp/src/cli.ts --toolsets ${toolsets}`,
-      `# Or ensure archway-commerce-mcp is linked on your PATH from a checkout of archway-commerce.`,
+      `#   node /path/to/archway-commerce/packages/mcp/src/cli.ts --toolsets ${toolsets}`,
+      `# Or connect without cloning via Streamable HTTP: archway mcp config --transport http`,
     ];
   return [
-    `# The agent key: create one as packages/mcp/README.md#quick-start shows, then export ARCHWAY_MCP_KEY=<cmk_...>.`,
-    `# Claude Code expands ${KEY} from your shell. In the JSON files, replace ${KEY} with the key itself.`,
+    `# The agent key: create one as packages/mcp/README.md#quick-start shows, then export ARCHWAY_AGENT_KEY="cmk_...".`,
+    `# Claude Code expands ${KEY} from your shell. Cursor and Claude Desktop JSON configs do NOT expand shell variables — replace "${KEY}" in JSON with your literal cmk_... key.`,
     ...commandNotes,
-    `# Check the setup first: ARCHWAY_API_URL=${shellQuote(o.apiUrl)} ARCHWAY_ORG_ID=${o.orgId} ARCHWAY_AGENT_KEY="${KEY}" ${[command, ...args].map(shellQuote).join(" ")} --check`,
+    `# Check the setup first: ARCHWAY_API_URL=${shellQuote(apiEndpoint.href)} ARCHWAY_ORG_ID=${o.orgId} ARCHWAY_AGENT_KEY="${KEY}" ${[command, ...args].map(shellQuote).join(" ")} --check`,
     "",
     "# Claude Code",
     claudeCode,

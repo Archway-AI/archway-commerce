@@ -41,9 +41,10 @@ test.describe("INV transfers", () => {
     // Detail of the new draft.
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(/#T\d+/);
     const name = (await page.getByRole("heading", { level: 1 }).textContent())!.trim();
-    await expect(page.getByText("Draft", { exact: true }).first()).toBeVisible();
-    await expect(page.getByRole("table", { name: "Items in this transfer" })).toContainText("Canvas Tote Bag");
-    await expect(page.getByText("PW-restock")).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByText("Draft", { exact: true }).first()).toBeVisible();
+    await expect(main.getByRole("table", { name: "Items in this transfer" })).toContainText("Canvas Tote Bag");
+    await expect(main.getByText("PW-restock")).toBeVisible();
     await shoot(page, "transfers-detail-draft");
 
     // Edit the draft: tote 6 -> 5.
@@ -78,7 +79,7 @@ test.describe("INV transfers", () => {
     await expect(page.getByText("Partially received", { exact: true }).first()).toBeVisible();
     const items = page.getByRole("table", { name: "Items in this transfer" });
     await expect(items.getByRole("row", { name: /Canvas Tote Bag/ })).toContainText("Canvas Tote Bag");
-    await expect(page.getByText("3 of 9 units received")).toBeVisible();
+    await expect(main.getByText("3 of 9 units received")).toBeVisible();
 
     // The destination now has 3 more on hand and 1 unit still on the way for the tote (5 - 3 - 1 rejected = 1 left; 4 of the mug's 4 are still out).
     const level = await engine<{ items: { levels: { onHand: number; incoming: number }[] }[] }>("GET", `/inventory/items?locationId=${fx.locations.downtown}&q=Canvas`);

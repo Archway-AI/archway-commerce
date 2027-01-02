@@ -1,6 +1,6 @@
 // Compiles @archway/commerce-cli into standalone ESM JavaScript in packages/cli/dist/
 // with bundled internal repo helpers and the versioned Admin GraphQL SDL so the package
-// runs cleanly when installed inside node_modules on Node 26+.
+// runs cleanly when installed inside node_modules on Node 22.18+ LTS, 24+, and 26+.
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

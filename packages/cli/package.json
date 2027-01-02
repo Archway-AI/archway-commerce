@@ -8,7 +8,7 @@
   "repository": { "type": "git", "url": "https://github.com/Archway-AI/archway-commerce.git", "directory": "packages/cli" },
   "homepage": "https://github.com/Archway-AI/archway-commerce/tree/main/packages/cli#readme",
   "bugs": { "url": "https://github.com/Archway-AI/archway-commerce/issues" },
-  "engines": { "node": ">=26" },
+  "engines": { "node": ">=22.18.0" },
   "bin": { "archway": "./dist/cli.js" },
   "exports": {
     ".": "./dist/cli.js",

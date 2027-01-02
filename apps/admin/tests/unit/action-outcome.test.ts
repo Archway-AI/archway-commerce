@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { atTime, classify, keyAfter, notSentOrStartOverText, notSentText, refusalText, resumedText, sentence, staleText, unknownText, type Answer } from "../../src/lib/action-outcome.ts";
+import { atTime, classify, inspectRefundPayload, keyAfter, notSentOrStartOverText, notSentText, refusalText, resumedText, sentence, staleText, unknownText, type Answer } from "../../src/lib/action-outcome.ts";
 
 const answer = (status: number, body: Record<string, unknown> | null, over: Partial<Answer> = {}): Answer => ({
   ok: status < 400, status, data: body, pending: null, error: typeof body?.error === "string" ? body.error : status < 400 ? null : `Request failed (${status})`, ...over,
@@ -85,6 +85,119 @@ describe("an answer is done, refused or unknown, and nothing else", () => {
     expect(text).toContain("has not settled yet");
     expect(text).toContain("Payment reconciliation");
     expect(text).not.toMatch(/failed|did not go through|\.\./i);
+  });
+
+  test("P1-8: inspectRefundPayload and classify reject incomplete, duplicated, blank, or contradictory multi-leg payloads as non-settled", () => {
+    const leg1Ok = { refundId: "r1", provider: "stripe", status: "succeeded", amountMinor: "1500" };
+    const leg2Ok = { refundId: "r2", provider: "stripe", status: "succeeded", amountMinor: "1000" };
+    const leg2Pending = { refundId: "r2", provider: "stripe", status: "pending", amountMinor: "1000" };
+    const leg2Failed = { refundId: "r2", provider: "stripe", status: "failed", amountMinor: "1000" };
+
+    // 1. 2 declared refundIds ["r1", "r2"] with ONLY r1 succeeded leg -> NOT settled!
+    const missingLegPayload = {
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok] },
+    };
+    expect(inspectRefundPayload(missingLegPayload)).toMatchObject({ kind: "uncertain", providerStatus: "incomplete_legs" });
+    const missingOutcome = classify(answer(201, missingLegPayload));
+    expect(missingOutcome.kind).toBe("unknown");
+    expect(keyAfter(missingOutcome)).toBe("keep");
+
+    // 2. 2 declared refundIds ["r1", "r2"] with DUPLICATE r1 succeeded legs (r2 absent) -> NOT settled!
+    const dupLegPayload = {
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok, { ...leg1Ok }] },
+    };
+    expect(inspectRefundPayload(dupLegPayload)).toMatchObject({ kind: "uncertain", providerStatus: "inconsistent" });
+    const dupOutcome = classify(answer(201, dupLegPayload));
+    expect(dupOutcome.kind).toBe("unknown");
+    expect(keyAfter(dupOutcome)).toBe("keep");
+
+    // 3. Duplicate leg IDs even without refundIds, conflicting duplicate statuses, blank leg refundId, empty legs, extra undeclared leg, and duplicate refundIds -> NEVER settled!
+    for (const badPayload of [
+      { refund: { id: "r1", status: "succeeded", legs: [leg1Ok, { ...leg1Ok }] } },
+      { refund: { id: "r1", status: "succeeded", legs: [leg1Ok, { ...leg1Ok, status: "failed" }] } },
+      { refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok, { refundId: "   ", provider: "stripe", status: "succeeded", amountMinor: "1000" }] } },
+      { refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [] } },
+      { refund: { id: "r1", status: "succeeded", refundIds: ["r1"], legs: [leg1Ok, leg2Ok] } },
+      { refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r1"], legs: [leg1Ok] } },
+      { refund: { id: "r1", status: "succeeded", refundIds: ["r1", ""], legs: [leg1Ok] } },
+      { refund: { id: "r1", status: "succeeded" }, status: "pending" },
+      { refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok, leg2Ok] }, refundIds: ["r1"] },
+    ]) {
+      const inspected = inspectRefundPayload(badPayload);
+      expect(inspected.kind, JSON.stringify(badPayload)).toBe("uncertain");
+      const classified = classify(answer(201, badPayload));
+      expect(classified.kind, JSON.stringify(badPayload)).toBe("unknown");
+      expect(keyAfter(classified), JSON.stringify(badPayload)).toBe("keep");
+    }
+
+    // 4. 2 declared refundIds ["r1", "r2"] with r1 succeeded + r2 pending -> pending_provider!
+    const pendingPayload = {
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok, leg2Pending] },
+    };
+    expect(inspectRefundPayload(pendingPayload)).toMatchObject({
+      kind: "pending_provider",
+      providerStatus: "pending",
+      refundIds: ["r1", "r2"],
+    });
+    expect(classify(answer(201, pendingPayload))).toEqual({
+      kind: "unknown",
+      why: "provider_pending",
+      detail: "pending",
+    });
+
+    // 5. 2 declared refundIds ["r1", "r2"] with r1 succeeded + r2 failed -> failed!
+    const failedPayload = {
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok, leg2Failed] },
+    };
+    expect(inspectRefundPayload(failedPayload)).toMatchObject({
+      kind: "failed",
+      providerStatus: "failed",
+      refundIds: ["r1", "r2"],
+    });
+    expect(classify(answer(201, failedPayload)).kind).toBe("refused");
+
+    // 6. 2 declared refundIds ["r1", "r2"] with r1 succeeded + r2 succeeded -> settled!
+    const settledPayload = {
+      refund: { id: "r1", status: "succeeded", refundIds: ["r1", "r2"], legs: [leg1Ok, leg2Ok] },
+    };
+    expect(inspectRefundPayload(settledPayload)).toEqual({
+      kind: "settled",
+      refundId: "r1",
+      providerStatus: "succeeded",
+      refundIds: ["r1", "r2"],
+      legs: [leg1Ok, leg2Ok],
+    });
+    expect(classify(answer(201, settledPayload))).toEqual({ kind: "done" });
+
+    // High #6: multi-ID or mismatched refundIds WITHOUT legs MUST fail closed as incomplete_legs / uncertain (NEVER settled!).
+    for (const missingLegsPayload of [
+      { refund: { id: "rf_1", status: "succeeded" }, refundIds: ["rf_1", "rf_2"] },
+      { refund: { id: "rf_1", status: "succeeded", refundIds: ["rf_1", "rf_2"] } },
+      { refund: { id: "rf_1", status: "succeeded" }, refundIds: ["rf_2"] },
+      { refund: { id: "rf_1", status: "succeeded", refundIds: ["rf_2"] } },
+    ]) {
+      expect(inspectRefundPayload(missingLegsPayload), JSON.stringify(missingLegsPayload)).toMatchObject({
+        kind: "uncertain",
+        providerStatus: "incomplete_legs",
+      });
+      const outcome = classify(answer(201, missingLegsPayload));
+      expect(outcome.kind, JSON.stringify(missingLegsPayload)).toBe("unknown");
+      expect(keyAfter(outcome), JSON.stringify(missingLegsPayload)).toBe("keep");
+    }
+
+    // Matching single-ID refundIds without legs stays settled; pending multi-ID without legs stays pending_provider.
+    expect(inspectRefundPayload({ refund: { id: "rf_1", status: "succeeded" }, refundIds: ["rf_1"] })).toEqual({
+      kind: "settled",
+      refundId: "rf_1",
+      providerStatus: "succeeded",
+      refundIds: ["rf_1"],
+    });
+    expect(inspectRefundPayload({ refund: { id: "rf_1", status: "pending" }, refundIds: ["rf_1", "rf_2"] })).toMatchObject({
+      kind: "pending_provider",
+      refundId: "rf_1",
+      providerStatus: "pending",
+      refundIds: ["rf_1", "rf_2"],
+    });
   });
 });
 

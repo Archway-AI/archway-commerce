@@ -4,7 +4,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { loadFixture, signIn } from "./helpers.ts";
 
 const bar = (page: Page) => page.getByRole("region", { name: "Unsaved changes" });
-const saved = (page: Page) => page.getByText("Saved", { exact: true });
+const saved = (page: Page) => page.getByRole("main").getByText("Saved", { exact: true });
 
 test.describe("Notifications, custom data, privacy and policies", () => {
   const errors: string[] = [];
@@ -30,7 +30,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
     await page.goto("/settings/notifications/customer");
     await expect(page.getByRole("heading", { name: "Customer notifications", level: 1 })).toBeVisible();
     for (const name of ["Order confirmation", "Draft order invoice", "Shipping confirmation", "Order canceled", "Order refund", "Return received", "New gift card", "Abandoned checkout"]) {
-      await expect(page.getByText(name, { exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByText(name, { exact: true })).toBeVisible();
     }
     await expect(page.locator("main").getByRole("switch")).toHaveCount(0);
     await expect(page.getByRole("banner").getByRole("link", { name: "Notifications", exact: true })).toHaveAttribute("href", "/settings/notifications");
@@ -39,7 +39,7 @@ test.describe("Notifications, custom data, privacy and policies", () => {
   test("Staff notifications: add a recipient, see it kept after reload, remove it from the row menu", async ({ page }) => {
     await page.goto("/settings/notifications/staff");
     await expect(page.getByRole("heading", { name: "Staff notifications", level: 1 })).toBeVisible();
-    await expect(page.getByText("New order", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("New order", { exact: true })).toBeVisible();
     const list = page.getByRole("list", { name: "Recipients" });
     const address = "setd-recipient@example.com";
     // A leftover from a failed run goes first.
@@ -87,7 +87,9 @@ test.describe("Notifications, custom data, privacy and policies", () => {
     }
     await page.getByRole("button", { name: "Create webhook" }).first().click();
     const dialog = page.getByRole("dialog", { name: "Create webhook" });
-    await dialog.getByLabel("Event").selectOption("pages/create");
+    const eventBox = dialog.getByRole("combobox", { name: "Event" });
+    await eventBox.fill("pages/create");
+    await dialog.getByRole("option", { name: /^pages\/create\b/ }).click();
     await dialog.getByLabel("URL").fill(url);
     await dialog.getByRole("button", { name: "Create webhook" }).click();
     await expect(dialog).toBeHidden();
@@ -120,9 +122,9 @@ test.describe("Notifications, custom data, privacy and policies", () => {
     await page.goto("/settings/custom-data");
     await expect(page.getByRole("heading", { name: "Metafields and metaobjects", level: 1 })).toBeVisible();
     const owners = page.getByRole("list", { name: "Metafield definitions" }).getByRole("link");
-    await expect(owners).toHaveCount(8);
+    await expect(owners).toHaveCount(9);
     const names = await owners.evaluateAll((els) => els.map((e) => (e.querySelector("span span") as HTMLElement | null)?.innerText.trim() ?? ""));
-    expect(names).toEqual(["Products", "Variants", "Collections", "Locations", "Pages", "Blogs", "Blog posts", "Shop"]);
+    expect(names).toEqual(["Products", "Variants", "Collections", "Customers", "Locations", "Pages", "Blogs", "Blog posts", "Shop"]);
     await expect(page.getByRole("link", { name: /Product metafields/ })).toHaveCount(0);
     const table = page.getByRole("region", { name: "Metaobject definitions" }).getByRole("table");
     await expect(table.getByRole("columnheader")).toHaveText(["Definition name", "Entries"]);
@@ -142,20 +144,24 @@ test.describe("Notifications, custom data, privacy and policies", () => {
     await expect(page.locator("tbody")).not.toContainText(/\w+\.\w+_?\w*\b.*specs\./);
   });
 
-  test("Customer privacy: policy status row, two honest rows, and the marketing row", async ({ page }) => {
+  test("Customer privacy: policy status row, cookie banner, opt-out page and marketing settings", async ({ page }) => {
     await page.goto("/settings/customer-privacy");
     await expect(page.getByRole("heading", { name: "Customer privacy", level: 1 })).toBeVisible();
-    const row = page.getByRole("link", { name: /Privacy policy/ });
+    const summary = page.getByRole("region", { name: "Privacy settings", exact: true });
+    const row = summary.getByRole("link", { name: /Privacy policy/ });
     await expect(row).toContainText(/Published|No policy set/);
     await expect(row).toHaveAttribute("href", "/settings/policies#policy-privacy_policy");
-    await expect(page.getByText("Cookie banner")).toBeVisible();
-    await expect(page.getByText("Data sharing opt-out page")).toBeVisible();
-    await expect(page.getByText("Customer data requests")).toHaveCount(0);
-    // Checkout shows the marketing opt-in as text only, so this row says so and does not link there.
-    await expect(page.getByText("Email marketing in checkout")).toBeVisible();
-    await expect(page.getByRole("link", { name: /Email marketing in checkout/ })).toHaveCount(0);
+    await expect(summary.getByRole("link", { name: /Customer data requests/ })).toHaveAttribute("href", "/customers");
+    await expect(summary.getByRole("link", { name: /Cookie banner/ })).toHaveAttribute("href", "#cookie-banner");
+    await expect(summary.getByRole("link", { name: /Data sharing opt-out page/ })).toHaveAttribute("href", "#data-sharing-opt-out");
+    await expect(page.getByRole("region", { name: "Cookie banner", exact: true }).getByRole("switch", { name: "Show cookie banner on storefront" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "Data sharing opt-out page", exact: true }).getByRole("switch", { name: "Enable data sharing opt-out page" })).toBeVisible();
+    const marketing = page.getByRole("region", { name: "Marketing settings", exact: true });
+    await expect(marketing.getByRole("switch", { name: "Show email marketing sign-up checkbox at checkout" })).toBeVisible();
+    await expect(marketing.getByRole("link", { name: "Edit checkout checkbox label and preselected regions" })).toHaveAttribute("href", "/settings/checkout");
     await row.click();
-    await expect(page.getByRole("dialog", { name: "Privacy policy" })).toBeVisible();
+    await expect(page).toHaveURL(/\/settings\/policies\/privacy_policy$/);
+    await expect(page.getByRole("heading", { name: "Privacy policy", level: 1 })).toBeVisible();
   });
 
   test("Policy edits wait for Save, revert on Discard and survive reload after Save", async ({ page }) => {
@@ -164,41 +170,47 @@ test.describe("Notifications, custom data, privacy and policies", () => {
     await expect(rows).toHaveCount(8);
     const labels = await rows.evaluateAll((els) => els.map((e) => (e.querySelector("span span") as HTMLElement | null)?.innerText.trim() ?? ""));
     expect(labels).toEqual(["Return and refund policy", "Privacy policy", "Terms of service", "Shipping policy", "Contact information", "Legal notice", "Purchase options cancellation policy", "Terms of sale"]);
-    await expect(page.getByText("By default, policies appear in the footer of your online store and checkout")).toBeVisible();
+    await expect(page.getByRole("main").getByText("Select a policy to edit and publish it directly to your online store footer and checkout.")).toBeVisible();
     await expect(page.locator("textarea")).toHaveCount(0);
 
-    const open = async () => {
-      await page.getByRole("button", { name: /^Shipping policy/ }).click();
-      const editor = page.getByRole("dialog", { name: "Shipping policy" });
-      await editor.getByRole("button", { name: "Show HTML" }).click();
-      return editor;
+    const main = page.getByRole("main");
+    const htmlBox = async () => {
+      const toggle = main.getByRole("button", { name: /^Show (HTML|rich editor)$/ });
+      await expect(toggle).toBeVisible();
+      const showHtml = main.getByRole("button", { name: "Show HTML" });
+      if (await showHtml.isVisible()) await showHtml.click();
+      return main.getByRole("textbox", { name: "Shipping policy text HTML" });
     };
-    let dialog = await open();
-    const box = dialog.getByRole("textbox", { name: "Shipping policy text HTML" });
+
+    await page.getByRole("link", { name: /^Shipping policy/ }).click();
+    await expect(page).toHaveURL(/\/settings\/policies\/shipping_policy$/);
+    await expect(page.getByRole("heading", { name: "Shipping policy", level: 1 })).toBeVisible();
+    const box = await htmlBox();
     const before = await box.inputValue();
     const next = before.includes("2 days") ? "<p>Ships in 3 days.</p>" : "<p>Ships in 2 days.</p>";
+
+    // Cancel reverts an unsaved edit and clears the save bar.
     await box.fill(next);
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(bar(page)).toHaveCount(0);
-
-    dialog = await open();
-    await dialog.getByRole("textbox", { name: "Shipping policy text HTML" }).fill(next);
-    await dialog.getByRole("button", { name: "Done" }).click();
     await expect(bar(page)).toBeVisible();
-    await page.getByRole("button", { name: "Discard" }).click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(bar(page)).toHaveCount(0);
-    dialog = await open();
-    await expect(dialog.getByRole("textbox", { name: "Shipping policy text HTML" })).toHaveValue(before);
-    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(await htmlBox()).toHaveValue(before);
 
-    dialog = await open();
-    await dialog.getByRole("textbox", { name: "Shipping policy text HTML" }).fill(next);
-    await dialog.getByRole("button", { name: "Done" }).click();
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    // Discard in the save bar reverts the edit too.
+    await (await htmlBox()).fill(next);
+    await expect(bar(page)).toBeVisible();
+    await bar(page).getByRole("button", { name: "Discard", exact: true }).click();
+    await expect(bar(page)).toHaveCount(0);
+    await expect(await htmlBox()).toHaveValue(before);
+
+    // Save persists across reload and shows Published on the editor and list.
+    await (await htmlBox()).fill(next);
+    await bar(page).getByRole("button", { name: "Save", exact: true }).click();
     await expect(saved(page)).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Shipping policy/ })).toContainText("Published");
+    await expect(page.getByTestId("policy-publish-status")).toHaveText("Published");
     await page.reload();
-    dialog = await open();
-    await expect(dialog.getByRole("textbox", { name: "Shipping policy text HTML" })).toHaveValue(next);
+    await expect(await htmlBox()).toHaveValue(next);
+    await page.goto("/settings/policies");
+    await expect(page.getByRole("link", { name: /^Shipping policy/ })).toContainText("Published");
   });
 });

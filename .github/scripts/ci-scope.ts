@@ -25,6 +25,7 @@ export const BACKEND_EXEMPT_RULES: readonly ExemptRule[] = [
 export type ScopeDecision = {
   readonly backend: boolean;
   readonly admin: boolean;
+  readonly adminBrowserSmoke: boolean;
   readonly rust: boolean;
   readonly reason: string;
   readonly changedFiles: readonly string[];
@@ -71,7 +72,7 @@ function needsAdmin(path: string): boolean {
 }
 
 function fullRun(reason: string): ScopeDecision {
-  return { backend: true, admin: true, rust: true, reason, changedFiles: [], backendFiles: [] };
+  return { backend: true, admin: true, adminBrowserSmoke: true, rust: true, reason, changedFiles: [], backendFiles: [] };
 }
 
 export function classifyChangedFiles(changedFiles: readonly string[]): ScopeDecision {
@@ -79,9 +80,12 @@ export function classifyChangedFiles(changedFiles: readonly string[]): ScopeDeci
     return fullRun("Empty or invalid PR diff. Running all checks.");
   }
   const backendFiles = changedFiles.filter(file => !isBackendExemptPath(file));
+  const backend = backendFiles.length > 0;
+  const admin = changedFiles.some(needsAdmin);
   return {
-    backend: backendFiles.length > 0,
-    admin: changedFiles.some(needsAdmin),
+    backend,
+    admin,
+    adminBrowserSmoke: admin || backend,
     rust: changedFiles.some(needsRust),
     reason: backendFiles.length
       ? `Backend inputs include ${backendFiles.slice(0, 5).join(", ")}.`
@@ -101,11 +105,12 @@ export function decideScope(input: {
   return classifyChangedFiles(input.changedFiles ?? []);
 }
 
-export function scopeOutputs({ backend, admin, rust }: ScopeDecision) {
+export function scopeOutputs({ backend, admin, adminBrowserSmoke, rust }: ScopeDecision) {
   return {
     run_backend: String(backend),
     run_pressure: String(backend),
     run_admin: String(admin),
+    run_admin_browser_smoke: String(adminBrowserSmoke),
     run_rust: String(rust),
   };
 }

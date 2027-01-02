@@ -945,4 +945,140 @@ describe("health snapshot and --check-health", () => {
     assert.equal(runAbsent.code, 0, runAbsent.stderr);
     assert.deepEqual(readdirSync(dir), ["daemon-health.json"], "--once must not create CRON_HEALTH_FILE when no explicit flag is passed");
   });
+
+  test("loop mode writes a fresh atomic boot snapshot immediately so --check-health passes without waiting for :00", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-boot-ok-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    const { child, closed } = launch(
+      t,
+      ["--health-file", healthFile],
+      { CRON_SECRET: SECRET, COMMERCE_API_URL: "http://127.0.0.1:1" },
+    );
+
+    // Wait for cron.started log line (written right after scheduler.start() writes the boot snapshot).
+    let startedLine = "";
+    while (!startedLine.includes("cron.started")) {
+      const [chunk] = await once(child.stdout, "data") as [Buffer];
+      startedLine += chunk.toString("utf8");
+    }
+
+    assert.deepEqual(readdirSync(dir), ["health.json"]);
+    const raw = readFileSync(healthFile, "utf8");
+    assert.doesNotMatch(raw, new RegExp(SECRET));
+
+    const snap = JSON.parse(raw) as CronStatusSnapshot;
+    assert.equal(snap.ok, true);
+    assert.equal(snap.status, "starting");
+    assert.equal(snap.bootOnly, true);
+    assert.ok(snap.bootedAt && Number.isFinite(Date.parse(snap.bootedAt)));
+    assert.equal(snap.lastTickAt, null);
+    assert.equal(snap.lastSuccessAt, null);
+    assert.equal(snap.consecutiveFailures, 0);
+
+    const check = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(check.code, 0, check.stderr);
+    assert.equal(check.stderr, "");
+
+    child.kill("SIGTERM");
+    const result = await closed;
+    assert.deepEqual([result.code, result.signal], [0, null], result.stderr);
+  });
+
+  test("stale boot snapshot fails --check-health and subsequent failing ticks still fail --check-health", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "docker-cron-boot-stale-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const healthFile = join(dir, "health.json");
+
+    const nowMs = Date.now();
+    const staleBootIso = new Date(nowMs - 200_000).toISOString();
+    writeFileSync(
+      healthFile,
+      JSON.stringify({
+        ok: true,
+        status: "starting",
+        bootOnly: true,
+        bootedAt: staleBootIso,
+        updatedAt: staleBootIso,
+        lastTickAt: null,
+        lastSuccessAt: null,
+        consecutiveFailures: 0,
+        maxConsecutiveFailures: 3,
+        intervalSeconds: 60,
+        lastError: null,
+        failedJobs: [],
+        jobs: {},
+      }),
+    );
+
+    const staleBoot = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(staleBoot.code, 1);
+    assert.match(staleBoot.stderr, /stale/);
+
+    // Tight --max-stale-seconds catches a stalled boot snapshot even sooner.
+    const recentBootIso = new Date(nowMs - 25_000).toISOString();
+    writeFileSync(
+      healthFile,
+      JSON.stringify({
+        ok: true,
+        status: "ok",
+        bootOnly: true,
+        startedAt: recentBootIso,
+        updatedAt: recentBootIso,
+        consecutiveFailures: 0,
+        maxConsecutiveFailures: 3,
+        intervalSeconds: 60,
+        jobs: {},
+      }),
+    );
+    const freshBoot = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+    assert.equal(freshBoot.code, 0, freshBoot.stderr);
+
+    const tightFail = await launch(t, ["--check-health", "--health-file", healthFile, "--max-stale-seconds", "10"], {}).closed;
+    assert.equal(tightFail.code, 1);
+    assert.match(tightFail.stderr, /max=10s/);
+
+    // Boot snapshot with invalid timestamp or exceeded consecutiveFailures must fail.
+    assert.equal(
+      evaluateCronHealth(JSON.stringify({ bootOnly: true, bootedAt: "not-a-date", consecutiveFailures: 0, jobs: {} }), { filePath: "/tmp/x" }).ok,
+      false,
+    );
+    assert.equal(
+      evaluateCronHealth(JSON.stringify({ bootOnly: true, bootedAt: new Date(nowMs).toISOString(), consecutiveFailures: 3, maxConsecutiveFailures: 3, jobs: {} }), { filePath: "/tmp/x", nowMs }).ok,
+      false,
+    );
+
+    // Boot snapshot transitions to real tick state and failing ticks still trip --check-health.
+    const url = await listen(t, (_req, res) => {
+      res.statusCode = 500;
+      res.end("boom");
+    });
+    const scheduler = createCronScheduler(
+      { ...configFor(url), healthFile, maxConsecutiveFailures: 2 },
+      [route("/internal/cron/sweep-tax")],
+      recorder().log,
+    );
+    scheduler.start();
+    try {
+      const booted = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+      assert.equal(booted.bootOnly, true);
+      assert.equal(checkCronHealthFile({ filePath: healthFile }).ok, true);
+
+      await scheduler.runAll();
+      const afterFirstFail = JSON.parse(readFileSync(healthFile, "utf8")) as CronStatusSnapshot;
+      assert.equal(afterFirstFail.bootOnly, undefined);
+      assert.ok(afterFirstFail.lastTickAt);
+      assert.equal(afterFirstFail.consecutiveFailures, 1);
+      assert.equal(checkCronHealthFile({ filePath: healthFile }).ok, true);
+
+      await scheduler.runAll();
+      const afterSecondFail = await launch(t, ["--check-health", "--health-file", healthFile], {}).closed;
+      assert.equal(afterSecondFail.code, 1);
+      assert.match(afterSecondFail.stderr, /consecutiveFailures=2\/2/);
+      assert.match(afterSecondFail.stderr, /failedJobs=\/internal\/cron\/sweep-tax/);
+    } finally {
+      await scheduler.stop();
+    }
+  });
 });

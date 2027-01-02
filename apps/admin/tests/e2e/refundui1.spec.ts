@@ -14,8 +14,9 @@ async function giftCardOrder(request: APIRequestContext, disable: boolean): Prom
 /** #35's refund page (/orders/:id/refund): a refund of an amount alone, which needs a reason. */
 async function openRefund(page: Page, orderId: string, dollars: string) {
   await page.goto(`/orders/${orderId}/refund`);
-  await page.getByLabel("Reason for refund").fill("Return");
-  await page.getByRole("textbox", { name: /^Refund amount/ }).fill(dollars);
+  const main = page.getByRole("main");
+  await main.getByLabel("Reason for refund").fill("Return");
+  await main.getByRole("textbox", { name: /^Refund amount/ }).fill(dollars);
 }
 
 /** Presses "Refund $<amount>" and confirms it in the dialog. */
@@ -165,8 +166,9 @@ test("a refund response arriving after Escape stays available until acknowledged
   await held;
   const delivered = page.waitForResponse((res) => res.url().endsWith(`/orders/${order.id}/refunds`));
   try {
+    // ConfirmDialog blocks Escape while the refund request is in-flight so the merchant cannot dismiss before the answer lands.
     await page.keyboard.press("Escape");
-    await expect(page.getByRole("dialog")).toBeHidden();
+    await expect(page.getByRole("dialog", { name: "Confirm refund" })).toBeVisible();
   } finally {
     onRelease();
   }

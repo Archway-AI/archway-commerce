@@ -1,7 +1,7 @@
-// Applies core and module migrations to a hosted Postgres (Neon) database you created for this app. Each numbered file runs once, in order, in
+// Applies core and module migrations to a hosted PostgreSQL database you created for this app. Each numbered file runs once, in order, in
 // a transaction, and is recorded in base.cm__schema_migrations with its sha256. Only pinned historical replay revisions can differ
 // from that checksum (see scripts/lib/migrate.ts). It never drops anything. Loading the demo catalog requires --seed.
-// Usage (with DATABASE_URL_UNPOOLED or DATABASE_URL in env): node scripts/db-migrate-remote.ts --expect-db neondb --expect-host ep-cool-name-123456
+// Usage (with DATABASE_URL_UNPOOLED or DATABASE_URL in env): node scripts/db-migrate-remote.ts --expect-db commerce --expect-host db.example.internal
 //          [--dry-run] [--adopt-existing] [--seed]
 //   --dry-run         print what would be recorded and applied, change nothing
 //   --adopt-existing  the database was built from db/0000 and db/0001 before the ledger existed: record those two as applied
@@ -21,12 +21,41 @@ const ZERO732_GUARDRAIL = [
   "Re-seed only a database its owner has declared disposable (a lane, CI or synthetic demo database). Never wipe a hosted or populated database on this evidence.",
 ];
 
+const USAGE = `Usage: node scripts/db-migrate-remote.ts --expect-db <name> --expect-host <host> [options]
+
+Apply numbered core and module migrations to a PostgreSQL 18 database using
+DATABASE_URL_UNPOOLED (preferred) or DATABASE_URL.
+
+Required flags:
+  --expect-db <name>     Expected database name (must match the connection URL)
+  --expect-host <host>   Expected hostname or first DNS label (for example db.example.internal)
+
+Options:
+  --dry-run              Print pending migrations without changing the database
+  --adopt-existing       Record db/0000 and db/0001 as applied before the ledger existed
+  --seed                 Run scripts/seed-mockshop.ts after migrating (overwrites demo catalog edits)
+  -h, --help             Show this help message and exit
+`;
+
 const { values } = parseArgs({
-  options: { "expect-db": { type: "string" }, "expect-host": { type: "string" }, "dry-run": { type: "boolean" }, "adopt-existing": { type: "boolean" }, seed: { type: "boolean" } },
+  options: {
+    "expect-db": { type: "string" },
+    "expect-host": { type: "string" },
+    "dry-run": { type: "boolean" },
+    "adopt-existing": { type: "boolean" },
+    seed: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  },
 });
+if (values.help) {
+  process.stdout.write(USAGE);
+  process.exit(0);
+}
 const expectDb = values["expect-db"];
 const expectHost = values["expect-host"];
-if (!expectDb || !expectHost) throw new Error("Pass --expect-db <database name> and --expect-host <endpoint, for example ep-cool-name-123456>");
+if (!expectDb || !expectHost) {
+  throw new Error("Pass --expect-db <database name> and --expect-host <hostname or first label, for example db.example.internal>");
+}
 
 let url: string, variable: string, host: string, database: string;
 try {

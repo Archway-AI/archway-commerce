@@ -62,34 +62,35 @@ test.describe("INV product editor cards", () => {
     expect(def.status, JSON.stringify(def.body)).toBe(201);
 
     await page.goto(`/products/${id}`);
-    await expect(page.getByRole("heading", { name: "Inventory, tax and shipping" })).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByRole("heading", { name: "Inventory, tax and shipping" })).toBeVisible();
     // The definition's name is shown, not custom.mat…
-    const material = page.getByLabel("U2 Material value");
+    const material = main.getByLabel("U2 Material value");
     await expect(material).toBeVisible();
-    await expect(page.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)")).toHaveValue("");
-    await expect(page.getByRole("switch", { name: "Track quantity (Medium)" })).toHaveAttribute("aria-checked", "true");
-    await expect(page.getByRole("switch", { name: "Continue selling when out of stock (Medium)" })).toHaveAttribute("aria-checked", "false");
-    await expect(page.getByRole("switch", { name: "This product is a gift card" })).toHaveAttribute("aria-checked", "false");
+    await expect(main.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)")).toHaveValue("");
+    await expect(main.getByRole("switch", { name: "Track quantity (Medium)" })).toHaveAttribute("aria-checked", "true");
+    await expect(main.getByRole("switch", { name: "Continue selling when out of stock (Medium)" })).toHaveAttribute("aria-checked", "false");
+    await expect(main.getByRole("switch", { name: "This product is a gift card" })).toHaveAttribute("aria-checked", "false");
     await expect(saveBar(page)).toBeHidden();
 
     await material.fill("Organic cotton");
-    await page.getByRole("button", { name: "Add metafield" }).first().click();
-    await page.getByLabel("Metafield key").fill("care");
-    await page.getByLabel("custom.care value").fill("Cold wash");
-    await page.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)").fill("0123456789012");
-    await page.getByRole("switch", { name: "Continue selling when out of stock (Medium)" }).click();
-    await page.getByRole("switch", { name: "Charge tax on this product (Medium)" }).click();
-    await page.getByRole("switch", { name: "Track quantity (Large)" }).click();
-    await page.getByRole("switch", { name: "This is a physical product (Large)" }).click();
-    await page.getByRole("switch", { name: "This product is a gift card" }).click();
+    await main.getByRole("region", { name: "Product metafields" }).getByRole("button", { name: "Add metafield" }).click();
+    await main.getByLabel("Metafield key").fill("care");
+    await main.getByLabel("custom.care value").fill("Cold wash");
+    await main.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)").fill("0123456789012");
+    await main.getByRole("switch", { name: "Continue selling when out of stock (Medium)" }).click();
+    await main.getByRole("switch", { name: "Charge tax on this product (Medium)" }).click();
+    await main.getByRole("switch", { name: "Track quantity (Large)" }).click();
+    await main.getByRole("switch", { name: "This is a physical product (Large)" }).click();
+    await main.getByRole("switch", { name: "This product is a gift card" }).click();
     await expect(saveBar(page)).toBeVisible();
     await shoot(page, "product-cards");
-    await shootCard(page, page.getByRole("region", { name: "Inventory settings" }), "product-card-inventory");
-    await shootCard(page, page.getByRole("region", { name: "Tax and shipping" }), "product-card-tax-shipping");
-    await shootCard(page, page.getByRole("region", { name: "Product metafields" }), "product-card-metafields");
+    await shootCard(page, main.getByRole("region", { name: "Inventory settings" }), "product-card-inventory");
+    await shootCard(page, main.getByRole("region", { name: "Tax and shipping" }), "product-card-tax-shipping");
+    await shootCard(page, main.getByRole("region", { name: "Product metafields" }), "product-card-metafields");
 
     await saveBar(page).getByRole("button", { name: "Save" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Changes saved" })).toBeVisible();
+    await expect(main.getByRole("status").filter({ hasText: "Changes saved" })).toBeVisible();
     await expect(saveBar(page)).toBeHidden();
 
     // What the engine holds.
@@ -101,29 +102,30 @@ test.describe("INV product editor cards", () => {
 
     // And what the page shows after a reload.
     await page.reload();
-    await expect(page.getByLabel("U2 Material value")).toHaveValue("Organic cotton");
-    await expect(page.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)")).toHaveValue("0123456789012");
-    await expect(page.getByRole("switch", { name: "Continue selling when out of stock (Medium)" })).toHaveAttribute("aria-checked", "true");
-    await expect(page.getByRole("switch", { name: "Charge tax on this product (Medium)" })).toHaveAttribute("aria-checked", "false");
-    await expect(page.getByRole("switch", { name: "Track quantity (Large)" })).toHaveAttribute("aria-checked", "false");
-    await expect(page.getByRole("switch", { name: "This product is a gift card" })).toHaveAttribute("aria-checked", "true");
+    await expect(main.getByLabel("U2 Material value")).toHaveValue("Organic cotton");
+    await expect(main.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)")).toHaveValue("0123456789012");
+    await expect(main.getByRole("switch", { name: "Continue selling when out of stock (Medium)" })).toHaveAttribute("aria-checked", "true");
+    await expect(main.getByRole("switch", { name: "Charge tax on this product (Medium)" })).toHaveAttribute("aria-checked", "false");
+    await expect(main.getByRole("switch", { name: "Track quantity (Large)" })).toHaveAttribute("aria-checked", "false");
+    await expect(main.getByRole("switch", { name: "This product is a gift card" })).toHaveAttribute("aria-checked", "true");
 
     // A variant metafield, then remove a product metafield.
-    // The variant picker is the kit's Select (a Radix combobox), not a native select: open it and choose the option.
-    await page.getByRole("combobox", { name: "Variant", exact: true }).click();
+    // The variant picker is the kit's Select (a Radix combobox), scoped to the Variant metafields card (Digital downloads also has a Variant picker).
+    const variantCard = main.getByRole("region", { name: "Variant metafields" });
+    const variantPicker = variantCard.getByRole("combobox", { name: "Variant", exact: true });
+    await variantPicker.click();
     await page.getByRole("option", { name: "Large", exact: true }).click();
-    await expect(page.getByRole("combobox", { name: "Variant", exact: true })).toHaveText("Large");
-    const variantCard = page.getByRole("region", { name: "Variant metafields" });
+    await expect(variantPicker).toHaveText("Large");
     await variantCard.getByRole("button", { name: "Add metafield" }).click();
     await variantCard.getByLabel("Metafield key").fill("batch");
     await variantCard.getByLabel("custom.batch value").fill("B-7");
-    await page.getByRole("button", { name: "Remove custom.care" }).click();
+    await main.getByRole("button", { name: "Remove custom.care" }).click();
     await saveBar(page).getByRole("button", { name: "Save" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Changes saved" })).toBeVisible();
+    await expect(main.getByRole("status").filter({ hasText: "Changes saved" })).toBeVisible();
     const large = variantOf(await read(id), "Large");
     expect(await metafields("PRODUCTVARIANT", large.id)).toEqual(["custom.batch=B-7"]);
     expect(await metafields("PRODUCT", id)).not.toContain("custom.care=Cold wash");
-    await shootCard(page, page.getByRole("region", { name: "Variant metafields" }), "product-card-variant-metafields");
+    await shootCard(page, main.getByRole("region", { name: "Variant metafields" }), "product-card-variant-metafields");
   });
 
   test("duplicates a product and lands on the copy", async ({ page }) => {
@@ -141,11 +143,12 @@ test.describe("INV product editor cards", () => {
     await shootCard(page, dialog, "product-duplicate-dialog");
     await dialog.getByRole("button", { name: "Duplicate" }).click();
 
-    await expect(page).toHaveURL(new RegExp(`/products/(?!${id})[0-9a-f-]{36}\\?`));
+    await expect(page).toHaveURL(new RegExp(`/products/(?!${id})[0-9a-f-]{36}$`));
+    const main = page.getByRole("main");
     // The product page title is the product title, with no "Edit:" prefix (26280e83).
     await expect(page.getByRole("heading", { level: 1, name: `U2 Copy ${run}` })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Inventory, tax and shipping" })).toBeVisible();
-    await expect(page.getByLabel("custom.origin value")).toHaveValue("Peru");
+    await expect(main.getByRole("heading", { name: "Inventory, tax and shipping" })).toBeVisible();
+    await expect(main.getByLabel("custom.origin value")).toHaveValue("Peru");
     const copyId = new URL(page.url()).pathname.split("/").pop()!;
     const copy = await read(copyId);
     expect(copy).toMatchObject({ title: `U2 Copy ${run}`, status: "draft" });
@@ -157,15 +160,16 @@ test.describe("INV product editor cards", () => {
   test("says when the product changed since it was opened", async ({ page }) => {
     const id = await newProduct(`U2 Conflict ${run}`);
     await page.goto(`/products/${id}`);
-    await page.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)").fill("777");
+    const main = page.getByRole("main");
+    await main.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)").fill("777");
     const medium = variantOf(await read(id), "Medium");
     expect((await engine("PATCH", `/variants/${medium.id}`, { expectedVersion: medium.version, barcode: "888" })).status).toBe(200);
     await saveBar(page).getByRole("button", { name: "Save" }).click();
-    const banner = page.locator("[role=alert]", { hasText: "This item changed since you opened it" });
+    const banner = main.locator("[role=alert]", { hasText: "This item changed since you opened it" });
     await expect(banner).toBeVisible();
     await expect(banner).not.toContainText(/version/i);
     await banner.getByRole("button", { name: "Reload" }).click();
-    await expect(page.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)")).toHaveValue("888");
+    await expect(main.getByLabel("Barcode (ISBN, UPC, GTIN, etc.) (Medium)")).toHaveValue("888");
     await expect(banner).toBeHidden();
     await expect(saveBar(page)).toBeHidden();
   });

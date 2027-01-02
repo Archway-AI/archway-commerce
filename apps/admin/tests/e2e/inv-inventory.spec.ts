@@ -17,18 +17,19 @@ test.describe("INV inventory", () => {
 
     // All locations: totals, nothing editable, no ids or engine codes on screen.
     await page.goto("/inventory/levels");
+    const main = page.getByRole("main");
     await expect(page.getByRole("heading", { name: "Inventory", level: 1 })).toBeVisible();
-    await expect(page.getByRole("link", { name: "Transfers", exact: true })).toBeVisible();
-    const table = page.getByRole("table", { name: "Inventory" });
+    await expect(main.getByRole("link", { name: "Transfers", exact: true })).toBeVisible();
+    const table = main.getByRole("table", { name: "Inventory" });
     await expect(table.getByRole("row", { name: /Ceramic Mug.*12 oz/ })).toBeVisible();
-    await expect(page.getByText("Choose a location to change quantities.")).toBeVisible();
-    const text = await page.locator("main").innerText();
+    await expect(main.getByText("Choose a location to change quantities.")).toBeVisible();
+    const text = await main.innerText();
     expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
     expect(text).not.toMatch(/cm\.[a-z_]+\.[a-z_]+/);
     await shoot(page, "inventory-levels-all");
 
     // Pick Brooklyn warehouse: the quantities become editable.
-    await page.getByLabel("Location").selectOption({ label: "Brooklyn warehouse" });
+    await main.getByLabel("Location").selectOption({ label: "Brooklyn warehouse" });
     await expect(page).toHaveURL(/location=/);
     const mug12 = () => table.getByRole("row", { name: /Ceramic Mug.*12 oz/ });
     const availBefore = (await levelOf(fx.variants.mug12, fx.locations.brooklyn)).available;
@@ -40,7 +41,7 @@ test.describe("INV inventory", () => {
     await page.getByRole("region", { name: "Unsaved changes" }).getByLabel("Reason").selectOption({ label: "Cycle count" });
     await shoot(page, "inventory-levels-location-editing");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("Quantity updated.")).toBeVisible();
+    await expect(main.getByText("Quantity updated.")).toBeVisible();
     await expect(mug12().getByLabel(/^Available, Ceramic Mug/)).toHaveValue(String(availBefore + 5));
     expect((await levelOf(fx.variants.mug12, fx.locations.brooklyn)).available).toBe(availBefore + 5);
 
@@ -55,7 +56,7 @@ test.describe("INV inventory", () => {
     await move.getByLabel("Reason").selectOption({ label: "Damaged" });
     await shoot(page, "inventory-move-dialog");
     await move.getByRole("button", { name: "Move" }).click();
-    await expect(page.getByText("Quantities moved.")).toBeVisible();
+    await expect(main.getByText("Quantities moved.")).toBeVisible();
     const after = await levelOf(fx.variants.mug12, fx.locations.brooklyn);
     expect(after.available).toBe(before.available - 2);
     expect(after.unavailable.damaged).toBe(before.unavailable.damaged + 2);
@@ -75,7 +76,7 @@ test.describe("INV inventory", () => {
     const alert = page.getByRole("dialog", { name: "Low stock alert" });
     await alert.getByLabel(/Alert when available/).fill("20");
     await alert.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Low stock alert saved.")).toBeVisible();
+    await expect(main.getByText("Low stock alert saved.")).toBeVisible();
     expect((await levelOf(fx.variants.mug16, fx.locations.brooklyn)).lowStockThreshold).toBe(20);
     await page.getByRole("tab", { name: "Low stock" }).click();
     await expect(page.getByRole("table", { name: "Inventory" }).getByRole("row", { name: /Ceramic Mug.*16 oz/ })).toBeVisible();
@@ -122,8 +123,9 @@ test.describe("INV inventory", () => {
     await page.getByRole("button", { name: "More actions" }).click();
     await page.getByRole("menuitem", { name: "Delete transfer" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Delete transfer" }).click();
-    await expect(page.getByText("Needs approval from an owner")).toBeVisible();
-    await expect(page.getByText("Nothing has changed yet")).toBeVisible();
+    const main = page.getByRole("main");
+    await expect(main.getByText("Needs approval from an owner")).toBeVisible();
+    await expect(main.getByText("Nothing has changed yet")).toBeVisible();
     await shoot(page, "transfers-needs-approval");
     const still = await engine("GET", `/inventory/transfers/${made.body.inventoryTransfer.id}`);
     expect(still.status).toBe(200);

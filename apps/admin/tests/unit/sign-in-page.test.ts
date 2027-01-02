@@ -212,7 +212,8 @@ describe("SignInPage Console handoff & error UX", () => {
     vi.mocked(getPrincipal).mockResolvedValue(null);
     const standaloneHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({}) }));
     expect(standaloneHtml).toContain('data-testid="first-boot-key-help"');
-    expect(standaloneHtml).toContain("docker compose run --rm --no-deps app node scripts/gov-keys.ts create --org &lt;orgId&gt; --kind person --role owner --display &quot;Owner&quot;");
+    expect(standaloneHtml).toContain("docker compose -f docker-compose.prebuilt.yml exec -T app node scripts/gov-keys.ts create --org 00000000-0000-4000-8000-000000000001 --kind person --role owner --display &quot;Owner&quot;");
+    expect(standaloneHtml).toContain("-f docker-compose.yml");
 
     enableConsole();
     const consoleHtml = renderToStaticMarkup(await SignInPage({ searchParams: Promise.resolve({ signed_out: "1" }) }));

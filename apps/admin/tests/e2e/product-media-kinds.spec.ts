@@ -42,21 +42,22 @@ test("a product takes a large video, a video link and a 3D model", async ({ page
   await page.route(POSTER, (route) => route.fulfill({ contentType: "image/png", body: PNG }));
   await signIn(page, fx.keys.owner);
   await page.goto("/products/new");
-  await page.getByLabel("Title", { exact: true }).fill("Media Kinds Chair");
-  await page.getByRole("button", { name: "Create product" }).click();
+  const main = page.getByRole("main");
+  await main.getByLabel("Title", { exact: true }).fill("Media Kinds Chair");
+  await main.getByRole("button", { name: "Create product" }).click();
   await expect(page).toHaveURL(/\/products\/[0-9a-f-]+$/);
-  const tiles = page.getByTestId("media-tile");
+  const tiles = main.getByTestId("media-tile");
 
-  await page.getByRole("button", { name: "Add video link" }).click();
-  await page.getByLabel("Video link").fill("https://evil.example/watch?v=dQw4w9WgXcQ");
-  await page.getByRole("button", { name: "Add", exact: true }).click();
-  await expect(page.getByText("Enter a YouTube or Vimeo video address")).toBeVisible();
-  await page.getByLabel("Video link").fill("https://youtu.be/dQw4w9WgXcQ?si=share");
-  await page.getByLabel("Poster URL (optional)").fill(POSTER);
-  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await main.getByRole("button", { name: "Add video link" }).click();
+  await main.getByLabel("Video link").fill("https://evil.example/watch?v=dQw4w9WgXcQ");
+  await main.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(main.getByText("Enter a YouTube or Vimeo video address")).toBeVisible();
+  await main.getByLabel("Video link").fill("https://youtu.be/dQw4w9WgXcQ?si=share");
+  await main.getByLabel("Poster URL (optional)").fill(POSTER);
+  await main.getByRole("button", { name: "Add", exact: true }).click();
   await expect(tiles.nth(0).getByRole("link", { name: "Open video" })).toHaveAttribute("href", "https://www.youtube.com/embed/dQw4w9WgXcQ");
 
-  await page.getByLabel("Upload product media").setInputFiles({ name: "spin.webm", mimeType: "video/webm", buffer: await recordWebm(page, 12 * 1024 * 1024) });
+  await main.getByLabel("Upload product media").setInputFiles({ name: "spin.webm", mimeType: "video/webm", buffer: await recordWebm(page, 12 * 1024 * 1024) });
   await expect(tiles).toHaveCount(2, { timeout: 30_000 });
   const video = tiles.nth(1).locator("video");
   expect(await video.evaluate(async (v: HTMLVideoElement) => {
@@ -69,7 +70,7 @@ test("a product takes a large video, a video link and a 3D model", async ({ page
   glb.write("glTF");
   glb.writeUInt32LE(2, 4);
   glb.writeUInt32LE(12, 8);
-  await page.getByLabel("Upload product media").setInputFiles({ name: "chair.glb", mimeType: "", buffer: glb });
+  await main.getByLabel("Upload product media").setInputFiles({ name: "chair.glb", mimeType: "", buffer: glb });
   await expect(tiles).toHaveCount(3);
   await expect(tiles.nth(2).getByRole("link", { name: "Download" })).toHaveAttribute("href", /^\/api\/media\/.+\.glb$/);
   await expect(page.locator("iframe")).toHaveCount(0);

@@ -2,6 +2,19 @@
 
 Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md). For setup questions and help, see [SUPPORT.md](SUPPORT.md). To try the engine before you change it, run the [quickstart](README.md#quickstart).
 
+## Codebase map
+
+| Path | Purpose |
+| --- | --- |
+| `src/` | Commerce engine HTTP server, Storefront, Admin, and Customer Account GraphQL, hosted checkout, payments, governance, and database client. |
+| `crates/` | Rust crates compiled to Wasm (`crates/pricing` builds `src/pricing/engine.wasm`; `crates/function-host` builds `src/functions/host.wasm`). |
+| `apps/admin/` | Next.js Merchant Admin application (`@archway-ai/commerce-admin`). |
+| `packages/cli/` | Standalone `archway` CLI (`@archway/commerce-cli`) for diagnostics, Shopify migration, app inspection, MCP setup, and payment reconciliation. |
+| `packages/mcp/` | Governed MCP server (`@archway-ai/mcp`) over stdio and Streamable HTTP. |
+| `db/` | Append-only numbered PostgreSQL 18 migrations (`0000` through `0946`), RLS activation SQL, and the canonical schema snapshot. |
+| `conformance/` | Public reference suite plus Storefront, Customer Account, Admin GraphQL, UCP, ACP, and event conformance runners. |
+| `examples/` | Runnable Node 26 workflows including `tour.ts`, webhook loop, partial refund, Shopify import rehearsal, MCP configs, and the loyalty module. |
+
 ## Set up and run tests
 
 Use the Node.js version in [`.nvmrc`](.nvmrc) and pnpm. Install the locked dependencies from the repository root.
@@ -39,24 +52,24 @@ Keep amounts in integer minor units and do arithmetic on them with the helpers i
 
 Treat migrations in `db/` as append-only: the runner checksums the whole file, comments included, and rejects a change to an applied one. Update `src/db/schema.ts` when columns change and make the new migration safe to replay.
 
-Run `node scripts/check-migration-order.ts <base-ref>` with your target branch or commit as `<base-ref>`. Follow the [migration guide](docs/migrations.md#check-a-migration-before-review) for schema and replay checks.
+Run `node scripts/check-migration-order.ts origin/main` (replace `origin/main` with your target base branch or commit). Follow the [migration guide](docs/migrations.md#check-a-migration-before-review) for schema and replay checks.
 
 ## Run the admin app
 
 Start the engine and seed the demo shop with the [quickstart](README.md#quickstart). The root `pnpm install --frozen-lockfile` command already installs the admin workspace dependencies.
 
-The Docker Compose `admin` service binds `127.0.0.1:3713` by default. To avoid a port collision, either stop the Docker `admin` service first (`docker compose stop admin`) and run `pnpm dev` on port `3713`, or run `next dev` directly on port `3714` alongside Docker (`apps/admin/package.json`'s `dev` script fixes `--port 3713`).
-
-In a second terminal at the repository root, use the same engine port as in the quickstart:
+The Docker Compose `admin` service binds `127.0.0.1:3713` by default. Stop it before running the local dev server on port `3713`, then start `pnpm dev:admin` from the repository root (`COMMERCE_ENGINE_URL` defaults to `http://127.0.0.1:4318`, and `ADMIN_SESSION_SECRET` falls back to a local development key outside production).
 
 ```sh
-cd apps/admin
-COMMERCE_ENGINE_URL=http://127.0.0.1:4318 ADMIN_BASE_URL=http://127.0.0.1:3714 ADMIN_COOKIE_INSECURE=1 ADMIN_SESSION_SECRET=$(openssl rand -hex 32) pnpm exec next dev --hostname 127.0.0.1 --port 3714
+docker compose -f docker-compose.prebuilt.yml stop admin
+ADMIN_COOKIE_INSECURE=1 pnpm dev:admin
 ```
 
-Open `http://127.0.0.1:3714/sign-in` (or `http://127.0.0.1:3713/sign-in` if you stopped Docker `admin` and omitted `--port 3714`). Sign in with the `cmk_...` owner key minted by the [quickstart](README.md#quickstart) so read and write flows both work. (`ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and is useful only for read-only inspection via **Using a shared admin token? Specify Org ID**.) `ADMIN_COOKIE_INSECURE=1` is for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.
+For a local-build Compose stack, run `docker compose stop admin` instead. To keep the Docker `admin` container running on `3713`, run `ADMIN_COOKIE_INSECURE=1 ADMIN_BASE_URL=http://127.0.0.1:3714 pnpm dev:admin -- --port 3714`.
 
-From `apps/admin`, run `pnpm run typecheck`, `pnpm run lint`, and `pnpm test` for changes to the admin app.
+Open `http://127.0.0.1:3713/sign-in` and sign in with the `cmk_...` owner key minted by the [quickstart](README.md#quickstart) so both reads and writes work. `ARCHWAY_ADMIN_TOKEN` from `.env` is read-only and works only through **Using a shared admin token? Specify Org ID**. Use `ADMIN_COOKIE_INSECURE=1` for local HTTP only. An HTTPS deployment requires `ADMIN_COOKIE_INSECURE=0` and its own `ADMIN_SESSION_SECRET`.
+
+From the repository root, run `pnpm admin:typecheck`, `pnpm admin:lint`, and `pnpm admin:test` for changes to the admin app.
 
 ## Check files intended for redistribution
 
@@ -72,7 +85,7 @@ Before each public release, commit your changes and run the clean-room gate. It 
 
 ```sh
 pnpm check:cleanroom --require-gitleaks
-pnpm check:cleanroom --require-gitleaks --ref <commit>
+pnpm check:cleanroom --require-gitleaks --ref HEAD
 ```
 
 The gate checks `HEAD` unless you pass `--ref`, and it ignores uncommitted changes. For a release, install [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 and pass `--require-gitleaks`. Without the flag, a machine that has no gitleaks reports the secret scan as `skipped`. CI scans every pull request for secrets with the same version.

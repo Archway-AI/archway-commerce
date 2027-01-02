@@ -73,6 +73,6 @@ test("checks operations and fragment fields against a checked-in Admin GraphQL s
   assert.match(order.stdout, /Adjust: orderEditSetQuantity, orderEditSetQuantity\.userErrors,/);
   assert.doesNotMatch(order.stdout, /AComment/);
   assert.deepEqual(JSON.parse(readFileSync(output, "utf8")).adminGraphql, {
-    url: `${engine}/admin/api/2026-10/graphql.json`, tokenHeader: "X-Shopify-Access-Token", tokenEnv: "ARCHWAY_ADMIN_TOKEN",
+    url: `${engine}/admin/api/2026-10/graphql.json`, tokenHeader: "X-Shopify-Access-Token", tokenEnv: "ARCHWAY_OWNER_KEY",
   });
 });

@@ -38,26 +38,30 @@ for (const width of [1440, 1280, 640]) {
       await dialog.getByLabel("City").fill(city);
       await dialog.getByLabel("Country/region").selectOption("CA");
       await dialog.getByRole("button", { name: "Done" }).click();
-      await page.getByLabel("Unit system").selectOption(unit);
-      await page.getByLabel("Default weight unit").selectOption("KILOGRAMS");
-      await page.getByLabel("Time zone").selectOption(zone);
-      await page.getByLabel("Prefix").fill(prefix);
-      await page.getByLabel("Suffix").fill("-CA");
-      await expect(page.getByText(/Your order ID will appear/)).toContainText(`${prefix}1001-CA`);
+      const main = page.getByRole("main");
+      await main.getByLabel("Unit system").selectOption(unit);
+      await main.getByLabel("Default weight unit").selectOption("KILOGRAMS");
+      await main.getByLabel("Time zone").selectOption(zone);
+      await main.getByLabel("Prefix").fill(prefix);
+      await main.getByLabel("Suffix").fill("-CA");
+      await expect(main.getByText(/Your order ID will appear/)).toContainText(`${prefix}1001-CA`);
       await save(page);
       await saved(page);
       await page.reload();
       await expect(address).toContainText(city);
-      await expect(page.getByLabel("Unit system")).toHaveValue(unit);
-      await expect(page.getByLabel("Default weight unit")).toHaveValue("KILOGRAMS");
-      await expect(page.getByLabel("Time zone")).toHaveValue(zone);
-      await expect(page.getByLabel("Prefix")).toHaveValue(prefix);
-      await expect(page.getByLabel("Suffix")).toHaveValue("-CA");
+      await expect(main.getByLabel("Unit system")).toHaveValue(unit);
+      await expect(main.getByLabel("Default weight unit")).toHaveValue("KILOGRAMS");
+      await expect(main.getByLabel("Time zone")).toHaveValue(zone);
+      await expect(main.getByLabel("Prefix")).toHaveValue(prefix);
+      await expect(main.getByLabel("Suffix")).toHaveValue("-CA");
       const { address: prior, unitSystem, weightUnit, ianaTimezone, orderNumberFormatPrefix, orderNumberFormatSuffix } = shop;
-      const result = await page.request.patch("/api/admin/shop", { data: {
-        address: prior, unitSystem, weightUnit, ...(ianaTimezone ? { ianaTimezone } : {}), orderNumberFormatPrefix, orderNumberFormatSuffix,
-        expectedVersion: (await (await page.request.get("/api/admin/shop")).json()).version,
-      } });
+      const result = await page.request.patch("/api/admin/shop", {
+        headers: { origin: new URL(page.url()).origin },
+        data: {
+          address: prior, unitSystem, weightUnit, ...(ianaTimezone ? { ianaTimezone } : {}), orderNumberFormatPrefix, orderNumberFormatSuffix,
+          expectedVersion: (await (await page.request.get("/api/admin/shop")).json()).version,
+        },
+      });
       expect(result.status()).toBe(200);
     });
 
@@ -81,7 +85,7 @@ for (const width of [1440, 1280, 640]) {
       await save(page);
       await saved(page);
       await page.getByRole("region", { name: "Store defaults" }).getByRole("link", { name: "Markets" }).press("Enter");
-      const money = page.getByLabel("HTML with currency", { exact: true });
+      const money = page.getByRole("main").getByLabel("HTML with currency", { exact: true });
       const original = await money.inputValue();
       await money.fill("USD");
       await save(page);
@@ -135,7 +139,7 @@ for (const width of [1440, 1280, 640]) {
 
     test("33 owner menu lists store plan, billing, payouts and partner billing, and old organization links open General", async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
-      for (const [name, section] of [["Plan", "Plan details"], ["Payouts", "Next payout"], ["Billing", "Current billing cycle"], ["Partner billing", "Partner expenses"]] as const) {
+      for (const [name, section] of [["Plan", "Plan details"], ["Payouts", "Next payout"], ["Billing", "Current billing cycle"]] as const) {
         await page.goto("/settings");
         const menu = page.getByRole("navigation", { name: "Settings", exact: true });
         await menu.getByRole("link", { name, exact: true }).press("Enter");
@@ -143,6 +147,12 @@ for (const width of [1440, 1280, 640]) {
         await page.reload();
         await expect(page.getByRole("region", { name: section })).not.toContainText("Not available yet");
       }
+      // In standalone self-hosted mode Partner billing is omitted from the menu and renders a standalone explanation at its route.
+      await page.goto("/settings");
+      await expect(page.getByRole("navigation", { name: "Settings", exact: true }).getByRole("link", { name: "Partner billing", exact: true })).toHaveCount(0);
+      await page.goto("/settings/partner-billing");
+      await expect(page.getByRole("heading", { name: "Partner billing", level: 1 })).toBeVisible();
+      await expect(page.getByRole("region", { name: "Standalone self-hosted store" })).toBeVisible();
       await page.goto("/settings/organization");
       await expect(page).toHaveURL(/\/settings\/general$/);
       await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeVisible();
@@ -152,7 +162,7 @@ for (const width of [1440, 1280, 640]) {
       await signIn(page, loadFixture().keys.staff);
       for (const path of ["plan", "payouts", "billing", "partner-billing"]) {
         await page.goto(`/settings/${path}`);
-        await expect(page.getByTestId("owner-access-denied")).toContainText("Owner access required");
+        await expect(page.getByRole("main").getByTestId("owner-access-denied")).toContainText("Owner access required");
       }
       await page.getByRole("link", { name: "Return to General settings" }).press("Enter");
       await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeVisible();
@@ -180,7 +190,7 @@ for (const width of [1440, 1280, 640]) {
       await signIn(page, loadFixture().keys.owner);
       await page.goto("/settings/payments");
       await page.getByRole("link", { name: /^Payouts The payout/ }).click();
-      const currency = page.getByLabel("Settlement currency");
+      const currency = page.getByRole("main").getByLabel("Settlement currency");
       const original = await currency.inputValue();
       const next = original === "EUR" ? "CAD" : "EUR";
       await currency.fill("EU");
@@ -199,8 +209,9 @@ for (const width of [1440, 1280, 640]) {
     test("35 optional phone, required sign-in and marketing opt-in", async ({ page }) => {
       await signIn(page, loadFixture().keys.owner);
       await page.goto("/settings/checkout");
-      const phone = page.getByLabel("Shipping address phone number");
-      const required = page.getByLabel(/Require customers to sign in/);
+      const main = page.getByRole("main");
+      const phone = main.getByLabel("Shipping address phone number");
+      const required = main.getByLabel(/Require customers to sign in/);
       const initialPhone = await phone.inputValue();
       const initialRequired = await required.isChecked();
       await expect(phone.getByRole("option", { name: "Optional" })).toHaveCount(1);
@@ -230,7 +241,10 @@ for (const width of [1440, 1280, 640]) {
       const original = (await accounts()).customerAccounts;
       const setMode = async (customerAccounts: string) => {
         const { version } = await accounts();
-        const response = await page.request.patch(api, { data: { customerAccounts, expectedVersion: version } });
+        const response = await page.request.patch(api, {
+          headers: { origin: new URL(page.url()).origin },
+          data: { customerAccounts, expectedVersion: version },
+        });
         expect(response.status()).toBe(200);
       };
       await setMode("REQUIRED");

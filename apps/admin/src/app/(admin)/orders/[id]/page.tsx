@@ -395,7 +395,7 @@ export default async function OrderDetailPage({
                 </div>
               </section>
             ))}
-            {unfulfilled && !cancelled && !imported && <FulfillPanel orderId={order.id} orderNumber={order.number} lines={toShip} email={order.email || null} />}
+            {!cancelled && !imported && <FulfillPanel orderId={order.id} orderNumber={order.number} lines={toShip} email={order.email || null} />}
             {!imported && (
               <Suspense fallback={<CardSkeleton label="Loading fulfillments" />}>
                 <FulfillmentSection

@@ -9,19 +9,20 @@ const title = (page: Page, name: string) => page.getByRole("heading", { level: 1
 const exactLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true });
 
 async function findDefinition(page: Page, name: string) {
-  const search = page.getByRole("searchbox", { name: "Search definitions" });
-  const access = page.getByRole("combobox", { name: "Storefront access" });
+  const main = page.getByRole("main");
+  const search = main.getByRole("searchbox", { name: "Search definitions" });
+  const access = main.getByRole("combobox", { name: "Storefront access" });
   await search.fill(name);
   await access.selectOption("public");
   await search.press("Enter");
-  await expect(page.getByText("No matching definitions", { exact: true })).toBeVisible();
+  await expect(main.getByText("No matching definitions", { exact: true })).toBeVisible();
   await access.selectOption("private");
-  await button(page, "Filter").click();
-  await expect(exactLink(page, name)).toBeVisible();
+  await main.getByRole("button", { name: "Filter", exact: true }).click();
+  await expect(main.getByRole("link", { name, exact: true })).toBeVisible();
   await page.reload();
   await expect(search).toHaveValue(name);
   await expect(access).toHaveValue("private");
-  await exactLink(page, "Clear filters").click();
+  await main.getByRole("link", { name: "Clear filters", exact: true }).click();
   await expect(search).toHaveValue("");
   await expect(access).toHaveValue("");
 }
@@ -85,19 +86,20 @@ for (const width of [1440, 1280, 640]) {
     });
 
     test("39 40 Online Store, storefront preferences and primary DNS status", async ({ page }) => {
+      const main = page.getByRole("main");
       await page.goto("/settings/archway/hosting");
-      const storefront = page.getByLabel("Storefront URL", { exact: true });
+      const storefront = main.getByLabel("Storefront URL", { exact: true });
       const previous = await storefront.inputValue();
       const domain = "www.archwaygoods.example";
       await storefront.fill(`https://${domain}`);
       if (previous !== `https://${domain}`) {
         await button(page, "Save").click();
-        await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+        await expect(main.getByText("Saved", { exact: true })).toBeVisible();
       }
       await page.goto("/settings/sales-channels");
-      await expect(page.getByRole("row").filter({ hasText: "Online Store" })).toContainText(domain);
+      await expect(main.getByRole("row").filter({ hasText: "Online Store" })).toContainText(domain);
       await exactLink(page, "Preferences").press("Enter");
-      const home = page.getByLabel("Home page title");
+      const home = main.getByLabel("Home page title");
       const before = await home.inputValue();
       await home.fill("New draft");
       await button(page, "Discard").click();
@@ -105,16 +107,14 @@ for (const width of [1440, 1280, 640]) {
       const next = `Storefront ${width} ${Date.now()}`;
       await home.fill(next);
       await button(page, "Save").click();
-      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      await expect(main.getByText("Saved", { exact: true })).toBeVisible();
       await page.reload();
       await expect(home).toHaveValue(next);
       await home.fill(before);
       await button(page, "Save").click();
-      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
-      await page.goto("/settings/sales-channels");
-      await button(page, "More actions for Online Store").press("Enter");
-      await page.getByRole("menuitem", { name: "View domains" }).click();
-      const primary = page.getByRole("row").filter({ hasText: "Primary" });
+      await expect(main.getByText("Saved", { exact: true })).toBeVisible();
+      await page.goto("/settings/domains");
+      const primary = page.getByRole("main").getByRole("row").filter({ hasText: "Primary" });
       await expect(primary).toContainText(domain);
       await expect(primary).toContainText(/Connected|Needs DNS setup/);
       if (await page.getByText("Needs DNS setup", { exact: true }).count()) {
@@ -201,7 +201,10 @@ for (const width of [1440, 1280, 640]) {
       const fx = loadFixture() as ReturnType<typeof loadFixture> & { storefrontToken: string };
       const events = [{ event_id: crypto.randomUUID(), name: "page_viewed", timestamp: new Date().toISOString() }];
       const send = (analytics: boolean) => request.post(`${ENGINE}/api/collect`, {
-        headers: { "X-Shopify-Storefront-Access-Token": fx.storefrontToken },
+        headers: {
+          "X-Shopify-Storefront-Access-Token": fx.storefrontToken,
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        },
         data: { consent: { analytics, marketing: false }, events },
       });
       expect((await send(false)).status()).toBe(403);
@@ -213,7 +216,7 @@ for (const width of [1440, 1280, 640]) {
       await page.reload();
       await expect(row).toContainText(activity(before + 1));
       await expect(page.getByText("page_viewed", { exact: true })).toBeVisible();
-      await expect(page.getByText(/Custom pixels are not available/)).toBeVisible();
+      await expect(page.getByRole("region", { name: "Custom pixels" }).getByRole("link", { name: "Add custom pixel" })).toBeVisible();
       await expect(row).toContainText("Last event");
       await about.click();
       await expect(page.getByText(/after the shopper has given the consent it needs/)).toBeVisible();
@@ -256,25 +259,26 @@ for (const width of [1440, 1280, 640]) {
       await page.getByRole("tab", { name: "Customer" }).click();
       await search.fill("Order confirmation");
       await page.getByRole("link", { name: /^Order confirmation/ }).click();
-      await expect(page.getByLabel(/Email body/)).toHaveAttribute("readonly", "");
+      await expect(page.getByRole("main").getByLabel(/Email body/)).toHaveAttribute("readonly", "");
       await expect(button(page, "Send test email")).toBeDisabled();
-      await expect(page.getByText(/staff email address/)).toBeVisible();
+      await expect(page.getByRole("main").getByText(/staff email address/)).toBeVisible();
     });
 
     test("42 subject preview, save receipt and reversible confirmation", async ({ page }) => {
       await page.goto("/settings/notifications/order_confirmation");
-      const input = page.getByLabel("Email subject");
+      const main = page.getByRole("main");
+      const input = main.getByLabel("Email subject");
       const original = await input.inputValue();
       await input.fill("Unsaved text");
       await button(page, "Discard").press("Enter");
       await expect(input).toHaveValue(original);
       const edited = `Order received ${Date.now()}`;
       await input.fill(edited);
-      await expect(page.getByText(edited, { exact: true })).toBeVisible();
+      await expect(main.getByText(edited, { exact: true })).toBeVisible();
       await button(page, "Plain text").click();
-      await expect(page.locator("pre")).toBeVisible();
+      await expect(main.locator("pre")).toBeVisible();
       await button(page, "Save").click();
-      await expect(page.getByText("Notification template saved.")).toBeVisible();
+      await expect(main.getByText("Notification template saved.")).toBeVisible();
       await page.reload();
       await expect(input).toHaveValue(edited);
       const revert = button(page, "Revert to default");
@@ -301,30 +305,40 @@ for (const width of [1440, 1280, 640]) {
       await page.goto("/settings/notifications/templates");
       for (const { handle, customized } of templates) {
         const href = `/settings/notifications/${handle}`;
-        await expect(page.locator(`a[href="${href}"]`)).toHaveCount(1);
+        await expect(page.getByRole("main").locator(`a[href="${href}"]`)).toHaveCount(1);
         expect(customized, `Expected a fresh template for ${handle}`).toBe(false);
       }
       for (const { handle, subject, canDisable } of templates) {
         await test.step(handle, async () => {
           await page.goto(`/settings/notifications/${handle}`);
-          const subjectField = page.getByLabel("Email subject");
+          const main = page.getByRole("main");
+          const subjectField = main.getByLabel("Email subject");
           await expect(subjectField).toHaveValue(subject);
-          const editable = page.getByRole("checkbox", { name: /^(Enabled|Disabled)$/ });
+          const editable = main.getByRole("checkbox", { name: /^(Enabled|Disabled)$/ });
           await expect(editable).toHaveCount(canDisable ? 1 : 0);
           if (canDisable) await editable.click();
-          await subjectField.fill("Temporary subject");
+          // Retry the initial edit if Next.js finishes hydrating the controlled input right as Playwright fills it.
+          await expect(async () => {
+            await subjectField.fill("Temporary subject");
+            await expect(button(page, "Discard")).toBeVisible({ timeout: 2000 });
+          }).toPass();
           await button(page, "Discard").click();
           await expect(subjectField).toHaveValue(subject);
           const changed = `Preview for ${handle}`;
           await subjectField.fill(changed);
-          await expect(page.getByText(changed, { exact: true })).toBeVisible();
+          await expect(main.getByText(changed, { exact: true })).toBeVisible();
           await button(page, "Save").click();
-          await expect(page.getByText("Notification template saved.")).toBeVisible();
+          await expect(main.getByText("Notification template saved.")).toBeVisible();
           await page.reload();
           await expect(subjectField).toHaveValue(changed);
-          await button(page, "Revert to default").click();
-          await page.getByRole("dialog", { name: /Revert to default/ }).getByRole("button", { name: "Revert to default" }).click();
-          await expect(page.getByText("Reverted to the default template.")).toBeVisible();
+          const revertDialog = page.getByRole("dialog", { name: /Revert to default/ });
+          // Retry the click if Next.js finishes hydrating the button handler right after reload.
+          await expect(async () => {
+            await button(page, "Revert to default").click();
+            await expect(revertDialog).toBeVisible({ timeout: 2000 });
+          }).toPass();
+          await revertDialog.getByRole("button", { name: "Revert to default" }).click();
+          await expect(main.getByText("Reverted to the default template.")).toBeVisible();
           await expect(subjectField).toHaveValue(subject);
         });
       }
@@ -379,29 +393,30 @@ for (const width of [1440, 1280, 640]) {
       await page.goto("/settings/custom-data");
       await exactLink(page, "Add definition").click();
       const name = `Maker ${Date.now()}`;
-      await page.getByLabel("Name", { exact: true }).fill(name);
-      const field = page.getByLabel("Field name");
+      const main = page.getByRole("main");
+      await main.getByLabel("Name", { exact: true }).fill(name);
+      const field = main.getByLabel("Field name");
       await field.fill("Author");
-      const display = page.getByLabel("Display name field");
+      const display = main.getByLabel("Display name field");
       await display.selectOption("author");
       await field.fill("Writer");
       await expect(display).toHaveValue("writer");
       await button(page, "Add field").click();
       await display.selectOption("");
-      await page.getByLabel("Field name").last().fill("Artist");
+      await main.getByLabel("Field name").last().fill("Artist");
       await expect(display).toHaveValue("");
       await display.selectOption("writer");
       await button(page, "Remove field Writer").click();
       await expect(display).toHaveValue("");
-      await page.getByLabel(/^Storefront access/).uncheck();
+      await main.getByLabel(/^Storefront access/).uncheck();
       await button(page, "Add definition").click();
-      const row = page.getByRole("row").filter({ hasText: name });
+      const row = main.getByRole("row").filter({ hasText: name });
       await expect(row).toContainText("Not on storefront");
       await findDefinition(page, name);
       await row.getByRole("link").click();
       await expect(title(page, name)).toBeVisible();
       await page.reload();
-      await expect(page.getByLabel("Key", { exact: true })).toBeDisabled();
+      await expect(main.getByLabel("Key", { exact: true })).toBeDisabled();
       await expect(display).toHaveValue("");
       await expect(field).toHaveValue("Artist");
       await button(page, "Delete definition").click();
@@ -420,40 +435,41 @@ for (const width of [1440, 1280, 640]) {
       await page.goto(list);
       await exactLink(page, "Add definition").click();
       const add = button(page, "Add definition");
-      await page.getByLabel("Name", { exact: true }).fill(name);
-      await page.getByLabel("Minimum length").fill("many");
+      const main = page.getByRole("main");
+      await main.getByLabel("Name", { exact: true }).fill(name);
+      await main.getByLabel("Minimum length").fill("many");
       await add.click();
       await expect(page.getByRole("alert").first()).toBeVisible();
-      await page.getByLabel("Minimum length").fill("3");
-      await page.getByLabel(/^Pin: show this field first/).check();
-      await page.getByLabel(/^Storefront access/).uncheck();
+      await main.getByLabel("Minimum length").fill("3");
+      await main.getByLabel("Add this field to the end of the pinned list").check();
+      await main.getByLabel(/^Storefront access/).uncheck();
       await add.click();
       const link = exactLink(page, name);
       await expect(button(page, `Unpin ${name}`)).toBeVisible();
       await findDefinition(page, name);
       await link.press("Enter");
-      await expect(page.getByLabel("Key", { exact: true })).toBeDisabled();
-      await expect(page.getByLabel(/^Storefront access/)).not.toBeChecked();
+      await expect(main.getByLabel("Key", { exact: true })).toBeDisabled();
+      await expect(main.getByLabel(/^Storefront access/)).not.toBeChecked();
       const second = await page.context().newPage();
       await second.goto(page.url());
-      await second.getByLabel("Description").fill("Updated in another tab");
+      await second.getByRole("main").getByLabel("Description").fill("Updated in another tab");
       await button(second, "Save").click();
-      await expect(second.getByText("Definition saved.")).toBeVisible();
+      await expect(second.getByRole("main").getByText("Definition saved.")).toBeVisible();
       await second.close();
-      await page.getByLabel("Description").fill("Stale update");
+      await main.getByLabel("Description").fill("Stale update");
       await button(page, "Save").click();
-      await expect(page.getByText(/changed since/)).toBeVisible();
+      await expect(main.getByText(/changed since/)).toBeVisible();
       await button(page, "Reload").click();
-      await expect(page.getByLabel("Description")).toHaveValue("Updated in another tab");
+      await expect(main.getByLabel("Description")).toHaveValue("Updated in another tab");
       await page.goto(`/products/${loadFixture().productId}`);
-      const fabric = page.getByLabel(`${name} value`, { exact: true });
+      const fabric = main.getByLabel(`${name} value`, { exact: true });
       await fabric.fill("Linen");
-      await page.locator('[aria-label="More product settings"]').getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.getByText("Changes saved", { exact: true })).toBeVisible();
+      await main.locator('[aria-label="More product settings"]').getByRole("button", { name: "Save", exact: true }).click();
+      await expect(main.getByText("Changes saved", { exact: true })).toBeVisible();
       await page.reload();
       await expect(fabric).toHaveValue("Linen");
       await page.goto(list);
-      const row = page.getByRole("row").filter({ hasText: name });
+      const row = main.getByRole("row").filter({ hasText: name });
       await expect(row).toContainText("1 product");
       await link.click();
       await button(page, "Delete definition").click();
@@ -464,17 +480,18 @@ for (const width of [1440, 1280, 640]) {
 
     test("45 free return shipping ignores unsaved fee changes until fees apply", async ({ page }) => {
       await page.goto("/settings/return-policy");
-      const shipping = page.getByLabel("Offer free return shipping");
+      const main = page.getByRole("main");
+      const shipping = main.getByLabel("Offer free return shipping");
       const free = await shipping.isChecked();
       const save = button(page, "Save");
-      const saved = page.getByText("Return rules saved.");
+      const saved = main.getByText("Return rules saved.");
       if (!free) {
         await shipping.check();
         await save.click();
         await expect(saved).toBeVisible();
       }
       await shipping.uncheck();
-      const fee = page.getByLabel(/Flat return shipping fee/);
+      const fee = main.getByLabel(/Flat return shipping fee/);
       const original = await fee.inputValue();
       await fee.fill(original === "2.50" ? "5.50" : "2.50");
       await shipping.check();
@@ -492,26 +509,29 @@ for (const width of [1440, 1280, 640]) {
     });
 
     test("45 privacy disclosure and return rule validation, discard and reload", async ({ page }) => {
+      const main = page.getByRole("main");
       await page.goto("/settings/customer-privacy");
-      const privacy = page.getByRole("region", { name: "Privacy settings" });
-      await expect(privacy.getByText("Not available yet", { exact: true })).toHaveCount(2);
+      const privacy = main.getByRole("region", { name: "Privacy settings" });
+      await expect(privacy.getByRole("link", { name: /^Cookie banner/ })).toContainText("Off");
+      await expect(privacy.getByRole("link", { name: /^Data sharing opt-out page/ })).toContainText("Off");
       await privacy.getByRole("link", { name: /^Customer data requests/ }).press("Enter");
       await expect(page).toHaveURL(/\/customers$/);
       await page.locator(`a[href="/customers/${loadFixture().customerId}"]`).first().click();
-      await expect(page.getByRole("heading", { name: "Privacy requests", exact: true })).toBeVisible();
+      await expect(main.getByRole("heading", { name: "Privacy requests", exact: true })).toBeVisible();
       await expect(button(page, "Record data request")).toBeEnabled();
       await page.goto("/settings/customer-privacy");
       await privacy.getByRole("link", { name: /^Privacy policy/ }).press("Enter");
-      await expect(page).toHaveURL(/settings\/policies#policy-privacy_policy$/);
+      await expect(page).toHaveURL(/settings\/policies\/privacy_policy$/);
+      await expect(title(page, "Privacy policy")).toBeVisible();
       await page.goto("/settings/return-policy");
-      const days = page.getByLabel("Return window (days)");
+      const days = main.getByLabel("Return window (days)");
       const original = await days.inputValue();
-      const restocking = page.getByLabel("Restocking fee (%)");
+      const restocking = main.getByLabel("Restocking fee (%)");
       const initialPercent = await restocking.inputValue();
-      const shipping = page.getByLabel("Offer free return shipping");
+      const shipping = main.getByLabel("Offer free return shipping");
       const free = await shipping.isChecked();
       await days.fill("");
-      await expect(page.locator("input:invalid")).toHaveCount(1);
+      await expect(main.locator("input:invalid")).toHaveCount(1);
       await button(page, "Save").click();
       await expect(days).toBeFocused();
       await button(page, "Discard").click();
@@ -520,41 +540,42 @@ for (const width of [1440, 1280, 640]) {
       await days.fill(next);
       await restocking.fill("0.25");
       await shipping.uncheck();
-      const fee = page.getByLabel(/Flat return shipping fee/);
+      const fee = main.getByLabel(/Flat return shipping fee/);
       const initialFee = await fee.inputValue();
       await fee.fill("1.25");
-      const exchange = page.getByRole("checkbox", { name: /Show exchange options/ });
+      const exchange = main.getByRole("checkbox", { name: /Show exchange options/ });
       const before = await exchange.isChecked();
       await exchange.setChecked(!before);
       await button(page, "Save").click();
-      await expect(page.getByText("Return rules saved.")).toBeVisible();
+      await expect(main.getByText("Return rules saved.")).toBeVisible();
       await page.reload();
       await expect(days).toHaveValue(next);
       await expect(fee).toHaveValue("1.25");
-      await expect(page.getByLabel("Restocking fee (%)")).toHaveValue("0.25");
+      await expect(main.getByLabel("Restocking fee (%)")).toHaveValue("0.25");
       await expect(exchange).toBeChecked({ checked: !before });
-      await expect(page.getByRole("paragraph").filter({ hasText: /Exchange requests cannot be processed yet/ })).toBeVisible();
+      await expect(main.getByRole("paragraph").filter({ hasText: /Exchange requests cannot be processed yet/ })).toBeVisible();
       await page.goto(`/orders/${loadFixture().plainOrder.number}/return`);
-      await page.getByRole("checkbox", { name: /^Return / }).first().click();
-      const summary = page.getByRole("region", { name: "Return summary" });
+      await main.getByRole("checkbox", { name: /^Return / }).first().click();
+      const summary = main.getByRole("region", { name: "Return summary" });
       await expect(summary).toContainText("Restocking fee (0.25%)");
       await expect(summary).toContainText("$1.25");
-      await expect(page.getByTestId("exchange-note")).toContainText("Exchanges are not available");
+      await expect(main.getByRole("region", { name: "Exchange items" }).getByTestId("exchange-note")).toContainText("Exchanges are not available");
       await page.goto("/settings/return-policy");
       await days.fill(original);
       await restocking.fill(initialPercent);
       await fee.fill(initialFee);
       await exchange.setChecked(before);
       await button(page, "Save").click();
-      await expect(page.getByText("Return rules saved.")).toBeVisible();
+      await expect(main.getByText("Return rules saved.")).toBeVisible();
       if (free) {
         await shipping.check();
         await button(page, "Save").click();
-        await expect(page.getByText("Return rules saved.")).toBeVisible();
+        await expect(main.getByText("Return rules saved.")).toBeVisible();
       }
     });
 
     test("46 settings search, service disclosure, hosting validation and provider state", async ({ page }) => {
+      const main = page.getByRole("main");
       await page.goto("/settings/archway");
       const search = page.getByRole("searchbox", { name: "Search settings" });
       await search.fill("hosting");
@@ -564,7 +585,7 @@ for (const width of [1440, 1280, 640]) {
       await expect(search).toHaveValue("");
       await link.press("Enter");
       await expect(title(page, "Hosting and URLs")).toBeVisible();
-      const checkout = page.getByLabel("Checkout URL", { exact: true });
+      const checkout = main.getByLabel("Checkout URL", { exact: true });
       const original = await checkout.inputValue();
       await checkout.fill("invalid host name");
       await button(page, "Save").click();
@@ -572,50 +593,52 @@ for (const width of [1440, 1280, 640]) {
       await button(page, "Discard").click();
       await expect(checkout).toHaveValue(original);
       await page.goto("/settings/archway/media");
-      const storage = page.getByRole("combobox", { name: "Storage", exact: true });
+      const storage = main.getByRole("combobox", { name: "Storage", exact: true });
       await storage.selectOption("s3");
-      await expect(page.getByLabel("Bucket", { exact: true })).toBeVisible();
+      await expect(main.getByLabel("Bucket", { exact: true })).toBeVisible();
       await button(page, "Discard").click();
-      await expect(page.getByLabel("Bucket", { exact: true })).toHaveCount(0);
+      await expect(main.getByLabel("Bucket", { exact: true })).toHaveCount(0);
       await button(page, "Test connection").click();
-      await expect(page.getByRole("status").filter({ hasText: /Connected/ })).toBeVisible();
+      await expect(main.getByRole("status").filter({ hasText: /Connected/ })).toBeVisible();
       await page.goto("/settings/archway/email");
-      const service = page.getByLabel("Service", { exact: true });
+      const service = main.getByLabel("Service", { exact: true });
       await expect(service).toHaveValue("log");
       await service.selectOption("smtp");
-      await expect(page.getByLabel("Host", { exact: true })).toBeVisible();
+      await expect(main.getByLabel("Host", { exact: true })).toBeVisible();
       await button(page, "Discard").press("Enter");
       await page.reload();
       await expect(service).toHaveValue("log");
       await page.goto("/settings/archway/payment-provider");
-      await expect(page.getByRole("region", { name: "Status" })).toContainText("Off");
-      const paymentPage = page.getByLabel("Payment page", { exact: true });
+      await expect(main.getByRole("region", { name: "Active routing" })).toContainText("Off");
+      const paymentPage = main.getByLabel("Payment page", { exact: true });
       const before = await paymentPage.inputValue();
       await paymentPage.selectOption(before === "hosted" ? "elements" : "hosted");
       await button(page, "Discard").click();
       await expect(paymentPage).toHaveValue(before);
       await page.goto("/settings/archway/server-events");
-      await expect(page.getByRole("region", { name: "Destinations" }).getByText("Not connected")).toHaveCount(4);
-      await page.getByLabel("Measurement ID", { exact: true }).fill("invalid");
+      await expect(main.getByRole("region", { name: "Destinations" }).getByText("Not connected")).toHaveCount(4);
+      await main.getByLabel("Measurement ID", { exact: true }).fill("invalid");
       await button(page, "Discard").click();
       await expect(saveBar(page)).toHaveCount(0);
       await page.goto("/settings/archway/agentic");
-      await expect(page.getByRole("region", { name: "Discovery" })).toContainText("Business profile");
-      await expect(page.getByText("Not available yet", { exact: true })).toHaveCount(3);
+      await expect(main.getByRole("region", { name: "Discovery" })).toContainText("Business profile");
+      await expect(main.getByRole("region", { name: "Test payment vault" })).toContainText("Off");
+      await expect(main.getByRole("region", { name: "Agent platforms" })).toContainText("No agent platform is approved yet.");
     });
 
     test("46 migration validation, storefront filters and approvals", async ({ page }) => {
+      const main = page.getByRole("main");
       await page.goto("/settings/archway/data");
       await exactLink(page, "Import from Shopify").press("Enter");
       await expect(title(page, "Import from Shopify")).toBeVisible();
-      await page.getByRole("combobox", { name: "Source" }).selectOption("files");
-      await expect(page.getByLabel("Preview changes only")).toBeChecked();
+      await main.getByRole("combobox", { name: "Source" }).selectOption("files");
+      await expect(main.getByLabel("Preview changes only")).toBeChecked();
       await button(page, "Start import").click();
-      await expect(page.getByText(/Choose at least one Shopify export file/)).toBeVisible();
+      await expect(main.getByText(/Choose at least one Shopify export file/)).toBeVisible();
       await page.goto("/settings?section=filters");
       const defaults = button(page, "Add default filters");
       if (await defaults.count()) await defaults.click();
-      const filters = page.getByRole("region", { name: "Collection and search filters" });
+      const filters = main.getByRole("region", { name: "Collection and search filters" });
       const first = filters.getByRole("switch").first();
       await expect(first).toBeVisible();
       const previous = await first.getAttribute("aria-checked");
@@ -624,15 +647,15 @@ for (const width of [1440, 1280, 640]) {
       await expect(first).toHaveAttribute("aria-checked", previous!);
       await first.click();
       await button(page, "Save").click();
-      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      await expect(main.getByText("Saved", { exact: true })).toBeVisible();
       await page.reload();
       await expect(first).toHaveAttribute("aria-checked", previous === "true" ? "false" : "true");
       await first.click();
       await button(page, "Save").click();
-      await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      await expect(main.getByText("Saved", { exact: true })).toBeVisible();
       await page.goto("/approvals?status=pending");
       await exactLink(page, "Review").first().click();
-      const note = page.getByLabel(/^Decision note/);
+      const note = main.getByLabel(/^Decision note/);
       await note.fill("Review only");
       await expect(button(page, "Reject")).toBeEnabled();
       await page.reload();
@@ -646,7 +669,7 @@ for (const width of [1440, 1280, 640]) {
       const fx = loadFixture();
       await signIn(page, fx.keys.staff);
       await page.goto("/settings/archway/api-access");
-      await expect(page.getByTestId("owner-only-note")).toBeVisible();
+      await expect(page.getByRole("main").getByRole("region", { name: "API and agent keys" }).getByTestId("owner-only-note")).toBeVisible();
       await expect(manage).toHaveCount(0);
       await page.goto("/settings/apps/develop/new");
       await expect(page.getByRole("alert").filter({ hasText: /Only an owner can create an app/ })).toBeVisible();

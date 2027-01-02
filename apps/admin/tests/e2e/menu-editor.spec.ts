@@ -3,6 +3,8 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { ENGINE, loadFixture, SHOTS_DIR } from "./helpers";
 
+const ORIGIN = process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3751";
+
 async function createMenu(page: Page, title: string, handle: string) {
   await page.goto("/content/menus");
   await page.getByLabel("Menu title", { exact: true }).fill(title);
@@ -22,7 +24,10 @@ test.describe.configure({ timeout: 180_000 });
 
 test.beforeEach(async ({ page }) => {
   const fx = loadFixture();
-  const session = await page.request.post("/api/auth/sign-in", { data: { key: fx.keys.owner } });
+  const session = await page.request.post("/api/auth/sign-in", {
+    headers: { origin: ORIGIN },
+    data: { key: fx.keys.owner },
+  });
   expect(session.status()).toBe(200);
 });
 
@@ -131,6 +136,7 @@ test("a stale save shows the engine conflict and keeps the local edit", async ({
   await Promise.all([traversal, page.evaluate(() => history.back())]);
   await expect(page.getByRole("listitem", { name: "Customer care" })).toBeVisible();
   const concurrent = await page.request.patch(`/api/admin/menus/${menuId}`, {
+    headers: { origin: new URL(page.url()).origin },
     data: { expectedVersion: 1, title: "Customer navigation" },
   });
   expect(concurrent.status()).toBe(200);
@@ -145,22 +151,29 @@ test("a stale save shows the engine conflict and keeps the local edit", async ({
 test("a deleted destination is visible, and removing its branch requires confirmation", async ({ page }) => {
   const suffix = Date.now();
   const createdPage = await page.request.post("/api/admin/pages", {
+    headers: { origin: ORIGIN },
     data: { title: "Retired page", handle: `retired-${suffix}` },
   });
   expect(createdPage.status()).toBe(201);
   const target = await createdPage.json();
-  const createdMenu = await page.request.post("/api/admin/menus", { data: {
-    title: "Archived links", handle: `archived-${suffix}`,
-    items: [
-      { title: "About", type: "PAGE", resourceId: `gid://shopify/Page/${target.legacyId}`, items: [
-        { title: "All collections", type: "COLLECTIONS" },
-      ] },
-      { title: "Home", type: "FRONTPAGE" },
-    ],
-  } });
+  const createdMenu = await page.request.post("/api/admin/menus", {
+    headers: { origin: ORIGIN },
+    data: {
+      title: "Archived links", handle: `archived-${suffix}`,
+      items: [
+        { title: "About", type: "PAGE", resourceId: `gid://shopify/Page/${target.legacyId}`, items: [
+          { title: "All collections", type: "COLLECTIONS" },
+        ] },
+        { title: "Home", type: "FRONTPAGE" },
+      ],
+    },
+  });
   expect(createdMenu.status()).toBe(201);
   const menu = await createdMenu.json();
-  const removedPage = await page.request.delete(`/api/admin/pages/${target.id}`, { data: { expectedVersion: target.version } });
+  const removedPage = await page.request.delete(`/api/admin/pages/${target.id}`, {
+    headers: { origin: ORIGIN },
+    data: { expectedVersion: target.version },
+  });
   expect(removedPage.status()).toBe(200);
   await page.goto(`/content/menus/${menu.id}`);
   const about = page.getByRole("listitem", { name: "About", exact: true });

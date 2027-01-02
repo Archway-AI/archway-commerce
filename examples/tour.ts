@@ -5,8 +5,12 @@
 // Pass --refund (or --cleanup) with ARCHWAY_OWNER_KEY to refund the placed demo order back to DEMO-GIFT-CARD-2026 so
 // repeated automated runs do not exhaust the seeded gift card.
 // Run: node examples/tour.ts   (optional: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts [--strict] [--refund|--cleanup])
+// Compatible with Node.js 22.18+, 24 LTS, and 26 (or Node.js 22.6-22.17 with --experimental-strip-types); zero npm dependencies.
 
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const DEFAULT_API_VERSION = "2026-10";
@@ -287,6 +291,23 @@ function toMicros(amount: string): bigint {
   return BigInt(m[1]!) * MONEY_SCALE + BigInt((m[2] ?? "").padEnd(6, "0"));
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+/** Rewrites only loopback checkout origins (for example host-mapped ports inside Docker) to the reachable loopback API origin. */
+export function rewriteLoopbackRequestUrl(target: URL, apiOriginUrl: URL): URL {
+  if (
+    target.origin !== apiOriginUrl.origin &&
+    isLoopbackHost(target.hostname) &&
+    isLoopbackHost(apiOriginUrl.hostname)
+  ) {
+    return new URL(`${target.pathname}${target.search}${target.hash}`, apiOriginUrl.origin);
+  }
+  return target;
+}
+
 async function main(): Promise<void> {
   const { values: cli } = parseArgs({
     args: process.argv.slice(2),
@@ -303,6 +324,7 @@ async function main(): Promise<void> {
   const refundOrder = Boolean(cli.refund || cli.cleanup);
 
   const apiUrl = (process.env.ARCHWAY_API_URL ?? "http://127.0.0.1:4318").replace(/\/+$/, "");
+  const apiOriginUrl = new URL(apiUrl);
   const adminUrl = (process.env.ADMIN_BASE_URL ?? "http://127.0.0.1:3713").replace(/\/+$/, "");
   const storefrontToken = process.env.ARCHWAY_STOREFRONT_TOKEN ?? "prototype-not-a-secret";
   const rawAdminKey = process.env.ARCHWAY_OWNER_KEY ?? process.env.ARCHWAY_ADMIN_KEY;
@@ -502,8 +524,10 @@ async function main(): Promise<void> {
   const amountDueMicros = toMicros(cart.cost.totalAmount.amount);
   const cardDepleted = !appliedCard || toMicros(appliedCard.amountUsed.amount) <= 0n;
   const recoveryHint =
-    `To keep the card topped up on repeated runs use: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund. `
-    + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards) or reset the demo volume: docker compose down -v && ./scripts/quickstart.sh`;
+    `Pass --refund to restore the gift card balance automatically on repeated runs: ARCHWAY_OWNER_KEY='cmk_...' node examples/tour.ts --refund. `
+    + `To restore funding now, issue a gift card in Merchant Admin (${adminUrl}/gift-cards), or reset the demo volume: `
+    + `docker compose -f docker-compose.prebuilt.yml down -v && ./scripts/quickstart.sh --prebuilt `
+    + `(source build: docker compose down -v && ./scripts/quickstart.sh)`;
   if (cardDepleted && amountDueMicros !== 0n) {
     throw new Error(
       `Checkout cannot complete with $0 due: ${DEMO_GIFT_CARD_CODE} is depleted or not seeded and ${formatMoney(cart.cost.totalAmount)} remains due. ${recoveryHint}`,
@@ -520,8 +544,9 @@ async function main(): Promise<void> {
     );
   }
 
-  const checkoutOrigin = new URL(cart.checkoutUrl).origin;
-  const reviewRes = await fetch(cart.checkoutUrl, {
+  const checkoutUrl = new URL(cart.checkoutUrl);
+  const checkoutOrigin = checkoutUrl.origin;
+  const reviewRes = await fetch(rewriteLoopbackRequestUrl(checkoutUrl, apiOriginUrl), {
     method: "GET",
     redirect: "manual",
     headers: { accept: "text/html" },
@@ -549,7 +574,7 @@ async function main(): Promise<void> {
     throw new Error(`Refusing to submit review confirmation form to cross-origin URL ${actionUrl.origin} (expected ${checkoutOrigin})`);
   }
 
-  const confirmRes = await fetch(actionUrl.toString(), {
+  const confirmRes = await fetch(rewriteLoopbackRequestUrl(actionUrl, apiOriginUrl), {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -579,7 +604,9 @@ async function main(): Promise<void> {
   }
 
   const thanksUrl = target.toString();
-  const thanksRes = await fetch(thanksUrl, { headers: { accept: "text/html" } });
+  const thanksRes = await fetch(rewriteLoopbackRequestUrl(target, apiOriginUrl), {
+    headers: { accept: "text/html" },
+  });
   if (!thanksRes.ok) {
     throw new Error(`Order thank-you page answered HTTP ${thanksRes.status}`);
   }
@@ -684,9 +711,27 @@ async function main(): Promise<void> {
   }
 }
 
-try {
-  await main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+function isDirectEntry(): boolean {
+  const meta = import.meta as ImportMeta & { main?: boolean };
+  if (typeof meta.main === "boolean") return meta.main;
+  const url = import.meta.url;
+  if (!url || !url.startsWith("file:") || url.endsWith("/[stdin]") || url.endsWith("/[eval1]")) {
+    return true;
+  }
+  const entry = process.argv[1];
+  if (!entry) return true;
+  try {
+    return realpathSync(resolve(entry)) === realpathSync(fileURLToPath(url));
+  } catch {
+    return resolve(entry) === fileURLToPath(url);
+  }
+}
+
+if (isDirectEntry()) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

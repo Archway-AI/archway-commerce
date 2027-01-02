@@ -7,6 +7,7 @@ import type { Socket } from "node:net";
 import { afterEach, describe, test } from "node:test";
 import { createTransport } from "nodemailer";
 import { setLogSink } from "../ops/log.ts";
+import { emailDepsFromEnv, normalizeSmtpSecurity } from "./config.ts";
 import { EmailSendError, logTransport, maskAddress, resendTransport, smtpTransport } from "./transport.ts";
 import type { EmailMessage } from "./transport.ts";
 
@@ -188,5 +189,44 @@ describe("email transports", () => {
     assert.ok(!lines[0].includes("ada@example.com") && !lines[0].includes("Thanks, Ada"));
     assert.equal(maskAddress("a@b.co"), "a***@b.co");
     assert.equal(maskAddress("nonsense"), "***");
+  });
+
+  test("smtp config normalizes boolean SMTP_SECURE values (true -> tls, false -> starttls) and rejects invalid values", () => {
+    assert.equal(normalizeSmtpSecurity(undefined), "starttls");
+    assert.equal(normalizeSmtpSecurity(""), "starttls");
+    assert.equal(normalizeSmtpSecurity("   "), "starttls");
+    assert.equal(normalizeSmtpSecurity("starttls"), "starttls");
+    assert.equal(normalizeSmtpSecurity("STARTTLS"), "starttls");
+    assert.equal(normalizeSmtpSecurity("false"), "starttls");
+    assert.equal(normalizeSmtpSecurity("FALSE"), "starttls");
+    assert.equal(normalizeSmtpSecurity(" False "), "starttls");
+    assert.equal(normalizeSmtpSecurity("tls"), "tls");
+    assert.equal(normalizeSmtpSecurity("TLS"), "tls");
+    assert.equal(normalizeSmtpSecurity("true"), "tls");
+    assert.equal(normalizeSmtpSecurity("TRUE"), "tls");
+    assert.equal(normalizeSmtpSecurity(" True "), "tls");
+
+    for (const invalid of ["ssl", "none", "1", "0", "yes", "bogus"]) {
+      assert.equal(normalizeSmtpSecurity(invalid), null, invalid);
+      const deps = emailDepsFromEnv({
+        EMAIL_PROVIDER: "smtp",
+        EMAIL_FROM: "orders@shop.example",
+        SMTP_HOST: "smtp.shop.example",
+        SMTP_SECURITY: invalid,
+      });
+      assert.equal(deps.transport, undefined, invalid);
+      assert.equal(deps.problem, "SMTP_SECURITY must be starttls or tls", invalid);
+    }
+
+    for (const valid of ["true", "TRUE", "false", "FALSE", "tls", "starttls", ""]) {
+      const deps = emailDepsFromEnv({
+        EMAIL_PROVIDER: "smtp",
+        EMAIL_FROM: "orders@shop.example",
+        SMTP_HOST: "smtp.shop.example",
+        SMTP_SECURITY: valid,
+      });
+      assert.equal(deps.problem, undefined, valid);
+      assert.equal(deps.transport?.name, "smtp", valid);
+    }
   });
 });
