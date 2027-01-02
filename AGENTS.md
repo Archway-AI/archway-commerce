@@ -33,3 +33,7 @@ pnpm --filter @archway-ai/commerce-admin test
 ## Test doubles
 
 Match each external SDK or webhook's wire contract and call order in every state. `FakeStripe` must reject `updateShippingAddress()` while the page has a mounted Address Element. App block provider doubles must send signed, timestamped headers.
+
+## Design
+
+[DESIGN.md](DESIGN.md) says how Commerce uses the shared Archway frame, sign-in and design rules. Read it before you change a screen.
