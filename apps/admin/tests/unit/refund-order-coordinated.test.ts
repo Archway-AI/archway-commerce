@@ -1616,4 +1616,302 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
     expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-pending_provider")).toBe(true);
     expect(elements(tree).some((el) => el.props["data-testid"] === "server-recovery-item-settled")).toBe(false);
   });
+
+  it.each([
+    { label: "2-leg WITH refundPlans", totalLegs: 2, withPlans: true },
+    { label: "2-leg WITHOUT refundPlans", totalLegs: 2, withPlans: false },
+    { label: "18-leg WITH refundPlans", totalLegs: 18, withPlans: true },
+    { label: "18-leg WITHOUT refundPlans", totalLegs: 18, withPlans: false },
+  ])(
+    "P1-13: $label canonicalizes local->provider ID transitions across check, full reload, and dispatches Step 2 exactly once",
+    async ({ totalLegs, withPlans }) => {
+      const dialog = await selectBothLegsAndOpenConfirm();
+      const requestId = `apr-ui-p113-${totalLegs}-${withPlans ? "plan" : "noplan"}`;
+
+      api.calls.length = 0;
+      api.handler = (path, init) => {
+        if (path === "/orders/ord-1/refunds") {
+          return {
+            ok: true,
+            status: 202,
+            pending: { requestId, reason: "Requires approval", level: 1 },
+            error: null,
+            requestId,
+            data: { status: "pending_approval", requestId, reason: "Requires approval", level: 1 },
+          };
+        }
+        return defaultHandler(path, init);
+      };
+      await (dialog.onConfirm as () => Promise<void>)();
+      await settle();
+
+      const returnKey = api.calls[0]!.idempotencyKey!;
+      const baseKey = returnKey.slice(0, -":return".length);
+      const localIds = Array.from({ length: totalLegs }, (_, idx) =>
+        idx === 0 ? requestId : derivedRefundLegId(requestId, idx),
+      );
+      const providerIds = Array.from({ length: totalLegs }, (_, idx) => `re_ui_p113_${totalLegs}_${idx + 1}`);
+      const halfCount = Math.max(1, Math.floor(totalLegs / 2));
+
+      const localPlans = withPlans
+        ? [
+            {
+              requestId,
+              refundIds: localIds,
+              legs: localIds.map((id) => ({
+                refundId: id,
+                provider: "stripe",
+                status: "pending",
+                amountMinor: "100",
+              })),
+            },
+          ]
+        : [];
+      const executedApproval = (withProviderDetail: boolean) => ({
+        id: requestId,
+        action: "cm.payment.refund",
+        status: "executed" as const,
+        reason: "Requires approval",
+        params: { idOrNumber: "ord-1", amountMinor: 2500 },
+        outcome: {
+          ok: true as const,
+          ...(withProviderDetail
+            ? {
+                detail: {
+                  status: 201,
+                  body: {
+                    refund: { id: providerIds[0], status: "pending" },
+                    refundIds: providerIds,
+                    legs: providerIds.map((id, idx) => ({
+                      refundId: id,
+                      provider: "stripe",
+                      status: idx < halfCount ? "succeeded" : "pending",
+                      amountMinor: "100",
+                    })),
+                  },
+                },
+              }
+            : {}),
+          summary: {
+            httpStatus: 201,
+            resourceKind: "refund",
+            hasResourceId: true,
+            status: "pending",
+            refundLegCount: totalLegs,
+            pendingLegCount: totalLegs - halfCount,
+            failedLegCount: 0,
+          },
+        },
+      });
+
+      // Check #1: all legs exist with local IDs only, status="pending".
+      const localPendingRows = localIds.map((id) => ({
+        id,
+        stripeRefundId: null,
+        providerRefundId: null,
+        status: "pending",
+        amountMinor: "100",
+      }));
+      api.calls.length = 0;
+      api.handler = (path, init) => {
+        if (path === `/approvals/${requestId}` && init?.method === "GET") {
+          return { ok: true, status: 200, pending: null, error: null, requestId: null, data: { approval: executedApproval(false) } };
+        }
+        if (path === "/orders/ord-1" && init?.method === "GET") {
+          return {
+            ok: true,
+            status: 200,
+            pending: null,
+            error: null,
+            requestId: null,
+            data: { refunds: localPendingRows, paymentTransactions: [], ...(withPlans ? { refundPlans: localPlans } : {}) },
+          };
+        }
+        return defaultHandler(path, init);
+      };
+
+      let tree = renderPartial();
+      await (one(tree, (el) => el.props["data-testid"] === "check-pending-approval", "check #1").onClick as () => Promise<void>)();
+      await settle();
+
+      expect(api.calls.filter((c) => c.method === "POST")).toEqual([]);
+      expect(loadCoordinatedRefundIntent("ord-1")?.outcome.receipts[0]?.expectedLegCount).toBe(totalLegs);
+      expect(loadCoordinatedRefundIntent("ord-1")?.outcome.receipts[0]?.summaryExpectedLegCount).toBe(totalLegs);
+
+      // Check #2: first half of legs acquire provider IDs and succeed; second half still local + pending.
+      const partiallyTransitionedRows = localIds.map((id, idx) => ({
+        id,
+        stripeRefundId: idx < halfCount ? providerIds[idx]! : null,
+        providerRefundId: null,
+        status: idx < halfCount ? "succeeded" : "pending",
+        amountMinor: "100",
+      }));
+      api.calls.length = 0;
+      api.handler = (path, init) => {
+        if (path === `/approvals/${requestId}` && init?.method === "GET") {
+          return { ok: true, status: 200, pending: null, error: null, requestId: null, data: { approval: executedApproval(!withPlans) } };
+        }
+        if (path === "/orders/ord-1" && init?.method === "GET") {
+          return {
+            ok: true,
+            status: 200,
+            pending: null,
+            error: null,
+            requestId: null,
+            data: { refunds: partiallyTransitionedRows, paymentTransactions: [], ...(withPlans ? { refundPlans: localPlans } : {}) },
+          };
+        }
+        return defaultHandler(path, init);
+      };
+      tree = renderPartial();
+      await (one(tree, (el) => el.props["data-testid"] === "check-pending-refund", "check #2").onClick as () => Promise<void>)();
+      await settle();
+
+      expect(api.calls.filter((c) => c.method === "POST")).toEqual([]);
+      expect(loadCoordinatedRefundIntent("ord-1")?.outcome.receipts[0]?.summaryExpectedLegCount).toBe(totalLegs);
+      if (withPlans) {
+        expect(loadCoordinatedRefundIntent("ord-1")?.outcome.receipts[0]?.expectedLegCount).toBe(totalLegs);
+      }
+
+      // Full browser reload once ALL totalLegs rows have transitioned to provider IDs and succeeded!
+      const allSettledRows = localIds.map((id, idx) => ({
+        id,
+        stripeRefundId: idx % 2 === 0 ? providerIds[idx]! : null,
+        providerRefundId: idx % 2 === 1 ? providerIds[idx]! : null,
+        status: "succeeded",
+        amountMinor: "100",
+      }));
+      hooks.reset();
+      api.calls.length = 0;
+      tree = renderPartial(allSettledRows, [], localPlans);
+      hooks.runEffects();
+      await settle();
+      tree = renderPartial(allSettledRows, [], localPlans);
+
+      const reloadedReturnRow = elements(tree).find((el) => el.props["data-testid"] === "refund-leg-receipt-return");
+      expect(elements(reloadedReturnRow).filter((el) => el.type === StatusBadge).map((el) => el.props.label)[0]).toBe("Settled");
+      expect(loadCoordinatedRefundIntent("ord-1")?.outcome.receipts[0]?.expectedLegCount).toBe(totalLegs);
+
+      // Continue Step 2 after reload -> executes EXACTLY ONE Step 2 POST with preserved <baseKey>:cancel key!
+      api.calls.length = 0;
+      api.handler = (path, init) => {
+        if (path === "/orders/ord-1/refunds") {
+          return {
+            ok: true,
+            status: 201,
+            pending: null,
+            error: null,
+            requestId: "req-step2-p113-ui",
+            data: { refund: { id: "rf_step2_p113_ui", status: "succeeded", amountMinor: 5000, currency: "USD" } },
+          };
+        }
+        return defaultHandler(path, init);
+      };
+      await (one(tree, (el) => el.props["data-testid"] === "retry-second-leg", "continue step 2").onClick as () => Promise<void>)();
+      await settle();
+
+      expect(api.calls.filter((c) => c.method === "POST").map((c) => c.idempotencyKey)).toEqual([`${baseKey}:cancel`]);
+      expect(storage.items.has(coordinatedRefundIntentStorageKey("ord-1"))).toBe(false);
+      expect(nav.push).toHaveBeenCalledWith("/orders/ord-1");
+    },
+  );
+
+  it("P1-13: reloading an already-serialized sessionStorage receipt containing both a local ID and its provider alias converges cleanly and dispatches Step 2 once", async () => {
+    const requestId = "apr-ui-inflated-alias";
+    const leg2Local = derivedRefundLegId(requestId, 1);
+    const baseKey = "ui-refund-ord-1-alias-inflated";
+    storage.setItem(
+      coordinatedRefundIntentStorageKey("ord-1"),
+      JSON.stringify({
+        version: 1,
+        orderId: "ord-1",
+        baseKey,
+        fingerprint: "fp-alias-inflated",
+        requests: [
+          {
+            legId: "return",
+            label: "Step 1: Return fulfilled items",
+            idempotencyKey: `${baseKey}:return`,
+            amountMinor: 2500,
+            body: { transactions: [{ gateway: "stripe", amountMinor: 2500 }], notify: true },
+          },
+          {
+            legId: "cancel",
+            label: "Step 2: Cancel unfulfilled items",
+            idempotencyKey: `${baseKey}:cancel`,
+            amountMinor: 5000,
+            body: { transactions: [{ gateway: "stripe", amountMinor: 5000 }], notify: true },
+          },
+        ],
+        outcome: {
+          status: "pending_provider",
+          baseKey,
+          receipts: [
+            {
+              legId: "return",
+              label: "Step 1: Return fulfilled items",
+              idempotencyKey: `${baseKey}:return`,
+              status: "pending_provider",
+              providerStatus: "awaiting_order_record",
+              refundId: requestId,
+              refundIds: [requestId, "re_inflated_1", leg2Local],
+              expectedLegCount: 3,
+              requestId,
+              approvalStatus: "executed",
+              approvalTerminal: false,
+              amountMinor: 2500,
+              error: "Pending at provider",
+              replacementCard: null,
+            },
+            {
+              legId: "cancel",
+              label: "Step 2: Cancel unfulfilled items",
+              idempotencyKey: `${baseKey}:cancel`,
+              status: "pending",
+              providerStatus: null,
+              refundId: null,
+              requestId: null,
+              amountMinor: 5000,
+              error: null,
+              replacementCard: null,
+            },
+          ],
+        },
+        savedAt: Date.now(),
+      }),
+    );
+
+    const settledRows = [
+      { id: requestId, stripeRefundId: "re_inflated_1", status: "succeeded", amountMinor: "1500" },
+      { id: leg2Local, providerRefundId: "bt_inflated_2", status: "succeeded", amountMinor: "1000" },
+    ];
+    let tree = renderPartial(settledRows);
+    hooks.runEffects();
+    await settle();
+    tree = renderPartial(settledRows);
+
+    const returnRow = elements(tree).find((el) => el.props["data-testid"] === "refund-leg-receipt-return");
+    expect(elements(returnRow).filter((el) => el.type === StatusBadge).map((el) => el.props.label)[0]).toBe("Settled");
+    expect(loadCoordinatedRefundIntent("ord-1")?.outcome.receipts[0]?.expectedLegCount).toBe(2);
+
+    api.calls.length = 0;
+    api.handler = (path, init) => {
+      if (path === "/orders/ord-1/refunds") {
+        return {
+          ok: true,
+          status: 201,
+          pending: null,
+          error: null,
+          requestId: "req-step2-healed",
+          data: { refund: { id: "rf_step2_healed", status: "succeeded", amountMinor: 5000, currency: "USD" } },
+        };
+      }
+      return defaultHandler(path, init);
+    };
+    await (one(tree, (el) => el.props["data-testid"] === "retry-second-leg", "continue step 2 after alias heal").onClick as () => Promise<void>)();
+    await settle();
+
+    expect(api.calls.filter((c) => c.method === "POST").map((c) => c.idempotencyKey)).toEqual([`${baseKey}:cancel`]);
+    expect(nav.push).toHaveBeenCalledWith("/orders/ord-1");
+  });
 });
