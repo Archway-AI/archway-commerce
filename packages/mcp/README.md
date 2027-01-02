@@ -1,24 +1,27 @@
 # @archway-ai/mcp
 
-`@archway-ai/mcp` is optional companion tooling in this workspace, licensed under Apache-2.0 and kept workspace-private. You do not need it to run the core Archway Commerce engine or merchant admin.
+`@archway-ai/mcp` is optional companion tooling in this workspace, licensed under Apache-2.0 and kept workspace-private until published to npm. You do not need it to run the core Archway Commerce engine or merchant admin.
 
-The server lets an AI agent operate a single Archway Commerce shop under that shop's governance policy over stdio or Streamable HTTP. At startup it reads the engine's operator manifest (`GET /admin/v1/orgs/{orgId}/manifest/operator`) and generates one MCP tool for every governed action.
+The server lets an AI agent operate a single Archway Commerce shop under that shop's governance policy over **stdio** or **Streamable HTTP**. At startup it reads the engine's operator manifest (`GET /admin/v1/orgs/{orgId}/manifest/operator`) and generates one MCP tool for every governed action.
 
 The server calls the engine's Admin API with an agent key (`cmk_...`). It never connects to PostgreSQL directly and never holds a staff key or shared admin token.
 
 ## Quick start
 
-1. Create the person the agent acts for, then the agent key. Run both from the repository root with database access. Each `create` prints the key's `id` and its one-time `key`. Pass the person's `id` to the second command. Give only the agent key to the MCP process.
+1. Create the person the agent acts for, then the agent key. Run both from the repository root with database access. Each `create` prints the key's `id` and its one-time `key`. Export the person's `id` as `ARCHWAY_PERSON_KEY_ID` before running the second command, then export the returned agent key as `ARCHWAY_AGENT_KEY`. Give only the agent key to the MCP process.
 
    ```sh
+   export ARCHWAY_ORG_ID="00000000-0000-4000-8000-000000000001"
    node --env-file=.env scripts/gov-keys.ts create --org "$ARCHWAY_ORG_ID" --kind person --role owner --display "Store Owner"
-   node --env-file=.env scripts/gov-keys.ts create --org "$ARCHWAY_ORG_ID" --kind agent --on-behalf-of <person key id> --display "Shop agent" --expires-in-days 30
+   export ARCHWAY_PERSON_KEY_ID="00000000-0000-4000-8000-000000000010"
+   node --env-file=.env scripts/gov-keys.ts create --org "$ARCHWAY_ORG_ID" --kind agent --on-behalf-of "$ARCHWAY_PERSON_KEY_ID" --display "Shop agent" --expires-in-days 30
+   export ARCHWAY_AGENT_KEY="cmk_replace_with_your_agent_key"
    ```
 
 2. Check the configuration. `--check` reads the operator manifest with the agent key, prints the tool count and the active toolsets, and exits `0`.
 
    ```sh
-   ARCHWAY_API_URL=http://127.0.0.1:4318 ARCHWAY_ORG_ID=<org-uuid> ARCHWAY_AGENT_KEY=<cmk_...> \
+   ARCHWAY_API_URL="http://127.0.0.1:4318" ARCHWAY_ORG_ID="$ARCHWAY_ORG_ID" ARCHWAY_AGENT_KEY="$ARCHWAY_AGENT_KEY" \
      node packages/mcp/src/cli.ts --check --toolsets core
    ```
 
@@ -43,10 +46,22 @@ Combine toolsets with commas (`--toolsets catalog,orders`). Add `--read-only` to
 ## Command line
 
 ```text
-archway-commerce-mcp [--toolsets <csv>] [--read-only] [--http] [--port <1-65535>] [--host <address>] [--check] [-v|--version] [-h|--help]
+archway-commerce-mcp [--toolsets CSV] [--read-only] [--http] [--port 1-65535] [--host ADDRESS] [--check] [-v|--version] [-h|--help]
 ```
 
-The server uses stdio by default. `--http` serves Streamable HTTP at `POST /mcp`. An unknown option, a port outside `1..65535` or an unknown toolset exits with status `2`.
+The server uses **stdio** by default. Pass `--http` to serve **Streamable HTTP** at `POST /mcp` (default `http://127.0.0.1:4715/mcp`) and `GET /health`. An unknown option, a port outside `1..65535`, or an unknown toolset exits with status `2`.
+
+## Transports: stdio vs Streamable HTTP
+
+- **stdio (default).** The MCP client spawns `node /path/to/archway-commerce/packages/mcp/src/cli.ts` (or compiled `dist/cli.js` / `archway-commerce-mcp`) and communicates over stdin/stdout while diagnostics go to stderr. Best for local single-user sessions inside a checkout.
+- **Streamable HTTP (`--http`).** Exposes stateless `POST /mcp` and `GET /health` on `http://127.0.0.1:4715/mcp` by default (customizable with `--host` and `--port`, or `ARCHWAY_MCP_HOST` and `ARCHWAY_MCP_PORT`). Ideal for connecting MCP clients without cloning the repository on the client machine, or for running MCP Inspector. When listening beyond loopback (`127.0.0.1`, `localhost`, `[::1]`), `ARCHWAY_MCP_TOKEN` is required as a `Bearer` token and TLS must be terminated in front of the listener.
+
+You can generate ready-to-paste configs for either transport with the CLI:
+
+```sh
+archway mcp config --transport stdio --client all
+archway mcp config --transport http --client all
+```
 
 ## Environment variables
 
@@ -72,7 +87,9 @@ The tool takes no arguments and returns proposed settings, review counts, skippe
 
 Install workspace dependencies from the repository root with Node 26 and pnpm (`pnpm install --frozen-lockfile`). Replace `/path/to/archway-commerce` with your checkout's absolute path. Ready-to-copy files are in [`examples/mcp`](../../examples/mcp).
 
-### Claude Desktop
+> **Note:** Claude Code expands `$ARCHWAY_AGENT_KEY` from your shell, but Cursor and Claude Desktop JSON configs do **not** expand shell variables — replace `"cmk_replace_with_your_agent_key"` in JSON files with your literal `cmk_...` key.
+
+### Claude Desktop (stdio)
 
 Add the server to `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`).
 
@@ -84,17 +101,19 @@ Add the server to `claude_desktop_config.json` (macOS: `~/Library/Application Su
       "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
       "env": {
         "ARCHWAY_API_URL": "http://127.0.0.1:4318",
-        "ARCHWAY_ORG_ID": "<org-uuid>",
-        "ARCHWAY_AGENT_KEY": "<cmk_...>"
+        "ARCHWAY_ORG_ID": "00000000-0000-4000-8000-000000000001",
+        "ARCHWAY_AGENT_KEY": "cmk_replace_with_your_agent_key"
       }
     }
   }
 }
 ```
 
-### Cursor
+### Cursor (stdio or Streamable HTTP)
 
 Add the server to `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`. Keep `--toolsets core`: Cursor slows down and drops tools above about 80.
+
+Stdio config:
 
 ```json
 {
@@ -104,9 +123,22 @@ Add the server to `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`. Keep
       "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
       "env": {
         "ARCHWAY_API_URL": "http://127.0.0.1:4318",
-        "ARCHWAY_ORG_ID": "<org-uuid>",
-        "ARCHWAY_AGENT_KEY": "<cmk_...>"
+        "ARCHWAY_ORG_ID": "00000000-0000-4000-8000-000000000001",
+        "ARCHWAY_AGENT_KEY": "cmk_replace_with_your_agent_key"
       }
+    }
+  }
+}
+```
+
+Streamable HTTP config (no local repo clone required on the client):
+
+```json
+{
+  "mcpServers": {
+    "archway-commerce": {
+      "type": "http",
+      "url": "http://127.0.0.1:4715/mcp"
     }
   }
 }
@@ -114,12 +146,20 @@ Add the server to `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`. Keep
 
 ### Claude Code
 
+Stdio mode:
+
 ```sh
 claude mcp add archway-commerce \
   --env ARCHWAY_API_URL=http://127.0.0.1:4318 \
-  --env ARCHWAY_ORG_ID=<org-uuid> \
-  --env ARCHWAY_AGENT_KEY=<cmk_...> \
+  --env ARCHWAY_ORG_ID="00000000-0000-4000-8000-000000000001" \
+  --env "ARCHWAY_AGENT_KEY=$ARCHWAY_AGENT_KEY" \
   -- node /path/to/archway-commerce/packages/mcp/src/cli.ts --toolsets core
+```
+
+Streamable HTTP mode:
+
+```sh
+claude mcp add --transport http archway-commerce http://127.0.0.1:4715/mcp
 ```
 
 ### VS Code
@@ -136,7 +176,7 @@ Add the server to `.vscode/mcp.json`. VS Code prompts for the agent key once and
       "args": ["/path/to/archway-commerce/packages/mcp/src/cli.ts", "--toolsets", "core"],
       "env": {
         "ARCHWAY_API_URL": "http://127.0.0.1:4318",
-        "ARCHWAY_ORG_ID": "<org-uuid>",
+        "ARCHWAY_ORG_ID": "00000000-0000-4000-8000-000000000001",
         "ARCHWAY_AGENT_KEY": "${input:archway-agent-key}"
       }
     }
@@ -149,7 +189,7 @@ Add the server to `.vscode/mcp.json`. VS Code prompts for the agent key once and
 Pass `--http` to expose `POST /mcp` (stateless per request) and `GET /health`. The server answers `OPTIONS /mcp` preflights and sends CORS headers to browser origins on its allowed host names, so MCP Inspector can connect directly.
 
 ```sh
-ARCHWAY_API_URL=http://127.0.0.1:4318 ARCHWAY_ORG_ID=<org-uuid> ARCHWAY_AGENT_KEY=<cmk_...> \
+ARCHWAY_API_URL="http://127.0.0.1:4318" ARCHWAY_ORG_ID="$ARCHWAY_ORG_ID" ARCHWAY_AGENT_KEY="$ARCHWAY_AGENT_KEY" \
   node packages/mcp/src/cli.ts --http --port 4715 --toolsets core
 npx @modelcontextprotocol/inspector
 ```
@@ -164,13 +204,34 @@ In Inspector, choose the **Streamable HTTP** transport and the URL `http://127.0
 
 ## Write outcomes and limits
 
-Every write returns one of five statuses. Responses from the engine include the receipt ID when a governance request was recorded.
+Every write tool returns a JSON envelope with an explicit `outcome` field (see `classifyWriteAnswer` in `packages/mcp/src/tools.ts`). Engine responses also include `receipt` (`requestId` and `link`) whenever a governance request was recorded.
 
-- `applied`. The action ran under level 2 or 3 policy, and `result` contains the engine response.
-- `pending_approval`. A person must approve the request before anything changes. Poll `commerce_approval_status` with the returned ID until it reaches `executed`, `rejected`, `failed`, or `expired`.
-- `refused`. The engine rejected the call, and `error` returns its response body unchanged.
-- `invalid_input`. Local schema validation failed, so no request reached the engine.
-- `engine_unreachable`. The engine did not answer in `ARCHWAY_TIMEOUT_MS`, or the connection failed. On a write, the answer repeats `idempotencyKey` and says to retry with it.
+| Outcome | `isError` | Meaning and next action |
+| --- | --- | --- |
+| `applied` | `false` | The action executed and returned positive completion proof / a verified success payload (`result` contains the engine response). |
+| `pending_approval` | `false` | A person must approve the request before anything changes (`status: "pending_approval"`). Poll `commerce_approval_status` with `approval.id` until it settles. |
+| `needs_approval` | `false` | The engine returned `status: "needs_approval"` or an explicit `approvalId` requiring approval before execution. Poll `commerce_approval_status` and retain the same `idempotencyKey`. |
+| `pending` | `false` | The engine accepted the write (`HTTP 202` or an in-flight/non-terminal payload such as `processing`, `reconciling`, `ownership_bound_pending`, `provider_pending`, `local_settlement_pending`, `checkout_release_pending`, or `resolved: false`), so settlement is not yet complete. Poll status (or `commerce_approval_status` if a receipt ID is present) and reuse the same `idempotencyKey` on any retry. |
+| `uncertain` | `true` | The outcome could not be verified safely: `HTTP 5xx`/`408`, an interrupted response stream, empty/malformed JSON, `HTTP 409` conflict codes (`in_progress`, `executed_by_base`, `idempotency_conflict`), contradictory reconciliation wire responses, inconsistent refund legs, or a `2xx` body missing positive completion proof. Repeats `idempotencyKey` (and `receipt` when present): inspect status or retry with the **same** `idempotencyKey` and never mint a new key for the same intent. |
+| `refused` | `true` | The engine rejected the call (non-`2xx` client error other than uncertain `408`/`409` conflicts, or an application-level failure such as `ok: false`, `error`/`errors`/`userErrors`, `failed`, `declined`, `denied`, `rejected`, or `provider_failed`). The engine's response body is returned in `error`. |
+| `invalid_input` | `true` | Local JSON Schema, UUID, path-parameter, or `idempotencyKey` validation failed (`sent: false`), so no HTTP request left the process. |
+| `engine_unreachable` | `true` | The engine did not answer within `ARCHWAY_TIMEOUT_MS`, or the transport connection failed before receiving a response. Repeats `idempotencyKey` so callers can retry safely with the same key. |
+
+### Approval polling outcomes (`commerce_approval_status`)
+
+When polling a pending request with `commerce_approval_status`, `status` reflects the raw governance record (`pending`, `approved`, `rejected`, `executed`, `failed`, `expired`, `outcome_unknown`), while `outcome` normalizes what the agent should act on:
+
+- `pending_approval` when `status` is `pending`
+- `applied`, `pending`, `refused`, or `uncertain` when `status` is `executed` (re-classified against positive completion proof and reconciliation wire invariants so partial or pending settlement never falsely reports `applied`)
+- `uncertain` when `status` is `outcome_unknown`
+- `approved`, `rejected`, `failed`, or `expired` for the remaining approval states
+
+## Standalone vs Archway Estate (Base) governance
+
+`@archway-ai/mcp` connects to the Commerce engine's Admin API the same way regardless of how the engine evaluates governance, while surfacing mode-specific responses clearly:
+
+- **Standalone mode (default, `ARCHWAY_GOVERNANCE=standalone` on the engine).** The Commerce engine evaluates shop policy locally in PostgreSQL. Money-moving tools send `X-Archway-Approval: required` and hold the request for human approval (`outcome: "pending_approval"`) regardless of policy level.
+- **Archway Estate / Base governance mode (`ARCHWAY_GOVERNANCE=base` on the engine).** Commerce delegates governance decisions over HTTP to an Archway Base service (see [`docs/RUNBOOK.md`](../../docs/RUNBOOK.md) for engine Base endpoint and key configuration). Non-money writes execute after Base approval and report back to Base; money-moving actions such as refunds are delegated to Base and answer HTTP 409 `executed_by_base` (which `@archway-ai/mcp` reports as `outcome: "uncertain"` with `error.error = "executed_by_base"`, preserving `idempotencyKey` and `receipt` so the agent inspects Base/approval state instead of retrying blindly). If Base is unreachable, the engine returns HTTP 503 `decider_unavailable` with no silent fallback to standalone rules. Configure Base policy to require human approval for money-moving actions, or the engine refuses with HTTP 409 `approval_hold_unavailable`.
 
 ## Retry-safe writes
 
@@ -178,23 +239,21 @@ Every write tool is a governed action that moves money or changes shop state: re
 
 - Make one key per intent, before the first attempt, for example `refund-order-1042-damaged`. Keep it with the task, not the attempt.
 - The server forwards the key verbatim as the `idempotency-key` header and never generates or changes one.
-- A timeout is ambiguous. The engine may have recorded the action or proposal before the answer was lost. Retry the same call with the same `idempotencyKey`. The engine answers with the first result, the same receipt or pending approval, instead of acting twice.
+- A timeout or `uncertain` response is ambiguous. The engine may have recorded the action or proposal before the answer was lost. Retry the same call with the same `idempotencyKey`. The engine answers with the first result, the same receipt or pending approval, instead of acting twice.
 - A new key is a new intent. Use one only when you mean a second, separate action.
 
-Existing callers that already pass `idempotencyKey` are unchanged. Callers that relied on omitting it must now pass one.
+Agent keys obey the shop's governance boundaries:
 
-Agent keys obey the shop's governance boundaries.
-
-- Money-moving tools send `X-Archway-Approval: required`. In standalone mode the engine holds the request for human approval regardless of policy level. In Base mode, configure Base policy to require human approval for refunds, or the engine refuses the request with HTTP 409 `approval_hold_unavailable`.
 - An agent cannot approve requests, create or read keys, or bypass governed actions.
 - The server never prints `ARCHWAY_AGENT_KEY` to results, logs, or stderr.
 
-## Test and lint
+## Build, test, and lint
 
-Run checks from the repository root. The test suite starts a real engine against a temporary PostgreSQL database and tests both stdio and HTTP transports.
+Run checks from the repository root. `build` emits standalone ESM JavaScript and `.d.ts` declarations into `packages/mcp/dist/` (with zero outside-package runtime imports) and marks `dist/cli.js` executable. The full test suite also starts a real engine against a temporary PostgreSQL database and tests both stdio and Streamable HTTP transports.
 
 ```sh
+pnpm --filter @archway-ai/mcp build
 pnpm --filter @archway-ai/mcp typecheck
 pnpm --filter @archway-ai/mcp lint
-DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/commerce_dev pnpm --filter @archway-ai/mcp test
+DATABASE_URL="postgres://postgres:dev@127.0.0.1:5432/commerce_dev" pnpm --filter @archway-ai/mcp test
 ```

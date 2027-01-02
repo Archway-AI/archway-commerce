@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseReconciliationResolveResponse } from "./reconciliation.ts";
+import { formatReconciliationAmount, formatReconciliationList, parseReconciliationResolveResponse } from "./reconciliation.ts";
 
 function resolvedPayload(overrides: Record<string, unknown>) {
   return {
@@ -286,5 +286,44 @@ describe("CLI reconciliation canonical positive allowlist (P1-10)", () => {
         );
       }
     }
+  });
+});
+
+describe("reconciliation human-readable currency formatting", () => {
+  test("formats 2-decimal, 0-decimal, and 3-decimal currencies in major and minor units without float precision loss", () => {
+    assert.equal(formatReconciliationAmount(2750, "CAD"), "27.50 CAD (2750 minor)");
+    assert.equal(formatReconciliationAmount("2750", "cad"), "27.50 CAD (2750 minor)");
+    assert.equal(formatReconciliationAmount(5, "USD"), "0.05 USD (5 minor)");
+    assert.equal(formatReconciliationAmount(0, "EUR"), "0.00 EUR (0 minor)");
+    assert.equal(formatReconciliationAmount(-2750, "CAD"), "-27.50 CAD (-2750 minor)");
+    assert.equal(formatReconciliationAmount(500, "JPY"), "500 JPY (500 minor)");
+    assert.equal(formatReconciliationAmount("12000", "KRW"), "12000 KRW (12000 minor)");
+    assert.equal(formatReconciliationAmount(1250, "KWD"), "1.250 KWD (1250 minor)");
+    assert.equal(formatReconciliationAmount("50", "BHD"), "0.050 BHD (50 minor)");
+    assert.equal(formatReconciliationAmount("900719925474099301", "USD"), "9007199254740993.01 USD (900719925474099301 minor)");
+    assert.equal(formatReconciliationAmount("2750", null), "2750 minor");
+    assert.equal(formatReconciliationAmount(null, "USD"), null);
+  });
+
+  test("formatReconciliationList renders major + minor amounts on operations and candidates", () => {
+    const text = formatReconciliationList({
+      items: [
+        {
+          operationId: "op_cad",
+          provider: "stripe",
+          kind: "refund",
+          state: "needs_manual_resolution",
+          amountMinor: "2750",
+          currency: "CAD",
+          candidates: [
+            { id: "cand_jpy", status: "settled", amountMinor: 500, currency: "JPY" },
+            { id: "cand_kwd", status: "settled", amountMinor: 1250, currency: "KWD" },
+          ],
+        },
+      ],
+    });
+    assert.match(text, /- op_cad \[stripe\/refund\] state=needs_manual_resolution amount=27\.50 CAD \(2750 minor\)/);
+    assert.match(text, /\* cand_jpy status=settled amount=500 JPY \(500 minor\)/);
+    assert.match(text, /\* cand_kwd status=settled amount=1\.250 KWD \(1250 minor\)/);
   });
 });
