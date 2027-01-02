@@ -1312,7 +1312,7 @@ function resolveApprovalRefundSettlement(args: {
     nextSummaryExpectedLegCount > 0
       ? nextSummaryExpectedLegCount
       : persistedExpectedLegCount;
-  const expectedLegCount = Math.max(externalFloor, declaredCanonicalIds.length);
+  const requiredLegCount = Math.max(externalFloor, declaredCanonicalIds.length);
 
   const matchedRows = findOrderRefundsForApprovalRequest(
     args.requestId,
@@ -1320,7 +1320,7 @@ function resolveApprovalRefundSettlement(args: {
     refundTxs,
     rawDeclaredIdsForMatching,
     args.refundPlan ?? null,
-    expectedLegCount,
+    requiredLegCount,
   );
   const matchedRowByCanonicalId = new Map<string, OrderRefundRef>();
   for (const row of matchedRows) {
@@ -1340,11 +1340,13 @@ function resolveApprovalRefundSettlement(args: {
       .map((row) => row.id.trim()),
   );
   const countShortfall =
-    expectedLegCount > uniqueMatchedCanonicalIds.size
-      ? expectedLegCount - uniqueMatchedCanonicalIds.size
+    requiredLegCount > uniqueMatchedCanonicalIds.size
+      ? requiredLegCount - uniqueMatchedCanonicalIds.size
       : 0;
   const missingCount = Math.max(missingIds.length, countShortfall);
-  const effectiveExpectedLegCount = Math.max(expectedLegCount, uniqueMatchedCanonicalIds.size);
+  // Persist only the independently established floor or proven distinct persisted rows,
+  // never transient unresolved alias counts from `declaredCanonicalIds`.
+  const persistedExpected = Math.max(externalFloor, uniqueMatchedCanonicalIds.size);
 
   const matchedLegs = matchedRows.map((row) =>
     toSettlementLeg(row, refundTxs, knownLegByCanonicalId.get(row.id.trim())),
@@ -1367,8 +1369,8 @@ function resolveApprovalRefundSettlement(args: {
     matchedRows.length > 0 &&
     missingCount === 0 &&
     matchedRows.every((row) => classifySingleStatus(row.status) === "settled") &&
-    verifiedSucceededCanonicalIds.size >= expectedLegCount &&
-    expectedLegCount > 0;
+    verifiedSucceededCanonicalIds.size >= requiredLegCount &&
+    requiredLegCount > 0;
 
   if (
     matchedRows.some((row) => classifySingleStatus(row.status) === "failed") ||
@@ -1383,7 +1385,7 @@ function resolveApprovalRefundSettlement(args: {
       matchedRows,
       missingIds,
       missingCount,
-      expectedLegCount: effectiveExpectedLegCount,
+      expectedLegCount: persistedExpected,
       summaryExpectedLegCount: nextSummaryExpectedLegCount,
       ids,
       legs,
@@ -1411,7 +1413,7 @@ function resolveApprovalRefundSettlement(args: {
       matchedRows,
       missingIds,
       missingCount,
-      expectedLegCount: effectiveExpectedLegCount,
+      expectedLegCount: persistedExpected,
       summaryExpectedLegCount: nextSummaryExpectedLegCount,
       ids,
       legs,
@@ -1424,7 +1426,7 @@ function resolveApprovalRefundSettlement(args: {
       matchedRows,
       missingIds,
       missingCount,
-      expectedLegCount: effectiveExpectedLegCount,
+      expectedLegCount: persistedExpected,
       summaryExpectedLegCount: nextSummaryExpectedLegCount,
       ids,
       legs,
@@ -1432,12 +1434,12 @@ function resolveApprovalRefundSettlement(args: {
     };
   }
 
-  if (expectedLegCount > verifiedSucceededCanonicalIds.size) {
+  if (requiredLegCount > verifiedSucceededCanonicalIds.size) {
     return {
       matchedRows,
       missingIds,
-      missingCount: expectedLegCount - verifiedSucceededCanonicalIds.size,
-      expectedLegCount: effectiveExpectedLegCount,
+      missingCount: requiredLegCount - verifiedSucceededCanonicalIds.size,
+      expectedLegCount: persistedExpected,
       summaryExpectedLegCount: nextSummaryExpectedLegCount,
       ids,
       legs,
@@ -1449,7 +1451,7 @@ function resolveApprovalRefundSettlement(args: {
     matchedRows,
     missingIds,
     missingCount,
-    expectedLegCount: effectiveExpectedLegCount,
+    expectedLegCount: persistedExpected,
     summaryExpectedLegCount: nextSummaryExpectedLegCount,
     ids,
     legs,
@@ -1482,7 +1484,7 @@ function resolveDirectRefundSettlement(args: {
     persistedSummaryExpected > 0
       ? persistedSummaryExpected
       : persistedExpected;
-  const expectedLegCount = Math.max(externalFloor, canonicalKnownIds.length);
+  const requiredLegCount = Math.max(externalFloor, canonicalKnownIds.length);
 
   const matchedRows: OrderRefundRef[] = [];
   const seenRowIds = new Set<string>();
@@ -1507,13 +1509,15 @@ function resolveDirectRefundSettlement(args: {
       .filter((row) => classifySingleStatus(row.status) === "settled")
       .map((row) => row.id.trim()),
   );
-  const effectiveExpectedLegCount = Math.max(expectedLegCount, seenRowIds.size);
+  // Persist only the independently established floor or proven distinct persisted rows,
+  // never transient unresolved alias counts from `canonicalKnownIds`.
+  const persistedExpectedLegCount = Math.max(externalFloor, seenRowIds.size);
 
   if (matchedRows.some((row) => classifySingleStatus(row.status) === "failed")) {
     return {
       matchedRows,
       missingIds,
-      expectedLegCount: effectiveExpectedLegCount,
+      expectedLegCount: persistedExpectedLegCount,
       summaryExpectedLegCount: persistedSummaryExpected,
       ids,
       legs: nextLegs,
@@ -1524,7 +1528,7 @@ function resolveDirectRefundSettlement(args: {
     return {
       matchedRows,
       missingIds,
-      expectedLegCount: effectiveExpectedLegCount,
+      expectedLegCount: persistedExpectedLegCount,
       summaryExpectedLegCount: persistedSummaryExpected,
       ids,
       legs: nextLegs,
@@ -1534,12 +1538,12 @@ function resolveDirectRefundSettlement(args: {
   if (
     missingIds.length > 0 ||
     matchedRows.some((row) => classifySingleStatus(row.status) === "pending_provider") ||
-    verifiedSucceededCanonicalIds.size < effectiveExpectedLegCount
+    verifiedSucceededCanonicalIds.size < requiredLegCount
   ) {
     return {
       matchedRows,
       missingIds,
-      expectedLegCount: effectiveExpectedLegCount,
+      expectedLegCount: persistedExpectedLegCount,
       summaryExpectedLegCount: persistedSummaryExpected,
       ids,
       legs: nextLegs,
@@ -1549,7 +1553,7 @@ function resolveDirectRefundSettlement(args: {
   return {
     matchedRows,
     missingIds,
-    expectedLegCount: effectiveExpectedLegCount,
+    expectedLegCount: persistedExpectedLegCount,
     summaryExpectedLegCount: persistedSummaryExpected,
     ids,
     legs: nextLegs,
@@ -2435,17 +2439,17 @@ export async function executeCoordinatedRefund(args: {
 
       const persistedSummaryExpectedCount = positiveIntOrZero(current.summaryExpectedLegCount);
       const persistedExpectedCount = positiveIntOrZero(current.expectedLegCount);
+      const initialExternalFloor =
+        persistedSummaryExpectedCount > 0
+          ? persistedSummaryExpectedCount
+          : persistedExpectedCount;
       const effectiveIds = idsToCheck.length > 0 ? idsToCheck : current.requestId ? [current.requestId] : [];
       let checked: "settled" | "pending_provider" | "pending" | "failed" | null = null;
       let latestOrderRefunds: readonly OrderRefundRef[] | undefined;
       let latestRefundTxs: readonly OrderRefundTxRef[] | undefined;
       let latestPlan: OrderRefundPlanRef | null = null;
       let expandedIds = effectiveIds;
-      let resolvedExpectedLegCount = Math.max(
-        persistedSummaryExpectedCount,
-        persistedExpectedCount,
-        idsToCheck.length,
-      );
+      let resolvedExpectedLegCount = initialExternalFloor;
       let resolvedSummaryExpectedLegCount = persistedSummaryExpectedCount;
       let resolvedLegs: RefundSettlementLeg[] | undefined;
 
@@ -2510,11 +2514,10 @@ export async function executeCoordinatedRefund(args: {
               ]);
             }
             resolvedSummaryExpectedLegCount = Math.max(resolvedSummaryExpectedLegCount, planIds.length);
-            resolvedExpectedLegCount = Math.max(
-              resolvedSummaryExpectedLegCount,
-              persistedExpectedCount,
-              expandedIds.length,
-            );
+            resolvedExpectedLegCount =
+              resolvedSummaryExpectedLegCount > 0
+                ? resolvedSummaryExpectedLegCount
+                : persistedExpectedCount;
           }
           if (checked === "settled" && resolvedExpectedLegCount > expandedIds.length) {
             checked = "pending_provider";
@@ -2619,12 +2622,10 @@ export async function executeCoordinatedRefund(args: {
         positiveIntOrZero(prior?.summaryExpectedLegCount),
         classifiedAuthoritativeCount,
       );
-      const expectedCount = Math.max(
-        summaryExpectedCount,
-        positiveIntOrZero(prior?.expectedLegCount),
-        mergedIds.length,
-        legsOut?.length ?? 0,
-      );
+      const expectedCount =
+        summaryExpectedCount > 0
+          ? summaryExpectedCount
+          : positiveIntOrZero(prior?.expectedLegCount);
       receipts[i] = {
         ...current,
         status: "succeeded",
@@ -2653,12 +2654,10 @@ export async function executeCoordinatedRefund(args: {
         positiveIntOrZero(prior?.summaryExpectedLegCount),
         classifiedAuthoritativeCount,
       );
-      const expectedCount = Math.max(
-        summaryExpectedCount,
-        positiveIntOrZero(prior?.expectedLegCount),
-        mergedIds.length,
-        legsOut?.length ?? 0,
-      );
+      const expectedCount =
+        summaryExpectedCount > 0
+          ? summaryExpectedCount
+          : positiveIntOrZero(prior?.expectedLegCount);
       receipts[i] = {
         ...current,
         status: "pending_provider",
