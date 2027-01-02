@@ -1402,6 +1402,12 @@ describe("governed admin API", () => {
           schedules: [{ id: reqSchedId, status: "pending" }],
           order: orderBrief(sampleOrder({ financialStatus: "paid" })),
         }, { scheduleId: reqSchedId }],
+        ["array-only contradiction where second schedule list omits requested schedule", {
+          outcome: "paid",
+          schedules: [{ id: reqSchedId, status: "paid" }],
+          paymentSchedules: [{ id: otherSchedId, status: "pending" }],
+          order: orderBrief(sampleOrder({ financialStatus: "partially_paid" })),
+        }, { scheduleId: reqSchedId }],
         ["ambiguous multi-schedule without requested scheduleId", {
           outcome: "paid",
           schedules: [

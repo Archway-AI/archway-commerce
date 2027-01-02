@@ -797,6 +797,13 @@ function analyzePaymentSchedules(
       }
     }
   }
+  if (requestedScheduleId !== null && arrayLists.length > 0) {
+    for (const list of arrayLists) {
+      if (!list.ids.has(requestedScheduleId)) {
+        hasContradiction = true;
+      }
+    }
+  }
 
   const singleStatusOf = (id: string): string | null => {
     const set = statusesById.get(id);

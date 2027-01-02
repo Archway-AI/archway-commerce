@@ -828,14 +828,15 @@ function classifyReconciliationWire(
   body: Record<string, unknown>,
   requestContext?: WriteRequestContext,
 ): ReconciliationWireClassification {
-  const target = wrapperObjectsOf(body).find(
+  const containers = wrapperObjectsOf(body);
+  const target = containers.find(
     (c) => "resolutionStatus" in c || "resolved" in c || "operationId" in c || "resolution" in c,
   ) ?? body;
 
-  if (body.ok === false || target.ok === false) {
+  if (containers.some((c) => c.ok === false)) {
     return { kind: "refused", reason: "ok=false" };
   }
-  if (hasReconciliationEnvelopeError(body) || hasReconciliationEnvelopeError(target)) {
+  if (containers.some((c) => hasReconciliationEnvelopeError(c))) {
     return { kind: "refused", reason: "reconciliation response contains error" };
   }
 
@@ -1256,6 +1257,13 @@ function checkCollectBalancePositiveProof(
     }
     if (explicitTopScheduleId !== null && explicitTopScheduleId !== requestedScheduleId) {
       return `scheduleId="${explicitTopScheduleId}" does not match requested scheduleId="${requestedScheduleId}"`;
+    }
+    if (arrayLists.length > 0) {
+      for (const list of arrayLists) {
+        if (!list.ids.has(requestedScheduleId)) {
+          return `contradictory schedule list missing requested schedule "${requestedScheduleId}"`;
+        }
+      }
     }
     if (!statusesById.has(requestedScheduleId)) {
       return `requested scheduleId="${requestedScheduleId}" missing from payment schedule response`;

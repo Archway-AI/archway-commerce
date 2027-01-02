@@ -2244,6 +2244,64 @@ describe("MCP write application-response validation", () => {
       },
     }, { status: 200 })) as typeof fetch, "commerce_approval_status");
     assert.equal(parse(await detailedWrongSched.run({ id: approvalId })).outcome, "uncertain");
+
+    // Array-only contradiction: schedules=[A paid] and paymentSchedules=[B pending] omits A in second list -> uncertain (direct & governed).
+    const directArrayContradiction = toolWith((async () => Response.json({
+      outcome: "paid",
+      schedules: [{ id: GOV_REQ_SCHED, status: "paid" }],
+      paymentSchedules: [{ id: GOV_OTHER_SCHED, status: "pending" }],
+      order: { id: "00000000-0000-4000-8000-000000009999", status: "open", financialStatus: "partially_paid" },
+    }, { status: 200 })) as typeof fetch, "cm_order_collect_balance");
+    assert.equal(
+      parse(await directArrayContradiction.run({ idOrNumber: "00000000-0000-4000-8000-000000009999", scheduleId: GOV_REQ_SCHED, idempotencyKey: "bal-array-contradict" })).outcome,
+      "uncertain",
+    );
+
+    const governedArrayContradiction = redactPersonal(viewFromExecutor("cm.order.collect_balance", {
+      status: 200,
+      body: {
+        outcome: "paid",
+        schedules: [{ id: GOV_REQ_SCHED, status: "paid" }],
+        paymentSchedules: [{ id: GOV_OTHER_SCHED, status: "pending" }],
+        order: { id: "00000000-0000-4000-8000-000000009999", status: "open", financialStatus: "partially_paid" },
+      },
+    }, { scheduleId: GOV_REQ_SCHED }));
+    const governedArrayTool = toolWith((async () => Response.json({ approval: governedArrayContradiction }, { status: 200 })) as typeof fetch, "commerce_approval_status");
+    assert.equal(parse(await governedArrayTool.run({ id: approvalId })).outcome, "uncertain");
+
+    const reconEngine = engineClient(config, (async () => Response.json({})) as typeof fetch);
+    const coherentReconPayload = {
+      ok: true,
+      operationId: "op_nested_err",
+      provider: "paypal",
+      operation: "confirm",
+      resolution: "confirm",
+      state: "confirmed",
+      resolutionStatus: "resolved",
+      resolved: true,
+      providerStatus: "COMPLETED",
+      nextDueAt: null,
+    };
+    assert.equal(
+      parse(classifyWriteAnswer(
+        reconEngine,
+        "cm.payment.reconciliation_resolve",
+        { status: 200, body: { data: { errors: [{ message: "intermediate wrapper error" }], result: coherentReconPayload } }, governanceRequest: null },
+        "recon-nested-err",
+        { operationId: "op_nested_err", resolution: "confirm" },
+      )).outcome,
+      "refused",
+    );
+    assert.equal(
+      parse(classifyWriteAnswer(
+        reconEngine,
+        "cm.payment.reconciliation_resolve",
+        { status: 200, body: { data: { ok: false, result: coherentReconPayload } }, governanceRequest: null },
+        "recon-nested-ok-false",
+        { operationId: "op_nested_err", resolution: "confirm" },
+      )).outcome,
+      "refused",
+    );
   });
 
   test("P1-16: 100% of shared reconciliation-contract.fixtures.json passes through Governance viewOf -> redactPersonal -> MCP commerce_approval_status with 0 mismatches", async (t) => {

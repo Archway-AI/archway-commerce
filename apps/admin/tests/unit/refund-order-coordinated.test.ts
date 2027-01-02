@@ -1856,6 +1856,7 @@ describe("RefundOrder P0-2 pending settlement, reload durability, and multi-rece
               refundId: requestId,
               refundIds: [requestId, "re_inflated_1", leg2Local],
               expectedLegCount: 3,
+              summaryExpectedLegCount: 2,
               requestId,
               approvalStatus: "executed",
               approvalTerminal: false,

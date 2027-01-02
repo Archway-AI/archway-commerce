@@ -1280,11 +1280,11 @@ function resolveApprovalRefundSettlement(args: {
     ...(args.knownLegs?.map((leg) => leg.refundId) ?? []),
   ]).filter((id) => resolver.canonicalize(id) !== envelopeOnlyCanonicalRequestId);
   const canonicalKnownIds = resolver.uniqueCanonicalIds(rawKnownIds);
-  const knownAliasCollapse = rawKnownIds.length - canonicalKnownIds.length;
+  const filteredCanonicalOutcomeIds = canonicalOutcomeIds.filter((id) => id !== envelopeOnlyCanonicalRequestId);
 
   const declaredCanonicalIds = resolver.uniqueCanonicalIds([
     ...canonicalKnownIds,
-    ...canonicalOutcomeIds,
+    ...filteredCanonicalOutcomeIds,
     ...canonicalPlanIds,
   ]);
   const rawDeclaredIdsForMatching = uniqueNonEmptyStrings([
@@ -1302,7 +1302,7 @@ function resolveApprovalRefundSettlement(args: {
   const currentAuthoritativeLegCount = Math.max(
     summaryLegCount,
     canonicalPlanIds.length,
-    outcomeInfo.hasExplicitLegList ? canonicalOutcomeIds.length : 0,
+    outcomeInfo.hasExplicitLegList ? filteredCanonicalOutcomeIds.length : 0,
   );
   const nextSummaryExpectedLegCount = Math.max(
     persistedSummaryExpectedLegCount,
@@ -1311,7 +1311,7 @@ function resolveApprovalRefundSettlement(args: {
   const externalFloor =
     nextSummaryExpectedLegCount > 0
       ? nextSummaryExpectedLegCount
-      : Math.max(0, persistedExpectedLegCount - knownAliasCollapse);
+      : persistedExpectedLegCount;
   const expectedLegCount = Math.max(externalFloor, declaredCanonicalIds.length);
 
   const matchedRows = findOrderRefundsForApprovalRequest(
@@ -1475,14 +1475,13 @@ function resolveDirectRefundSettlement(args: {
     ...(args.knownLegs?.map((leg) => leg.refundId) ?? []),
   ]);
   const canonicalKnownIds = resolver.uniqueCanonicalIds(rawKnownIds);
-  const knownAliasCollapse = rawKnownIds.length - canonicalKnownIds.length;
 
   const persistedSummaryExpected = positiveIntOrZero(args.summaryExpectedLegCount);
   const persistedExpected = positiveIntOrZero(args.expectedLegCount);
   const externalFloor =
     persistedSummaryExpected > 0
       ? persistedSummaryExpected
-      : Math.max(0, persistedExpected - knownAliasCollapse);
+      : persistedExpected;
   const expectedLegCount = Math.max(externalFloor, canonicalKnownIds.length);
 
   const matchedRows: OrderRefundRef[] = [];

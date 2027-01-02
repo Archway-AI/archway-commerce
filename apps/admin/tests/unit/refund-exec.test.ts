@@ -2432,7 +2432,7 @@ describe("P1-13: canonical local/provider refund ID alias recovery without weake
       { id: leg2Local, providerRefundId: "bt_leg2_alias", status: "succeeded", amountMinor: "1000" },
     ];
 
-    // Case A: Already-serialized legacy receipt (NO summaryExpectedLegCount) carrying BOTH local ID and provider alias + inflated expectedLegCount=3.
+    // Case A: Serialized receipt with authoritative summaryExpectedLegCount=2 carrying BOTH local ID and provider alias + legacy inflated expectedLegCount=3.
     const serializedAliasWithReqId = JSON.stringify({
       version: 1,
       orderId: "ord-legacy-a",
@@ -2457,6 +2457,7 @@ describe("P1-13: canonical local/provider refund ID alias recovery without weake
               { refundId: leg2Local, provider: "braintree", status: "pending", amountMinor: "1000" },
             ],
             expectedLegCount: 3,
+            summaryExpectedLegCount: 2,
             requestId,
             approvalStatus: "executed",
             approvalTerminal: false,
@@ -2482,14 +2483,14 @@ describe("P1-13: canonical local/provider refund ID alias recovery without weake
     });
     const parsedA = parseCoordinatedRefundIntent(serializedAliasWithReqId, "ord-legacy-a");
     expect(parsedA).not.toBeNull();
-    // Reconcile even WITHOUT approval and WITHOUT refundPlans -> collapses [requestId, re_leg1_alias] -> 2 distinct legs -> succeeds!
+    // Reconcile even WITHOUT approval and WITHOUT refundPlans -> summaryExpectedLegCount=2 + collapsed [requestId, re_leg1_alias] -> 2 distinct legs -> succeeds!
     const healedA = reconcileIntentWithServerState(parsedA!, { refunds: settledRows });
     expect(healedA.outcome.receipts[0]?.status).toBe("succeeded");
     expect(healedA.outcome.receipts[0]?.expectedLegCount).toBe(2);
     expect(healedA.outcome.receipts[0]?.refundIds).toEqual(["re_leg1_alias", "bt_leg2_alias"]);
     expect(healedA.outcome.receipts[0]?.settlementLegs).toHaveLength(2);
 
-    // Case B: Direct receipt WITHOUT requestId carrying BOTH local ID and provider alias + giftTransactionId alias + inflated expectedLegCount=4.
+    // Case B: Direct receipt WITHOUT requestId carrying BOTH local ID and provider alias + giftTransactionId alias with summaryExpectedLegCount=2.
     const directAliasRows = [
       { id: "gc_local_1", giftTransactionId: "tx_gc_alias_1", status: "succeeded", amountMinor: "1000" },
       { id: "rf_local_card", stripeRefundId: "re_card_alias_2", status: "succeeded", amountMinor: "1500" },
@@ -2519,6 +2520,7 @@ describe("P1-13: canonical local/provider refund ID alias recovery without weake
               { refundId: "re_card_alias_2", provider: "stripe", status: "succeeded", amountMinor: "1500" },
             ],
             expectedLegCount: 4,
+            summaryExpectedLegCount: 2,
             requestId: null,
             amountMinor: 2500,
             error: "Pending at provider",
@@ -2637,6 +2639,132 @@ describe("P1-13: canonical local/provider refund ID alias recovery without weake
     expect(healedByPlan.outcome.receipts[0]?.status).toBe("succeeded");
     expect(healedByPlan.outcome.receipts[0]?.expectedLegCount).toBe(2);
     expect(healedByPlan.outcome.receipts[0]?.summaryExpectedLegCount).toBe(2);
+
+    // Case D (fail-closed guard): Legacy receipt with expectedLegCount=2 (NO summaryExpectedLegCount, NO plan/approval)
+    // carrying local+provider aliases of ONLY ONE settled row must NOT lower its floor to 1 and prematurely advance Step 2.
+    const singleSettledRow = [{ id: requestId, stripeRefundId: "re_leg1_alias", status: "succeeded", amountMinor: "1500" }];
+    for (const [label, reqId] of [
+      ["approval-backed legacy receipt", requestId],
+      ["direct legacy receipt without requestId", null],
+    ] as const) {
+      const legacyMissingSecond = parseCoordinatedRefundIntent(
+        JSON.stringify({
+          version: 1,
+          orderId: "ord-legacy-d",
+          baseKey: "p113-legacy",
+          fingerprint: "fp-legacy-d",
+          requests,
+          outcome: {
+            status: "pending_provider",
+            baseKey: "p113-legacy",
+            receipts: [
+              {
+                legId: "return",
+                label: "Step 1: Return fulfilled items",
+                idempotencyKey: "p113-legacy:return",
+                status: "pending_provider",
+                providerStatus: "pending",
+                refundId: requestId,
+                refundIds: [requestId, "re_leg1_alias"],
+                expectedLegCount: 2,
+                requestId: reqId,
+                ...(reqId ? { approvalStatus: "executed", approvalTerminal: false } : {}),
+                amountMinor: 2500,
+                error: "Pending at provider",
+                replacementCard: null,
+              },
+              {
+                legId: "cancel",
+                label: "Step 2: Cancel unfulfilled items",
+                idempotencyKey: "p113-legacy:cancel",
+                status: "pending",
+                providerStatus: null,
+                refundId: null,
+                requestId: null,
+                amountMinor: 5000,
+                error: null,
+                replacementCard: null,
+              },
+            ],
+          },
+          savedAt: Date.now(),
+        }),
+        "ord-legacy-d",
+      )!;
+      const keptPending = reconcileIntentWithServerState(legacyMissingSecond, { refunds: singleSettledRow });
+      expect(keptPending.outcome.receipts[0]?.status, label).toBe("pending_provider");
+      expect(keptPending.outcome.receipts[0]?.expectedLegCount, label).toBe(2);
+    }
+
+    // Case E: Legacy executed approval with envelope-only refund.id=requestId plus a 2-leg refundPlan listing distinct gift/card rows
+    // must exclude the envelope-only requestId from declaredCanonicalIds (expectedLegCount=2, never 3).
+    const envelopeReqId = "apr-envelope-only-2leg";
+    const planRows = [
+      { id: "rf_gift_row_1", giftTransactionId: "tx_gift_1", status: "succeeded", amountMinor: "1000" },
+      { id: "rf_card_row_2", stripeRefundId: "re_card_2", status: "succeeded", amountMinor: "1500" },
+    ];
+    const envelopeApprovalIntent = parseCoordinatedRefundIntent(
+      JSON.stringify({
+        version: 1,
+        orderId: "ord-legacy-e",
+        baseKey: "p113-legacy",
+        fingerprint: "fp-legacy-e",
+        requests,
+        outcome: {
+          status: "pending_provider",
+          baseKey: "p113-legacy",
+          receipts: [
+            {
+              legId: "return",
+              label: "Step 1: Return fulfilled items",
+              idempotencyKey: "p113-legacy:return",
+              status: "pending_provider",
+              providerStatus: "pending",
+              refundId: envelopeReqId,
+              refundIds: [envelopeReqId],
+              expectedLegCount: 1,
+              requestId: envelopeReqId,
+              approvalStatus: "executed",
+              approvalTerminal: false,
+              amountMinor: 2500,
+              error: "Pending at provider",
+              replacementCard: null,
+            },
+            {
+              legId: "cancel",
+              label: "Step 2: Cancel unfulfilled items",
+              idempotencyKey: "p113-legacy:cancel",
+              status: "pending",
+              providerStatus: null,
+              refundId: null,
+              requestId: null,
+              amountMinor: 5000,
+              error: null,
+              replacementCard: null,
+            },
+          ],
+        },
+        savedAt: Date.now(),
+      }),
+      "ord-legacy-e",
+    )!;
+    const settledEnvelopePlan = reconcileIntentWithServerState(envelopeApprovalIntent, {
+      refunds: planRows,
+      refundPlans: [{ requestId: envelopeReqId, refundIds: ["rf_gift_row_1", "rf_card_row_2"] }],
+      approvals: [
+        {
+          id: envelopeReqId,
+          action: "cm.payment.refund",
+          status: "executed",
+          reason: "Split gift + card refund",
+          params: { idOrNumber: "ord-legacy-e", amountMinor: 2500 },
+          outcome: { ok: true, detail: { status: 201, body: { refund: { id: envelopeReqId, status: "pending" } } } },
+        },
+      ],
+    });
+    expect(settledEnvelopePlan.outcome.receipts[0]?.status).toBe("succeeded");
+    expect(settledEnvelopePlan.outcome.receipts[0]?.expectedLegCount).toBe(2);
+    expect(settledEnvelopePlan.outcome.receipts[0]?.refundIds).toEqual(["rf_gift_row_1", "re_card_2"]);
   });
 
   it("P1-13: handles parallel approval + order read race (approval already has provider IDs while order snapshot still has local-only rows) and converges cleanly after reload", async () => {
